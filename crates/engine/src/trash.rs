@@ -11,8 +11,7 @@
 //! A disk without a Trash (many network shares) answers [`BinError::NoTrash`]: the file stays,
 //! and only an explicit second question may erase it ([`Bin::erase`]).
 
-use std::collections::HashMap;
-use std::ffi::OsString;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Whether this build has a Trash to move files to (not on Windows or in the browser yet).
@@ -422,24 +421,21 @@ fn in_place(r: &Restored) -> Trashed {
 
 /// Move `r` to the Trash again: where it is now, and whether it went. (Never erased without being
 /// asked: a file that can't go stays where it is, and is not lost sight of.)
-fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, bool) {
+fn take_again(r: &Restored, path: &Path, bin: &dyn Bin) -> (Trashed, bool) {
     // (another file took the place: it is not the photo's, the Trash is not asked)
-    if FileMark::swapped(&r.mark, &r.from) {
+    if FileMark::swapped(&r.mark, path) {
         return (in_place(r), false);
     }
-    match bin.trash(&r.from) {
+    match bin.trash(path) {
         Ok(at) => (Trashed { from: r.from.clone(), now: Whereabouts::in_trash(at) }, true),
         Err(_) => (in_place(r), false),
     }
 }
 
 /// Whether another file may use `sidecar`, or its folder can't be listed (one listing per folder).
-fn used_beside(listings: &mut HashMap<PathBuf, Listing>, sidecar: &Path) -> bool {
+fn used_beside(listings: &mut HashMap<PathBuf, Option<Listing>>, sidecar: &Path) -> bool {
     let Some(folder) = sidecar.parent() else { return true };
-    match listings.entry(folder.to_path_buf()).or_insert_with(|| list(folder)) {
-        Some(entries) => another_uses(entries, sidecar),
-        None => true,
-    }
+    listings.entry(folder.to_path_buf()).or_insert_with(|| Listing::read(folder)).as_ref().is_none_or(|entries| entries.owners.holds(sidecar))
 }
 
 impl TrashStep {
@@ -448,7 +444,7 @@ impl TrashStep {
     /// when not everything could be done, a sentence saying what was not. It never fails as a
     /// whole: the catalog step goes ahead, and a photo whose file did not come back shows as
     /// missing.
-    pub(crate) fn run(&self, bin: &dyn Bin, library_uses: &dyn Fn(&Path) -> bool) -> Ran {
+    pub(crate) fn run(&self, bin: &dyn Bin, mut library_uses: impl FnMut(&Path) -> bool) -> Ran {
         match self {
             TrashStep::PutBack(list) => {
                 let (mut undone, mut back, mut returned) = (Undone::default(), Vec::new(), Vec::with_capacity(list.len()));
@@ -468,11 +464,17 @@ impl TrashStep {
                 // another group, and what is beside it is known only when they have moved
                 let (mut states, mut next) = (Vec::with_capacity(groups.len()), Vec::with_capacity(groups.len()));
                 for g in groups {
+                    let from = match &g.original {
+                        Place::Back(r) => &r.from,
+                        Place::Out(t) => &t.from,
+                    };
+                    let folder =
+                        if g.sidecars.iter().any(|p| matches!(p, Place::Back(_))) { from.parent().and_then(|p| p.canonicalize().ok()) } else { None };
                     let (original, state) = match &g.original {
                         Place::Out(t) if t.now == Whereabouts::Shared => (t.clone(), Original::Shared),
                         Place::Out(t) => (t.clone(), Original::Out),
                         Place::Back(r) => {
-                            let (t, went) = take_again(r, bin);
+                            let (t, went) = take_again(r, &r.from, bin);
                             if went {
                                 (t, Original::Went)
                             } else {
@@ -481,31 +483,43 @@ impl TrashStep {
                             }
                         }
                     };
-                    states.push(state);
+                    states.push((state, folder));
                     next.push(Taken { original, aliases: g.aliases.clone(), sidecars: Vec::new() });
                 }
-                let mut listings: HashMap<PathBuf, Listing> = HashMap::new();
-                for ((g, state), taken) in groups.iter().zip(&states).zip(&mut next) {
+                let mut listings = HashMap::new();
+                for ((g, (state, folder)), taken) in groups.iter().zip(states).zip(&mut next) {
+                    let parent = taken.original.from.parent();
+                    let folder = folder.filter(|real| parent.and_then(|p| p.canonicalize().ok()).as_ref() == Some(real));
                     for place in &g.sidecars {
                         let t = match place {
                             Place::Out(t) => t.clone(),
-                            Place::Back(r) if *state == Original::Shared => in_place(r),
+                            Place::Back(r) if state == Original::Shared => in_place(r),
                             // (its original stayed: so does it)
-                            Place::Back(r) if *state == Original::Stayed => {
+                            Place::Back(r) if state == Original::Stayed => {
                                 failed += 1;
                                 in_place(r)
                             }
-                            // (as at the first move: it goes only when it is nobody else's)
-                            Place::Back(r) if library_uses(&r.from) || used_beside(&mut listings, &r.from) => {
-                                stays += 1;
-                                in_place(r)
-                            }
                             Place::Back(r) => {
-                                let (t, went) = take_again(r, bin);
-                                if !went {
-                                    failed += 1;
+                                let name = r.from.file_name().filter(|_| r.from.parent() == parent);
+                                match folder.as_deref().zip(name).map(|(folder, name)| folder.join(name)) {
+                                    Some(path)
+                                        if library_uses(&r.from) || (path != r.from && library_uses(&path)) || used_beside(&mut listings, &path) =>
+                                    {
+                                        stays += 1;
+                                        in_place(r)
+                                    }
+                                    Some(path) => {
+                                        let (t, went) = take_again(r, &path, bin);
+                                        if !went {
+                                            failed += 1;
+                                        }
+                                        t
+                                    }
+                                    None => {
+                                        failed += 1;
+                                        in_place(r)
+                                    }
                                 }
-                                t
                             }
                         };
                         taken.sidecars.push(t);
@@ -527,40 +541,49 @@ impl TrashStep {
     }
 }
 
-/// A folder's entries: name, and whether it is a file (or a link to one). `None`: it can't be
-/// listed.
-pub(crate) type Listing = Option<Vec<(OsString, bool)>>;
+/// Names and stems of possible sidecar owners, folded to protect names that differ in case.
+#[derive(Default)]
+pub(crate) struct SidecarOwners(HashSet<String>);
 
-pub(crate) fn list(folder: &Path) -> Listing {
-    let mut out = Vec::new();
-    for entry in std::fs::read_dir(folder).ok()? {
-        let entry = entry.ok()?;
-        // (a link counts when it leads to a file, as the probes see it)
-        let file = entry.file_type().is_ok_and(|t| t.is_file() || (t.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file())));
-        out.push((entry.file_name(), file));
+impl SidecarOwners {
+    pub(crate) fn add(&mut self, path: &Path) {
+        self.0.extend([path.file_name(), path.file_stem()].into_iter().flatten().map(|s| s.to_string_lossy().to_lowercase()));
     }
-    Some(out)
+
+    pub(crate) fn holds(&self, sidecar: &Path) -> bool {
+        sidecar.file_stem().is_none_or(|s| self.0.contains(&s.to_string_lossy().to_lowercase()))
+    }
 }
 
-/// Whether a file in `entries` (a folder's listing) may use `sidecar` (`S.xmp`). A sidecar is
-/// `S`'s when a file is named `S` (`IMG_1.jpg.xmp` for `IMG_1.jpg`) and the sidecar of everything
-/// whose name without its extension is `S` (`IMG_1.xmp` for `IMG_1.dng`, `IMG_1.mov`…: other
-/// apps write those for files LightCraft does not import). So another file may use it when one
-/// in the folder, other than a sidecar, is named `S` or has the stem `S`.
-pub(crate) fn another_uses(entries: &[(OsString, bool)], sidecar: &Path) -> bool {
-    let Some(of) = sidecar.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else { return true };
-    let own = sidecar.file_name();
-    entries.iter().any(|(e, _)| {
-        if Some(e.as_os_str()) == own {
-            return false;
+#[derive(Default)]
+pub(crate) struct Listing {
+    pub(crate) owners: SidecarOwners,
+    /// Includes non-files so an exact match never falls back to another spelling.
+    pub(crate) exact: HashMap<String, bool>,
+    /// File spellings in directory order, used only when an exact name is absent.
+    pub(crate) folded: HashMap<String, Vec<String>>,
+}
+
+impl Listing {
+    pub(crate) fn read(folder: &Path) -> Option<Self> {
+        let mut listing = Self::default();
+        for entry in std::fs::read_dir(folder).ok()? {
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            if !Path::new(&name).extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp")) {
+                // Even an unimported entry may own a sidecar by full name or by stem.
+                listing.owners.add(Path::new(&name));
+                continue;
+            }
+            let Ok(name) = name.into_string() else { continue };
+            let file = entry.file_type().is_ok_and(|t| t.is_file() || (t.is_symlink() && entry.path().is_file()));
+            if file {
+                listing.folded.entry(name.to_lowercase()).or_default().push(name.clone());
+            }
+            listing.exact.insert(name, file);
         }
-        let e = Path::new(e);
-        if e.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp")) {
-            return false;
-        }
-        let is = |part: Option<&std::ffi::OsStr>| part.is_some_and(|p| p.to_string_lossy().to_lowercase() == of);
-        is(e.file_name()) || is(e.file_stem())
-    })
+        Some(listing)
+    }
 }
 
 /// `NSFeatureUnsupportedError` (in `NSCocoaErrorDomain`): what a volume without a Trash answers.
@@ -1902,6 +1925,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lc-step-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
         let text = dir.to_string_lossy().to_string();
         (Scratch(dir), text)
     }
@@ -1923,7 +1947,7 @@ mod tests {
             taken(trashed(&b, at(&in_bin(&b))), vec![trashed(&c, Whereabouts::InTrash)]),
             taken(trashed(&x, Whereabouts::Erased), vec![trashed(&e, Whereabouts::InPlace { mark: None })]),
         ]);
-        let ran = step.run(&bin, &|_| false);
+        let ran = step.run(&bin, |_| false);
         assert_eq!(
             ran.note.as_deref(),
             Some(
@@ -1944,7 +1968,7 @@ mod tests {
                 Returned { original: Place::Out(trashed(&x, Whereabouts::Erased)), aliases: vec![], sidecars: vec![Place::Back(restored(&e))] },
             ]
         );
-        let again = ran.next.run(&bin, &|_| false);
+        let again = ran.next.run(&bin, |_| false);
         assert_eq!(again.note, None);
         let TrashStep::PutBack(list) = &again.next else { panic!("{:?}", again.next) };
         assert_eq!(
@@ -1975,7 +1999,7 @@ mod tests {
             Returned { original: Place::Back(restored(&c)), aliases: vec![], sidecars: vec![] },
             Returned { original: Place::Out(trashed(&x, Whereabouts::InTrash)), aliases: vec![], sidecars: vec![] },
         ]);
-        let ran = step.run(&bin, &|_| false);
+        let ran = step.run(&bin, |_| false);
         assert_eq!(ran.note.as_deref(), Some("3 files could not be moved to the Trash and stay where they were"));
         let TrashStep::PutBack(list) = &ran.next else { panic!("{:?}", ran.next) };
         let in_place = |p: &str| trashed(p, Whereabouts::InPlace { mark: None });
@@ -1991,7 +2015,7 @@ mod tests {
         let calls = bin.calls.lock().unwrap().clone();
         assert_eq!(calls, [format!("trash {a}"), format!("trash {b}"), format!("trash {c}")], "the sidecar of a file that stayed is not offered");
         let one = FakeBin { refuse: vec![c.clone()], ..Default::default() };
-        let ran = TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), aliases: vec![], sidecars: vec![] }]).run(&one, &|_| false);
+        let ran = TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), aliases: vec![], sidecars: vec![] }]).run(&one, |_| false);
         assert_eq!(ran.note.as_deref(), Some("1 file could not be moved to the Trash and stays where it was"));
     }
 
@@ -2008,7 +2032,7 @@ mod tests {
         let step = TrashStep::Again(vec![group(&a, &ax), group(&b, &bx), group(&c, &cx)]);
         // b.xmp may be used by a photo of the library
         let b_text = bx.clone();
-        let ran = step.run(&bin, &|p| p == Path::new(&b_text));
+        let ran = step.run(&bin, |p| p == Path::new(&b_text));
         assert_eq!(ran.note.as_deref(), Some("2 sidecars stay: another file may use them"));
         let TrashStep::PutBack(list) = &ran.next else { panic!("{:?}", ran.next) };
         let in_place = |p: &str| trashed(p, Whereabouts::InPlace { mark: None });
@@ -2020,5 +2044,16 @@ mod tests {
                 taken(trashed(&c, at(&in_bin(&c))), vec![trashed(&cx, at(&in_bin(&cx)))]),
             ]
         );
+    }
+
+    #[test]
+    fn a_failed_owner_listing_protects_the_folders_sidecars_until_the_next_redo() {
+        let (dir, _) = folder("unreadable");
+        let missing = dir.0.join("missing");
+        let mut listings = HashMap::new();
+        assert!(used_beside(&mut listings, &missing.join("a.xmp")));
+        std::fs::create_dir(&missing).unwrap();
+        assert!(used_beside(&mut listings, &missing.join("b.xmp")));
+        assert!(!used_beside(&mut HashMap::new(), &missing.join("b.xmp")));
     }
 }

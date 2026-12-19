@@ -1642,7 +1642,7 @@ impl Session {
     fn trash_step(&self, step: Option<&trash::TrashStep>) -> (Option<trash::TrashStep>, Option<String>) {
         let Some(step) = step else { return (None, None) };
         let bin = self.trash.clone();
-        let ran = step.run(bin.as_ref(), &|sidecar| trash_job::library_holds(self, sidecar));
+        let ran = step.run(bin.as_ref(), trash_job::library_holds(self));
         // (a file that did not come back is left alone: it is checked again as any other)
         self.media.availability.files_found(&ran.back);
         (Some(ran.next), ran.note)

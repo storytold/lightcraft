@@ -860,6 +860,7 @@ fn sidecars_of_many_photos_in_one_folder_go_with_them() {
     assert!(sidecars.iter().all(|p| !exists(p)), "each sidecar went once");
     assert!(exists(&shared) && exists(&dng));
     assert_eq!(counting.is_file.load(Ordering::Relaxed), 0, "the folder was listed, not probed per photo");
+    assert!(in_bin(&dir).iter().any(|name| name.ends_with("-p8.XMP")), "the exact spelling goes to the Trash");
     // and they all come back
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(sidecars.iter().all(|p| exists(p)));
@@ -1521,6 +1522,57 @@ fn a_folder_that_is_on_another_disk_by_now_is_not_erased_from() {
     assert!(!exists(&nas_a) && exists(&nas_b), "only what was erased on the disk without a Trash is gone");
     assert!(!exists(&disk_b), "the file on the disk with a Trash went there");
     assert_eq!(in_bin(&dir), vec!["1-b.jpg"], "it is in the Trash, not erased");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_link_retargeted_after_the_original_moves_keeps_both_sidecars() {
+    struct RetargetAfterMove {
+        inner: Arc<FolderBin>,
+        link: PathBuf,
+        to: PathBuf,
+    }
+
+    impl Bin for RetargetAfterMove {
+        fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+            let at = self.inner.trash(path)?;
+            if path.extension().is_some_and(|ext| ext == "jpg") {
+                std::fs::remove_file(&self.link).unwrap();
+                std::os::unix::fs::symlink(&self.to, &self.link).unwrap();
+            }
+            Ok(at)
+        }
+    }
+
+    for (tag, redo) in [("retarget-sidecar", false), ("retarget-sidecar-redo", true)] {
+        let dir = Scratch::new(tag);
+        let original = dir.file("original/a.jpg", "A");
+        let old_sidecar = dir.file("original/a.xmp", "old");
+        let other_sidecar = dir.file("other/a.xmp", "other");
+        let link = dir.0.join("photos/link");
+        std::os::unix::fs::symlink(dir.0.join("photos/original"), &link).unwrap();
+        let mut s = session(&dir);
+        let id = add(&mut s, &dir.at("link/a.jpg"));
+        let inner = bin(&dir);
+        if redo {
+            s.trash = inner.clone();
+            let r = trash(&mut s, &[id]);
+            assert_eq!(r["trashed"], 2, "{r}");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        s.trash = Arc::new(RetargetAfterMove { inner, link, to: dir.0.join("photos/other") });
+        if redo {
+            let result = s.execute("edit.redo", &json!({})).unwrap();
+            assert!(result["redone"].as_str().unwrap().contains("1 file could not be moved"), "{result}");
+        } else {
+            let r = trash(&mut s, &[id]);
+            assert_eq!(r["sidecarsLeft"], 1, "{r}");
+        }
+        assert!(!exists(&original) && !has(&s, id));
+        assert_eq!(std::fs::read_to_string(&old_sidecar).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&other_sidecar).unwrap(), "other");
+        assert_eq!(in_bin(&dir).len(), 1);
+    }
 }
 
 #[cfg(unix)]

@@ -40,7 +40,7 @@ use crate::availability::Availability;
 use crate::cmd::bad;
 use crate::rename::MoveFs;
 use crate::sidecar::{SidecarNaming, sidecar_path};
-use crate::trash::{Bin, BinError, Listing, Ran, Taken, TrashHere, TrashStep, Trashed, Whereabouts, another_uses, files, list};
+use crate::trash::{Bin, BinError, Listing, Ran, SidecarOwners, Taken, TrashHere, TrashStep, Trashed, Whereabouts, files};
 use crate::{EngineError, Result, Session};
 
 /// From this many originals gone from one folder, the folder is listed once instead of probed per
@@ -91,19 +91,11 @@ impl Drop for TrashLease {
 /// without the last extension) of its photos' files, lower-cased. A sidecar one of them may use
 /// stays, also when that photo's file is not there right now (a disk that is away).
 #[derive(Default)]
-struct Kept {
-    names: HashSet<(String, String)>,
-    stems: HashSet<(String, String)>,
-}
+struct Kept(HashMap<String, SidecarOwners>);
 
 impl Kept {
     fn add_under(&mut self, key: &str, path: &Path) {
-        if let Some(name) = path.file_name() {
-            self.names.insert((key.to_string(), name.to_string_lossy().to_lowercase()));
-        }
-        if let Some(stem) = path.file_stem() {
-            self.stems.insert((key.to_string(), stem.to_string_lossy().to_lowercase()));
-        }
+        self.0.entry(key.to_string()).or_default().add(path);
     }
 
     fn add(&mut self, path: &str) {
@@ -112,10 +104,8 @@ impl Kept {
         }
     }
 
-    /// A photo that stays in folder `key` is named `of` or has the stem `of`.
-    fn holds(&self, key: &str, of: &str) -> bool {
-        let k = (key.to_string(), of.to_string());
-        self.names.contains(&k) || self.stems.contains(&k)
+    fn holds(&self, key: &str, sidecar: &Path) -> bool {
+        self.0.get(key).is_some_and(|owners| owners.holds(sidecar))
     }
 }
 
@@ -497,7 +487,9 @@ impl TrashPlan {
             broke_off: 0,
         };
         for g in &w.gone {
-            *sidecars.per_folder.entry(g.folder.clone()).or_default() += 1;
+            if let Some(folder) = &g.resolved {
+                *sidecars.per_folder.entry(folder.clone()).or_default() += 1;
+            }
         }
         for g in &w.gone {
             let mut found = Vec::new();
@@ -547,25 +539,31 @@ fn place_key(survey: &Survey, p: &Planned) -> String {
 }
 
 /// Whether a photo that stays in the library may use `sidecar`: one in its folder (any letter
-/// case) whose file is named like the sidecar's stem or has it as its stem. Asked at a redo, once
-/// the catalog step is done.
-pub(crate) fn library_holds(s: &Session, sidecar: &Path) -> bool {
-    // (a name that is not text is not one a photo's path has: nothing can be told, so it stays)
-    let (Some(text), Some(of)) = (sidecar.to_str(), sidecar.file_stem().map(|n| n.to_string_lossy().to_lowercase())) else { return true };
-    let Some(key) = photo_folder_index_key(text) else { return true };
-    let mut kept = Kept::default();
-    for id in s.catalog.photos_in_folder_any_case(&key) {
-        if let Some(path) = file_of(s, id) {
-            kept.add_under(&key, Path::new(path));
-        }
+/// case) whose file is named like the sidecar's stem or has it as its stem. Used at redo after
+/// the catalog step, with one owner index per folder.
+pub(crate) fn library_holds(s: &Session) -> impl FnMut(&Path) -> bool + '_ {
+    let mut folders = HashMap::<String, SidecarOwners>::new();
+    move |sidecar| {
+        let Some(key) = sidecar.to_str().and_then(photo_folder_index_key) else { return true };
+        folders
+            .entry(key)
+            .or_insert_with_key(|key| {
+                let mut owners = SidecarOwners::default();
+                for path in s.catalog.photos_in_folder_any_case(key).into_iter().filter_map(|id| file_of(s, id)) {
+                    owners.add(Path::new(path));
+                }
+                owners
+            })
+            .holds(sidecar)
     }
-    kept.holds(&key, &of)
 }
 
 /// An original that went, to the Trash or erased.
 struct Gone {
     path: String,
     folder: PathBuf,
+    /// The folder resolved immediately before the move, if it still matched the survey.
+    resolved: Option<PathBuf>,
     key: String,
     erased: bool,
     /// Its place in [`Worker::groups`].
@@ -674,10 +672,10 @@ impl<'a> Worker<'a> {
 
     /// `p`'s file went (`others`: the other photos named that are the same file, from before it
     /// moved).
-    fn went(&mut self, p: &Planned, now: Whereabouts, others: &[&Planned]) {
+    fn went(&mut self, p: &Planned, now: Whereabouts, others: &[&Planned], resolved: Option<PathBuf>) {
         let erased = now == Whereabouts::Erased;
         let group = self.moved.groups.len();
-        self.gone.push(Gone { path: p.path.clone(), folder: p.folder.clone(), key: p.key.clone(), erased, group });
+        self.gone.push(Gone { path: p.path.clone(), folder: p.folder.clone(), resolved, key: p.key.clone(), erased, group });
         self.moved.groups.push((p.id, Taken { original: Trashed { from: p.file.clone(), now }, aliases: Vec::new(), sidecars: Vec::new() }));
         let aliases = &mut self.moved.groups[group].1.aliases;
         self.done.insert(p.file.clone(), p.id);
@@ -791,10 +789,12 @@ impl<'a> Worker<'a> {
             self.confirmed.remove(&p.folder);
         }
         // otherwise the Trash is tried; for a folder the survey said has none, once, to confirm
+        let surveyed = self.survey.folders.get(&p.folder).and_then(|f| f.canonical.as_ref());
+        let resolved = p.folder.canonicalize().ok().filter(|folder| Some(folder) == surveyed);
         match self.bin.trash(&p.file) {
             Ok(at) => {
                 self.confirmed.insert(p.folder.clone(), (TrashHere::Yes, None));
-                self.went(p, Whereabouts::in_trash(at), &others);
+                self.went(p, Whereabouts::in_trash(at), &others, resolved);
             }
             Err(BinError::NoTrash) => {
                 self.confirmed.insert(p.folder.clone(), (TrashHere::No, disk_of(&p.folder)));
@@ -869,7 +869,7 @@ impl<'a> Worker<'a> {
         }
         match self.bin.erase(&p.file) {
             // (its sidecars stay: only the file that was asked about is erased)
-            Ok(()) => self.went(p, Whereabouts::Erased, others),
+            Ok(()) => self.went(p, Whereabouts::Erased, others, surveyed),
             Err(e) => self.fail(p, format!("{}: can't be erased: {e}", p.path)),
         }
     }
@@ -934,46 +934,26 @@ fn sidecar_names(original: &str) -> Vec<PathBuf> {
 /// find, without asking the disk about each name. An entry whose name is not text never matches. An
 /// entry matches when it is one of the names; one that differs from a name only in letter case
 /// matches only when that name is not listed itself and the disk takes the two for one file.
-fn listed_sidecars(fs: &dyn MoveFs, folder: &Path, original: &str, entries: &[(OsString, bool)]) -> Vec<PathBuf> {
-    /// A name a sidecar may have, and what the listing says about it.
-    struct Name<'e> {
-        name: String,
-        lower: String,
-        listed: bool,
-        is_file: bool,
-        /// Entries that are the name in another letter case.
-        spelled: Vec<&'e str>,
-    }
-    let mut names: Vec<Name<'_>> = sidecar_names(original)
-        .iter()
-        .filter_map(|c| {
-            c.file_name()?.to_str().map(|n| Name { name: n.to_string(), lower: n.to_lowercase(), listed: false, is_file: false, spelled: Vec::new() })
-        })
-        .collect();
-    for (entry, file) in entries {
-        let Some(entry) = entry.to_str() else { continue };
-        let lower = entry.to_lowercase();
-        for n in &mut names {
-            if entry == n.name {
-                n.listed = true;
-                n.is_file = *file;
-            } else if *file && lower == n.lower {
-                n.spelled.push(entry);
-            }
-        }
-    }
+fn listed_sidecars(fs: &dyn MoveFs, folder: &Path, original: &str, entries: &Listing) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = Vec::new();
-    for n in &names {
-        let exact = folder.join(&n.name);
-        let paths: Vec<PathBuf> = if n.listed {
-            if n.is_file { vec![exact] } else { Vec::new() }
-        } else {
-            n.spelled.iter().copied().filter(|s| fs.same_file(&exact, &folder.join(s))).map(|s| folder.join(s)).collect()
-        };
-        for path in paths {
-            // (two names of one file are one sidecar, as for the probes)
-            if !found.iter().any(|o| *o == path || fs.same_file(o, &path)) {
-                found.push(path);
+    let mut add = |path: PathBuf| {
+        if !found.iter().any(|o| *o == path || fs.same_file(o, &path)) {
+            found.push(path);
+        }
+    };
+    for candidate in sidecar_names(original) {
+        let Some(name) = candidate.file_name().and_then(|n| n.to_str()) else { continue };
+        let exact = folder.join(name);
+        match entries.exact.get(name) {
+            Some(true) => add(exact),
+            Some(false) => {}
+            None => {
+                for spelling in entries.folded.get(&name.to_lowercase()).into_iter().flatten().filter(|s| entries.exact.contains_key(*s)) {
+                    let path = folder.join(spelling);
+                    if fs.same_file(&exact, &path) {
+                        add(path);
+                    }
+                }
             }
         }
     }
@@ -985,7 +965,7 @@ struct Sidecars<'a> {
     bin: &'a dyn Bin,
     beside: &'a Kept,
     /// One listing per folder, taken on first need after the originals moved.
-    listings: HashMap<PathBuf, Listing>,
+    listings: HashMap<PathBuf, Option<Listing>>,
     /// Sidecars moved to the Trash: each goes once (a raw and a JPEG may share one).
     taken: HashSet<PathBuf>,
     /// How many originals went from each folder.
@@ -998,8 +978,8 @@ struct Sidecars<'a> {
 }
 
 impl Sidecars<'_> {
-    fn listing(&mut self, folder: &Path) -> Option<&mut Vec<(OsString, bool)>> {
-        self.listings.entry(folder.to_path_buf()).or_insert_with(|| list(folder)).as_mut()
+    fn listing(&mut self, folder: &Path) -> Option<&mut Listing> {
+        self.listings.entry(folder.to_path_buf()).or_insert_with(|| Listing::read(folder)).as_mut()
     }
 
     /// Counts `sidecar` as left behind, unless it or another spelling of it already is.
@@ -1026,9 +1006,10 @@ impl Sidecars<'_> {
 
     /// The sidecars beside `original` that are there now (`.xmp` and `.XMP` are one file on a
     /// disk that ignores case), by their 4 possible names.
-    fn probe(&self, original: &str) -> Vec<PathBuf> {
+    fn probe(&self, folder: &Path, original: &str) -> Vec<PathBuf> {
         let mut seen: Vec<PathBuf> = Vec::new();
-        for path in sidecar_names(original) {
+        for name in sidecar_names(original).iter().filter_map(|p| p.file_name()) {
+            let path = folder.join(name);
             if !self.fs.is_file(&path) || seen.iter().any(|o| self.fs.same_file(o, &path)) {
                 continue;
             }
@@ -1037,32 +1018,48 @@ impl Sidecars<'_> {
         seen
     }
 
+    fn find(&mut self, folder: &Path, original: &str) -> Vec<PathBuf> {
+        let fs = self.fs;
+        let many = self.per_folder.get(folder).is_some_and(|n| *n >= LIST_FOLDER_AT);
+        if !many && !self.listings.contains_key(folder) {
+            let probed = self.probe(folder, original);
+            if probed.is_empty() {
+                return probed;
+            }
+            return self.listing(folder).map_or(probed, |entries| listed_sidecars(fs, folder, original, entries));
+        }
+        match self.listing(folder) {
+            Some(entries) => listed_sidecars(fs, folder, original, entries),
+            // Probe to count sidecars left behind when the listing fails.
+            None => self.probe(folder, original),
+        }
+    }
+
     /// The sidecars of original `g`: those of a file that went to the Trash and are its alone go
     /// there too (into `moved`); the rest are counted as left.
     fn of(&mut self, g: &Gone, moved: &mut Vec<Trashed>) {
-        let fs = self.fs;
-        let many = self.per_folder.get(&g.folder).is_some_and(|n| *n >= LIST_FOLDER_AT);
-        let listed: Option<Vec<PathBuf>> =
-            if many { self.listing(&g.folder).map(|entries| listed_sidecars(fs, &g.folder, &g.path, entries)) } else { None };
-        let found = match listed {
-            Some(found) => found,
-            // few photos went from this folder, or it can't be listed: the 4 names
-            None => self.probe(&g.path),
+        let Some(folder) = g.resolved.as_deref().filter(|folder| g.folder.canonicalize().ok().as_deref() == Some(*folder)) else {
+            self.broke_off += 1;
+            return;
         };
-        for sidecar in found {
+        // Look up and move using the bound folder, even if the catalog path traverses a link.
+        for sidecar in self.find(folder, &g.path) {
+            let Some(name) = sidecar.file_name() else { continue };
             if self.taken.contains(&sidecar) {
                 continue;
             }
-            if g.erased || !self.is_free(g, &sidecar) {
+            if g.erased || !self.is_free(g, folder, &sidecar) {
                 self.leave_behind(sidecar);
                 continue;
             }
             match self.bin.trash(&sidecar) {
                 Ok(at) => {
-                    if let (Some(entries), Some(n)) = (self.listings.get_mut(&g.folder).and_then(Option::as_mut), sidecar.file_name()) {
-                        entries.retain(|(e, _)| e != n);
+                    if let Some(entries) = self.listings.get_mut(folder).and_then(Option::as_mut)
+                        && let Some(name) = name.to_str()
+                    {
+                        entries.exact.remove(name);
                     }
-                    moved.push(Trashed { from: sidecar.clone(), now: Whereabouts::in_trash(at) });
+                    moved.push(Trashed { from: g.folder.join(name), now: Whereabouts::in_trash(at) });
                     self.forget_left(&sidecar);
                     self.taken.insert(sidecar);
                 }
@@ -1072,15 +1069,10 @@ impl Sidecars<'_> {
     }
 
     /// Whether `sidecar` (`S.xmp`) is nobody's but the original's (gone from the folder by now):
-    /// no file in the folder may use it (see [`another_uses`]), and no photo that stays in the
+    /// no entry in the folder may use it, and no photo that stays in the
     /// library is such a file there. When in doubt (a folder that can't be listed): not free.
-    fn is_free(&mut self, g: &Gone, sidecar: &Path) -> bool {
-        let Some(of) = sidecar.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else { return false };
-        if self.beside.holds(&g.key, &of) {
-            return false;
-        }
-        let Some(entries) = self.listing(&g.folder) else { return false };
-        !another_uses(entries, sidecar)
+    fn is_free(&mut self, g: &Gone, folder: &Path, sidecar: &Path) -> bool {
+        !self.beside.holds(&g.key, sidecar) && self.listing(folder).is_some_and(|entries| !entries.owners.holds(sidecar))
     }
 }
 
@@ -1104,7 +1096,7 @@ impl Moved {
     }
 
     fn rollback(&self, groups: Vec<Taken>) -> Ran {
-        let ran = TrashStep::PutBack(groups).run(self.bin.as_ref(), &|_| false);
+        let ran = TrashStep::PutBack(groups).run(self.bin.as_ref(), |_| false);
         self.availability.files_found(&ran.back);
         ran
     }
