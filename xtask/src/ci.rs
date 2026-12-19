@@ -159,11 +159,34 @@ fn package_args(args: &[&str]) -> Result<(std::collections::BTreeSet<String>, Ve
     Ok((packages, values))
 }
 
-fn step_status(result: &Result<(), String>, listed_tests: Option<usize>) -> &'static str {
+fn step_status(result: &Result<(), String>, listed_tests: Option<usize>, runs_doctests: bool) -> &'static str {
     match (result, listed_tests) {
         (Err(_), _) => "fail",
-        (Ok(()), Some(0)) => "nothing to run",
+        (Ok(()), Some(0)) if !runs_doctests => "nothing to run",
         (Ok(()), _) => "ok",
+    }
+}
+
+type Step<'a> = (&'static str, Box<dyn Fn() -> Result<(), String> + 'a>);
+
+fn print_summary(steps: &[Step<'_>], completed: usize, failure: Option<&(&str, String)>, nothing_to_run: bool) {
+    let (done, remaining) = steps.split_at(completed);
+    match failure {
+        Some((name, e)) => {
+            println!("\nCI summary:");
+            for (n, _) in done.iter().filter(|(n, _)| n != name) {
+                println!("  ok    {n}");
+            }
+            println!("  FAIL  {name}: {e}");
+            for (n, _) in remaining {
+                println!("  skip  {n}");
+            }
+        }
+        None if nothing_to_run => println!("\nCI summary: nothing to run"),
+        None => {
+            let names: Vec<_> = done.iter().map(|(n, _)| *n).collect();
+            println!("\nCI summary: all {} steps passed ({})", names.len(), names.join(", "));
+        }
     }
 }
 
@@ -233,6 +256,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     } else {
         None
     };
+    let workspace_extras = plan.is_none() && packages.is_empty() && !none_affected && shard.is_none_or(|s| s.k == 1);
     let report_dir = ci_report::prepare(&root)?;
     let started = std::time::Instant::now();
     let started_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -256,7 +280,6 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         }
     };
 
-    type Step<'a> = (&'static str, Box<dyn Fn() -> Result<(), String> + 'a>);
     // `--quick`: which steps apply (all of them in a full run) and the packages to test
     let wants = |step: &str| match &plan {
         None => true,
@@ -320,7 +343,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                             &ci_report::skip_log(&root, "test"),
                         )?;
                         listed_tests.set(Some(count));
-                        if s.k == 1 && packages.is_empty() { test(doctests(), "test") } else { Ok(()) }
+                        if workspace_extras { test(doctests(), "test") } else { Ok(()) }
                     }
                     None => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
                 },
@@ -380,16 +403,18 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
 
     let mut results = Vec::new();
     let mut failure = None;
+    let mut nothing_to_run = false;
     for (name, f) in &steps {
         eprintln!("\n=== ci: {name} ===");
         let t = std::time::Instant::now();
         let r = f();
-        let status = step_status(&r, listed_tests.get());
-        if let Some(s) = shard.filter(|_| affected && status == "nothing to run") {
+        let status = step_status(&r, listed_tests.get(), workspace_extras);
+        nothing_to_run = status == "nothing to run";
+        if let Some(s) = shard.filter(|_| affected && nothing_to_run) {
             eprintln!("{}", ci_affected::nothing_to_run(s.k, s.n));
         }
         results.push(serde_json::json!({"name": name, "status": status, "seconds": t.elapsed().as_secs_f64()}));
-        if *name == "test" && plan.is_none() && packages.is_empty() && !none_affected && shard.is_none_or(|s| s.k == 1) {
+        if *name == "test" && workspace_extras {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
             translation_gaps();
@@ -409,21 +434,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         };
         *gpu.borrow_mut() = serde_json::json!({"error": why});
     }
-    let done: Vec<&str> = steps.iter().take(results.len()).map(|(n, _)| *n).collect();
-    match &failure {
-        Some((name, e)) => {
-            println!("\nCI summary:");
-            for d in done.iter().filter(|d| *d != name) {
-                println!("  ok    {d}");
-            }
-            println!("  FAIL  {name}: {e}");
-            for (n, _) in steps.iter().skip(results.len()) {
-                println!("  skip  {n}");
-            }
-        }
-        None if listed_tests.get() == Some(0) => println!("\nCI summary: nothing to run"),
-        None => println!("\nCI summary: all {} steps passed ({})", done.len(), done.join(", ")),
-    }
+    print_summary(&steps, results.len(), failure.as_ref(), nothing_to_run);
     for (n, _) in steps.iter().skip(results.len()) {
         results.push(serde_json::json!({"name": n, "status": "not run"}));
     }
@@ -501,10 +512,11 @@ mod tests {
             let selection = select(Some(&modules), Shard { k, n: 3 });
             ["paint::fill", "paint::stroke"].iter().filter(|t| selection.as_ref().is_some_and(|s| s.selects(t))).count()
         };
-        assert_eq!(step_status(&Ok(()), Some(listed(1))), "nothing to run");
-        assert_eq!(step_status(&Ok(()), Some(listed(2))), "ok");
-        assert_eq!(step_status(&Err("doctests failed".into()), Some(0)), "fail");
-        assert_eq!(step_status(&Ok(()), None), "ok");
+        assert_eq!(step_status(&Ok(()), Some(listed(1)), false), "nothing to run");
+        assert_eq!(step_status(&Ok(()), Some(listed(1)), true), "ok");
+        assert_eq!(step_status(&Ok(()), Some(listed(2)), false), "ok");
+        assert_eq!(step_status(&Err("doctests failed".into()), Some(0), true), "fail");
+        assert_eq!(step_status(&Ok(()), None, false), "ok");
     }
 
     #[test]
