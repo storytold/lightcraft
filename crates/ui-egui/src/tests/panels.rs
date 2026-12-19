@@ -2856,6 +2856,22 @@ fn a_long_name_stops_at_the_count_and_shows_in_full_on_hover() {
     assert!(h.step_until(Duration::from_secs(5), tooltip_shown), "the full name appears on hover");
 }
 
+/// With Show tooltips off (`view.tooltips`), resting on a control shows no tooltip; turned on again, it does.
+#[test]
+fn tooltips_turned_off_are_not_shown() {
+    let mut h = folders_app(&[&format!("/pics/{LONG_NAME}/a.jpg"), "/pics/short/b.jpg"]);
+    click(&mut h, "libraryFolderToggle:/pics");
+    let r = h.request("engine.execute", json!({"command": "view.tooltips", "params": {"on": false}}), T);
+    assert_eq!(r["result"]["on"], false, "{r}");
+    let c = widget(&h, &format!("source:libfolder:/pics/{LONG_NAME}")).center();
+    assert_eq!(h.request("ui.move", json!({"x": c.x, "y": c.y}), T)["ok"], true);
+    assert!(!h.step_until(Duration::from_secs(5), tooltip_shown), "no tooltip with them off");
+    let r = h.request("engine.execute", json!({"command": "view.tooltips", "params": {}}), T);
+    assert_eq!(r["result"]["on"], true, "no params turns them back on: {r}");
+    assert_eq!(h.request("ui.move", json!({"x": c.x + 2.0, "y": c.y}), T)["ok"], true);
+    assert!(h.step_until(Duration::from_secs(5), tooltip_shown), "and the tooltip shows again");
+}
+
 /// More room shows more of the name.
 #[test]
 fn widening_the_sidebar_shows_more_of_a_long_name() {

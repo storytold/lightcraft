@@ -34,6 +34,18 @@ pub fn sync(ctx: &Context, reduced: bool) {
     });
 }
 
+/// egui's tooltip delay with tooltips off: longer than any hover lasts, so no tooltip opens.
+const NO_TOOLTIPS_DELAY: f32 = 1.0e9;
+
+/// Show tooltips (Settings ▸ Interface) or not: egui's tooltip delay at its usual length, or so long no tooltip opens.
+/// Run after the theme is applied, which sets the style afresh.
+pub fn sync_tooltips(ctx: &Context, show: bool) {
+    let delay = if show { egui::style::Interaction::default().tooltip_delay } else { NO_TOOLTIPS_DELAY };
+    if ctx.global_style().interaction.tooltip_delay != delay {
+        ctx.all_styles_mut(|s| s.interaction.tooltip_delay = delay);
+    }
+}
+
 /// Whether things that move or turn should stand still.
 pub fn reduced(ctx: &Context) -> bool {
     ctx.data(|d| d.get_temp::<bool>(id())).unwrap_or(false)
