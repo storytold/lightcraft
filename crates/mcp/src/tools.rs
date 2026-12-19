@@ -848,6 +848,19 @@ pub(crate) fn resolve_alias<'a>(name: &'a str, args: &Value) -> Result<(&'a str,
 
 /// Run one tool.
 pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
+    call_tool_with_access(b, name, args, false)
+}
+
+pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Value, allow_trash: bool) -> ToolResult {
+    // All user-specified command IDs, including generated tools and batch steps, go through here.
+    let run_command = |b: &mut dyn Backend, id: &str, params: Value| {
+        if !allow_trash
+            && (matches!(id, "photo.trashFiles" | "dialog.trashFiles") || (id == "library.emptyRecentlyDeleted" && params["files"] == "trash"))
+        {
+            return Err("Removing original files requires starting the MCP server with --allow-trash-files".to_string());
+        }
+        exec(b, id, params)
+    };
     let (name, args) = match resolve_alias(name, args) {
         Ok(r) => r,
         Err(e) => return ToolResult::error(e),
@@ -860,7 +873,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
     let s = |k: &str| args.get(k).and_then(Value::as_str);
     if let Some(rest) = name.strip_prefix(COMMAND_TOOL_PREFIX) {
         // Command ids never contain `_`, so the mapping is reversible.
-        return ToolResult::from(exec(b, &rest.replace('_', "."), args.clone()));
+        return ToolResult::from(run_command(b, &rest.replace('_', "."), args.clone()));
     }
     match name {
         #[cfg(not(target_arch = "wasm32"))]
@@ -885,7 +898,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
             }))
         }
         "command_run" => match s("id") {
-            Some(c) => ToolResult::from(exec(b, c, args.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({})))),
+            Some(c) => ToolResult::from(run_command(b, c, args.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({})))),
             None => ToolResult::error("missing `id`"),
         },
         "command_batch" => {
@@ -901,7 +914,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                     }
                     continue;
                 };
-                match exec(b, id, st.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))) {
+                match run_command(b, id, st.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))) {
                     Ok(r) => {
                         completed += 1;
                         results.push(json!({"ok": true, "result": r}));

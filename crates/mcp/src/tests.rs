@@ -1043,3 +1043,21 @@ fn render_preview_returns_structured_size() {
     assert!(w > 0 && h > 0 && w.max(h) <= 64, "{sc}");
     assert!(r["result"]["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
 }
+
+#[test]
+fn removing_originals_requires_a_server_grant_across_command_routes() {
+    let mut s = server();
+    let trash = json!({"id":"library.emptyRecentlyDeleted", "params":{"files":"trash"}});
+    for (name, args) in [
+        ("command_run", json!({"id":"photo.trashFiles"})),
+        ("run_command", json!({"command":"dialog.trashFiles"})),
+        ("cmd_photo_trashFiles", json!({})),
+        ("command_batch", json!({"steps":[trash]})),
+    ] {
+        let result = rpc(&mut s, 1, "tools/call", json!({"name":name,"arguments":args}));
+        assert!(result["result"]["isError"] == true && result.to_string().contains("--allow-trash-files"), "{result}");
+    }
+    let run = |s: &mut Server, args: Value| rpc(s, 2, "tools/call", json!({"name":"command_run","arguments":args}));
+    assert_eq!(run(&mut s, json!({"id":"library.emptyRecentlyDeleted"}))["result"]["isError"], false);
+    assert_eq!(run(&mut s.with_trash_files(true), trash)["result"]["isError"], false);
+}

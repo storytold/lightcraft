@@ -1,5 +1,12 @@
 # LightCraft MCP server
 
+By default, MCP refuses `photo.trashFiles`, `dialog.trashFiles`, and `library.emptyRecentlyDeleted` with
+`files: "trash"`. Start `lightcraft-cli mcp` with **`--allow-trash-files`** only for clients you trust
+to move originals and their sidecars to the system Trash. The grant also permits permanent erasure
+on disks without a Trash when the command explicitly requests `noTrash: "delete"`.
+Ordinary Empty Recently Deleted still leaves files on disk. This option covers direct command calls,
+including batches and generated tools. A client with desktop input access can still operate the UI.
+
 `lightcraft-cli mcp` exposes LightCraft to AI agents through the
 [Model Context Protocol](https://modelcontextprotocol.io): newline-delimited JSON-RPC 2.0 over
 stdio (protocol revision `2025-06-18`; `2025-03-26` and `2024-11-05` clients are accepted). The
