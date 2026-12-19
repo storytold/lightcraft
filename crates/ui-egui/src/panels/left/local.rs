@@ -985,8 +985,8 @@ impl LocalListings {
     fn publish(self, app: &mut LightcraftApp, ctx: &egui::Context) {
         let notify = ctx.data_mut(|d| {
             let noticed = d.get_temp_mut_or_default::<std::collections::BTreeMap<String, String>>(Self::id().with("noticed"));
-            // A listing that hangs keeps `pending` set, so the toast follows the errors alone: one for each new set.
-            let notify = !self.errors.is_empty() && self.errors != *noticed;
+            // A listing that hangs keeps `pending` set, so the toast follows the errors alone: one for each newly failing folder.
+            let notify = self.errors.keys().any(|path| !noticed.contains_key(path));
             if *noticed != self.errors {
                 noticed.clone_from(&self.errors);
             }
@@ -1263,6 +1263,8 @@ mod tests {
         assert!(app.ui.toast.take().is_some(), "a new set of errors toasts again");
         failed(&["/a", "/b"], false).publish(&mut app, &ctx);
         assert!(app.ui.toast.is_none(), "settling with the same errors does not toast again");
+        failed(&["/a"], false).publish(&mut app, &ctx);
+        assert!(app.ui.toast.is_none(), "a failure clearing does not toast again");
         failed(&[], true).publish(&mut app, &ctx);
         assert!(app.ui.toast.is_none(), "no toast for an empty error set");
         failed(&["/a"], true).publish(&mut app, &ctx);
