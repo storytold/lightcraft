@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Blacks moves raw shadows in even steps (process 25)
+- Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
+  imported camera profile, and the black point moves from the first small step (#1371). ProRAW photos keep their own
+  tone controls. This is rendering process 25: photos you already edited keep their look until you choose Photo ▸
+  Update to Current Process.
+
 ### Automatic sources for spots near a photo's edge
 - A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
   that reached past the photo and left stripes. The automatic source now stays inside the photo where it can

@@ -1235,6 +1235,8 @@ fn plan_preserves_matching_box_size() {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_blacks;
+#[cfg(test)]
 mod tests_geometry;
 #[cfg(test)]
 mod tests_grain;
