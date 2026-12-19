@@ -196,7 +196,7 @@ fn exists(path: &str) -> bool {
 fn wait_for_erase(h: &mut Headless) {
     let Some(Dialog::TrashFiles(TrashAsk::Erase { since, .. })) = h.app.ui.dialog.clone() else { panic!("no Erase question: {:?}", h.app.ui.dialog) };
     let ready = since + crate::panels::trash_files::ERASE_SETTLE_SECONDS + 0.05;
-    assert!(h.step_until(T, |h| h.app.now() >= ready), "the app's clock moves on");
+    assert!(h.step_until(T, |h| h.app.tick_now() >= ready), "the app's clock moves on");
     h.step();
 }
 
@@ -289,6 +289,33 @@ fn a_photo_s_menu_in_the_grid_offers_it_in_the_library_and_in_recently_deleted()
     click(&mut h, "button:dialogOk");
     assert!(!exists(&paths[1]) && !exists(&paths[2]) && !in_library(&h, ids[2]));
     assert_eq!(h.app.session.undo.len(), undo + 1, "one step");
+}
+
+#[test]
+fn moving_all_recently_deleted_files_asks_only_about_library_photos() {
+    let dir = Scratch::new("recently-deleted-local");
+    let (mut h, ids, _) = app(&dir, &["library.jpg"]);
+    run(&mut h, "photo.delete", json!({"ids": ids}));
+
+    let local_path = dir.file("browsed.jpg");
+    let local_id = h.app.session.catalog.alloc_photo_id();
+    let mut local = Photo::new(local_id, Source::File { path: local_path.clone() }, "browsed.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    local.local = true;
+    local.deleted = true;
+    h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(local) }).unwrap();
+
+    let params = json!({"recentlyDeleted": true});
+    run(&mut h, "dialog.trashFiles", params.clone());
+    assert!(matches!(
+        &h.app.ui.dialog,
+        Some(Dialog::TrashFiles(TrashAsk::Trash { ids: asked, emptying: true, .. })) if *asked == ids
+    ));
+    click(&mut h, "button:dialogOk");
+    assert!(!in_library(&h, ids[0]));
+    assert!(in_library(&h, local_id.0) && exists(&local_path));
+
+    assert!(h.app.run("dialog.trashFiles", params).is_err());
+    assert!(h.app.ui.dialog.is_none() && h.app.trash_run.is_none());
 }
 
 #[test]

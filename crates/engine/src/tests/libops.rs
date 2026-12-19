@@ -5,12 +5,28 @@ use serde_json::json;
 
 use crate::Session;
 
+#[test]
+fn date_histogram_follows_the_view_even_when_it_is_not_sorted_by_date() {
+    let mut s = Session::with_demo();
+    s.execute("library.sort", &json!({"key":"fileName"})).unwrap();
+    let all = s.execute("library.dateHistogram", &json!({"by":"month"})).unwrap();
+    let counts = all["counts"].as_object().unwrap();
+    assert!(counts.len() > 1);
+    let (month, count) = counts.iter().next().unwrap();
+    s.execute("library.filter", &json!({"date":month})).unwrap();
+    let days = s.execute("library.dateHistogram", &json!({"by":"day"})).unwrap();
+    let days = days["counts"].as_object().unwrap();
+    assert!(days.keys().all(|d| d.starts_with(month)));
+    assert_eq!(days.values().map(|n| n.as_u64().unwrap()).sum::<u64>(), count.as_u64().unwrap());
+    assert!(s.execute("library.dateHistogram", &json!({"by":"auto"})).is_err());
+}
+
 /// Date headers follow the grid order and the sort's grouping.
 #[test]
 fn date_groups_follow_sort_and_grouping() {
     let mut s = Session::with_demo();
     let vis = s.visible_cloned();
-    let g = s.execute("library.groups", &json!({})).unwrap();
+    let g = s.execute("library.groups", &json!({"by": "day"})).unwrap();
     let groups = g.as_array().unwrap();
     assert!(groups.len() > 3, "{g}");
     let total: u64 = groups.iter().map(|x| x["count"].as_u64().unwrap()).sum();
@@ -22,6 +38,12 @@ fn date_groups_follow_sort_and_grouping() {
         next += x["count"].as_u64().unwrap();
         assert!(x["label"].as_str().unwrap().contains(", "), "{x}");
     }
+    // the default (Auto) is days with the sparse neighbours of a month folded: fewer headers, the same photos
+    let auto = s.execute("library.groups", &json!({})).unwrap();
+    assert_eq!(s.execute("library.groups", &json!({"by": "auto"})).unwrap(), auto);
+    let auto = auto.as_array().unwrap();
+    assert!(auto.len() < groups.len(), "{auto:?}");
+    assert_eq!(auto.iter().map(|x| x["count"].as_u64().unwrap()).sum::<u64>(), total);
     let months = s.execute("library.groups", &json!({"by": "month"})).unwrap();
     assert!(months.as_array().unwrap().len() < groups.len());
     assert_eq!(months[0]["key"].as_str().unwrap().len(), 7);
@@ -31,6 +53,50 @@ fn date_groups_follow_sort_and_grouping() {
     assert_eq!(s.execute("library.groups", &json!({})).unwrap(), json!([]), "no date headers when sorting by name");
     assert_eq!(s.sort.group, lightcraft_catalog::GroupBy::Year);
     assert!(s.execute("library.sort", &json!({"group": "week"})).is_err());
+}
+
+/// Date headers go by the source's own date, as the grid's do: import date in Recently Added, none in Recently Deleted (#5926).
+#[test]
+fn date_groups_follow_the_source() {
+    let mut s = Session::with_demo();
+    s.execute("library.source", &json!({"kind": "recentlyAdded"})).unwrap();
+    let vis = s.visible_cloned();
+    assert!(!vis.is_empty());
+    let by_import = |s: &mut Session| {
+        let g = s.execute("library.groups", &json!({"by": "day"})).unwrap();
+        let groups = g.as_array().unwrap().clone();
+        assert!(!groups.is_empty(), "{g}");
+        let mut total = 0;
+        for x in &groups {
+            let (start, count) = (x["start"].as_u64().unwrap() as usize, x["count"].as_u64().unwrap() as usize);
+            total += count;
+            for id in &vis[start..start + count] {
+                let p = s.catalog.photo(*id).unwrap();
+                assert_eq!(x["key"].as_str().unwrap(), &p.imported[..10], "{x}");
+            }
+        }
+        assert_eq!(total, vis.len());
+        g
+    };
+    // a photo captured on another day than it was imported, so the fixture tells the two apart
+    assert!(vis.iter().any(|id| {
+        let p = s.catalog.photo(*id).unwrap();
+        p.captured.as_deref().and_then(|c| c.get(..10)) != p.imported.get(..10)
+    }));
+    let by_capture_sort = by_import(&mut s);
+    // the sort does not change what Recently Added lists by
+    s.execute("library.sort", &json!({"key": "fileName"})).unwrap();
+    assert_eq!(by_import(&mut s), by_capture_sort);
+
+    // Recently Deleted has no headings
+    s.execute("library.sort", &json!({"key": "captureDate"})).unwrap();
+    s.execute("library.source", &json!({"kind": "all"})).unwrap();
+    let id = s.visible_cloned()[0];
+    s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "recentlyDeleted"})).unwrap();
+    assert!(!s.visible_cloned().is_empty());
+    assert_eq!(s.execute("library.groups", &json!({})).unwrap(), json!([]));
+    assert_eq!(s.execute("library.groups", &json!({"by": "day"})).unwrap(), json!([]));
 }
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -437,10 +503,14 @@ fn tracklog_auto_tag() {
     assert_eq!(r["skipped"], json!({"noTime": 0, "outside": 1, "hasGps": 1}));
     assert_eq!((r["points"].as_u64(), r["start"].as_str()), (Some(3), Some("2026-05-01T10:00:00Z")));
     assert_eq!(ids.iter().map(|i| gps(&s, *i)).collect::<Vec<_>>(), before);
+    assert!(!s.gps_edited.contains(&PhotoId(ids[0])), "a dry run marks nothing as LightCraft's");
     // tag: one undo step
     let undo_depth = s.undo.len();
     s.execute("photo.autoTagTracklog", &json!({"path": path, "ids": ids, "offset": 2})).unwrap();
     assert_eq!(s.undo.len(), undo_depth + 1);
+    // the tagged photos' positions are LightCraft's (sidecar GPS follows them, as photo.setGps's)
+    assert!(s.gps_edited.contains(&PhotoId(ids[0])) && s.gps_edited.contains(&PhotoId(ids[1])));
+    assert!(!s.gps_edited.contains(&PhotoId(ids[2])), "not tagged: not marked");
     assert_eq!(gps(&s, ids[0]), Some((46.0005, 7.001)), "interpolated half-way between the first two points");
     assert_eq!(gps(&s, ids[1]), Some((46.001, 7.002)));
     assert_eq!(gps(&s, ids[2]), None);
@@ -465,6 +535,93 @@ fn tracklog_auto_tag() {
     assert!(s.execute("photo.autoTagTracklog", &json!({"gpx": "<gpx><trk><trkseg/></trk></gpx>", "ids": [ids[0]]})).is_err());
     assert!(s.execute("photo.autoTagTracklog", &json!({"gpx": GPX, "ids": [ids[0]], "offset": "noon"})).is_err());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tracklog_auto_tag_decodes_character_references_and_undoes_once() {
+    use lightcraft_catalog::Op;
+
+    const PLAIN: &str = r#"<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>
+      <trkpt lat="45" lon="7"><time>2026-01-01T00:00:30Z</time></trkpt>
+      <trkpt lat="47" lon="9"><time>2026-01-01T00:01:30Z</time></trkpt>
+    </trkseg></trk></gpx>"#;
+    const ENCODED: &str = r#"<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>
+      <trkpt lat="4&#53;" lon="7"><time>2026-01-01T00:00:&#51;0Z</time></trkpt>
+      <trkpt lat="4&#55;" lon="9"><time>2026-01-01T00:01:30Z</time></trkpt>
+    </trkseg></trk></gpx>"#;
+
+    let mut s = Session::with_demo();
+    let Some(id) = s.visible_cloned().first().copied() else {
+        panic!("the demo library has a photo");
+    };
+    s.commit("test capture time", Op::SetCaptured { id, captured: Some("2026-01-01T00:01:00".into()) }).unwrap();
+    let original_gps = s.catalog.photo(id).unwrap().meta.gps;
+    let params = |gpx: &str, dry_run| json!({"gpx": gpx, "ids": [id.0], "dryRun": dry_run});
+
+    let plain = s.execute("photo.autoTagTracklog", &params(PLAIN, true)).unwrap();
+    let encoded = s.execute("photo.autoTagTracklog", &params(ENCODED, true)).unwrap();
+    assert_eq!(plain, encoded);
+    assert_eq!(encoded["photos"][0]["gps"], json!([46.0, 8.0]));
+    assert_eq!(s.catalog.photo(id).unwrap().meta.gps, original_gps, "dry run leaves GPS unchanged");
+
+    let undo_depth = s.undo.len();
+    s.execute("photo.autoTagTracklog", &params(ENCODED, false)).unwrap();
+    assert_eq!(s.undo.len(), undo_depth + 1);
+    assert_eq!(s.catalog.photo(id).unwrap().meta.gps, Some((46.0, 8.0)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().meta.gps, original_gps);
+}
+
+#[test]
+fn tracklog_auto_tag_rejects_malformed_capture_time_without_history_changes() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned().first().map(|id| id.0).unwrap();
+    s.execute("library.select", &json!({"ids": [id]})).unwrap();
+    s.execute("photo.setCaptureTime", &json!({"time": "2026-01-01T00:00:00", "each": true})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id], "gps": null, "title": "before"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id], "title": "after"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.undo.is_empty() && !s.redo.is_empty(), "test starts with undo and redo history");
+
+    let gpx = r#"<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>
+        <trkpt lat="45" lon="7"><time>2026-01-01T</time></trkpt>
+        <trkpt lat="46" lon="8"><time>2026-01-01T01:00:00Z</time></trkpt>
+    </trkseg></trk></gpx>"#;
+    let photo = s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap();
+    assert_eq!(photo.meta.gps, None);
+    assert_eq!(photo.meta.title.as_str(), "before");
+
+    let before_catalog = s.catalog.to_snapshot();
+    let before_revision = s.catalog.revision;
+    let before_selection = s.selection.clone();
+    let before_commits = s.commits();
+    let before_history = |entries: &[crate::UndoEntry]| entries.iter().map(|entry| (entry.label.clone(), entry.op.clone())).collect::<Vec<_>>();
+    let before_undo = before_history(&s.undo);
+    let before_redo = before_history(&s.redo);
+
+    for dry_run in [true, false] {
+        let result = s.execute("photo.autoTagTracklog", &json!({"gpx": gpx, "ids": [id], "maxGap": 0, "dryRun": dry_run})).unwrap();
+        assert_eq!(result["tagged"], 0, "{result}");
+        assert_eq!(s.catalog.to_snapshot(), before_catalog);
+        assert_eq!(s.catalog.revision, before_revision);
+        assert_eq!(s.selection, before_selection);
+        assert_eq!(s.commits(), before_commits);
+        assert_eq!(before_history(&s.undo), before_undo);
+        assert_eq!(before_history(&s.redo), before_redo);
+    }
+
+    let valid_midnight = r#"<gpx version="1.1" creator="test" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>
+        <trkpt lat="45" lon="7"><time>2026-01-01T00:00:00Z</time></trkpt>
+    </trkseg></trk></gpx>"#;
+    let undo_depth = s.undo.len();
+    let commits = s.commits();
+    let result = s.execute("photo.autoTagTracklog", &json!({"gpx": valid_midnight, "ids": [id], "maxGap": 0})).unwrap();
+    assert_eq!(result["tagged"], 1, "{result}");
+    assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.gps, Some((45.0, 7.0)));
+    assert_eq!(s.undo.len(), undo_depth + 1);
+    assert_eq!(s.commits(), commits + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.gps, None);
 }
 
 // ---- random sort: Given the library, When the user picks Random, Then the grid is a stable shuffle
@@ -561,6 +718,34 @@ fn capture_time_raw_metadata_session(raw: Option<&str>) -> Session {
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     s.selection = crate::Selection::single(id);
     s
+}
+
+#[test]
+fn capture_time_repairs_a_single_impossible_date() {
+    let raw = "2026-02-30T12:00:00";
+    let replacement = "2026-02-28T12:00:00";
+    for mut params in [json!({}), json!({"ids":[1]})] {
+        let mut s = capture_time_raw_metadata_session(Some(raw));
+        if params.get("ids").is_some() {
+            s.selection = Default::default();
+        }
+        params["time"] = json!(replacement);
+        let result = s.execute("photo.setCaptureTime", &params).unwrap();
+        assert_eq!(result["captured"], json!([replacement]));
+        assert_eq!(result["unreadable"], 0);
+        assert_eq!(captured(&s, 1).as_deref(), Some(replacement));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(captured(&s, 1).as_deref(), Some(raw));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(captured(&s, 1).as_deref(), Some(replacement));
+    }
+}
+
+#[test]
+fn capture_time_keeps_the_fraction_and_zone_of_a_readable_single_photo() {
+    let mut s = capture_time_raw_metadata_session(Some("2026-02-28T12:00:00.25+02:00"));
+    s.execute("photo.setCaptureTime", &json!({"time":"2026-03-01T10:15:00"})).unwrap();
+    assert_eq!(captured(&s, 1).as_deref(), Some("2026-03-01T10:15:00.25+02:00"));
 }
 
 #[test]

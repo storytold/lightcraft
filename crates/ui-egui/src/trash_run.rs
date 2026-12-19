@@ -175,7 +175,7 @@ pub fn ask_erase_later(app: &mut LightcraftApp) {
     // (a run since may have taken some of them out)
     ids.retain(|id| app.session.catalog.photo(PhotoId(*id)).is_some());
     if library == app.session.library_generation() && !ids.is_empty() {
-        let since = app.now();
+        let since = app.tick_now();
         app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Erase { ids, since, library }));
     }
 }
@@ -220,7 +220,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         received(app, ctx, msg);
         return;
     }
-    let now = app.now();
+    let now = app.tick_now();
     let up = erase_question_up(app);
     let free = app.ui.dialog.is_none();
     let Some(run) = app.trash_run.as_mut() else { return };
@@ -286,7 +286,7 @@ fn received(app: &mut LightcraftApp, ctx: &egui::Context, msg: Msg) {
             }
             let erasing = run.erase.is_some();
             match app.session.execute_fn(COMMAND, |s| work.finish(s, COMMAND)) {
-                Ok(r) => crate::panels::trash_files::report(app, &r, &run.asked, run.library, erasing),
+                Ok(r) => crate::panels::trash_files::report(app, ctx, &r, &run.asked, run.library, erasing),
                 Err(e) => app.toast_for(ctx, e.to_string(), 12.0),
             }
         }

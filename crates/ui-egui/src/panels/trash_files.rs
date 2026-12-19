@@ -32,7 +32,7 @@ pub(crate) fn armed(app: &LightcraftApp, ctx: &egui::Context, ask: &TrashAsk) ->
     match ask {
         TrashAsk::Trash { since: None, .. } => true,
         TrashAsk::Trash { since: Some(since), .. } | TrashAsk::Erase { since, .. } => {
-            let left = since + ERASE_SETTLE_SECONDS - app.now();
+            let left = since + ERASE_SETTLE_SECONDS - app.tick_now();
             if left > 0.0 {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
             }
@@ -58,7 +58,7 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     let emptying = p.get("recentlyDeleted").and_then(Value::as_bool).unwrap_or(false);
     let cat = &app.session.catalog;
     let ids: Vec<u64> = if emptying {
-        cat.photos().filter(|p| p.deleted).map(|p| p.id.0).collect()
+        cat.photos().filter(|p| p.deleted && !p.local).map(|p| p.id.0).collect()
     } else {
         app.session.targets(p).map_err(|e| e.to_string())?.into_iter().filter(|id| cat.photo(*id).is_some_and(|p| !p.local)).map(|id| id.0).collect()
     };
@@ -70,7 +70,7 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         return Err(why);
     }
     // (in place of another question: a second click meant for that one must not answer this)
-    let since = p.get("settle").and_then(Value::as_bool).unwrap_or(false).then(|| app.now());
+    let since = p.get("settle").and_then(Value::as_bool).unwrap_or(false).then(|| app.tick_now());
     let library = app.session.library_generation();
     app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Trash { ids, emptying, since, library }));
     Ok(Value::Null)
@@ -165,7 +165,7 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
 /// Say what a run did (`photo.trashFiles`'s answer `r`). Photos found to be on a disk without a
 /// Trash only as their files were tried get the Erase question now, unless they were `asked`
 /// about before anything moved or this run was `erasing`.
-pub(crate) fn report(app: &mut LightcraftApp, r: &Value, asked: &[u64], library: u64, erasing: bool) {
+pub(crate) fn report(app: &mut LightcraftApp, ctx: &egui::Context, r: &Value, asked: &[u64], library: u64, erasing: bool) {
     let n = |key: &str| r[key].as_u64().unwrap_or(0);
     let mut said = Vec::new();
     if n("removed") > 0 {
@@ -209,7 +209,7 @@ pub(crate) fn report(app: &mut LightcraftApp, r: &Value, asked: &[u64], library:
     }
     let plain = failed.is_empty() && n("stopped") == 0 && n("missing") == 0 && n("sidecarsLeft") == 0 && n("shared") == 0;
     if !said.is_empty() {
-        app.say(said.join(" · "), if plain { 4.0 } else { 12.0 });
+        app.toast_for(ctx, said.join(" · "), if plain { 4.0 } else { 12.0 });
     }
     // a disk without a Trash found only as its files were tried: asked about separately, and
     // nothing of it was touched. (Another dialog is up: the question waits until it closes.
