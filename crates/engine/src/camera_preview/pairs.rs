@@ -664,7 +664,8 @@ pub(super) fn fit_partial_on(
     // as for a known colour model: enough signal for the tone, but no monochrome reference
     let (pairs, bright) = collect_pairs(sensor, reference, 0.005, edge_limit, false)?;
     let (extra, chroma_holdouts) = if bright_tone { bright_tone_pairs(&bright, highlights.jpeg_space) } else { (Vec::new(), Vec::new()) };
-    if bright_tone && extra.is_empty() {
+    // every third bright pair is held out of tone training, so three leave two that train it
+    if bright_tone && extra.len() < 3 {
         return None;
     }
     let related = rank_correlation(&pairs);
