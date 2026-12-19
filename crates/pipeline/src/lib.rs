@@ -28,6 +28,7 @@
 pub mod auto;
 pub mod blemish;
 mod bridge;
+pub mod color_table;
 pub mod colorops;
 pub mod crystal;
 pub mod cull;
@@ -1232,6 +1233,8 @@ fn plan_preserves_matching_box_size() {
     assert_eq!((p.w, p.h), (192, 160));
 }
 
+#[cfg(test)]
+mod color_table_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

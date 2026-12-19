@@ -151,7 +151,7 @@ pub fn report(look: &Value, r: &Resolved, luts: &[LutProfile]) -> Option<String>
     let name = look.get("name").and_then(Value::as_str).unwrap_or_default();
     match r {
         Resolved::Imported(id) => {
-            let note = luts.iter().find(|p| &p.id == id).and_then(LutProfile::missing_table).and_then(|t| t.note())?;
+            let note = luts.iter().find(|p| &p.id == id).and_then(LutProfile::table_note)?;
             Some(format!("Profile “{name}” ({note})"))
         }
         Resolved::BuiltIn(_) => None,
@@ -208,16 +208,26 @@ mod tests {
         // no profile with that UUID: by name and group as before
         let look = json!({"name": "mb1 profile", "group": "Pack A", "uuid": "ffff", "amount": 100.0});
         assert_eq!(resolve(&look, &luts), Resolved::Imported("lut:a".into()));
-        // a profile without an Amount applies fully; one missing its colour table says so
+        // a profile without an Amount applies fully; one whose colour table can't be used says so
         let mut fixed = look_profile("lut:c", "Fixed", "Pack C", "cc");
         if let Some(l) = fixed.look.as_mut() {
             l.supports_amount = false;
             l.color_table = crate::cmd::lut_profiles::ColorTable::NotSupported;
+            l.table_error = "its colour space (9) is one LightCraft doesn't know".into();
         }
         let mut s = json!({"profile": {"look": {"name": "Fixed", "uuid": "cc", "amount": 40.0}}});
         let (r, _) = apply(&mut s, std::slice::from_ref(&fixed)).unwrap();
         assert_eq!(s["profile"]["amount"], json!(100.0));
-        assert_eq!(report(&s["profile"]["look"], &r, &[fixed]).as_deref(), Some("Profile “Fixed” (its colour table isn't supported yet)"));
+        assert_eq!(
+            report(&s["profile"]["look"], &r, std::slice::from_ref(&fixed)).as_deref(),
+            Some("Profile “Fixed” (its colour table can't be used: its colour space (9) is one LightCraft doesn't know)")
+        );
+        // one whose colour table is read and applied has nothing to say
+        if let Some(l) = fixed.look.as_mut() {
+            l.color_table = crate::cmd::lut_profiles::ColorTable::Supported;
+            l.table_error.clear();
+        }
+        assert_eq!(report(&s["profile"]["look"], &r, &[fixed]), None);
         assert_eq!(report(&s["profile"]["look"], &Resolved::Imported("lut:a".into()), &luts), None, "a .cube profile has nothing to say");
     }
 

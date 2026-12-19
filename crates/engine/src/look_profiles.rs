@@ -8,9 +8,11 @@
 //! that name it find it ([`crate::profile_refs`]).
 //!
 //! Its settings apply at the profile's Amount like the built-in profiles' looks
-//! ([`lightcraft_pipeline::profiles::Look`]). The colour table's encoding isn't read: such a profile
-//! is kept with its settings and marked as missing its table, and the import says so. The library
-//! keeps a copy of the file, so the table is there once it can be read.
+//! ([`lightcraft_pipeline::profiles::Look`]), and its colour table is decoded
+//! ([`lightcraft_pipeline::color_table::decode`]) and applied where a `.cube` LUT profile's table
+//! is. A table that can't be used (damaged, or of a kind not known) leaves the profile with its
+//! settings, marked with the reason, and the import says so. The library keeps a copy of the file
+//! and reads the table from it again when it opens.
 //!
 //! Written from the files' observable structure (ISO 16684-1 XMP); no third-party code was used.
 
@@ -23,7 +25,7 @@ use crate::cmd::lut_profiles::{ColorTable, LookInfo, LutProfile};
 use crate::crs::Props;
 
 /// Most bytes of one profile XMP file (their colour tables make them a few hundred KB).
-const MAX_XMP_BYTES: u64 = 64 << 20;
+pub(crate) const MAX_XMP_BYTES: u64 = 64 << 20;
 
 /// A profile read from an XMP file, not yet added.
 #[derive(Clone, Debug)]
@@ -35,6 +37,8 @@ pub struct LookFile {
     pub info: LookInfo,
     /// The file's text: the library's copy.
     pub text: String,
+    /// Its colour table, decoded (`None`: it has none, or none that can be used: see `info`).
+    pub table: Option<lightcraft_pipeline::color_table::ColorTable>,
     /// What of the file's settings the profile can't apply (names for the import's report).
     pub unmapped: Vec<String>,
 }
@@ -89,18 +93,22 @@ pub fn from_props(props: &Props, values: &crate::crs_masks::Values, stem: &str, 
     unmapped.retain(|u| !LOOK_FIELDS.contains(&u.as_str()) && !u.starts_with("Table_"));
     unmapped.sort();
     unmapped.dedup();
-    let color_table = match first(props, "crs:RGBTable") {
-        None => ColorTable::None,
-        Some(id) if first(props, &format!("crs:Table_{id}")).is_some() => ColorTable::NotSupported,
-        Some(_) => ColorTable::Missing,
+    let (color_table, table_error, table) = match first(props, "crs:RGBTable") {
+        None => (ColorTable::None, String::new(), None),
+        Some(id) => match first(props, &format!("crs:Table_{id}")).map(lightcraft_pipeline::color_table::decode) {
+            Some(Ok(t)) => (ColorTable::Supported, String::new(), Some(t)),
+            Some(Err(e)) => (ColorTable::NotSupported, e, None),
+            None => (ColorTable::Missing, String::new(), None),
+        },
     };
     let supports_amount = first(props, "crs:SupportsAmount").is_none_or(|v| !v.eq_ignore_ascii_case("false"));
     let uuid = first(props, "crs:UUID").and_then(xml_text).map(|u| u.to_ascii_lowercase()).unwrap_or_default();
     // the profile's own flags: the camera it is made for, and whether it is made for SDR only
     let camera_model = first(props, "crs:CameraModelRestriction").unwrap_or_default().to_string();
     let sdr_only = first(props, "crs:SupportsHighDynamicRange").is_some_and(|v| v.eq_ignore_ascii_case("false"));
-    let info = LookInfo { uuid, supports_amount, settings, color_table, camera_model, sdr_only };
-    Ok(LookFile { file: stem.to_string(), name, group, info, text: text.to_string(), unmapped })
+    let curve_assumed = table.as_ref().is_some_and(lightcraft_pipeline::color_table::ColorTable::curve_assumed);
+    let info = LookInfo { uuid, supports_amount, settings, color_table, table_error, curve_assumed, camera_model, sdr_only };
+    Ok(LookFile { file: stem.to_string(), name, group, info, text: text.to_string(), table, unmapped })
 }
 
 /// `s` without the characters XML 1.0 can't hold (control characters other than tab, line feed and carriage return;
@@ -295,18 +303,7 @@ fn row(p: &LutProfile, existing: bool, updated: bool, unmapped: &[String]) -> Va
     if existing && updated {
         r["updated"] = json!(true);
     }
-    let mut notes = Vec::new();
-    if let Some(t) = p.missing_table() {
-        r["colorTable"] = json!(t);
-        notes.extend(t.note().map(str::to_string));
-    }
-    if let Some(m) = p.camera_model() {
-        r["cameraModel"] = json!(m);
-        notes.push(format!("made for the {m} only: offered for its photos alone"));
-    }
-    if !notes.is_empty() {
-        r["note"] = json!(notes.join("; "));
-    }
+    p.report_fields(&mut r);
     if !unmapped.is_empty() {
         r["unmapped"] = json!(unmapped);
     }
@@ -631,19 +628,19 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                 }
             }
         }
-        // what the profile is (its name, group, settings and flags) changed, or what it renders with
+        // what the profile is (its name, group, settings and flags) changed, or what it renders with (its colour table
+        // too, which its flags don't show): worked out the same way in a dry run, without publishing anything
         let described = before.as_ref().is_some_and(|b| (&b.name, &b.group, &b.look) != (&p.name, &p.group, &p.look));
+        let renders_otherwise = s.media.imported_profiles.fingerprint(&p.id) != p.registration(None, l.table.clone()).fingerprint();
         if dry {
-            out.rows.push(row(&p, existing, described, &l.unmapped));
+            out.rows.push(row(&p, existing, described || renders_otherwise, &l.unmapped));
             if !provisional_ids.insert(p.id.clone()) {
                 out.provisional.retain(|q| q.id != p.id);
             }
             out.provisional.push(p);
             continue;
         }
-        let rendered = s.media.imported_profiles.fingerprint(&p.id);
-        p.publish(&mut s.media.imported_profiles, None);
-        let renders_otherwise = rendered != s.media.imported_profiles.fingerprint(&p.id);
+        p.publish(&mut s.media.imported_profiles, None, l.table);
         out.rows.push(row(&p, existing, described || renders_otherwise, &l.unmapped));
         changed = true;
         match target.and_then(|i| s.lut_profiles.get_mut(i)) {
@@ -676,7 +673,7 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
 mod tests {
     fn file(f: &str, name: &str, uuid: &str) -> super::LookFile {
         let info = crate::cmd::lut_profiles::LookInfo { uuid: uuid.into(), supports_amount: true, ..Default::default() };
-        super::LookFile { file: f.into(), name: name.into(), group: "G".into(), info, text: String::new(), unmapped: Vec::new() }
+        super::LookFile { file: f.into(), name: name.into(), group: "G".into(), info, text: String::new(), table: None, unmapped: Vec::new() }
     }
 
     /// A group of files that isn't imported (its versions replace two profiles of the library, and none has its UUID)
