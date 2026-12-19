@@ -204,10 +204,11 @@
 ### Memory follows a container's limit
 - On Linux, LightCraft now sizes its caches from the memory limit of the container, Flatpak, systemd scope or CI
   runner it runs in, when that is less than the computer's memory (issue #3072). It used to size them for the whole
-  computer, so it could use more than the limit allows and be stopped. Merges and exports also check against the
-  limit whether they fit in memory.
+  computer, so it could use more than the limit allows and be stopped. Panorama merges, and exports enlarged past a
+  photo's own size, also check against the limit whether they fit in memory.
 - The automatic size in Settings ▸ Performance ▸ Memory for caches is a quarter of that memory, at most 1.5 GB, and
-  it no longer has a 256 MB minimum. On Linux and macOS, a computer or container with less than 1 GB of memory now
+  it no longer has a 256 MB minimum. On Windows it is always 1.5 GB, as before. On Linux and macOS, a computer or
+  container with less than 1 GB of memory now
   gets a smaller cache than before: 128 MB with 512 MB of memory, where it used to get 256 MB. Choose a size there
   to set one yourself.
 
