@@ -98,10 +98,12 @@ fn the_info_panel_library_menu_marks_no_stock_while_the_selection_differs() {
     assert_eq!((film(101), film(102)), ("Portra 400".to_string(), "Portra 400".to_string()));
 }
 
-/// With film pickers added, the bar's controls still end inside it at the widths the one-row layout is used.
+/// The bar's buttons end inside it with the film pickers shown, also in the narrowest window that takes the one-row layout.
 #[test]
 fn film_pickers_leave_the_save_clear_and_presets_buttons_inside_the_bar() {
-    for width in [1300.0, 1500.0, 1600.0, 1700.0, 1800.0, 1900.0, 2000.0, 2200.0] {
+    let bar_width = |h: &crate::headless::Headless| h.app.widgets.iter().find(|(name, _)| name == "filterbar").map(|(_, r)| r.width());
+    let beside = 1900.0 - bar_width(&fixture(1900.0)).expect("the bar");
+    for width in [1300.0, 1500.0, 1600.0, 1700.0, 1800.0, 1900.0, 2000.0, 2200.0, super::WIDE + beside + 1.0] {
         let mut h = fixture(width);
         for (field, value) in [("filmStock", "Portra 400"), ("filmCamera", "Nikon F3"), ("filmLens", "Nikkor 50mm f/1.4")] {
             ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [102], field: value}}));
