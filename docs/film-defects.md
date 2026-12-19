@@ -64,7 +64,9 @@ runs it in place.
   quadrilateral, not the same rectangle of the unrotated photo. A photo without a crop searches the
   whole scan.
 - A stroke that crosses the edge of the area is cut there: only its points inside the area become
-  spots (a run of one point is a dot), so nothing is healed outside the area.
+  spots (a run of one point is a dot), and one that crosses an area narrower than the gap between its
+  points leaves a dot there. The area limits the centers of the spots: a spot near the edge heals past
+  it by up to its radius.
 - `add: false` only reports. A run that adds spots is refused with an error while a develop interaction
   (a slider drag) is open on the photo, because its spots would be a preview with no undo step of their
   own; run it again after the interaction.
