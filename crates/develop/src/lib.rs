@@ -741,6 +741,23 @@ mod tests {
         assert_eq!(next, 2);
     }
 
+    #[test]
+    fn crop_refit_turns_the_targets_original_lock() {
+        let (from, to) = ((6000.0, 4000.0), (4000.0, 3000.0));
+        let turned = Crop {
+            aspect: Some(Crop::original_aspect(from.1, from.0)),
+            geometry: lightcraft_geom::crop_fit_angle(from.0, from.1, 0.0, Some(from.1 / from.0)),
+            ..Crop::default()
+        };
+        let fitted = turned.refit(from, to);
+        assert_eq!(fitted.aspect, Some(Crop::original_aspect(to.1, to.0)));
+        let rect = fitted.geometry.rect_px(to.0, to.1);
+        assert!((rect.aspect() - to.1 / to.0).abs() < 1e-9, "{rect:?}");
+        let c = fitted.geometry.rect.center();
+        let src = turned.geometry.rect.center();
+        assert!((c.x - src.x).abs() < 1e-9 && (c.y - src.y).abs() < 1e-9);
+    }
+
     /// Issue #3056 (review): a refitted crop keeps an explicit aspect lock, also on the whole photo,
     /// and an "Original" lock follows the new photo's shape; the lock stays true to the crop.
     #[test]

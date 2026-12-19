@@ -33,6 +33,8 @@ pub enum RefitShape {
     Locked,
     /// Locked to the image's own shape ("Original"): the crop takes the new image's aspect ratio.
     Photo,
+    /// "Original" with the axes swapped: turn the new image's aspect ratio too.
+    TurnedPhoto,
 }
 
 impl CropGeometry {
@@ -190,7 +192,7 @@ impl CropGeometry {
     /// its angle, its size relative to the largest crop of its aspect, and its centre (in normalized
     /// coordinates) as far as the turned image allows (a crop that would stick out is moved in, so a
     /// straightened crop off the centre can move), and takes the shape `shape` gives it: its own pixel
-    /// aspect ratio, or the new image's. Sizes that are not finite and positive, and a crop of no
+    /// aspect ratio, or the new image's in either orientation. Invalid sizes or a crop of no
     /// size, keep the crop as it is.
     pub fn refit(&self, (fw, fh): (f64, f64), (tw, th): (f64, f64), shape: RefitShape) -> CropGeometry {
         if ![fw, fh, tw, th].iter().all(|v| v.is_finite() && *v > 0.0) || ((fw / fh) - (tw / th)).abs() <= 1e-6 * (tw / th) {
@@ -208,7 +210,11 @@ impl CropGeometry {
         };
         let largest = crop_fit_angle(fw, fh, self.angle, Some(aspect)).rect_px(fw, fh);
         let k = Some(r.width() / largest.width()).filter(|k| k.is_finite() && *k > 0.0).map_or(1.0, |k| k.min(1.0));
-        let new_aspect = if shape == RefitShape::Photo { tw / th } else { aspect };
+        let new_aspect = match shape {
+            RefitShape::Photo => tw / th,
+            RefitShape::TurnedPhoto => th / tw,
+            RefitShape::Locked | RefitShape::Free => aspect,
+        };
         let t = crop_fit_angle(tw, th, self.angle, Some(new_aspect)).rect_px(tw, th);
         let c = self.rect.center();
         let rect = Rect::from_center(Point::new(c.x * tw, c.y * th), t.width() * k, t.height() * k).scale(1.0 / tw, 1.0 / th);

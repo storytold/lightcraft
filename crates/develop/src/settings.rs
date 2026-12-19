@@ -1401,16 +1401,20 @@ impl Crop {
     /// This crop, made on a photo `from` (w, h, as oriented) in size, for a photo of size `to`
     /// (pasting or syncing it, [`CropGeometry::refit`]): a locked aspect ratio is kept, also by a
     /// crop of the whole photo, and an "Original" lock takes the new photo's shape (and becomes its
-    /// Original lock); unlocked, the whole photo stays the whole photo and any other crop keeps its
-    /// aspect ratio.
+    /// Original lock, turned if the source lock was turned). Without a lock the whole photo stays
+    /// whole and any other crop keeps its aspect ratio.
     pub fn refit(&self, from: (f64, f64), to: (f64, f64)) -> Crop {
         let valid = |(w, h): (f64, f64)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0;
-        let shape = match self.aspect {
-            None => RefitShape::Free,
-            Some(a) if valid(from) && a == Self::original_aspect(from.0, from.1) => RefitShape::Photo,
-            Some(_) => RefitShape::Locked,
+        let (shape, aspect) = match self.aspect {
+            None => (RefitShape::Free, None),
+            Some(a) if valid(from) && valid(to) && a == Self::original_aspect(from.0, from.1) => {
+                (RefitShape::Photo, Some(Self::original_aspect(to.0, to.1)))
+            }
+            Some(a) if valid(from) && valid(to) && a == Self::original_aspect(from.1, from.0) => {
+                (RefitShape::TurnedPhoto, Some(Self::original_aspect(to.1, to.0)))
+            }
+            Some(_) => (RefitShape::Locked, self.aspect),
         };
-        let aspect = if shape == RefitShape::Photo && valid(to) { Some(Self::original_aspect(to.0, to.1)) } else { self.aspect };
         Crop { geometry: self.geometry.refit(from, to, shape), aspect, ..*self }
     }
 }
