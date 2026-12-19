@@ -51,6 +51,11 @@ pub const CONTROLS_SECS: f64 = 2.5;
 pub(crate) fn begin_full_screen_preview(app: &mut LightcraftApp) {
     let was_fullscreen = app.effective_window_fullscreen();
     app.fullscreen_preview_entered_window = !was_fullscreen;
+    app.fullscreen_preview_check_host = was_fullscreen
+        && app.window_is_fullscreen
+        && app.ui.window_fullscreen.is_none()
+        && app.window_fullscreen_request_outstanding.is_none()
+        && app.window_fullscreen_transition.is_none();
     if !was_fullscreen {
         app.ui.window_fullscreen = Some(true);
     }
@@ -116,6 +121,7 @@ pub fn end(app: &mut LightcraftApp) {
     app.ui.slideshow = None;
     app.ui.fullscreen = false;
     app.renderer.release_slides(&[]);
+    app.fullscreen_preview_check_host = false;
     if std::mem::take(&mut app.fullscreen_preview_entered_window) {
         if app.ui.window_fullscreen == Some(true)
             && !app.window_is_fullscreen
