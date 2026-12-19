@@ -253,8 +253,8 @@ fn gradients_are_placed_by_keyboard() {
     // Return on the + menu's Linear Gradient row places a component at once, and puts down a gradient picked before
     exec(&mut h, "tool.linear", json!({"draw": true}));
     h.step();
-    let mid = h.app.session.active_mask.expect("a selected mask");
-    let r = h.request("ui.clickWidget", json!({"id": format!("button:maskPlus:{mid}")}), T);
+    assert!(h.app.session.active_mask.is_some(), "a selected mask");
+    let r = h.request("ui.clickWidget", json!({"id": "button:maskAddComp"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();

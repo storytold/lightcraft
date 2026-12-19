@@ -129,7 +129,6 @@ pub struct Tokens {
     pub strip_w: f32,
     pub slider_row_h: f32,
     pub section_h: f32,
-    pub film_h: f32,
 }
 
 /// An interface theme. Each belongs to the dark or the light family.
@@ -232,7 +231,6 @@ impl Default for Tokens {
             strip_w: 48.0,
             slider_row_h: 45.0,
             section_h: 57.0,
-            film_h: 142.0,
         }
     }
 }
@@ -344,6 +342,17 @@ impl Tokens {
     }
     pub fn semibold(&self, size: f32) -> FontId {
         FontId::new(size, FontFamily::Name(FONT_SEMIBOLD.into()))
+    }
+    /// The font of a type role. Text with a job takes its role here; `font` and `semibold` stay
+    /// for panels not yet moved and for drawn surfaces that compute a size.
+    pub fn role(ui: &egui::Ui, role: craft::theme::TypeRole) -> FontId {
+        let style = craft::ui::runtime::env::Env::of(ui).tokens.typography.get(role);
+        let family = match style.font {
+            craft::theme::FontSlot::Ui => FontFamily::Proportional,
+            craft::theme::FontSlot::Mono => FontFamily::Monospace,
+            craft::theme::FontSlot::UiSemibold | craft::theme::FontSlot::UiCondensed => FontFamily::Name(FONT_SEMIBOLD.into()),
+        };
+        FontId::new(style.size, family)
     }
 }
 

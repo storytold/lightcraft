@@ -197,12 +197,26 @@ struct Arranged {
     suggestions: std::collections::HashMap<(u64, usize), (String, f32)>,
 }
 
-/// `faces.unnamed {limit?: 600}`: the faces nobody has named, to be named a group at a time. With recognition running,
-/// faces that look alike are next to each other, and a face the named faces recognise carries the name they suggest.
+/// `faces.unnamed {limit?: 600, scope?: "view"}`: the faces nobody has named, to be named a group at a time. With
+/// recognition running, faces that look alike are next to each other, and a face the named faces recognise carries the
+/// name they suggest. `scope: "view"` keeps to the photos the view shows, as the People view does
+/// ([`Session::people_filter`]: under All Photos, Missing Photos and Recently Deleted, the library by the filter bar).
 fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "faces.unnamed";
     let limit = p.get("limit").and_then(Value::as_u64).map_or(600, |n| usize::try_from(n).unwrap_or(600)).clamp(1, MAX_UNNAMED);
+    let shown: Option<std::collections::HashSet<lightcraft_catalog::PhotoId>> = match p.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(v) if v.as_str() == Some("view") => {
+            let f = s.people_filter();
+            // "in the last…" rules count back from the session clock, as the view's do
+            lightcraft_catalog::rules::set_now(Some((s.clock)()));
+            // the default filter lets the whole library through, as no scope does
+            (f != lightcraft_catalog::Filter::default()).then(|| s.catalog.query(&f, &lightcraft_catalog::Sort::default()).into_iter().collect())
+        }
+        Some(v) => return Err(bad(C, format!("unknown scope {v}: leave it out for the whole library, or \"view\""))),
+    };
     let mut all: Vec<(u64, usize, lightcraft_geom::Rect)> = Vec::new();
-    for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
+    for ph in s.catalog.photos().filter(|ph| ph.in_library() && shown.as_ref().is_none_or(|v| v.contains(&ph.id))) {
         for (index, r) in ph.meta.regions.iter().enumerate() {
             if r.kind == lightcraft_meta::RegionKind::Face && r.name.is_none() {
                 all.push((ph.id.0, index, r.rect));
@@ -349,6 +363,8 @@ mod imp {
         };
         let cache = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(format!("face-embeddings-{id}.bin")));
         s.faces.index.reset(&tag, dim, cache);
+        // an error from saving the previous model's index says nothing about this one
+        s.faces.last_save_error = None;
         s.faces.queue.clear();
         s.faces.queue_stamp = None;
         s.faces.in_flight.clear();
@@ -511,8 +527,13 @@ mod imp {
             let (e, f) = embed_photo(s, *id, &embedder)?;
             (embedded, failed, done) = (embedded + e, failed + f, done + 1);
         }
-        if let Err(e) = s.faces.index.save() {
-            log::warn!("could not save the face embeddings: {e}");
+        match s.faces.index.save() {
+            Ok(()) => s.faces.last_save_error = None,
+            Err(e) => {
+                let msg = e.to_string();
+                log::warn!("could not save the face embeddings: {msg}");
+                s.faces.last_save_error = Some(msg);
+            }
         }
         Ok(json!({
             "model": s.faces.index.tag,
@@ -522,6 +543,7 @@ mod imp {
             "pendingPhotos": todo.len().saturating_sub(done),
             "indexedFaces": s.faces.index.len(),
             "ms": started.elapsed().as_secs_f64() * 1000.0,
+            "saveError": s.faces.save_error(),
         }))
     }
 
@@ -663,23 +685,28 @@ mod imp {
         let enabled = s.face_models_dir.clone().is_some_and(|d| enabled_cached(s, &d));
         if !enabled {
             track(s, 0);
-            return Ok(json!({"active": false}));
+            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
         }
         if s.faces.retry_at.is_some_and(|t| Instant::now() < t) {
             track(s, 0);
-            return Ok(json!({"active": false}));
+            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
         }
         let Ok(embedder) = current_with(s, C, false) else {
             // the chosen model is gone or broken: look again in a few seconds, not every frame
             s.faces.retry_at = Some(Instant::now() + Duration::from_secs(3));
             track(s, 0);
-            return Ok(json!({"active": false}));
+            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
         };
         s.faces.retry_at = None;
         let (embedded, _) = collect(s);
         if (s.faces.index.has_unsaved() || s.faces.scanned.has_unsaved()) && s.faces.saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
-            if let Err(e) = s.faces.index.save() {
-                log::warn!("could not save the face embeddings: {e}");
+            match s.faces.index.save() {
+                Ok(()) => s.faces.last_save_error = None,
+                Err(e) => {
+                    let msg = e.to_string();
+                    log::warn!("could not save the face embeddings: {msg}");
+                    s.faces.last_save_error = Some(msg);
+                }
             }
             if let Err(e) = s.faces.scanned.save() {
                 log::warn!("could not save the list of searched photos: {e}");
@@ -724,6 +751,7 @@ mod imp {
             "searchedPhotos": s.faces.scanned.len(),
             "workers": target,
             "embedded": embedded,
+            "saveError": s.faces.save_error(),
         }))
     }
 
@@ -1208,7 +1236,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces",
             [],
             None,
-            "{budgetMs?: 200, ids?: [photo ids to do first]} → {embedded, photosDone, pendingPhotos, indexedFaces, ms} — embed the faces in the library with the chosen recognition model, as many photos as fit in the time (at least one); call again until `pendingPhotos` is 0. `budgetMs: 0` only reports",
+            "{budgetMs?: 200, ids?: [photo ids to do first]} → {embedded, photosDone, pendingPhotos, indexedFaces, ms, saveError} — embed the faces in the library with the chosen recognition model, as many photos as fit in the time (at least one); call again until `pendingPhotos` is 0. `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null). `budgetMs: 0` only reports",
             super::always,
             imp::index
         ),
@@ -1226,7 +1254,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces in the Background",
             [],
             None,
-            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive until face recognition is on in Settings with a model chosen",
+            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, saveError} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive (only `active` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
             super::always,
             imp::pump
         ),
@@ -1244,7 +1272,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unnamed Faces",
             [],
             None,
-            "{limit?: 600} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready} — the faces nobody has named; with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. `view` is the box to show the face by. Name them with `faces.nameFaces`",
+            "{limit?: 600, scope?: \"view\"} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready} — the faces nobody has named, in the library or, with `scope: \"view\"`, in the photos the view shows (its source and filter bar, the person filter aside: what the People view lists; under All Photos, Missing Photos and Recently Deleted the library, by the filter bar); with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. `view` is the box to show the face by. Name them with `faces.nameFaces`",
             super::always,
             unnamed
         ),
