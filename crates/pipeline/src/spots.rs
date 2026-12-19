@@ -259,12 +259,13 @@ impl SourceProxy {
 
     /// [`SourceProxy::pick`] for a new or refreshed source. A stroke of several points gets the offset
     /// that keeps the stroke's box (what it writes, clipped to the photo) inside the photo, keeps the
-    /// shifted stroke two radii off the stroke itself and matches best along the stroke; when every
-    /// ring around the first point overlaps the stroke, rings sized to the stroke are tried. When
-    /// none fits, and for a single point, the best source from the first point that takes the box
-    /// inside the photo; when none does, as near an edge, the candidate that overruns the photo
-    /// least, then scores best on the surroundings both of it and the target have inside.
-    /// Every candidate must fit the spot's read window at full output size.
+    /// shifted stroke two radii off the stroke itself at proxy and native size and matches best along
+    /// the stroke. When the nearby rings overlap the stroke, rings sized to the stroke are tried if
+    /// the target fits the native window. When none fits, and for a single point, pick the best
+    /// source from the first point that takes the box inside the photo. When none does, as near an
+    /// edge, pick the candidate with the smallest overrun, then the best score in the photo.
+    /// Candidates must fit the native read window when the target alone fits. An oversized target
+    /// still gets a nearby source the user can drag.
     fn pick_for_stroke(&self, spot: &Spot, avoid: Option<Point>, settings: &DevelopSettings, info: &crate::SourceInfo) -> Option<Point> {
         let img = &self.img;
         let s = self.setup(spot, avoid);
@@ -298,13 +299,15 @@ impl SourceProxy {
         }
         let to_full = full_frame.norm_to_out(fw, fh);
         let target = box_of(&full).map(|v| v as f64);
+        let target_fits = full.bw <= MAX_SPOT_SPAN && full.bh <= MAX_SPOT_SPAN;
         let method = HealMethod::of(settings);
         let full_offset = |d| pixel_offset(to_full, s.offset(first, d));
         let fits = |d: &(f32, f32)| {
             let src = shifted_read_box(target, full_offset(*d), method);
             src.iter().all(|v| v.is_finite())
-                && target[2].max(src[2]).min(fw as f64) - target[0].min(src[0]).max(0.0) <= MAX_SPOT_SPAN as f64
-                && target[3].max(src[3]).min(fh as f64) - target[1].min(src[1]).max(0.0) <= MAX_SPOT_SPAN as f64
+                && (!target_fits
+                    || (target[2].max(src[2]).min(fw as f64) - target[0].min(src[0]).max(0.0) <= MAX_SPOT_SPAN as f64
+                        && target[3].max(src[3]).min(fh as f64) - target[1].min(src[1]).max(0.0) <= MAX_SPOT_SPAN as f64))
         };
         // how far the box moved by `d` passes a side of the photo
         let overrun = |d: &(f32, f32)| {
@@ -315,13 +318,19 @@ impl SourceProxy {
         let eligible = |d: &(f32, f32)| s.far(d) && fits(d);
         let inside = |d: &(f32, f32)| eligible(d) && overrun(d) == 0.0;
         if pts.len() > 1 {
-            let native_pts: Vec<_> = full.pts.iter().map(|&(x, y)| Point::new(f64::from(x), f64::from(y))).collect();
-            let path = collision_groups(&native_pts);
-            let clear = |d: &(f32, f32)| inside(d) && !overlaps_itself(&path, read_offset(full_offset(*d), method), f64::from(full.r));
+            let native_pts = collision_path(full.pts.iter().map(|&(x, y)| Point::new(f64::from(x), f64::from(y))));
+            let proxy_pts = collision_path(pts.iter().map(|p| Point::new(f64::from(p.x as f32), f64::from(p.y as f32))));
+            let native_path = collision_groups(&native_pts);
+            let proxy_path = collision_groups(&proxy_pts);
+            let clear = |d: &(f32, f32)| {
+                inside(d)
+                    && !overlaps_itself(&proxy_path, read_offset(pixel_offset(s.to_out, s.offset(first, *d)), method), r)
+                    && !overlaps_itself(&native_path, read_offset(full_offset(*d), method), f64::from(full.r))
+            };
             if let Some(d) = best_along_stroke(img, s.r, &pts, candidates(s.r), &clear) {
                 return Some(s.offset(first, d));
             }
-            if let Some(d) = best_along_stroke(img, s.r, &pts, far_candidates(s.r, &pts), &clear) {
+            if target_fits && let Some(d) = best_along_stroke(img, s.r, &pts, far_candidates(s.r, &pts), &clear) {
                 return Some(s.offset(first, d));
             }
         }
@@ -353,6 +362,23 @@ const MAX_SEGMENT_PAIRS: usize = MAX_PATH_GROUPS * MAX_PATH_GROUPS;
 struct PathGroup<'a> {
     bounds: Rect,
     points: &'a [Point],
+}
+
+/// Merge consecutive collinear segments heading the same way. Keep turns and reversals so the
+/// collision check sees the same path, including its extrema.
+fn collision_path(pts: impl Iterator<Item = Point>) -> Vec<Point> {
+    let mut path: Vec<Point> = Vec::new();
+    for p in pts {
+        if let [.., a, b] = path.as_mut_slice() {
+            let (ab, bp) = (*b - *a, p - *b);
+            if ab.cross(bp) == 0.0 && ab.dot(bp) >= 0.0 {
+                *b = p;
+                continue;
+            }
+        }
+        path.push(p);
+    }
+    path
 }
 
 /// Keep both ends of every segment in a group so that nearby bounds can be checked against the
@@ -1433,6 +1459,24 @@ mod tests {
     }
 
     #[test]
+    fn an_oversized_remove_stroke_keeps_a_nearby_source_handle() {
+        let img = Rgb32f::from_fn(512, 512, |_, _| [0.0; 3]);
+        let n = 3 * MAX_SPOT_SPAN;
+        let info = crate::SourceInfo { native_size: Some((n, n)), ..Default::default() };
+        // The loop is wider than the native window and a clear source would need a far ring.
+        let points = [(128.0, 206.0), (312.0, 206.0), (312.0, 306.0), (128.0, 306.0), (128.0, 206.0)].map(|(x, y)| Point::new(x / 512.0, y / 512.0));
+        let mut spot = Spot { points: points.to_vec(), size: 2.0 / 512.0, mode: SpotMode::Remove, ..Default::default() };
+        let mut d = DevelopSettings::default();
+        let frame = Frame::new(n, n, &d, true);
+        let off = pick_source(&img, &info, &d, &spot, None).expect("the oversized stroke keeps its source handle");
+        assert!(off.x.hypot(off.y) <= 4.21 * spot.size, "the source stays on a nearby ring: {off:?}");
+        spot.source_offset = Some(off);
+        d.spots = vec![spot];
+        let win = crate::PixelWindow { x: n / 4, y: n * 206 / 512, w: 1, h: 1 };
+        assert!(window_for_reads_checked(&d, &frame, n, n, frame.px_per_long(n), win).is_none());
+    }
+
+    #[test]
     fn a_stroke_source_at_the_native_span_limit_leaves_room_for_bilinear_reads() {
         let img = Rgb32f::from_fn(512, 512, |_, _| [0.0; 3]);
         let n = 3 * MAX_SPOT_SPAN;
@@ -1473,29 +1517,38 @@ mod tests {
             .collect();
         let spot = Spot { points, size: 1.0 / 512.0, ..Default::default() };
         let d = DevelopSettings { process: Process::V14.version(), ..Default::default() };
-        let off = pick_source(&img, &crate::SourceInfo::default(), &d, &spot, None).expect("a clear source fits");
-        // The first candidate clears the line at 2.4 px horizontally and overlaps it at 2 px.
-        let (dx, dy) = ((off.x * 512.0).round(), (off.y * 512.0).round());
-        let clearance = (slope * dx - dy).abs() / slope.hypot(1.0);
-        assert!(clearance >= 2.0, "the rounded source shift ({dx}, {dy}) clears the stroke by {clearance} px");
+        for native_size in [None, Some((1024, 1024))] {
+            let info = crate::SourceInfo { native_size, ..Default::default() };
+            let off = pick_source(&img, &info, &d, &spot, None).expect("a clear source fits");
+            // The first candidate rounds to 5 px at native size and 2 px in the proxy. It only
+            // clears the line at native size.
+            for size in std::iter::once(512.0).chain(native_size.map(|(w, _)| w as f64)) {
+                let radius = size * spot.size;
+                let (dx, dy) = ((off.x * size).round(), (off.y * size).round());
+                let clearance = (slope * dx - dy).abs() / slope.hypot(1.0);
+                assert!(clearance >= 2.0 * radius, "at {size} px, the rounded source shift ({dx}, {dy}) clears the stroke by {clearance} px");
+            }
+        }
     }
 
     #[test]
     fn a_source_picked_for_a_grouped_diagonal_stays_off_the_stroke() {
         let img = Rgb32f::from_fn(512, 512, |_, _| [0.0; 3]);
-        let points = (0..258)
-            .map(|i| {
-                let p = (20.0 + 470.0 * f64::from(i) / 257.0) / 512.0;
-                Point::new(p, p)
-            })
-            .collect();
-        let spot = Spot { points, size: 1.0 / 512.0, ..Default::default() };
         let d = DevelopSettings { process: Process::V13.version(), ..Default::default() };
-        let off = pick_source(&img, &crate::SourceInfo::default(), &d, &spot, None).expect("a clear source fits");
-        // The far rings cannot fit, and the nearby source paths can clear the diagonal even
-        // when their group bounds overlap.
-        let clearance = (off.x - off.y).abs() * 512.0 / std::f64::consts::SQRT_2;
-        assert!(clearance >= 2.0, "source {off:?} clears the stroke by {clearance} px");
+        for (count, size) in [(258, 1.0 / 512.0), (5001, 0.001)] {
+            let points = (0..count)
+                .map(|i| {
+                    let p = (20.0 + 470.0 * f64::from(i) / f64::from(count - 1)) / 512.0;
+                    Point::new(p, p)
+                })
+                .collect();
+            let spot = Spot { points, size, ..Default::default() };
+            let off = pick_source(&img, &crate::SourceInfo::default(), &d, &spot, None).expect("a clear source fits");
+            // The far rings cannot fit. The collision budget must leave room to check nearby
+            // sources even when the input has thousands of points along the same line.
+            let clearance = (off.x - off.y).abs() * 512.0 / std::f64::consts::SQRT_2;
+            assert!(clearance >= 2.0, "source {off:?} for {count} points clears the stroke by {clearance} px");
+        }
     }
 
     #[test]
