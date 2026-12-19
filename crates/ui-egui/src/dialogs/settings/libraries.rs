@@ -43,7 +43,7 @@ pub fn open_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
                     None => return Ok(Value::Null),
                 },
                 crate::pick::Picked::Later => return Ok(Value::Null),
-                crate::pick::Picked::Unavailable => return Err("no folder dialog on this platform".into()),
+                crate::pick::Picked::Unavailable | crate::pick::Picked::Failed(_) => return Err("no folder dialog on this platform".into()),
             }
         }
     };
@@ -80,7 +80,7 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.session.close_library().map_err(|e| e.to_string())?;
     let opened = app.session.open_library(&dir, false).map(|_| ()).map_err(|e| format!("{path}: {e}"));
     app.lightroom_last = None;
-    app.lightroom_result = None;
+    app.lightroom_results.clear();
     if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
         app.ui.dialog = None;
     }
@@ -104,8 +104,20 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     app.ui.mask_overlay_hidden.clear();
     app.ui.mask_hover = None;
     app.ui.mask_hover_prev = None;
+    // copies opened in an external editor, and the read failures reported for them, are the library's too
+    app.ui.external_edits.clear();
+    app.ui.external_failed.clear();
     // a keyword picked in the Keyword List belongs to the library being left
     app.ui.keyword_list_selected = None;
+    // a pin's Create Album… draft holds photo IDs of the library being left
+    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::NewAlbum { ids: Some(_), .. })) {
+        app.ui.dialog = None;
+    }
+    // the Map view's saved-location and pin state, and Show Map approvals, are for the library being
+    // left (ids are per library)
+    app.ui.map.library_changed();
+    // photos carried while the library changed: let go, their ids would land on the new library's photos
+    app.ui.dragging_photos = None;
     if app.ui.view == crate::state::ViewMode::Reference {
         app.ui.view = crate::state::ViewMode::PhotoGrid;
     }
@@ -114,6 +126,11 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
         remember_library(&mut app.ui.settings.recent_libraries, &prev);
     }
     remember_library(&mut app.ui.settings.recent_libraries, &path);
+    // this open is newer than one a menu or the Open Library dialog left waiting for its message
+    // (#2718): that one must not replace it a frame later (a failed open above leaves it waiting)
+    if !app.opening_library.as_ref().is_some_and(|p| p.opened) {
+        app.opening_library = None;
+    }
     Ok(json!({"path": path, "name": library_name(&dir), "photos": app.session.catalog.len()}))
 }
 
@@ -168,7 +185,7 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
                     None => return Ok(Value::Null),
                 },
                 crate::pick::Picked::Later => return Ok(Value::Null),
-                crate::pick::Picked::Unavailable => return Err("no folder dialog on this platform".into()),
+                crate::pick::Picked::Unavailable | crate::pick::Picked::Failed(_) => return Err("no folder dialog on this platform".into()),
             }
         }
     };
@@ -178,17 +195,30 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
         None if picked => free_name(&location, lightcraft_engine::library::DEFAULT_NAME),
         None => location,
     };
-    if lightcraft_engine::library::is_library(&dir) {
+    check_library_folder(&dir)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: can't create the library folder: {e}", dir.display()))?;
+    switch_library(app, &dir.to_string_lossy())
+}
+
+/// What `app.newLibrary {path: location, name}` would refuse, checked without making anything: for
+/// a caller that has other work to do before it makes the library.
+pub(crate) fn check_new_library(app: &LightcraftApp, location: &std::path::Path, name: &str) -> Result<(), String> {
+    can_switch_library(app)?;
+    check_library_folder(&location.join(valid_library_name(name)?))
+}
+
+/// A new library's folder must not hold a library already, nor anything else.
+fn check_library_folder(dir: &std::path::Path) -> Result<(), String> {
+    if lightcraft_engine::library::is_library(dir) {
         return Err(format!("{}: there is a library here already; open it with File → Open Library…", dir.display()));
     }
     if dir.is_file() {
         return Err(format!("{}: is a file; a library is a folder", dir.display()));
     }
-    if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
+    if std::fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{}: the folder isn't empty; choose an empty folder or a new name", dir.display()));
     }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: can't create the library folder: {e}", dir.display()))?;
-    switch_library(app, &dir.to_string_lossy())
+    Ok(())
 }
 
 /// Characters a folder name can't hold on Windows (and `/`, which no system allows).

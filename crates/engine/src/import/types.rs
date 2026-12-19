@@ -194,8 +194,13 @@ pub struct FileFacts {
     /// The file's own orientation, when it states one ([`crate::media::ProbeInfo::orientation`]): it turns what its
     /// sidecar's regions were drawn on, the photo as stored, upright (#2674).
     pub orientation: Option<lightcraft_geom::Orientation>,
+    /// The part of `orientation` the photo is shown by ([`crate::media::ProbeInfo::stated_orientation`]): regions read
+    /// as drawn on the photo as stored turn by this alone.
+    pub stated_orientation: Option<lightcraft_geom::Orientation>,
     /// Its XMP sidecar (or a raw's embedded XMP), which a file import merges into the record.
     pub sidecar: Option<crate::sidecar::SidecarData>,
+    /// An Apple ProRAW carrying its local tone map ([`crate::media::ProbeInfo::proraw_local_tone`]).
+    pub proraw_local_tone: bool,
 }
 
 /// Files an import's folder walk left out ([`super::Expansion::unreadable`], [`super::Expansion::unsupported`]).
@@ -239,6 +244,30 @@ pub struct ImportReport {
     /// Per-photo diagnostics from foreign XMP develop settings that could not be fully carried over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ImportWarning>,
+    /// Imported photos whose settings convert a negative and that have no measurement of the scan, and why (Convert
+    /// Negative then uses the film preset's levels).
+    #[serde(rename = "notMeasured", skip_serializing_if = "Vec::is_empty")]
+    pub not_measured: Vec<NotMeasured>,
+    /// Photos that kept their own profile because the import's preset (or default preset, or sidecar) names one made
+    /// for another camera, as commands report `keptOwnProfile`.
+    #[serde(rename = "keptOwnProfile", skip_serializing_if = "is_zero")]
+    pub kept_own_profile: usize,
+    /// Which photos those are (ids; [`Self::kept_own_profile`] counts them): a catalogue import goes on from what its
+    /// file step gave each new photo, so a photo that kept its own profile there and isn't given another by the
+    /// catalogue is still reported.
+    #[serde(skip)]
+    pub kept_own_profile_photos: std::collections::BTreeSet<u64>,
+}
+
+/// A photo imported with Convert Negative on and no measurement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NotMeasured {
+    pub id: u64,
+    pub reason: String,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A structured diagnostic from foreign XMP develop settings.
@@ -251,6 +280,9 @@ pub enum ImportWarningCode {
     UprightGeometry,
     /// One or more other XMP develop fields have no LightCraft mapping.
     UnmappedXmp,
+    /// Non-rendering XMP bookkeeping (a digest of state LightCraft does not reuse) was skipped:
+    /// unlike an adjustment it cannot make the photo differ from Lightroom (#3050).
+    SkippedXmpMetadata,
 }
 
 /// The saved Lightroom Upright mode associated with a foreign geometry transform.

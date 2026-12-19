@@ -1,3 +1,4 @@
+use super::registry::{ADOBE_CRS_FIELDS, MAPPED_CRS_FIELDS, METADATA_SKIPPED_CRS_FIELDS, REPORTED_CRS_FIELDS};
 use super::*;
 use lightcraft_develop::{DevelopSettings, Upright, VignetteStyle, WbMode, apply_partial};
 
@@ -32,6 +33,341 @@ const SIDECAR: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
 
 fn props(x: &str) -> Props {
     lightcraft_meta::parse_xmp(x).unwrap().properties
+}
+
+// The registry and its field decisions live in `super::registry`, beside `NON_ADJUSTMENT`;
+// the tests below check that classification against the mapping and the docs.
+
+/// Fields the report deliberately leaves out at any value (`to_partial_report`'s `quiet`):
+/// panel switches and names that change nothing by themselves. The value-conditional fields
+/// report away from their default and live in the reported list with a note.
+fn quietly_ignored(f: &str) -> bool {
+    f.starts_with("Enable")
+        || f.starts_with("ToneCurveName")
+        || matches!(f, "AutoBrightness" | "AutoContrast" | "AutoExposure" | "AutoShadows" | "AutoTone" | "AutoGrayscaleMix")
+}
+
+/// Every Adobe field must have a decision: read, skipped as metadata, ignored as packet
+/// bookkeeping, quietly skipped, or reported with a reason. A field in none of them falls
+/// through the import (#4435).
+#[test]
+fn every_adobe_crs_field_gets_a_decision() {
+    let unclassified: Vec<&str> = ADOBE_CRS_FIELDS
+        .iter()
+        .copied()
+        .filter(|f| {
+            !MAPPED_CRS_FIELDS.contains(f)
+                && !METADATA_SKIPPED_CRS_FIELDS.contains(f)
+                && !REPORTED_CRS_FIELDS.contains(f)
+                && !NON_ADJUSTMENT.contains(&format!("crs:{f}").as_str())
+                && !quietly_ignored(f)
+        })
+        .collect();
+    assert!(
+        unclassified.is_empty(),
+        "no import decision yet: map it, ignore it as bookkeeping, or report it ({}) {unclassified:?}",
+        unclassified.len()
+    );
+}
+
+/// The reported list is not just intent: every field of it reaches the import's report, since
+/// the mapping reads none of them (#4435).
+#[test]
+fn every_reported_crs_field_reaches_the_report() {
+    for &f in REPORTED_CRS_FIELDS {
+        let x = format!(
+            r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:{f}="1"/>"#
+        );
+        let (_, report) = to_partial_report(&props(&x), None, Target::Any, 1.5);
+        assert!(report.iter().any(|r| r == f), "{f} should reach the report, got {report:?}");
+    }
+}
+
+/// One field, one content decision (applied, skipped as metadata, or reported - never two of
+/// them), every listed name a real registry field, and a reported field never bookkeeping (#4435).
+#[test]
+fn the_classification_lists_are_consistent() {
+    let decisions = |f: &str| {
+        [MAPPED_CRS_FIELDS.contains(&f), METADATA_SKIPPED_CRS_FIELDS.contains(&f), REPORTED_CRS_FIELDS.contains(&f)]
+            .into_iter()
+            .filter(|present| *present)
+            .count()
+    };
+    for &f in ADOBE_CRS_FIELDS {
+        assert!(decisions(f) <= 1, "{f} carries more than one content decision");
+    }
+    for f in MAPPED_CRS_FIELDS.iter().chain(METADATA_SKIPPED_CRS_FIELDS).chain(REPORTED_CRS_FIELDS) {
+        assert!(ADOBE_CRS_FIELDS.contains(f), "{f} is not in the Adobe registry");
+        if REPORTED_CRS_FIELDS.contains(f) {
+            assert!(!NON_ADJUSTMENT.contains(&format!("crs:{f}").as_str()), "{f} is reported but listed as bookkeeping");
+        }
+    }
+    for k in NON_ADJUSTMENT {
+        assert!(ADOBE_CRS_FIELDS.contains(&k.trim_start_matches("crs:")), "{k} is not in the Adobe registry");
+    }
+}
+
+/// The conditional fields report only away from their default: at it, `quiet` keeps them out of
+/// the report; anywhere else they are real gaps (#4435).
+#[test]
+fn conditional_fields_report_away_from_their_default() {
+    let at = |name: &str, value: &str| {
+        let x = format!(
+            r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:{name}="{value}"/>"#
+        );
+        to_partial_report(&props(&x), None, Target::Any, 1.5).1
+    };
+    // the lens-profile strength trio at 100 % is the profile's own bookkeeping (Lightroom
+    // writes DistortionScale at 100 on every sidecar of a real set); any other strength is a
+    // correction LightCraft does not carry over
+    for scale in ["LensProfileDistortionScale", "LensProfileVignettingScale", "LensProfileChromaticAberrationScale"] {
+        assert!(at(scale, "100").is_empty(), "{scale} at its default is quiet");
+        assert_eq!(at(scale, "60"), [scale], "{scale} away from its default is reported");
+    }
+    // an empty Point Colors set is the profile's own bookkeeping; a used slot is a real gap
+    assert!(at("PointColors", "-1.000000, -1.000000, -1.000000, -1.000000").is_empty());
+    assert_eq!(at("PointColors", "0.5, 0.2, 0.1, 10, 0, 0, 0, 0"), ["PointColors"]);
+}
+
+/// The grouped notations `docs/xmp-interop.md` writes instead of every field name on its own,
+/// expanded here so the drift guard sees through them.
+const DOC_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "HueAdjustment<Band>",
+        &[
+            "HueAdjustmentRed",
+            "HueAdjustmentOrange",
+            "HueAdjustmentYellow",
+            "HueAdjustmentGreen",
+            "HueAdjustmentAqua",
+            "HueAdjustmentBlue",
+            "HueAdjustmentPurple",
+            "HueAdjustmentMagenta",
+        ],
+    ),
+    (
+        "SaturationAdjustment<Band>",
+        &[
+            "SaturationAdjustmentRed",
+            "SaturationAdjustmentOrange",
+            "SaturationAdjustmentYellow",
+            "SaturationAdjustmentGreen",
+            "SaturationAdjustmentAqua",
+            "SaturationAdjustmentBlue",
+            "SaturationAdjustmentPurple",
+            "SaturationAdjustmentMagenta",
+        ],
+    ),
+    (
+        "LuminanceAdjustment<Band>",
+        &[
+            "LuminanceAdjustmentRed",
+            "LuminanceAdjustmentOrange",
+            "LuminanceAdjustmentYellow",
+            "LuminanceAdjustmentGreen",
+            "LuminanceAdjustmentAqua",
+            "LuminanceAdjustmentBlue",
+            "LuminanceAdjustmentPurple",
+            "LuminanceAdjustmentMagenta",
+        ],
+    ),
+    (
+        "GrayMixer<Band>",
+        &[
+            "GrayMixerRed",
+            "GrayMixerOrange",
+            "GrayMixerYellow",
+            "GrayMixerGreen",
+            "GrayMixerAqua",
+            "GrayMixerBlue",
+            "GrayMixerPurple",
+            "GrayMixerMagenta",
+        ],
+    ),
+    ("ToneCurvePV2012Red/Green/Blue", &["ToneCurvePV2012Red", "ToneCurvePV2012Green", "ToneCurvePV2012Blue"]),
+    ("SplitToningShadowHue/Saturation", &["SplitToningShadowHue", "SplitToningShadowSaturation"]),
+    ("SplitToningHighlightHue/Saturation", &["SplitToningHighlightHue", "SplitToningHighlightSaturation"]),
+    ("ColorGradeMidtoneHue/Sat/Lum", &["ColorGradeMidtoneHue", "ColorGradeMidtoneSat", "ColorGradeMidtoneLum"]),
+    ("ColorGradeGlobalHue/Sat/Lum", &["ColorGradeGlobalHue", "ColorGradeGlobalSat", "ColorGradeGlobalLum"]),
+    (
+        "PostCropVignetteAmount/Midpoint/Roundness/Feather/HighlightContrast",
+        &[
+            "PostCropVignetteAmount",
+            "PostCropVignetteMidpoint",
+            "PostCropVignetteRoundness",
+            "PostCropVignetteFeather",
+            "PostCropVignetteHighlightContrast",
+        ],
+    ),
+    (
+        "DefringePurple/GreenAmount/HueLo/HueHi",
+        &["DefringePurpleAmount", "DefringeGreenAmount", "DefringePurpleHueLo", "DefringePurpleHueHi", "DefringeGreenHueLo", "DefringeGreenHueHi"],
+    ),
+    ("RedHue/Saturation", &["RedHue", "RedSaturation"]),
+    ("GreenHue/Saturation", &["GreenHue", "GreenSaturation"]),
+    ("BlueHue/Saturation", &["BlueHue", "BlueSaturation"]),
+    ("CropLeft/Top/Right/Bottom", &["CropLeft", "CropTop", "CropRight", "CropBottom"]),
+    (
+        "PerspectiveVertical/Horizontal/Rotate/Scale/Aspect/X/Y",
+        &[
+            "PerspectiveVertical",
+            "PerspectiveHorizontal",
+            "PerspectiveRotate",
+            "PerspectiveScale",
+            "PerspectiveAspect",
+            "PerspectiveX",
+            "PerspectiveY",
+        ],
+    ),
+];
+
+/// The mapped list follows `docs/xmp-interop.md`: a mapping without a doc row is a review miss.
+#[test]
+fn every_mapped_crs_field_is_documented() {
+    let docs = include_str!("../../../../docs/xmp-interop.md");
+    let missing: Vec<&str> = MAPPED_CRS_FIELDS
+        .iter()
+        .copied()
+        .filter(|f| {
+            !docs.contains(&format!("`{f}`"))
+                && !docs.contains(&format!("`crs:{f}`"))
+                && !DOC_GROUPS.iter().any(|(form, fields)| docs.contains(&format!("`{form}`")) && fields.contains(f))
+        })
+        .collect();
+    assert!(missing.is_empty(), "mapped fields missing from docs/xmp-interop.md: {missing:?}");
+}
+
+#[test]
+fn deferred_numbers_are_dropped_before_mapping() {
+    // Synthetic values: exercise direct sliders, legacy arithmetic, enum conversion, relative
+    // white balance and curve normalization, all before catalog-only sentinel stripping.
+    for sentinel in ["-999999", "-999999.0", "-9.99999e5", "-999999/1"] {
+        let x = format!(
+            r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+                crs:Exposure="{sentinel}" crs:Contrast="{sentinel}" crs:IncrementalTemperature="{sentinel}"
+                crs:PerspectiveUpright="{sentinel}" crs:PostCropVignetteStyle="{sentinel}" crs:Sharpness="{sentinel}"
+                crs:Vibrance="-20">
+                <crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>255, {sentinel}</rdf:li></rdf:Seq></crs:ToneCurvePV2012>
+            </rdf:Description>"#
+        );
+        let (partial, skipped) = to_partial_report(&props(&x), None, Target::Rendered, 1.5);
+        assert_eq!(partial, json!({"color": {"vibrance": -20.0}}), "{sentinel}");
+        assert_eq!(
+            skipped,
+            ["Contrast", "Exposure", "IncrementalTemperature", "PerspectiveUpright", "PostCropVignetteStyle", "Sharpness", "ToneCurvePV2012"]
+        );
+    }
+    // Modern fields and absolute white balance must also preserve existing settings.
+    let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="-999999" crs:Temperature="-999999" crs:Tint="-999999"/>"#;
+    assert_eq!(to_partial(&props(x), Target::RawAbsolute), json!({}));
+    let legacy = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Contrast="-999999" crs:HighlightRecovery="-999999" crs:Saturation="-10"/>"#;
+    assert_eq!(to_partial(&props(legacy), Target::Any), json!({"color": {"saturation": -10.0}}));
+}
+
+#[test]
+fn identity_crop_without_has_crop_is_read() {
+    let x = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
+        xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+        crs:CropLeft="0" crs:CropTop="0" crs:CropRight="1" crs:CropBottom="1" crs:CropAngle="0"/></rdf:RDF>"#;
+    let (partial, skipped) = to_partial_report(&props(x), None, Target::RawAbsolute, 1.5);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let s = apply_partial(&DevelopSettings::default(), &partial, 1.0);
+    assert_eq!(s.crop.geometry, lightcraft_geom::CropGeometry::default());
+    // merged over a photo that has a crop, it states none, so the photo keeps its crop
+    let cropped = apply_partial(&DevelopSettings::default(), &to_partial(&props(SIDECAR), Target::RawAbsolute), 1.0);
+    assert_ne!(cropped.crop.geometry, lightcraft_geom::CropGeometry::default());
+    assert_eq!(apply_partial(&cropped, &partial, 1.0).crop.geometry, cropped.crop.geometry);
+}
+
+#[test]
+fn missing_crop_edges_are_the_frame_edges() {
+    // Sidecars follow the catalog rule: an edge left out is the frame's own edge.
+    for (missing, expected) in [
+        ("CropLeft", (0.0, 0.1, 0.8, 0.9)),
+        ("CropTop", (0.05, 0.0, 0.8, 0.9)),
+        ("CropRight", (0.05, 0.1, 1.0, 0.9)),
+        ("CropBottom", (0.05, 0.1, 0.8, 1.0)),
+    ] {
+        for has_crop in [false, true] {
+            let mut p = props(SIDECAR);
+            p.remove(&format!("crs:{missing}"));
+            if !has_crop {
+                p.remove("crs:HasCrop");
+            }
+            let (partial, skipped) = to_partial_report(&p, None, Target::RawAbsolute, 1.5);
+            let c = apply_partial(&DevelopSettings::default(), &partial, 1.0).crop.geometry;
+            assert_eq!((c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1), expected, "{missing}, {has_crop}");
+            assert_eq!(c.angle, 1.5, "{missing}, {has_crop}");
+            assert!(!skipped.iter().any(|k| k.starts_with("Crop")), "{missing}, {has_crop}: {skipped:?}");
+        }
+    }
+}
+
+#[test]
+fn has_crop_false_clears_even_nontrivial_crop_fields() {
+    let existing = apply_partial(&DevelopSettings::default(), &to_partial(&props(SIDECAR), Target::RawAbsolute), 1.0);
+    for x in [
+        SIDECAR.replace("HasCrop=\"True\"", "HasCrop=\"False\""),
+        SIDECAR.replace("HasCrop=\"True\"", "HasCrop=\"False\"").replace("CropLeft=\"0.05\"", "CropLeft=\"invalid\""),
+    ] {
+        let partial = to_partial(&props(&x), Target::RawAbsolute);
+        assert_eq!(apply_partial(&existing, &partial, 1.0).crop.geometry, lightcraft_geom::CropGeometry::default());
+    }
+}
+
+#[test]
+fn nontrivial_crop_without_has_crop_is_imported() {
+    let x = SIDECAR.replace("crs:HasCrop=\"True\"", "");
+    let (partial, skipped) = to_partial_report(&props(&x), None, Target::RawAbsolute, 1.5);
+    let s = apply_partial(&DevelopSettings::for_raw(5000.0, 0.0), &partial, 1.0);
+    let c = s.crop.geometry;
+    assert_eq!((c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1, c.angle), (0.05, 0.1, 0.8, 0.9, 1.5));
+    assert!(!skipped.iter().any(|k| k.starts_with("Crop")), "{skipped:?}");
+}
+
+#[test]
+fn empty_crop_field_preserves_existing_crop() {
+    for value in ["", "NaN", "inf", "invalid"] {
+        for has_crop in [false, true] {
+            assert_invalid_crop_preserves_existing("CropLeft", value, has_crop);
+        }
+    }
+}
+
+#[test]
+fn deferred_crop_angle_without_has_crop_preserves_existing_crop() {
+    assert_invalid_crop_preserves_existing("CropAngle", "-999999", false);
+}
+
+#[test]
+fn deferred_crop_angle_with_has_crop_preserves_existing_crop() {
+    assert_invalid_crop_preserves_existing("CropAngle", "-999999", true);
+}
+
+fn assert_invalid_crop_preserves_existing(field: &str, value: &str, has_crop: bool) {
+    let x = format!(
+        r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+        xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:{field}="{value}" {}/>"#,
+        if has_crop { r#"crs:HasCrop="True""# } else { "" }
+    );
+    let existing = apply_partial(&DevelopSettings::default(), &to_partial(&props(SIDECAR), Target::RawAbsolute), 1.0);
+    // A valid companion field must not make an invalid crop safe to apply either.
+    for extra in ["", r#"crs:CropBottom="0.9""#] {
+        let p = props(&x.replace("/>", &format!("{extra}/>")));
+        let (partial, skipped) = to_partial_report(&p, None, Target::RawAbsolute, 1.5);
+        let merged = apply_partial(&existing, &partial, 1.0);
+        assert_eq!(merged.crop.geometry, existing.crop.geometry, "{partial}");
+        assert!(partial.get("crop").is_none(), "{partial}");
+        let mut expected = vec![field];
+        if !extra.is_empty() {
+            expected.push("CropBottom");
+        }
+        expected.sort_unstable();
+        assert_eq!(skipped, expected);
+    }
 }
 
 #[test]
@@ -157,6 +493,15 @@ fn element_form_bw_and_incremental_wb() {
 }
 
 #[test]
+fn incremental_temperature_minus_15_gives_5000k() {
+    // One incremental step is 100 K, so -15 from 6500 K is 5000 K.
+    let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+             crs:IncrementalTemperature="-15"/>"#;
+    let rendered = apply_partial(&DevelopSettings::default(), &to_partial(&props(x), Target::Rendered), 1.0);
+    assert!((rendered.wb.temp - 5000.0).abs() < 50.0, "{}", rendered.wb.temp);
+}
+
+#[test]
 fn named_wb_and_already_applied() {
     let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
              crs:WhiteBalance="Daylight" crs:Temperature="5500" crs:Tint="10" crs:AlreadyApplied="True"/>"#;
@@ -224,7 +569,8 @@ fn target_follows_the_file() {
     assert_eq!(Target::for_file(MediaKind::Raw, "ARW", false, ""), Target::RawRelative);
     assert_eq!(Target::for_file(MediaKind::Raw, "nef", false, "NIKON CORPORATION NIKON D7500"), Target::RawRelative);
     // Lightroom's `fileFormat` name for proprietary raws
-    assert_eq!(Target::for_file(MediaKind::Raw, "RAW", false, "SONY ILCE-7M2"), Target::RawRelative);
+    assert_eq!(Target::for_file(MediaKind::Raw, "RAW", false, "SONY DSC-R1"), Target::RawRelative);
+    assert_eq!(Target::for_file(MediaKind::Raw, "SR2", false, "SONY DSC-R1"), Target::RawRelative);
     assert_eq!(Target::for_file(MediaKind::Raw, "DNG", false, ""), Target::RawAbsolute);
     // a raw shown from its embedded preview develops like a rendered file
     assert_eq!(Target::for_file(MediaKind::Raw, "ARW", true, "SONY ILCE-7M3"), Target::Rendered);
@@ -253,15 +599,15 @@ fn kelvin_is_direct_on_raws_whose_camera_has_matrices() {
     let p = props(x);
     let a7m3 = Target::for_file(MediaKind::Raw, "ARW", false, "SONY ILCE-7M3");
     assert_eq!(to_partial(&p, a7m3)["wb"], json!({"mode": "custom", "temp": 4650.0, "tint": 3.0, "scale": "kelvin"}));
-    let a7m2 = Target::for_file(MediaKind::Raw, "ARW", false, "SONY ILCE-7M2");
-    let shifted = to_partial(&p, a7m2);
+    let r1 = Target::for_file(MediaKind::Raw, "SR2", false, "SONY DSC-R1");
+    let shifted = to_partial(&p, r1);
     assert!(shifted["wb"]["temp"].as_f64().is_some_and(|t| t > 5000.0 && t < 6500.0), "{shifted}");
     assert_eq!(shifted["wb"]["tint"], 4.0);
     assert!(shifted["wb"].get("scale").is_none());
     // without the reference the Kelvin camera still reads it, the other stays As Shot
     let bare = props(&x.replace(r#" crs:AsShotTemperature="5400" crs:AsShotTint="-1""#, ""));
     assert_eq!(to_partial(&bare, a7m3)["wb"]["temp"], 4650.0);
-    assert_eq!(to_partial(&bare, a7m2)["wb"], json!({"mode": "asShot"}));
+    assert_eq!(to_partial(&bare, r1)["wb"], json!({"mode": "asShot"}));
     // a named preset carries no numbers either way
     let daylight = props(&x.replace(r#"crs:WhiteBalance="Custom""#, r#"crs:WhiteBalance="Daylight""#));
     assert_eq!(to_partial(&daylight, a7m3)["wb"], json!({"mode": "daylight"}));
@@ -329,6 +675,88 @@ fn channel_curves_need_the_master_and_all_channel_curves() {
     assert!(["/curve/master", "/curve/red", "/curve/green", "/curve/blue"].iter().all(|p| all.pointer(p).is_some()), "{all}");
 }
 
+/// An older-process packet (written for this test, as old DNGs, sidecars and catalogs carry it) of
+/// a photo nobody edited: its sliders and raw sharpening at their old defaults and its curve named
+/// as the old default one. `extra`: more attributes.
+fn old_process_packet(curve_name: &str, sharpness: &str, extra: &str) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+             crs:Exposure="0.00" crs:HighlightRecovery="0" crs:FillLight="0" crs:Shadows="5" crs:Brightness="+50"
+             crs:Contrast="+25" crs:Sharpness="{sharpness}" crs:ToneCurveName="{curve_name}" {extra}>
+            <crs:ToneCurve><rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>70, 58</rdf:li><rdf:li>180, 190</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurve>
+          </rdf:Description></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+/// An untouched raw from an older process version keeps the look it is imported with (so it isn't
+/// taken for an edited one, whose thumbnails need the whole raw decoded); what was changed there
+/// still comes in, and so does a sharpening of 25 where it isn't that version's raw default.
+#[test]
+fn the_older_process_defaults_are_no_edit() {
+    let raw = DevelopSettings::for_raw(5000.0, 0.0);
+    let read = |base: &DevelopSettings, packet: String, target| apply_partial(base, &to_partial(&props(&packet), target), 1.0);
+    let untouched = old_process_packet("Medium Contrast", "25", "");
+    assert_eq!(read(&raw, untouched.clone(), Target::RawAbsolute), raw, "an untouched older-process raw is unchanged");
+    assert_eq!(read(&raw, untouched, Target::RawRelative), raw);
+    for changed in ["Custom", "Strong Contrast"] {
+        assert!(!read(&raw, old_process_packet(changed, "25", ""), Target::RawAbsolute).curve.master.is_empty(), "{changed}: the curve is read");
+    }
+    let sharpening = |packet: String, base: &DevelopSettings, target| read(base, packet, target).detail.sharpen_amount;
+    assert_eq!(sharpening(old_process_packet("Medium Contrast", "50", ""), &raw, Target::RawAbsolute), 50.0, "a changed amount is read");
+    let current = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="11.0" crs:Contrast2012="0""#);
+    assert_eq!(sharpening(current, &raw, Target::RawAbsolute), 25.0, "25 under the 2012 process is a choice");
+    let sparse = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="11.0""#);
+    assert_eq!(sharpening(sparse, &raw, Target::RawAbsolute), 25.0, "an explicit 2012 process version decides");
+    let older = old_process_packet("Medium Contrast", "25", r#"crs:ProcessVersion="5.7""#);
+    assert_eq!(sharpening(older, &raw, Target::RawAbsolute), raw.detail.sharpen_amount, "and so does an older one");
+    let rendered = DevelopSettings::default();
+    assert_eq!(sharpening(old_process_packet("Medium Contrast", "25", ""), &rendered, Target::Rendered), 25.0, "a rendered file's old default was 0");
+    // a rendered file's old default curve was Linear, and a preset sets what it names
+    for target in [Target::Rendered, Target::Any] {
+        assert!(
+            !read(&rendered, old_process_packet("Medium Contrast", "25", ""), target).curve.master.is_empty(),
+            "{target:?}: the curve is a choice"
+        );
+    }
+}
+
+/// A packet with both Light slider sets, as newer Lightroom versions store them on every photo.
+fn both_slider_sets(process: &str, older: &str, current: &str) -> String {
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {process} {older} {current}/>
+          </rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+/// Lightroom renders a photo with the Light sliders of its process version and ignores the other
+/// set, which newer versions store too: on an older-process photo the `…2012` ones at 0, on a
+/// photo moved to the 2012 process the older ones it had before (#5088). Without a process
+/// version, the `…2012` fields' presence decides.
+#[test]
+fn the_process_version_decides_which_light_sliders_are_read() {
+    let older = r#"crs:Exposure="+0.45" crs:Contrast="+28" crs:HighlightRecovery="58" crs:FillLight="49" crs:Shadows="7" crs:Brightness="+60" crs:Clarity="+20""#;
+    let zeros = r#"crs:Exposure2012="0" crs:Contrast2012="0" crs:Highlights2012="0" crs:Shadows2012="0" crs:Whites2012="0" crs:Blacks2012="0" crs:Clarity2012="0""#;
+    let current = r#"crs:Exposure2012="-0.60" crs:Contrast2012="+25" crs:Highlights2012="0" crs:Shadows2012="0" crs:Whites2012="-26" crs:Blacks2012="-1" crs:Clarity2012="0""#;
+    let light = |packet: String| {
+        let p = to_partial(&props(&packet), Target::RawAbsolute);
+        let at = |path: &str| p.pointer(path).and_then(serde_json::Value::as_f64);
+        (at("/light/exposure"), at("/light/shadows"), at("/light/whites"), at("/effects/clarity"))
+    };
+    let edited_older = light(both_slider_sets(r#"crs:ProcessVersion="5.7""#, older, zeros));
+    assert_eq!(edited_older.0, Some(0.45), "an older process reads its own sliders, not the 2012 zeros: {edited_older:?}");
+    assert_eq!(edited_older.1, Some(49.0), "Fill Light");
+    assert!(edited_older.2.is_some_and(|w| w > 0.0), "Brightness");
+    assert_eq!(edited_older.3, Some(20.0), "Clarity");
+    let ignored = unmapped(&both_slider_sets(r#"crs:ProcessVersion="5.7""#, older, zeros));
+    assert!(ignored.is_empty(), "the set Lightroom ignores is no gap: {ignored:?}");
+    let moved = light(both_slider_sets(r#"crs:ProcessVersion="15.4""#, older, current));
+    assert_eq!(moved, (Some(-0.6), Some(0.0), Some(-26.0), Some(0.0)), "a 2012 photo ignores the older sliders it kept");
+    assert_eq!(light(both_slider_sets("", older, "")).0, Some(0.45), "no process version and no 2012 fields: older");
+    assert_eq!(light(both_slider_sets("", older, current)).0, Some(-0.6), "no process version, 2012 fields: 2012");
+}
+
 fn unmapped(x: &str) -> Vec<String> {
     to_partial_report(&props(x), None, Target::Any, 1.5).1
 }
@@ -356,6 +784,19 @@ fn lightroom_profile_bookkeeping_is_not_reported() {
     // a lens profile's strength away from 100 % is an adjustment we don't carry over
     let scaled = preset_packet(r#"crs:LensProfileDistortionScale="60""#, "");
     assert_eq!(unmapped(&scaled), ["LensProfileDistortionScale"]);
+}
+
+/// Only outright digests of LightCraft's own state are non-rendering: a dropped local
+/// correction changes the render whatever its component is named (#3050).
+#[test]
+fn only_outright_digests_are_non_rendering() {
+    assert!(non_rendering("AutoToneDigest"));
+    // Lightroom writes these beside their digests: checksums too, just not suffix-shaped
+    assert!(non_rendering("AutoToneDigestNoSat"));
+    assert!(non_rendering("InputDigestVersion"));
+    assert!(!non_rendering("ColorVariance"), "the Variance slider is an adjustment");
+    assert!(!non_rendering("Spot: FutureDigest"), "a dropped spot changes the render");
+    assert!(!non_rendering("Mask: FutureDigest"), "so does a dropped mask");
 }
 
 #[test]

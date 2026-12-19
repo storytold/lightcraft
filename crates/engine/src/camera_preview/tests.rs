@@ -29,6 +29,197 @@ fn camera_tone_follows_the_jpegs_deep_shadows() {
     assert_eq!(look.matrix, Mat3::IDENTITY);
 }
 
+/// Synthetic LED-wall scene from Amarows's reproduction of #4898:
+/// https://github.com/storytold/lightcraft/issues/4898#issuecomment-7315993251
+fn led_wall_scene() -> (Rgb32f, Rgb32f, impl Fn(f32) -> f32) {
+    let camera = |y: f32| 0.9 * (y / (y + 0.12)).powf(0.8);
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let (y, raw, jpeg, shown) = if i % 5 < 2 {
+            let y = 0.006 + ((i * 7919) % 2459) as f32 / 2459.0 * 0.006;
+            (y, [1.0, 0.25, 0.2], [1.0, 0.03, 0.03], 1.6 * camera(y))
+        } else {
+            let y = 0.01 + ((i * 7919) % 3685) as f32 / 3685.0 * 0.24;
+            (y, [1.0, 0.85, 0.7], [1.0, 0.85, 0.7], camera(y))
+        };
+        *src = raw.map(|v| v * y / luminance_2020(raw));
+        *dst = jpeg.map(|v| v * shown / luminance_2020(jpeg));
+    }
+    assert!(reference.data.iter().flatten().all(|v| *v < 0.95));
+    (sensor, reference, camera)
+}
+
+#[test]
+fn a_saturated_led_wall_does_not_bend_the_subject_tone_curve() {
+    let (sensor, reference, camera) = led_wall_scene();
+    let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+    let tone = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, |x| x).unwrap();
+    let encoded = |y: f32| y.powf(1.0 / 2.2);
+    let worst = (0..=48).map(|i| 0.01 + 0.005 * i as f32).map(|y| (encoded(tone.apply(y)) - encoded(camera(y))).abs()).fold(0.0, f32::max);
+    assert!(worst < 0.02, "subject tones off the camera curve by {worst} (display gamma)");
+}
+
+#[test]
+fn saturated_pixels_do_not_hide_the_subjects_measured_shadows() {
+    let (mut sensor, mut reference, _) = led_wall_scene();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).take(1800).enumerate() {
+        let y = 0.0007 + ((i * 37) % 600) as f32 / 600.0 * 0.004;
+        // The extra dark pixels contain normal subject tones and a brighter saturated LED
+        // population whose reference luminance falls as scene luminance rises.
+        let (rgb, target) = if i < 600 { ([1.0; 3], 0.5 * y) } else { ([1.0, 0.03, 0.03], 0.012 - 2.0 * y) };
+        *src = [y; 3];
+        *dst = rgb.map(|v| v * target / luminance_2020(rgb));
+        assert!(!colour_pair(*src, *dst));
+    }
+
+    let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+    let tone = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, |x| x).unwrap();
+    let shadow_error = (tone.apply(0.002) - 0.001).abs();
+    assert!(shadow_error < 0.001, "subject shadow luminance error {shadow_error}");
+}
+
+#[test]
+fn too_few_unsaturated_midtone_samples_keep_the_original_shadow_curve() {
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let dark = i < 600;
+        let y = if dark { 0.0015 + (i % 200) as f32 * 0.00001 } else { 0.025 + ((i * 7919) % 6144) as f32 / 6144.0 * 0.05 };
+        *src = [y; 3];
+        let rgb = if !dark && i >= 696 { [1.0, 0.03, 0.03] } else { [1.0; 3] };
+        let target = y * if dark { 0.3 } else { 3.0 };
+        *dst = rgb.map(|v| v * target / luminance_2020(rgb));
+        assert_eq!(colour_pair(*src, *dst), !dark);
+    }
+
+    let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+    let midtones = fit_tone(pairs.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, (x, y))| (luma(*x), luma(*y))).collect()).unwrap();
+    // Both groups start on a multiple of three. Including the dark samples reproduces the original accepted toe.
+    let with_shadows = fit_tone(
+        sensor
+            .data
+            .iter()
+            .zip(&reference.data)
+            .enumerate()
+            .filter(|(i, _)| i % 3 != 0)
+            .map(|(_, (x, y))| (luma(x.map(f64::from)), luma(y.map(f64::from))))
+            .collect(),
+    )
+    .unwrap();
+    assert!(with_shadows.apply(0.002) < 0.5 * midtones.apply(0.002), "the original fit must learn the toe");
+    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, |x| x).unwrap();
+    assert_eq!(selected, with_shadows);
+}
+
+#[test]
+fn filtering_saturated_samples_must_help_held_out_subject_pixels() {
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let y = 0.04 + ((i * 7919) % 6144) as f32 / 6144.0 * 0.06;
+        // Moderate training pixels are brighter than the held-out subject. The saturated pixels
+        // mostly follow the held-out subject, so discarding them would worsen the subject's curve.
+        let rgb = if i % 6 == 2 || i % 6 >= 4 { [1.0, 0.03, 0.03] } else { [1.0; 3] };
+        let target = y * if i % 6 == 1 { 3.0 } else { 2.0 };
+        *src = [y; 3];
+        *dst = rgb.map(|v| v * target / luminance_2020(rgb));
+        assert!(colour_pair(*src, *dst));
+    }
+
+    let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+    let train = |discard_saturated: bool| {
+        fit_tone(
+            pairs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 3 != 0 && (!discard_saturated || i % 6 == 1))
+                .map(|(_, (x, y))| (luma(*x), luma(*y)))
+                .collect(),
+        )
+        .unwrap()
+    };
+    let original = train(false);
+    let filtered = train(true);
+    let error = |tone: &CameraTone| {
+        pairs.iter().step_by(3).map(|(x, y)| (f64::from(tone.apply(luma(*x) as f32)).powf(1.0 / 2.2) - luma(*y).powf(1.0 / 2.2)).abs()).sum::<f64>()
+    };
+    assert!(error(&filtered) > 2.0 * error(&original));
+    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, |x| x).unwrap();
+    assert_eq!(selected, original);
+}
+
+#[test]
+fn sparse_neutral_shadows_check_the_curve_chosen_on_midtones() {
+    for same_toe in [false, true] {
+        let (mut sensor, mut reference, _) = led_wall_scene();
+        // A largely saturated dark ramp, with 60 neutral pixels. The small neutral patch either
+        // follows the wall's toe or the extrapolated midtone slope. Only the wall can train a toe.
+        for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).take(1200).enumerate() {
+            let t = ((i * 37) % 1201) as f32 / 1200.0;
+            let y = 0.00024 + 0.00032 * t;
+            let neutral = i % 20 == 0;
+            let shown = if neutral && !same_toe { 10.0 * y } else { 0.0006 + 0.012 * t };
+            let rgb = if neutral { [1.0; 3] } else { [1.0, 0.03, 0.03] };
+            *src = [y; 3];
+            *dst = rgb.map(|v| v * shown / luminance_2020(rgb));
+        }
+        // Keep the wall luminance while giving the profiled look enough colour agreement to pass.
+        let wall = [1.0, 0.2, 0.2];
+        for (i, pixel) in sensor.data.iter_mut().enumerate().skip(1200) {
+            if i % 5 < 2 {
+                let y = luminance_2020(*pixel);
+                *pixel = wall.map(|c| c * y / luminance_2020(wall));
+            }
+        }
+        let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+        let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, |x| x).unwrap();
+        let code = |v: f32| 255.0 * v.powf(1.0 / 2.2);
+        // Every third neutral pixel is held out. Neither curve trained on these 20 luminances.
+        let error = (0..1200).step_by(60).map(|i| (code(selected.apply(sensor.data[i][0])) - code(reference.data[i][0])).abs()).sum::<f32>() / 20.0;
+        let look = fit_pairs_with(&sensor, &reference, Some((Mat3::IDENTITY, None))).unwrap();
+        assert_eq!(look.tone.knots(), selected.knots());
+        eprintln!("full look, shared toe {same_toe}, neutral shadow MAE {error:.3}");
+        assert!(error < 1.0, "mean neutral shadow error {error} display codes (shared toe: {same_toe})");
+    }
+}
+
+#[test]
+fn dng_shadow_holdouts_used_for_midtone_training_cannot_discard_the_measured_toe() {
+    let (mut sensor, mut reference, _) = led_wall_scene();
+    // Only the 60 neutral dark pixels clear the lower DNG colour thresholds. With this offset,
+    // every neutral dark holdout of the wider fit belongs to the filtered DNG midtone training set.
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).take(1200).enumerate() {
+        let t = ((i * 37) % 1201) as f32 / 1200.0;
+        let (y, shown, rgb) = if i % 20 == 1 {
+            let y = 0.00105 + 0.0003 * t;
+            (y, 10.0 * y, [1.0; 3])
+        } else {
+            (0.00024 + 0.00032 * t, 0.0006 + 0.012 * t, [1.0, 0.03, 0.03])
+        };
+        *src = [y; 3];
+        *dst = rgb.map(|v| v * shown / luminance_2020(rgb));
+    }
+    let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, true).unwrap();
+    let dng_dark: Vec<_> = pairs.iter().take_while(|(_, y)| luma(*y) < 0.015).collect();
+    assert_eq!(dng_dark.len(), 60);
+    for (j, &(x, _)) in dng_dark.iter().enumerate() {
+        let i = 20 * j + 1;
+        assert_eq!(*x, sensor.data[i].map(f64::from));
+        if i % 3 == 0 {
+            assert_ne!(j % 3, 0);
+        }
+    }
+    let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, true, |x| x).unwrap();
+    let code = |v: f32| 255.0 * v.powf(1.0 / 2.2);
+    let wall_error = |tone: &CameraTone| {
+        let held = (0..1200).step_by(3).filter(|i| i % 20 != 1);
+        let count = held.clone().count();
+        held.map(|i| (code(tone.apply(sensor.data[i][0])) - code(luminance_2020(reference.data[i]))).abs()).sum::<f32>() / count as f32
+    };
+    assert!(wall_error(&selected) < 1.0, "mean independently measured wall shadow error {}", wall_error(&selected));
+}
+
 /// Issue #1904: two populations the camera renders at different brightness for the same scene luminance (saturated
 /// blue at 1.7x, red at 2.64x) made quantile matching join them with a near-vertical step.
 #[test]
@@ -102,7 +293,7 @@ fn colour_holdouts_stay_out_of_the_wider_tone_training() {
     let (sensor, reference) = steep_toe_scene();
     let fit = |reference: &Rgb32f| {
         let (pairs, _) = collect_pairs(&sensor, reference, 0.005, None, false).unwrap();
-        fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, reference, None, |x| x).unwrap()
+        fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, reference, None, false, |x| x).unwrap()
     };
     let expected = fit(&reference);
     let mut changed = reference.clone();
@@ -181,7 +372,7 @@ fn camera_toe_requires_lower_independent_dark_error() {
             held.iter().map(|(x, y)| (f64::from(tone.apply(luma(*x) as f32)).powf(1.0 / 2.2) - luma(*y).powf(1.0 / 2.2)).powi(2)).sum::<f64>()
         };
         assert_ne!(candidate, original);
-        let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, |x| x).unwrap();
+        let selected = fit_tone_with_shadows(ToneFit::Quantile, &pairs, &sensor, &reference, None, false, |x| x).unwrap();
         if holdout_matches_original {
             assert!(error(&candidate) > error(&original) + 0.1);
             assert_eq!(selected, original, "a correlated but misleading training set must keep the original curve");
@@ -332,6 +523,39 @@ fn accepts_a_much_better_fit_despite_local_camera_processing() {
         });
     }
     assert!(fit_pairs(&sensor, &reference).is_some());
+}
+
+/// A mostly neutral scene still measures a second colour direction in a small patch. Pulling
+/// the matrix toward identity using the energy of the entire scene leaves that patch nearly grey.
+#[test]
+fn a_small_colour_patch_keeps_its_camera_chromaticity() {
+    let camera = Mat3([[3.0, -2.0, 0.0], [-0.658, 1.772, -0.114], [-0.45, -0.85, 2.30]]);
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    let patch = |i: usize| (24..32).contains(&(i / 96)) && (48..52).contains(&(i % 96));
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let level = 0.13 + ((i * 37) % 77) as f32 / 230.0;
+        let red = if patch(i) { -0.12 } else { (i as i32 % 7 - 3) as f32 * 0.0004 };
+        let blue = if i % 5 == 1 { 0.23 } else { (i as i32 % 13 - 6) as f32 * 0.008 };
+        *src = [level * (1.0 + red), level, level * (1.0 + blue)];
+        let rgb = camera.apply_f32(*src);
+        let y = luminance_2020(rgb);
+        *dst = rgb.map(|v| v * (1.0 - (-2.0 * y).exp()) / y);
+    }
+    let look = fit_pairs(&sensor, &reference).expect("a full look");
+    let table = look.hue_sat.as_ref().and_then(HueSat::new);
+    let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+    let (mut error, mut target_chroma) = (0.0, 0.0);
+    for i in (0..sensor.data.len()).step_by(3).filter(|&i| patch(i)) {
+        let rgb = look.matrix.apply_f32(sensor.data[i]);
+        let p = displayed(table.as_ref().map_or(rgb, |t| t.apply(rgb)).map(f64::from), &tone);
+        let target = reference.data[i].map(f64::from);
+        for c in 0..3 {
+            error += (p[c] / luma(p) - target[c] / luma(target)).powi(2);
+            target_chroma += (target[c] / luma(target) - 1.0).powi(2);
+        }
+    }
+    assert!(error < 0.1 * target_chroma, "held-out patch error {error}, chroma {target_chroma}");
 }
 
 /// A camera that rotates saturated yellow-greens toward green (like Sony's "Standard" on a lime
@@ -786,6 +1010,83 @@ fn an_accepted_jpeg_fit_comes_before_the_spectral_matrices() {
         assert_eq!(raw.color, lightcraft_raw::ColorData::default(), "{model}: spectral matrices left out");
         assert!(t.matrix_is_fallback, "{model}");
         assert_eq!(xy, lightcraft_raw::color::as_shot_white_xy(&raw));
+    }
+}
+
+/// A fitted chroma gain above 1 is a saturation boost the camera JPEG showed: the starting look
+/// keeps it above unity on the accepted, monochrome and dark paths, gains at or below 1 are
+/// unchanged, and no gain is raised past the fitted one.
+#[test]
+fn fitted_look_keeps_chroma_gains_above_unity() {
+    let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let original = *fitted.tone.chroma();
+    assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
+    assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
+    for case in 0..3 {
+        let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+        let look = match case {
+            0 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (Some(fitted.clone()), false),
+                    |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
+                    |_, _| panic!("no dark tone fit after an accepted fit"),
+                )
+                .2
+            }
+            1 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, true),
+                    |_, _| Some(fitted.clone()),
+                    |_, _| panic!("no dark tone fit after a monochrome fit"),
+                )
+                .2
+            }
+            _ => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, false),
+                    |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+                    |_, _| Some(fitted.clone()),
+                )
+                .2
+            }
+        };
+        let look = look.expect("the fitted look is kept");
+        for (got, want) in look.tone.chroma().iter().zip(&original) {
+            if *want > 1.0 {
+                assert!(*got > 1.0 && *got <= *want, "case {case}: fitted gain {want} became {got}");
+            } else {
+                assert_eq!(got, want, "case {case}: gain at or below unity changed");
+            }
+        }
+    }
+}
+
+/// The DNG branch of `starting_colour_for` keeps the fitted chroma as fitted: gains above 1 stay above
+/// unity, gains at or below 1 are unchanged, and nothing is raised past the fitted value.
+#[test]
+fn dng_tone_fit_keeps_fitted_chroma() {
+    let own = Mat3([[0.6, -0.1, -0.05], [-0.4, 1.3, 0.1], [-0.1, 0.2, 0.7]]);
+    let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(own), None], ..Default::default() };
+    let mut raw = raw_of(RawFormat::Dng, "Make", "Model", color);
+    let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let original = *fitted.tone.chroma();
+    assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
+    assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
+    let fitted_for_dng = fitted.clone();
+    let (_, t, look) = super::colour::starting_colour_for_with(&mut raw, &[], None, None, false, move |_, _, _, _| Some(fitted_for_dng));
+    assert!(!t.matrix_is_fallback, "a DNG with its own matrices is not a fallback");
+    let look = look.expect("the DNG branch returns the fitted look");
+    assert_eq!(look.matrix, fitted.matrix);
+    for (got, want) in look.tone.chroma().iter().zip(&original) {
+        assert!(*got <= *want, "never raised past the fitted gain: {got} > {want}");
+        if *want > 1.0 {
+            assert!(*got > 1.0, "fitted gain {want} kept above unity: {got}");
+        } else {
+            assert_eq!(got, want, "gain at or below unity changed: {got} != {want}");
+        }
     }
 }
 
@@ -1306,8 +1607,11 @@ fn assert_external_dng_vignette_contract(raw: &RawImage, sensor: &Rgb32f, lens: 
     // The JPEG shows the shading correction. Opening the RAW can use it, while exporting a DNG
     // keeps only the corrections represented by its opcodes.
     let mut vignetted = *lens;
-    vignetted.vignette =
-        Some(lightcraft_develop::EmbeddedVignette { k: [0.5, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.45, 0.55), radius: 0.6 });
+    vignetted.vignette = Some(lightcraft_develop::EmbeddedVignette {
+        k: [0.5, 0.0, 0.0, 0.0, 0.0].into(),
+        center: lightcraft_geom::Point::new(0.45, 0.55),
+        radius: 0.6,
+    });
     let mut corrected = sensor.clone();
     correct_vignetting(&mut corrected, Some(&vignetted), raw.orientation);
     let mut jpeg = profile_geometry_target(&corrected, lens, Cr3Framing { scale: 0.95, offset: [0.006, -0.004] });
@@ -1571,8 +1875,11 @@ fn cr3_pooled_warp_must_match_the_unshaded_framing() {
     let sensor = profile_geometry_scene(192, 128);
     let mask = Rgb32f::new(sensor.width, sensor.height);
     let mut lens = synthetic_profile_lens();
-    lens.vignette =
-        Some(lightcraft_develop::EmbeddedVignette { k: [3.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 });
+    lens.vignette = Some(lightcraft_develop::EmbeddedVignette {
+        k: [3.0, 0.0, 0.0, 0.0, 0.0].into(),
+        center: lightcraft_geom::Point::new(0.5, 0.5),
+        radius: 0.6,
+    });
     let mut shaded = sensor.clone();
     correct_vignetting(&mut shaded, Some(&lens), lightcraft_geom::Orientation::Normal);
     // The JPEG corrects only 53% of the profile distortion. The full proposal beats the
@@ -1686,8 +1993,11 @@ fn check_cr3_profile_geometry_orientation(vignetted: bool) {
     // A file-owned vignette is applied in full; a database vignette is measured separately below.
     lens.source = lightcraft_develop::LensSource::File;
     if vignetted {
-        lens.vignette =
-            Some(lightcraft_develop::EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.45, 0.55), radius: 0.6 });
+        lens.vignette = Some(lightcraft_develop::EmbeddedVignette {
+            k: [1.0, 0.0, 0.0, 0.0, 0.0].into(),
+            center: lightcraft_geom::Point::new(0.45, 0.55),
+            radius: 0.6,
+        });
     }
     super::look_fit::correct_vignetting(&mut sensor, Some(&lens), lightcraft_geom::Orientation::Normal);
     sensor.map_in_place(|p| {
@@ -1724,7 +2034,8 @@ fn check_cr3_profile_geometry_orientation(vignetted: bool) {
             let mut database = oriented_lens;
             database.source = lightcraft_develop::LensSource::Database;
             let vignette = database.vignette.as_mut().unwrap();
-            vignette.k[0] *= 2.0;
+            let lightcraft_develop::VignettePolynomial::Gain(k) = &mut vignette.k else { panic!("synthetic DNG gain") };
+            k[0] *= 2.0;
             let vignette = *vignette;
             let warp_only = lightcraft_develop::EmbeddedLens { vignette: None, ..database };
             let (unshaded, jpeg, mask, frame) =
@@ -2059,8 +2370,11 @@ fn cr3_rejected_profile_preserves_accepted_framing_fallback() {
     let plain_samples = profile_samples(&raw, &file, None, None).unwrap();
     assert!(!plain_samples.colour.is_empty() && !plain_samples.tone.is_empty());
     let mut correction = lens;
-    correction.vignette =
-        Some(lightcraft_develop::EmbeddedVignette { k: [0.15, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 });
+    correction.vignette = Some(lightcraft_develop::EmbeddedVignette {
+        k: [0.15, 0.0, 0.0, 0.0, 0.0].into(),
+        center: lightcraft_geom::Point::new(0.5, 0.5),
+        radius: 0.6,
+    });
     correction.source = lightcraft_develop::LensSource::Database;
     let no_warp = lightcraft_develop::EmbeddedLens { warp: None, ..correction };
     let measured = super::look_fit::look_proxies(&raw, &file, &transform, None, Some(&no_warp)).unwrap();
@@ -2174,6 +2488,21 @@ fn corpus_z8_uses_the_bundled_profile() {
     corpus_uses_the_bundled_profile("nef-nikon-z8-lossless.nef", "NIKON Z 8");
 }
 
+#[test]
+fn corpus_d780_uses_the_bundled_profile() {
+    corpus_uses_the_bundled_profile("nef-nikon-d780.nef", "NIKON D780");
+}
+
+#[test]
+fn corpus_d750_uses_the_bundled_profile() {
+    corpus_uses_the_bundled_profile("nef-nikon-d750.nef", "NIKON D750");
+}
+
+#[test]
+fn corpus_d90_uses_the_bundled_profile() {
+    corpus_uses_the_bundled_profile("nef-nikon-d90.nef", "NIKON D90");
+}
+
 /// A public D7500 NEF (skipped without the corpus): its look is fitted to its own JPEG and white
 /// balance is relative to the as-shot look.
 #[test]
@@ -2285,6 +2614,201 @@ fn dng_colour_renders_like_the_raws_starting_colour() {
             None => assert!(tone.is_none()),
         }
     }
+}
+
+/// A fitted tone whose middle segment is far steeper than its neighbours must reach the render and the DNG tags
+/// with that jump spread out: a narrow steep segment passes `starting_colour_at` and `dng_colour` unchanged today and
+/// renders as a posterised step.
+#[test]
+fn fitted_tone_steep_segment_is_smoothed() {
+    use lightcraft_raw::color::camera_transform_of;
+
+    // A smooth base tone with one knot jumped upward: the segment into the jump is far steeper
+    // (elasticity ~14) than the base (~1) and than the segment after it.
+    let base = |x: f32| 0.3 * x / (x + 0.18);
+    let xs: [f32; 32] = std::array::from_fn(|i| 0.005 * 1.13f32.powi(i as i32));
+    let stepped: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let y = base(xs[i]) * if i >= 17 { 5.0 } else { 1.0 };
+        [xs[i], y.min(0.95)]
+    });
+    let fitted_tone = CameraTone::new(stepped).unwrap();
+    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone: fitted_tone, hue_sat: None };
+    // The fit is accepted unchanged today: the steep segment's elasticity is ~14, far above the smooth base's ~1.
+    let elasticity = |w: &[[f32; 2]]| {
+        ((f64::from(w[1][1]) + ELASTICITY_BLACK) / (f64::from(w[0][1]) + ELASTICITY_BLACK)).ln() / (f64::from(w[1][0]) / f64::from(w[0][0])).ln()
+    };
+    let peak = fitted.tone.knots().windows(2).map(elasticity).fold(0.0f64, f64::max);
+    assert!(peak > 8.0, "the synthetic curve must reproduce the steep segment: {peak}");
+    let smooth_peak =
+        stepped.windows(2).filter(|w| !(w[0] == [xs[16], stepped[16][1]] || w[0] == [xs[17], stepped[17][1]])).map(elasticity).fold(0.0f64, f64::max);
+    assert!(smooth_peak < 4.0, "away from the jump the base curve is not steep: {smooth_peak}");
+
+    // 1. The render: `starting_colour_at` must not hand the fitted tone through unchanged.
+    let t = camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
+    let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+    let fitted_for_render = fitted.clone();
+    let (xy, fitted_t, look) = starting_colour_at(
+        false,
+        &mut raw,
+        |_, _| (Some(fitted_for_render), false),
+        |_, _| panic!("no monochrome fit after an accepted fit"),
+        |_, _| panic!("no dark tone fit after an accepted fit"),
+    );
+    let _ = (xy, fitted_t);
+    // The way this fix is verified may be `starting_colour_at` (module-internal) smoothing the look, or
+    // `dng_colour` smoothing it for the tags; the render path is pinned here, and the tags are pinned below.
+    let rendered_look = look.expect("the fitted look reaches the render");
+    let rendered = rendered_look.tone;
+    let rendered_knots = rendered.knots();
+    let worst_change = rendered_knots.windows(3).map(|w| (elasticity(&[w[1], w[2]]) - elasticity(&[w[0], w[1]])).abs()).fold(0.0f64, f64::max);
+    assert!(
+        worst_change < 6.0,
+        "a narrow steep segment reaches the render unsmoothed: adjacent-segment elasticity changes by {worst_change} (segment elasticities {:?})",
+        rendered_knots.windows(2).map(elasticity).collect::<Vec<_>>()
+    );
+
+    // 2. The DNG tags: the render's look, as `starting_colour_tags` hands it to `dng_colour`, carries no steep segment.
+    let dng = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&rendered_look)).unwrap();
+    let tagged =
+        crate::files::dng_tone_curve(dng.profile.tone_curve.as_ref().expect("the look's tone curve as tags")).expect("the tagged tone curve");
+    let tagged_knots = tagged.knots();
+    let tagged_change = tagged_knots.windows(3).map(|w| (elasticity(&[w[1], w[2]]) - elasticity(&[w[0], w[1]])).abs()).fold(0.0f64, f64::max);
+    assert!(
+        tagged_change < 6.0,
+        "a narrow steep segment reaches the DNG tags unsmoothed: adjacent-segment elasticity changes by {tagged_change} (segment elasticities {:?})",
+        tagged_knots.windows(2).map(elasticity).collect::<Vec<_>>()
+    );
+}
+
+/// The look `starting_colour_at` hands the render for a fitted `tone`, and the tags' tone curve read back from it.
+fn rendered_and_tagged(tone: CameraTone) -> (CameraTone, lightcraft_raw::profile::ToneCurve) {
+    use lightcraft_raw::color::camera_transform_of;
+
+    let t = camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
+    let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone, hue_sat: None };
+    let (_, _, look) = starting_colour_at(
+        false,
+        &mut raw,
+        |_, _| (Some(fitted), false),
+        |_, _| panic!("no monochrome fit after an accepted fit"),
+        |_, _| panic!("no dark tone fit after an accepted fit"),
+    );
+    let look = look.expect("the fitted look reaches the render");
+    let dng = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&look)).unwrap();
+    let tagged = dng.profile.tone_curve.expect("the look's tone curve as tags");
+    (look.tone, tagged)
+}
+
+/// The shape of issue #5186: a narrow band (0.020 to 0.031) whose linear slope is about 5.8, flanked by flat
+/// segments, every segment well under the elasticity bound of the fits. The band holds `inside` knots of its own
+/// (a quantile fit bunches knots where the image has content).
+fn spike_tone(inside: usize) -> CameraTone {
+    let xs: [f32; 32] = std::array::from_fn(|i| match i {
+        0..=15 => 0.020 * 0.8f32.powi(15 - i as i32),
+        _ if i < 16 + inside => 0.020 * (0.031f32 / 0.020).powf((i - 15) as f32 / (inside + 1) as f32),
+        _ => 0.031 * 1.25f32.powi((i - 16 - inside) as i32),
+    });
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| [xs[i], 0.418 * xs[i].powf(0.6) + 0.0513 * ((xs[i] - 0.020) / 0.011).clamp(0.0, 1.0)]);
+    CameraTone::new(knots).unwrap()
+}
+
+/// A narrow steep band between flat segments is under the fits' elasticity bound but still posterises: the render
+/// and the tags must spread it, keeping the knots away from it where they are.
+#[test]
+fn fitted_tone_narrow_slope_spike_is_spread() {
+    for inside in [0, 1, 3] {
+        assert_spike_spread(inside);
+    }
+}
+
+fn assert_spike_spread(inside: usize) {
+    let linear_slope = |w: &[[f32; 2]]| (w[1][1] - w[0][1]) / (w[1][0] - w[0][0]);
+    // the steepest linear slope around the band (the toe below it is steep in its own right)
+    let max_slope =
+        |tone: &CameraTone| tone.knots().windows(2).filter(|w| w[0][0] >= 0.012 && w[1][0] <= 0.06).map(linear_slope).fold(0.0f32, f32::max);
+    let fitted = spike_tone(inside);
+    assert!(max_slope(&fitted) > 5.0, "the synthetic curve ({inside} knots in the band) must carry the band's steep slope: {}", max_slope(&fitted));
+    let (rendered, tagged) = rendered_and_tagged(fitted);
+    assert!(
+        max_slope(&rendered) < max_slope(&fitted),
+        "the band's linear slope ({inside} knots in the band) reaches the render: {}",
+        max_slope(&rendered)
+    );
+    assert!(rendered.knots().windows(2).all(|w| w[1][1] >= w[0][1]), "the smoothed curve stays monotone");
+    for (a, b) in fitted.knots().iter().zip(rendered.knots()) {
+        assert_eq!(a[0], b[0], "the scene knots do not move");
+    }
+    assert_eq!(fitted.knots()[0], rendered.knots()[0]);
+    assert_eq!(fitted.knots()[31], rendered.knots()[31]);
+    // read back as LightCraft does (32 knots over 12 stops), against the tags of the unsmoothed look
+    let tagged = crate::files::dng_tone_curve(&tagged).expect("the tagged tone curve");
+    let t = lightcraft_raw::color::camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
+    let plain = CameraLook { matrix: Mat3::IDENTITY, tone: fitted, hue_sat: None };
+    let plain = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&plain)).unwrap();
+    let plain = crate::files::dng_tone_curve(plain.profile.tone_curve.as_ref().unwrap()).expect("the unsmoothed tone curve");
+    assert!(
+        max_slope(&tagged) < max_slope(&plain),
+        "the band's linear slope ({inside} knots in the band) reaches the DNG tags: {} vs {}",
+        max_slope(&tagged),
+        max_slope(&plain)
+    );
+}
+
+/// A smooth camera curve, with no band steeper than its neighbours, keeps its knots in the render, and the tags
+/// carry the render's curve sampled densely.
+#[test]
+fn fitted_tone_smooth_curve_is_unchanged() {
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let x = 0.005 * 1.13f32.powi(i as i32);
+        [x, 0.8 * x / (x + 0.12)]
+    });
+    let fitted = CameraTone::new(knots).unwrap();
+    let (rendered, tagged) = rendered_and_tagged(fitted);
+    assert_eq!(rendered, fitted, "a curve under the bound with no spike passes unchanged");
+    let tags = crate::files::dng_tone_curve(&tagged).expect("the tagged tone curve");
+    for x in [0.01, 0.05, 0.2, 0.6] {
+        assert!((tags.apply(x) - rendered.apply(x)).abs() < 0.003, "the tag follows the render at {x}");
+    }
+}
+
+/// One wide segment (over two stops, as between sparse knots at a toe or shoulder) that is steeper than its
+/// neighbours by more than a narrow spike would be is the curve's own shape, not the posterisation band: it keeps
+/// its knots in the render.
+#[test]
+fn fitted_tone_wide_steeper_segment_is_unchanged() {
+    // elasticity 0.4 everywhere but 1.6 over the wide segment 15 (1.6 in natural-log input)
+    let mut u = [0.0f64; 32];
+    let mut v = [0.005f64.ln(); 32];
+    u[0] = 0.004f64.ln();
+    for i in 1..32 {
+        let (du, elasticity) = if i == 16 { (1.6, 1.6) } else { (0.2, 0.4) };
+        u[i] = u[i - 1] + du;
+        v[i] = v[i - 1] + elasticity * du;
+    }
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| [u[i].exp() as f32, (v[i].exp() - ELASTICITY_BLACK) as f32]);
+    let fitted = CameraTone::new(knots).unwrap();
+    let (rendered, _) = rendered_and_tagged(fitted);
+    assert_eq!(rendered, fitted, "a wide segment under the bound passes unchanged");
+}
+
+/// An ordinary quantile-fitted curve (31 segments of equal width in log input, the toe held at the fits' bound, a
+/// steepest mid segment well above its neighbours, a long flat shoulder) is not a #5186 band: the render keeps
+/// every knot. Elasticities of the segments, steepest first at the toe, then a mid segment of 3.0 between 1.8s.
+#[test]
+fn fitted_tone_ordinary_quantile_curve_is_unchanged() {
+    let profile = [3.9, 2.5, 1.8, 3.0, 1.8, 1.2, 0.9];
+    let mut u = [0.002f64.ln(); 32];
+    let mut v = [(0.002f64 + ELASTICITY_BLACK).ln(); 32];
+    for i in 1..32 {
+        let elasticity = profile.get(i - 1).copied().unwrap_or(0.25);
+        u[i] = u[i - 1] + 0.25;
+        v[i] = v[i - 1] + elasticity * 0.25;
+    }
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| [u[i].exp() as f32, (v[i].exp() - ELASTICITY_BLACK) as f32]);
+    let fitted = CameraTone::new(knots).unwrap();
+    let (rendered, _) = rendered_and_tagged(fitted);
+    assert_eq!(rendered, fitted, "a curve with ordinary steeper and flatter stretches passes unchanged");
 }
 
 /// The merged DNG declares the white balance its source shows, also when the look's matrix doesn't keep white
@@ -2624,9 +3148,9 @@ fn corpus_raf_colour_and_white_balance() {
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     // (the GFX100S shares the GFX 100's measured sensor, so its white balance is in Kelvin through those
-    // matrices; the X-T2 and X-T20 have none and stay relative)
+    // matrices; the X-T2 and X-T20 have none but read Kelvin from the RAF's own Illuminant A / D65 neutral pair, #730)
     for (name, accepted, kelvin) in
-        [("raf-fuji-xt2-865.raf", true, false), ("raf-fuji-gfx100s-4503.raf", true, true), ("raf-fuji-xt20-compressed.raf", true, false)]
+        [("raf-fuji-xt2-865.raf", true, true), ("raf-fuji-gfx100s-4503.raf", true, true), ("raf-fuji-xt20-compressed.raf", true, true)]
     {
         let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
         let header = crate::files::probe_bytes(name, &bytes).unwrap();
@@ -2846,6 +3370,133 @@ fn clipped_fit_falls_back_to_all_pixels() {
     assert!(without_clipped(&sensor, &[true; 3]).is_none(), "a mask of another size is ignored");
 }
 
+/// A frame whose upper quarter is a pale, unclipped sky: white in the camera's JPEG, with the sensor's channels
+/// near their ceiling and a tint the colour matrix leaves in, under colourful foliage.
+fn pale_sky_scene() -> (Rgb32f, Rgb32f, Vec<bool>) {
+    let known = Mat3([[1.8, -0.4, -0.1], [-0.2, 1.5, -0.1], [-0.05, -0.3, 1.7]]);
+    let (w, h) = (96usize, 64usize);
+    let mut sensor = Rgb32f::new(w, h);
+    let mut reference = sensor.clone();
+    let mut seed = 0x2545_f491_u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f32::from((seed >> 16) as u16) / 65536.0
+    };
+    let camera = |p: [f32; 3]| {
+        let y = luminance_2020(p);
+        let o = 1.0 - (-2.5 * y).exp();
+        p.map(|v| (v * o / y).clamp(0.0, 0.97))
+    };
+    let white = known.inverse().unwrap().apply_f32([1.5; 3]);
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i < w * h / 4 {
+            let level = 0.9 + 0.2 * next();
+            *src = [white[0] * level * 1.08, white[1] * level * 0.92, white[2] * level * 1.12];
+            *dst = camera([1.5 * level; 3]);
+        } else {
+            let ev = 0.02 + next() * 0.4;
+            *src = [ev * (0.6 + next() * 0.8), ev, ev * (0.5 + next() * 0.8)];
+            *dst = camera(known.apply_f32(*src));
+        }
+    }
+    (sensor, reference, vec![false; w * h])
+}
+
+/// A file's baseline exposure doesn't change what its fitted look makes of a pale sky. The fit's pairs come from a
+/// fixed sensor range, so a baseline gain on the proxy pushed the brightest unclipped pixels out of it: the chroma
+/// curve never saw the sky go white in the camera's JPEG and left it tinted (an X-T50 frame, +0.72 EV, rendered
+/// its sky 8 b* too blue). The look is fitted and rendered at unit gain; a photo with no look keeps the baseline.
+#[test]
+fn a_fitted_looks_sky_does_not_depend_on_the_files_baseline_exposure() {
+    let (sensor, reference, clipped) = pale_sky_scene();
+    let sky = |baseline: f64| {
+        let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
+        let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+        let (_, t, look) = starting_colour_with(
+            &mut raw,
+            |_, t| {
+                // what `proxies` hands the fit: the sensor with the baseline exposure on it
+                let gain = 2f32.powf(t.baseline_exposure as f32);
+                let mut scaled = sensor.clone();
+                scaled.map_in_place(|p| p.map(|v| v * gain));
+                (fit_look(&scaled, &reference, &clipped, None), false)
+            },
+            |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+            |_, _| panic!("an accepted fit takes no dark tone fit"),
+        );
+        let look = look.expect("the fit accepts the look");
+        // as `load` renders a pixel: the look's matrix, the file's gain, then the tone with its chroma curve
+        let gain = 2f64.powf(t.baseline_exposure);
+        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+        let sky = &sensor.data[..sensor.data.len() / 4];
+        let chroma = sky
+            .iter()
+            .map(|x| {
+                let p = displayed(look.matrix.apply(x.map(|v| f64::from(v) * gain)), &tone);
+                let y = luma(p);
+                p.iter().map(|v| (v / y - 1.0).powi(2)).sum::<f64>().sqrt()
+            })
+            .sum::<f64>()
+            / sky.len() as f64;
+        (chroma, t.baseline_exposure)
+    };
+    let (plain, _) = sky(0.0);
+    let (with_baseline, gain_used) = sky(0.72);
+    assert_eq!(gain_used, 0.0, "a fitted look is rendered at unit gain");
+    assert!((with_baseline - plain).abs() < 0.01, "sky chroma {with_baseline} with the baseline, {plain} without");
+
+    // no fitted look: the baseline stays
+    let color = lightcraft_raw::ColorData { baseline_exposure: 0.72, ..Default::default() };
+    let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+    let (_, t, look) = starting_colour_with(&mut raw, |_, _| (None, false), |_, _| None, |_, _| None);
+    assert!(look.is_none());
+    assert_eq!(t.baseline_exposure, 0.72);
+}
+
+/// An imported camera profile without a tone curve keeps the tone of the look fitted to the camera's JPEG
+/// (`files::load`), and its render keeps the file's baseline exposure on the sensor. That tone is fitted with the
+/// baseline on too ([`starting_colour_at_file_gain`]): fitted at unit gain, it met input 0.72 EV brighter than it
+/// was fitted on (an X-T50 frame with a chart-made profile) and the render came out about that much too bright.
+#[test]
+fn a_kept_tone_is_fitted_with_the_baseline_its_profiles_render_keeps() {
+    let (sensor, reference, clipped) = pale_sky_scene();
+    let baseline = 0.72;
+    let error = |keep_baseline: bool| {
+        let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
+        let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+        let (_, _, look) = starting_colour_at(
+            keep_baseline,
+            &mut raw,
+            |_, t| {
+                // what `proxies` hands the fit: the sensor with the transform's baseline exposure on it
+                let gain = 2f32.powf(t.baseline_exposure as f32);
+                let mut scaled = sensor.clone();
+                scaled.map_in_place(|p| p.map(|v| v * gain));
+                (fit_look(&scaled, &reference, &clipped, None), false)
+            },
+            |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+            |_, _| panic!("an accepted fit takes no dark tone fit"),
+        );
+        let look = look.expect("the fit accepts the look");
+        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+        // the profile's render of the foliage: the file's gain on the sensor, a matrix (here the one the look was
+        // fitted with), then the kept tone; against the camera's JPEG
+        let gain = 2f64.powf(baseline);
+        let foliage = sensor.data.len() / 4..sensor.data.len();
+        let off: f64 = foliage
+            .clone()
+            .map(|i| {
+                let p = displayed(look.matrix.apply(sensor.data[i].map(|v| f64::from(v) * gain)), &tone);
+                (luma(p) / luma(reference.data[i].map(f64::from))).log2().abs()
+            })
+            .sum();
+        off / foliage.len() as f64
+    };
+    let (kept, unit) = (error(true), error(false));
+    assert!(kept < 0.05, "a tone fitted with the baseline renders {kept:.3} stops from the camera's JPEG");
+    assert!(unit > 10.0 * kept, "fitted without it: {unit:.3} stops, against {kept:.3}");
+}
+
 /// Quantile matching is tried first; the conditional-median fit is the fallback and is used
 /// only where the quantile look misses the acceptance gates, so no photo loses its look.
 #[test]
@@ -2866,6 +3517,96 @@ fn tone_fit_order_quantile_first_conditional_median_as_fallback() {
     let swapped = fit_pairs_ordered(&sensor, &reference, None, &[ToneFit::ConditionalMedian, ToneFit::Quantile]).unwrap();
     let conditional = fit_pairs_ordered(&sensor, &reference, None, &[ToneFit::ConditionalMedian]).unwrap();
     assert_eq!(swapped.tone, conditional.tone);
+}
+
+/// A white sheet filling the frame around a darker subject, as in an ILCE-7M3 burst that posterised: in the sensor
+/// proxy the sheet brightens toward the frame's edges (0.18 in the middle, 0.41 at the corners), while the camera JPEG
+/// renders the edges darker than its global curve does (its own vignetting or local tone: 2.3 EV at the corners). The
+/// brightest scene pixels are then the ones the JPEG renders darker than the sheet's middle. Returns the sensor proxy
+/// and the camera JPEG proxy.
+fn edge_brightened_sheet() -> (Rgb32f, Rgb32f) {
+    let known = Mat3([[1.8, -0.4, -0.1], [-0.2, 1.5, -0.1], [-0.05, -0.3, 1.7]]);
+    let (w, h) = (96usize, 64usize);
+    let mut sensor = Rgb32f::new(w, h);
+    let mut reference = sensor.clone();
+    let mut seed = 0x51ed_270b_u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f32::from((seed >> 16) as u16) / 65536.0
+    };
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let (dx, dy) = ((i % w) as f32 / (w - 1) as f32 * 2.0 - 1.0, (i / w) as f32 / (h - 1) as f32 * 2.0 - 1.0);
+        let r2 = (dx * dx + dy * dy) / 2.0;
+        let subject = ((dx + 0.15) / 0.45).powi(2) + (dy / 0.6).powi(2) < 1.0;
+        let (y, tint) = if subject {
+            // a darker, warm subject (skin, a blanket)
+            (0.04 + 0.08 * next(), [1.0 + 0.5 * next(), 0.8, 0.55 + 0.3 * next()])
+        } else {
+            // the sheet, brighter toward the edges in the raw, with a little colour from the room
+            (0.18 * 2f32.powf(1.2 * r2) * (0.95 + 0.1 * next()), [0.85 + 0.3 * next(), 1.0, 0.85 + 0.3 * next()])
+        };
+        *src = tint.map(|v| v * y / luminance_2020(tint));
+        let p = known.apply_f32(*src);
+        let l = luminance_2020(p);
+        let edges = 2f32.powf(-2.3 * r2);
+        *dst = p.map(|v| v * (1.0 - (-2.5 * l).exp()) / l * edges);
+    }
+    (sensor, reference)
+}
+
+/// The conditional-median fallback is refused when its pooling holds a wide scene range at one level: on a frame whose
+/// camera JPEG is darker toward the edges, where the raw is brightest, the JPEG's medians fall as the scene brightens,
+/// and the pooled curve held everything above the sheet's middle at one grey (a flat top over 1.2 stops on the
+/// ILCE-7M3 frames). The quantile look misses the gates there, as on those frames (by 0.04), so the photo gets no
+/// full look.
+#[test]
+fn conditional_median_refuses_a_curve_pooled_over_a_wide_scene_range() {
+    let (sensor, reference) = edge_brightened_sheet();
+    assert!(fit_pairs_ordered(&sensor, &reference, None, &[ToneFit::Quantile]).is_none(), "the quantile look misses the gates");
+    let look = fit_pairs(&sensor, &reference);
+    assert!(look.is_none(), "no look from a pooled curve: {:?}", look.map(|l| *l.tone.knots()));
+
+    // The same on luminance pairs alone: the JPEG's median falls by a third over the scene's brighter stop.
+    let ramp = |n: usize, f: &dyn Fn(f64) -> f64| -> Vec<(f64, f64)> {
+        (0..n).map(|i| 0.02 * 25f64.powf(i as f64 / (n - 1) as f64)).map(|x| (x, f(x))).collect()
+    };
+    let curve = |x: f64| 1.0 - (-2.5 * x).exp();
+    let falling = ramp(4000, &|x| if x < 0.25 { curve(x) } else { curve(0.25) * (0.25 / x).powf(0.6) });
+    assert!(fit_tone_conditional(falling).is_none(), "a pooled block over the top 1.0 stop");
+    // A short dip (about two bins) still pools into a flat step and the curve is kept, as before.
+    let dip = ramp(4000, &|x| if (0.095..0.115).contains(&x) { curve(0.095) * 0.92 } else { curve(x) });
+    let tone = fit_tone_conditional(dip).expect("a short pooled step is kept");
+    let knots = tone.knots();
+    let flat = knots.windows(2).filter(|w| w[1][1] == w[0][1]).count();
+    assert!((1..=3).contains(&flat), "the dip pools into one short step: {knots:?}");
+}
+
+/// The pooling limit is half a stop between a block's first and last knot: the same five pooled bins are kept when
+/// their knots span just under it and refused just over it, so a knot off by one or another limit fails here. It
+/// can't tell `>` from `>=`, which only differ at exactly half a stop.
+#[test]
+fn conditional_median_pooling_limit_is_half_a_stop() {
+    let curve = |x: f64| 1.0 - (-2.5 * x).exp();
+    // 32 bins of 100 samples, log-spaced over `range` stops. The JPEG falls a little over bins 12-16 (samples
+    // 1200-1699), so they pool into one block; the bins on either side stay below and above it, so it takes no more.
+    let falling_bins = |range: f64| -> (Vec<(f64, f64)>, f32) {
+        let n = 3200;
+        let x = |i: usize| 0.05 * 2f64.powf(range * i as f64 / (n - 1) as f64);
+        let top = curve(x(1200));
+        let pairs =
+            (0..n).map(|i| (x(i), if (1200..1700).contains(&i) { top * (1.0 - 1e-4 * (i - 1200) as f64 / 500.0) } else { curve(x(i)) })).collect();
+        // a bin's knot is its upper middle sample (`median`), so the block spans the knots of bins 12 and 16
+        (pairs, (x(1650) / x(1250)).log2() as f32)
+    };
+    let (below, span) = falling_bins(0.48 * 3199.0 / 400.0);
+    assert!((0.47..0.5).contains(&span), "just under half a stop: {span}");
+    let tone = fit_tone_conditional(below).expect("a block over just under half a stop is kept");
+    // pooled into one level (the elasticity limit then eases the step's last knot into the rise after it)
+    let knots = tone.knots();
+    assert!(knots[12..16].iter().all(|k| k[1] == knots[12][1]), "the bins pool into one step: {knots:?}");
+    let (above, span) = falling_bins(0.52 * 3199.0 / 400.0);
+    assert!((0.5..0.53).contains(&span), "just over half a stop: {span}");
+    assert!(fit_tone_conditional(above).is_none(), "a block over just over half a stop is refused");
 }
 
 /// The camera look of `scene` (the known matrix of these tests, then a bright camera curve).
@@ -3260,7 +4001,7 @@ fn monochrome_look_reads_the_files_black_and_white_jpeg() {
 fn the_look_is_fitted_on_the_vignetting_corrected_sensor() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     let (w, h) = (192usize, 128usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3285,7 +4026,7 @@ fn the_look_is_fitted_on_the_vignetting_corrected_sensor() {
 fn the_colour_look_is_fitted_on_the_vignetting_corrected_sensor() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     let (w, h) = (192usize, 128usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3311,7 +4052,7 @@ fn the_colour_look_is_fitted_on_the_vignetting_corrected_sensor() {
 fn a_lens_database_vignetting_reaches_the_fit_as_far_as_the_camera_jpeg_shows_it() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, LensSource};
     let (w, h) = (192usize, 128usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3353,6 +4094,12 @@ fn a_lens_database_vignetting_reaches_the_fit_as_far_as_the_camera_jpeg_shows_it
     let (raw, bytes) = grey_raw_with_jpeg((w, h), vignetted, scene, tint);
     let (with_profile, without) = (colour_at_quarter(&raw, &bytes, Some(&database)), colour_at_quarter(&raw, &bytes, None));
     assert!(without > with_profile + 0.03, "without the profile the colour fit's curve brightens: {without} vs {with_profile}");
+
+    // a profile chosen by hand (issue #1049) describes the lens as a looked-up one does: the same share reaches the fit
+    let chosen = EmbeddedLens { source: LensSource::Chosen, ..database };
+    let (raw, bytes) = grey_raw_with_jpeg((w, h), vignetted, vignetted, [1.0; 3]);
+    let (by_hand, looked_up) = (at_quarter(&raw, &bytes, Some(&chosen)), at_quarter(&raw, &bytes, Some(&database)));
+    assert!((by_hand - looked_up).abs() < 0.01, "an uncorrected JPEG, chosen as looked up: {by_hand} vs {looked_up}");
 }
 
 /// A lens-warped sensor proxy gets the vignetting gain of the position it samples, as the render applies it: the
@@ -3362,7 +4109,7 @@ fn the_vignetting_correction_is_applied_before_the_lens_warp() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     // twice the 384 px proxy edge: the demosaiced proxy of this linear raw is then the size a warp needs (bins of 2)
     let (w, h) = (768usize, 512usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3546,7 +4293,7 @@ fn dng_tone_fit_trains_on_dark_pixels() {
 fn dng_sensor_proxy_gets_the_embedded_vignetting_correction() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     let lens = EmbeddedLens {
-        vignette: Some(EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 }),
         ..Default::default()
     };
     let mut proxy = Rgb32f::new(96, 64);
@@ -3614,7 +4361,7 @@ fn dng_tone_gates_follow_the_files_own_tags() {
 fn dng_tone_fit_takes_a_lens_database_vignetting_as_far_as_the_camera_jpeg_shows_it() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, LensSource};
     let (w, h) = (384usize, 256usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3640,6 +4387,11 @@ fn dng_tone_fit_takes_a_lens_database_vignetting_as_far_as_the_camera_jpeg_shows
     assert!((with_profile - without).abs() < 0.01, "an uncorrected JPEG, as without the profile: {with_profile} vs {without}");
     let (with_profile, without) = (at_quarter(&scene, Some(&database)), at_quarter(&scene, None));
     assert!(without > with_profile + 0.03, "a corrected JPEG: without the profile the curve brightens: {without} vs {with_profile}");
+
+    // a profile chosen by hand (issue #1049) describes the lens as a looked-up one does: the same share reaches the fit
+    let chosen = EmbeddedLens { source: LensSource::Chosen, ..database };
+    let (by_hand, looked_up) = (at_quarter(&vignetted, Some(&chosen)), at_quarter(&vignetted, Some(&database)));
+    assert!((by_hand - looked_up).abs() < 0.01, "an uncorrected JPEG, chosen as looked up: {by_hand} vs {looked_up}");
 
     // the file's own vignetting data is what its camera applied: it reaches the fit whole, whatever the JPEG shows
     let file = EmbeddedLens { source: LensSource::File, ..database };
@@ -4024,6 +4776,52 @@ fn a_fitted_matrix_led_by_another_channel_is_refused() {
     assert!(plausible_matrix(&Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])));
 }
 
+/// #5230: a Sony ILCE-7RM3 frame that was almost all olive and yellow bokeh fitted a matrix that passed every
+/// holdout gate but tinted grey by 1.45 (cream whites, grey blues). Training pairs spanning only those hues,
+/// made by that matrix, are fitted with grey pulled back to neutral; the same kind of fit from a diverse
+/// scene (a Nikon Z 7II's) is kept as the least-squares solution.
+#[test]
+fn a_fit_from_one_hue_keeps_grey_neutral_and_a_diverse_fit_is_unchanged() {
+    use super::pairs::{MAX_NEUTRAL_TINT, fit_matrix, neutral_tint};
+    let pairs_of = |m: &Mat3, inputs: &[[f64; 3]]| -> Vec<([f64; 3], [f64; 3])> { inputs.iter().map(|x| (*x, m.apply(*x))).collect() };
+    let a7r3 = Mat3([[2.1826, -1.3582, 0.2936], [-0.5026, 1.6480, -0.1712], [0.5071, -1.3923, 1.6567]]);
+    assert!(neutral_tint(&a7r3) > 1.4, "the reported fit tints grey");
+    // olive and yellow hues only, at three brightness levels
+    let mut olive = Vec::new();
+    for level in [0.15, 0.4, 0.8] {
+        for r in 0..5 {
+            for g in 0..5 {
+                for b in 0..5 {
+                    let (r, g, b) = (0.8 + 0.1 * f64::from(r), 0.9 + 0.05 * f64::from(g), 0.2 + 0.075 * f64::from(b));
+                    olive.push([level * r, level * g, level * b]);
+                }
+            }
+        }
+    }
+    let fitted = fit_matrix(&pairs_of(&a7r3, &olive), true).expect("an anchored fit is kept");
+    assert!(neutral_tint(&fitted) <= MAX_NEUTRAL_TINT, "grey is back near neutral: {:?}", fitted.0);
+    assert!(neutral_tint(&fitted) < neutral_tint(&a7r3));
+
+    let z7_ii = Mat3([[1.791, -0.633, -0.149], [-0.305, 1.390, -0.089], [-0.020, -1.653, 2.675]]);
+    assert!(neutral_tint(&z7_ii) <= MAX_NEUTRAL_TINT);
+    let levels = [0.1, 0.35, 0.7, 1.0];
+    let mut diverse = Vec::new();
+    for r in levels {
+        for g in levels {
+            for b in levels {
+                diverse.push([r, g, b]);
+                diverse.push([0.5 * r + 0.05, 0.5 * g + 0.05, 0.5 * b + 0.05]);
+            }
+        }
+    }
+    let kept = fit_matrix(&pairs_of(&z7_ii, &diverse), true).expect("a neutral fit is kept");
+    for (row, want) in kept.0.iter().zip(&z7_ii.0) {
+        for (got, want) in row.iter().zip(want) {
+            assert!((got - want).abs() < 0.03, "{:?} vs {:?}", kept.0, z7_ii.0);
+        }
+    }
+}
+
 /// Build camera JPEGs that apply none, some, or all of an off-centre database vignette before distortion and
 /// framing. Both the file look and the pooled colour and tone samples must follow the JPEG in the default crop.
 #[test]
@@ -4039,7 +4837,7 @@ fn external_profile_vignetting_precedes_geometry_in_every_orientation() {
     assert_eq!((sensor.width, sensor.height), (384, 256));
     let mut lens = synthetic_profile_lens();
     let vignette =
-        lightcraft_develop::EmbeddedVignette { k: [1.15, 0.3, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.34, 0.62), radius: 0.6 };
+        lightcraft_develop::EmbeddedVignette { k: [1.15, 0.3, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.34, 0.62), radius: 0.6 };
     lens.vignette = Some(vignette);
     sensor.map_in_place(|p| {
         transform.matrix.apply_f32(std::array::from_fn(|i| p[i] * transform.wb[i] * 2f32.powf(transform.baseline_exposure as f32)))
@@ -4120,7 +4918,7 @@ fn external_profile_vignetting_precedes_geometry_in_every_orientation() {
 #[test]
 fn camera_vignetting_amount_measures_the_share_the_jpeg_shows() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let gain = |i: usize| {
         lightcraft_pipeline::optics::embedded_vignette_gain(
@@ -4173,7 +4971,7 @@ fn camera_vignetting_amount_measures_the_share_the_jpeg_shows() {
 #[test]
 fn camera_vignetting_amount_is_not_misled_by_hues_gathered_in_the_corners() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let mut seed = 54321u32;
     let mut random = || {
@@ -4202,7 +5000,7 @@ fn camera_vignetting_amount_is_not_misled_by_hues_gathered_in_the_corners() {
 #[test]
 fn the_vignetting_gain_of_a_framed_proxy_is_taken_where_its_pixels_come_from() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let framing = Cr3Framing { scale: 0.92, offset: [0.02, -0.015] };
     let frame = ProxyFrame { orientation: lightcraft_geom::Orientation::Normal, framing: Some(framing), lens: None };
@@ -4227,7 +5025,7 @@ fn the_vignetting_gain_of_a_framed_proxy_is_taken_where_its_pixels_come_from() {
 #[test]
 fn camera_vignetting_amount_falls_back_and_leaves_out_what_it_cannot_measure() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let gains: Vec<f32> = (0..w * h)
         .map(|i| {
@@ -4301,7 +5099,7 @@ fn camera_vignetting_amount_falls_back_and_leaves_out_what_it_cannot_measure() {
 fn the_vignetting_gain_of_a_turned_proxy_is_taken_in_the_upright_frame() {
     use lightcraft_develop::EmbeddedVignette;
     use lightcraft_geom::{Orientation, Point};
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: Point::new(0.3, 0.6), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.3, 0.6), radius: 0.6 };
     let (w, h) = (96usize, 64usize);
     let (wf, hf) = (w as f64, h as f64);
     let normal = vignetting_gains(&Rgb32f::new(w, h), &vignette, ProxyFrame::new(Orientation::Normal));
@@ -4327,7 +5125,7 @@ fn the_vignetting_gain_of_a_turned_proxy_is_taken_in_the_upright_frame() {
 fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
     use lightcraft_develop::EmbeddedVignette;
     use lightcraft_geom::{Orientation, Point};
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96usize, 64usize);
     let framing = Cr3Framing { scale: 0.8, offset: [0.08, -0.06] };
     // a scene of unrelated brightnesses, one per sensor pixel
@@ -4359,6 +5157,49 @@ fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
         if shown == 1.0 {
             let unframed = measure(&reference, None);
             assert!(unframed < 0.9, "without the framing the gains are taken at the wrong places: {unframed}");
+        }
+    }
+}
+
+#[test]
+fn unprofiled_partial_look_checks_the_subject_colour_after_fitting_chroma() {
+    // The camera renders the wall brighter than the subject. Changing only the subject's
+    // colour keeps both tone candidates, but can change which completed look is closer.
+    for (subject, colour_matches) in [([1.0, 0.7, 0.55], true), ([1.0, 0.2, 0.3], false)] {
+        let wall = |i: usize| i * 17 % 10 < 7;
+        let mut sensor = Rgb32f::new(96, 64);
+        let mut reference = sensor.clone();
+        for (i, (x, t)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+            let y = 0.012 + 0.12 * ((i * 7919) % 6143) as f32 / 6143.0;
+            let source = if wall(i) { [1.0, 0.12, 0.55] } else { [1.0, 0.7, 0.55] };
+            let target = if wall(i) { [1.0, 0.04, 0.45] } else { subject };
+            *x = source.map(|c| c * y / luminance_2020(source));
+            let out = (0.017 + y * 1.6) * if wall(i) { 1.2 } else { 1.0 };
+            *t = target.map(|c| c * out / luminance_2020(target));
+        }
+        let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
+        let filtered = fit_partial_with(&sensor, &reference, &check, false).unwrap();
+        let selected = fit_partial(&sensor, &reference, &check).unwrap();
+        if colour_matches {
+            assert_eq!(selected.tone, filtered.tone, "keep the useful filtered subject tone");
+        } else {
+            // Every pixel is eligible for both training lists, so every third is held out of both.
+            let error = |look: &CameraLook| {
+                let map = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+                sensor
+                    .data
+                    .iter()
+                    .zip(&reference.data)
+                    .enumerate()
+                    .step_by(3)
+                    .filter(|(i, _)| !wall(*i))
+                    .map(|(_, (x, t))| {
+                        let p = displayed(look.matrix.apply(x.map(f64::from)), &map);
+                        p.into_iter().zip(t).map(|(v, t)| (v.max(0.0).powf(1.0 / 2.2) - f64::from(*t).powf(1.0 / 2.2)).powi(2)).sum::<f64>()
+                    })
+                    .sum::<f64>()
+            };
+            assert!(error(&selected) < error(&filtered), "the filtered curve worsens subject colour after fitting chroma");
         }
     }
 }

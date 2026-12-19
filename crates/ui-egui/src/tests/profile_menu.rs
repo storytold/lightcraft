@@ -32,6 +32,7 @@ fn a_folder_of_many_imported_profiles_scrolls_inside_the_window() {
             name: format!("Imported {i}"),
             group: FOLDER.into(),
             file: String::new(),
+            look: None,
         });
     }
     let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
@@ -49,4 +50,54 @@ fn a_folder_of_many_imported_profiles_scrolls_inside_the_window() {
     let rows: Vec<egui::Rect> = (0..80).filter_map(|i| widget(&h, &format!("profileMenu:group:lut:imported-{i}"))).collect();
     assert!(!rows.is_empty(), "no imported profile rows drawn");
     assert!(rows.iter().any(|r| !sub.contains_rect(*r)), "every row fits a 900 pt window");
+}
+
+/// A favourite or recent imported profile made for another camera than the active photo's is left out of the
+/// dropdown's Favorites and Recent and its groups, and out of the profile browser's Favorites: clicking it could only
+/// be refused. A profile for any camera stays, and the favourite itself is kept.
+#[test]
+fn other_cameras_profiles_stay_out_of_favorites_recent_and_the_browser() {
+    use lightcraft_engine::cmd::lut_profiles::{LookInfo, LutProfile};
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let photo = app.session.active().expect("an active photo");
+    let mine = app.session.catalog.photo(photo).unwrap().meta.camera.clone();
+    let look = |camera: &str| Some(LookInfo { camera_model: camera.into(), supports_amount: true, ..Default::default() });
+    for (id, group, camera) in [("lut:cam-other", "Other Camera Looks", "Nobody Cam ZZ"), ("lut:cam-any", "Any Camera Looks", "")] {
+        let p = LutProfile { id: id.into(), name: id.into(), group: group.into(), file: String::new(), look: look(camera) };
+        p.publish(&mut app.session.media.imported_profiles, None, None);
+        app.session.lut_profiles.push(p);
+        app.session.profile_favorites.push(id.into());
+        app.session.note_profile_used(id);
+    }
+    assert!(!lightcraft_pipeline::imported::camera_matches("Nobody Cam ZZ", &mine));
+    // the browser's Favorites
+    let ctx = egui::Context::default();
+    crate::theme::install_fonts(&ctx);
+    crate::theme::apply(&ctx);
+    let mut widgets = Vec::new();
+    for frame in 0..3 {
+        let raw = crate::headless::HeadlessView::raw_input(egui::vec2(400.0, 4000.0), 1.0, frame as f64 / 60.0, vec![]);
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| crate::panels::profiles::show(&mut app, ui, photo));
+        });
+        out.textures_delta.clear();
+        widgets = crate::widgets::take_registry(&ctx);
+    }
+    let has = |w: &[(String, egui::Rect)], id: &str| w.iter().any(|(x, _)| x == id);
+    assert!(has(&widgets, "profileCell:fav:lut:cam-any"), "a profile for any camera stays");
+    assert!(!has(&widgets, "profileCell:fav:lut:cam-other"), "the other camera's favourite is left out of the browser");
+    assert!(!has(&widgets, "profileCell:lut:cam-other"), "and out of its group");
+    // the dropdown
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.app.ui.right = crate::state::RightPanel::Edit;
+    h.settle(SETTLE);
+    go(&mut h, "ui.clickWidget", "dropdown:profile");
+    assert!(widget(&h, "profileMenu:fav:lut:cam-any").is_some(), "a profile for any camera stays in Favorites");
+    assert!(widget(&h, "profileMenu:recent:lut:cam-any").is_some(), "and in Recent");
+    assert!(widget(&h, "profileMenu:fav:lut:cam-other").is_none(), "left out of Favorites");
+    assert!(widget(&h, "profileMenu:recent:lut:cam-other").is_none(), "left out of Recent");
+    assert!(widget(&h, "profileMenu:lutGroupMenu:Other Camera Looks").is_none(), "left out of the groups");
+    assert!(h.app.session.profile_favorites.iter().any(|f| f == "lut:cam-other"), "the favourite is kept");
 }

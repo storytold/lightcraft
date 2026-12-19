@@ -270,7 +270,10 @@ fn a_drop_while_a_dialog_is_open_leaves_the_dialog_and_imports_nothing() {
 fn a_drop_and_its_hover_card_wait_behind_a_notice_prompt() {
     let dir = Scratch::new("prompt");
     let mut h = app(&dir);
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     h.step();
     assert!(h.app.widgets.iter().any(|(w, _)| w == "button:noticeOk"), "the notice is laid out");
@@ -1212,7 +1215,7 @@ fn second_auto_import_listing(h: &mut Headless, dir: &Scratch) {
 /// Apply Auto Import's listing now, before another frame can change what runs.
 fn apply_auto_import_listing(h: &mut Headless) {
     let ctx = h.view.ctx.clone();
-    assert!(crate::tasks::wait_for(&mut h.app, &ctx, "Auto Import", T), "the listing ends");
+    assert!(crate::tasks::wait_for(&mut h.app, &ctx, "Auto Import", crate::headless::test_wait(T)), "the listing ends");
 }
 
 /// An import that starts while Auto Import lists its watched folder: the new photo isn't marked as

@@ -71,7 +71,11 @@ impl Prepared {
             let develop = if self.fix {
                 lightcraft_pipeline::auto::auto_fix(&source.image, &info, &input.settings)
             } else {
-                let auto = lightcraft_pipeline::auto::auto_tone(&source.image, &info, &input.settings);
+                let auto = lightcraft_pipeline::auto::auto_tone(
+                    &lightcraft_pipeline::negative::positive(&source.image, &input.settings),
+                    &info,
+                    &input.settings,
+                );
                 let mut develop = (*input.settings).clone();
                 develop.light.exposure = auto.exposure;
                 develop.light.contrast = auto.contrast;
@@ -157,7 +161,12 @@ mod tests {
         assert_eq!(reply["photos"], 3);
         assert_eq!(app.session.commits(), before, "decoding cannot mutate the UI session");
         assert!(app.tasks.is_running("Auto Settings"));
-        assert!(crate::tasks::wait_for(&mut app, &egui::Context::default(), "Auto Settings", std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(
+            &mut app,
+            &egui::Context::default(),
+            "Auto Settings",
+            crate::headless::test_wait(std::time::Duration::from_secs(60))
+        ));
         assert_eq!(app.session.commits(), before + 1);
         for id in ids {
             assert_eq!(app.session.develop_of(id).unwrap().color.vibrance, 30.0);
@@ -185,7 +194,12 @@ mod tests {
         let reply = app.run("develop.autoFix", json!({})).unwrap();
         assert_eq!(reply["pending"], true);
         assert_eq!(app.session.commits(), before, "decoding cannot mutate the UI session");
-        assert!(crate::tasks::wait_for(&mut app, &egui::Context::default(), "Auto Fix", std::time::Duration::from_secs(60)));
+        assert!(crate::tasks::wait_for(
+            &mut app,
+            &egui::Context::default(),
+            "Auto Fix",
+            crate::headless::test_wait(std::time::Duration::from_secs(60))
+        ));
         assert_eq!(app.session.commits(), before + 1);
         for id in ids {
             assert_eq!(app.session.develop_of(id).unwrap().color.vibrance, 30.0, "photo {id:?} got the tone of Auto Settings");

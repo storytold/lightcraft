@@ -271,13 +271,19 @@ pub(crate) fn move_photos(app: &mut LightcraftApp, ids: Option<&[u64]>, path: &s
         params["ids"] = json!(ids);
     }
     let r = app.run("photo.moveToFolder", params)?;
+    keep_selection_visible(app);
+    Ok(r["moved"].as_u64().unwrap_or(0))
+}
+
+/// After a move: the photos no longer in the view leave the selection, and the active photo
+/// with them.
+pub(crate) fn keep_selection_visible(app: &mut LightcraftApp) {
     let visible: std::collections::HashSet<lightcraft_catalog::PhotoId> = app.session.visible_cloned().into_iter().collect();
     let sel = &mut app.session.selection;
     sel.ids.retain(|id| visible.contains(id));
     if sel.active.is_some_and(|a| !visible.contains(&a)) {
         sel.active = sel.ids.first().copied();
     }
-    Ok(r["moved"].as_u64().unwrap_or(0))
 }
 
 /// What a move of `n` photos into the folder `name` says: how many moved and that Undo moves them
@@ -330,6 +336,31 @@ fn locate_missing_item(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &FolderNod
         && let Err(e) = app.run("file.findMissing", json!({"within": n.path}))
     {
         app.toast(ui.ctx(), e);
+    }
+}
+
+/// Find Missing Photos Here of a folder's menu: the library's photos whose files are gone are looked for in this folder
+/// and the folders inside it (File ▸ Find Missing Photos… with this folder chosen), for files moved here outside
+/// LightCraft.
+/// `locate_on_menu` says whether Locate Missing Files… is on the same menu, so the "not on disk" toast may point to it.
+pub(super) fn find_missing_here_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str, locate_on_menu: bool) {
+    if entry("folder", crate::i18n::tr("Find Missing Photos Here"))
+        .tip(crate::i18n::tr("Looks in this folder and the folders inside it for the library's missing photos, and relinks them"))
+        .widget("folderFindMissingHere")
+        .show(ui)
+    {
+        // Checked at the click, not while the menu is open, so no frame stats the folder. A folder that moved or was
+        // deleted outside LightCraft has nothing to search in: point to Locate Missing Files… instead.
+        if !std::path::Path::new(path).is_dir() {
+            let text = if locate_on_menu {
+                crate::i18n::tr("This folder is not on disk. Use Locate Missing Files… to choose where its files went")
+            } else {
+                crate::i18n::tr("This folder is not on disk")
+            };
+            app.toast(ui.ctx(), text);
+        } else if let Err(e) = app.run("file.findMissing", json!({"folder": path})) {
+            app.toast(ui.ctx(), e);
+        }
     }
 }
 
@@ -472,6 +503,7 @@ fn folder_menu_for_library(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &Folde
     reveal_item(app, ui, path);
     folder_label_menu(app, ui, n);
     locate_missing_item(app, ui, n);
+    find_missing_here_item(app, ui, path, true);
     synchronize_item(app, ui, n, &label);
     rule(ui);
     if entry("folder", crate::i18n::tr("Remove from Library…"))
@@ -482,12 +514,11 @@ fn folder_menu_for_library(app: &mut LightcraftApp, ui: &mut egui::Ui, n: &Folde
     }
 }
 
-/// Show in Finder / Explorer, where the host can.
+/// Show in Finder / Explorer, where the host can. On Linux the reveal runs on a worker thread
+/// (`menus::reveal_path`), so a slow D-Bus call or opener never holds the window, and its error
+/// is toasted; elsewhere it runs in place and its error is dropped, as before.
 pub(super) fn reveal_item(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
-    if app.services.reveal.is_some()
-        && entry("folder", crate::i18n::tr(crate::menus::reveal_label())).show(ui)
-        && let Some(f) = app.services.reveal.as_mut()
-    {
-        let _ = f(path);
+    if app.services.reveal.is_some() && entry("folder", crate::i18n::tr(crate::menus::reveal_label())).widget("folder:showInFileManager").show(ui) {
+        let _ = crate::menus::reveal_path(app, path);
     }
 }

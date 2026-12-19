@@ -2,7 +2,7 @@
 //! embedded as XMP) next to it, and the photo is relinked to the DNG. The original stays on
 //! disk; undo relinks the photo to it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use lightcraft_catalog::{MediaKind, Op, Source};
 use serde_json::{Value, json};
@@ -18,6 +18,39 @@ fn dng_names(path: &str) -> impl Iterator<Item = std::path::PathBuf> {
     (1u64..).map(move |n| if n == 1 { dir.join(format!("{stem}.dng")) } else { dir.join(format!("{stem}-{n}.dng")) })
 }
 
+/// The DNGs already next to `path` under a name [`dng_names`] gives, whatever numbers are missing between them, in
+/// number order and with the names they have on disk (ASCII case ignored). Empty when the folder can't be listed.
+fn existing_dng_names(path: &str) -> Vec<PathBuf> {
+    let p = Path::new(path);
+    let dir = p.parent().unwrap_or(Path::new(""));
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
+    let Ok(entries) = std::fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) else { return Vec::new() };
+    let mut found: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let text = name.to_string_lossy();
+            let (base, ext) = text.rsplit_once('.')?;
+            if !ext.eq_ignore_ascii_case("dng") || !base.get(..stem.len())?.eq_ignore_ascii_case(&stem) {
+                return None;
+            }
+            let rest = base.get(stem.len()..)?;
+            let n = if rest.is_empty() {
+                1
+            } else {
+                let digits = rest.strip_prefix('-')?;
+                if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                digits.parse::<u64>().ok().filter(|n| *n >= 2)?
+            };
+            Some((n, dir.join(&name)))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
 /// Write the DNG for raw file `path` (develop settings in `packet`) next to it under a free name;
 /// returns the new path. An empty `packet` writes no XMP.
 ///
@@ -25,12 +58,130 @@ fn dng_names(path: &str) -> impl Iterator<Item = std::path::PathBuf> {
 /// DNG deletes the raw copy): the encoded file must decode to the same raw data, and it is
 /// written to a temp file, synced, read back identical and only then given its name — never
 /// replacing an existing file. On any failure no DNG is left behind and the raw stays in use.
-pub(crate) fn write_dng_for(s: &Session, path: &str, packet: String) -> std::result::Result<String, String> {
-    write_dng_with(s.media.file_bytes.as_ref(), path, packet)
+///
+/// Takes the file reader instead of the session so imports can convert on a worker thread.
+pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
+    match write_dng(file_bytes, path, packet, None)? {
+        DngFile::Written(out) | DngFile::Existing(out) => Ok(out),
+    }
 }
 
-/// [`write_dng_for`] without the session (imports convert on a worker thread).
-pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
+/// Where a raw's DNG came from.
+pub(crate) enum DngFile {
+    /// Newly written under a free name.
+    Written(String),
+    /// A DNG next to the raw that already holds the same raw data and sensor/colour tags; nothing was written.
+    Existing(String),
+}
+
+/// [`write_dng_with`], except that a DNG next to the raw (`<stem>.dng`, `<stem>-2.dng`…) holding the same raw data and
+/// sensor/colour tags as the one that would be written is reused instead of writing another one. Its embedded settings
+/// may be older than `packet`: the catalog is authoritative and an existing file is never replaced.
+///
+/// A matching DNG for which `taken` is false is preferred; when every match is taken, the first one is returned
+/// anyway (the caller decides what to do with it) and nothing is written.
+pub(crate) fn write_or_find_dng_for(s: &Session, path: &str, packet: String, taken: &dyn Fn(&str) -> bool) -> std::result::Result<DngFile, String> {
+    write_dng(s.media.file_bytes.as_ref(), path, packet, Some(taken))
+}
+
+/// Do two decoded rasters hold the same raw data (dimensions, channels and every sample)?
+fn same_raw_samples(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
+    (a.width, a.height, a.cpp) == (b.width, b.height, b.cpp)
+        && match (&a.data, &b.data) {
+            (lightcraft_raw::RawData::U16(a), lightcraft_raw::RawData::U16(b)) => a == b,
+            (lightcraft_raw::RawData::F32(a), lightcraft_raw::RawData::F32(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+            }
+            _ => false,
+        }
+}
+
+/// Would two decoded DNGs develop the same: the same raw data, levels and sensor/colour tags? The metadata (and the
+/// develop settings in it) is not compared.
+fn same_dng_image(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
+    let tags = |r: &lightcraft_raw::RawImage| lightcraft_raw::RawInfo { metadata: Default::default(), ..r.info() };
+    same_raw_samples(a, b) && a.black == b.black && a.white == b.white && a.linearized == b.linearized && tags(a) == tags(b)
+}
+
+/// A DNG path and its size, read once, so that comparing many paths with one costs one stat each and only paths of
+/// the same size are compared as files.
+struct DngRef {
+    path: String,
+    len: Option<u64>,
+}
+
+impl DngRef {
+    fn new(path: &str) -> Self {
+        Self { path: path.to_string(), len: std::fs::metadata(path).ok().map(|m| m.len()) }
+    }
+
+    /// Do the two name the same DNG: the same text, or the same file on disk (a case-insensitive volume, a folder
+    /// reached through a symlink or `..`, a hard link)? Files that can't be read, or differ in size, are not.
+    fn same_file_as(&self, other: &DngRef) -> bool {
+        self.path == other.path
+            || (self.len.is_some()
+                && self.len == other.len
+                && lightcraft_catalog::safe_file::same_file(Path::new(&self.path), Path::new(&other.path)))
+    }
+}
+
+/// A catalog photo that is on a DNG.
+struct DngHolder {
+    id: lightcraft_catalog::PhotoId,
+    copy_of: Option<lightcraft_catalog::PhotoId>,
+    local: bool,
+    deleted: bool,
+    dng: DngRef,
+}
+
+/// Every catalog photo on a `.dng` file (ASCII case ignored); only such a file can be a DNG this command picked.
+fn dng_holders(catalog: &lightcraft_catalog::Catalog) -> Vec<DngHolder> {
+    catalog
+        .photos()
+        .filter_map(|o| match &o.source {
+            Source::File { path } if Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")) => {
+                Some(DngHolder { id: o.id, copy_of: o.copy_of, local: o.local, deleted: o.deleted, dng: DngRef::new(path) })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The first DNG next to `path` (not `path` itself) that decodes to the same image as `dng` ([`same_dng_image`]) and
+/// is not `taken`; when every match is taken, the first of them.
+fn find_same_dng(
+    file_bytes: Option<&crate::merge::ByteReader>,
+    path: &str,
+    dng: &lightcraft_raw::RawImage,
+    taken: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let mut first_taken = None;
+    for cand in existing_dng_names(path) {
+        let cand = cand.to_string_lossy().to_string();
+        if Path::new(&cand) == Path::new(path) {
+            continue;
+        }
+        let bytes = match file_bytes {
+            Some(r) => r(&cand).ok(),
+            None => std::fs::read(&cand).ok(),
+        };
+        let Some(other) = bytes.and_then(|b| lightcraft_raw::decode(&b).ok()) else { continue };
+        if same_dng_image(&other, dng) {
+            if !taken(&cand) {
+                return Some(cand);
+            }
+            first_taken.get_or_insert(cand);
+        }
+    }
+    first_taken
+}
+
+fn write_dng(
+    file_bytes: Option<&crate::merge::ByteReader>,
+    path: &str,
+    packet: String,
+    reuse: Option<&dyn Fn(&str) -> bool>,
+) -> std::result::Result<DngFile, String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
         None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
@@ -41,27 +192,33 @@ pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path
     let dng = lightcraft_raw::write_dng(&raw, &lightcraft_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
         .map_err(|e| e.to_string())?;
     let back = lightcraft_raw::decode(&dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
-    let same = match (&back.data, &raw.data) {
-        (lightcraft_raw::RawData::U16(a), lightcraft_raw::RawData::U16(b)) => a == b,
-        (lightcraft_raw::RawData::F32(a), lightcraft_raw::RawData::F32(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
-        }
-        _ => false,
-    };
-    if (back.width, back.height, back.cpp) != (raw.width, raw.height, raw.cpp) || !same {
+    if !same_raw_samples(&back, &raw) {
         return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
     }
-    drop((raw, back));
+    drop(raw);
+    // compared with what would be written, not with the raw: writing a DNG may restate its tags
+    if let Some(taken) = reuse
+        && let Some(existing) = find_same_dng(file_bytes, path, &back, taken)
+    {
+        return Ok(DngFile::Existing(existing));
+    }
+    drop(back);
     let out = lightcraft_catalog::safe_file::write_new_unique(&mut dng_names(path), &dng)
         .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
-    Ok(out.to_string_lossy().to_string())
+    Ok(DngFile::Written(out.to_string_lossy().to_string()))
 }
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.convertToDng";
-    let ids = s.targets(p)?;
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
     let mut ops = Vec::new();
     let mut converted = Vec::new();
+    // the DNGs converted to so far in this batch
+    let mut batch: Vec<DngRef> = Vec::new();
+    // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
+    // not change until the batch is committed
+    let holders = std::cell::OnceCell::new();
     let mut skipped = Vec::new();
     for id in ids {
         let Some(ph) = s.catalog.photo(id).cloned() else { continue };
@@ -82,21 +239,90 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             ]));
             continue;
         }
-        let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
-        match write_dng_for(s, path, packet) {
-            Ok(out) => {
+        let packet = s.sidecar_packet_of(&ph);
+        // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
+        // file), or a deleted record of only having browsed it in Local (restoring that one would do the same),
+        // other than this photo and its virtual copies, that is on the DNG.
+        let held_in_library = |dng: &DngRef| {
+            holders
+                .get_or_init(|| dng_holders(&s.catalog))
+                .iter()
+                .any(|o| (!o.local || o.deleted) && o.id != id && o.copy_of != Some(id) && o.dng.same_file_as(dng))
+        };
+        // earlier in this batch (nothing is committed yet)
+        let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.same_file_as(dng));
+        match write_or_find_dng_for(s, path, packet, &|dng| {
+            let dng = DngRef::new(dng);
+            held_in_library(&dng) || held_in_batch(&dng)
+        }) {
+            Ok(file) => {
+                let (out, reused) = match file {
+                    DngFile::Written(out) => (out, false),
+                    DngFile::Existing(out) => (out, true),
+                };
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                let out_ref = DngRef::new(&out);
+                // another photo uses it already
+                if reused && held_in_library(&out_ref) {
+                    skipped.push(json!([id.0, format!("its DNG {file_name} is already in the library")]));
+                    continue;
+                }
+                if reused && held_in_batch(&out_ref) {
+                    skipped.push(json!([id.0, format!("its DNG {file_name} is already taken by another photo in this batch")]));
+                    continue;
+                }
+                // A record of only having browsed the DNG (Local) gives way to the photo that comes to its file, in
+                // this batch, so undo brings it back; one that holds something of the person's (a rating, an edit, a
+                // place in an album) is kept, and then the DNG is not taken: two records would save to one sidecar.
+                if reused {
+                    let browsed: std::collections::HashSet<String> = holders
+                        .get_or_init(|| dng_holders(&s.catalog))
+                        .iter()
+                        .filter(|o| o.local && !o.deleted && o.id != id && o.copy_of != Some(id) && o.dng.same_file_as(&out_ref))
+                        .map(|o| o.dng.path.clone())
+                        .collect();
+                    let local = s.catalog.local_records_of(&browsed);
+                    if !local.kept.is_empty() {
+                        skipped.push(json!([
+                            id.0,
+                            format!("its DNG {file_name} was rated, edited or put in an album while browsing it in Local: it was not taken")
+                        ]));
+                        continue;
+                    }
+                    ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
+                }
+                // the DNG's length, not the raw's, is on record: a folder scan compares the file on disk with it
+                let dng_size = std::fs::metadata(&out).map(|m| m.len()).ok();
                 // virtual copies of this photo follow it to the DNG
+                let mut relinked = Vec::new();
                 for c in s.catalog.photos().filter(|c| c.copy_of == Some(id)) {
+                    relinked.push(c.id);
                     ops.push(Op::Relink {
                         id: c.id,
                         file_name: file_name.clone(),
                         source: Source::File { path: out.clone() },
                         format: Some("DNG".into()),
+                        kind: Some(lightcraft_catalog::MediaKind::Raw),
                     });
+                    ops.extend(dng_size.and_then(|n| size_op(c, n)));
+                    // a DNG edits in Kelvin: the raw's stored scale does not follow
+                    ops.extend(c.source_relative_wb.map(|_| Op::SetSourceWb { id: c.id, wb: c.as_shot_wb, relative: None }));
                 }
-                ops.push(Op::Relink { id, file_name, source: Source::File { path: out.clone() }, format: Some("DNG".into()) });
-                converted.push(json!({"id": id.0, "path": out, "original": path}));
+                ops.push(Op::Relink {
+                    id,
+                    file_name,
+                    source: Source::File { path: out.clone() },
+                    format: Some("DNG".into()),
+                    kind: Some(lightcraft_catalog::MediaKind::Raw),
+                });
+                ops.extend(dng_size.and_then(|n| size_op(&ph, n)));
+                ops.extend(ph.source_relative_wb.map(|_| Op::SetSourceWb { id, wb: ph.as_shot_wb, relative: None }));
+                relinked.push(id);
+                // the DNG is another file than the one a lens lookup remembered finding nothing in (the decode the
+                // lookup reads may differ): the photos pointed at it are looked up again
+                ops.extend(clear_lens_stamps(&s.catalog, relinked));
+                converted.push(json!({"id": id.0, "path": out, "original": path, "reused": reused}));
+                batch.push(out_ref);
             }
             Err(e) => skipped.push(json!([id.0, e])),
         }
@@ -114,7 +340,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Convert to DNG",
         ["Photo"],
         None,
-        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept → {converted: [{id, path, original}], skipped}",
+        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed; a photo whose DNG another photo already uses (a deleted one too) is skipped → {converted: [{id, path, original, reused}], skipped}",
         has_selection,
         convert
     )]
@@ -189,15 +415,79 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
         written.push(path.to_string());
         Ok(())
     };
-    let to = crate::export::Destination { dir, exact: None };
-    crate::export::export_batch(s, &[id], opts, &to, &mut write, &|path| Path::new(path).exists()).map_err(|e| bad(C, e))?;
+    let to = crate::export::Destination { dir: dir.clone(), exact: None };
+    crate::export::export_batch(s, &[id], opts, &to, &mut write, crate::export::Disk::native()).map_err(|e| bad(C, e))?;
     let ext = format!(".{}", opts.format.extension());
     let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(C, "nothing was written"))?;
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
-    let new = r["imported"].get(0).and_then(Value::as_u64).ok_or_else(|| bad(C, "the edit copy could not be added"))?;
-    // stack: the edit on top of the original, expanded so both show
-    let _ = s.execute("stack.group", &json!({"ids": [new, id.0], "top": new, "collapsed": false}));
+    let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
+        // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
+        // is the one to open, and the file just written is an orphan nobody would ever see (#3617), unless import
+        // restored a trashed copy by relinking it to this very file
+        let existing = r["restored"]
+            .get(0)
+            .and_then(Value::as_u64)
+            .or_else(|| r["duplicates"].get(0).and_then(|d| d["existing"].as_u64()))
+            .and_then(|i| s.catalog.photo(lightcraft_catalog::PhotoId(i)))
+            .filter(|p| !p.deleted)
+            .and_then(|p| match &p.source {
+                // only a copy this command could have made (next to the original, named `<name>-Edit…`: same bytes
+                // alone don't make another photo this one's copy) and whose file is still there
+                Source::File { path } if is_edit_copy_name(&ph.file_name, &dir, path) && Path::new(path).is_file() => Some((p.id.0, path.clone())),
+                _ => None,
+            });
+        if existing.as_ref().is_none_or(|(_, path)| *path != out) {
+            let _ = std::fs::remove_file(&out);
+        }
+        return match existing {
+            Some((copy, path)) => {
+                // as for a new copy, it ends on top of the original's stack and the stack is open, so both show: a restored
+                // copy left its stack when it was deleted, and one still in it may be under the original or collapsed
+                let shown = s
+                    .catalog
+                    .stack_of(lightcraft_catalog::PhotoId(copy))
+                    .is_some_and(|st| st.photos.contains(&id) && st.top().0 == copy && !st.collapsed);
+                if !shown {
+                    stack_on_top(s, copy, id.0);
+                }
+                Ok(json!({"path": path, "id": copy, "original": id.0}))
+            }
+            None => Err(bad(C, "the edit copy could not be added")),
+        };
+    };
+    stack_on_top(s, new, id.0);
     Ok(json!({"path": out, "id": new, "original": id.0}))
+}
+
+/// Whether `copy` is where and as `edit_copy` names the copy of the photo called `original_name` in `dir`: in `dir`, with a
+/// file name that starts with the original's name and `-Edit` (a `-2` for a taken name follows it).
+fn is_edit_copy_name(original_name: &str, dir: &str, copy: &str) -> bool {
+    let same = |a: &str, b: &str| a.replace('\\', "/").trim_end_matches('/') == b.replace('\\', "/").trim_end_matches('/');
+    let copy = Path::new(copy);
+    let stem = Path::new(original_name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let copy_stem = copy.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    !stem.is_empty() && copy.parent().is_some_and(|p| same(&p.to_string_lossy(), dir)) && copy_stem.starts_with(&format!("{stem}-Edit"))
+}
+
+/// Stack an edit copy on top of its original, expanded so both show.
+fn stack_on_top(s: &mut Session, copy: u64, original: u64) {
+    if let Err(e) = s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false})) {
+        log::warn!("the edit copy was added but not stacked with its original: {e}");
+    }
+}
+
+/// The op that records `file_size` as `ph`'s file's length, everything else about its content kept, or `None` when it
+/// already is.
+fn size_op(ph: &lightcraft_catalog::Photo, file_size: u64) -> Option<Op> {
+    (ph.file_size != file_size).then(|| Op::SetContent {
+        id: ph.id,
+        width: ph.width,
+        height: ph.height,
+        file_size,
+        content_hash: ph.content_hash.clone(),
+        preview_only: ph.preview_only.clone(),
+        preview_checked: ph.preview_checked.clone(),
+    })
 }
 
 /// The op that brings a photo up to date with what its file is now (`info`, a fresh probe), or
@@ -205,26 +495,50 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
 /// file relinked), i.e. a change of [`lightcraft_catalog::Photo::preview_only`], and a
 /// preview-only photo this version hasn't checked yet: its stamp is refreshed so it isn't probed
 /// again (see [`lightcraft_catalog::Photo::preview_checked`]).
-pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: crate::media::ProbeInfo) -> Option<Op> {
-    let preview_checked = ph.preview_stamp(&info.preview_only);
+pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Op> {
+    // A partial probe must not erase the catalog's classification when it has no format.
+    let known_type = !info.format.is_empty();
+    let format = if known_type { &info.format } else { &ph.format };
+    let classification = (known_type && (ph.kind != info.kind || ph.format != info.format)).then(|| Op::Relink {
+        id,
+        file_name: ph.file_name.clone(),
+        source: ph.source.clone(),
+        format: Some(info.format.clone()),
+        kind: Some(info.kind),
+    });
+    match (classification, content_facts_op(id, ph, format, info)) {
+        (Some(classification), Some(content)) => Some(Op::Batch { ops: vec![classification, content] }),
+        (Some(op), None) | (None, Some(op)) => Some(op),
+        (None, None) => None,
+    }
+}
+
+/// Content facts after a caller's classification change, stamped for its effective format.
+pub(crate) fn content_facts_op(
+    id: lightcraft_catalog::PhotoId,
+    ph: &lightcraft_catalog::Photo,
+    format: &str,
+    info: &crate::media::ProbeInfo,
+) -> Option<Op> {
+    let preview_checked = lightcraft_catalog::preview_stamp_for(format, &info.preview_only);
     let same = info.content_hash == ph.content_hash
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
         && info.preview_only == ph.preview_only
         && preview_checked == ph.preview_checked;
-    (!same).then_some(Op::SetContent {
+    (!same).then(|| Op::SetContent {
         id,
         width: info.width,
         height: info.height,
         file_size: info.file_size,
-        content_hash: info.content_hash,
-        preview_only: info.preview_only,
+        content_hash: info.content_hash.clone(),
+        preview_only: info.preview_only.clone(),
         preview_checked,
     })
 }
 
 /// Ops that fill a photo's empty camera fields (camera, lens, exposure, GPS, capture time) from a fresh probe.
-fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
+pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
     let (mut m, src) = (ph.meta.clone(), &info.meta);
     let before = m.clone();
     if m.camera.is_empty() {
@@ -268,6 +582,34 @@ fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::P
     ops
 }
 
+/// A change to a metadata field the decode of the file may read (what the cached decode of a photo was made with).
+pub(crate) fn decoded_metadata_changed(old: &lightcraft_catalog::Meta, new: &lightcraft_catalog::Meta) -> bool {
+    old.camera != new.camera
+        || old.make != new.make
+        || old.lens != new.lens
+        || old.lens_make != new.lens_make
+        || old.shutter != new.shutter
+        || old.exposure_time != new.exposure_time
+        || old.focal_mm != new.focal_mm
+}
+
+/// A change to any metadata field a pending file probe could write back.
+pub(crate) fn render_metadata_changed(old: &lightcraft_catalog::Meta, new: &lightcraft_catalog::Meta) -> bool {
+    old.camera != new.camera
+        || old.make != new.make
+        || old.lens != new.lens
+        || old.lens_make != new.lens_make
+        || old.shutter != new.shutter
+        || old.exposure_time != new.exposure_time
+        || old.focal_mm != new.focal_mm
+        || old.aperture != new.aperture
+        || old.iso != new.iso
+        || old.flash != new.flash
+        || old.exposure_bias != new.exposure_bias
+        || old.serial_number != new.serial_number
+        || old.focus != new.focus
+}
+
 /// Repair only the shutter data an old import wrote, keeping independently edited metadata.
 fn repair_legacy_shutter(m: &mut lightcraft_catalog::Meta, src: &lightcraft_catalog::Meta) -> bool {
     if m.exposure_time.is_none()
@@ -294,7 +636,10 @@ fn legacy_shutter_text(t: f64) -> Option<String> {
 /// what import gave it, the lens correction is turned on as import would; an edited photo keeps
 /// its settings.
 pub(crate) fn lens_ops(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Vec<Op> {
-    if info.embedded_lens.as_ref() == ph.embedded_lens.as_deref() {
+    // a profile the user chose stays whatever the file says (issue #1049)
+    if info.embedded_lens.as_ref() == ph.embedded_lens.as_deref()
+        || ph.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen)
+    {
         return Vec::new();
     }
     let mut ops = vec![Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) }];
@@ -307,15 +652,38 @@ pub(crate) fn lens_ops(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog:
     ops
 }
 
-/// The op that gives a raw the as-shot white balance its file reads now (`info`, a fresh probe), or none when the
-/// catalog already has it or the photo is not a raw edited in Kelvin. A raw imported before its camera's matrices
-/// gave it a Kelvin scale keeps the relative scale's 6500 / 0 until a decode or Reload reads the file (issue #730).
-pub(crate) fn as_shot_wb_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Op> {
-    let read = info.as_shot_wb.filter(|(t, tint)| t.is_finite() && tint.is_finite())?;
-    (ph.develops_raw() && !ph.relative_wb() && ph.as_shot_wb != Some(read)).then_some(Op::SetAsShotWb { id, wb: Some(read) })
+/// Evaluate white balance using the source classification the same batch will apply.
+pub(crate) fn reload_wb_op(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo, camera: &str, same_path: bool) -> Option<Op> {
+    let (kind, format) = if info.format.is_empty() { (ph.kind, ph.format.as_str()) } else { (info.kind, info.format.as_str()) };
+    let (wb, mode) = if kind == lightcraft_catalog::MediaKind::Raw && info.preview_only.is_none() {
+        let same_source = match (super::missing::stored_hash(ph), info.content_hash.as_deref()) {
+            (Some(old), Some(new)) => old == new,
+            _ => same_path && (info.file_size == 0 || ph.file_size == 0 || ph.file_size == info.file_size),
+        };
+        let inferred = lightcraft_catalog::relative_wb_camera(format, camera);
+        let relative = if !info.meta.camera.is_empty() {
+            lightcraft_catalog::relative_wb_camera(format, &info.meta.camera)
+        } else if same_source && format.eq_ignore_ascii_case(&ph.format) {
+            ph.source_relative_wb.unwrap_or(inferred)
+        } else {
+            inferred
+        };
+        let previous = ph.as_shot_wb.filter(|_| same_source && ph.relative_wb() == relative);
+        let measured = info.as_shot_wb.filter(|(t, tint)| !relative && t.is_finite() && tint.is_finite());
+        (measured.or(previous), (relative != inferred).then_some(relative))
+    } else if info.format.is_empty() {
+        return None;
+    } else {
+        (None, None)
+    };
+    if mode != ph.source_relative_wb {
+        Some(Op::SetSourceWb { id: ph.id, wb, relative: mode })
+    } else {
+        (wb != ph.as_shot_wb).then_some(Op::SetAsShotWb { id: ph.id, wb })
+    }
 }
 
-/// The ops that bring photo `id` and its virtual copies up to date with what their file is now
+/// The ops that bring photo `id` and its same-file family up to date with what their file is now
 /// (`info`, a fresh probe), appended to `ops`; the photos they change are appended to `changed`.
 /// Reload and the preview-only recheck (`library.recheckPreviewOnly`) share it.
 pub(crate) fn reload_ops(
@@ -324,46 +692,111 @@ pub(crate) fn reload_ops(
     info: &crate::media::ProbeInfo,
     ops: &mut Vec<Op>,
     changed: &mut Vec<lightcraft_catalog::PhotoId>,
+    targets: impl IntoIterator<Item = lightcraft_catalog::PhotoId>,
+    metadata_target: impl Fn(lightcraft_catalog::PhotoId) -> bool,
 ) {
     let Some(ph) = cat.photo(id) else { return };
-    // camera fields the catalog lacks (e.g. a raw imported before its format was read) are filled in;
-    // nothing already set is overwritten
-    let meta_ops = fill_missing_meta(id, ph, info);
-    let mut mine: Vec<Op> =
-        content_op(id, ph, info.clone()).into_iter().chain(meta_ops).chain(lens_ops(id, ph, info)).chain(as_shot_wb_op(id, ph, info)).collect();
-    if !mine.is_empty() {
-        ops.append(&mut mine);
-        changed.push(id);
-    }
-    // virtual copies share the file
-    for c in cat.photos().filter(|c| c.copy_of == Some(id)) {
-        let mut meta = c.meta.clone();
-        // Copies share the source file but may have independently edited metadata. Repair only
-        // recognizable legacy shutter values, not every missing field on the copy.
-        let shutter_op = repair_legacy_shutter(&mut meta, &info.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) });
-        let theirs: Vec<Op> = content_op(c.id, c, info.clone())
-            .into_iter()
-            .chain(shutter_op)
-            .chain(lens_ops(c.id, c, info))
-            .chain(as_shot_wb_op(c.id, c, info))
-            .collect();
-        if !theirs.is_empty() {
-            ops.extend(theirs);
+    let mut lookup_changed = false;
+    let mut stamped = Vec::new();
+    // Only current same-file family members share a probe.
+    for c in targets.into_iter().filter_map(|id| cat.photo(id)).filter(|c| shares_reload_source(c, ph)) {
+        let metadata = if metadata_target(c.id) {
+            fill_missing_meta(c.id, c, info)
+        } else {
+            // Repair recognizable legacy shutter values without filling a copy's independent metadata.
+            let mut meta = c.meta.clone();
+            repair_legacy_shutter(&mut meta, &info.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
+        };
+        let camera = metadata
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::SetMeta { meta, .. } => Some(meta.camera.as_str()),
+                _ => None,
+            })
+            .unwrap_or(&c.meta.camera);
+        let wb = reload_wb_op(c, info, camera, true);
+        let lens = lens_ops(c.id, c, info);
+        lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_meta_changed(c, &metadata);
+        if !c.lens_checked.is_empty() {
+            stamped.push(c.id);
+        }
+        let before = ops.len();
+        ops.extend(content_op(c.id, c, info).into_iter().chain(metadata).chain(lens).chain(wb));
+        if ops.len() != before {
             changed.push(c.id);
         }
     }
+    // A changed lookup input makes every remembered miss for this read's file stale.
+    // Clearing the stamp alone does not count as reloading a photo.
+    if lookup_changed {
+        ops.extend(stamped.into_iter().map(|id| Op::SetLensChecked { id, checked: String::new() }));
+    }
+}
+
+/// Photo `id` and the photos of its virtual-copy family (its original when it is a copy, and that original's copies)
+/// that refer to the same file as `id` does now. A copy relinked to a file of its own, or an original whose copy
+/// was, is not in it: that is another file.
+pub(crate) fn file_family(cat: &lightcraft_catalog::Catalog, id: lightcraft_catalog::PhotoId) -> Vec<lightcraft_catalog::PhotoId> {
+    let Some(ph) = cat.photo(id) else { return Vec::new() };
+    let root = ph.copy_of.unwrap_or(id);
+    std::iter::once(id)
+        .chain(
+            std::iter::once(root)
+                .chain(cat.photos().filter(|c| c.copy_of == Some(root)).map(|c| c.id))
+                .filter(|m| *m != id && cat.photo(*m).is_some_and(|m| m.source == ph.source)),
+        )
+        .collect()
+}
+
+/// Whether `metadata`'s ops give `ph` another camera, lens or focal length: what a lens lookup reads of its metadata.
+pub(crate) fn lookup_meta_changed(ph: &lightcraft_catalog::Photo, metadata: &[Op]) -> bool {
+    metadata
+        .iter()
+        .any(|op| matches!(op, Op::SetMeta { meta, .. } if meta.camera != ph.meta.camera || meta.lens != ph.meta.lens || meta.focal_mm != ph.meta.focal_mm))
+}
+
+/// Whether a fresh probe of a photo's file (`info`) shows another file than the catalog has for `ph`, in what a
+/// lens lookup reads: its content, size, dimensions, or whether its raw data decodes. Unlike [`content_op`] it
+/// leaves out [`lightcraft_catalog::Photo::preview_checked`] and the wording of a preview-only reason: those follow
+/// the app version that read the file (an update rechecks ORFs and undecodable raws), not the file.
+pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    info.content_hash != ph.content_hash
+        || info.file_size != ph.file_size
+        || (info.width, info.height) != (ph.width, ph.height)
+        || info.preview_only.is_some() != ph.preview_only.is_some()
+}
+
+/// The ops that drop the remembered lens miss ([`lightcraft_catalog::Photo::lens_checked`]) of each photo of `ids`
+/// and of the photos that refer to the same file ([`file_family`]), for a step that points them at a file not
+/// confirmed to have the same content. Each photo once; photos without a stamp get none.
+pub(crate) fn clear_lens_stamps(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
+    let mut seen = std::collections::HashSet::new();
+    ids.into_iter()
+        .flat_map(|id| file_family(cat, id))
+        .filter(|m| cat.photo(*m).is_some_and(|p| !p.lens_checked.is_empty()) && seen.insert(*m))
+        .map(|id| Op::SetLensChecked { id, checked: String::new() })
+        .collect()
+}
+
+/// Copies share probe results only while both the family and the actual file agree.
+pub(crate) fn shares_reload_source(a: &lightcraft_catalog::Photo, b: &lightcraft_catalog::Photo) -> bool {
+    a.copy_of.unwrap_or(a.id) == b.copy_of.unwrap_or(b.id)
+        && matches!((&a.source, &b.source), (Source::File { path: a }, Source::File { path: b }) if a == b)
 }
 
 /// Re-read photos whose files changed on disk (an external editor saved them): new size,
 /// dimensions and content hash, cached sources dropped. The app runs the same steps
-/// ([`crate::cmd::reload`]) with the files read on a worker thread. → {reloaded: [ids]}
+/// ([`crate::cmd::reload`]) with the files read on a worker thread. → {reloaded: [ids], failed?: [{id, path, error}]}
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     use crate::cmd::reload as r;
     let items = r::plan(s, p)?;
-    let probe = r::file_probe(s);
-    let results = r::probe(probe.as_ref(), &items, &std::sync::atomic::AtomicBool::new(false), &|_| {});
-    let reloaded = r::apply(s, items, results)?;
-    Ok(r::to_json(&reloaded))
+    if items.is_empty() {
+        return Ok(r::Reloaded::default().to_json());
+    }
+    let probe = r::file_probe(s).ok_or_else(|| bad("photo.reload", "this session has no file access"))?;
+    let results = r::probe(Some(&probe), &items, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+    Ok(r::apply(s, items, results)?.to_json())
 }
 
 /// Duplicate: copy the file next to itself (`<name>-copy`, never overwriting) and add it with the
@@ -423,15 +856,18 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             has_selection,
             duplicate
         ),
-        cmd!(
-            "photo.reload",
-            "Reload from Disk",
-            ["Photo"],
-            None,
-            "{ids?} — re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable) and the reply is {background: true, count} unless `wait: true` → {reloaded}",
-            has_selection,
-            reload
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.reload",
+                "Reload from Disk",
+                ["Photo"],
+                None,
+                "{ids?} — re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable), and the reply is {background: true, count} unless `wait: true`; a session without file access rejects file targets → {reloaded, failed?: [{id, path, error}]}",
+                has_selection,
+                reload
+            )
+        },
         cmd!(
             "photo.editExternal",
             "Edit Copy for External Editor",
@@ -448,6 +884,92 @@ pub fn edit_specs() -> Vec<CommandSpec> {
 mod tests {
     use super::*;
     use lightcraft_catalog::{Photo, PhotoId, Source};
+
+    #[test]
+    fn review_reload_reads_white_balance_after_classification_and_camera() {
+        use lightcraft_catalog::MediaKind;
+        for selected_copy in [false, true] {
+            let mut s = Session::new();
+            let mut photo = Photo::new(PhotoId(1), Source::File { path: "/source.arw".into() }, "source.arw", "PNG", 8, 8, "");
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+            for id in [PhotoId(2), PhotoId(3)] {
+                photo.id = id;
+                photo.copy_of = Some(PhotoId(1));
+                photo.kind = MediaKind::Raw;
+                photo.format = "ARW".into();
+                photo.preview_only = Some("old unsupported raw".into());
+                photo.meta.camera = if id.0 == 2 { "SONY ILCE-7M2".into() } else { String::new() };
+                s.catalog.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+            }
+            let mut info =
+                crate::media::ProbeInfo { kind: MediaKind::Raw, format: "ARW".into(), as_shot_wb: Some((4300.0, 7.0)), ..Default::default() };
+            info.meta.camera = "SONY ILCA-99M2".into();
+            let ids = if selected_copy { vec![1, 3] } else { vec![1] };
+            let items = crate::cmd::reload::plan(&mut s, &json!({"ids": ids})).unwrap();
+            crate::cmd::reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
+            for id in [PhotoId(1), PhotoId(2)] {
+                let photo = s.catalog.photo(id).unwrap();
+                assert_eq!(photo.as_shot_wb, Some((4300.0, 7.0)), "{id:?}");
+                assert!(!photo.relative_wb(), "{id:?}");
+            }
+            assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().meta.camera, "SONY ILCE-7M2");
+            let copy = s.catalog.photo(PhotoId(3)).unwrap();
+            assert_eq!(copy.as_shot_wb, Some((4300.0, 7.0)));
+            assert!(!copy.relative_wb());
+            assert_eq!(copy.meta.camera, if selected_copy { "SONY ILCA-99M2" } else { "" });
+        }
+    }
+
+    #[test]
+    fn reload_changes_the_offline_render_key_when_white_balance_mode_changes_without_a_measurement() {
+        const OLD_CAMERA: &str = "Unprofiled test camera";
+        let id = PhotoId(1);
+        let mut s = Session::new();
+        s.media.smart_dir = Some("Smart Previews".into());
+        s.media.availability.set_probe(std::sync::Arc::new(|path| path != "/source.arw"));
+        let mut photo = Photo::new(id, Source::File { path: "/source.arw".into() }, "source.arw", "ARW", 8, 8, "");
+        photo.kind = lightcraft_catalog::MediaKind::Raw;
+        photo.meta.camera = OLD_CAMERA.into();
+        assert!(photo.relative_wb(), "the original catalog record must begin in relative mode");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let old = s.render_job(id, 32, 32, false, true).unwrap();
+        let mut info =
+            crate::media::ProbeInfo { kind: lightcraft_catalog::MediaKind::Raw, format: "ARW".into(), width: 8, height: 8, ..Default::default() };
+        info.meta.camera = "SONY ILCA-99M2".into();
+        let items = crate::cmd::reload::plan(&mut s, &json!({"id": id.0})).unwrap();
+        crate::cmd::reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.camera, OLD_CAMERA);
+        assert!(p.as_shot_wb.is_none() && !p.relative_wb());
+        let updated = s.render_job(id, 32, 32, false, true).unwrap();
+        assert_eq!(old.source_key, updated.source_key, "the original decode supplies its own white balance");
+        assert_ne!(old.key, updated.key);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(id).unwrap().relative_wb());
+        assert_eq!(old.key, s.render_job(id, 32, 32, false, true).unwrap().key);
+    }
+
+    #[test]
+    fn reclassification_changes_the_offline_render_identity_for_legacy_white_balance() {
+        let id = PhotoId(1);
+        let mut s = Session::new();
+        s.media.smart_dir = Some("Smart Previews".into());
+        s.media.availability.set_probe(std::sync::Arc::new(|path| path != "/source.dng"));
+        let source = Source::File { path: "/source.dng".into() };
+        let mut photo = Photo::new(id, source.clone(), "source.dng", "ARW", 8, 8, "");
+        photo.kind = lightcraft_catalog::MediaKind::Raw;
+        photo.meta.camera = "SONY ILCA-99M2".into();
+        photo.as_shot_wb = Some((4300.0, 7.0));
+        photo.content_hash = Some("same bytes".into());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let before = s.render_job(id, 32, 32, false, true).unwrap();
+        assert!(crate::media::source_info(s.catalog.photo(id).unwrap()).legacy_relative_wb);
+        s.catalog.apply(Op::Relink { id, file_name: "source.dng".into(), source, format: Some("DNG".into()), kind: None }).unwrap();
+        let after = s.render_job(id, 32, 32, false, true).unwrap();
+        assert!(!crate::media::source_info(s.catalog.photo(id).unwrap()).legacy_relative_wb);
+        assert_eq!(before.source_key, after.source_key, "the original decode supplies its own white balance");
+        assert_ne!(before.key, after.key);
+    }
 
     /// Reload fills camera fields a photo lacks (a CR3 imported before CR3 metadata was read) and keeps
     /// everything already set.
@@ -526,7 +1048,7 @@ mod tests {
         info.meta.title = "File title".into();
         let mut ops = Vec::new();
         let mut changed = Vec::new();
-        reload_ops(&cat, source.id, &info, &mut ops, &mut changed);
+        reload_ops(&cat, source.id, &info, &mut ops, &mut changed, cat.photos().map(|p| p.id), |id| id == source.id);
         for op in ops {
             cat.apply(op).unwrap();
         }
@@ -630,6 +1152,135 @@ mod tests {
         assert!(lens_ops(ph.id, &ph, &info).is_empty());
     }
 
+    /// A Kelvin-edited raw at `/x.arw` whose Smart Preview belongs in `smart_dir`; the switches say
+    /// whether the original and the Smart Preview are there.
+    fn kelvin_raw(
+        smart_dir: &Path,
+    ) -> (Session, PhotoId, std::sync::Arc<std::sync::atomic::AtomicBool>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut s = Session::new();
+        let id = PhotoId(1);
+        let mut ph = Photo::new(id, Source::File { path: "/x.arw".into() }, "x.arw", "ARW", 64, 64, "2026-10-06T00:00:00");
+        ph.kind = lightcraft_catalog::MediaKind::Raw;
+        ph.meta.camera = "SONY ILCE-7M3".into();
+        ph.as_shot_wb = Some((6500.0, 0.0));
+        assert!(!ph.relative_wb());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(ph) }).unwrap();
+        s.selection.ids = vec![id];
+        s.selection.active = Some(id);
+        s.media.smart_dir = Some(smart_dir.to_path_buf());
+        let online = Arc::new(AtomicBool::new(true));
+        let source_online = online.clone();
+        let proxy_present = Arc::new(AtomicBool::new(false));
+        let proxy_online = proxy_present.clone();
+        s.media.availability.set_probe(Arc::new(move |path| {
+            if path == "/x.arw" { source_online.load(Ordering::Relaxed) } else { proxy_online.load(Ordering::Relaxed) }
+        }));
+        (s, id, online, proxy_present)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_offline_smart_preview_reads_the_originals_cached_renders_first() {
+        use crate::media::{OriginalKeys, QuickSource, THUMB_SIZES};
+        use lightcraft_raster::{Rgb32f, Rgba8};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let dir = crate::tests::TestDir::new("offline-original-keys");
+        let (mut s, id, online, proxy) = kelvin_raw(&dir);
+        let ph = s.catalog.photo(id).unwrap().clone();
+        let smart = crate::smart::sharded_file_path(&dir, &ph);
+        std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
+        std::fs::write(&smart, crate::smart::encode(&Rgb32f::new(64, 64), None).unwrap()).unwrap();
+
+        let marker = crate::prep::prepared_marker(&s, 1, &[id.0]);
+        let thumb = s.thumb_job(id, THUMB_SIZES[0]).unwrap();
+        assert_eq!(thumb.original_keys, OriginalKeys::default());
+        let (cache, thumb_key) = thumb.cache.clone().unwrap();
+        let view_key = s.loupe_job(id, 64, 64, true).unwrap().view_cache.unwrap().1;
+        let thumb_image = Rgba8::from_fn(64, 64, |_, _| [7, 19, 31, 255]);
+        let view_image = Rgba8::from_fn(64, 64, |_, _| [200, 90, 10, 255]);
+        cache.put(thumb_key, Arc::new(thumb_image.clone()));
+        cache.put(view_key, Arc::new(view_image.clone()));
+
+        online.store(false, Ordering::Relaxed);
+        proxy.store(true, Ordering::Relaxed);
+        assert_eq!(crate::prep::prepared_marker(&s, 1, &[id.0]), marker, "going offline doesn't re-plan");
+        let job = s.thumb_job(id, THUMB_SIZES[0]).unwrap();
+        assert_eq!(job.original_keys.cache, Some(thumb_key));
+        assert_ne!(job.cache.as_ref().unwrap().1, thumb_key);
+        assert_eq!(job.run().rendered.unwrap().image.data, thumb_image.data);
+        assert_eq!(s.loupe_job(id, 64, 64, true).unwrap().cached_view().unwrap().data, view_image.data);
+        let quick = s.quick_view_job(id, 64, true).unwrap().run();
+        assert_eq!(quick.quick, Some(QuickSource::Cached));
+        assert_eq!(quick.rendered.unwrap().image.data, view_image.data);
+
+        // a size the original never had renders from the Smart Preview, under the salted key only
+        let other = s.thumb_job(id, THUMB_SIZES[1]).unwrap();
+        let (own, original) = (other.cache.as_ref().unwrap().1, other.original_keys.cache.unwrap());
+        assert!(other.run().rendered.is_ok());
+        assert!(cache.get(own).is_some());
+        assert!(cache.get(original).is_none());
+    }
+
+    #[test]
+    fn reload_refreshes_offline_wb_without_changing_online_cache_keys() {
+        use crate::SourceLevel;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        // The keys hash the process-wide lens database generation, which other tests bump by reloading it, so
+        // the comparisons run alone in a child process.
+        const CHILD: &str = "LIGHTCRAFT_TEST_RELOAD_WB_KEYS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cmd::convert::tests::reload_refreshes_offline_wb_without_changing_online_cache_keys", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let (mut s, id, online, proxy_present) = kelvin_raw(Path::new("smart-preview-key-test"));
+        let keys = |s: &mut Session| {
+            let ph = s.catalog.photo(id).unwrap().clone();
+            (
+                s.loupe_job(id, 64, 64, true).unwrap().key,
+                s.quick_view_job(id, 64, true).unwrap().key,
+                s.thumb_job(id, 64).unwrap().cache.unwrap().1,
+                s.variant_job(id, &ph.develop, 64).unwrap().key,
+                s.view_key(&ph, true),
+            )
+        };
+        let original_keys = keys(&mut s);
+        online.store(false, Ordering::Relaxed);
+        assert_eq!(keys(&mut s), original_keys, "an offline photo without a Smart Preview can use its existing cached renders");
+        proxy_present.store(true, Ordering::Relaxed);
+        let proxy_keys = keys(&mut s);
+        online.store(true, Ordering::Relaxed);
+        s.media.insert(id, SourceLevel::Thumb, Arc::new(lightcraft_raster::Rgb32f::new(64, 64)));
+
+        let info = crate::media::ProbeInfo { width: 64, height: 64, as_shot_wb: Some((4986.0, -2.0)), ..Default::default() };
+        s.media.file_probe = Some(Arc::new(move |_| Ok(info.clone())));
+        assert_eq!(s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap()["reloaded"], json!([id.0]));
+        assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((4986.0, -2.0)));
+        assert_eq!(keys(&mut s), original_keys);
+        assert!(s.media.has_source(id, SourceLevel::Thumb), "learning WB does not change the decoded source");
+
+        online.store(false, Ordering::Relaxed);
+        let updated = keys(&mut s);
+        assert_ne!(updated.0, proxy_keys.0);
+        assert_ne!(updated.1, proxy_keys.1);
+        assert_ne!(updated.2, proxy_keys.2);
+        assert_ne!(updated.3, proxy_keys.3);
+        assert_ne!(updated.4, proxy_keys.4);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(keys(&mut s), proxy_keys);
+    }
+
     /// End to end on a public Panasonic raw (skipped without the corpus): a catalog from before the lens data was read
     /// gets it on Reload, the render changes to the corrected one, and Undo takes it all back.
     #[test]
@@ -663,5 +1314,32 @@ mod tests {
         s.execute("edit.undo", &json!({})).unwrap();
         let undone = s.catalog.photo(id).unwrap();
         assert!(undone.embedded_lens.is_none() && !undone.develop.optics.lens_profile, "one undo step");
+    }
+
+    #[test]
+    fn reload_classifies_only_copies_using_the_probed_file() {
+        let mut cat = lightcraft_catalog::Catalog::new();
+        let mut original = Photo::new(PhotoId(1), Source::File { path: "/original.dng".into() }, "original.dng", "DNG", 8, 8, "");
+        original.kind = lightcraft_catalog::MediaKind::Raw;
+        cat.apply(Op::AddPhoto { photo: Box::new(original.clone()) }).unwrap();
+        for (id, path) in [(2, "/original.dng"), (3, "/other.dng")] {
+            let mut copy = original.clone();
+            copy.id = PhotoId(id);
+            copy.copy_of = Some(original.id);
+            copy.source = Source::File { path: path.into() };
+            cat.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+        }
+        let info =
+            crate::media::ProbeInfo { width: 8, height: 8, format: "PNG".into(), kind: lightcraft_catalog::MediaKind::Image, ..Default::default() };
+        let mut ops = Vec::new();
+        let mut changed = Vec::new();
+        reload_ops(&cat, original.id, &info, &mut ops, &mut changed, cat.photos().map(|p| p.id), |id| id == original.id);
+        cat.apply(Op::Batch { ops }).unwrap();
+        for id in [1, 2] {
+            let p = cat.photo(PhotoId(id)).unwrap();
+            assert_eq!((p.kind, p.format.as_str()), (lightcraft_catalog::MediaKind::Image, "PNG"));
+        }
+        let other = cat.photo(PhotoId(3)).unwrap();
+        assert_eq!((other.kind, other.format.as_str()), (lightcraft_catalog::MediaKind::Raw, "DNG"));
     }
 }
