@@ -5,8 +5,8 @@
 ### Moving a folder says where it went
 - After Move Folder To…, the message now says where the folder went in plain words, for example Moved “Trip” into
   “Archive”. Edit → Undo moves it back. When library photos went with the folder, it adds “Photos: 12”. The Folders
-  tree and Local now show the same message; before, the Folders tree showed an English “Moved; 12 photo(s) relinked”
-  and Local a translated version of it. The new message is English until its translations are added.
+  tree and Local show the same message, which replaces “Moved; 12 photo(s) relinked” in both. The new message is
+  English until its translations are added.
 
 ### Automatic sources for spots near a photo's edge
 - A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source

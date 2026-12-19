@@ -93,6 +93,42 @@ fn the_count_is_of_library_photos_not_of_local_deleted_or_virtual_copies() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A virtual copy of a photo in Recently Deleted is a library photo that went with the folder, so it is counted.
+#[test]
+fn a_copy_of_a_deleted_original_is_counted() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let (root, trip, archive) = folders("copy-of-deleted");
+    let mut h = app(&trip, true);
+    let path = trip.join("beach.png").to_string_lossy().to_string();
+    let original = h.app.session.catalog.photos().next().unwrap().id;
+    let id = h.app.session.catalog.alloc_photo_id();
+    let mut copy = Photo::new(id, Source::File { path }, "beach.png", "PNG", 8, 8, "2026-01-01T10:00:00");
+    copy.copy_of = Some(original);
+    h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    h.app.session.catalog.apply(Op::SetDeleted { id: original, deleted: true }).unwrap();
+    let text = move_into(&mut h, &trip, &archive);
+    assert_eq!(text, "Moved “trip” into “archive”. Photos: 1. Edit → Undo moves it back.");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A copy relinked to a file of its own is a separate photo, so it is counted next to its original.
+#[test]
+fn a_copy_on_its_own_file_is_counted() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let (root, trip, archive) = folders("copy-own-file");
+    std::fs::copy(trip.join("beach.png"), trip.join("beach-copy.png")).unwrap();
+    let mut h = app(&trip, true);
+    let original = h.app.session.catalog.photos().next().unwrap().id;
+    let id = h.app.session.catalog.alloc_photo_id();
+    let path = trip.join("beach-copy.png").to_string_lossy().to_string();
+    let mut copy = Photo::new(id, Source::File { path }, "beach-copy.png", "PNG", 8, 8, "2026-01-01T10:00:00");
+    copy.copy_of = Some(original);
+    h.app.session.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    let text = move_into(&mut h, &trip, &archive);
+    assert_eq!(text, "Moved “trip” into “archive”. Photos: 2. Edit → Undo moves it back.");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_refused_move_says_why_and_not_that_it_moved() {
     let (root, trip, archive) = folders("refused");
