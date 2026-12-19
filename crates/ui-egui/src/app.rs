@@ -145,6 +145,7 @@ impl LightcraftApp {
             drop_hover: vec![],
             drop_pending: vec![],
             copied: None,
+            clipboard_photo: None,
             pending_picks: vec![],
             opening_library: None,
             missing: Default::default(),
@@ -980,6 +981,11 @@ impl LightcraftApp {
 
     /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
+        self.toast_error_now(text);
+    }
+
+    /// [`Self::toast_error`] for a caller without an egui context (a native menu command).
+    pub fn toast_error_now(&mut self, text: impl Into<String>) {
         let until = self.tick_now() + ERROR_TOAST_SECONDS;
         self.ui.toast = Some((text.into(), until, None));
     }

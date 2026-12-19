@@ -91,6 +91,8 @@ pub struct HeadlessView {
     frames: u64,
     /// The pretend host's clipboard: what the UI last copied, and what a paste request pastes.
     pub clipboard: String,
+    /// Image data in the simulated clipboard. No native clipboard is touched.
+    pub clipboard_image: Option<egui::ColorImage>,
     /// Events the host owes the next frame (a paste request's paste, as a desktop host sends it).
     pub(crate) owed: Vec<egui::Event>,
     #[cfg(test)]
@@ -123,6 +125,7 @@ impl HeadlessView {
             size: [1600, 1000],
             frames: 0,
             clipboard: String::new(),
+            clipboard_image: None,
             owed: vec![],
             #[cfg(test)]
             accesskit: None,
@@ -182,8 +185,16 @@ impl HeadlessView {
             self.cursor_image = out.platform_output.cursor_image.take();
         }
         for c in &out.platform_output.commands {
-            if let egui::OutputCommand::CopyText(text) = c {
-                self.clipboard.clone_from(text);
+            match c {
+                egui::OutputCommand::CopyText(text) => {
+                    self.clipboard.clone_from(text);
+                    self.clipboard_image = None;
+                }
+                egui::OutputCommand::CopyImage(image) => {
+                    self.clipboard.clear();
+                    self.clipboard_image = Some(image.clone());
+                }
+                _ => {}
             }
         }
         let mut commands = out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();

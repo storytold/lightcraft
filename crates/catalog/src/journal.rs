@@ -80,6 +80,7 @@
 //! | 21 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
 //! | 22 | History's Import step is marked, so an older edit labelled Import is trimmed as an edit (#4203) | `HistoryStep.start` |
 //! | 23 | the profile a photo had when another app's sidecar was read | `Op::SetSidecarReadProfile`, `Photo.sidecar_read_profile` |
+//! | 24 | film toning controls kept per photo | `Negative.separation`, `highlight_hue`, `highlight_amount`, `highlight_reach`, `shadow_hue`, `shadow_amount`, `shadow_reach`, `mid_hue`, `mid_amount`, `highlight_rolloff`, `shadow_rolloff` (develop settings) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -145,7 +146,7 @@ const MISSING_FORMAT_VERSION: u32 = 21;
 const START_STEP_FORMAT_VERSION: u32 = 22;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 23;
+pub const VERSION: u32 = 24;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
