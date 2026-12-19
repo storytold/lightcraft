@@ -270,7 +270,12 @@ fn untyped_folder_target(app: &mut LightcraftApp, ctx: &egui::Context, path: &st
         // may still be a disk folder that Local can expand.
         if matches!(target, FocusedFolder::Leaf) {
             match local_target(app, ctx, path, None) {
-                Ok(local) => return Ok(local),
+                // Only a Local row with subfolders (or one still being listed) is worth acting on.
+                Ok(FocusedFolder::Local { place, path }) => match local::focused_target(ctx, place, path) {
+                    FocusedFolder::Leaf => {}
+                    expandable => return Ok(expandable),
+                },
+                Ok(_) => {}
                 Err(e) if e.contains(local::LISTING_PENDING) => return Err(e),
                 Err(_) => {}
             }
