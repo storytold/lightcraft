@@ -293,12 +293,15 @@ impl SourceProxy {
         let (fw, fh) = full_frame.native_size();
         let (fw, fh) = (fw.round().max(1.0) as usize, fh.round().max(1.0) as usize);
         let full = layout(spot, full_frame, fw, fh, full_frame.px_per_long(fw))?;
+        if !full.pts.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
+            return None;
+        }
         let to_full = full_frame.norm_to_out(fw, fh);
         let target = box_of(&full).map(|v| v as f64);
         let method = HealMethod::of(settings);
+        let full_offset = |d| pixel_offset(to_full, s.offset(first, d));
         let fits = |d: &(f32, f32)| {
-            let offset = pixel_offset(to_full, s.offset(first, *d));
-            let src = shifted_read_box(target, offset, method);
+            let src = shifted_read_box(target, full_offset(*d), method);
             src.iter().all(|v| v.is_finite())
                 && target[2].max(src[2]).min(fw as f64) - target[0].min(src[0]).max(0.0) <= MAX_SPOT_SPAN as f64
                 && target[3].max(src[3]).min(fh as f64) - target[1].min(src[1]).max(0.0) <= MAX_SPOT_SPAN as f64
@@ -312,8 +315,9 @@ impl SourceProxy {
         let eligible = |d: &(f32, f32)| s.far(d) && fits(d);
         let inside = |d: &(f32, f32)| eligible(d) && overrun(d) == 0.0;
         if pts.len() > 1 {
-            let path = collision_groups(&pts);
-            let clear = |d: &(f32, f32)| inside(d) && !overlaps_itself(&path, *d, r);
+            let native_pts: Vec<_> = full.pts.iter().map(|&(x, y)| Point::new(f64::from(x), f64::from(y))).collect();
+            let path = collision_groups(&native_pts);
+            let clear = |d: &(f32, f32)| inside(d) && !overlaps_itself(&path, read_offset(full_offset(*d), method), f64::from(full.r));
             if let Some(d) = best_along_stroke(img, s.r, &pts, candidates(s.r), &clear) {
                 return Some(s.offset(first, d));
             }
@@ -341,25 +345,28 @@ impl SourceProxy {
 const MAX_SPOT_SPAN: usize = if cfg!(target_arch = "wasm32") { 4096 } else { 8192 };
 /// The most dabs of a stroke a source is scored on.
 const SCORED_DABS: usize = 16;
-/// The most groups of segments compared per candidate.
+/// The most groups of consecutive segments in a path.
 const MAX_PATH_GROUPS: usize = 256;
+/// The most exact segment comparisons per candidate.
+const MAX_SEGMENT_PAIRS: usize = MAX_PATH_GROUPS * MAX_PATH_GROUPS;
 
-struct PathGroup {
+struct PathGroup<'a> {
     bounds: Rect,
-    segment: Option<[Point; 2]>,
+    points: &'a [Point],
 }
 
-/// Keep both ends of every segment in a group, including bends inside a group. Compare single
-/// segments exactly and use their enclosing boxes for groups with multiple segments.
-fn collision_groups(pts: &[Point]) -> Vec<PathGroup> {
+/// Keep both ends of every segment in a group so that nearby bounds can be checked against the
+/// original path, including bends inside a group.
+fn collision_groups(pts: &[Point]) -> Vec<PathGroup<'_>> {
     let n = pts.len().saturating_sub(1);
     let step = n.div_ceil(MAX_PATH_GROUPS).max(1);
     (0..n)
         .step_by(step)
         .map(|start| {
             let end = (start + step).min(n);
-            let bounds = pts[start + 1..=end].iter().fold(Rect::from_points(pts[start], pts[start]), |b, &p| b.union(&Rect::from_points(p, p)));
-            PathGroup { bounds, segment: (end == start + 1).then_some([pts[start], pts[end]]) }
+            let points = &pts[start..=end];
+            let bounds = points[1..].iter().fold(Rect::from_points(points[0], points[0]), |b, &p| b.union(&Rect::from_points(p, p)));
+            PathGroup { bounds, points }
         })
         .collect()
 }
@@ -382,24 +389,34 @@ fn segments_within([a, b]: [Point; 2], [c, d]: [Point; 2], limit2: f64) -> bool 
     near(a, c, cd) || near(b, c, cd) || near(c, a, ab) || near(d, a, ab)
 }
 
-/// Whether the shifted path comes within two radii of itself. A nearby pair of grouped boxes is
-/// conservatively treated as a collision.
-fn overlaps_itself(path: &[PathGroup], d: (f32, f32), r: f64) -> bool {
+/// Whether the shifted path comes within two radii of itself. If the exact checks would exceed
+/// the comparison budget, treat the unverified candidate as a collision.
+fn overlaps_itself(path: &[PathGroup<'_>], d: (f32, f32), r: f64) -> bool {
     let shift = Vec2::new(f64::from(d.0), f64::from(d.1));
     let limit2 = (2.0 * r).powi(2);
-    path.iter().any(|a| {
+    let mut remaining = MAX_SEGMENT_PAIRS;
+    for a in path {
         let moved = a.bounds.translate(shift);
-        let segment = a.segment.map(|s| s.map(|p| p + shift));
-        path.iter().any(|b| {
+        for b in path {
             let dx = (moved.x0 - b.bounds.x1).max(b.bounds.x0 - moved.x1).max(0.0);
             let dy = (moved.y0 - b.bounds.y1).max(b.bounds.y0 - moved.y1).max(0.0);
-            dx * dx + dy * dy < limit2
-                && match (segment, b.segment) {
-                    (Some(a), Some(b)) => segments_within(a, b, limit2),
-                    _ => true,
+            if dx * dx + dy * dy >= limit2 {
+                continue;
+            }
+            let pairs = (a.points.len() - 1).saturating_mul(b.points.len() - 1);
+            let Some(left) = remaining.checked_sub(pairs) else {
+                return true;
+            };
+            remaining = left;
+            for segment in a.points.windows(2) {
+                let moved = [segment[0] + shift, segment[1] + shift];
+                if b.points.windows(2).any(|segment| segments_within(moved, [segment[0], segment[1]], limit2)) {
+                    return true;
                 }
-        })
-    })
+            }
+        }
+    }
+    false
 }
 
 /// Candidate offsets for a stroke too long for the rings around its first point to clear it: 16
@@ -1445,25 +1462,67 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_stroke_source_stays_clear_after_rounding() {
+        let img = Rgb32f::from_fn(512, 512, |_, _| [0.0; 3]);
+        let slope = 3.0_f64.sqrt();
+        let points = (0..=200)
+            .map(|i| {
+                let x = 0.2 * f64::from(i);
+                Point::new((100.0 + x) / 512.0, (100.0 + slope * x) / 512.0)
+            })
+            .collect();
+        let spot = Spot { points, size: 1.0 / 512.0, ..Default::default() };
+        let d = DevelopSettings { process: Process::V14.version(), ..Default::default() };
+        let off = pick_source(&img, &crate::SourceInfo::default(), &d, &spot, None).expect("a clear source fits");
+        // The first candidate clears the line at 2.4 px horizontally and overlaps it at 2 px.
+        let (dx, dy) = ((off.x * 512.0).round(), (off.y * 512.0).round());
+        let clearance = (slope * dx - dy).abs() / slope.hypot(1.0);
+        assert!(clearance >= 2.0, "the rounded source shift ({dx}, {dy}) clears the stroke by {clearance} px");
+    }
+
+    #[test]
+    fn a_source_picked_for_a_grouped_diagonal_stays_off_the_stroke() {
+        let img = Rgb32f::from_fn(512, 512, |_, _| [0.0; 3]);
+        let points = (0..258)
+            .map(|i| {
+                let p = (20.0 + 470.0 * f64::from(i) / 257.0) / 512.0;
+                Point::new(p, p)
+            })
+            .collect();
+        let spot = Spot { points, size: 1.0 / 512.0, ..Default::default() };
+        let d = DevelopSettings { process: Process::V13.version(), ..Default::default() };
+        let off = pick_source(&img, &crate::SourceInfo::default(), &d, &spot, None).expect("a clear source fits");
+        // The far rings cannot fit, and the nearby source paths can clear the diagonal even
+        // when their group bounds overlap.
+        let clearance = (off.x - off.y).abs() * 512.0 / std::f64::consts::SQRT_2;
+        assert!(clearance >= 2.0, "source {off:?} clears the stroke by {clearance} px");
+    }
+
+    #[test]
     fn a_source_picked_for_a_stroke_keeps_clear_of_short_bends() {
         let img = Rgb32f::from_fn(512, 512, |_, _| [0.0; 3]);
         let pts = [(200.0, 100.0), (200.0, 450.0), (200.0, 100.0), (200.0, 450.0), (200.0, 100.0), (202.4, 100.0), (200.0, 100.0)]
             .map(|(x, y)| Point::new(x, y));
         let points = pts.map(|p| Point::new(p.x / 512.0, p.y / 512.0)).to_vec();
         let spot = Spot { points, size: 1.0 / 512.0, ..Default::default() };
-        let off = pick_source(&img, &crate::SourceInfo::default(), &DevelopSettings::default(), &spot, None).expect("a clear source fits");
-        let (dx, dy) = (off.x * 512.0, off.y * 512.0);
-        assert!(dx.hypot(dy) < 4.21, "a nearby source fits: {off:?}");
-        // For this L, a nearby offset must move the vertical legs apart and clear the
-        // horizontal tip on the side where one leg approaches the other stroke.
-        let tip_gap = (dx.abs() - 2.4).max(0.0);
-        let vertical_gap = if dx * dy < 0.0 { dy.abs() } else { 0.0 };
-        assert!(dx.abs() >= 2.0 && tip_gap.hypot(vertical_gap) >= 2.0, "source intersects the stroke: {off:?}");
+        for process in [Process::V13, Process::V14] {
+            let d = DevelopSettings { process: process.version(), ..Default::default() };
+            let off = pick_source(&img, &crate::SourceInfo::default(), &d, &spot, None).expect("a clear source fits");
+            assert!(off.x.hypot(off.y) * 512.0 < 4.21, "a nearby source fits: {off:?}");
+            let (dx, dy) = (off.x * 512.0, off.y * 512.0);
+            let (dx, dy) = if process == Process::V14 { (dx.round(), dy.round()) } else { (dx, dy) };
+            // The shift must separate the vertical legs and clear the horizontal tip. When
+            // both components have the same sign, the tip also has a vertical gap to the leg.
+            let tip_gap = (dx.abs() - 2.4).max(0.0);
+            let vertical_gap = if dx * dy > 0.0 { dy.abs() } else { 0.0 };
+            assert!(dx.abs() >= 2.0 && tip_gap.hypot(vertical_gap) >= 2.0, "source intersects the stroke: {off:?}");
+        }
     }
 
     #[test]
     fn stroke_collision_checks_segment_crossings_and_grouped_bends() {
-        let path = collision_groups(&[Point::ZERO, Point::new(10.0, 0.0), Point::new(10.0, 10.0)]);
+        let pts = [Point::ZERO, Point::new(10.0, 0.0), Point::new(10.0, 10.0)];
+        let path = collision_groups(&pts);
         assert!(overlaps_itself(&path, (-5.0, -5.0), 1.0), "the shifted upright crosses the horizontal segment");
         assert!(!overlaps_itself(&path, (5.0, -5.0), 1.0));
 
