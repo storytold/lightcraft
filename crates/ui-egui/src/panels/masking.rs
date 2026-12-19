@@ -10,13 +10,38 @@ use super::right::header;
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
-use crate::widgets::{divider, icon_button, one_line, register, text_button};
+use crate::widgets::{divider, icon_button, one_line, register, text_button, text_button_quiet};
 
 #[path = "mask_controls.rs"]
 pub(in crate::panels) mod controls;
 use controls::{Fill, Hit, measuring};
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::menu::{Menu, MenuItem};
+
+impl LightcraftApp {
+    pub(crate) fn mask_preview_photo(&self) -> Option<&lightcraft_catalog::Photo> {
+        if self.ui.view != crate::state::ViewMode::Detail || self.ui.right != crate::state::RightPanel::Masking || self.ui.fullscreen {
+            return None;
+        }
+        self.session.catalog.photo(self.session.active()?).filter(|photo| !photo.develop.masks.is_empty()).map(AsRef::as_ref)
+    }
+
+    /// A new edit replaces the settings Arc. Stop previewing at once so the user sees the edit,
+    /// even if the mask list and the photo id stayed the same.
+    pub(crate) fn mask_effects_hidden(&self) -> bool {
+        self.ui
+            .masks_hidden
+            .as_ref()
+            .is_some_and(|(id, settings)| self.mask_preview_photo().is_some_and(|p| p.id == *id && std::sync::Arc::ptr_eq(&p.develop, settings)))
+    }
+
+    /// Two commands can leave the panel or photo and come back before the next frame.
+    pub(crate) fn end_stale_mask_preview(&mut self) {
+        if self.ui.masks_hidden.is_some() && !self.mask_effects_hidden() {
+            self.ui.masks_hidden = None;
+        }
+    }
+}
 
 const fn spec(id: &'static str, label: &'static str, min: f64, max: f64, step: f64, decimals: u8, track: Track) -> ControlSpec {
     ControlSpec { id, label, section: Section::Light, min, max, default: 0.0, step, decimals, track }
@@ -93,13 +118,23 @@ fn tile_layout(width: f32, label: impl Fn(f32) -> f32) -> (usize, f32, f32) {
     (2, room(2).max(24.0), 9.5)
 }
 
+/// Draw the tools on a standalone surface without the dock's scroll area.
+#[cfg(test)]
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let panel = ui.max_rect();
+    show_in_panel(app, ui, id, panel);
+}
+
+pub(super) fn show_in_panel(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, panel: Rect) {
     let t = Tokens::get(ui.ctx());
     let d = app.session.develop_of(id).unwrap_or_default();
-    header(ui, "Masking");
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 10 }).show(ui, |ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr("Create New Mask")).color(t.text_dim));
-        ui.add_space(6.0);
+    header(ui, "Create New Mask");
+    // Measure both margins from the panel edges. The scroll area can reserve space on the right.
+    let gutter = craft::ui::runtime::env::Env::of(ui).tokens.space.inset.page_margin;
+    let left = (panel.left() + gutter - ui.max_rect().left()).round().max(0.0) as i8;
+    let right = (ui.max_rect().right() - panel.right() + gutter).round().max(0.0) as i8;
+    let margin = egui::Margin { left, right, top: 0, bottom: 10 };
+    egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
         let tiles: [(&str, &str, Icon); 10] = [
             ("object", "Object", Icon::Subject),
             ("prompt", "Describe", Icon::Subject),
@@ -112,6 +147,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             ("luminanceRange", "Luminance", Icon::Sliders),
             ("colorRange", "Color", Icon::Picker),
         ];
+        let tiles = if lightcraft_engine::segment::Segmenter::AVAILABLE { &tiles[..] } else { &tiles[2..] };
         // four 52 pt tiles a row when they and their labels fit, else fewer (wider for a long label)
         let widest = |size: f32| {
             let font = t.font(size);
@@ -121,7 +157,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 .fold(0.0, f32::max)
         };
         let (cols, tile, size) = tile_layout(ui.available_width(), widest);
-        egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(ui, |ui| {
+        // Centre the whole grid so the shorter final row stays aligned with the columns above.
+        let grid_width = cols as f32 * tile + (cols - 1) as f32 * TILE_GAP;
+        let inset = ((ui.available_width() - grid_width) * 0.5).max(0.0);
+        let area = ui.available_rect_before_wrap().shrink2(vec2(inset, 0.0));
+        let mut grid = ui.new_child(egui::UiBuilder::new().max_rect(area));
+        let tiles = egui::Grid::new("mask-tiles").spacing(vec2(TILE_GAP, TILE_GAP)).show(&mut grid, |ui| {
             for (i, (kind, label, icon)) in tiles.iter().enumerate() {
                 let (_, r) = ui.allocate_space(vec2(tile, 52.0));
                 let resp = Hit::new(&format!("maskNew:{kind}"), crate::i18n::tr(label)).fill(Fill::new(t.inset, t.hover, 4.0)).show_at(ui, r);
@@ -135,6 +176,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 ui.painter().galley(at, g, t.text_dim);
                 let resp = if elided { resp.on_hover_text(label) } else { resp };
                 if resp.clicked() {
+                    // a gradient picked before and not drawn is put down: another choice here replaces it, or
+                    // the next drag on the photo would still draw that gradient
+                    if crate::panels::detail::gradient_tool(&app.ui.tool).is_some() {
+                        app.ui.tool.clear();
+                    }
                     match *kind {
                         "colorRange" => {
                             // an empty colour range; clicking the photo samples it
@@ -147,9 +193,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                         "brush" => {
                             let _ = app.run("tool.brush", json!({"new": true}));
                         }
+                        // picked with the pointer, a drag on the photo draws it (#2311); by keyboard
+                        // or a screen reader, it is placed at once and its handles move with the arrows
+                        "linear" | "radial" if !resp.by_key() => {
+                            let _ = app.run(&format!("tool.{kind}"), json!({"draw": true}));
+                        }
                         "linear" | "radial" => {
-                            app.ui.tool = kind.to_string();
-                            let _ = app.run("mask.add", json!({"kind": kind}));
+                            let _ = app.run(&format!("tool.{kind}"), json!({}));
                         }
                         k => {
                             let _ = app.run("mask.add", json!({"kind": k}));
@@ -161,6 +211,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 }
             }
         });
+        ui.advance_cursor_after_rect(tiles.response.rect);
         describe_field(app, ui, true);
         let seg = &app.session.segmenter;
         let status = if seg.analyzing() {
@@ -188,7 +239,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 // the bar takes what the Details button leaves
                 let details = ui.spacing().interact_size.x + 30.0;
                 sam_download_bar(ui, download.done, download.total, (ui.available_width() - details).max(96.0));
-                if text_button(ui, "maskSamDetails", crate::i18n::tr("Details"), false).clicked() {
+                if text_button_quiet(ui, "maskSamDetails", crate::i18n::tr("Details"), false).clicked() {
                     app.offer_sam_download(None);
                 }
             });
@@ -199,6 +250,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 8 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Masks")).font(t.semibold(13.0)).color(t.text_label)).selectable(false));
+            let shown = !app.mask_effects_hidden();
+            let icon = if shown { Icon::Eye } else { Icon::EyeOff };
+            let enabled = app.mask_preview_photo().is_some();
+            if icon_button(ui, "maskEffects", icon, vec2(24.0, 24.0), shown, enabled, "Show mask adjustments").clicked()
+                && let Err(e) = app.run("view.maskEffects", json!({}))
+            {
+                app.toast(ui.ctx(), e);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // lit while the overlay is on to stay; a click does what O does
                 let on = app.ui.mask_overlay;
@@ -364,7 +423,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     app.ui.renaming_component = Some((m.id, i, label.clone()));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let more = text_button(ui, &format!("componentMenu{i}"), "…", false).on_hover_text(crate::i18n::tr("Component options"));
+                    let more = text_button_quiet(ui, &format!("componentMenu{i}"), "…", false).on_hover_text(crate::i18n::tr("Component options"));
                     component_row_popup(app, ui, &resp, &more, m.id, i, &label, m.components.len());
                 });
             });
@@ -444,12 +503,64 @@ fn note_focused_slider(ctx: &egui::Context, slider: egui::Id) {
     }
 }
 
+/// The inset of [`mask_local_scalar`]'s row: its measured width and its frame both come from these.
+const MASK_ROW_LEFT: i8 = 24;
+const MASK_ROW_RIGHT: i8 = 22;
+
+/// The part of [`mask_local_scalar`]'s field that sets its size (label, range, step, track, value text), built once
+/// for the real row and for its measurement, so the two cannot differ in height.
+fn mask_local_field(spec: &ControlSpec, current: f64, id: egui::Id) -> craft::ui::form::SliderField<'_> {
+    use craft::behavior::{NumberCodec, Reader};
+    use craft::ui::contract::{Bind, Props as _};
+    use craft::ui::form::SliderField;
+
+    let number_spec = *spec;
+    let mut field = SliderField::new(crate::i18n::tr(spec.label).to_owned(), Bind::given(current).reset(spec.default), spec.min..=spec.max)
+        .id(id)
+        .step(spec.step)
+        .fill(false)
+        .number_codec(
+            NumberCodec::new(Reader::new(), usize::from(spec.decimals)).parse_with(move |text| crate::widgets::typed_value(&number_spec, text)),
+        );
+    if let Some(face) = mask_local_track::face(spec.track) {
+        field = field.track_face(face);
+    }
+    field
+}
+
+/// The height of [`mask_local_scalar`]'s row at `ui`'s width: the same framework field, measured inside the row's
+/// inset, without allocating or registering anything. Kept per row while its label and width stay the same, so a
+/// sizing pass lays out each label once. With no usable width (zero, infinite) the theme's row height stands in.
+fn mask_local_row_height(ui: &egui::Ui, spec: &ControlSpec, current: f64) -> f32 {
+    use craft::behavior::Proposal;
+    use craft::ui::contract::Show as _;
+
+    let inset = f32::from(MASK_ROW_LEFT) + f32::from(MASK_ROW_RIGHT);
+    let width = ui.available_width() - inset;
+    let fallback = Tokens::get(ui.ctx()).slider_row_h;
+    if !width.is_finite() || width < 1.0 {
+        return fallback;
+    }
+    let label = crate::i18n::tr(spec.label);
+    let key = ui.scope_id().with(("mask-local-height", spec.id));
+    if let Some((cached_label, cached_width, height)) = ui.data(|data| data.get_temp::<(String, u32, f32)>(key))
+        && cached_label == label
+        && cached_width == width.to_bits()
+    {
+        return height;
+    }
+    let mut field = mask_local_field(spec, current, ui.scope_id().with(("mask-local-measure", spec.id)));
+    let height = field.measure_in(ui, Proposal::Width(width)).y;
+    let height = if height.is_finite() && height > 0.0 { height } else { fallback };
+    ui.data_mut(|data| data.insert_temp(key, (label.to_owned(), width.to_bits(), height)));
+    height
+}
+
 /// Only the selected mask's seventeen local adjustments, Amount and Refine use this binding.
 /// Scalar keys belong to the SDK's real composite row; no app key handler or hover proxy routes them.
 fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoId, u32), spec: &ControlSpec, current: f64) {
-    use craft::behavior::{EditEvent, NumberCodec, Reader};
-    use craft::ui::contract::{Bind, Props as _, Show as _};
-    use craft::ui::form::SliderField;
+    use craft::behavior::EditEvent;
+    use craft::ui::contract::{Props as _, Show as _};
     use craft::ui::runtime::env::{WheelScope, with_env};
     use craft::ui::runtime::keys::{ScalarKeyPolicy, ScalarKeyTrigger};
 
@@ -468,7 +579,9 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     // A structural action earlier in this parent may have retired its cloned mask. Never bind it to a replacement.
     if !real || app.session.active() != Some(target.0) || app.session.active_mask != Some(target.1) {
-        ui.allocate_space(vec2(ui.available_width(), Tokens::get(ui.ctx()).slider_row_h));
+        // the room the real row takes: a measuring pass that saw the panel shorter held its scroll above the end (#5391)
+        let height = mask_local_row_height(ui, spec, current);
+        ui.allocate_space(vec2(ui.available_width(), height));
         return;
     }
     let owner = (app.session.library_generation(), target.0, target.1);
@@ -491,28 +604,18 @@ fn mask_local_scalar(app: &mut LightcraftApp, ui: &mut egui::Ui, target: (PhotoI
         visit = Visit { owner, revision: app.session.catalog.revision, epoch: visit.epoch.wrapping_add(1), pass, enabled, editing: false };
     }
     let id = ui.scope_id().with(("mask-local", owner, spec.id, visit.epoch));
-    let number_spec = *spec;
     let nudge = crate::widgets::nudge_unit(spec);
     let policy = ScalarKeyPolicy::new(nudge).model_step(spec.step).shift_factor(5.0).trigger(ScalarKeyTrigger::HoveredOrFocused);
-    let mut control = SliderField::new(crate::i18n::tr(spec.label).to_owned(), Bind::given(current).reset(spec.default), spec.min..=spec.max)
-        .id(id)
-        .step(spec.step)
+    let control = mask_local_field(spec, current, id)
         .wheel_step(nudge)
         .key_policy(policy)
         .pointer_model_step(spec.step)
         .pointer_modifiers(craft::ui::value_drag::DragModifiers::new(Some(craft::ui::value_drag::DragModifier::Shift), None))
-        .fill(false)
-        .enabled(enabled)
-        .number_codec(
-            NumberCodec::new(Reader::new(), usize::from(spec.decimals)).parse_with(move |text| crate::widgets::typed_value(&number_spec, text)),
-        );
-    if let Some(face) = mask_local_track::face(spec.track) {
-        control = control.track_face(face);
-    }
+        .enabled(enabled);
     // (inset like the other rows of the panel, so the label and the value box lie inside it)
     let (out, record) = craft::ui::runtime::inspect::record(ui, id.with("record"), |ui| {
         egui::Frame::NONE
-            .inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 0 })
+            .inner_margin(egui::Margin { left: MASK_ROW_LEFT, right: MASK_ROW_RIGHT, top: 0, bottom: 0 })
             .show(ui, |ui| with_env(ui, |env| env.wheel = Some(WheelScope::Directional), |ui| control.show(ui)))
             .inner
     });
@@ -1156,8 +1259,9 @@ fn range_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, comp: usize, shape
                 let _ = app.run("develop.beginInteraction", json!({"label": "Luminance Range"}));
                 ui.data_mut(|d| d.insert_temp(handle_id.with("begun"), true));
             }
+            // (a drag's position is the framework's: egui drops its own drag when another button comes up)
             if (resp.dragged() || resp.clicked())
-                && let Some(pos) = resp.interact_pointer_pos()
+                && let Some(pos) = if resp.dragged() { resp.drag_pos() } else { resp.interact_pointer_pos() }
             {
                 let v = (((pos.x - rect.left()) / w) as f64).clamp(0.0, 1.0);
                 let low =
@@ -1674,22 +1778,24 @@ fn opener_menu(
 /// The choices of a component menu: Object, Describe… and the shapes. `scope` tells this menu's
 /// rows from those of the other menus with the same `op`.
 fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: impl std::hash::Hash + std::fmt::Debug + Copy) {
-    let item = |ui: &mut egui::Ui, kind: &str, label: &str| -> bool {
+    // (whether the row ran, and whether a primary pointer click ran it)
+    let run = |ui: &mut egui::Ui, kind: &str, label: &str| -> (bool, bool) {
         let enabled = ui.is_enabled();
         let shown = MenuItem::new(label.to_owned()).id_salt(("mask-comp", scope, op, kind)).enabled(enabled).show(ui);
         if measuring(ui) {
-            return false;
+            return (false, false);
         }
         // (a menu fading out after it closed publishes nothing)
         if crate::widgets::on_live_layer(&shown.response) {
             crate::widgets::register_response(format!("maskComp:{op}:{kind}"), shown.response.rect, &shown.response);
         }
-        enabled && shown.ran
+        (enabled && shown.ran, crate::widgets::pointer_clicked(&shown.response))
     };
-    if item(ui, "object", crate::i18n::tr("Object")) {
+    let item = |ui: &mut egui::Ui, kind: &str, label: &str| run(ui, kind, label).0;
+    if lightcraft_engine::segment::Segmenter::AVAILABLE && item(ui, "object", crate::i18n::tr("Object")) {
         start_object(app, ui.ctx(), op);
     }
-    if item(ui, "prompt", crate::i18n::tr("Describe…")) {
+    if lightcraft_engine::segment::Segmenter::AVAILABLE && item(ui, "prompt", crate::i18n::tr("Describe…")) {
         start_describe(app, op);
     }
     for (kind, label) in [
@@ -1704,10 +1810,19 @@ fn component_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, op: &str, scope: i
         if kind == "brush" && op == "intersect" {
             continue;
         }
-        if item(ui, kind, menu_label(label)) {
+        let (ran, by_pointer) = run(ui, kind, menu_label(label));
+        if ran {
             if kind == "brush" {
                 let _ = app.run("tool.brush", json!({"op": op}));
+            } else if matches!(kind, "linear" | "radial") && by_pointer {
+                // drawn by dragging on the photo, as from Create New Mask
+                let _ = app.run(&format!("tool.{kind}"), json!({"op": op, "draw": true}));
             } else {
+                // placed at once (from the keyboard): a gradient tool picked before is put down,
+                // or the next drag on the photo would draw another component
+                if crate::panels::detail::gradient_tool(&app.ui.tool).is_some() {
+                    app.ui.tool.clear();
+                }
                 let _ = app.run("mask.addComponent", json!({"op": op, "kind": kind}));
             }
         }

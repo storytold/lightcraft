@@ -47,13 +47,252 @@ pub struct PlaceNames {
     shared: Arc<Mutex<DownloadShared>>,
     /// (cities file, its size, its modification time, the parsed names).
     cache: Option<(PathBuf, u64, Option<SystemTime>, Arc<GeoNames>)>,
+    pub(crate) fill_job: Option<FillJob>,
+    /// The number of the last Fill view started: each has its own, so a save names the one it is for.
+    fill_seq: u64,
+    /// How the last Fill view ended, for whoever started it ([`pump_fill`] answers it once no job runs).
+    last_fill: Option<Value>,
     /// (folder, server) a download goes to instead of `<settings>/geonames` and GeoNames. Only
     /// tests set it: no command can, so a client never chooses where the files land (#2575).
     #[cfg(not(target_arch = "wasm32"))]
     download_to: Option<(PathBuf, String)>,
 }
 
+/// A snapshot of the visible photos; apply against fresh metadata only when the whole lookup finishes.
+pub(crate) struct FillJob {
+    id: u64,
+    epoch: u64,
+    /// The catalog revision up to which edits were seen ([`FillJob::observe`]).
+    seen: u64,
+    /// (photo, field) that was empty when the job started and has held a value since: the user typed it, so a
+    /// later clear is theirs and stays.
+    typed: std::collections::HashSet<(PhotoId, usize)>,
+    todo: Vec<(PhotoId, LatLon)>,
+    /// Each photo's City, State and Country when the job started: true where empty. Only those are filled, so a
+    /// field the user clears while the lookup runs stays cleared (and one typed meanwhile stays as typed).
+    empty: std::collections::HashMap<PhotoId, [bool; 3]>,
+    cursor: usize,
+    found: Vec<(PhotoId, LatLon, lightcraft_geocode::Place)>,
+    names: Arc<GeoNames>,
+    task: crate::activity::TaskGuard,
+}
+
+fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "metadata.fillLocations";
+    // a cancelled (or outdated) job is over: drop it, so a new one can start without the pump having run
+    if s.place_names.fill_job.as_ref().is_some_and(|j| j.epoch != s.library_generation() || j.task.is_cancelled()) {
+        s.place_names.discard_fill(json!({"cancelled": true}));
+    }
+    if s.place_names.fill_job.is_some() {
+        return Err(bad(C, "location filling is already running"));
+    }
+    // `id` or `ids` name the photos, as for metadata.reverseGeocode; otherwise the current view
+    let mut ids = if crate::cmd::names_photos(p) { s.targets(p)? } else { s.visible_cloned() };
+    ids.sort_unstable();
+    ids.dedup();
+    let todo: Vec<_> = ids
+        .into_iter()
+        .filter_map(|id| {
+            let ph = s.catalog.photo(id)?;
+            if ph.deleted || (!ph.meta.city.trim().is_empty() && !ph.meta.state.trim().is_empty() && !ph.meta.country.trim().is_empty()) {
+                return None;
+            }
+            let (lat, lon) = ph.meta.gps?;
+            let at = LatLon::new(lat, lon);
+            at.is_valid().then_some((id, at))
+        })
+        .collect();
+    if todo.is_empty() {
+        return Ok(json!({"started":false,"total":0}));
+    }
+    let empty = todo
+        .iter()
+        .filter_map(|(id, _)| {
+            let m = &s.catalog.photo(*id)?.meta;
+            Some((*id, [m.city.trim().is_empty(), m.state.trim().is_empty(), m.country.trim().is_empty()]))
+        })
+        .collect();
+    let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
+    let names = s.place_names.load(&dir).map_err(|e| bad(C, format!("{e}: download the place names first (Photo → Download Place Names)")))?;
+    let total = todo.len();
+    let task = s.activity.start("geocode", "Filling locations", Cancel::Yes);
+    task.progress(0, total as u64);
+    s.place_names.fill_seq = s.place_names.fill_seq.wrapping_add(1);
+    let id = s.place_names.fill_seq;
+    s.place_names.last_fill = None;
+    let (epoch, seen) = (s.library_generation(), s.catalog.revision);
+    s.place_names.fill_job = Some(FillJob { id, epoch, seen, typed: Default::default(), todo, empty, cursor: 0, found: Vec::new(), names, task });
+    Ok(json!({"started":true,"total":total,"job":id}))
+}
+
+/// Run the next batch of lookups. Changes no photo: once every lookup is done the job waits, with its results,
+/// for `metadata.applyLocations`, so polling stays out of the command journal and only the save is in it.
+fn pump_fill(s: &mut Session, _: &Value) -> Result<Value> {
+    let Some(mut job) = s.place_names.fill_job.take() else {
+        // no job: how the last one ended, if it did so without its starter asking (cancelled, or saved elsewhere)
+        // (a saved job says whether its save reached the library as of now: a write that failed after the
+        // command answered, or a retry that worked since, shows here)
+        let unsaved = s.unsaved().is_some();
+        return Ok(match &s.place_names.last_fill {
+            Some(last) if last.get("changed").is_some() => {
+                let mut last = last.clone();
+                last["saved"] = json!(!unsaved);
+                json!({"active":false,"last":last})
+            }
+            Some(last) => json!({"active":false,"last":last}),
+            None => json!({"active":false}),
+        });
+    };
+    if job.epoch != s.library_generation() || job.task.is_cancelled() {
+        s.place_names.last_fill = Some(json!({"job":job.id,"cancelled":true}));
+        return Ok(json!({"active":false,"cancelled":true}));
+    }
+    let total = job.todo.len();
+    job.observe(&s.catalog);
+    job.look_up(256);
+    let (done, id) = (job.cursor, job.id);
+    s.place_names.fill_job = Some(job);
+    Ok(json!({"active":true,"ready":done == total,"done":done,"total":total,"job":id}))
+}
+
+/// Save a Fill view's places as one undo step, finishing any lookups still to do first (so a replayed
+/// `metadata.fillLocations` + `metadata.applyLocations` fills the same photos without the pump).
+fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "metadata.applyLocations";
+    // `job` (from metadata.fillLocations) binds the save to that Fill view: another one started since is left alone
+    let wanted = match p.get("job") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().ok_or_else(|| bad(C, format!("`job` is a Fill view's number from metadata.fillLocations, not {v}")))?),
+    };
+    match (&s.place_names.fill_job, wanted) {
+        (None, _) => {
+            let ended = s.place_names.last_fill.as_ref().filter(|l| wanted.is_none_or(|w| l["job"] == w)).map(|l| format!(" (it ended: {l})"));
+            return Err(bad(C, format!("no location filling is running: start one with metadata.fillLocations{}", ended.unwrap_or_default())));
+        }
+        (Some(j), Some(w)) if j.id != w => return Err(bad(C, format!("location filling {w} is over: another one is running"))),
+        _ => {}
+    }
+    let Some(mut job) = s.place_names.fill_job.take() else {
+        return Err(bad(C, "no location filling is running: start one with metadata.fillLocations"));
+    };
+    if job.epoch != s.library_generation() || job.task.is_cancelled() {
+        s.place_names.last_fill = Some(json!({"job":job.id,"cancelled":true}));
+        return Err(bad(C, "location filling was cancelled"));
+    }
+    let total = job.todo.len();
+    job.observe(&s.catalog);
+    job.look_up(usize::MAX);
+    let mut ops = Vec::new();
+    for (id, at, place) in job.found {
+        let Some(ph) = s.catalog.photo(id) else { continue };
+        if ph.deleted || ph.meta.gps != Some((at.lat, at.lon)) {
+            continue;
+        }
+        let mut meta = ph.meta.clone();
+        fill(&mut meta, &place, false);
+        // a field that had a value when the job started is the user's: left as it is now, even if cleared since
+        // (or one typed since and cleared again)
+        let was_empty = job.empty.get(&id).copied().unwrap_or([true; 3]);
+        for (i, (empty, (now, before))) in was_empty
+            .into_iter()
+            .zip([(&mut meta.city, &ph.meta.city), (&mut meta.state, &ph.meta.state), (&mut meta.country, &ph.meta.country)])
+            .enumerate()
+        {
+            if !empty || job.typed.contains(&(id, i)) {
+                now.clone_from(before);
+            }
+        }
+        if meta != ph.meta {
+            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+        }
+    }
+    let changed = ops.len();
+    let job_id = job.id;
+    if changed > 0
+        && let Err(e) = s.commit("Fill locations in view", Op::Batch { ops })
+    {
+        s.place_names.last_fill = Some(json!({"job":job_id,"saved":false,"error":e.to_string()}));
+        return Err(e);
+    }
+    // (whether it reached the library is known only once the command's write is done: metadata.pumpLocations says)
+    s.place_names.last_fill = Some(json!({"job":job_id,"changed":changed,"total":total}));
+    Ok(json!({"complete":true,"changed":changed,"total":total,"job":job_id}))
+}
+
 impl PlaceNames {
+    /// A change about to be committed: note each field the running Fill view found empty that it gives a value,
+    /// so a clear after it stays cleared even when no pump looked in between (CodeRabbit on #3761).
+    pub(crate) fn note_edit(&mut self, op: &Op) {
+        if let Some(job) = self.fill_job.as_mut() {
+            job.note(op);
+        }
+    }
+}
+
+impl FillJob {
+    /// [`PlaceNames::note_edit`] for one op.
+    fn note(&mut self, op: &Op) {
+        match op {
+            Op::SetMeta { id, meta } => {
+                let Some(was) = self.empty.get(id) else { return };
+                for (i, (empty, value)) in was.iter().zip([&meta.city, &meta.state, &meta.country]).enumerate() {
+                    if *empty && !value.trim().is_empty() {
+                        self.typed.insert((*id, i));
+                    }
+                }
+            }
+            Op::Batch { ops } => {
+                for op in ops {
+                    self.note(op);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Note the fields that were empty when the job started and hold a value now (the user typed them), from the
+    /// photos whose metadata changed since the last look ([`FillJob::note`] sees each edit as it is made).
+    fn observe(&mut self, catalog: &lightcraft_catalog::Catalog) {
+        let changed = catalog.photos_changed_since(self.seen, lightcraft_catalog::Aspects::META);
+        self.seen = catalog.revision;
+        let ids: Vec<PhotoId> = changed.unwrap_or_else(|| self.todo.iter().map(|(id, _)| *id).collect());
+        for id in ids {
+            let (Some(was), Some(ph)) = (self.empty.get(&id), catalog.photo(id)) else { continue };
+            let now = [&ph.meta.city, &ph.meta.state, &ph.meta.country];
+            for (i, (empty, value)) in was.iter().zip(now).enumerate() {
+                if *empty && !value.trim().is_empty() {
+                    self.typed.insert((id, i));
+                }
+            }
+        }
+    }
+
+    /// Look up at most `n` more photos.
+    fn look_up(&mut self, n: usize) {
+        let total = self.todo.len();
+        let end = self.cursor.saturating_add(n).min(total);
+        for &(id, at) in self.todo.get(self.cursor..end).unwrap_or_default() {
+            if let Some(place) = self.names.reverse(at) {
+                self.found.push((id, at, place));
+            }
+        }
+        self.cursor = end;
+        self.task.progress(end as u64, total as u64);
+    }
+}
+
+impl PlaceNames {
+    /// End the running Fill view without saving it, noting how for its starter.
+    fn discard_fill(&mut self, how: Value) {
+        if let Some(job) = self.fill_job.take() {
+            let mut last = json!({"job": job.id});
+            if let (Some(l), Some(h)) = (last.as_object_mut(), how.as_object()) {
+                l.extend(h.clone());
+            }
+            self.last_fill = Some(last);
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, DownloadShared> {
         self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -110,6 +349,12 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Which place fields to write: a field is filled when it is empty, or always with `overwrite`.
+/// Whether any of `ids` has a GPS position Fill Location can look up: what `metadata.reverseGeocode`
+/// works on, so the button is on exactly when the command has something to do.
+pub fn has_usable_gps(s: &Session, ids: &[PhotoId]) -> bool {
+    ids.iter().any(|id| s.catalog.photo(*id).and_then(|p| p.meta.gps).is_some_and(|(la, lo)| LatLon::new(la, lo).is_valid()))
+}
+
 fn fill(meta: &mut lightcraft_catalog::Meta, place: &lightcraft_geocode::Place, overwrite: bool) {
     for (field, value) in [
         (&mut meta.location, &place.sublocation),
@@ -183,6 +428,29 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         s.commit("Reverse Geocode", Op::Batch { ops })?;
     }
     Ok(json!({"looked": todo.len(), "found": found.len(), "changed": changed, "photos": found, "attribution": GEONAMES_ATTRIBUTION}))
+}
+
+/// Longest `map.search` query (place names are short; coordinates fit easily).
+const MAX_QUERY: usize = 200;
+
+/// `map.search`: typed coordinates go straight back; anything else is looked up in the place names.
+fn search(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "map.search";
+    let query = str_param(p, "query").ok_or_else(|| bad(C, "`query` is the place name or coordinates to look for"))?;
+    if query.chars().nth(MAX_QUERY).is_some() || query.chars().any(char::is_control) {
+        return Err(bad(C, format!("`query` is at most {MAX_QUERY} characters, without control characters")));
+    }
+    let limit = match p.get("limit") {
+        None | Some(Value::Null) => 10,
+        Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| (1..=50).contains(n)).ok_or_else(|| bad(C, "`limit` is 1…50"))?,
+    };
+    if let Some((lat, lon)) = super::library::gps::parse_gps(query) {
+        return Ok(json!({"coordinates": {"lat": lat, "lon": lon}, "places": []}));
+    }
+    let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
+    let names =
+        s.place_names.load(&dir).map_err(|e| bad(C, format!("{e}: download the place names first (Photo → Metadata → Download Place Names)")))?;
+    Ok(json!({"places": names.search(query, limit), "attribution": GEONAMES_ATTRIBUTION}))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -310,6 +578,26 @@ pub fn specs() -> Vec<CommandSpec> {
     #[allow(unused_mut)]
     let mut v = vec![
         cmd!(
+            "metadata.fillLocations",
+            "Fill Locations in Current View",
+            ["Photo", "Metadata"],
+            None,
+            "{ids?, dataset?: folder} — fill missing City / State / Country for a snapshot of the current view (folder, subfolders and filters included); lookup advances with metadata.pumpLocations and is saved by metadata.applyLocations, cancellable, one undo step; saves in catalog and follows existing XMP preferences",
+            always,
+            start_fill
+        ),
+        cmd!(query "metadata.pumpLocations", "Advance Location Filling", [], None,
+            "{} → {active, ready?, done?, total?, job?, cancelled?, last?} — run the next bounded batch of offline lookups; changes no photo and is not journaled; `ready` when every lookup is done and metadata.applyLocations can save them; with no job, `last` says how the previous one ended", always, pump_fill),
+        cmd!(
+            "metadata.applyLocations",
+            "Save Filled Locations",
+            [],
+            None,
+            "{job?} → {complete, changed, total, job} — save a running Fill view's places (`job`: the number metadata.fillLocations returned; another Fill view is left alone) (finishing any lookups still to do) as one undo step; fields edited or GPS changed since the start are kept; an error when no filling is running or it was cancelled",
+            always,
+            apply_fill
+        ),
+        cmd!(
             "metadata.reverseGeocode",
             "Fill Location from GPS",
             ["Photo", "Metadata"],
@@ -317,6 +605,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{ids?, overwrite?: bool (also replace place fields that already have text; default false: only empty ones are filled), dryRun?, dataset?: folder, maxDistance?: metres (past this distance from the town found, City is left empty and the town is given as nearestCity)} → {looked, found, changed, photos: [{id, place: {sublocation, city, state, country, iso, distance}, nearestCity?}], attribution} — fills City / State / Country (and Sublocation when known) from GPS with the offline GeoNames place names (download them first); one undo step. The place names list towns of 15 000 people or more (GeoNames cities15000): a photo taken in a smaller town gets the nearest larger one, up to 50 km away (`distance` says how far); `maxDistance` keeps such a town out of City",
             has_selection,
             reverse
+        ),
+        cmd!(
+            read "map.search",
+            "Search the Map",
+            [],
+            None,
+            "{query: place name or coordinates (\"48.85, 2.29\", \"48°51'N 2°17'E\"), limit?: 1…50 (default 10), dataset?: folder} → {coordinates: {lat, lon}, places: []} for coordinates, else {places: [{name, state, country, iso, lat, lon, population}], attribution} — places whose name starts with the query (ignoring case; the ASCII spelling also matches), then those with a later word starting with it, the most populous first, from the offline GeoNames place names (download them first; towns of 15 000 people or more); nothing is sent anywhere. Centre the map on one with map.setView",
+            always,
+            search
         ),
         cmd!(read "metadata.placeNamesStatus", "Place Names Status", [], None, "{dataset?: folder} → {downloaded, bytes, path, attribution, source}", always, status),
     ];
@@ -358,6 +655,297 @@ mod tests {
         meta.country.clear();
         meta.location.clear();
         s.commit("test", Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    }
+
+    fn view_photo(s: &mut Session, id: u64, path: &str, gps: Option<(f64, f64)>) {
+        let mut photo =
+            lightcraft_catalog::Photo::new(PhotoId(id), lightcraft_catalog::Source::File { path: path.into() }, path, "JPEG", 10, 10, "2026-10-19");
+        photo.local = true;
+        photo.meta.gps = gps;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+
+    /// CodeRabbit on #3761: a field that was empty, typed during the job and then cleared stays cleared.
+    #[test]
+    fn a_field_typed_then_cleared_during_a_fill_stays_cleared() {
+        let dir = dataset("typed-cleared-fill");
+        let mut s = Session::new();
+        for id in 1..=300 {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap();
+        assert_eq!(s.execute("metadata.pumpLocations", &json!({})).unwrap()["done"], 256);
+        for city in ["Custom", ""] {
+            let mut meta = s.catalog.photo(PhotoId(1)).unwrap().meta.clone();
+            meta.city = city.into();
+            s.commit("test", Op::SetMeta { id: PhotoId(1), meta: Box::new(meta) }).unwrap();
+            s.execute("metadata.pumpLocations", &json!({})).unwrap();
+        }
+        s.execute("metadata.applyLocations", &json!({})).unwrap();
+        let m = &s.catalog.photo(PhotoId(1)).unwrap().meta;
+        assert_eq!((m.city.as_str(), m.country.as_str()), ("", "France"), "the cleared city stays cleared; the untouched country is filled");
+    }
+
+    /// CodeRabbit on #3761: the same with no pump between the typing and the clear.
+    #[test]
+    fn a_field_typed_then_cleared_between_two_pumps_stays_cleared() {
+        let dir = dataset("typed-cleared-unpumped-fill");
+        let mut s = Session::new();
+        for id in 1..=3 {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap();
+        for city in ["Custom", ""] {
+            let mut meta = s.catalog.photo(PhotoId(1)).unwrap().meta.clone();
+            meta.city = city.into();
+            s.commit("test", Op::SetMeta { id: PhotoId(1), meta: Box::new(meta) }).unwrap();
+        }
+        s.execute("metadata.applyLocations", &json!({})).unwrap();
+        let m = &s.catalog.photo(PhotoId(1)).unwrap().meta;
+        assert_eq!((m.city.as_str(), m.country.as_str()), ("", "France"), "the cleared city stays cleared; the untouched country is filled");
+        assert!(!s.catalog.photo(PhotoId(2)).unwrap().meta.city.is_empty(), "an untouched photo is filled");
+    }
+
+    /// CodeRabbit on #3761: a `job` that is not a Fill view's number is refused, not read as "any".
+    #[test]
+    fn a_malformed_job_is_refused() {
+        let dir = dataset("malformed-job-fill");
+        let mut s = Session::new();
+        view_photo(&mut s, 1, "/photos/1.jpg", Some((48.86, 2.34)));
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap();
+        for job in [json!("1"), json!(-1), json!(1.5)] {
+            assert!(s.execute("metadata.applyLocations", &json!({"job": job})).is_err(), "{job}");
+        }
+        assert!(s.catalog.photo(PhotoId(1)).unwrap().meta.city.is_empty(), "nothing saved");
+    }
+
+    /// CodeRabbit on #3761: a cancelled job does not block the next start, and a save names the job it is for.
+    #[test]
+    fn a_cancelled_fill_does_not_block_a_start_and_a_save_is_bound_to_its_job() {
+        let dir = dataset("bound-fill");
+        let mut s = Session::new();
+        for id in 1..=3 {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        let a = s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap()["job"].as_u64().unwrap();
+        let task = s.activity.list()[0].id;
+        s.activity.cancel(task).unwrap();
+        let b = s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap()["job"].as_u64().unwrap();
+        assert_ne!(a, b);
+        assert!(s.execute("metadata.applyLocations", &json!({"job": a})).is_err(), "A's save must not take B");
+        assert!(s.catalog.photos().all(|p| p.meta.city.is_empty()));
+        assert_eq!(s.execute("metadata.applyLocations", &json!({"job": b})).unwrap()["changed"], 3);
+        let r = s.execute("metadata.pumpLocations", &json!({})).unwrap();
+        assert_eq!((r["active"].clone(), r["last"]["job"].clone(), r["last"]["saved"].clone()), (json!(false), json!(b), json!(true)));
+    }
+
+    #[test]
+    fn view_fill_respects_local_folder_filters_and_saves_on_reopen() {
+        let dir = dataset("view-fill");
+        let library = dir.join("library");
+        let mut s = Session::new();
+        s.open_library(&library, false).unwrap();
+        for (id, path, gps) in [
+            (1, "/photos/a.jpg", Some((48.86, 2.34))),
+            (2, "/photos/child/b.jpg", Some((51.5, -0.1))),
+            (3, "/outside/c.jpg", Some((48.86, 2.34))),
+            (4, "/photos/no-gps.jpg", None),
+        ] {
+            let mut photo = lightcraft_catalog::Photo::new(
+                PhotoId(id),
+                lightcraft_catalog::Source::File { path: path.into() },
+                path,
+                "JPEG",
+                10,
+                10,
+                "2026-10-19",
+            );
+            photo.local = true;
+            photo.meta.gps = gps;
+            s.commit("fixture", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: false });
+        assert_eq!(s.execute("metadata.fillLocations", &json!({"dataset":dir})).unwrap()["total"], 1);
+        assert_eq!(s.execute("metadata.pumpLocations", &json!({})).unwrap()["ready"], true);
+        let done = s.execute("metadata.applyLocations", &json!({})).unwrap();
+        assert_eq!(done["changed"], 1);
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().meta.city, "Paris");
+        assert!(s.catalog.photo(PhotoId(2)).unwrap().meta.city.is_empty());
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(PhotoId(1)).unwrap().meta.city.is_empty());
+        s.browse.as_mut().unwrap().subfolders = true;
+        s.filter.text = "b.jpg".into();
+        assert_eq!(s.execute("metadata.fillLocations", &json!({"dataset":dir})).unwrap()["total"], 1);
+        s.execute("metadata.pumpLocations", &json!({})).unwrap();
+        s.execute("metadata.applyLocations", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().meta.city, "London");
+        assert!(s.catalog.photo(PhotoId(3)).unwrap().meta.city.is_empty());
+        s.close_library().unwrap();
+        drop(s);
+        let mut reopened = Session::new();
+        reopened.open_library(&library, false).unwrap();
+        assert_eq!(reopened.catalog.photo(PhotoId(2)).unwrap().meta.city, "London");
+        assert_eq!(reopened.catalog.photo(PhotoId(2)).unwrap().meta.country, "United Kingdom");
+    }
+
+    #[test]
+    fn cancelling_view_fill_is_atomic_and_late_edits_are_kept() {
+        let dir = dataset("cancel-view-fill");
+        let mut s = Session::new();
+        for id in 1..=300 {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("metadata.fillLocations", &json!({"dataset":dir})).unwrap();
+        assert_eq!(s.execute("metadata.pumpLocations", &json!({})).unwrap()["done"], 256);
+        assert!(s.catalog.photo(PhotoId(1)).unwrap().meta.city.is_empty());
+        let id = s.activity.list()[0].id;
+        s.activity.cancel(id).unwrap();
+        assert_eq!(s.execute("metadata.pumpLocations", &json!({})).unwrap()["cancelled"], true);
+        assert!(s.catalog.photos().all(|p| p.meta.city.is_empty()));
+        s.execute("metadata.fillLocations", &json!({"dataset":dir})).unwrap();
+        s.execute("metadata.pumpLocations", &json!({})).unwrap();
+        set_gps(&mut s, PhotoId(1), Some((48.86, 2.34)), "My city");
+        set_gps(&mut s, PhotoId(2), Some((51.5, -0.1)), "");
+        assert_eq!(s.execute("metadata.pumpLocations", &json!({})).unwrap()["ready"], true);
+        s.execute("metadata.applyLocations", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().meta.city, "My city");
+        assert!(s.catalog.photo(PhotoId(2)).unwrap().meta.city.is_empty(), "Changed GPS must not receive a stale lookup");
+        assert_eq!(s.catalog.photo(PhotoId(3)).unwrap().meta.city, "Paris");
+        assert!(s.activity.list().is_empty());
+    }
+
+    /// CodeRabbit on #3761: a place field that had a value when Fill view started, and that the user clears while
+    /// the lookup runs, stays cleared; the fields that were empty are filled.
+    #[test]
+    fn a_field_cleared_during_a_fill_stays_cleared() {
+        let dir = dataset("cleared-during-fill");
+        let mut s = Session::new();
+        for id in 1..=300 {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+        }
+        let mut meta = s.catalog.photo(PhotoId(1)).unwrap().meta.clone();
+        meta.country = "Somewhere".into();
+        s.commit("test", Op::SetMeta { id: PhotoId(1), meta: Box::new(meta) }).unwrap();
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap();
+        assert_eq!(s.execute("metadata.pumpLocations", &json!({})).unwrap()["done"], 256);
+        // cleared by the user while the job runs
+        let mut meta = s.catalog.photo(PhotoId(1)).unwrap().meta.clone();
+        meta.country.clear();
+        s.commit("test", Op::SetMeta { id: PhotoId(1), meta: Box::new(meta) }).unwrap();
+        assert_eq!(s.execute("metadata.pumpLocations", &json!({})).unwrap()["ready"], true);
+        assert_eq!(s.execute("metadata.applyLocations", &json!({})).unwrap()["complete"], true);
+        let m = &s.catalog.photo(PhotoId(1)).unwrap().meta;
+        assert_eq!((m.city.as_str(), m.country.as_str()), ("Paris", ""), "the cleared country stays cleared");
+        assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().meta.country, "France");
+    }
+
+    /// FredApps on #3761: polling a Fill view (progress, or no job at all) is not journaled and changes nothing;
+    /// the save is its own journaled command and one undo step for every photo.
+    #[test]
+    fn only_saving_a_view_fill_is_journaled_and_one_undo_step() {
+        let dir = dataset("journal-view-fill");
+        let mut s = Session::new();
+        for id in 1..=300 {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        let state = |s: &Session| (s.journal.len(), s.commits());
+        let before = state(&s);
+        assert_eq!(s.execute("metadata.pumpLocations", &json!({})).unwrap()["active"], false);
+        assert_eq!(state(&s), before, "an idle pump is neither journaled nor an undo step");
+        s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap();
+        let started = state(&s);
+        let mut polls = 0;
+        loop {
+            let r = s.execute("metadata.pumpLocations", &json!({})).unwrap();
+            if r["ready"] == true || r["active"] != true {
+                break;
+            }
+            polls += 1;
+        }
+        assert!(polls > 0, "the lookup takes more than one batch");
+        assert_eq!(s.execute("metadata.pumpLocations", &json!({})).unwrap()["ready"], true, "a finished job waits for the save");
+        assert_eq!(state(&s), started, "progress calls are neither journaled nor undo steps");
+        assert!(s.catalog.photos().all(|p| p.meta.city.is_empty()), "nothing is saved before metadata.applyLocations");
+        assert!(s.execute("metadata.fillLocations", &json!({"dataset": dir})).is_err(), "the job still runs until saved");
+        let r = s.execute("metadata.applyLocations", &json!({})).unwrap();
+        assert!(r["changed"].as_u64().unwrap() > 256, "{r}");
+        assert_eq!(s.journal.len(), started.0 + 1);
+        assert_eq!(s.journal.last().map(|(id, _)| id.as_str()), Some("metadata.applyLocations"));
+        assert_eq!(s.commits(), started.1 + 1, "one undo step");
+        assert!(s.catalog.photos().all(|p| p.meta.city == "Paris"));
+        assert!(s.activity.list().is_empty());
+        let saved = state(&s);
+        assert!(s.execute("metadata.applyLocations", &json!({})).is_err(), "nothing left to save");
+        assert_eq!(state(&s), saved, "a refused save is not journaled");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photos().all(|p| p.meta.city.is_empty()), "one undo restores every photo");
+    }
+
+    /// `metadata.fillLocations {id}` fills that photo, as `ids` and `metadata.reverseGeocode` do, not the view.
+    #[test]
+    fn a_single_id_fills_that_photo() {
+        let dir = dataset("single-id");
+        let mut s = Session::new();
+        for id in 1..=3 {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        let r = s.execute("metadata.fillLocations", &json!({"id": 2, "dataset": dir})).unwrap();
+        assert_eq!(r["total"], 1, "{r}");
+        s.execute("metadata.applyLocations", &json!({})).unwrap();
+        let cities: Vec<String> = (1..=3).map(|i| s.catalog.photo(PhotoId(i)).unwrap().meta.city.clone()).collect();
+        assert_eq!(cities, ["", "Paris", ""]);
+    }
+
+    /// All Metadata shows what the catalog saved (GPS and copyright status too) when the original can't be read.
+    #[test]
+    fn all_metadata_shows_the_catalog_when_the_file_is_gone() {
+        let mut s = Session::new();
+        view_photo(&mut s, 1, "/nowhere/gone.jpg", Some((48.86, 2.34)));
+        let mut meta = s.catalog.photo(PhotoId(1)).unwrap().meta.clone();
+        meta.city = "Paris".into();
+        meta.copyright_status = lightcraft_catalog::CopyrightStatus::Copyrighted;
+        s.commit("test", Op::SetMeta { id: PhotoId(1), meta: Box::new(meta) }).unwrap();
+        let r = s.execute("photo.allMetadata", &json!({"id": 1})).unwrap();
+        let rows = r["catalog"].as_array().unwrap();
+        let has = |name: &str, value: &str| rows.iter().any(|r| r["name"] == name && r["value"] == value);
+        assert!(has("City", "Paris") && has("GPS", "48.860000, 2.340000") && has("Copyright Status", "Copyrighted"), "{r}");
+        assert!(r["note"].as_str().unwrap().contains("can't be read"), "{r}");
+    }
+
+    #[test]
+    fn manual_fill_persists_and_all_metadata_shows_saved_catalog_values() {
+        let dir = dataset("saved-values");
+        let library = dir.join("library");
+        let mut s = Session::new();
+        s.open_library(&library, false).unwrap();
+        crate::demo::load(&mut s);
+        let id = s.visible_cloned()[0];
+        set_gps(&mut s, id, Some((48.86, 2.34)), "");
+        s.execute("metadata.reverseGeocode", &json!({"ids":[id.0],"dataset":dir})).unwrap();
+        s.close_library().unwrap();
+        drop(s);
+        let mut s = Session::new();
+        s.open_library(&library, false).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().meta.city, "Paris");
+        let rows = s.execute("photo.allMetadata", &json!({"id":id.0})).unwrap();
+        assert!(rows["catalog"].as_array().unwrap().iter().any(|r| r["name"] == "City" && r["value"] == "Paris"));
     }
 
     #[test]
@@ -429,6 +1017,24 @@ mod tests {
         assert!(e.to_string().contains("download"), "{e}");
         let st = s.execute("metadata.placeNamesStatus", &json!({"dataset": missing})).unwrap();
         assert_eq!(st["downloaded"], false);
+    }
+
+    #[test]
+    fn map_search_finds_places_and_reads_coordinates() {
+        let mut s = Session::with_demo();
+        let dir = dataset("search");
+        let r = s.execute("map.search", &json!({"query": "lon", "dataset": dir})).unwrap();
+        assert_eq!(r["places"][0]["name"], "London");
+        assert_eq!(r["places"][0]["country"], "United Kingdom");
+        // coordinates need no place names
+        let missing = std::env::temp_dir().join(format!("lightcraft-geocode-search-none-{}", std::process::id()));
+        let c = s.execute("map.search", &json!({"query": "48°51'N 2°17'E", "dataset": missing})).unwrap();
+        assert!((c["coordinates"]["lat"].as_f64().unwrap() - 48.85).abs() < 0.01 && c["coordinates"]["lon"].as_f64().unwrap() > 2.0);
+        assert!(s.execute("map.search", &json!({"query": "paris", "dataset": missing})).unwrap_err().to_string().contains("download"));
+        for bad in [json!({}), json!({"query": "a\u{0}b"}), json!({"query": "x".repeat(201)}), json!({"query": "par", "limit": 0})] {
+            assert!(s.execute("map.search", &bad).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

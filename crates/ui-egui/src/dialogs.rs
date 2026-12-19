@@ -9,7 +9,7 @@ use crate::theme::Tokens;
 
 mod confirm;
 mod cull;
-mod export;
+pub(crate) mod export;
 mod frame;
 mod keyword_set;
 mod rename;
@@ -50,12 +50,12 @@ pub const ABOUT_TABS: &[(&str, &str)] = &[("about", "About"), ("contributors", "
 /// Help ▸ What's New (docs/whats-new.md).
 pub const WHATS_NEW: &str = include_str!("../../../docs/whats-new.md");
 
-/// A line of What's New as the dialog shows it, in the UI language. The notes are written like the
+/// A translated line of What's New with the symbols the dialog shows. The notes are written like the
 /// docs, with symbols Inter lacks (issue #1950): ▸ between menu items shows as → (as in the
 /// translations), the activity stack's ✕ as ×, and the sidebar's full-width ＋, which only the CJK
 /// faces have, as +.
-pub(crate) fn whats_new_line(source: &str) -> String {
-    crate::i18n::tr(source).replace('`', "").replace('▸', "→").replace('✕', "×").replace('＋', "+")
+pub(crate) fn whats_new_glyphs(text: &str) -> String {
+    text.replace('▸', "→").replace('✕', "×").replace('＋', "+")
 }
 
 /// The tour's window title and the labels of its next and last-page buttons: translated in every
@@ -266,8 +266,11 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::LightroomCatalog { .. } => 440.0,
         Dialog::LightroomDestination { .. } => 480.0,
         Dialog::Welcome { .. } => 460.0,
+        // release notes are running text: at the 380 default every note wraps into a tall, thin column (#4382)
+        Dialog::WhatsNew => 560.0,
         Dialog::LensDatabase { .. } => 440.0,
         Dialog::ManageEffects { .. } => 560.0,
+        Dialog::ReportBug { .. } => 560.0,
         // Keep Export wide for the sliders, watermark preview and folder path even with compact dropdowns.
         Dialog::Export { .. } => 599.2,
         _ => 380.0,
@@ -306,8 +309,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
     }
     // The framework dialog mounts its own modal layer; this area only gives it a parent `Ui` (the root `Ui` is
     // disabled under a dialog by `prepare`).
+    let scope = dialog_id(dlg);
     host_ui(ctx, egui::Id::unique("lightcraft.dialog.host"), |ui| {
-        craft::ui::runtime::overlay::stack_place(ctx, STACK_DIALOG, egui::Id::unique("lightcraft.dialog"), || shell(app, ui, blocked));
+        craft::ui::runtime::overlay::stack_place(ui, STACK_DIALOG, egui::Id::unique("lightcraft.dialog"), scope, |ui| shell(app, ui, blocked));
     });
 }
 
@@ -802,8 +806,7 @@ fn below_title_bar(screen: egui::Rect, band: Option<egui::Rect>) -> egui::Rect {
 /// The bar's controls are disabled under a dialog, and the modal layer takes the hits of the layers
 /// below it: this keeps the bar a window handle (drag to move, double-click to zoom), above the
 /// modal like a sheet's title bar. A tall dialog reaching into the band keeps its own clicks: the
-/// handle is the band on either side of it, and isn't run while the pointer is on the dialog (each
-/// handle records whether the window may move, and one the pointer isn't in would say yes).
+/// handle is the band on either side of it, and isn't run while the pointer is on the dialog.
 fn title_bar_handle(ctx: &egui::Context, band: egui::Rect, dialog: egui::Rect) {
     // (egui lifts an area that wasn't there the frame before above the rest: a handle drawn again as the pointer leaves
     // the dialog would sit over an open dropdown and take the press meant for its item)
@@ -823,7 +826,7 @@ fn title_bar_handle(ctx: &egui::Context, band: egui::Rect, dialog: egui::Rect) {
         // (above the order the framework's dialogs are in: it lists its layers above every other area of their order,
         // and egui gives the layers under its modal no hits)
         egui::Area::new(egui::Id::unique("dialog-title-bar").with(i)).order(egui::Order::Tooltip).fixed_pos(part.min).show(ctx, |ui| {
-            craft_window::title_bar::empty_area(ui, part);
+            crate::title_bar::empty_area(ui, part);
         });
     }
 }
@@ -851,6 +854,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::NewSmartAlbum { .. } => "Create Smart Album",
         Dialog::AllMetadata { .. } => "All Metadata",
         Dialog::SystemInfo { .. } => "System Info",
+        Dialog::ReportBug { .. } => "Report a Bug",
         Dialog::DenoiseModel { .. } => "AI Denoise Model",
         Dialog::FaceModel { info, .. } if info["download"].is_string() => "Download Face Model",
         Dialog::FaceModel { .. } => "Add Face Model",
@@ -871,6 +875,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::MergeResult { .. } => "Photo Merge Result",
         Dialog::Settings { .. } => "Settings",
         Dialog::ConfirmDelete { .. } => "Delete Photos",
+        Dialog::EmptyRecentlyDeleted { .. } => "Empty Recently Deleted",
         Dialog::MovePhotos { .. } => "Move Photos",
         Dialog::LightroomCatalog { .. } => "Lightroom Classic Catalog",
         Dialog::LightroomDestination { .. } => "Import Lightroom Catalog",
@@ -879,6 +884,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::ManageEffects { .. } => "Manage Effect Presets",
         Dialog::DeleteEffects { names } if names.len() == 1 => "Delete Effect Preset",
         Dialog::DeleteEffects { .. } => "Delete Effect Presets",
+        Dialog::DeletePresetGroup { .. } => "Delete Preset Group",
         Dialog::RemoveFolder { disk: true, .. } => "Remove Disk from Library",
         Dialog::RemoveFolder { .. } => "Remove Folder from Library",
         Dialog::SynchronizeFolder { .. } => "Synchronize Folder",
@@ -934,7 +940,9 @@ fn cancel_label(dlg: &Dialog, sam: &SamState) -> &'static str {
 fn ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool, sam: &SamState) -> String {
     match dlg {
         Dialog::Import { opts } => import_ok_label(opts),
-        Dialog::Export { .. } => photos_ok_label("Export", app.session.selection.ids.len().max(1)),
+        Dialog::Export { photos, .. } => {
+            photos_ok_label("Export", photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len()))
+        }
         Dialog::SamModel { .. } => sam_ok_label(dlg, sam).to_string(),
         _ => fixed_ok_label(app, dlg, informational).to_string(),
     }
@@ -975,7 +983,8 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::DenoiseModel { .. } if !informational => "Install",
         Dialog::FaceModel { info, .. } if !informational && info["download"].is_string() => "Download",
         Dialog::FaceModel { .. } if !informational => "Install",
-        Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } => "Delete",
+        Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } | Dialog::DeletePresetGroup { .. } => "Delete",
+        Dialog::EmptyRecentlyDeleted { .. } => "Empty",
         Dialog::SaveEffect { .. }
         | Dialog::NewAlbum { .. }
         | Dialog::NewSmartAlbum { .. }
@@ -1003,6 +1012,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         d @ Dialog::LightroomDestination { .. } => crate::lightroom_destination::ok_label(d),
         Dialog::Welcome { .. } => "",
         Dialog::LensDatabase { .. } => "Download",
+        Dialog::ReportBug { .. } => "Create Report",
         Dialog::SynchronizeFolder { .. } if informational => "Close",
         Dialog::SynchronizeFolder { .. } => "Synchronize",
         Dialog::RenamePerson { from, to, .. } if person_rename_plan(&app.session.catalog, from, to).needs_merge => "Merge",
@@ -1049,7 +1059,7 @@ fn can_confirm(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> bool {
     );
     let bad_rules = matches!(dlg, Dialog::SmartRules { id, rules, .. }
         if no_match_album(app, *id).is_none() && !rules.check_for(&app.session.catalog, id.map(lightcraft_catalog::AlbumId)).is_empty());
-    !rename_blocked && (informational || (!waiting && !bad_rules))
+    !dlg.waits_for_path_copy() && !rename_blocked && (informational || (!waiting && !bad_rules))
 }
 
 /// Say where a folder made on disk is: the new folder holds no photos yet, so the Folders list may not show it.
@@ -1088,6 +1098,8 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
                     | Dialog::SaveEffect { .. }
                     | Dialog::CaptureTime { .. }
                     | Dialog::LensDatabase { .. }
+                    // a report that can't be written or opened keeps what was typed (#1128 review)
+                    | Dialog::ReportBug { .. }
             ) =>
         {
             app.toast(ctx, e)
@@ -1097,6 +1109,15 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             if let Dialog::SamModel { error, .. } = dlg {
                 *error = Some(e);
             }
+        }
+        // Rename Group asked in another library closes: no other name makes that prompt go through
+        Err(e)
+            if matches!(&dlg, Dialog::TextPrompt { command, params, .. }
+                if command == "preset.renameGroup"
+                    && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))) =>
+        {
+            app.toast_error(ctx, e);
+            closed = true;
         }
         // a one-line prompt that is refused stays open with its text, so the name can be fixed
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),
@@ -1118,9 +1139,11 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             }
             closed = true;
         }
-        Err(e) if matches!(dlg, Dialog::MovePhotos { .. }) => {
+        // (nor is a refusal to empty Recently Deleted, or to delete a preset group, dropped in silence: another
+        // library opened, the group changed)
+        Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. } | Dialog::DeletePresetGroup { .. }) => {
             app.toast(ctx, e);
-            closed = true;
+            closed = !dlg.waits_for_path_copy();
         }
         // photos whose capture time doesn't read are left as they were: say so
         Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r["unreadable"].as_u64().is_some_and(|n| n > 0) => {
@@ -1151,8 +1174,8 @@ const BACKDROP_SHOWN: &str = "dialog-backdrop-shown";
 /// listed (one opened by automation) has no verb to name and keeps "OK".
 fn prompt_verb(command: &str) -> &'static str {
     match command {
-        "album.rename" | "folder.rename" | "version.rename" | "preset.rename" | "mask.renameEffect" => "Rename",
-        "folder.create" | "mask.setEffectGroup" | "app.newLibrary" => "Create",
+        "album.rename" | "folder.rename" | "version.rename" | "preset.rename" | "preset.renameGroup" | "mask.renameEffect" => "Rename",
+        "folder.create" | "mask.setEffectGroup" | "app.newLibrary" | "preset.createGroup" => "Create",
         "preset.move" => "Move",
         "keyword.saveSet" | "filter.savePreset" | "curve.savePreset" | "metadata.savePreset" => "Save",
         "photo.tagFromTracklog" => "Add Locations",
@@ -1201,23 +1224,201 @@ fn cull_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut D
     cull::body(app, ui, t, dlg);
 }
 
+/// One block of the What's New text, as the dialog shows it.
+#[derive(Debug, PartialEq)]
+enum WhatsNewBlock {
+    /// `## ` (a release).
+    Release(String),
+    /// `### ` (a change).
+    Change(String),
+    /// `- ` and the indented lines that continue it.
+    Bullet(String),
+    /// Other lines up to a blank line.
+    Paragraph(String),
+}
+
+/// The blocks of `docs/whats-new.md`. Its paragraphs and bullets are wrapped across several lines
+/// in the file; a wrapped line continues the block above it instead of starting a new one, so a
+/// sentence isn't broken where the file wraps it (#4383). Each line is still translated on its
+/// own (`tr`), as the catalogs hold it, and the translations are joined with a space. The joined
+/// text then loses its Markdown ([`plain_markdown`]), so a link or emphasis that the file wraps
+/// over two lines is read whole.
+fn whats_new_blocks(text: &str, tr: impl Fn(&str) -> String) -> Vec<WhatsNewBlock> {
+    let mut blocks = Vec::new();
+    let mut open: Option<WhatsNewBlock> = None;
+    let flush = |open: &mut Option<WhatsNewBlock>, blocks: &mut Vec<WhatsNewBlock>| {
+        if let Some(block) = open.take() {
+            blocks.push(block);
+        }
+    };
+    for line in text.lines() {
+        let l = line.trim_end();
+        if let Some(h) = l.strip_prefix("### ") {
+            flush(&mut open, &mut blocks);
+            blocks.push(WhatsNewBlock::Change(plain_markdown(&tr(h))));
+        } else if let Some(h) = l.strip_prefix("## ") {
+            flush(&mut open, &mut blocks);
+            blocks.push(WhatsNewBlock::Release(plain_markdown(&tr(h))));
+        } else if l.starts_with("# ") || l.trim().is_empty() {
+            flush(&mut open, &mut blocks);
+        } else if let Some(b) = l.strip_prefix("- ") {
+            flush(&mut open, &mut blocks);
+            open = Some(WhatsNewBlock::Bullet(tr(b)));
+        } else {
+            let more = tr(l.trim());
+            match &mut open {
+                Some(WhatsNewBlock::Bullet(s) | WhatsNewBlock::Paragraph(s)) => {
+                    s.push(' ');
+                    s.push_str(&more);
+                }
+                _ => open = Some(WhatsNewBlock::Paragraph(more)),
+            }
+        }
+    }
+    flush(&mut open, &mut blocks);
+    for block in &mut blocks {
+        if let WhatsNewBlock::Bullet(s) | WhatsNewBlock::Paragraph(s) = block {
+            *s = plain_markdown(s);
+        }
+    }
+    blocks
+}
+
+/// `text` as it reads without its Markdown:
+/// - a code span keeps its text as written, without its ticks (so `*.jpg` stays);
+/// - a link `[label](target)` shows its label;
+/// - `**bold**` and `*emphasis*` show their text.
+///
+/// A `[` or `*` that doesn't open one of these stays.
+fn plain_markdown(text: &str) -> String {
+    plain_markdown_within(text, 0)
+}
+
+/// Spans nested deeper than this are shown as written; the text is ours, but recursion stays bounded.
+const MARKDOWN_DEPTH: usize = 4;
+
+fn plain_markdown_within(text: &str, depth: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(['`', '[', '*']) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let prev = out.chars().next_back();
+        let (shown, used) = markdown_span(from, prev, depth);
+        out.push_str(&shown);
+        rest = from.get(used..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where `marker` first occurs in `text` outside a code span: the `*` of `` `*.jpg` `` doesn't
+/// close emphasis around it.
+fn find_outside_code(text: &str, marker: &str) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let rest = text.get(at..)?;
+        let tick = rest.find('`');
+        match rest.find(marker) {
+            Some(m) if tick.is_none_or(|t| m < t) => return Some(at + m),
+            _ => {}
+        }
+        // Skip the code span the tick opens; an unclosed tick is just a character.
+        let t = tick?;
+        let after = at + t + 1;
+        at = match text.get(after..).and_then(|r| r.find('`')) {
+            Some(end) => after + end + 1,
+            None => after,
+        };
+    }
+}
+
+/// The span `from` starts (at a `` ` ``, `[` or `*`): what it shows and how many bytes it takes.
+/// `prev` is the character before it. Not a span: the character itself, shown as it is (a
+/// lone code tick is dropped, as before).
+fn markdown_span(from: &str, prev: Option<char>, depth: usize) -> (String, usize) {
+    let bytes = from.as_bytes();
+    let inner = |text: &str| if depth < MARKDOWN_DEPTH { plain_markdown_within(text, depth + 1) } else { text.to_string() };
+    match bytes.first() {
+        Some(b'`') => match from.get(1..).and_then(|s| s.find('`')) {
+            Some(end) => (from.get(1..end + 1).unwrap_or_default().to_string(), end + 2),
+            None => (String::new(), 1),
+        },
+        Some(b'[') => {
+            let link = from.find("](").and_then(|mid| {
+                let label = from.get(1..mid)?;
+                let close = from.get(mid + 2..)?.find(')')? + mid + 2;
+                (!label.contains(['[', ']'])).then_some((label, close))
+            });
+            match link {
+                Some((label, close)) => (inner(label), close + 1),
+                None => ("[".into(), 1),
+            }
+        }
+        Some(b'*') => {
+            let marker = if bytes.get(1) == Some(&b'*') { "**" } else { "*" };
+            let inner_start = marker.len();
+            // Emphasis opens at the start of a word and closes at the end of one, around text
+            // that neither starts nor ends with a space: `a * b` and `lightcraft*` aren't emphasis.
+            let opens = prev.is_none_or(|c| !c.is_alphanumeric() && c != '*')
+                && from.get(inner_start..).and_then(|s| s.chars().next()).is_some_and(|c| !c.is_whitespace() && c != '*');
+            let close = from.get(inner_start..).and_then(|s| find_outside_code(s, marker)).map(|i| i + inner_start);
+            match close {
+                Some(end) if opens && end > inner_start => {
+                    let text = from.get(inner_start..end).unwrap_or_default();
+                    let after = from.get(end + marker.len()..).and_then(|s| s.chars().next());
+                    if text.ends_with(char::is_whitespace) || after.is_some_and(char::is_alphanumeric) {
+                        (marker.into(), marker.len())
+                    } else {
+                        (inner(text), end + marker.len())
+                    }
+                }
+                _ => (marker.into(), marker.len()),
+            }
+        }
+        _ => (from.chars().next().map(String::from).unwrap_or_default(), from.chars().next().map_or(1, char::len_utf8)),
+    }
+}
+
+/// The What's New blocks in the current language, parsed once per language and reused on every
+/// redraw: the dialog repaints while it scrolls, and the whole history would be re-translated and
+/// re-parsed each frame.
+fn whats_new_cached() -> std::rc::Rc<[WhatsNewBlock]> {
+    type Cached = Option<(crate::i18n::Locale, std::rc::Rc<[WhatsNewBlock]>)>;
+    thread_local! {
+        static CACHE: std::cell::RefCell<Cached> = const { std::cell::RefCell::new(None) };
+    }
+    let language = crate::i18n::language();
+    CACHE.with_borrow_mut(|cache| match cache {
+        Some((cached, blocks)) if *cached == language => blocks.clone(),
+        _ => {
+            let blocks: std::rc::Rc<[WhatsNewBlock]> = whats_new_blocks(WHATS_NEW, |line| whats_new_glyphs(crate::i18n::tr(line))).into();
+            *cache = Some((language, blocks.clone()));
+            blocks
+        }
+    })
+}
+
 /// The body of the WhatsNew dialog.
 fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::WhatsNew = dlg else { return };
     egui::ScrollArea::vertical().max_height(list_height(ui, 460.0)).auto_shrink([false, true]).show(ui, |ui| {
-        for line in WHATS_NEW.lines() {
-            let l = line.trim_end();
-            if let Some(h) = l.strip_prefix("### ") {
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(whats_new_line(h)).font(t.semibold(12.5)).color(t.text));
-            } else if let Some(h) = l.strip_prefix("## ") {
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new(whats_new_line(h)).font(t.semibold(14.0)).color(t.text));
-            } else if l.starts_with("# ") || l.is_empty() {
-            } else if let Some(b) = l.strip_prefix("- ") {
-                ui.label(egui::RichText::new(format!("•  {}", whats_new_line(b))).color(t.text_label));
-            } else {
-                ui.label(egui::RichText::new(whats_new_line(l.trim())).color(t.text_label));
+        for block in whats_new_cached().iter() {
+            match block {
+                WhatsNewBlock::Change(h) => {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(h.as_str()).font(t.semibold(12.5)).color(t.text));
+                }
+                WhatsNewBlock::Release(h) => {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new(h.as_str()).font(t.semibold(14.0)).color(t.text));
+                }
+                WhatsNewBlock::Bullet(b) => {
+                    ui.label(egui::RichText::new(format!("•  {b}")).color(t.text_label));
+                }
+                WhatsNewBlock::Paragraph(p) => {
+                    ui.label(egui::RichText::new(p.as_str()).color(t.text_label));
+                }
             }
         }
     });
@@ -1237,6 +1438,59 @@ fn lightroom_result_body(ui: &mut egui::Ui, dlg: &mut Dialog) {
     }
     for detail in details.iter() {
         ui.add(egui::Label::new(detail).wrap().selectable(true));
+    }
+}
+
+/// The browser can confirm or reject a copy asynchronously and can offer the same paths as a file.
+fn kept_path_buttons(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    paths: &[String],
+    copy_result: &mut Option<std::sync::Arc<std::sync::OnceLock<bool>>>,
+) {
+    if let Some(copied) = copy_result.as_ref().and_then(|result| result.get()).copied()
+        && !ui.is_sizing_pass()
+        && !craft::ui::runtime::measure::active(ui.ctx())
+    {
+        *copy_result = None;
+        if copied {
+            app.toast(ui.ctx(), crate::i18n::copied_file_paths(paths.len()));
+        } else {
+            app.toast_error(ui.ctx(), crate::i18n::tr("The browser could not copy the paths. Use Save Path List to keep a text file."));
+        }
+    }
+    if copy_result.is_some() {
+        ui.label(crate::i18n::tr("Waiting for clipboard access…"));
+    } else if dialog_button(ui, "button:copyKeptPaths", "Copy File Paths") {
+        if let Some(copy) = &app.services.copy_file_paths {
+            let result = std::sync::Arc::new(std::sync::OnceLock::new());
+            *copy_result = Some(result.clone());
+            let ctx = ui.ctx().clone();
+            copy(
+                paths,
+                Box::new(move |copied| {
+                    let _ = result.set(copied);
+                    ctx.request_repaint();
+                }),
+            );
+        } else {
+            ui.ctx().copy_text(paths.join("\n"));
+            let message = if paths.len() == 1 {
+                crate::i18n::tr("Copy requested for one file path").to_owned()
+            } else {
+                crate::i18n::tr_format!("Copy requested for {count} file paths", count = paths.len())
+            };
+            app.toast(ui.ctx(), message);
+        }
+    }
+    if app.services.copy_file_paths.is_some()
+        && let Some(write) = &mut app.services.write
+        && dialog_button(ui, "button:saveKeptPaths", "Save Path List")
+    {
+        match write("recently-deleted-paths.txt", paths.join("\n").as_bytes()) {
+            Ok(()) => app.toast(ui.ctx(), crate::i18n::tr("Path list sent for saving")),
+            Err(error) => app.toast_error(ui.ctx(), crate::i18n::tr_format!("Could not save the path list: {error}", error = error)),
+        }
     }
 }
 
@@ -1288,9 +1542,37 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     if !xmp.is_empty() {
         groups.push(("XMP".into(), xmp));
     }
+    // what LightCraft saved for the photo (a filled place, a typed caption), above what the file says
+    let fields: Vec<_> = rows["catalog"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| {
+            let (name, value) = (r["name"].as_str()?, r["value"].as_str()?);
+            keep(name, value).then(|| (name.to_string(), value.to_string()))
+        })
+        .collect();
+    if !fields.is_empty() {
+        groups.insert(0, (crate::i18n::tr("Catalog · saved values").into(), fields));
+    }
+    if !groups.is_empty() && crate::widgets::text_button(ui, "copyMetadata", "Copy displayed metadata", false).clicked() {
+        let text = groups
+            .iter()
+            .map(|(g, fields)| format!("{g}\n{}", fields.iter().map(|(n, v)| format!("{n}: {v}")).collect::<Vec<_>>().join("\n")))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        ui.ctx().copy_text(text);
+    }
     egui::ScrollArea::vertical().max_height(list_height(ui, 440.0)).auto_shrink([false, true]).show(ui, |ui| {
-        if groups.is_empty() {
-            ui.label(egui::RichText::new(crate::i18n::tr(rows["note"].as_str().unwrap_or("No metadata found"))).color(t.text_dim));
+        // the note says the file was not inspected: kept next to the saved values, so absent is not mistaken for unread
+        match rows["note"].as_str() {
+            Some(note) => {
+                ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
+            }
+            None if groups.is_empty() => {
+                ui.label(egui::RichText::new(crate::i18n::tr("No metadata found")).color(t.text_dim));
+            }
+            None => {}
         }
         for (g, list) in &groups {
             ui.add_space(6.0);
@@ -1316,7 +1598,7 @@ fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_ca
 
 /// The body of the SmartRules dialog.
 fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, close: &mut bool, dlg: &mut Dialog) {
-    let Dialog::SmartRules { id, name, rules, instance, allow_matching, .. } = dlg else { return };
+    let Dialog::SmartRules { id, name, rules, instance, allow_matching, remove_missing, .. } = dlg else { return };
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     if real {
         crate::dialogs::rules_editor::rules_reorder::bind(ui.ctx(), *instance);
@@ -1345,13 +1627,19 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
         smart_rules_no_match_body(app, ui, allow_matching, saved);
         return;
     }
-    // the folder an album made from a folder view carries is not in the editor, but it counts
-    let folder = id
-        .and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id)))
-        .and_then(|a| a.smart.as_deref().and_then(|f| f.library_folder.clone()));
+    // Keep the same constraints as album.setRules. A saved missing field must
+    // match even when the editor's rule group is set to Any or None.
+    let saved = id.and_then(|id| app.session.catalog.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref());
+    if let Some(field) = saved.and_then(|f| f.missing.as_deref()) {
+        let label = lightcraft_catalog::rules::choice_label("missing", field).unwrap_or(field);
+        let text = crate::i18n::tr_format!("Missing {field}", field = crate::i18n::tr(label));
+        let mut keep = !*remove_missing;
+        dialog_check(ui, "field:smartMissing", &text, &mut keep);
+        *remove_missing = !keep;
+    }
     // problems, count and albums: cached until the catalog or the rules change (not per frame)
     let now = (app.session.clock)();
-    let view = app.caches.rules_view(&app.session.catalog, rules, *id, folder, &now);
+    let view = app.caches.rules_view(&app.session.catalog, rules, *id, *remove_missing, &now);
     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
     // a drag that began in another dialog is not this one's, whatever its rules say
     egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
@@ -1359,7 +1647,10 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
     });
     ui.add_space(4.0);
     if view.problems.is_empty() {
-        ui.label(egui::RichText::new(smart_rules_match_text(view.count)).color(t.text_dim));
+        let status = ui.label(egui::RichText::new(smart_rules_match_text(view.count)).color(t.text_dim));
+        if real {
+            crate::widgets::announce_live(&status);
+        }
     } else {
         ui.label(egui::RichText::new(crate::i18n::tr("Fix the marked rules to save this album.")).color(t.caution));
     }
@@ -1663,13 +1954,14 @@ fn new_album_body(app: &mut LightcraftApp, ui: &mut egui::Ui, confirm: &mut bool
     use craft::ui::contract::{Bind, Props as _, Show as _};
     // Respect an explicit native presentation scope without changing the
     // installed generic dialog's supported-SDK default.
-    let Dialog::NewAlbum { name, folder, include_selected, .. } = dlg else {
+    let Dialog::NewAlbum { name, folder, include_selected, ids, .. } = dlg else {
         return;
     };
     if new_album_name_field(ui, name) {
         *confirm = true;
     }
-    if !*folder && !app.session.selected().is_empty() {
+    // a pin's photos replace the selection, so the checkbox would do nothing
+    if !*folder && ids.is_none() && !app.session.selected().is_empty() {
         ui.add_space(6.0);
         let mut candidate_include = *include_selected;
         let shown = Checkbox::new(Bind::bound(&mut candidate_include))
@@ -1962,6 +2254,18 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     ui.label(egui::RichText::new(crate::i18n::tr("Masks keep their sliders. Export presets first to keep a copy.")).color(t.text_dim));
 }
 
+/// The body of the DeletePresetGroup dialog. Presets have no undo.
+fn delete_preset_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let Dialog::DeletePresetGroup { name, ids, .. } = dlg else { return };
+    let count = ids.len();
+    ui.label(if count == 1 {
+        crate::i18n::tr_format!("Delete the group “{name}” and its only preset?", name = name)
+    } else {
+        crate::i18n::tr_format!("Delete the group “{name}” and its {n} presets?", name = name, n = count)
+    });
+    ui.label(egui::RichText::new(crate::i18n::tr("This can't be undone. Export presets first to keep a copy.")).color(t.text_dim));
+}
+
 /// The body of the MovePhotos dialog.
 fn move_photos_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::MovePhotos { name, files, dont_ask, .. } = dlg else { return };
@@ -2051,9 +2355,10 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
             crate::theme::font_credits(app.chinese_font.is_some())
         ));
     let dialog = AboutDialog::new(&info, credits::framework_credits());
-    let ctx = root.ctx().clone();
     let (out, record) = craft::ui::runtime::inspect::record(root, egui::Id::unique("about-app-contract"), |ui| {
-        craft::ui::runtime::overlay::stack_place(&ctx, STACK_DIALOG, egui::Id::unique("lightcraft.dialog"), || dialog.show(ui))
+        craft::ui::runtime::overlay::stack_place(ui, STACK_DIALOG, egui::Id::unique("lightcraft.dialog"), dialog_id(&Dialog::About), |ui| {
+            dialog.show(ui)
+        })
     });
     // The framework dialog's window and its OK under the names every dialog has, with their real responses.
     if !root.is_sizing_pass() && !craft::ui::runtime::measure::active(root.ctx()) {
@@ -2088,6 +2393,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::FaceModel { info, accepted, .. } => crate::panels::faces::model_dialog(app, ui, t, info, accepted),
         Dialog::LightroomResult { .. } => lightroom_result_body(ui, dlg),
         Dialog::SystemInfo { .. } => system_info_body(ui, t, dlg),
+        Dialog::ReportBug { opts, rows, logs } => crate::bug_report::dialog_body(ui, t, opts, rows, logs),
         Dialog::AllMetadata { .. } => all_metadata_body(ui, t, dlg),
         Dialog::SmartRules { .. } => smart_rules_body(app, ui, t, close, dlg),
         Dialog::NewSmartAlbum { .. } => new_smart_album_body(app, ui, t, confirm, dlg),
@@ -2148,11 +2454,41 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             crate::panels::mask_effects::manage_body(app, ui, search, selected, rename, confirm_delete, new_group)
         }
         Dialog::DeleteEffects { .. } => delete_effects_body(ui, t, dlg),
+        Dialog::DeletePresetGroup { .. } => delete_preset_group_body(ui, t, dlg),
         Dialog::ConfirmDelete { count } => {
             let what =
                 if *count == 1 { crate::i18n::tr("this photo").to_string() } else { crate::i18n::tr_format!("these {count} photos", count = count) };
             ui.label(crate::i18n::tr_format!("Move {what} to Recently Deleted?", what = what));
             ui.label(egui::RichText::new(crate::i18n::tr("They can be restored from Recently Deleted until it is emptied.")).color(t.text_dim));
+        }
+        Dialog::EmptyRecentlyDeleted { ids, files, paths, copy_result, .. } => {
+            let what = if ids.len() == 1 {
+                crate::i18n::tr("this photo").to_string()
+            } else {
+                crate::i18n::tr_format!("these {count} photos", count = ids.len())
+            };
+            ui.label(crate::i18n::tr_format!("Remove {what} from the library?", what = what));
+            // Even distinct source paths can be aliases. A path count is never advice to erase a file.
+            let storage = if cfg!(target_arch = "wasm32") {
+                crate::i18n::tr("No files will be deleted from browser storage.")
+            } else {
+                crate::i18n::tr("No files will be deleted from disk.")
+            };
+            ui.label(egui::RichText::new(storage).color(t.text_dim));
+            match *files {
+                0 => {}
+                1 => {
+                    ui.label(egui::RichText::new(crate::i18n::tr("This library will stop using one source path.")).color(t.text_dim));
+                }
+                n => {
+                    let count = crate::i18n::tr_format!("This library will stop using {files} source paths.", files = n);
+                    ui.label(egui::RichText::new(count).color(t.text_dim));
+                }
+            }
+            if !paths.is_empty() {
+                kept_path_buttons(app, ui, paths, copy_result);
+            }
+            ui.label(egui::RichText::new(crate::i18n::tr("Undo returns the photos to Recently Deleted.")).color(t.text_dim));
         }
         Dialog::MovePhotos { .. } => move_photos_body(ui, t, dlg),
         d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),
@@ -2165,6 +2501,120 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::Shortcuts => crate::panels::keymap::body(app, ui, t),
         Dialog::ViewOptions => crate::panels::settings::view_options(app, ui, t),
         Dialog::Print => *close |= crate::print_view::body(app, ui, t),
+    }
+}
+
+#[cfg(test)]
+mod whats_new_tests {
+    use super::{WHATS_NEW, WhatsNewBlock as B, plain_markdown, whats_new_blocks, whats_new_cached};
+
+    #[test]
+    fn wrapped_lines_continue_their_bullet_or_paragraph() {
+        // #4383: the file wraps a bullet over indented lines; they're one bullet, not one per line.
+        let text = "# What's new\n\n## Unreleased\n\n### Flatpak updates\n- Help can now update Flatpak bundles.\n  This repair must arrive first. Flatpaks\n  keep their version.\n- Second `cmd` item.\n\nA paragraph that\nwraps here.\n\n### Grain\n- Grain is new. See [film grain](grain.md).\n";
+        let blocks = whats_new_blocks(text, str::to_string);
+        assert_eq!(
+            blocks,
+            [
+                B::Release("Unreleased".into()),
+                B::Change("Flatpak updates".into()),
+                B::Bullet("Help can now update Flatpak bundles. This repair must arrive first. Flatpaks keep their version.".into()),
+                B::Bullet("Second cmd item.".into()),
+                B::Paragraph("A paragraph that wraps here.".into()),
+                B::Change("Grain".into()),
+                B::Bullet("Grain is new. See film grain.".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_line_is_translated_as_the_catalog_holds_it() {
+        // The catalogs are keyed by the file's lines, so the joined text is made of translated lines.
+        let text = "### Change\n- first line\n  second line\n";
+        let blocks = whats_new_blocks(text, |s| format!("<{s}>"));
+        assert_eq!(blocks, [B::Change("<Change>".into()), B::Bullet("<first line> <second line>".into())]);
+    }
+
+    #[test]
+    fn links_show_their_label() {
+        assert_eq!(plain_markdown("See [film grain](grain.md)."), "See film grain.");
+        assert_eq!(plain_markdown("[a](x.md) and [b](y.md)"), "a and b");
+        assert_eq!(plain_markdown("Details: [focus-points.md](focus-points.md)."), "Details: focus-points.md.");
+        // Brackets that aren't a link stay as they are.
+        for text in ["a [b] c", "x[0] = 1", "[open", "a ](b)", "[a [b](c)"] {
+            assert_eq!(plain_markdown(text), text.replace("[b](c)", "b"), "{text}");
+        }
+        // A link the file wraps over two lines is whole once they are joined.
+        let blocks = whats_new_blocks("- See the [AI\n  Denoise](denoise.md) page.\n", str::to_string);
+        assert_eq!(blocks, [B::Bullet("See the AI Denoise page.".into())]);
+    }
+
+    #[test]
+    fn emphasis_shows_its_text_and_code_keeps_its_asterisks() {
+        assert_eq!(
+            plain_markdown("Settings ▸ **At launch**: *Open the last library* or *Ask me*."),
+            "Settings ▸ At launch: Open the last library or Ask me."
+        );
+        assert_eq!(plain_markdown("**View ▸ Show Focus Point** (⌥F)"), "View ▸ Show Focus Point (⌥F)");
+        // In a code span, text is kept as written.
+        assert_eq!(plain_markdown("matched `*.jpg` case-sensitively"), "matched *.jpg case-sensitively");
+        assert_eq!(plain_markdown("With `RUST_LOG=warn,lightcraft*=info`, the log"), "With RUST_LOG=warn,lightcraft*=info, the log");
+        assert_eq!(plain_markdown("Agents use `slideshow.templates.*`, and **this**"), "Agents use slideshow.templates.*, and this");
+        // What would be emphasis or a link outside a code span is kept inside one.
+        assert_eq!(plain_markdown("glob `*x*` and `[a](b)` and `**not bold**`"), "glob *x* and [a](b) and **not bold**");
+        // An asterisk that doesn't open emphasis stays.
+        for text in ["2 * 3 = 6", "a*b*c", "lightcraft*", "* not", "**", "*x *"] {
+            assert_eq!(plain_markdown(text), text, "{text}");
+        }
+        // Emphasis wrapped over two lines of the file, and a link inside emphasis.
+        let blocks = whats_new_blocks("- the window's **Remove from\n  List** does the same; **[docs](a.md)**.\n", str::to_string);
+        assert_eq!(blocks, [B::Bullet("the window's Remove from List does the same; docs.".into())]);
+        // A code span inside emphasis keeps its asterisk; the emphasis closes after it.
+        assert_eq!(plain_markdown("*Match `*.jpg` files* now"), "Match *.jpg files now");
+        assert_eq!(plain_markdown("**All `*` and `**` kept**."), "All * and ** kept.");
+        assert_eq!(plain_markdown("*open `tick only* here"), "open tick only here");
+        // Headings lose their code ticks too.
+        let blocks = whats_new_blocks("### `--import <folder>` takes HEIC\n### `>=` and `<=` work\n", str::to_string);
+        assert_eq!(blocks, [B::Change("--import <folder> takes HEIC".into()), B::Change(">= and <= work".into())]);
+        // Deep nesting stops at the limit instead of recursing on.
+        let deep = format!("{}x{}", "**[".repeat(40), "](a)**".repeat(40));
+        assert!(!plain_markdown(&deep).is_empty());
+    }
+
+    #[test]
+    fn the_shipped_notes_have_no_raw_links_or_split_bullets() {
+        let blocks = whats_new_blocks(WHATS_NEW, str::to_string);
+        let wrapped = WHATS_NEW.lines().filter(|l| l.starts_with("  ") && !l.trim().is_empty()).count();
+        assert!(wrapped > 0, "the notes wrap their bullets");
+        for block in &blocks {
+            let (B::Bullet(s) | B::Paragraph(s) | B::Change(s) | B::Release(s)) = block;
+            assert!(!s.contains("]("), "raw link in {s}");
+            assert!(!s.contains('`'), "code tick in {s}");
+            assert!(!s.contains("**"), "raw emphasis in {s}");
+        }
+        // Every wrapped line was joined into the block above it: no block starts with lower-case
+        // text cut from the middle of a sentence because of a wrap.
+        let bullets = blocks.iter().filter(|b| matches!(b, B::Bullet(_))).count();
+        let starts = WHATS_NEW.lines().filter(|l| l.starts_with("- ")).count();
+        assert_eq!(bullets, starts);
+    }
+
+    #[test]
+    fn the_cached_notes_follow_the_language() {
+        // The dialog reuses its parsed blocks across redraws; a language change must not keep the old ones.
+        let before = crate::i18n::language();
+        crate::i18n::set_language(crate::i18n::Locale::En);
+        let english = whats_new_cached();
+        assert!(std::rc::Rc::ptr_eq(&english, &whats_new_cached()), "a redraw reuses the parsed blocks");
+        let headings = || WHATS_NEW.lines().filter_map(|l| l.strip_prefix("### "));
+        let other = *crate::i18n::Locale::ALL
+            .iter()
+            .find(|l| **l != crate::i18n::Locale::En && headings().any(|h| l.tr(h) != h))
+            .expect("a language that translates the notes");
+        crate::i18n::set_language(other);
+        let translated = whats_new_cached();
+        crate::i18n::set_language(before);
+        assert_ne!(english, translated, "the blocks are re-read in the new language");
     }
 }
 
