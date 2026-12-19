@@ -4,11 +4,15 @@ name: CI
 # workflow in craft-common-actions: a lint leg runs `cargo xtask ci --lint` and four test legs run
 # `cargo xtask ci --shard k/4`, which together are `cargo xtask ci`. The lint leg is its own check
 # (`gate / lint (ubuntu-24.04)`), next to `gate / gate (ubuntu-24.04)` for the shards; the nightly
-# candidate policy requires both (.github/nightly-signing-policy.json).
+# candidate policy requires both (.github/nightly-signing-policy.json). Test builds are stripped, and
+# main runs save a rolling cache of the compiled workspace crates that pull requests restore; the
+# nightly run builds cold from source instead, as a check on the restored state.
 on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "37 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -21,6 +25,11 @@ concurrency:
 
 jobs:
   gate:
+    # cache-replace deletes the rolling cache entries the new one replaces, which needs actions: write.
+    # A job-level block replaces the defaults, so contents: read is repeated.
+    permissions:
+      contents: read
+      actions: write
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
@@ -39,12 +48,31 @@ jobs:
       test-shards: 4
       # Keep memory headroom: locally the full UI suite peaked at 14.61 GiB with four threads and 12.10 GiB with two.
       shard-command: RUST_TEST_THREADS=2 cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS"
-      # The slowest leg took 30 min on #5096's first run, with a cold lint cache (28 min); a hung test is stopped
-      # at 50 min instead of the unsharded gate's 140.
-      timeout-minutes: 60
-      gate-timeout-minutes: 50
+      # A cold build (no rolling entry to restore: the nightly run, a Cargo.lock or toolchain change) compiled for
+      # 26-33 min a shard on the fork, then ~17 min of tests; a hung test is still stopped well before the
+      # unsharded gate's 140.
+      timeout-minutes: 80
+      gate-timeout-minutes: 70
       # xtask ci runs cargo test: the demo scene cache is per process, so nextest is slower here.
       tools: ""
+      # Stripped test builds: binaries about a third the size, so the rolling cache entry below fits the
+      # repository's 10 GB Actions cache (older dependency-only entries use ~9.5 GB now and age out).
+      # Panics keep file:line; backtraces lose function names.
+      dev-strip: true
+      # CI only: drops Cargo.toml's line tables for the dev profile's workspace crates.
+      dev-debug: "0"
+      # The dependency cache also keeps the compiled workspace crates as one rolling entry, saved by shard 1 on
+      # main pushes and restored by every leg, so a PR rebuilds only the crates its diff touches.
+      cache-workspace-crates: true
+      # GB cap on the entry before compression; over it the largest test executables are dropped first.
+      cache-max-size: "6"
+      # The app binaries depend on nearly the whole workspace, so a cached copy is stale on any change. Not
+      # lightcraft-ui-egui's: dropping it made every PR leg in EffectCraft relink it.
+      cache-drop-executables: lightcraft lightcraft-cli lightcraft-web
+      # The saving leg deletes the entries its new one replaces, so old ones don't fill the 10 GB budget.
+      cache-replace: true
+      # The nightly run restores nothing and builds from source: a safety net for restored source mtimes.
+      cold-build: ${{ github.event_name == 'schedule' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
