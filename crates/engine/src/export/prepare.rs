@@ -279,6 +279,7 @@ fn prepare_guarded(
         let (nw, nh) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
         let label = p.file_name.clone();
+        let denoise = charge_denoise(p);
         let meta = export_metadata(p, &session.catalog, o);
         let mut opts = o.clone();
         if let Some(wm) = &mut opts.watermark {
@@ -289,7 +290,16 @@ fn prepare_guarded(
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
         let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
-        let weight = render_weight(full_px, long, job.level, w.saturating_mul(h)).saturating_add(spot_copies);
+        let out_px = w.saturating_mul(h);
+        let src_px = source_px(full_px, long, job.level);
+        let weight = render_weight(full_px, long, job.level, out_px).saturating_add(spot_copies).saturating_add(export_weight_extras(
+            src_px,
+            out_px,
+            gain_map,
+            o.effective_depth(),
+            denoise,
+            charge_gpu_upload(o.effective_depth(), &job.settings.spots),
+        ));
         if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
             return Err(format!("{label}: {why}"));
         }
@@ -363,15 +373,74 @@ pub(super) fn too_big_for_memory(out: (usize, usize), native_px: usize, weight: 
     ))
 }
 
+/// Source-level pixels of a photo of `full_px` pixels (long edge `long`) at source level `level`:
+/// how many decoded RGB f32 samples an export reads before it is resized to the output.
+pub(super) fn source_px(full_px: usize, long: usize, level: crate::media::SourceLevel) -> usize {
+    let edge = level.max_edge().min(long.max(1));
+    let scale = edge as f64 / long.max(1) as f64;
+    (full_px as f64 * scale * scale).min(usize::MAX as f64 / 64.0) as usize
+}
+
 /// Working memory of rendering a photo of `full_px` pixels (long edge `long`) from source level
 /// `level` into `out_px` output pixels: the decoded source (linear RGB f32, 12 B/px) plus the
 /// pipeline's planes and the encoded output (~36 B per output pixel). Measured: a 24 MP export
 /// peaks at ~1.2 GB, one at 2048 px from the 2560 px preview at ~150 MB.
 pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::SourceLevel, out_px: usize) -> usize {
-    let edge = level.max_edge().min(long.max(1));
-    let scale = edge as f64 / long.max(1) as f64;
-    let src_px = (full_px as f64 * scale * scale).min(usize::MAX as f64 / 64.0) as usize;
-    src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(36))
+    source_px(full_px, long, level).saturating_mul(12).saturating_add(out_px.saturating_mul(36))
+}
+
+/// Whether this export's weight must reserve the source-sized AI-Denoise mix.
+/// Same gate as [`crate::denoise`]'s `denoise_for_settings`: a positive amount on a photo
+/// that can be denoised at all (a raw developed from sensor data on disk). A JPEG that
+/// received Detail via develop.sync never gets a denoise twin, so it must not hold mix bytes.
+pub(super) fn charge_denoise(p: &lightcraft_catalog::Photo) -> bool {
+    p.develop.denoise_amount() > 0.0 && crate::denoise::eligible(p)
+}
+
+/// Whether this export's weight must reserve the GPU source-upload bytes.
+/// Same predicate as `lightcraft_gpu::run`: the device is enabled (not merely initialized —
+/// `ready()` is true when `LIGHTCRAFT_GPU=0`), the depth is one the kernels write
+/// (U8 / F32Hdr, export always uses `proof: None` and `Overlay::None`), and no content-aware
+/// Fill spot is present — those return `NotTried` before the upload.
+pub(super) fn charge_gpu_upload(depth: lightcraft_pipeline::OutputDepth, spots: &[lightcraft_develop::Spot]) -> bool {
+    lightcraft_gpu::enabled()
+        && lightcraft_gpu::handles(depth, false, lightcraft_pipeline::Overlay::None)
+        && !spots.iter().any(|sp| sp.mode == lightcraft_develop::SpotMode::Fill)
+}
+
+/// Working memory [`render_weight`] does not count for this export: a gain-map JPEG holds two
+/// full renders (SDR + HDR) at once, a high-bit-depth file keeps float/16-bit samples beside the
+/// 8-bit image, AI Denoise holds the denoised picture with the plain one at source size, and a
+/// GPU render uploads the source (shared with system RAM on an iGPU). Gain-map and depth terms
+/// are sized by `out_px`; denoise and GPU by `src_px` — only when [`charge_denoise`] /
+/// [`charge_gpu_upload`] say that path runs.
+pub(super) fn export_weight_extras(
+    src_px: usize,
+    out_px: usize,
+    gain_map: bool,
+    depth: lightcraft_pipeline::OutputDepth,
+    denoise: bool,
+    gpu: bool,
+) -> usize {
+    let mut extra = 0usize;
+    if gain_map {
+        // a second full-size render, measured the same way as the first
+        extra = extra.saturating_add(out_px.saturating_mul(36));
+    }
+    match depth {
+        lightcraft_pipeline::OutputDepth::U8 => {}
+        lightcraft_pipeline::OutputDepth::U16 => extra = extra.saturating_add(out_px.saturating_mul(6)),
+        _ => extra = extra.saturating_add(out_px.saturating_mul(12)), // F32Linear / F32Hdr
+    }
+    if denoise {
+        // the denoised picture is mixed with the plain one at source size
+        extra = extra.saturating_add(src_px.saturating_mul(12));
+    }
+    if gpu {
+        // the source is uploaded as RGB f32 (12 B/px) beside the CPU buffers
+        extra = extra.saturating_add(src_px.saturating_mul(12));
+    }
+    extra
 }
 
 /// Issue #2965: exports that waited their turn are checked, when they start, against `now` (the library as it is
@@ -458,8 +527,11 @@ impl PreparedExport {
             Work::Render(w) => {
                 let RenderWork { job, hdr_job, meta, opts, locations_unknown } = *w;
                 let result = job.run();
-                let r = result.rendered?;
-                let gpu_fallback = result.gpu_fallback;
+                let crate::media::RenderResult { rendered, gpu_fallback, loaded, .. } = result;
+                // The decoded source is not needed for encoding: drop it now so a batch on a
+                // small machine does not hold source + pipeline output + encoder copies at once.
+                drop(loaded);
+                let r = rendered?;
                 let bytes = match hdr_job {
                     Some(hj) => {
                         let hr = hj.run().rendered?;

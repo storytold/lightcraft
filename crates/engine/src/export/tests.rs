@@ -1859,6 +1859,119 @@ fn export_weights_follow_the_source_and_output_sizes() {
     assert!(render_weight(usize::MAX, 1, SourceLevel::Full, usize::MAX) > 0, "no overflow");
 }
 
+#[test]
+fn export_weight_extras_are_relations_not_exact_bytes() {
+    use lightcraft_pipeline::OutputDepth;
+    let out = 6000 * 4000;
+    // a 2048 px export still reads a full-size source when the photo is larger than the preview level
+    let small_src = 2048 * 1365;
+    let plain = export_weight_extras(small_src, out, false, OutputDepth::U8, false, false);
+    let gain_map = export_weight_extras(small_src, out, true, OutputDepth::U8, false, false);
+    let deep = export_weight_extras(small_src, out, false, OutputDepth::F32Hdr, false, false);
+    let denoise = export_weight_extras(small_src, out, false, OutputDepth::U8, true, false);
+    let gpu = export_weight_extras(small_src, out, false, OutputDepth::U8, false, true);
+    let denoise_full_src = export_weight_extras(out, out, false, OutputDepth::U8, true, false);
+    let gpu_full_src = export_weight_extras(out, out, false, OutputDepth::U8, false, true);
+    assert_eq!(plain, 0, "an ordinary 8-bit CPU JPEG has no extras");
+    assert!(gain_map > plain, "a gain-map JPEG holds a second render");
+    assert!(deep > plain, "float output keeps deep samples");
+    assert!(denoise > plain, "a denoised source is mixed with the plain one");
+    assert!(gpu > plain, "a GPU render holds device buffers");
+    assert!(denoise_full_src > denoise, "denoise is sized by the source, not the output");
+    assert!(gpu_full_src > gpu, "the GPU upload is sized by the source, not the output");
+    assert_eq!(export_weight_extras(0, 0, true, OutputDepth::U16, true, true), 0, "no pixels, no extras");
+    assert!(export_weight_extras(usize::MAX, usize::MAX, true, OutputDepth::F32Hdr, true, true) > 0, "no overflow");
+}
+
+/// The denoise charge must match `denoise::eligible` (the actor), not the amount alone:
+/// a JPEG that received Detail via develop.sync never holds a denoise twin.
+#[test]
+fn export_charge_denoise_matches_the_actor_gate() {
+    use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
+    use lightcraft_develop::controls;
+    let mut jpeg = Photo::new(PhotoId(1), Source::File { path: "shot.jpg".into() }, "shot.jpg", "JPEG", 6000, 4000, "2026-12-15T00:00:00");
+    assert_eq!(jpeg.kind, MediaKind::Image, "Photo::new defaults to Image (JPEGs are not a separate MediaKind)");
+    controls::set(std::sync::Arc::make_mut(&mut jpeg.develop), "enhance.denoise", 60.0);
+    assert!(jpeg.develop.denoise_amount() > 0.0, "synced Detail leaves a positive amount on the JPEG");
+    assert!(!charge_denoise(&jpeg), "export never denoises a JPEG, so the mix must not be charged");
+    assert_eq!(charge_denoise(&jpeg), crate::denoise::eligible(&jpeg), "same predicate as denoise_for_settings");
+
+    let mut raw = Photo::new(PhotoId(2), Source::File { path: "shot.orf".into() }, "shot.orf", "ORF", 6000, 4000, "2026-12-15T00:00:00");
+    raw.kind = MediaKind::Raw;
+    raw.preview_only = None;
+    controls::set(std::sync::Arc::make_mut(&mut raw.develop), "enhance.denoise", 60.0);
+    assert!(raw.develop.denoise_amount() > 0.0);
+    assert!(charge_denoise(&raw), "a raw on disk with a positive amount keeps the mix");
+    assert_eq!(charge_denoise(&raw), crate::denoise::eligible(&raw));
+
+    let mut preview = raw.clone();
+    preview.set_preview_only(Some("unsupported".into()));
+    assert!(preview.develop.denoise_amount() > 0.0);
+    assert!(!charge_denoise(&preview), "a preview-only raw cannot be denoised either");
+    assert_eq!(charge_denoise(&preview), crate::denoise::eligible(&preview));
+}
+
+/// A Fill spot makes `lightcraft_gpu::run` return NotTried before upload — the GPU term
+/// must not be charged even when the device is otherwise eligible.
+#[test]
+fn export_charge_gpu_upload_excludes_fill_spots() {
+    use lightcraft_develop::{Spot, SpotMode};
+    let fill = Spot { mode: SpotMode::Fill, ..Spot::default() };
+    let remove = Spot { mode: SpotMode::Remove, ..Spot::default() };
+    // Fill never charges, whatever the device state (the term is the conjunction of all three).
+    assert!(!charge_gpu_upload(OutputDepth::U8, std::slice::from_ref(&fill)), "Fill is CPU-only: no upload bytes");
+    assert!(!charge_gpu_upload(OutputDepth::F32Hdr, &[remove.clone(), fill.clone()]), "any Fill blocks the charge");
+    // Without Fill the charge is exactly enabled() && handles(depth) — the same two predicates
+    // `gpu::run` checks first, so a device that cannot render this depth still pays nothing.
+    let expected_no_fill = lightcraft_gpu::enabled() && lightcraft_gpu::handles(OutputDepth::U8, false, lightcraft_pipeline::Overlay::None);
+    assert_eq!(
+        charge_gpu_upload(OutputDepth::U8, std::slice::from_ref(&remove)),
+        expected_no_fill,
+        "empty/Remove spots keep the enabled && handles term"
+    );
+    let expected_u16 = lightcraft_gpu::enabled() && lightcraft_gpu::handles(OutputDepth::U16, false, lightcraft_pipeline::Overlay::None);
+    assert!(!expected_u16, "the GPU never handles U16 — an unsupported depth must not charge");
+    assert_eq!(charge_gpu_upload(OutputDepth::U16, &[remove]), expected_u16);
+}
+
+#[test]
+fn export_parallelism_is_one_on_a_small_machine() {
+    // Side-by-side lanes freeze an 8 GB desktop (issue #1726); the relation holds whenever
+    // this machine is at or below that size, which is the case on a small CI runner or laptop.
+    if let Some(ram) = crate::memory::total_ram()
+        && ram <= 8usize << 30
+    {
+        assert_eq!(crate::export::export_parallelism(16), 1);
+        assert_eq!(crate::export::export_parallelism(1), 1);
+    }
+}
+
+#[test]
+fn export_share_follows_the_configured_policy() {
+    let mb = |n: usize| n << 20;
+    let gb = |n: usize| n << 30;
+    use crate::memory::export_share_for;
+    // small machine (≤ 8 GiB): at most 1 GiB of export work, whatever the budget
+    assert_eq!(export_share_for(gb(2), Some(gb(8))), gb(1), "2 GiB budget on 8 GiB caps at 1 GiB");
+    assert_eq!(export_share_for(mb(512), Some(gb(8))), gb(1), "512 MiB budget on 8 GiB hits the 1 GiB cap");
+    assert_eq!(export_share_for(mb(256), Some(gb(4))), mb(512), "256 MiB budget on 4 GiB stays at 2×");
+    // large machine: min(2 × budget, half of RAM) — half of RAM can win over twice the budget
+    assert_eq!(export_share_for(gb(2), Some(gb(32))), gb(4), "2× budget when the machine has room");
+    assert_eq!(export_share_for(gb(9), Some(gb(16))), gb(8), "half of RAM wins over a 9 GiB budget on 16 GiB");
+    // unknown RAM: 2× budget
+    assert_eq!(export_share_for(gb(1), None), gb(2));
+    // the live share is a pure function of the budget and this machine
+    if let Some(ram) = crate::memory::total_ram() {
+        assert_eq!(crate::memory::export_share(crate::memory::budget()), export_share_for(crate::memory::budget(), Some(ram)));
+    }
+}
+
+#[test]
+fn export_gate_limit_matches_the_policy() {
+    let (_, limit) = crate::memory::export_gate().usage();
+    assert_eq!(limit, crate::memory::export_share(crate::memory::budget()), "the gate is exactly what the policy says");
+}
+
 /// A raw's linear Rec.2020 near black as decoding leaves it since it stopped clamping channels at zero: a flat dark
 /// patch with sensor noise through a saturating camera matrix (a NIKON D780 profile's), so many channels are
 /// negative, and a few strongly out-of-gamut pixels. `clamped` is the same frame as decoding left it before.
