@@ -672,10 +672,10 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
         // reason is in English)
         Ok(r) => {
             if let Some(why) = r["skipped"].as_array().and_then(|a| a.first()).and_then(|s| s["why"].as_str()) {
-                app.ui.status = crate::i18n::tr_format!("{name} wasn't applied: {why}", name = name, why = why);
+                app.toast_error(ui.ctx(), crate::i18n::tr_format!("{name} wasn't applied: {why}", name = name, why = why));
             }
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => app.toast_error(ui.ctx(), e),
     }
 }
 
