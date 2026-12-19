@@ -12,6 +12,7 @@
 - If a disk has no Trash, the app asks separately before erasing files. Cancel to keep those photos and files.
   Undo can restore the library entries for erased files, but the files themselves are gone.
 - Scripts can use `photo.trashFiles` or `library.emptyRecentlyDeleted {files: "trash"}`.
+  MCP clients need the server startup option `--allow-trash-files` to use these commands.
   Files on disks without a Trash stay in place unless you pass `noTrash: "delete"`.
   Ordinary Delete, Delete Permanently and Empty Recently Deleted still leave files on disk.
 
