@@ -801,6 +801,37 @@ fn wide_zoom_keeps_distortion_and_shading_at_both_apertures() {
     }
 }
 
+/// Two made-up barrel lenses with the same fit error: only the one removing far more displacement is worth it.
+#[test]
+fn warp_error_limit_scales_with_the_distortion_removed() {
+    let db = LensDb::parse(
+        r#"<lensdatabase><lens><maker>Testcam</maker><model>Strong zoom</model>
+        <cropfactor>1</cropfactor><calibration>
+        <distortion model="ptlens" focal="24" a="0.08" b="-0.2" c="0.17"/>
+        </calibration></lens>
+        <lens><maker>Testcam</maker><model>Weak zoom</model>
+        <cropfactor>1</cropfactor><calibration>
+        <distortion model="ptlens" focal="24" a="0.08" b="-0.23" c="0.17"/>
+        </calibration></lens></lensdatabase>"#,
+    )
+    .unwrap();
+    let strong = db.find_lens(None, "Strong zoom", None).unwrap();
+    let warp = strong.correction(&shot(24.0)).and_then(|lens| lens.warp).expect("strong distortion");
+    let (mut worst, mut removed) = (0.0_f64, 0.0_f64);
+    for i in 0..=1024 {
+        let r = f64::from(i) / 1024.0;
+        let expected = r * strong.distortion_ratio(24.0, r * 3.25_f64.sqrt());
+        let [k0, k1, k2, k3, ..] = warp.planes[1];
+        let r2 = r * r;
+        let actual = r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)));
+        worst = worst.max((expected - actual).abs());
+        removed = removed.max((expected - r).abs());
+    }
+    assert!(worst < removed / 10.0, "error {worst} against {removed} removed");
+    let weak = db.find_lens(None, "Weak zoom", None).unwrap();
+    assert!(weak.correction(&shot(24.0)).and_then(|lens| lens.warp).is_none(), "weak distortion");
+}
+
 /// One plane needing the reweighted fit must not leave the others on plain least squares: the planes would then
 /// differ by more than the calibrated lateral CA.
 #[test]

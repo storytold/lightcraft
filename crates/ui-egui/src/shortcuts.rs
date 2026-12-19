@@ -547,6 +547,11 @@ pub(crate) fn map_view_takes(app: &LightcraftApp, id: &str, sc: &str) -> bool {
 /// Content widgets keep keyboard ownership, including text fields and arrow-driven sliders.
 /// Dock chrome owns activation, traversal, resizing and cancellation; its other keys reach commands.
 fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    // Keep the face box's keys in pressed_in, without suppressing a
+    // separate shortcut delivered in the same frame.
+    if crate::canvas_keys::box_focus(ctx).is_some() {
+        return false;
+    }
     // a row of the Map view's saved-locations list keeps the keys it acts on (F2 renames it, not the photos)
     if crate::panels::map::locations::row_has_focus(ctx) {
         return ctx.input(|input| {
@@ -732,8 +737,8 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut input = ctx.input(|i| i.clone());
     input.events = held;
     let popup_open = popup_open(app, ctx);
-    let side_buttons_ignored = side_buttons_ignored(app, ctx);
-    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false, side_buttons_ignored);
+    let scope = KeyScope { box_focus: None, side_buttons_ignored: side_buttons_ignored(app, ctx) };
+    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false, scope);
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
         let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
@@ -788,8 +793,8 @@ fn pressed_commands(
         }
         !window_edits.is_empty()
     });
-    let side_buttons_ignored = side_buttons_ignored(app, ctx);
-    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent, side_buttons_ignored))
+    let scope = KeyScope { box_focus: crate::canvas_keys::box_focus(ctx), side_buttons_ignored: side_buttons_ignored(app, ctx) };
+    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent, scope))
 }
 
 /// Whether something that closes on Escape is open, or a drag or field focus that Escape ends first: Escape's
@@ -816,6 +821,14 @@ fn side_buttons_ignored(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     menu_open(ctx) || app.ui.drag_active()
 }
 
+/// What the window shows that changes which keys [`pressed_in`] reads: the face box that has the keyboard (its own keys
+/// are not commands) and whether the mouse's Back / Forward buttons are ignored.
+#[derive(Clone, Copy)]
+struct KeyScope {
+    box_focus: Option<crate::canvas_keys::BoxFocus>,
+    side_buttons_ignored: bool,
+}
+
 /// The keys of `i` as commands: the commands to fire, the aliases to run and whether an unmodified H was pressed
 /// (see [`pressed_commands`]). `window_edits` are the clipboard events the window took as edit commands and
 /// `window_escape` an Escape it took as Cancel, and `escape_spent` an Escape that only let go of a control the keyboard
@@ -827,9 +840,23 @@ fn pressed_in(
     window_escape: bool,
     popup_open: bool,
     escape_spent: bool,
-    side_buttons_ignored: bool,
+    scope: KeyScope,
 ) -> (Vec<String>, Vec<(&'static str, serde_json::Value)>, bool) {
+    let KeyScope { box_focus, side_buttons_ignored } = scope;
     let mut fire: Vec<String> = Vec::new();
+    // After removal the overlay keeps only Delete and Backspace.
+    let pressed = |m: Modifiers, k: Key| {
+        if box_focus.is_some() && m.is_none() && matches!(k, Key::Delete | Key::Backspace) {
+            return false;
+        }
+        if box_focus == Some(crate::canvas_keys::BoxFocus::Handle)
+            && (m.is_none() || m == Modifiers::SHIFT)
+            && matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Space)
+        {
+            return false;
+        }
+        matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE)
+    };
     // shortcuts the native menu bar handles (it consumes those key presses itself)
     let native = |sc: &str| app.native_shortcuts.contains(sc);
     let mut aliased: Vec<(&'static str, serde_json::Value)> = Vec::new();
@@ -859,7 +886,7 @@ fn pressed_in(
                 && let Some((m, k)) = parse(sc)
                 && !native(sc)
                 && !(k == Key::Escape && (popup_open || escape_spent))
-                && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
+                && pressed(m, k)
                 && let Some(id) = grid_key_command(keymap, grid, app.ui.view == crate::state::ViewMode::Map, app.ui.fullscreen, b.id, (m, k))
             {
                 if id == "view.zoomToggle" && k == Key::Space {
@@ -878,7 +905,7 @@ fn pressed_in(
                 && !(k == Key::Escape && (popup_open || escape_spent))
                 && !(k == Key::Space && space_repeat)
                 && !taken.contains(&(m, k))
-                && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
+                && pressed(m, k)
             {
                 aliased.push((edit_key_command(app, id, (m, k)), serde_json::from_str(params).unwrap_or_default()));
             }

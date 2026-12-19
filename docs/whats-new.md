@@ -10,6 +10,11 @@
   save keeps the sidecars it wrote, a stopped read commits what it read as one undo step. A photo whose file can't be
   written or read is listed in `failed` and the rest go on. The Folders menu items that use them come later.
 
+### Automatic sources for spots near a photo's edge
+- A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
+  that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
+  (issue #5622). Spots already saved without a source look as they did.
+
 ### Saturated colours keep their depth with imported camera profiles (process 23)
 - A camera profile you import (a `.dcp` file) that brings its own tone curve now applies that curve to each colour
   channel instead of to brightness alone, the way the profile was made to be applied. Saturated colours under a
@@ -97,6 +102,11 @@
 - In Recently Added the command now returns import-date headings, as the grid shows, and in Recently Deleted it
   returns none (issue #5926).
 
+### Lens profile corrections for strongly distorting zooms
+- Raws from the Sony E PZ 18-105mm F4 G OSS between about 19 and 24 mm showed "No lens profile found" because the
+  barrel distortion could not be fitted closely enough. A strong distortion now accepts a slightly looser fit, and
+  raws remembered as having no profile are read again when a library opens (#4208).
+
 ### Canon RF 24–240mm lens profile corrections at 24 mm
 - A raw taken at 24 mm with the Canon RF24-240mm F4-6.3 IS USM could show "No lens profile found" even with the
   matching lens database installed, because the distortion and the shading did not fit the correction's error limits
@@ -166,6 +176,11 @@
 - Photo ▸ Convert Negative renders a scan of a film negative as a positive, with a Simple and an Advanced panel, film
   presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
   to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
+- Crop to Frame in the Convert Negative panel finds the exposed frame of the scan, crops to it (turned by up to 10°)
+  and measures the scan again in the same step. The Film holder method reads the holder, the sprocket holes and the
+  standard frame sizes of 35 mm and 120 film (the Film format choice states the format, or Auto detects it) and
+  declines when unsure; the Picture method reads the picture against the film base, for scans with no film structure
+  such as a flatbed scan of one frame. Auto tries the holder first.
 - Convert Negative acts on the selection: every selected frame that is not yet converted, shown and measured is converted and measured on its own scan, in one undo step, and the app says how many frames could not be measured. A frame already converted, shown and measured is left as it is.
 - Copy Settings, Sync and Create Preset list **Negative Measurement** apart from **Convert Negative**, both ticked by default. Pasting the conversion alone keeps each frame's own measurement and measures a frame that has none.
 - **Measure Selection as a Roll** measures the selected frames together and gives every frame that gave pixels that one measurement (`develop.negativeRoll`).

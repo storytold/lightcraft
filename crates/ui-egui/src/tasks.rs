@@ -85,7 +85,7 @@ fn start<T: Send + 'static>(
         let t = work();
         let _ = tx.send(Box::new(move |app: &mut LightcraftApp, ctx: &egui::Context| done(app, ctx, t)));
         if let Some(c) = repaint {
-            c.request_repaint();
+            c.request_repaint_of(egui::ViewportId::ROOT);
         }
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -115,7 +115,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
     }
     if !app.tasks.is_empty() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        ctx.request_repaint_after(crate::progress::BACKGROUND_REFRESH);
     }
 }
 

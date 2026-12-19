@@ -469,7 +469,9 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
             "VIG_STYLE",
             match v.style {
                 VignetteStyle::HighlightPriority => 1,
-                VignetteStyle::PaintOverlay => 2,
+                // 2 is the flat paint (process V24 and later); before that Paint renders like Color
+                VignetteStyle::PaintOverlay if v.paint_flat => 2,
+                VignetteStyle::PaintOverlay => 0,
                 VignetteStyle::ColorPriority => 0,
             },
         );

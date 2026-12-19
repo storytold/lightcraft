@@ -191,6 +191,8 @@ fn an_sdr_only_looks_vignette_keeps_the_hdr_headroom() {
         let reg = crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), sdr_only, ..Default::default() };
         info.profiles.set("test:sdr-only-vignette", reg);
         let mut s = hdr_on(3.0);
+        // (V23: before Paint settles on a level of its own, so a corner at -100 goes to black)
+        s.process = lightcraft_develop::Process::V23.version();
         s.profile.id = "test:sdr-only-vignette".into();
         s.profile.amount = 100.0;
         let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
@@ -224,6 +226,7 @@ fn an_sdr_only_profile_at_no_amount_leaves_the_photos_vignette_alone() {
         let mut s = hdr_on(3.0);
         s.vignette.amount = -100.0;
         s.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+        s.process = lightcraft_develop::Process::V23.version();
         if let Some((amount, supports_amount)) = profile {
             let reg = crate::imported::Registration {
                 look: Some(crate::profiles::Look::new(&look, supports_amount)),
@@ -266,6 +269,7 @@ fn an_sdr_only_look_the_photos_own_curve_blocks_leaves_the_photos_vignette_alone
         let mut s = hdr_on(3.0);
         s.vignette.amount = -100.0;
         s.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+        s.process = lightcraft_develop::Process::V23.version();
         if own_curve {
             s.curve.master = vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 0.9)];
         }
@@ -301,6 +305,7 @@ fn an_sdr_only_look_whose_curve_the_photo_already_has_leaves_the_photos_vignette
         let mut s = hdr_on(3.0);
         s.vignette.amount = -100.0;
         s.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+        s.process = lightcraft_develop::Process::V23.version();
         if own_curve {
             s.curve.master = curve.clone();
         }
