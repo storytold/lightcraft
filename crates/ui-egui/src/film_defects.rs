@@ -18,7 +18,7 @@ const RUNNING: &str = "Find Film Defects is already running";
 /// runs: they would hold the UI thread and read the same scan a second time.
 pub(crate) fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, String>> {
     if p.get("wait").and_then(Value::as_bool) == Some(true) || p.get("add").and_then(Value::as_bool) == Some(false) {
-        return app.tasks.is_running(LABEL).then(|| Err(RUNNING.into()));
+        return app.tasks.is_running(LABEL).then(|| Err(crate::i18n::tr(RUNNING).to_string()));
     }
     Some(start(app, p))
 }
@@ -36,7 +36,7 @@ fn check_interaction(app: &LightcraftApp, p: &Value) -> Result<(), String> {
 
 fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if app.tasks.is_running(LABEL) {
-        return Err(RUNNING.into());
+        return Err(crate::i18n::tr(RUNNING).to_string());
     }
     check_interaction(app, p)?;
     let plan = engine::plan(&mut app.session, p, ID).map_err(|e| e.to_string())?;
@@ -57,8 +57,7 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             // a stop that came after the worker finished still stops the apply
             let found = if stopped.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { found };
             let message = match found.and_then(|found| apply(app, &plan, &file, found)) {
-                Ok(0) => crate::i18n::tr("No film defects found").to_string(),
-                Ok(n) => crate::i18n::tr_format!("Healed {n} film defect{}", if n == 1 { "" } else { "s" }, n = n),
+                Ok((added, unsourced)) => outcome(added, unsourced),
                 Err(e) if e == "cancelled" => crate::i18n::tr("Find Film Defects stopped").to_string(),
                 Err(e) => e,
             };
@@ -66,6 +65,15 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         },
     )?;
     Ok(json!({"pending": true}))
+}
+
+/// What a finished search says: how many defects were healed, or why none was.
+fn outcome(added: usize, unsourced: usize) -> String {
+    match (added, unsourced) {
+        (0, 0) => crate::i18n::tr("No film defects found").to_string(),
+        (0, _) => crate::i18n::tr("Film defects were found, but none has a clean place near it to heal from").to_string(),
+        (n, _) => crate::i18n::tr_format!("Healed {n} film defect{}", if n == 1 { "" } else { "s" }, n = n),
+    }
 }
 
 /// Where a photo's file is, its size and its content hash: Reload from Disk updates the last two when
@@ -77,12 +85,13 @@ fn photo_file(app: &LightcraftApp, plan: &engine::Plan) -> Option<PhotoFile> {
 }
 
 /// Writes the spots unless the library, the photo's settings or the photo's file changed meanwhile.
-/// Other photos' edits do not matter.
-fn apply(app: &mut LightcraftApp, plan: &engine::Plan, file: &Option<PhotoFile>, found: engine::Detected) -> Result<usize, String> {
+/// Other photos' edits do not matter. Returns how many were added, and how many defects had no clean place to heal from.
+fn apply(app: &mut LightcraftApp, plan: &engine::Plan, file: &Option<PhotoFile>, found: engine::Detected) -> Result<(usize, usize), String> {
     let moved = app.session.develop_of(plan.id).is_none_or(|now| now != plan.settings);
     if app.session.library_generation() != plan.library || photo_file(app, plan) != *file || moved {
         return Err(crate::i18n::tr("Find Film Defects was not applied because the photo changed; try again").to_string());
     }
+    let unsourced = found.unsourced;
     let added = std::cell::Cell::new(0);
     app.session
         .execute_fn(ID, |s| {
@@ -91,7 +100,7 @@ fn apply(app: &mut LightcraftApp, plan: &engine::Plan, file: &Option<PhotoFile>,
             Ok(r)
         })
         .map_err(|e| e.to_string())?;
-    Ok(added.get())
+    Ok((added.get(), unsourced))
 }
 
 #[cfg(test)]
@@ -198,6 +207,13 @@ mod tests {
         let reply = app.run(ID, json!({"add": false})).unwrap();
         assert!(reply.get("pending").is_none() && reply["added"] == 0 && reply["spots"].is_array(), "{reply}");
         assert!(!app.tasks.is_running(LABEL));
+    }
+
+    /// Defects that could not be healed are not reported as none found.
+    #[test]
+    fn defects_without_a_source_are_not_reported_as_none_found() {
+        let (none, unhealed, some) = (outcome(0, 0), outcome(0, 3), outcome(2, 3));
+        assert!(unhealed != none && unhealed != some && some.contains('2'), "{none} / {unhealed} / {some}");
     }
 
     /// A run in place is refused while a search runs in the background.

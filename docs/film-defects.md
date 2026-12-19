@@ -52,7 +52,9 @@ For a photo with Convert Negative on, the Remove panel shows **Search** (Whole s
 the crop's straighten angle applies), **Find Film Defects** and **Sensitivity**. The scan is read and searched on a worker, with
 a row in the activity stack ("Finding film defects", with its ✕ and a tile count) and nothing changes
 while it runs. When it ends the spots are added as one undo step and a toast states the count, or that
-none were found, or that the photo changed meanwhile and nothing was added. `wait: true` on the command
+none were found, or that none of them had a clean place to heal from, or that the photo changed meanwhile
+and nothing was added. A file replaced on disk during the search is only noticed once it is reloaded: undo the
+spots and search again. `wait: true` on the command
 runs it in place, which is refused while a search runs.
 
 ## The command
