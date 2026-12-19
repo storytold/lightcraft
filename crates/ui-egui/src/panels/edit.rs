@@ -719,7 +719,11 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
     if !p.develops_raw() || lightcraft_engine::lens_profiles::database().is_none() {
         return;
     }
-    let chosen = p.embedded_lens.as_ref().is_some_and(|l| l.source == lightcraft_develop::LensSource::Chosen).then(|| p.meta.lens.trim());
+    // what the dropdown shows: the profile chosen by hand, or the one remembered from such a choice that the photo got
+    let db = lightcraft_engine::lens_profiles::database();
+    let chosen =
+        crate::lens_db::picked_profile(p, |name| db.as_ref().is_some_and(|db| lightcraft_engine::lens_profiles::has_profile_named(db, name)));
+    let chosen = chosen.as_deref();
     // the list changes with the photo, its camera and the lens database in use, and is asked for only then
     let key = {
         use std::hash::{Hash, Hasher};
