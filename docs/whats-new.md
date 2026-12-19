@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Adding a curve point no longer bends the curve toward the pointer
+- Clicking the Tone Curve graph to add a point now puts it on the curve at the clicked spot's input value, as in
+  Lightroom Classic, so a click no longer bends the curve toward the pointer (LightCraft Classic issue #340). The point
+  used to land at the pointer's height, so a click a pixel off the line already bent the curve.
+
 ### Save or read the metadata of a whole folder from a script
 - `folder.saveMetadata {path}` and `folder.readMetadata {path}` (CLI and MCP) do what Save Metadata to File and Read
   Metadata from File do for the selection, for every library photo imported from a folder and the folders inside it.
