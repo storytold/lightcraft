@@ -89,6 +89,22 @@ fn a_name_listed_under_two_makers_appears_once_in_either_order() {
     }
 }
 
+/// The same display name under two makers, one maker's name being the other's prefix, with a third lens between them
+/// in the maker order: the copies are not neighbours after sorting, so only a set-based dedup removes the second.
+#[test]
+fn a_name_under_two_makers_with_another_lens_between_appears_once() {
+    let db = nikon_db(&[
+        ("Carl Zeiss", "Carl Zeiss Jena Flektogon 35mm f/2.4"),
+        ("Carl Zeiss", "Carl Zeiss Planar 50mm f/1.4"),
+        ("Carl Zeiss Jena", "Carl Zeiss Jena Flektogon 35mm f/2.4"),
+    ]);
+    for order in [LensOrder::Name, LensOrder::MakerFocal] {
+        let list = choices(&db, "Nikon", "D850", order);
+        assert_eq!(list.len(), 2, "{order:?}: {list:?}");
+        assert!(list.iter().any(|n| n.contains("Flektogon")) && list.iter().any(|n| n.contains("Planar")), "{list:?}");
+    }
+}
+
 #[test]
 fn lenses_ordered_by_maker_and_focal_length_keep_a_makers_families_together() {
     let db = nikon_db(&[
