@@ -60,6 +60,8 @@ pub struct Vig {
     pub power: f32,
     pub highlights: f32,
     pub style: VignetteStyle,
+    /// Paint renders as its own flat paint (process V24 and later); before that it renders like Color.
+    pub paint_flat: bool,
     /// Darken only up to SDR white and keep the excess above it as it is: an HDR render with a profile made for SDR
     /// only ([`crate::imported::Registration::sdr_only`]), whose look's vignette must not take the headroom away.
     pub keep_headroom: bool,
@@ -110,6 +112,7 @@ fn term(a: f32, p: f32) -> f32 {
     if p == 2.0 { a * a } else { a.powf(p) }
 }
 
+/// Build the photo's post-crop vignette parameters, or `None` when Amount is 0 (no vignette).
 fn vignette(s: &DevelopSettings) -> Option<Vig> {
     let v = &s.vignette;
     (v.amount != 0.0).then(|| {
@@ -122,10 +125,24 @@ fn vignette(s: &DevelopSettings) -> Option<Vig> {
             power: if r >= 0.0 { 2.0 } else { 2.0 + (-r) * 6.0 },
             highlights: (v.highlights / 100.0) as f32,
             style: v.style,
+            paint_flat: s.process.process() >= Process::V24,
             keep_headroom: false,
         }
     })
 }
+
+/// A channel value split into the part a vignette darkens and the excess above SDR white it leaves alone
+/// (`keep_headroom`), or the whole value and no excess.
+#[inline]
+fn split_headroom(c: f32, keep_headroom: bool) -> (f32, f32) {
+    if keep_headroom { (c.min(1.0), (c - 1.0).max(0.0)) } else { (c, 0.0) }
+}
+
+/// Paint Overlay's own level (process V24 and later; before it, Paint renders like Color): where a painted corner settles, as a fraction of white. Not 0 or 1,
+/// because the paint has a density of its own and never quite reaches the base, which is the
+/// black-point lift (and the bright-side cap) that makes this style flatten a corner instead of
+/// scaling it.
+const PAINT_LEVEL: f32 = 0.08;
 
 /// A render's film grain. The model follows the photo's process: changing it would change how
 /// existing photos look, so the crystal grain came with process V4.
@@ -164,6 +181,7 @@ impl GrainModel {
             | Process::V19
             | Process::V22
             | Process::V23
+            | Process::V24
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -179,7 +197,8 @@ impl GrainModel {
             | Process::V18
             | Process::V19
             | Process::V22
-            | Process::V23 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V23
+            | Process::V24 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -614,7 +633,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
-        Process::V18 | Process::V19 | Process::V22 | Process::V23 => {
+        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 => {
             match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
                 Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
                 None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -937,18 +956,30 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
 fn apply_vignette(mut d: [f32; 3], v: &Vig, t: f32, hdr: bool) -> [f32; 3] {
     if t > 0.0 {
         let lum = luminance_2020(d).clamp(0.0, 1.0);
+        let flat_paint = v.paint_flat && v.style == VignetteStyle::PaintOverlay;
         if v.amount < 0.0 {
-            let mut f = 1.0 + v.amount * t;
-            if v.style == VignetteStyle::HighlightPriority {
-                f += (1.0 - f) * v.highlights * smooth(0.4, 1.0, lum);
-            }
-            let f = if v.style == VignetteStyle::PaintOverlay { 1.0 - (-v.amount) * t } else { f };
-            d = if v.keep_headroom {
-                // the part up to SDR white darkens, the excess above it stays
-                d.map(|c| c.min(1.0) * f + (c - 1.0).max(0.0))
+            // darkening picks `c * scale + base`; the flat paint settles on its own level instead of scaling towards zero
+            let (scale, base) = if flat_paint {
+                let k = (-v.amount) * t;
+                (1.0 - k, PAINT_LEVEL * k)
             } else {
-                d.map(|c| c * f)
+                let mut f = 1.0 + v.amount * t;
+                if v.style == VignetteStyle::HighlightPriority {
+                    f += (1.0 - f) * v.highlights * smooth(0.4, 1.0, lum);
+                }
+                (f, 0.0)
             };
+            d = d.map(|c| {
+                // with the headroom kept, the part up to SDR white darkens and the excess above it stays
+                let (part, excess) = split_headroom(c, v.keep_headroom);
+                part * scale + base + excess
+            });
+        } else if flat_paint {
+            let k = v.amount * t;
+            let flat = 1.0 - PAINT_LEVEL;
+            // never pulls a pixel down, so anything brighter than the paint (HDR highlights included)
+            // is left alone
+            d = d.map(|c| c + (flat - c).max(0.0) * k);
         } else if hdr {
             // lighten towards SDR white; never pull HDR highlights down to it
             d = d.map(|c| c + (1.0 - c).max(0.0) * v.amount * t * 0.85);
@@ -1602,7 +1633,17 @@ mod tests {
         let vigs = [(2.0, 1.0, 0.25, 0.6), (2.0, 0.5, 0.3, 0.8), (5.0, 1.0, 0.3, 0.5), (5.0, 0.0, 0.4, 0.7)];
         for aspect in [1.5f32, 0.6] {
             for (power, aspect_mix, start, width) in vigs {
-                let v = Vig { amount: -0.5, start, width, aspect_mix, power, highlights: 0.0, style: VignetteStyle::default(), keep_headroom: false };
+                let v = Vig {
+                    amount: -0.5,
+                    start,
+                    width,
+                    aspect_mix,
+                    power,
+                    highlights: 0.0,
+                    style: VignetteStyle::default(),
+                    paint_flat: false,
+                    keep_headroom: false,
+                };
                 let f = VigFalloff::new(&v, aspect);
                 for y in 0..vh as usize {
                     for x in 0..vw as usize {

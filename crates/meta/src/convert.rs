@@ -1,4 +1,4 @@
-use crate::{FocusPoint, Metadata, Orientation, Rect, Region, RegionKind, XmpData};
+use crate::{FilmNotes, FocusPoint, Metadata, Orientation, Rect, Region, RegionKind, XmpData};
 
 pub(crate) fn rect_from_craft(r: craft_metadata::Rect) -> Rect {
     Rect { x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 }
@@ -92,6 +92,7 @@ pub(crate) fn from_craft(m: craft_metadata::Metadata) -> Metadata {
         label: m.label,
         regions: m.regions.into_iter().map(region_from_craft).collect(),
         focus: m.focus.map(focus_from_craft),
+        film: Default::default(),
     }
 }
 
@@ -145,13 +146,25 @@ pub(crate) fn to_craft(m: &Metadata) -> craft_metadata::Metadata {
 
 pub(crate) fn xmp_from_craft(d: craft_metadata::XmpData) -> XmpData {
     let lc_settings = d.properties.get("lc:settings").and_then(|v| v.first()).cloned();
-    XmpData { metadata: from_craft(d.metadata), lc_settings, properties: d.properties, values: d.values }
+    let lc = |name: &str| d.properties.get(&format!("lc:{name}")).and_then(|v| v.first()).cloned();
+    let film = FilmNotes {
+        stock: lc("filmStock"),
+        camera: lc("filmCamera"),
+        lens: lc("filmLens"),
+        scan_camera: lc("scanCamera"),
+        scan_lens: lc("scanLens"),
+        scan_make: lc("scanMake"),
+        scan_lens_make: lc("scanLensMake"),
+    };
+    let mut metadata = from_craft(d.metadata);
+    metadata.film = film;
+    XmpData { metadata, lc_settings, properties: d.properties, values: d.values }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{from_craft, region_from_craft, region_to_craft, to_craft};
-    use crate::{Metadata, Rect, Region, RegionKind};
+    use crate::{FilmNotes, Metadata, Rect, Region, RegionKind};
 
     fn region(kind: RegionKind) -> Region {
         Region { rect: Rect { x0: 0.1, y0: 0.2, x1: 0.4, y1: 0.6 }, kind, name: Some("Person".into()), description: Some("retained".into()) }
@@ -180,6 +193,7 @@ mod tests {
         let metadata = Metadata {
             title: Some("Other metadata".into()),
             regions: vec![region(RegionKind::Face), ignored.clone(), region(RegionKind::Pet)],
+            film: FilmNotes { stock: Some("Test stock".into()), ..Default::default() },
             ..Default::default()
         };
         let before = serde_json::to_string(&metadata).unwrap();
@@ -192,6 +206,8 @@ mod tests {
         assert_eq!(serde_json::to_string(&metadata).unwrap(), before);
         assert_eq!(metadata.regions[1], ignored);
         assert_eq!(serde_json::from_str::<Metadata>(&before).unwrap(), metadata);
-        assert_eq!(crate::write_xmp(&metadata, None), crate::write_xmp(&Metadata { regions: Vec::new(), ..metadata.clone() }, None));
+        let xmp = crate::write_xmp(&metadata, None);
+        assert_eq!(xmp, crate::write_xmp(&Metadata { regions: Vec::new(), ..metadata.clone() }, None));
+        assert_eq!(crate::parse_xmp(&xmp).unwrap().metadata.film, metadata.film);
     }
 }

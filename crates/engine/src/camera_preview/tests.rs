@@ -822,6 +822,83 @@ fn an_accepted_jpeg_fit_comes_before_the_spectral_matrices() {
     }
 }
 
+/// A fitted chroma gain above 1 is a saturation boost the camera JPEG showed: the starting look
+/// keeps it above unity on the accepted, monochrome and dark paths, gains at or below 1 are
+/// unchanged, and no gain is raised past the fitted one.
+#[test]
+fn fitted_look_keeps_chroma_gains_above_unity() {
+    let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let original = *fitted.tone.chroma();
+    assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
+    assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
+    for case in 0..3 {
+        let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+        let look = match case {
+            0 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (Some(fitted.clone()), false),
+                    |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
+                    |_, _| panic!("no dark tone fit after an accepted fit"),
+                )
+                .2
+            }
+            1 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, true),
+                    |_, _| Some(fitted.clone()),
+                    |_, _| panic!("no dark tone fit after a monochrome fit"),
+                )
+                .2
+            }
+            _ => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, false),
+                    |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+                    |_, _| Some(fitted.clone()),
+                )
+                .2
+            }
+        };
+        let look = look.expect("the fitted look is kept");
+        for (got, want) in look.tone.chroma().iter().zip(&original) {
+            if *want > 1.0 {
+                assert!(*got > 1.0 && *got <= *want, "case {case}: fitted gain {want} became {got}");
+            } else {
+                assert_eq!(got, want, "case {case}: gain at or below unity changed");
+            }
+        }
+    }
+}
+
+/// The DNG branch of `starting_colour_for` keeps the fitted chroma as fitted: gains above 1 stay above
+/// unity, gains at or below 1 are unchanged, and nothing is raised past the fitted value.
+#[test]
+fn dng_tone_fit_keeps_fitted_chroma() {
+    let own = Mat3([[0.6, -0.1, -0.05], [-0.4, 1.3, 0.1], [-0.1, 0.2, 0.7]]);
+    let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(own), None], ..Default::default() };
+    let mut raw = raw_of(RawFormat::Dng, "Make", "Model", color);
+    let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let original = *fitted.tone.chroma();
+    assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
+    assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
+    let fitted_for_dng = fitted.clone();
+    let (_, t, look) = super::colour::starting_colour_for_with(&mut raw, &[], None, None, false, move |_, _, _, _| Some(fitted_for_dng));
+    assert!(!t.matrix_is_fallback, "a DNG with its own matrices is not a fallback");
+    let look = look.expect("the DNG branch returns the fitted look");
+    assert_eq!(look.matrix, fitted.matrix);
+    for (got, want) in look.tone.chroma().iter().zip(&original) {
+        assert!(*got <= *want, "never raised past the fitted gain: {got} > {want}");
+        if *want > 1.0 {
+            assert!(*got > 1.0, "fitted gain {want} kept above unity: {got}");
+        } else {
+            assert_eq!(got, want, "gain at or below unity changed: {got} != {want}");
+        }
+    }
+}
+
 /// Step 4: when the JPEG fit fails (here: no camera JPEG at all), a model with a spectral row takes its matrices,
 /// whether or not it has a camera profile (the ILCE-7M4 has a bundled one).
 #[test]

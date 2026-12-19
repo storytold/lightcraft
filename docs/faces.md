@@ -235,6 +235,20 @@ The detector's output matches OpenCV's own YuNet on a 45-photo public-domain tes
 mean box overlap 0.97), including marble busts and paintings, with no false boxes on the landscape and architecture
 photos in the set.
 
+## Editing face boxes with the keyboard
+
+Open a single photo and turn on **View ▸ Loupe Overlay ▸ Face Boxes**. Leave any active
+crop, mask, removal or red-eye tool. Press **Tab** to focus a face box. The arrow keys move
+the box in the direction you see on screen, even after rotating the photo. **Shift** with
+Left or Right adjusts the right edge, and **Shift** with Up or Down adjusts the bottom edge.
+Press **Enter** to name the face. Confirming with **Enter** or cancelling with **Esc**
+returns focus to that box. **Delete** or **Backspace** removes the focused box.
+Focus then moves to the face overlay, where pressing Delete again leaves the photo
+and other boxes alone. **Tab** moves on to the next control.
+
+Each change can be undone separately. Moving, resizing and removing boxes leave
+the sidecar untouched.
+
 ## Suggesting who is in a photo
 
 With **Recognise faces** switched on in Settings ▸ Faces and a recognition model chosen (**Use**; the switch cannot be
@@ -388,7 +402,7 @@ a recognition model installed. Controls and review counts follow the selected in
   is its field (or a top-level parameter when `target` is absent). MCP tools preserve these
   details in `structuredContent`, including per-step failures in `command_batch`.
 
-These commands require a build supporting catalog format 25 (discover them through
+These commands require a build supporting catalog format 26 (discover them through
 `engine.commands` / MCP `command_list`); they are not available in older builds.
 
 Select all in ignored-face review selects the current page only. On a person's page it selects the displayed confirmed faces (up to 5,000), not hidden results.
@@ -399,13 +413,13 @@ Face naming, ignore/restore, and face-box edits remain catalog-only through
 Undo and Redo, even when automatic XMP writing is enabled. They do not mark photos as developed
 or add develop-history entries. Manual Detect Faces uses the same catalog-only commit/history policy. The ignored-face review refreshes for metadata/membership changes (including direct-session commands and deletion/restoration) and indexed-crop changes; unrelated ratings do not refetch the page. Unrelated changes preserve the page and selection; changed review entries clear selections so stale region indices cannot be reused. Reading XMP retains local ignored regions, even when the foreign region list omits them; matching boxes keep their original ignored data. Mixed commands and merged Undo/Redo write XMP only for photos with ordinary metadata or develop changes; photos with face-only changes keep their sidecars untouched. If both kinds of changes affect the same photo, its ordinary change still triggers the normal metadata write.
 
-Ignored faces require **catalog format 25**, following format 24 for per-photo film toning controls.
-Opening an existing library (format 24 or earlier) upgrades its catalog automatically, preserving
-film toning, profiles recorded when reading sidecars, marked Import steps, smart albums with
-missing-metadata filters, measured lens shading, measurement borders, source facts, chosen lens
-profiles, lens lookup stamps, per-photo denoiser settings, burst ranks, Lens Blur settings, existing
-face assignments and boxes, and ignore decisions from earlier feature builds. The replaced snapshot
-and log are kept beside the catalog
+Ignored faces require **catalog format 26**, following format 25 for film stock, camera and lens fields.
+Opening an existing library (format 25 or earlier) upgrades its catalog automatically, preserving
+film notes and smart album rules, film toning, profiles recorded when reading sidecars, marked Import
+steps, smart albums with missing-metadata filters, measured lens shading, measurement borders, source
+facts, chosen lens profiles, lens lookup stamps, per-photo denoiser settings, burst ranks, Lens Blur
+settings, existing face assignments and boxes, and ignore decisions from earlier feature builds.
+The replaced snapshot and log are kept beside the catalog
 as described in [catalog persistence](catalog-persistence.md). Older builds then
 refuse the newer format instead of trying to decode it as an older catalog.
 

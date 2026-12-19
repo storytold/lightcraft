@@ -97,6 +97,7 @@ impl LightcraftApp {
             self.ui.scope_region.selecting = false;
         }
         self.renderer.measure_scope = self.ui.scopes.front();
+        self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
         self.renderer.scope_region = self.ui.scope_region;
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);

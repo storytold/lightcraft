@@ -1,3 +1,5 @@
+mod lab;
+
 use super::hdr_flow::{LayoutFlow, hdr_histogram_key, sdr_histogram_key};
 #[cfg(test)]
 use super::sliders::reset_tip;
@@ -67,11 +69,26 @@ fn scope_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             app.toast(ui.ctx(), crate::i18n::tr(if now { row.shown_message } else { row.hidden_message }));
         }
     }
+    use crate::state::HistogramMode;
+    for (mode, widget, label) in [(HistogramMode::Rgb, "histogram:rgb", "RGB Histogram"), (HistogramMode::Lab, "histogram:lab", "Lab Histogram")] {
+        let item = MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(widget).radio_mark(app.ui.histogram_mode == mode).show(ui);
+        if crate::panels::detail::host::live(ui) {
+            crate::widgets::register_response(widget, item.response.rect, &item.response);
+            if item.ran {
+                let _ = app.run("view.setHistogram", json!({"mode":mode}));
+                app.toast(ui.ctx(), crate::i18n::tr(label));
+            }
+        }
+    }
 }
 
-/// The histogram, its clipping buttons and the EXIF strip, drawn above the Edit panel's scrolling sliders
-/// ([`crate::panels::right::show`]).
+/// The histogram, drawn above the Edit panel's scrolling sliders ([`crate::panels::right::show`]). In RGB mode
+/// with its clipping buttons, tonal-zone drags and the EXIF strip; Lab mode ([`lab::show`]) has none of them.
 pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    if app.ui.histogram_mode == crate::state::HistogramMode::Lab {
+        lab::show(app, ui, id);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let hdr_edit = app.session.develop_of(id).is_some_and(|d| d.hdr.enabled);

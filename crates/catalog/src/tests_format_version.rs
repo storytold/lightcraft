@@ -633,7 +633,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v24_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v25_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -645,7 +645,7 @@ fn upgrades_from_v15_through_v24_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in 15..=24 {
+    for version in 15..=25 {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -998,12 +998,13 @@ fn op_variants_are_versioned() {
             Op::SetSidecarReadProfile { .. } => 23,
         }
     }
-    /// v25: `RegionKind::IgnoredFace`; v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`;
+    /// v26: `RegionKind::IgnoredFace`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
+    /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`;
     /// v22: `HistoryStep.start`; v21: `Filter.missing` in saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 25;
+    const NEWEST_FIELDS: u32 = 26;
     let newest = since(&Op::SetSidecarReadProfile { id: PhotoId(1), profile: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1051,6 +1052,26 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
     drop(journal);
     let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!((reopened.photo(id).unwrap().kind, reopened.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+}
+
+/// A film note is a field an older build would drop without saying so, so a library from before it is upgraded (and
+/// its files kept) at open, and the note a later change set is not lost.
+#[test]
+fn format_22_film_notes_survive_the_upgrade() {
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(21, &catalog, ""));
+    let mut meta = catalog.photo(id).unwrap().meta.clone();
+    (meta.film_stock, meta.film_camera, meta.film_lens) = ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
+    files.set(LOG, format!("{}\n", encode_record(3, &Op::SetMeta { id, meta: Box::new(meta) })).into_bytes());
+
+    let (_, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!(report.upgraded_from, Some(21));
+    let m = &reopened.photo(id).unwrap().meta;
+    assert_eq!((m.film_stock.as_str(), m.film_camera.as_str(), m.film_lens.as_str()), ("Portra 400", "Pentax K1000", "SMC 50mm f/2"));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
 }
 
 #[test]
@@ -1224,7 +1245,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in 18..=24 {
+    for version in 18..=25 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
         files.set(SNAPSHOT, snap_at(version, &base, ""));
@@ -1234,7 +1255,12 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         assert!(report.upgraded_from.is_none());
         let smart_album = (version >= 21).then(|| catalog.alloc_album_id());
         let photo = catalog.photos().next().unwrap();
+        let stock = (version >= 25).then_some("Test stock");
         let mut meta = photo.meta.clone();
+        let film_notes = stock.map(|stock| {
+            meta.film_stock = stock.into();
+            Op::SetMeta { id: photo.id, meta: Box::new(meta.clone()) }
+        });
         meta.regions.push(lightcraft_meta::Region {
             rect: lightcraft_geom::Rect { x0: 0.1, y0: 0.2, x1: 0.4, y1: 0.6 },
             kind: RegionKind::IgnoredFace,
@@ -1246,6 +1272,9 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         assert!(journal.needs_snapshot_for(std::slice::from_ref(&batch)));
         assert!(journal.append(std::slice::from_ref(&batch)).is_err());
         assert_eq!(files.get(LOG), before);
+        if let Some(notes) = film_notes {
+            journal.append(&[notes]).unwrap();
+        }
         assert!(journal.append(&[Op::SetRating { id: photo.id, rating: 5 }]).is_ok());
         assert!(journal.append(&[Op::SetSourceWb { id: photo.id, wb: Some((5400.0, 5.0)), relative: Some(false) }]).is_ok());
         let shading = (version >= 20).then(|| EmbeddedLens {
@@ -1257,7 +1286,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         }
         if let Some(id) = smart_album {
             let mut album = Album::new(id, "Uncaptioned");
-            album.smart = Some(Box::new(Filter { missing: Some("caption".into()), ..Default::default() }));
+            album.smart = Some(Box::new(Filter { missing: Some("caption".into()), film_stock: stock.map(str::to_owned), ..Default::default() }));
             journal.append(&[Op::AddAlbum { album }]).unwrap();
         }
         if version >= 22 {
@@ -1292,6 +1321,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
         let reopened = catalog.photo(photo.id).unwrap();
         assert!(reopened.meta.regions.iter().any(|r| r.kind == RegionKind::IgnoredFace));
+        assert_eq!(reopened.meta.film_stock, stock.unwrap_or_default());
         if version >= 22 {
             assert!(reopened.history.last().is_some_and(|step| step.start), "the format-22 Import marker survives the upgrade");
         }
@@ -1303,9 +1333,51 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
             assert_eq!(reopened.embedded_lens.as_deref(), Some(&lens));
         }
         if let Some(id) = smart_album {
-            assert_eq!(catalog.album(id).unwrap().smart.as_ref().unwrap().missing.as_deref(), Some("caption"));
+            let filter = catalog.album(id).unwrap().smart.as_ref().unwrap();
+            assert_eq!(filter.missing.as_deref(), Some("caption"));
+            assert_eq!(filter.film_stock.as_deref(), stock);
         }
     }
+}
+
+/// Given a library left at format 21 (its snapshot can't be written yet), when a film note or a smart album rule on a
+/// film field is journaled, then the append is refused until the snapshot is durable (a format-21 build would drop the
+/// note, and ignore the rule so the album widened), and an ordinary metadata change still saves.
+#[test]
+fn film_fields_wait_for_the_format_22_snapshot() {
+    use crate::{Album, AlbumId, Filter, Rule, RuleSet};
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(21, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, catalog, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert!(report.upgraded_from.is_none());
+    let id = catalog.photos().next().unwrap().id;
+    let mut film = catalog.photo(id).unwrap().meta.clone();
+    film.film_lens = "SMC 50mm f/2".into();
+    let rule = |field: &str| {
+        let rule_set = RuleSet {
+            rules: vec![Rule::Group {
+                group: RuleSet { rules: vec![Rule::Field { field: field.into(), op: "contains".into(), value: "x".into() }], ..Default::default() },
+            }],
+            ..Default::default()
+        };
+        Filter { rule_set: Some(rule_set), ..Default::default() }
+    };
+    let refused = [
+        Op::SetMeta { id, meta: Box::new(film) },
+        Op::Batch { ops: vec![Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(rule("filmStock")) }] },
+        Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(Filter { film_camera: Some("k1000".into()), ..Default::default() }) },
+        Op::AddAlbum { album: Album { smart: Some(Box::new(rule("filmLens"))), ..Album::new(AlbumId(2), "Film") } },
+    ];
+    let before = files.get(LOG);
+    for op in &refused {
+        assert!(journal.append(std::slice::from_ref(op)).is_err(), "{op:?}");
+    }
+    assert_eq!(files.get(LOG), before);
+    let plain = Op::SetMeta { id, meta: Box::new(catalog.photo(id).unwrap().meta.clone()) };
+    journal.append(&[plain, Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(rule("camera")) }]).unwrap();
 }
 
 // ---- an upgrade keeps what it replaces
@@ -2020,5 +2092,33 @@ fn source_facts_are_refused_only_below_format_18() {
         let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
         let fact = Op::SetSourceWb { id, wb: None, relative: None };
         assert_eq!(journal.append(&[fact]).is_ok(), accepted, "left at format {version}");
+    }
+}
+
+/// Given a library left at format 21, when a smart album's text holds a film search token (`film:portra`, a constraint here
+/// and plain text to a format-21 build), then the append is refused; a quoted phrase and an ordinary search are literal text
+/// in both and save, whether the op sets an album's rules or adds a smart album inside a batch.
+#[test]
+fn film_search_tokens_wait_for_the_format_22_snapshot() {
+    use crate::{Album, AlbumId, Filter};
+    let (base, log, _) = legacy_parts();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(21, &base, ""));
+    files.set(LOG, log.into_bytes());
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, _) = Journal::open(Box::new(blocked)).unwrap();
+    let text = |t: &str| Filter { text: t.into(), ..Default::default() };
+    for (search, accepted) in [
+        ("film:portra", false),
+        ("rating:3 filmlens:\"smc 50\"", false),
+        ("filmstoc\u{212A}:portra", false),
+        ("\"film:portra\"", true),
+        ("portra 400", true),
+    ] {
+        let set = Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(text(search)) };
+        let add = Op::AddAlbum { album: Album { smart: Some(Box::new(text(search))), ..Album::new(AlbumId(2), "Film") } };
+        for op in [set, Op::Batch { ops: vec![add] }] {
+            assert_eq!(journal.append(&[op]).is_ok(), accepted, "{search:?}");
+        }
     }
 }
