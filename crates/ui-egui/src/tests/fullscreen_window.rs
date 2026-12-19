@@ -284,8 +284,12 @@ fn full_screen_preview_without_active_photo_and_rapid_same_frame_toggles() {
     assert!(h.app.ui.fullscreen && h.app.ui.slideshow.is_some());
     assert!(!h.app.window_is_fullscreen && !h.window_fullscreen);
     assert!(h.window_commands.iter().all(|c| !matches!(c, ViewportCommand::Fullscreen(_))));
-    run(&mut h, "slideshow.end", json!({}));
-    h.step();
+    let r = h.request("ui.set", json!({"zoom": "fit"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.ui.fullscreen && h.app.ui.slideshow.is_some(), "unrelated ui.set preserves playback");
+    let r = h.request("ui.set", json!({"fullscreen": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.app.ui.slideshow.is_none());
     assert!(!h.app.ui.fullscreen && !h.app.window_is_fullscreen && !h.window_fullscreen);
 }
 
@@ -386,6 +390,8 @@ fn windows_reenter_before_exit_lands_preserves_maximized_restore() {
         ]
     );
     assert!(h.app.ui.fullscreen && h.window_fullscreen && !h.window_maximized);
+    assert!(h.app.window_fullscreen_transitioning(), "Windows still needs the animation hold for the queued reversal");
+    assert!(h.app.presenting_fullscreen(), "reversing the exit preserves the prior preview layout");
     key_up(&mut h, Key::F);
     h.window_commands.clear();
     key_down(&mut h, Key::Escape);
@@ -418,4 +424,51 @@ fn windows_reenter_after_presentation_timeout_preserves_maximized_restore() {
     assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
     h.step();
     assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false), ViewportCommand::Maximized(true)]);
+}
+
+#[test]
+fn control_preview_preserves_fullscreen_reported_on_the_request_frame() {
+    let (_lib, mut h) = demo_app("fullscreen-window-control-host-entry");
+    h.window_fullscreen = true;
+    h.window_commands.clear();
+    run(&mut h, "view.fullScreenPreview", json!({}));
+    assert!(h.app.ui.fullscreen);
+    run(&mut h, "view.fullScreenPreview", json!({}));
+    assert!(!h.app.ui.fullscreen && h.window_fullscreen);
+    assert!(h.window_commands.is_empty(), "preview must leave externally acquired fullscreen alone");
+}
+
+#[test]
+fn preview_retries_fullscreen_after_unacknowledged_manual_request_expires() {
+    let (_lib, mut h) = demo_app("fullscreen-window-host-ignores-request");
+    assert!(h.app.run("view.enterFullScreen", json!({"on": true})).is_ok());
+    h.step();
+    h.window_fullscreen = false;
+    h.time += 3.0;
+    h.step();
+    h.window_commands.clear();
+
+    run(&mut h, "view.fullScreenPreview", json!({}));
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(true)]);
+    assert!(h.app.ui.fullscreen && h.window_fullscreen);
+}
+
+#[test]
+fn windows_repeated_enter_keeps_restore_after_intermediate_unmaximize() {
+    let (_lib, mut h) = demo_app("fullscreen-window-win-repeat-enter");
+    h.view.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h.window_maximized = true;
+    h.step();
+    assert!(h.app.run("view.enterFullScreen", json!({"on": true})).is_ok());
+    h.step();
+
+    // The host unmaximized but has not yet entered fullscreen.
+    h.window_fullscreen = false;
+    assert!(!h.window_maximized);
+    run(&mut h, "view.enterFullScreen", json!({"on": true}));
+    h.window_commands.clear();
+
+    run(&mut h, "view.enterFullScreen", json!({"on": false}));
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false), ViewportCommand::Maximized(true)]);
+    assert!(!h.window_fullscreen && h.window_maximized);
 }

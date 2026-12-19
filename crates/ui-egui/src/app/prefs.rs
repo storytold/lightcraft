@@ -108,17 +108,27 @@ impl LightcraftApp {
         if self.ui.settings.display_profile.is_empty() {
             self.follow_screen_profile(ctx);
         }
-        if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
+        self.flush_window_fullscreen(ctx);
+    }
+
+    /// Read the host state before control commands decide whether preview owns fullscreen.
+    pub(super) fn sync_window_fullscreen(&mut self, ctx: &egui::Context) {
+        let (fullscreen, maximized) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized));
+        if let Some(fs) = fullscreen {
             self.window_is_fullscreen = fs;
-            if self.window_fullscreen_request_outstanding == Some(fs) {
-                self.window_fullscreen_request_outstanding = None;
-            }
-            if !fs && ctx.input(|i| i.viewport().maximized) == Some(true) {
+            if !fs && maximized == Some(true) {
                 self.window_maximize_restore_pending = false;
             }
         }
+        if let Some((target, deadline)) = self.window_fullscreen_request_outstanding {
+            let remaining = deadline - self.tick_now();
+            if fullscreen == Some(target) || remaining <= 0.0 {
+                self.window_fullscreen_request_outstanding = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            }
+        }
         self.sync_window_fullscreen_transition(ctx);
-        self.flush_window_fullscreen(ctx);
     }
 
     /// Effective native window full-screen state, accounting for any queued or in-flight request
@@ -126,7 +136,7 @@ impl LightcraftApp {
     pub(crate) fn effective_window_fullscreen(&self) -> bool {
         self.ui
             .window_fullscreen
-            .or(self.window_fullscreen_request_outstanding)
+            .or(self.window_fullscreen_request_outstanding.map(|(target, _)| target))
             .or_else(|| self.window_fullscreen_transition.map(|t| t.target))
             .unwrap_or(self.window_is_fullscreen)
     }
@@ -148,7 +158,7 @@ impl LightcraftApp {
     /// Clear `window_fullscreen_transition` once the host viewport reports the target state and
     /// (on a real desktop host) the window resize has landed, or once the bounded fallback
     /// deadline expires (e.g. under a tiling WM that ignores fullscreen or keeps the same size).
-    pub(super) fn sync_window_fullscreen_transition(&mut self, ctx: &egui::Context) {
+    fn sync_window_fullscreen_transition(&mut self, ctx: &egui::Context) {
         let Some(transition) = self.window_fullscreen_transition else {
             return;
         };
@@ -175,20 +185,15 @@ impl LightcraftApp {
         let (host_fs, host_max, start_size) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized, i.content_rect().size()));
         let mut restored_maximized = false;
         if on {
-            if !self.window_is_fullscreen || self.window_maximize_restore_pending {
-                // An exit flushed earlier in this frame may have queued maximize, even though
-                // the host snapshot still describes the fullscreen, non-maximized window.
-                let maximized = host_max == Some(true) || self.window_maximize_restore_pending;
+            // An exit flushed earlier in this frame may already have queued maximize.
+            // Keep the original restore flag when a repeat enter sees the intermediate unmaximize.
+            if keep_apart && ((!self.window_is_fullscreen && host_max == Some(true)) || self.window_maximize_restore_pending) {
                 self.window_maximize_restore_pending = false;
-                self.window_maximized_before_fullscreen = keep_apart && maximized;
-                if self.window_maximized_before_fullscreen {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                }
+                self.window_maximized_before_fullscreen = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
             }
-            self.window_fullscreen_request_outstanding = Some(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
         } else {
-            self.window_fullscreen_request_outstanding = Some(false);
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             if keep_apart && std::mem::take(&mut self.window_maximized_before_fullscreen) {
                 restored_maximized = true;
@@ -197,17 +202,32 @@ impl LightcraftApp {
             }
         }
         self.window_is_fullscreen = on;
-        if host_fs == Some(!on) {
+        let now = self.tick_now();
+        // Give the host longer to acknowledge than the layout can safely stay frozen, but
+        // eventually trust the viewport again if the host ignores the command.
+        let ack_timeout = std::time::Duration::from_secs(2);
+        self.window_fullscreen_request_outstanding = Some((on, now + ack_timeout.as_secs_f64()));
+        ctx.request_repaint_after(ack_timeout);
+
+        if let Some(transition) = &mut self.window_fullscreen_transition {
+            // Both requests can reach the host even when the latest target matches the old
+            // snapshot. Keep holding presentation and the Windows animation guard.
+            if transition.target != on {
+                transition.target = on;
+                transition.expect_maximized = restored_maximized;
+                transition.deadline = now + 0.15;
+            }
+        } else if host_fs == Some(!on) {
             self.window_fullscreen_transition = Some(crate::WindowFullscreenTransition {
                 target: on,
                 expect_maximized: restored_maximized,
                 hold_preview: self.last_presented_fullscreen,
                 start_size,
-                deadline: self.tick_now() + 0.15,
+                deadline: now + 0.15,
             });
+        }
+        if self.window_fullscreen_transition.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(32));
-        } else {
-            self.window_fullscreen_transition = None;
         }
         true
     }
