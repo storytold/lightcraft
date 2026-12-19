@@ -528,12 +528,16 @@ fn from_library(
             }
         }
     });
-    if let Some(v) = chosen
-        && app.run("photo.setMeta", json!({"ids": targets.iter().map(|id| id.0).collect::<Vec<_>>(), key: v})).is_ok()
-    {
-        // the field changed away from the focus, which stays on the menu button: the toast is a polite live region
-        let field = crate::i18n::tr(field);
-        app.toast(ui.ctx(), crate::i18n::tr_format!("{field} set to {value}", field = field, value = v));
+    if let Some(v) = chosen {
+        match app.run("photo.setMeta", json!({"ids": targets.iter().map(|id| id.0).collect::<Vec<_>>(), key: v})) {
+            Ok(_) => {
+                // the field changed away from the focus, which stays on the menu button: the toast is a polite live region
+                let field = crate::i18n::tr(field);
+                app.toast(ui.ctx(), crate::i18n::tr_format!("{field} set to {value}", field = field, value = v));
+            }
+            // (an edit that is applied but not saved comes back as an error too: say so)
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
     }
     ui.add_space(6.0);
 }
