@@ -43,6 +43,11 @@ pub struct UploadDialog {
     /// belongs to that account, so OK is refused once another is signed in.
     #[serde(skip)]
     pub account: String,
+    /// The library the dialog was opened in ([`lightcraft_engine::Session::library_generation`]):
+    /// photo ids start again in every library, so `ids` mean other photos once another is open,
+    /// and OK is refused. None: a dialog set up through the UI state, the current library's.
+    #[serde(skip)]
+    pub library: Option<u64>,
 }
 
 impl Default for UploadDialog {
@@ -62,6 +67,7 @@ impl Default for UploadDialog {
             description_text: String::new(),
             ids: Vec::new(),
             account: String::new(),
+            library: None,
         }
     }
 }
@@ -285,6 +291,7 @@ mod native {
                     description_text,
                     ids,
                     account: current_account(app).unwrap_or_default(),
+                    library: Some(app.session.library_generation()),
                     ..last
                 };
                 app.ui.dialog = Some(Dialog::FlickrUpload { opts });
