@@ -28,7 +28,7 @@
 //! - Photos only browsed in Local are not touched; photos without a file just leave the library.
 //! - A name many folders share costs no file checks: only the photos in the file's own folder
 //!   (and that folder reached through a link) can be the same file; before a file is erased,
-//!   photos of that name anywhere are checked, links included.
+//!   links from any cataloged path are checked.
 //! - Given a raw and a JPEG that both go, beside a video that keeps their shared sidecar, then
 //!   the sidecar is counted as left once.
 //! - Given nothing can go, but one photo is on a disk without a Trash, then that is not an error:
@@ -123,6 +123,8 @@ struct FolderBin {
     next: Mutex<u32>,
     /// While set, nothing can be moved to it.
     closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// A Trash can become available after the first run on a NAS.
+    available_on_nas: bool,
     /// Every path offered to [`Bin::trash`], in order.
     calls: Mutex<Vec<PathBuf>>,
 }
@@ -130,7 +132,7 @@ struct FolderBin {
 impl Bin for FolderBin {
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
         self.calls.lock().unwrap().push(path.to_path_buf());
-        if under(path, "nas") {
+        if under(path, "nas") && !self.available_on_nas {
             return Err(BinError::NoTrash);
         }
         if path.file_stem().is_some_and(|s| s == "locked") || under(path, "locked") {
@@ -147,7 +149,7 @@ impl Bin for FolderBin {
     }
 
     fn trash_here(&self, folder: &Path) -> TrashHere {
-        if under(folder, "nas") { TrashHere::No } else { TrashHere::Unknown }
+        if under(folder, "nas") && !self.available_on_nas { TrashHere::No } else { TrashHere::Unknown }
     }
 }
 
@@ -1378,19 +1380,44 @@ fn an_undo_that_puts_a_file_back_says_so_to_the_availability_cache() {
     assert_ne!(s.media.availability.gone_generation(), before, "what the grid shows is redrawn");
 }
 
-/// A Trash that stops the work when a file went to it.
-#[cfg(unix)]
+/// A Trash that stops the work after a chosen file went to it.
 struct CancelOnTrash {
     inner: FolderBin,
     cancel: Arc<AtomicBool>,
+    after: u32,
 }
 
-#[cfg(unix)]
 impl Bin for CancelOnTrash {
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
         let moved = self.inner.trash(path);
-        self.cancel.store(true, Ordering::Relaxed);
+        if *self.inner.next.lock().unwrap() == self.after {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
         moved
+    }
+}
+
+#[test]
+fn a_stop_during_file_moves_leaves_and_counts_the_remaining_sidecars() {
+    const C: &str = "photo.trashFiles";
+    for after in [1, 2] {
+        let dir = Scratch::new(if after == 1 { "stop-before-sidecars" } else { "stop-during-sidecars" });
+        let original = dir.file("a.jpg", "A");
+        let stem = dir.file("a.xmp", "stem");
+        let full = dir.file("a.jpg.xmp", "full");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut s = session(&dir);
+        s.trash = Arc::new(CancelOnTrash { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, cancel: cancel.clone(), after });
+        let id = PhotoId(add(&mut s, &original));
+        let mut plan = TrashPlan::new(&s, &[id], C).unwrap();
+        let survey = plan.survey(&cancel, None);
+        plan.resolve(&s, &survey).unwrap();
+        let r = plan.work_real(survey, &HashSet::new(), &cancel, None).finish(&mut s, C).unwrap();
+        let left = [stem, full].iter().filter(|path| exists(path)).count();
+        assert_eq!(left, (3 - after) as usize, "{r}");
+        assert_eq!(r["sidecarsLeft"].as_u64(), Some(left as u64), "{r}");
+        assert_eq!(r["trashed"].as_u64(), Some(after.into()), "{r}");
+        assert!(!exists(&original) && !has(&s, id.0));
     }
 }
 
@@ -1403,7 +1430,7 @@ fn a_stop_right_after_a_file_went_lets_its_other_spelling_leave_with_it() {
     std::os::unix::fs::symlink(dir.0.join("photos/real"), dir.0.join("photos/link")).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let mut s = Session::new();
-    s.trash = Arc::new(CancelOnTrash { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, cancel: cancel.clone() });
+    s.trash = Arc::new(CancelOnTrash { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, cancel: cancel.clone(), after: 1 });
     s.media.availability.run_in_background(Arc::new(|| {}));
     let linked = dir.at("link/b.jpg");
     let (one, two) = (add(&mut s, &real), add(&mut s, &linked));
@@ -1636,18 +1663,19 @@ fn a_retargeted_catalog_folder_does_not_redirect_rollback_undo_or_redo() {
 fn erasing_a_file_keeps_it_for_a_link_elsewhere_that_leads_through_it() {
     let dir = Scratch::new("links-through");
     let (keeps, plain, entry) = (dir.file("nas/one/b.jpg", "B"), dir.file("nas/two/b.jpg", "B"), dir.file("nas/three/t/b.jpg", "T"));
-    // a link elsewhere to the very file; an independent file of that name; a link to the same
-    // target as another link of it that does not pass through the entry that is erased
+    // A differently named link reaches the file through an intermediate link. Another link
+    // reaches the same target as the selected symlink through an independent directory entry.
     std::fs::create_dir_all(dir.0.join("photos/other/one")).unwrap();
     std::fs::create_dir_all(dir.0.join("photos/other/three")).unwrap();
-    std::os::unix::fs::symlink(&keeps, dir.at("other/one/b.jpg")).unwrap();
+    std::os::unix::fs::symlink(&keeps, dir.at("other/one/hop.jpg")).unwrap();
+    std::os::unix::fs::symlink("hop.jpg", dir.at("other/one/alias.jpg")).unwrap();
     let independent = dir.file("third/b.jpg", "I");
     std::os::unix::fs::symlink(&entry, dir.at("other/three/b.jpg")).unwrap();
     let through = dir.0.join("photos/nas/three/b.jpg");
     std::os::unix::fs::symlink(&entry, &through).unwrap();
     let mut s = session(&dir);
     let (link, _independent, _to_target) =
-        (add(&mut s, &dir.at("other/one/b.jpg")), add(&mut s, &independent), add(&mut s, &dir.at("other/three/b.jpg")));
+        (add(&mut s, &dir.at("other/one/alias.jpg")), add(&mut s, &independent), add(&mut s, &dir.at("other/three/b.jpg")));
     let (first, second, third) = (add(&mut s, &keeps), add(&mut s, &plain), add(&mut s, &through.to_string_lossy()));
     // the file a link elsewhere leads to stays, and so does the link's photo
     let r = try_erasing(&mut s, &[first]).unwrap();
@@ -1661,6 +1689,50 @@ fn erasing_a_file_keeps_it_for_a_link_elsewhere_that_leads_through_it() {
     let r = try_erasing(&mut s, &[third]).unwrap();
     assert_eq!((r["removed"].as_u64(), r["shared"].as_u64(), r["erased"].as_u64()), (Some(1), Some(0), Some(1)), "{r}");
     assert!(std::fs::symlink_metadata(&through).is_err() && exists(&entry), "the link went, its target did not");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_selected_link_keeps_an_intermediate_entry_until_the_link_has_moved() {
+    for link_first in [false, true] {
+        let dir = Scratch::new(if link_first { "erase-dependency-cleared" } else { "erase-dependency-kept" });
+        let unrelated = dir.file("nas/unrelated.jpg", "U");
+        let original = dir.file("nas/original.jpg", "A");
+        let hop = dir.at("nas/hop.jpg");
+        let link = dir.at("nas/link.jpg");
+        std::os::unix::fs::symlink("original.jpg", &hop).unwrap();
+        std::os::unix::fs::symlink("hop.jpg", &link).unwrap();
+        let mut s = session(&dir);
+        let first = add(&mut s, &unrelated);
+        let target = add(&mut s, &hop);
+        let dependent = add(&mut s, &link);
+        // The unrelated erase builds the index before either of the linked entries goes.
+        let ids = if link_first { [first, dependent, target] } else { [first, target, dependent] };
+        let r = try_erasing(&mut s, &ids).unwrap();
+        assert_eq!(r["erased"], if link_first { 3 } else { 2 }, "{r}");
+        assert_eq!(exists(&hop), !link_first);
+        assert!(exists(&original));
+        assert!(std::fs::symlink_metadata(&link).is_err());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_independent_hardlink_and_its_symlink_survive_erasing_the_other_name() {
+    let dir = Scratch::new("erase-hardlink");
+    let original = dir.file("nas/IMG.jpg", "A");
+    let hardlink = dir.at("nas/img.JPG");
+    let symlink = dir.at("alias.jpg");
+    std::fs::hard_link(&original, &hardlink).unwrap();
+    std::os::unix::fs::symlink(&hardlink, &symlink).unwrap();
+    let mut s = session(&dir);
+    let (original_id, hardlink_id, symlink_id) = (add(&mut s, &original), add(&mut s, &hardlink), add(&mut s, &symlink));
+    let r = try_erasing(&mut s, &[original_id]).unwrap();
+    assert_eq!(r["erased"], 1, "{r}");
+    assert!(!exists(&original) && !has(&s, original_id));
+    assert!(exists(&hardlink) && has(&s, hardlink_id));
+    assert_eq!(std::fs::read_to_string(symlink).unwrap(), "A");
+    assert!(has(&s, symlink_id));
 }
 
 #[cfg(target_os = "linux")]
@@ -1998,6 +2070,39 @@ fn a_fresh_import_cannot_replace_the_record_being_erased() {
     drop(plan);
     s.commit("Import", batch).unwrap();
     assert!(!has(&s, old.0) && has(&s, new.0));
+}
+
+#[test]
+fn a_deferred_confirmation_leaves_a_replacement_even_when_trash_is_now_available() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("deferred-replacement");
+    let changed = dir.file("nas/a.jpg", "original");
+    let unchanged = dir.file("nas/b.jpg", "unchanged");
+    let mut s = session(&dir);
+    let (a, b) = (PhotoId(add(&mut s, &changed)), PhotoId(add(&mut s, &unchanged)));
+    let ids = [a, b];
+    let stop = AtomicBool::new(false);
+    let mut plan = TrashPlan::new(&s, &ids, C).unwrap();
+    let survey = plan.survey(&stop, None);
+    plan.resolve(&s, &survey).unwrap();
+    let mut work = plan.work_real(survey, &HashSet::new(), &stop, None);
+    let originals = work.take_pending();
+    assert_eq!(work.finish(&mut s, C).unwrap()["noTrash"], json!([a.0, b.0]));
+
+    std::fs::rename(&changed, dir.at("old.jpg")).unwrap();
+    std::fs::write(&changed, "replacement with different size").unwrap();
+    let bin = Arc::new(FolderBin { dir: dir.0.join("bin"), available_on_nas: true, ..FolderBin::default() });
+    s.trash = bin.clone();
+    let mut plan = TrashPlan::new(&s, &ids, C).unwrap();
+    let mut survey = plan.survey(&stop, None);
+    survey.use_originals(originals);
+    plan.resolve(&s, &survey).unwrap();
+    let r = plan.work_real(survey, &HashSet::from(ids), &stop, None).finish(&mut s, C).unwrap();
+    assert_eq!(r["failed"][0]["id"], a.0, "{r}");
+    assert_eq!(r["trashed"], 1, "{r}");
+    assert_eq!(*bin.calls.lock().unwrap(), vec![PathBuf::from(&unchanged)]);
+    assert_eq!(std::fs::read_to_string(changed).unwrap(), "replacement with different size");
+    assert!(has(&s, a.0) && !has(&s, b.0) && !exists(&unchanged));
 }
 
 #[test]
