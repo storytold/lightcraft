@@ -456,8 +456,14 @@ fn mcp(args: &[String]) -> Result<(), String> {
             };
             if !files.is_empty() {
                 let paths = expand_paths(&files);
-                let r = h.session.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
-                eprintln!("lightcraft-cli mcp: imported {} photo(s)", r["imported"].as_array().map_or(0, Vec::len));
+                // A folder with no photos yet still serves (photos come later through `import`);
+                // `library.import` refuses an empty list, which would end the server before it starts.
+                if paths.is_empty() {
+                    eprintln!("lightcraft-cli mcp: no photos found in {}; nothing imported", files.join(", "));
+                } else {
+                    let r = h.session.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
+                    eprintln!("lightcraft-cli mcp: imported {} photo(s)", r["imported"].as_array().map_or(0, Vec::len));
+                }
             }
             Box::new(h)
         }
@@ -1067,11 +1073,12 @@ fn snapshot(args: &[String]) -> Result<(), String> {
         }
         eprintln!("lightcraft-cli snapshot: wrote {path} ({}×{})", r["result"]["width"], r["result"]["height"]);
     }
-    // a background export started by the script finishes before we exit (its files would be cut off)
-    if h.app.export.is_some() {
+    // a background export started by the script finishes before we exit (its files would be cut off), and so do
+    // the ones waiting their turn behind it
+    if h.exporting() {
         eprintln!("lightcraft-cli snapshot: waiting for the background export");
         let te = std::time::Instant::now();
-        while h.app.export.is_some() && te.elapsed() < std::time::Duration::from_secs(3600) {
+        while h.exporting() && te.elapsed() < std::time::Duration::from_secs(3600) {
             h.step();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

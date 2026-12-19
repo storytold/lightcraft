@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::i18n::{tr, tr_format};
+use crate::progress::BACKGROUND_REFRESH;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -77,7 +78,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     }
     // look again soon: a young task becomes due, bars move
-    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    ctx.request_repaint_after(BACKGROUND_REFRESH);
     let tasks: Vec<&TaskInfo> = all.iter().filter(|t| t.age_ms >= SHOW_AFTER_MS).collect();
     if tasks.is_empty() {
         return;
@@ -243,7 +244,7 @@ fn more_control(ui: &mut egui::Ui, t: &Tokens, text: &str) -> bool {
 /// known, a segment sweeps across (it stands still with Reduce motion on).
 pub(crate) fn bar(ui: &mut egui::Ui, task: &TaskInfo, width: f32) -> egui::Response {
     let fraction = (task.total > 0).then(|| (task.done as f64 / task.total as f64) as f32);
-    let response = crate::progress::Progress::new(fraction).width(width).dimmed(task.cancelling).show(ui);
+    let response = crate::progress::Progress::new(fraction).width(width).dimmed(task.cancelling).show_with_refresh(ui, BACKGROUND_REFRESH);
     crate::widgets::screen_reader_name(ui.ctx(), response.id, tr(&task.label));
     response
 }

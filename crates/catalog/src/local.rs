@@ -140,6 +140,9 @@ impl Photo {
             && m.extended_description.is_empty()
             && m.keywords.is_empty()
             && m.creator.is_empty()
+            && m.film_stock.is_empty()
+            && m.film_camera.is_empty()
+            && m.film_lens.is_empty()
             && m.copyright.is_empty()
             && m.copyright_status.is_unknown()
             && m.usage_terms.is_empty()
@@ -351,6 +354,7 @@ impl Op {
             | Op::SetContent { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetLensChecked { id, .. }
+            | Op::SetSidecarReadProfile { id, .. }
             | Op::SetAsShotWb { id, .. }
             | Op::SetSourceWb { id, .. } => out(*id),
             Op::AddAlbum { album } => {
