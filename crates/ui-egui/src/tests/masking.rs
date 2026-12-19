@@ -2214,7 +2214,7 @@ fn sky_without_the_model_uses_legacy_detection_without_a_setup_dialog() {
     click(&mut h, "maskNew:sky");
     assert_eq!(h.app.ui.dialog, None);
     assert_eq!(develop(&h).masks[0].components[0].shape, MaskShape::Sky);
-    for (button, op) in [("button:maskPlus:1", "add"), ("button:maskMinus:1", "subtract")] {
+    for (button, op) in [("button:maskAddComp", "add"), ("button:maskSubComp", "subtract")] {
         h.step();
         click(&mut h, button);
         click(&mut h, &format!("maskComp:{op}:sky"));
