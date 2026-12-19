@@ -1784,6 +1784,11 @@ impl Session {
     /// The op that applies what a sidecar says (already read and parsed, e.g. on a worker
     /// thread) to photo `id`: the sidecar wins. No file is read.
     pub fn sidecar_op(&self, id: PhotoId, sc: SidecarData) -> Result<Op> {
+        self.sidecar_change(id, sc).map(|(op, _)| op)
+    }
+
+    /// [`Session::sidecar_op`], and whether the op changes the photo at all.
+    pub(crate) fn sidecar_change(&self, id: PhotoId, sc: SidecarData) -> Result<(Op, bool)> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let sc = sc.resolve_label(&self.catalog);
         let mut q = (**p).clone();
@@ -1806,7 +1811,20 @@ impl Session {
         if merged.develop {
             ops.extend(self.develop_op(id, (*q.develop).clone(), "Read Metadata from File"));
         }
-        Ok(Op::Batch { ops })
+        let changed = develop_changed || (q.rating, q.flag, q.label, &q.meta, &q.captured) != (p.rating, p.flag, p.label, &p.meta, &p.captured);
+        Ok((Op::Batch { ops }, changed))
+    }
+
+    /// The op that reads photo `id`'s XMP again ([`Session::read_sidecar_op_with_warnings`]), or `None` when it has
+    /// none or reading it would change nothing.
+    pub(crate) fn sidecar_change_op(&self, id: PhotoId) -> Result<Option<Op>> {
+        let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
+        let Some(orig) = file_path(p) else { return Ok(None) };
+        let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)).map_err(EngineError::Other)? else { return Ok(None) };
+        let sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
+            .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
+        let (op, changed) = self.sidecar_change(id, sc.with_file_orientation(orig))?;
+        Ok(changed.then_some(op))
     }
 
     /// Auto-write: sidecars for photos changed by `ops` (errors are logged, not returned).

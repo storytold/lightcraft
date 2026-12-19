@@ -303,7 +303,43 @@ pub fn apply(s: &mut Session, items: Vec<Item>, results: Vec<std::result::Result
         }
         accepted.push(item);
     }
+    // the photos whose metadata is read again: those asked for, once each (a copy keeps its own metadata)
+    let mut metadata: Vec<PhotoId> = Vec::new();
+    for id in accepted.iter().flat_map(|item| item.metadata_targets.iter().copied()) {
+        if !metadata.contains(&id) && s.catalog.photo(id).is_some_and(|p| p.copy_of.is_none()) {
+            metadata.push(id);
+        }
+    }
+    let committed = !ops.is_empty();
     let result = if ops.is_empty() { Ok(()) } else { s.commit_with_read_invalidation("Reload Changed Files", Op::Batch { ops }, false) };
     finish_reads(&mut s.reload_tickets, accepted, result)?;
+    read_sidecars(s, &metadata, committed)?;
     Ok(out)
+}
+
+/// Reload's second half: each photo's XMP (its sidecar, or the XMP in its file) read again as Read Metadata from File
+/// reads it, keywords, people, scenes, catalog sets and develop settings included, after the file's own facts (the
+/// sidecar's metadata is read over them). One undo step with the file's, when there was one; a photo without XMP, or
+/// whose sidecar can't be read, keeps what it has.
+fn read_sidecars(s: &mut Session, ids: &[PhotoId], committed: bool) -> Result<()> {
+    let mut ops = Vec::new();
+    for &id in ids {
+        match s.sidecar_change_op(id) {
+            Ok(Some(op)) => ops.push(op),
+            Ok(None) => {}
+            Err(e) => log::warn!("photo.reload: the XMP of photo {} was not read: {e}", id.0),
+        }
+    }
+    if ops.is_empty() {
+        return Ok(());
+    }
+    s.commit_keeping_wb("Reload Changed Files", Op::Batch { ops })?;
+    if committed {
+        // what the file newly gave is written to the sidecar with what was read from it
+        s.merge_undo(2, "Reload Changed Files");
+    } else {
+        // as Read Metadata from File: what was just read is not written back (issue #934)
+        s.skip_auto_write = true;
+    }
+    Ok(())
 }

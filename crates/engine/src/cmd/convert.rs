@@ -863,7 +863,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
                 "Reload from Disk",
                 ["Photo"],
                 None,
-                "{ids?} — re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable), and the reply is {background: true, count} unless `wait: true`; a session without file access rejects file targets → {reloaded, failed?: [{id, path, error}]}",
+                "{ids?} — re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, each photo's XMP (sidecar, or the XMP in its file) is read again as photo.readMetadataFromFile reads it (keywords, title, caption, rating, develop settings; one undo step with the file's), and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable), and the reply is {background: true, count} unless `wait: true`; a session without file access rejects file targets → {reloaded, failed?: [{id, path, error}]}",
                 has_selection,
                 reload
             )
@@ -918,6 +918,75 @@ mod tests {
             assert!(!copy.relative_wb());
             assert_eq!(copy.meta.camera, if selected_copy { "SONY ILCA-99M2" } else { "" });
         }
+    }
+
+    /// Reload from Disk reads the photo's XMP sidecar again too, as Read Metadata from File does: keywords and a title
+    /// another app added to it come in, and the file's own facts still do, in one undo step.
+    #[test]
+    fn reload_reads_the_sidecar_again() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-reload-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("IMG_1.jpg");
+        std::fs::write(&path, b"original").unwrap();
+        let mut s = Session::new();
+        let id = PhotoId(1);
+        let photo = Photo::new(id, Source::File { path: path.to_string_lossy().to_string() }, "IMG_1.jpg", "JPEG", 4, 3, "");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        std::fs::write(
+            dir.join("IMG_1.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:title><rdf:Alt><rdf:li xml:lang="x-default">Harbour</rdf:li></rdf:Alt></dc:title>
+<dc:subject><rdf:Bag><rdf:li>sunset</rdf:li></rdf:Bag></dc:subject>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        let mut info = crate::media::ProbeInfo { format: "JPEG".into(), width: 4, height: 3, ..Default::default() };
+        info.meta.camera = "Test camera".into();
+        let items = crate::cmd::reload::plan(&mut s, &json!({"ids": [1]})).unwrap();
+        crate::cmd::reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.keywords, vec!["sunset".to_string()]);
+        assert_eq!(p.meta.title, "Harbour");
+        assert_eq!(p.meta.camera, "Test camera", "the file's own facts too");
+        s.undo_step().unwrap();
+        let back = &s.catalog.photo(id).unwrap().meta;
+        assert!(back.keywords.is_empty() && back.title.is_empty() && back.camera.is_empty(), "one undo step");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A sidecar that says what the catalog already has adds no undo step to Reload from Disk.
+    #[test]
+    fn reload_with_an_unchanged_sidecar_adds_no_undo_step() {
+        let dir = std::env::temp_dir().join(format!("lightcraft-reload-same-sidecar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("IMG_2.jpg");
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::write(
+            dir.join("IMG_2.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:subject><rdf:Bag><rdf:li>sunset</rdf:li></rdf:Bag></dc:subject>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#,
+        )
+        .unwrap();
+        let mut s = Session::new();
+        let id = PhotoId(1);
+        let photo = Photo::new(id, Source::File { path: path.to_string_lossy().to_string() }, "IMG_2.jpg", "JPEG", 4, 3, "");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let reload = |s: &mut Session| {
+            let info = crate::media::ProbeInfo { format: "JPEG".into(), width: 4, height: 3, ..Default::default() };
+            let items = crate::cmd::reload::plan(s, &json!({"ids": [1]})).unwrap();
+            crate::cmd::reload::apply(s, items, vec![Ok(info)]).unwrap();
+        };
+        reload(&mut s);
+        assert_eq!(s.catalog.photo(id).unwrap().meta.keywords, vec!["sunset".to_string()]);
+        let steps = s.undo.len();
+        reload(&mut s);
+        assert_eq!(s.undo.len(), steps, "nothing changed, so no step to undo");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
