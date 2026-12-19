@@ -217,6 +217,7 @@ impl LightcraftApp {
             window_is_fullscreen: false,
             window_fullscreen_request_outstanding: None,
             fullscreen_preview_entered_window: false,
+            fullscreen_preview_check_host: false,
             window_maximized_before_fullscreen: false,
             window_maximize_restore_deadline: None,
             last_presented_fullscreen: false,

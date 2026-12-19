@@ -523,3 +523,21 @@ fn direct_exit_and_reentry_before_flush_keep_preview_ownership() {
     assert!(!h.app.ui.fullscreen && !h.window_fullscreen);
     assert_eq!(h.window_commands.last(), Some(&ViewportCommand::Fullscreen(false)));
 }
+
+#[test]
+fn direct_preview_reenters_after_external_fullscreen_exit() {
+    let (_lib, mut h) = demo_app("fullscreen-window-direct-host-exit");
+    h.window_fullscreen = true;
+    h.step();
+    h.window_fullscreen = false;
+    h.window_commands.clear();
+
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+    assert!(h.app.ui.fullscreen && h.window_fullscreen);
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(true)]);
+
+    key(&mut h, Key::Escape);
+    assert!(!h.app.ui.fullscreen && !h.window_fullscreen);
+    assert_eq!(h.window_commands.last(), Some(&ViewportCommand::Fullscreen(false)));
+}

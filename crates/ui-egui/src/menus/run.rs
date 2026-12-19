@@ -1002,6 +1002,7 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             let current = app.effective_window_fullscreen();
             app.ui.window_fullscreen = Some(on.unwrap_or(!current));
             app.fullscreen_preview_entered_window = false;
+            app.fullscreen_preview_check_host = false;
             Ok(json!({"windowFullscreen": app.ui.window_fullscreen}))
         }
         "view.infoOverlay" => {
