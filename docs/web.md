@@ -35,7 +35,7 @@ configure a production server the same way (e.g. nginx `gzip_static`/`brotli_sta
 
 ## Bundle size
 
-Measured on the full bundle (every codec and raw decoder is in the module), without `wasm-opt`:
+Earlier profile comparison on the full bundle, without `wasm-opt`:
 
 | `web` profile                                   | `.wasm` bytes | gzip -9 | brotli -11 | slider job* |
 |-------------------------------------------------|--------------:|--------:|-----------:|------------:|
@@ -43,7 +43,7 @@ Measured on the full bundle (every codec and raw decoder is in the module), with
 | fat LTO, 1 CGU, strip, panic=abort, opt 3       |    12 924 849 | 4 779 686 | 3 210 246 | 3.9 ms |
 | same, opt-level "s"                             |    13 056 715 | 4 362 536 | 2 959 126 | 6.1 ms |
 | same, opt-level "z"                             |    12 648 958 | 4 152 661 | 2 860 173 | 9.0 ms |
-| **current:** "s", per-pixel crates at opt 3     |    13 533 126 | 4 583 465 | 3 093 780 | 4.0 ms |
+| **selected:** "s", per-pixel crates at opt 3     |    13 533 126 | 4 583 465 | 3 093 780 | 4.0 ms |
 
 \* median Exposure draft render of the `?bench` loupe in a worker (stage-cached), headless
 Chrome. Size-optimizing the pipeline crates costs 50–130 % render time, so `Cargo.toml` keeps
@@ -60,10 +60,12 @@ warning). On wasm32 `crates/engine/build.rs` embeds BIZ UDPGothic Regular (UI an
 fallback), Noto Sans Thai Regular (~214 KiB) and Noto Sans Hebrew Regular (~65 KiB), for Thai and
 Hebrew file and folder names in every UI language (a Hebrew name's words stay in logical order,
 see [localization-parity](localization-parity.md)), and Noto Sans Georgian Regular for the
-Georgian interface. The web bundle also ships Noto Sans CJK SC Regular as `lightcraft_zh_hans.otf`
-and loads it before the UI starts. Keeping the 16 MB Chinese face separate leaves the module under
-Cloudflare's 25 MiB per-file limit (the older Japanese-only module measured 21.8 MB). Without
-`CRAFT_FONTS_DIR`, the web build still works, but Chinese, Japanese, Thai, Georgian and Hebrew
+Georgian interface. For Korean it embeds NanumGothic Regular (~2 MB). The web bundle includes
+the original copyright and OFL notices beside the embedded fonts’ module. The web bundle also ships Noto Sans CJK SC Regular as `lightcraft_zh_hans.otf`
+and loads it before the UI starts. With the release fonts and no `wasm-opt`, the WebAssembly module
+measured 52.60 MiB on `202683f4b` and 54.75 MiB with Korean support (+2,250,480 bytes).
+Both builds exceed a 25 MiB limit on uncompressed files. Without
+`CRAFT_FONTS_DIR`, the web build still works, but Chinese, Japanese, Korean, Thai, Georgian and Hebrew
 text lack glyphs.
 
 ## Deploying: headers
