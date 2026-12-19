@@ -1312,9 +1312,76 @@ mod tests {
         assert!(super::MODULES.iter().all(|m| !m.src.contains("select(e, lut_hold(")));
     }
 
+    /// Whether expression `h` of function `f` (of `module`) is the clipping-HDR condition, read from the parsed
+    /// function, not its text (a comment or another function can't stand in for it): `hdr && pu(F_LUT_CLIP) != 0u`,
+    /// `hdr` being `peak > 1.0` and `peak` being `pf(F_PEAK)`, each a named `let` of `f`. The parser turns `&&` into a
+    /// local variable that only an `if (hdr)` stores to: the flag's test when it holds, `false` when it doesn't.
+    fn is_clipping_hdr(module: &wgpu::naga::Module, f: &wgpu::naga::Function, h: wgpu::naga::Handle<wgpu::naga::Expression>) -> bool {
+        use wgpu::naga::{BinaryOperator as Op, Block, Expression as E, Expression, Handle, Literal, LocalVariable, Statement};
+        // every store to local `v` in `b`: (the condition of the `if` it is directly in, whether in its accept side,
+        // the value), the condition `None` for a store outside any `if`
+        type Stores = Vec<(Option<Handle<Expression>>, bool, Handle<Expression>)>;
+        fn stores(f: &wgpu::naga::Function, b: &Block, v: Handle<LocalVariable>, at: (Option<Handle<Expression>>, bool), out: &mut Stores) {
+            for st in b.iter() {
+                match st {
+                    Statement::Store { pointer, value } if matches!(f.expressions[*pointer], E::LocalVariable(w) if w == v) => {
+                        out.push((at.0, at.1, *value))
+                    }
+                    Statement::If { condition, accept, reject } => {
+                        stores(f, accept, v, (Some(*condition), true), out);
+                        stores(f, reject, v, (Some(*condition), false), out);
+                    }
+                    Statement::Block(inner) => stores(f, inner, v, (None, false), out),
+                    Statement::Loop { body, continuing, .. } => {
+                        stores(f, body, v, (None, false), out);
+                        stores(f, continuing, v, (None, false), out);
+                    }
+                    Statement::Switch { cases, .. } => cases.iter().for_each(|c| stores(f, &c.body, v, (None, false), out)),
+                    _ => {}
+                }
+            }
+        }
+        fn call_args(b: &Block, result: Handle<Expression>) -> Option<(Handle<wgpu::naga::Function>, &[Handle<Expression>])> {
+            b.iter().find_map(|st| match st {
+                Statement::Call { function, arguments, result: Some(r) } if *r == result => Some((*function, arguments.as_slice())),
+                Statement::If { accept, reject, .. } => call_args(accept, result).or_else(|| call_args(reject, result)),
+                Statement::Block(inner) => call_args(inner, result),
+                Statement::Loop { body, continuing, .. } => call_args(body, result).or_else(|| call_args(continuing, result)),
+                Statement::Switch { cases, .. } => cases.iter().find_map(|c| call_args(&c.body, result)),
+                _ => None,
+            })
+        }
+        let named = |h: Handle<Expression>, name: &str| f.named_expressions.get(&h).is_some_and(|n| n == name);
+        // `h` is a call of the function named `func` with the module constant named `arg` as its one argument
+        let call = |h: Handle<Expression>, func: &str, arg: &str| {
+            let E::CallResult(_) = f.expressions[h] else { return false };
+            call_args(&f.body, h).is_some_and(|(fun, args)| {
+                module.functions[fun].name.as_deref() == Some(func)
+                    && matches!(args, [a] if matches!(f.expressions[*a], E::Constant(c) if module.constants[c].name.as_deref() == Some(arg)))
+            })
+        };
+        let E::Load { pointer } = f.expressions[h] else { return false };
+        let E::LocalVariable(v) = f.expressions[pointer] else { return false };
+        let mut all = Vec::new();
+        stores(f, &f.body, v, (None, false), &mut all);
+        let [(Some(c0), true, test), (Some(c1), false, other)] = all[..] else { return false };
+        let E::Binary { op: Op::Greater, left: peak, right: one } = f.expressions[c0] else { return false };
+        let E::Binary { op: Op::NotEqual, left: flag, right: zero } = f.expressions[test] else { return false };
+        c0 == c1
+            && named(c0, "hdr")
+            && named(peak, "peak")
+            && call(peak, "pf", "F_PEAK")
+            && matches!(f.expressions[one], E::Literal(Literal::F32(v)) if v == 1.0)
+            && call(flag, "pu", "F_LUT_CLIP")
+            && matches!(f.expressions[zero], E::Literal(Literal::U32(0)))
+            && matches!(f.expressions[other], E::Literal(Literal::Bool(false)))
+            && f.local_variables[v].init.is_none()
+    }
+
     /// The calls of `lut_hold` in finish module source `src`, and how many of them can run outside the clipping-HDR
-    /// condition: not inside the accept side of an `if (clips)`, `clips` being the entry point's
-    /// `hdr && pu(F_LUT_CLIP) != 0u` (a call in any other function can't be traced to it, so it counts as outside).
+    /// condition: not inside the accept side of an `if (clips)`, `clips` being an entry point's named expression that
+    /// [`is_clipping_hdr`] (a call in any other function can't be traced to it, and with no such `clips` no branch
+    /// guards a call, so those count as outside).
     fn holds_outside_clipping_hdr(src: &str) -> (usize, usize) {
         use wgpu::naga::{Block, Expression, Function, Handle, Statement};
         fn walk(b: &Block, hold: Handle<Function>, clips: Option<Handle<Expression>>, guarded: bool, n: &mut (usize, usize)) {
@@ -1340,8 +1407,6 @@ mod tests {
                 }
             }
         }
-        assert!(src.contains("let hdr = peak > 1.0;"), "the entry point's `hdr` is the render's");
-        assert!(src.contains("let clips = hdr && pu(F_LUT_CLIP) != 0u;"), "`clips` is the clipping-HDR condition");
         let module = wgpu::naga::front::wgsl::parse_str(src).unwrap();
         let hold = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("lut_hold")).unwrap().0;
         let mut n = (0, 0);
@@ -1349,7 +1414,12 @@ mod tests {
             walk(&f.body, hold, None, false, &mut n);
         }
         for e in &module.entry_points {
-            let clips = e.function.named_expressions.iter().find(|(_, name)| name.as_str() == "clips").map(|(h, _)| *h);
+            let clips = e
+                .function
+                .named_expressions
+                .iter()
+                .find(|(h, name)| name.as_str() == "clips" && is_clipping_hdr(&module, &e.function, **h))
+                .map(|(h, _)| *h);
             walk(&e.function.body, hold, clips, false, &mut n);
         }
         n
@@ -1374,6 +1444,23 @@ mod tests {
         ] {
             assert!(holds_outside_clipping_hdr(&src.replace(guarded, moved)).0 > 0, "a hold {name} is caught");
         }
+        // `clips` must be the clipping-HDR condition in the parsed kernel: its definition surviving only in a comment,
+        // or with `hdr` or the clip flag swapped out, is caught
+        let clips = "let clips = hdr && pu(F_LUT_CLIP) != 0u;";
+        assert!(src.contains(clips), "the definition the check is shown against");
+        for (name, changed) in [
+            ("only in a comment", "let clips = pu(F_LUT) != 0u; // let clips = hdr && pu(F_LUT_CLIP) != 0u;"),
+            ("without HDR", "let clips = true && pu(F_LUT_CLIP) != 0u;"),
+            ("on another flag", "let clips = hdr && pu(F_LUT) != 0u;"),
+            ("on HDR alone", "let clips = hdr && 1u != 0u;"),
+        ] {
+            let mutated = src.replace(clips, changed);
+            assert!(holds_outside_clipping_hdr(&mutated).0 > 0, "`clips` defined {name} is caught");
+        }
+        let hdr = "let hdr = peak > 1.0;";
+        assert!(src.contains(hdr), "the `hdr` the check is shown against");
+        let mutated = src.replace(hdr, "let hdr = peak > 0.0; // let hdr = peak > 1.0;");
+        assert!(holds_outside_clipping_hdr(&mutated).0 > 0, "`hdr` true for SDR is caught");
     }
 
     #[test]
