@@ -134,6 +134,9 @@ pub(super) const MAX_LOCAL_EXPAND_DIRS: usize = 256;
 const MAX_LOCAL_FS_WORKERS: usize = 32;
 // Refreshes cannot take these slots, even if they are encountered first in the tree.
 const LOCAL_FIRST_LISTING_SLOTS: usize = 8;
+// A stalled branch must leave room for another origin. Key this by row, not
+// the expansion timestamp, so closing and reopening a branch shares its limit.
+const LOCAL_FIRST_LISTINGS_PER_ORIGIN: usize = LOCAL_FIRST_LISTING_SLOTS / 2;
 
 /// How many levels below its place a Local folder still gets a row.
 const MAX_ROW_DEPTH: usize = if MAX_DEPTH < 8 { MAX_DEPTH } else { 8 };
@@ -380,7 +383,7 @@ fn flatten(
     if open && depth < MAX_ROW_DEPTH {
         // An inherited open is the only extra read recursive expansion introduces.
         // A manually opened or browsed ancestor keeps the normal filesystem lane.
-        let recursive = !tree_open(ui, open_id, false, None);
+        let recursive = allowed_above.filter(|_| !tree_open(ui, open_id, false, None)).map(Said::origin);
         if let Some(children) = fs_cached_with_lane(ui.ctx(), "subfolders", path, 2.0, list_subfolders, recursive) {
             for (n, p) in children.iter() {
                 flatten(ui, place, n, p, depth + 1, now, reveal, false, rows, meta, inside, admitted);
@@ -741,7 +744,7 @@ pub(crate) fn fs_cached<T: Clone + Send + 'static>(ui: &egui::Ui, kind: &'static
 /// [`fs_cached`] without a `Ui`: the same answers, kept and refreshed the same way, for code that
 /// runs between frames (a command) and must not read the disk itself.
 fn fs_cached_ctx<T: Clone + Send + 'static>(ctx: &egui::Context, kind: &'static str, path: &str, every: f64, f: fn(&str) -> T) -> Option<T> {
-    fs_cached_with_lane(ctx, kind, path, every, f, false)
+    fs_cached_with_lane(ctx, kind, path, every, f, None)
 }
 
 #[derive(Clone, Copy)]
@@ -760,13 +763,18 @@ impl RecursiveLane {
     }
 }
 
+fn first_listing_origin(ctx: &egui::Context, origin: egui::Id) -> Arc<std::sync::atomic::AtomicUsize> {
+    let id = origin.with("local-first-listing-workers");
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::atomic::AtomicUsize>>(id).clone())
+}
+
 fn fs_cached_with_lane<T: Clone + Send + 'static>(
     ctx: &egui::Context,
     kind: &'static str,
     path: &str,
     every: f64,
     f: fn(&str) -> T,
-    recursive: bool,
+    recursive: Option<egui::Id>,
 ) -> Option<T> {
     use std::sync::atomic::Ordering;
     struct Entry<T> {
@@ -786,27 +794,37 @@ fn fs_cached_with_lane<T: Clone + Send + 'static>(
         }
     };
     let lock = |c: &Cell<T>| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).value.clone();
-    let running = {
+    let (running, origin_running) = {
         let mut e = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if e.running || e.at.is_some_and(|at| now >= at && now - at < every) {
             return e.value.clone();
         }
-        let running = if recursive {
+        let (running, origin_running) = if let Some(origin) = recursive {
             let lane = if e.value.is_none() { RecursiveLane::FirstListing } else { RecursiveLane::Refresh };
             let (running, limit) = lane.slot(ctx);
             // Leave a deferred entry due; the next completing worker requests a repaint.
             if running.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then(|| n + 1)).is_err() {
                 return e.value.clone();
             }
-            running
+            let origin_running = if e.value.is_none() {
+                let count = first_listing_origin(ctx, origin);
+                if count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < LOCAL_FIRST_LISTINGS_PER_ORIGIN).then(|| n + 1)).is_err() {
+                    running.fetch_sub(1, Ordering::AcqRel);
+                    return e.value.clone();
+                }
+                Some(count)
+            } else {
+                None
+            };
+            (running, origin_running)
         } else {
             let running = fs_running_counter(ctx);
             running.fetch_add(1, Ordering::AcqRel);
-            running
+            (running, None)
         };
         e.running = true;
         e.at = Some(now);
-        running
+        (running, origin_running)
     };
     {
         // (settled when the work ends however it ends: a listing that panics must not stay running, nor keep
@@ -814,17 +832,21 @@ fn fs_cached_with_lane<T: Clone + Send + 'static>(
         struct Settle<T> {
             cell: Cell<T>,
             count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            origin_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
             repaint: egui::Context,
         }
         impl<T> Drop for Settle<T> {
             fn drop(&mut self) {
                 self.cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).running = false;
                 // after the answer is stored: a frame that sees the count drop also sees the answer
+                if let Some(count) = &self.origin_count {
+                    count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 self.repaint.request_repaint();
             }
         }
-        let (path, settle) = (path.to_string(), Settle { cell: cell.clone(), count: running, repaint: ctx.clone() });
+        let (path, settle) = (path.to_string(), Settle { cell: cell.clone(), count: running, origin_count: origin_running, repaint: ctx.clone() });
         let work = move || {
             let v = f(&path);
             settle.cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).value = Some(v);
@@ -851,25 +873,32 @@ mod tests {
         let (first, first_limit) = super::RecursiveLane::FirstListing.slot(&ctx);
         let (refresh, refresh_limit) = super::RecursiveLane::Refresh.slot(&ctx);
         refresh.store(refresh_limit, Ordering::Release);
+        let stalled = egui::Id::unique("stalled-origin");
+        let healthy = Some(egui::Id::unique("healthy-origin"));
+        let stalled_count = super::first_listing_origin(&ctx, stalled);
+        stalled_count.store(super::LOCAL_FIRST_LISTINGS_PER_ORIGIN, Ordering::Release);
+        first.store(super::LOCAL_FIRST_LISTINGS_PER_ORIGIN, Ordering::Release);
+        assert_eq!(super::fs_cached_with_lane(&ctx, "worker-limit-test", "stalled", 60.0, |_| true, Some(stalled)), None);
+        assert_eq!(first.load(Ordering::Acquire), super::LOCAL_FIRST_LISTINGS_PER_ORIGIN);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         // Even an exhausted refresh lane allows a first listing.
-        while super::fs_cached_with_lane(&ctx, "worker-limit-test", "first", 60.0, |_| true, true).is_none() {
+        while super::fs_cached_with_lane(&ctx, "worker-limit-test", "first", 60.0, |_| true, healthy).is_none() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        while first.load(Ordering::Acquire) != 0 {
+        while first.load(Ordering::Acquire) != super::LOCAL_FIRST_LISTINGS_PER_ORIGIN {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
         first.store(first_limit, Ordering::Release);
-        assert_eq!(super::fs_cached_with_lane(&ctx, "worker-limit-test", "folder", 60.0, |_| true, true), None);
+        assert_eq!(super::fs_cached_with_lane(&ctx, "worker-limit-test", "folder", 60.0, |_| true, healthy), None);
         // Even if both recursive lanes are full, unrelated checks still start.
         while super::fs_cached_ctx(&ctx, "worker-limit-test", "direct", 60.0, |_| true).is_none() {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
         first.store(first_limit - 1, Ordering::Release);
-        while super::fs_cached_with_lane(&ctx, "worker-limit-test", "folder", 60.0, |_| true, true).is_none() {
+        while super::fs_cached_with_lane(&ctx, "worker-limit-test", "folder", 60.0, |_| true, healthy).is_none() {
             assert!(std::time::Instant::now() < deadline, "the skipped read should be immediately eligible to retry");
             std::thread::yield_now();
         }
