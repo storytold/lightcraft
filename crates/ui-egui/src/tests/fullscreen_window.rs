@@ -648,3 +648,35 @@ fn non_windows_reversal_renews_presentation_hold_after_timeout() {
     h.step();
     assert!(h.app.presenting_fullscreen());
 }
+
+#[test]
+fn preview_layout_waits_for_the_final_resize_on_entry_and_exit() {
+    let (_lib, mut h) = demo_app("fullscreen-window-settled-resize");
+    // The desktop path opens a welcome dialog unless this version has already been seen.
+    h.app.ui.seen_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    h.app.headless_host = false; // Drive realistic viewport sizes with the harness clock.
+    h.view.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h.window_maximized = true;
+    h.step();
+
+    let windowed = h.size;
+    let fullscreen = windowed + egui::vec2(100.0, 100.0);
+    for (key, destination, intermediate, was_preview) in
+        [(Key::F, fullscreen, windowed - egui::vec2(100.0, 50.0), false), (Key::Escape, windowed, fullscreen - egui::vec2(50.0, 50.0), true)]
+    {
+        key_down(&mut h, key);
+        assert_eq!(h.window_fullscreen, !was_preview, "{key:?} must reach the app and request the host change");
+        assert!(h.app.window_fullscreen_transitioning());
+        assert_eq!(h.app.presenting_fullscreen(), was_preview);
+        h.size = intermediate;
+        key_up(&mut h, key);
+        assert_eq!(h.app.presenting_fullscreen(), was_preview, "native acknowledgment can precede the final resize");
+        h.size = destination;
+        h.step();
+        assert_eq!(h.app.presenting_fullscreen(), was_preview, "a second resize restarts the settle interval");
+        h.time += 0.05;
+        h.step();
+        assert_eq!(h.app.presenting_fullscreen(), !was_preview);
+        assert!(!h.app.window_fullscreen_transitioning());
+    }
+}

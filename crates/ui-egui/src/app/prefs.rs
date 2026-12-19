@@ -204,20 +204,33 @@ impl LightcraftApp {
         self.window_fullscreen_transition.map_or(self.ui.fullscreen, |t| t.hold_preview)
     }
 
-    /// Clear `window_fullscreen_transition` once the host viewport reports the target state and
-    /// (on a real desktop host) the window resize has landed, or once the bounded fallback
-    /// deadline expires (e.g. under a tiling WM that ignores fullscreen or keeps the same size).
+    /// Wait for the host state and a settled resize before switching layouts. Windows can report
+    /// fullscreen/maximized before its final resize, so the first changed size is not enough.
+    /// The bounded fallback also covers hosts that ignore fullscreen or keep the same size.
     fn sync_window_fullscreen_transition(&mut self, ctx: &egui::Context) {
-        let Some(transition) = self.window_fullscreen_transition else {
+        let now = self.tick_now();
+        let Some(transition) = &mut self.window_fullscreen_transition else {
             return;
         };
         let (host_fs, host_max, size) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized, i.content_rect().size()));
-        let size_ready = self.headless_host || (size - transition.start_size).length_sq() > 1.0;
-        let landed = host_fs == Some(transition.target) && (!transition.expect_maximized || host_max == Some(true)) && size_ready;
-        if landed || self.tick_now() >= transition.deadline {
+        let host_ready = host_fs == Some(transition.target) && (!transition.expect_maximized || host_max == Some(true));
+        let settled = if !host_ready || (!self.headless_host && (size - transition.start_size).length_sq() <= 1.0) {
+            transition.stable_size = None;
+            false
+        } else if self.headless_host {
+            true
+        } else if let Some((previous, since)) = transition.stable_size
+            && previous == size
+        {
+            now - since >= 0.032
+        } else {
+            transition.stable_size = Some((size, now));
+            false
+        };
+        if settled || now >= transition.deadline {
             self.window_fullscreen_transition = None;
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 
@@ -265,6 +278,7 @@ impl LightcraftApp {
             if transition.target != on {
                 transition.target = on;
                 transition.expect_maximized = restored_maximized;
+                transition.stable_size = None;
                 transition.deadline = now + 0.15;
             }
         } else if host_fs == Some(!on) || reverses_request {
@@ -273,11 +287,12 @@ impl LightcraftApp {
                 expect_maximized: restored_maximized,
                 hold_preview: self.last_presented_fullscreen,
                 start_size,
+                stable_size: None,
                 deadline: now + 0.15,
             });
         }
         if self.window_fullscreen_transition.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(32));
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         true
     }

@@ -165,6 +165,8 @@ pub(crate) struct WindowFullscreenTransition {
     pub(crate) expect_maximized: bool,
     pub(crate) hold_preview: bool,
     pub(crate) start_size: egui::Vec2,
+    /// A target viewport size and when it was first seen without further resize.
+    pub(crate) stable_size: Option<(egui::Vec2, f64)>,
     pub(crate) deadline: f64,
 }
 
