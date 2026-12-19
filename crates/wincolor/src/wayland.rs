@@ -32,6 +32,14 @@ impl Luminance {
         let peak = self.peak_nits()?;
         (self.white > 0).then(|| peak as f32 / self.white as f32)
     }
+
+    /// The output's peak in the units of a relative linear surface, where 1.0 is the output's
+    /// white and the protocol's default reference white for that 1.0 is `unit_nits`. The
+    /// output's own nits would claim content brighter than the surface ever carries.
+    #[cfg_attr(not(feature = "vulkan-hdr"), allow(dead_code))]
+    pub(super) fn relative_peak(self, unit_nits: f32) -> Option<f32> {
+        self.headroom().map(|h| (h * unit_nits).max(unit_nits))
+    }
 }
 
 /// The compositor’s preferred color description for this window, on its own display connection.
@@ -263,5 +271,17 @@ mod tests {
             assert_eq!(Luminance { target, ..levels }.peak_nits(), Some(800));
         }
         assert_eq!(Luminance::default().peak_nits(), None);
+    }
+
+    /// KWin compressed the highlights when the metadata of a relative surface named the panel's
+    /// own nits: on the surface's 80-nit scale that is far above the headroom.
+    #[test]
+    fn a_relative_peak_is_the_headroom_on_the_surface_scale() {
+        let levels = Luminance { white: 203, max: 617, target: Some(617) };
+        let peak = levels.relative_peak(80.0).unwrap();
+        assert!((peak / 80.0 - levels.headroom().unwrap()).abs() < 1e-3);
+        let dim = Luminance { white: 300, max: 200, target: None };
+        assert_eq!(dim.relative_peak(80.0), Some(80.0), "never below the surface's white");
+        assert_eq!(Luminance::default().relative_peak(80.0), None);
     }
 }

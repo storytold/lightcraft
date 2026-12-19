@@ -19,6 +19,9 @@ pub(super) struct WindowHdr {
     pub(super) headroom: Option<f32>,
     /// SDR white in scRGB units, or in nits for a PQ surface.
     pub(super) white: f32,
+    /// The driver presents extended linear sRGB as Windows-scRGB (1.0 = 80 nits).
+    #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+    pub(super) windows_scrgb: bool,
     #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
     wayland: Option<lightcraft_wincolor::wayland::OutputQuery>,
 }
@@ -30,6 +33,8 @@ impl Default for WindowHdr {
             last_read: None,
             headroom: None,
             white: 1.0,
+            #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+            windows_scrgb: false,
             #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
             wayland: Default::default(),
         }
@@ -100,9 +105,16 @@ impl WindowHdr {
                 levels.map(|l| l.white as f32),
                 self.wayland
                     .as_ref()
-                    .is_some_and(|query| query.windows_scrgb()),
+                    .is_some_and(|query| query.windows_scrgb())
+                    && driver_uses_windows_scrgb(&_render.adapter.get_info().driver_info),
                 levels != previous,
             )
+        };
+        #[cfg(all(target_os = "linux", feature = "wayland-hdr"))]
+        let changed = {
+            let switched = self.windows_scrgb != windows_scrgb;
+            self.windows_scrgb = windows_scrgb;
+            changed || switched
         };
         self.headroom = headroom;
         self.white = output_white(space, white_nits, windows_scrgb);
@@ -114,6 +126,18 @@ impl WindowHdr {
     pub(super) fn levels(&self) -> Option<lightcraft_wincolor::wayland::Luminance> {
         self.wayland.as_ref().and_then(|query| query.levels())
     }
+}
+
+/// Whether the Vulkan driver presents extended linear sRGB through the compositor's Windows-scRGB
+/// description where that is offered. Mesa does from 27.0; before, and in any driver not known to,
+/// the surface is relative (1.0 is the output's white) whatever the compositor advertises.
+#[cfg(any(test, all(target_os = "linux", feature = "wayland-hdr")))]
+fn driver_uses_windows_scrgb(driver_info: &str) -> bool {
+    driver_info
+        .strip_prefix("Mesa ")
+        .and_then(|v| v.split('.').next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 27)
 }
 
 #[cfg(not(windows))]
@@ -150,6 +174,15 @@ mod tests {
         for missing in [None, Some(0.0), Some(f32::NAN)] {
             assert_eq!(super::output_white(linear, missing, true), 1.0);
             assert_eq!(super::output_white(pq, missing, true), 203.0);
+        }
+    }
+
+    #[test]
+    fn only_drivers_that_use_windows_scrgb_get_absolute_units() {
+        use super::driver_uses_windows_scrgb as uses;
+        assert!(uses("Mesa 27.0.0-devel (git-0123456789)") && uses("Mesa 27.1.2"));
+        for relative in ["Mesa 26.3.2", "Mesa 25.1.0", "595.71.05", "Mesa", ""] {
+            assert!(!uses(relative), "{relative}");
         }
     }
 

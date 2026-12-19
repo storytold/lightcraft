@@ -521,6 +521,7 @@ impl Painter {
                 &surf_config,
                 levels,
                 hdr::PQ_REFERENCE_WHITE,
+                surface_state.hdr.windows_scrgb,
             ))
             .map_err(crate::WgpuError::ConfigureSurface)?;
         }
