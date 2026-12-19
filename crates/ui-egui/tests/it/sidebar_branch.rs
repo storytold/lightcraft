@@ -29,7 +29,7 @@ fn frames(h: &mut Headless) {
 fn execute(h: &mut Headless, command: &str, params: Value) -> Value {
     for _ in 0..200 {
         let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
-        if !r.to_string().contains("still being listed") {
+        if r["ok"] != false || !r["error"].as_str().is_some_and(|e| e.ends_with("` is still being listed in Local; try again in a moment")) {
             return r;
         }
         frames(h);
@@ -795,6 +795,38 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
         }
     }
     assert_eq!(checked, stops.into_iter().collect(), "Tab should reach every named stop");
+
+    // The title keeps focus on a mouse press and is not a stop in this Tab sequence.
+    // Give keyboard focus to its actual list response to exercise finding #21.
+    let title = h.app.widget_hits.iter().find(|(id, _)| id == "sidebarTitle").unwrap().1.id;
+    h.view.ctx.memory_mut(|memory| memory.request_focus(title));
+    frames(&mut h);
+    press_key(&mut h, "Down", &[]);
+    assert!(h.view.ctx.read_response(title).is_some_and(|response| response.has_focus()));
+    press_key(&mut h, "Left", &["cmd"]);
+    assert!(has(&h, "source:libfolder:/2025/01/RAW"), "the title shortcut must leave /2025 expanded");
+    let error = h.app.run("folder.collapseAll", json!({})).unwrap_err();
+    assert!(error.contains("no subfolders"), "{error}");
+}
+
+#[test]
+fn focused_album_folder_refuses_after_its_last_child_is_deleted() {
+    let mut h = start(library(&[("/2025/01/RAW/one.jpg", &[], "2025-01-05T10:00:00")]));
+    let folder = make(&mut h, json!({"name": "Trips", "folder": true}));
+    let album = make(&mut h, json!({"name": "Europe", "parent": folder}));
+    click(&mut h, "source:libfolder:/2025", false);
+    press_key(&mut h, "Right", &["cmd"]);
+    assert!(has(&h, "source:libfolder:/2025/01/RAW"));
+    click(&mut h, &format!("source:folder:{folder}"), false);
+    let result = h.app.run("folder.expandAll", json!({})).unwrap();
+    assert_eq!(result["kind"], "albumFolder", "the album folder holds focus");
+
+    // Delete the child without another draw so the command must revalidate the cached focus.
+    h.app.session.execute("album.delete", &json!({"id": album})).unwrap();
+    let error = h.app.run("folder.collapseAll", json!({})).unwrap_err();
+    assert!(error.contains("no subfolders"), "{error}");
+    frames(&mut h);
+    assert!(has(&h, "source:libfolder:/2025/01/RAW"), "the selected Folders branch stays open");
 }
 
 #[test]
@@ -901,7 +933,7 @@ fn focused_local_leaf_refuses_instead_of_acting_on_selected_folder() {
 #[cfg(unix)]
 #[test]
 fn local_branch_command_keeps_literal_backslashes_distinct_from_nested_folders() {
-    let root = std::env::temp_dir().join(format!("lc-local-backslash-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("still being listed-lc-local-backslash-{}", std::process::id()));
     let literal = root.join(r"a\b");
     let nested = root.join("a").join("b");
     let missing_alias = root.join(r"missing\branch");

@@ -468,7 +468,11 @@ pub(super) fn sidebar_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             // The title is no branch: a folder shortcut refuses instead of acting on the selected folder.
             super::set_focused_folder(ui.ctx(), super::FocusedFolder::Leaf);
         }
-        register(ui, "sidebarTitle", hr);
+        if let Some(response) = &out.response {
+            crate::widgets::register_response("sidebarTitle", hr, response);
+        } else {
+            register(ui, "sidebarTitle", hr);
+        }
         if library.is_some() {
             register(ui, "label:libraryName", hr);
         }
