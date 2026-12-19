@@ -20,32 +20,31 @@ pub fn exposure(t: f32, t_base: f32) -> f32 {
     libm::powf(t_base / t, 1.0 / NEGATIVE_GAMMA)
 }
 
-/// `t_base^(1/γ)`: the factor that turns `t^(−1/γ)` into [`exposure`].
-pub fn base_factor(t_base: f32) -> f32 {
-    let t_base = if t_base.is_finite() { t_base.max(MIN_TRANSMITTANCE) } else { MIN_TRANSMITTANCE };
-    libm::powf(t_base, 1.0 / NEGATIVE_GAMMA)
+/// `(t_black / t)^exponent` for a scan value `v` in its host encoding, where `t` is `v` decoded to
+/// linear light and `t_black` is the linear scan value at which the result is 1: one `powf` per
+/// sample for a linear host, two for an sRGB one above its knee. With `exponent = 1/γ` and
+/// `t_black` the film base this is [`exposure`]; a different exponent per channel normalises
+/// channels of unequal density range ([`crate::Converter`]). The ratio is taken before the power,
+/// so a steep exponent (a narrow measured range) stays representable near the black point.
+/// Results below 1 read as 1 (brighter than the black point); non-finite input reads as the
+/// black point.
+pub fn exposure_encoded(v: f32, enc: Encoding, t_black: f32, exponent: f32) -> f32 {
+    exposure_encoded_raw(v, enc, t_black, exponent).max(1.0)
 }
 
-/// `factor · t^(−exponent)` for a scan value `v` in its host encoding: one `powf` per sample.
-/// With `exponent = 1/γ` and `factor` the base's [`base_factor`] this is [`exposure`]; a
-/// different exponent per channel normalises channels of unequal density range
-/// ([`crate::Converter`]). Results below 1 read as 1 (brighter than the base); non-finite
-/// input reads as the base.
-pub fn exposure_encoded(v: f32, enc: Encoding, factor: f32, exponent: f32) -> f32 {
-    exposure_encoded_raw(v, enc, factor, exponent).max(1.0)
-}
-
-/// [`exposure_encoded`] before its floor at 1: it keeps going below 1 past the base, so that a
-/// table of it interpolates straight through the black point instead of across a corner.
-pub fn exposure_encoded_raw(v: f32, enc: Encoding, factor: f32, exponent: f32) -> f32 {
+/// [`exposure_encoded`] before its floor at 1: it keeps going below 1 past the black point, so
+/// that a table of it interpolates straight through the black point instead of across a corner.
+pub fn exposure_encoded_raw(v: f32, enc: Encoding, t_black: f32, exponent: f32) -> f32 {
     if !v.is_finite() {
         return 1.0;
     }
-    let e = match enc {
-        Encoding::Srgb => factor * color::srgb_decode_pow(v.max(MIN_TRANSMITTANCE_SRGB), -exponent),
-        Encoding::Linear => factor * libm::powf(v.max(MIN_TRANSMITTANCE), -exponent),
+    let t = match enc {
+        Encoding::Srgb => color::srgb_decode(v.max(MIN_TRANSMITTANCE_SRGB)),
+        Encoding::Linear => v.max(MIN_TRANSMITTANCE),
     };
-    if e.is_finite() { e } else { 1.0 }
+    let e = libm::powf(t_black / t, exponent);
+    // Overflow means "denser than anything representable", not black.
+    if e.is_nan() { 1.0 } else { e.min(f32::MAX) }
 }
 
 use crate::color;
@@ -90,16 +89,15 @@ mod tests {
     #[test]
     fn encoded_form_matches_the_linear_one() {
         let base = 0.6;
-        let k = base_factor(base);
         for t in [0.6, 0.3, 0.1, 0.02, 0.001, 0.0] {
             let want = exposure(t, base);
-            let lin = exposure_encoded(t, Encoding::Linear, k, 1.0 / NEGATIVE_GAMMA);
-            let srgb = exposure_encoded(color::srgb_encode(t), Encoding::Srgb, k, 1.0 / NEGATIVE_GAMMA);
+            let lin = exposure_encoded(t, Encoding::Linear, base, 1.0 / NEGATIVE_GAMMA);
+            let srgb = exposure_encoded(color::srgb_encode(t), Encoding::Srgb, base, 1.0 / NEGATIVE_GAMMA);
             assert!((lin - want).abs() / want < 1e-3, "linear {t}: {lin} vs {want}");
             assert!((srgb - want).abs() / want < 2e-3, "srgb {t}: {srgb} vs {want}");
         }
-        assert_eq!(exposure_encoded(0.9, Encoding::Linear, k, 1.0 / NEGATIVE_GAMMA), 1.0, "brighter than the base");
-        assert_eq!(exposure_encoded(f32::NAN, Encoding::Srgb, k, 1.0 / NEGATIVE_GAMMA), 1.0);
+        assert_eq!(exposure_encoded(0.9, Encoding::Linear, base, 1.0 / NEGATIVE_GAMMA), 1.0, "brighter than the base");
+        assert_eq!(exposure_encoded(f32::NAN, Encoding::Srgb, base, 1.0 / NEGATIVE_GAMMA), 1.0);
         assert!(exposure_encoded(0.0, Encoding::Srgb, f32::INFINITY, 1.0 / NEGATIVE_GAMMA).is_finite());
     }
 }

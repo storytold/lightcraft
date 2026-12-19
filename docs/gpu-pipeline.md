@@ -52,6 +52,18 @@ Overrides (read once at launch):
 - else `WGPU_BACKEND` (wgpu's own variable, same names) — before #136 only the window honoured it,
   the compute device always used Vulkan + DX12 (+ Metal).
 - `LIGHTCRAFT_GPU=0`: GPU rendering off for the process (the window is unaffected).
+- `LIGHTCRAFT_GPU=1` (also `on`, `true`, `yes`): GPU rendering on whatever the card. It overrides the
+  older-AMD rule below (the preference still applies in the app).
+- On macOS, an older AMD card (GCN up to Polaris, driven by `AMDRadeonX4000`: Radeon R7/R9 M-series,
+  HD 7000/8000, FirePro D300/D500/D700, Radeon Pro 450–580X, RX 460–590; `backend::is_older_amd`) keeps the
+  GPU off for the process, because GPU rendering has frozen the whole Mac there (issues #5813, #5951). The
+  card `pick_adapter` would choose is looked up once, adapter only, never a device. The CLI and MCP
+  stay on the CPU unless `LIGHTCRAFT_GPU=1`. The desktop app lets its preference decide instead
+  (`gpu::allow_older_amd`): the first start on such a Mac saves *Use the GPU for rendering* unchecked
+  (`olderAmdChecked` in `ui.json`) with a notice, and after that the checkbox rules, live. The AI mask
+  model (SAM 3 on Metal) follows the same switch, except that with `LIGHTCRAFT_GPU=1` set it can use Metal
+  even while the box is unchecked; choose CPU under Settings ▸ Performance ▸ AI masks ▸ Run on to keep it
+  off the GPU.
 - Both `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` also keep AI Denoise, the face models
   and the AI mask model (SAM 3 on Metal) on the CPU.
 - `LIGHTCRAFT_GPU_ADAPTER=<part of a card's name>` (any case, e.g. `4070`, `radeon`, `"rtx 4070 super"`):
@@ -126,12 +138,16 @@ hung inside the Vulkan loader as it opened the driver.
 `~/.config/lightcraft`) just before the compute device is created and its kernels are compiled (and, on the first
 AI denoise, before that network's kernels are) and removes it as soon as that returns, successfully or
 not (issue #250: Apple's Metal compiler, `MTLCompilerService`, aborting on a kernel on an older Intel
-Mac). A kernel the driver refuses without crashing is caught by wgpu error scopes: the log says why
+Mac). The file is flushed to disk when it is written, as a machine reset can follow. It also covers
+GPU renders (#5951): from the start of each render until the first one in the process has finished on the GPU, and
+afterwards only for a render that has run longer than 5 s (a watcher thread writes it then, and
+removes it when that render ends; renders that finish sooner touch no file). A kernel the driver refuses without crashing is caught by wgpu error scopes: the log says why
 (`gpu: rendering on the CPU: …`) and renders stay on the CPU. `LIGHTCRAFT_GPU=0` (or Settings ▸
 uncheck *Use the GPU for rendering*) forces the CPU path from the start. If the marker is still there at the next launch, the process died inside
 the driver: LightCraft starts with GPU rendering off (the preference is saved unchecked), removes the
 marker and says so in a notice. Checking *Use the GPU for rendering* again tries the GPU once more
-(and re-arms the sentinel). Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts), and not in a `--memory` session,
+(and re-arms the sentinel). The marker is per settings folder, so starting a second LightCraft while the
+first is in a marked render can read that marker, report a crash and turn the GPU off. Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts), and not in a `--memory` session,
 which writes nothing: it neither arms the sentinel nor removes a marker it finds (it still starts with GPU
 rendering off when one is there, and the next ordinary launch reports and clears it). Killing the app during
 the ~0.3 s of device creation, or two instances starting at the same moment, can trip it falsely —
@@ -173,13 +189,31 @@ rendering; `set VK_LOADER_DRIVERS_DISABLE=*igvk64*` (Vulkan loader) hides a spec
 from every program started with it. Help ▸ System Info and `app.gpu` show the adapter and backend in
 use (e.g. `Intel(R) UHD Graphics 630 (Dx12)`).
 
-**LightCraft stops during an export or a render; the log says "device lost" (Windows, issue #1337).**
+**LightCraft restarts during an export or a render; the log says "device lost" (Windows DX12 issue #1337; Linux/Vulkan issue #5566).**
 When the graphics driver resets the GPU (the Windows watchdog, a driver hang: DXGI `0x887A0005`, "GPU
-device instance has been suspended"), renders fall back to the CPU, but the window's renderer (egui-wgpu)
-panics on the lost device and LightCraft stops. It says so ("LightCraft stopped unexpectedly", not "could
-not open its window") and records it in `gpu-lost.marker` in the settings folder: the next start turns
-*Use the GPU for rendering* off and says why once. Turn it back on in Settings ▸ Performance after a
-driver update.
+device instance has been suspended"; on Linux/Vulkan a driver reset), the window's renderer (egui-wgpu)
+panics on the lost device. LightCraft treats that panic as a GPU loss when its message says the device
+was lost (`Err` value `Lost`, "device lost"), or, whatever the message ("Failed to create staging
+buffer" on Linux), when renders share the window's device and wgpu has already reported that device
+lost. Any other renderer panic, such as a staging-buffer panic with `LIGHTCRAFT_GPU_WINDOW=0` or before
+wgpu reports the loss, ends in the "LightCraft stopped" dialog. On a loss LightCraft records it in
+`gpu-lost.marker` in the settings folder and restarts once with *Use the GPU for rendering* off, so
+photos render on the CPU, and the restarted window says why. A second loss within 2 minutes of that
+restart, or launch files still waiting for the library chooser, end in the "LightCraft stopped"
+dialog instead, and the next start renders on the CPU; a `--memory` session also stops, but records
+nothing. Turn the GPU back on in Settings ▸ Performance after a driver update.
+
+**The whole Mac freezes or restarts while photos render (macOS, older AMD cards; issues #5813, #5951).**
+On Radeon cards driven by `AMDRadeonX4000` (a MacBook Pro with a Radeon Pro 4xx/5xx or R9 M-series,
+an iMac or Mac Pro with an older Radeon or FirePro) the driver can hang in GPU rendering and take
+WindowServer, and then the Mac, with it. LightCraft starts with GPU rendering off on such a Mac and says
+so. Turn it on in Settings ▸ Performance ▸ *Use the GPU for rendering* at your own risk. If a freeze or
+reset happens while the render marker above is written, it is found at the next launch and the GPU goes off
+again. After the first render of a run has succeeded, a whole-machine freeze within the first 5 s of a later
+render can leave no marker: then uncheck the box yourself. Start with `LIGHTCRAFT_GPU=0` to keep GPU rendering off for certain. If the window itself
+freezes, `LIGHTCRAFT_GPU_BACKEND=glow` draws it with OpenGL instead of Metal. `LIGHTCRAFT_GPU=1`
+overrides the older-AMD rule for that start. A render that came back with pixels the GPU never wrote ("incomplete image") is
+recorded in `gpu-lost.marker` too, so the next launch renders on the CPU.
 
 **Window never appears, "not responding" (Windows, NVIDIA; issue #374).** With *Shader Cache Size*
 set to **Disabled** in NVIDIA Control Panel (Manage 3D settings → Global Settings), NVIDIA's driver
@@ -274,10 +308,18 @@ doesn't) without the error reaching wgpu. wgpu also reports a lost device only t
 device-lost callback, which was not set. So a GPU render now refuses to hand back anything it
 cannot vouch for:
 
-- **Short submissions.** A render submits after every stage and every 16 M kernel invocations
-  (`FLUSH_INVOCATIONS`); the per-pixel stage runs in bands of ~4 MP. Every submission on a slow
-  iGPU stays short enough to be preempted and never trips a watchdog (Windows TDR ~2 s, i915).
+- **Short submissions.** Each stage submits separately. The renderer flushes before another dispatch
+  would cross the 16 M invocation budget (`FLUSH_INVOCATIONS`). Orientation, resizing, crop and warp,
+  white balance and finish run in bands of about 4 MP to keep individual dispatches short on slow GPUs.
   Buffers released by earlier stages are reused by later ones, lowering peak device memory.
+- **Incomplete geometry (#3037).** Each 16×16 resampling group and each contiguous 256-pixel white
+  balance group increments a counter once. Finish compares the device count with the number requested across all
+  bands. A mismatch leaves the output unwritten, so the existing completeness check rejects it before
+  the view can cache it or an export can encode it. Checking finish alone would accept missing input
+  rows as opaque black. This detects missing workgroups. It cannot verify individual writes or
+  identify the driver operation behind the reports. The renderer also checks that the source holds
+  its declared pixel count before sampling. A dispatch exceeding a per-axis device limit falls back
+  for that render alone, even when the image fits in a storage buffer.
 - **Error scopes.** Each render runs inside out-of-memory, validation and internal error scopes
   (thread-local in wgpu): errors fail that render instead of disappearing into the uncaptured
   handler. The device-lost callback and the uncaptured handler (other threads) stop GPU use.
@@ -498,7 +540,10 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   sources and rendered previews, evicted least recently used *across* them; the photo on screen
   stays), a quarter for decodes in flight (`memory::work_gate`: grid thumbnails, neighbour
   prefetch and import probes wait for room, loupe and export loads never wait), an eighth for the
-  GPU buffer pool (reuse by best fit within 25 %; freed after 3 s idle).
+  GPU buffer pool (reuse by best fit within 25 %; freed after 3 s idle). "RAM" honours container
+  and cgroup limits: on Linux it is the smaller of `MemTotal` and the process's cgroup memory limit
+  (`memory.max`, walking the process's cgroup and up to 64 ancestor levels towards the mount point;
+  v1 `memory.limit_in_bytes`), as is merge's 75 %.
 - Decodes free the file's bytes and the raw samples as soon as they are consumed and colour /
   crop / orient in place. macOS keeps freed large blocks resident ("reusable") until the system
   is short of memory, so the resident size climbed with every photo decoded; the apps install

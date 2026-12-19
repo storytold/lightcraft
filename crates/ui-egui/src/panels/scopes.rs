@@ -4,14 +4,21 @@
 //! tabs of a strip over the plot of the one in front. Only that one is measured, so a scope behind a tab costs
 //! nothing, and it keeps its last plot to show at once when it comes forward.
 //!
-//! Every scope measures one small sRGB render of the photo ([`Slot::Scopes`], kept as
-//! [`crate::render::ScopeFrame`]), requested only while a scope is on. Each kind draws itself
+//! Every scope measures one small render of the photo ([`Slot::Scopes`], kept as
+//! [`crate::render::ScopeFrame`]) in the colour space the user chose ([`crate::state::UiState::scope_space`],
+//! sRGB unless set; each scope's settings menu), requested only while a scope is on. A measurement is
+//! only ever drawn against its own space's graticule. Each kind draws itself
 //! in its own module; a further scope joins as a [`Scope`] variant, a module here and
 //! a measurement in `lightcraft_raster::scope`, reading the same frame.
 //!
+//! A plot measures the whole photo, or only an area the user selected ([`area`], shared by both scopes and kept
+//! in photo coordinates). The plot keeps the last measurement while one of a new area is made.
+//!
 //! Hovering the photo marks the colour under the pointer on the scope, and the pixel readout under
 //! the histogram ([`crate::panels::pixel_values`]) writes it out: both read it from the scopes'
-//! frame at the same place in the cropped photo ([`hovered_color`]).
+//! frame at the same place in the cropped photo. The readout goes through [`hovered_color`], the scope's marker
+//! through `marker`, which also applies the selected area (no marker outside it) and reads the colour with
+//! `color_at` itself.
 
 use egui::{Pos2, Rect};
 use lightcraft_catalog::PhotoId;
@@ -20,6 +27,7 @@ use crate::LightcraftApp;
 use crate::render::{ScopeFrame, ScopeMeasurement, Slot};
 use crate::state::{BeforeAfter, Scope};
 
+pub(super) mod area;
 mod vectorscope;
 mod waveform;
 
@@ -123,10 +131,12 @@ pub(crate) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let says = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
     says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, crate::i18n::tr(row_of(front).front_message)));
     crate::widgets::announce_live(&says);
+    announce_space(ui, app.ui.scope_space);
     match front {
         Scope::Vectorscope => vectorscope::show(app, ui, id),
         Scope::Waveform => waveform::show(app, ui, id),
     }
+    area::controls(app, ui, id, row_of(front).command);
 }
 
 /// The tab strip of the scopes that are on, `front` shown. One Tab stop: arrows move the focus along the tabs, a click,
@@ -145,7 +155,7 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let width = ui.available_width();
     let framed = egui::Frame::new()
-        .fill(t.button)
+        .fill(t.field)
         .inner_margin(egui::Margin { left: TABS_INSET, right: TABS_INSET, top: TABS_TOP, bottom: TABS_BOTTOM })
         .show(ui, |ui| {
             ui.set_width(width - f32::from(TABS_INSET) * 2.0);
@@ -180,12 +190,27 @@ fn tabs(app: &mut LightcraftApp, ui: &mut egui::Ui, front: Scope) {
 }
 
 /// Ask for the scopes' render of `id` as the loupe shows it: cropped, soft-proofed and with hidden
-/// grading wheels hidden, a draft while a control is being dragged.
+/// grading wheels hidden, a draft while a control is being dragged, in the scopes' colour space.
 fn request(app: &mut LightcraftApp, id: PhotoId) {
-    let Some(job) = app.session.render_job(id, EDGE, EDGE, false, true) else { return };
+    if let Some(job) = job(app, id) {
+        app.renderer.request(Slot::Scopes, job, PRIORITY);
+    }
+}
+
+/// The job that makes the scopes' frame of `id`.
+fn job(app: &mut LightcraftApp, id: PhotoId) -> Option<lightcraft_engine::media::RenderJob> {
+    let job = app.session.render_job(id, EDGE, EDGE, false, true)?;
     let job = if app.session.interaction.is_some() { job.draft() } else { job };
-    let job = job.with_proof(app.ui.soft_proof.then_some(app.ui.proof)).with_hidden_grading(app.ui.grading_hidden_for(id));
-    app.renderer.request(Slot::Scopes, job, PRIORITY);
+    Some(super::detail::view_edits(app, job.with_proof(app.ui.soft_proof.then_some(app.ui.proof)).with_space(app.ui.scope_space)))
+}
+
+/// The scopes' next render request for `id`, as (colour space, soft proof).
+#[cfg(test)]
+pub(crate) fn requested(
+    app: &mut LightcraftApp,
+    id: PhotoId,
+) -> Option<(lightcraft_engine::pipeline::OutputSpace, Option<lightcraft_engine::pipeline::Proof>)> {
+    job(app, id).map(|j| (j.request.space, j.request.proof))
 }
 
 /// The scopes' frame for `id`, once one has been measured (the last one while the next renders).
@@ -195,7 +220,9 @@ fn frame(app: &LightcraftApp, id: PhotoId) -> Option<&ScopeFrame> {
 
 /// What the scope in front can say about its photo: measured (the last measurement while the next is made, also
 /// one of an older frame of a scope that has just come forward),
-/// still on its way, or not to be had.
+/// still on its way, or not to be had. A measurement in another colour space than the one now chosen is
+/// not one: it is never drawn against this space's graticule, so the scope says it is measuring, or that it
+/// can't be had when the render in this space failed.
 enum State<'a> {
     Measured(&'a ScopeMeasurement),
     Measuring,
@@ -203,17 +230,25 @@ enum State<'a> {
 }
 
 fn state(app: &LightcraftApp, id: PhotoId) -> State<'_> {
-    let measured = app.ui.scopes.front().and_then(|s| app.renderer.scope_measurement(s)).filter(|m| m.photo == id);
-    if let Some(m) = measured {
+    let area = app.ui.scope_region.for_photo(Some(id)).area;
+    // the last measurement of this photo in this space, of whichever area
+    let last = app.ui.scopes.front().and_then(|s| app.renderer.scope_measurement(s)).filter(|m| m.photo == id && m.space == app.ui.scope_space);
+    if let Some(m) = last.filter(|m| m.area == area) {
         return State::Measured(m);
     }
+    // while the area changes (a drag, a field edit) the last measurement stays until the next one arrives
+    let meanwhile = || last.map_or(State::Measuring, |m| State::Measured(m));
+    // the last render of this photo for the scopes failed, and none is on its way
+    let failed = app.renderer.failure_of(Slot::Scopes, id).is_some() && !app.renderer.is_pending(Slot::Scopes);
     match frame(app, id) {
         Some(_) if app.renderer.scope_measure_failed() => State::Unavailable,
-        Some(_) => State::Measuring,
-        None if app.renderer.failure_of(Slot::Scopes, id).is_some() && !app.renderer.is_pending(Slot::Scopes) => State::Unavailable,
+        // a frame of another space is never measured for this one: only the render in this space could be
+        Some(f) if f.space != app.ui.scope_space && failed => State::Unavailable,
+        Some(_) => meanwhile(),
+        None if failed => State::Unavailable,
         // a video has no render to measure
         None if app.session.catalog.photo(id).is_some_and(|p| p.is_video()) => State::Unavailable,
-        None => State::Measuring,
+        None => meanwhile(),
     }
 }
 
@@ -223,10 +258,128 @@ pub(crate) fn measured_now(app: &LightcraftApp, id: PhotoId) -> bool {
     matches!(state(app, id), State::Measured(_))
 }
 
-/// The colour of the photo under the pointer (sRGB), once the scopes' frame of `id` is measured.
-pub(crate) fn hovered_color(app: &LightcraftApp, ctx: &egui::Context, id: PhotoId) -> Option<[u8; 3]> {
+/// A point on the plot, unlike the independent Pixel Values readout, is relative to the selection.
+fn marker(app: &LightcraftApp, ctx: &egui::Context, id: PhotoId, state: &State<'_>) -> Option<([u8; 3], [f32; 2])> {
+    // While an area changes the plot can still be showing the previous measurement.
+    let State::Measured(measured) = state else { return None };
+    let point = hovered_point(app, ctx)?;
+    if let Some(area) = measured.area {
+        // A partially covered edge pixel counts, but the marker stays inside the selection.
+        area.relative(point)?;
+    }
+    let local = match measured.sampled_area {
+        Some(area) => area.relative(point)?,
+        None => point,
+    };
+    let frame = frame(app, id).filter(|frame| frame.space == app.ui.scope_space)?;
+    Some((lightcraft_raster::scope::color_at(&frame.image, point)?, local))
+}
+
+/// The colour of the photo under the pointer, encoded in the colour space of the scopes' frame of `id`
+/// (returned with it), once that frame is rendered.
+pub(crate) fn hovered_color(app: &LightcraftApp, ctx: &egui::Context, id: PhotoId) -> Option<([u8; 3], lightcraft_engine::pipeline::OutputSpace)> {
     let frame = frame(app, id)?;
-    lightcraft_raster::scope::color_at(&frame.image, hovered_point(app, ctx)?)
+    let rgb = lightcraft_raster::scope::color_at(&frame.image, hovered_point(app, ctx)?)?;
+    Some((rgb, frame.space))
+}
+
+/// A space's short name for a scope's header (English; translated where shown): `label` without the
+/// "compatible" of the profile it stands for. "Adobe RGB (1998)" is kept whole: the naming standard lists it as
+/// a compatibility name (`standards/naming.md` in craft-contrib), not the bare "Adobe RGB".
+pub(crate) fn space_short(space: lightcraft_engine::pipeline::OutputSpace) -> &'static str {
+    use lightcraft_engine::pipeline::OutputSpace;
+    match space {
+        OutputSpace::AdobeRgb => "Adobe RGB (1998)",
+        other => other.label(),
+    }
+}
+
+/// What a scope header grows by when its colour space's name takes a line of its own under its other labels
+/// ([`space_wraps`]).
+pub(super) const SPACE_LINE: f32 = 16.0;
+/// The room between a scope header's labels, and before the settings button at its right end.
+const LABEL_GAP: f32 = 6.0;
+
+/// Whether the colour space's name goes on a line of its own under a scope header `width` points wide whose other
+/// labels are `labels` (its name first): when the space isn't sRGB (whose name isn't shown) and the name would
+/// otherwise run under the settings button at the header's right end. It is never cut or shortened.
+pub(super) fn space_wraps(
+    ui: &egui::Ui,
+    t: &crate::theme::Tokens,
+    width: f32,
+    labels: &[String],
+    space: lightcraft_engine::pipeline::OutputSpace,
+) -> bool {
+    if space == lightcraft_engine::pipeline::OutputSpace::Srgb {
+        return false;
+    }
+    let wide = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), t.font(12.5), t.text_dim).size().x;
+    let used: f32 = labels.iter().map(|label| wide(label) + LABEL_GAP).sum();
+    // (12 in from the left; the settings button takes the 30 at the right end, and a gap stays before it)
+    12.0 + used + wide(crate::i18n::tr(space_short(space))) > width - 30.0 - LABEL_GAP
+}
+
+/// Paint a scope header's labels along its first line from `at` (its left end, the line's middle): its name
+/// (`labels[0]`), then what it says of its settings, dimmed; and the colour space's name when it isn't sRGB (said in
+/// words, not only by the plot), after them or, when `wraps` ([`space_wraps`]), on the line under them.
+pub(super) fn paint_header_labels(
+    p: &egui::Painter,
+    at: Pos2,
+    t: &crate::theme::Tokens,
+    labels: &[String],
+    space: lightcraft_engine::pipeline::OutputSpace,
+    wraps: bool,
+) {
+    let mut right = at.x - LABEL_GAP;
+    for (i, label) in labels.iter().enumerate() {
+        let color = if i == 0 { t.text_label } else { t.text_dim };
+        right = p.text(egui::pos2(right + LABEL_GAP, at.y), egui::Align2::LEFT_CENTER, label, t.font(12.5), color).right();
+    }
+    if space != lightcraft_engine::pipeline::OutputSpace::Srgb {
+        let to = if wraps { egui::pos2(at.x, at.y + SPACE_LINE) } else { egui::pos2(right + LABEL_GAP, at.y) };
+        p.text(to, egui::Align2::LEFT_CENTER, crate::i18n::tr(space_short(space)), t.font(12.5), t.text_dim);
+    }
+}
+
+/// The settings menus' "Color Space" group: one radio row per space of [`crate::state::SCOPE_SPACES`], `current`
+/// checked. The one chosen leaves its `space` params in `picked` (for the scope's own command). Each row is the
+/// automation widget `{widget}:{id}` (`vectorscopeSpace:displayP3`).
+pub(super) fn space_rows(
+    ui: &mut egui::Ui,
+    widget: &str,
+    setting: &'static str,
+    current: lightcraft_engine::pipeline::OutputSpace,
+    picked: &mut Option<serde_json::Value>,
+) {
+    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::menu::MenuItem;
+
+    MenuItem::heading(crate::i18n::tr("Color Space").to_owned()).show(ui);
+    // SDK measurement renders these rows too: it may neither publish invisible automation targets nor run a command
+    let live = crate::panels::detail::host::live(ui);
+    for space in crate::state::SCOPE_SPACES {
+        let shown = MenuItem::new(crate::i18n::tr(space.label()).to_owned())
+            .id_salt((setting, space.id()))
+            .radio_mark(current == space)
+            .keep_open(true)
+            .show(ui);
+        if live {
+            crate::widgets::register_response(format!("{widget}:{}", space.id()), shown.response.rect, &shown.response);
+        }
+        if shown.ran {
+            *picked = Some(serde_json::json!({"space": space.id()}));
+        }
+    }
+}
+
+/// A polite live region whose text is the colour space the scopes measure in, so a screen reader says it when
+/// the choice changes (from either scope's menu, or `view.vectorscope` / `view.waveform` `space`) while the
+/// focus stays where it is. Text that stays the same is not read again.
+fn announce_space(ui: &mut egui::Ui, space: lightcraft_engine::pipeline::OutputSpace) {
+    let text = crate::i18n::tr_format!("Scopes measure in {space}", space = crate::i18n::tr(space.label()));
+    let says = ui.allocate_response(egui::Vec2::ZERO, egui::Sense::hover());
+    says.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.clone()));
+    crate::widgets::announce_live(&says);
 }
 
 /// The point of the photo under the pointer, as a fraction of the cropped photo's width and
@@ -266,6 +419,41 @@ fn frame_point(pos: Pos2, img: Rect, canvas: Rect, pane: Rect, mode: BeforeAfter
 mod tests {
     use super::*;
     use egui::pos2;
+
+    #[test]
+    fn a_waveform_marker_stays_on_the_drawn_plot_until_the_new_area_is_measured() {
+        use crate::headless::Headless;
+        use std::time::Duration;
+        let library = crate::tests_fixtures::SyntheticLibrary::with_dimensions("marker-bounds", 1, [512, 384]);
+        let mut h = Headless::new(library.app(), [1400.0, 1000.0], 1.0);
+        let id = h.app.session.visible_cloned()[0];
+        let wait = Duration::from_secs(60);
+        let opened = h.request("ui.set", serde_json::json!({"view":"detail","right":"edit"}), wait);
+        assert_eq!(opened["ok"], true, "{opened}");
+        h.app.run("view.waveform", serde_json::json!({"show":true})).unwrap();
+        assert!(h.step_until(wait, |h| measured_now(&h.app, id)));
+        assert!(h.settle(wait));
+        let width = h.app.renderer.scope_frame.as_ref().unwrap().image.width as f32;
+        let column = (width / 2.0).floor();
+        let point = (column + 2.0) / width;
+        let rect = h.app.image_rect.unwrap();
+        h.events.push(egui::Event::PointerMoved(pos2(rect.left() + rect.width() * point, rect.center().y)));
+        h.step();
+        let x = |h: &Headless| marker(&h.app, &h.view.ctx, id, &state(&h.app, id)).unwrap().1[0];
+        let full = x(&h);
+        assert!((full - point).abs() < 0.001);
+        // The narrow request covers six columns, starting at the left edge of column.
+        let area = [(column + 0.2) / width, 0.0, (column + 5.2) / width, 1.0];
+        h.app.run("view.waveform", serde_json::json!({"show":true,"area":area})).unwrap();
+        assert_eq!(x(&h), full, "a new request cannot move the marker on an old plot");
+        assert!(h.settle(wait));
+        assert!((x(&h) - 2.0 / 6.0).abs() < 0.001, "the marker is relative to the sampled columns");
+        let outside = (column + 0.1) / width;
+        h.events.push(egui::Event::PointerMoved(pos2(rect.left() + rect.width() * outside, rect.center().y)));
+        h.step();
+        assert!(hovered_point(&h.app, &h.view.ctx).is_some());
+        assert!(marker(&h.app, &h.view.ctx, id, &state(&h.app, id)).is_none(), "the edge pixel extends beyond the selected area");
+    }
 
     /// The point under the pointer is its place on the photo, also zoomed in past the canvas; off
     /// the photo, or over the Before side of a Before/After view, there is none.

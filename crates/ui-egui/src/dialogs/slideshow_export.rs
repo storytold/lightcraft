@@ -39,7 +39,7 @@ pub fn start(app: &mut LightcraftApp, id: &str, p: &Value) -> Result<Value, Stri
         let paths = match crate::pick::ask(app, id, p, "path", req, |_| None) {
             Picked::Now(paths) => paths,
             Picked::Later => return Ok(Value::Null),
-            Picked::Unavailable => return Err("no save dialog on this platform; supply path".into()),
+            Picked::Unavailable | Picked::Failed(_) => return Err("no save dialog on this platform; supply path".into()),
         };
         let Some(path) = paths.into_iter().next() else { return Ok(Value::Null) };
         params["path"] = json!(path);
@@ -113,7 +113,7 @@ pub(super) fn slideshow_export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, 
 
 /// How many photos are in view, how many slides they make with the intro and ending screens, and how long it plays.
 fn slideshow_counts(app: &mut LightcraftApp) -> (usize, usize, f64) {
-    let photos = app.session.visible_cloned().len();
+    let photos = app.session.visible().len();
     let slide = app.session.slideshow.slide_duration;
     let (intro, ending) = app.session.slide_titles.durations(slide);
     let titles = usize::from(intro.is_some()) + usize::from(ending.is_some());

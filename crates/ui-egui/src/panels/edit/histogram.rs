@@ -121,7 +121,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     }
     // an owned painter: the clipping buttons below borrow the Ui mutably
     let p = &ui.painter().clone();
-    p.rect_filled(r, 0.0, t.button);
+    p.rect_filled(r, 0.0, t.field);
     let plot = Rect::from_min_max(r.min + vec2(0.0, 6.0), pos2(r.right(), r.bottom() - 26.0 - legend));
     // Lightroom Classic's tonal zones (Blacks / Shadows / Exposure / Highlights / Whites across the
     // plot): a drag over one moves its control (the band and the readout show which and how far), a
@@ -273,7 +273,8 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
     use craft::ui::menu::{Menu, MenuItem};
     use lightcraft_engine::pipeline::OutputSpace;
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 8, bottom: 6 }).show(ui, |ui| {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.section, gap.section)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(RichText::new(crate::i18n::tr("Soft Proofing")).color(t.text).strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -305,6 +306,7 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
                 }
             });
         });
+        ui.add_space(gap.row);
         ui.horizontal(|ui| {
             ui.label(RichText::new(crate::i18n::tr("Profile:")).color(t.text_label));
             let cur = app.ui.proof.space;
@@ -353,6 +355,7 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
             }
         });
         if app.ui.proof_profile.is_some() {
+            ui.add_space(gap.row);
             let mut intent = app.ui.proof_intent;
             let mut paper = app.ui.proof_paper_ink;
             proof_options(ui, &mut intent, &mut paper);
@@ -363,6 +366,7 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
                 let _ = app.run("view.softProof", json!({"paperInk": paper}));
             }
         }
+        ui.add_space(gap.row);
         if proof_button(ui, "button:createProofCopy", "Create Proof Copy", false) {
             let target = app.ui.proof_profile.as_ref().map_or_else(|| app.ui.proof.space.label().to_string(), |(_, n)| n.clone());
             let name = crate::i18n::tr_format!("Proof Copy ({})", target);
@@ -407,6 +411,7 @@ fn proof_options(ui: &mut egui::Ui, intent: &mut lightcraft_engine::proof::Proof
             }
         }
     });
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
     let mut value = *paper;
     let shown = Checkbox::new(Bind::bound(&mut value)).id_salt("proofPaperInk").label(crate::i18n::tr("Simulate Paper & Ink").to_owned()).show(ui);
     proof_register(ui, "button:proofPaperInk", &shown.response);
@@ -422,7 +427,7 @@ fn proof_options(ui: &mut egui::Ui, intent: &mut lightcraft_engine::proof::Proof
 mod soft_proof_wave155_tests;
 
 /// The tile and chevron colours of a clipping button, from the theme's own raised fills: the tile
-/// sits one step above the plot's backdrop (`button`) and the chevron (bright when clipping shows, dim otherwise) stands 3:1 on it in every
+/// sits one step above the plot's backdrop (`field`, the sunken surface) and the chevron (bright when clipping shows, dim otherwise) stands 3:1 on it in every
 /// state and theme.
 fn clip_button_colors(t: &Tokens, active: bool, hovered: bool, clipped: bool) -> (Color32, Color32) {
     let tile = if active || hovered { t.pressed } else { t.hover };
@@ -449,8 +454,8 @@ mod tests {
             }
             // the idle tile is the theme's own raised fill, not a fixed gray, and a quiet one next to the plot's backdrop
             let (idle, _) = clip_button_colors(&t, false, false, false);
-            assert_ne!(idle, t.button, "{kind:?}: the tile vanishes into the histogram's backdrop");
-            assert!(crate::widgets::button::contrast(idle, t.button) < 3.0, "{kind:?}: the tile is a heavy block, not a quiet raised fill");
+            assert_ne!(idle, t.field, "{kind:?}: the tile vanishes into the histogram's backdrop");
+            assert!(crate::widgets::button::contrast(idle, t.field) < 3.0, "{kind:?}: the tile is a heavy block, not a quiet raised fill");
         }
     }
 

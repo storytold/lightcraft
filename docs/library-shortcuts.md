@@ -1,5 +1,9 @@
 # Library ratings, labels and flags
 
+To group photos marked with `P`, choose **View ▸ Sort ▸ Flag** or **Flag** in the bottom Sort menu.
+Descending puts picks first, followed by unflagged photos and rejects. Ascending reverses the order.
+The current selection stays in place. The command is `library.sort` with `{"key":"flag","ascending":false}`.
+
 Select photos in Photo Grid or Square Grid, then use:
 
 | Key | Action |
@@ -66,9 +70,11 @@ in the grids, and `\` given to another command runs that command.
 | `O` | In the Map view: show / hide the saved locations list (elsewhere it stays the mask overlay) |
 | `=` / `-` | In the Map view: zoom the map in / out (elsewhere the grid's thumbnail size) |
 | ⌘= / ⌘- / ⌘0 (Ctrl) | In the Map view: zoom the map in / out, fit it to the photos (elsewhere the photo's zoom) |
+| ⌘1 … ⌘6 (Ctrl) | In the Map view: the Map Style list's styles (elsewhere the edit sections) |
+| ⌘⇧K (Ctrl+Shift+K) | In the Map view: show / hide the map legend (elsewhere Edit Keywords) |
 
 In the Map view these keys follow the same rule as `\` in the grids: they act on the map only while their default
-commands (Show Original, Add Keywords, Remove, Mask Overlay, the thumbnail size and zoom) keep those keys, and a key
+commands (Show Original, Add Keywords, Remove, Mask Overlay, the thumbnail size and zoom, the edit sections, Edit Keywords) keep those keys, and a key
 given to another command runs that command. Window ▸ Map lists them.
 
 Flag cycling and raise/lower use each photo's own flag, so a mixed selection steps together without being made uniform. Adobe's shortcut list names the backtick "Cycle flag settings" but does not state the order; unflagged → pick → reject is LightCraft's choice. The key is the logical grave key, so it follows the keyboard layout (on layouts where it is a dead accent key, assign another key in Help → Keyboard Shortcuts to `photo.cycleFlag`).
@@ -82,9 +88,13 @@ when you gave the same key to a command in Help → Keyboard Shortcuts, where th
 Fixed keys.
 
 Grid actions apply to all selected photos and support Undo / Redo. In Compare and Survey, culling
-actions apply to the active photo. Auto Advance moves forward after an action; holding Shift with
+actions apply to the active photo; the rating, flag and colour label rows of a selected photo's
+right-click menu there (or its filmstrip thumbnail's) make that photo the active one and act on it
+alone; opening and closing the menu changes nothing. Auto Advance moves forward
+after an action, from the keys and from those menu rows alike; holding Shift with
 Auto Advance on still advances only once. The last photo stays selected. Text fields keep their
-keyboard input, and `X` in the Crop panel swaps the crop aspect.
+keyboard input. With the Crop panel open (in Detail) `P` and `U` still pick and unflag, and Auto Advance
+moves on after them; there `X` swaps the crop aspect instead of rejecting.
 Shifted number keys also use the physical number key when the keyboard reports punctuation
 (for example, `Shift+1` as `!`). Letter shortcuts continue to follow the keyboard layout.
 
