@@ -1696,6 +1696,78 @@ fn editing_a_planned_photo_after_a_face_scan_restarts_the_plan_in_the_grid() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_plan_resumed_after_a_face_scan_gives_way_then_restarts_in_the_grid() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for edited in [false, true] {
+        let (mut s, root, ids) = library("prep-faces-explicit", 4);
+        start_planning(&mut s, &ids, mode);
+        let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+        s.prep_tick(mode, None, false);
+        drop(scan);
+        s.prep_tick(mode, None, false);
+        assert!(s.prep_planning(), "preparation resumed in the grid");
+
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids[2..]), "edge": 256})).unwrap();
+        let explicit = s.preview_build.clone().expect("the explicit subset build started");
+        assert!(gate.0.wait_entered(1), "the explicit build has reached its first photo");
+        if edited {
+            let first = s.visible_cloned()[0];
+            s.selection = crate::Selection::single(first);
+            s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+        }
+        let planned = s.prep.planned;
+        for _ in 0..3 {
+            s.prep_tick(mode, None, false);
+            assert!(!s.prep_planning() && same_build(&s, &explicit), "the explicit build has priority");
+        }
+        assert_eq!(s.prep.planned, planned, "preparation waits while the explicit build runs");
+        if !edited {
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+            assert!(explicit.cancel.load(Ordering::Relaxed), "the cancel command targets the running build");
+        }
+        drop(gate);
+        assert!(wait_finished(&explicit));
+
+        for _ in &ids {
+            s.prep_tick(mode, None, false);
+            if !same_build(&s, &explicit) {
+                break;
+            }
+        }
+        let b = s.preview_build.clone().filter(|b| b.background).expect("preparation restarted in the grid");
+        assert!(wait_finished(&b));
+        assert!(all_built(&mut s, &ids), "the whole view has current previews");
+        drop(s);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn cancelling_previews_during_a_face_scan_declines_the_deferred_view() {
+    let (mut s, root, ids) = library("prep-faces-cancel", 4);
+    let mode = crate::prep::Mode::Library;
+    start_planning(&mut s, &ids, mode);
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    assert!(s.preview_build.is_none() && prep_rows(&s).is_empty(), "there is no running build or plan row");
+    let planned = s.prep.planned;
+
+    s.execute("library.cancelPreviews", &json!({})).unwrap();
+    drop(scan);
+    s.prep_tick(mode, None, false);
+    step_through(&mut s, &ids, mode);
+    assert_eq!(s.prep.planned, planned, "the declined view is not planned again in the grid or loupe");
+    assert!(s.preview_build.is_none() && prep_rows(&s).is_empty());
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 fn wait_for_scan_hold(b: &crate::cmd::previews::PreviewBuild) {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     b.scan_ack.set(tx).expect("the acknowledgement is requested once per build");

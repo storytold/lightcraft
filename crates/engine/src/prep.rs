@@ -223,8 +223,8 @@ pub struct PrepState {
     declined_for: Option<u64>,
     /// A build that couldn't start: the view (its signature) and when it may try again.
     pub retry_at: Option<(u64, web_time::Instant)>,
-    /// Preparation deferred by the face scan. Resume with the view then shown, even from the grid.
-    deferred_for_scan: bool,
+    /// Preparation deferred by a face scan, eligible to continue from the grid.
+    deferred_for_scan: Option<ScanDeferred>,
     /// Tests: the next starts to fail, as a build thread that can't be spawned does.
     #[cfg(test)]
     pub(crate) fail_starts: usize,
@@ -266,6 +266,13 @@ pub struct PrepState {
     index_wait: bool,
 }
 
+enum ScanDeferred {
+    /// Waiting for the scan. Cancel declines the deferred view, but resumption uses the view then shown.
+    Waiting(u64),
+    /// Planning has resumed for this view, which may still need replanning after an edit or explicit build.
+    Resumed(u64),
+}
+
 /// A background build whose photos are being planned ([`crate::cmd::previews::BuildPlan`]): the
 /// view it is for (its signature), the plan, and what the jobs planned so far were made against: the
 /// library's preview cache (as it was: its `generation`) and the catalog at `revision` (as of the last tick that found
@@ -273,8 +280,6 @@ pub struct PrepState {
 /// A plan that no longer matches them ([`Session::plan_outdated`]) is planned again.
 struct Planning {
     sig: u64,
-    /// A scan interrupted preparation. This view can restart an outdated plan in the grid.
-    resumed_after_scan: bool,
     plan: crate::cmd::previews::BuildPlan,
     cache: Arc<lightcraft_preview::PreviewCache>,
     generation: u64,
@@ -617,7 +622,7 @@ impl Session {
         self.follow_library();
         // the ✕ of the row the plan holds: its photos are not planned any further, nor that view again
         if self.prep.plan.as_ref().is_some_and(|p| p.plan.cancelled()) {
-            self.decline_plan();
+            self.cancel_prep_plan();
         }
         self.prep.index_wait = false;
         let settings = self.prep.settings();
@@ -691,33 +696,34 @@ impl Session {
         }
         if !wanted {
             self.drop_plan();
-            self.prep.deferred_for_scan = false;
+            self.prep.deferred_for_scan = None;
             return;
         }
         // a view whose build failed to start (its plan may have ended in the grid) is tried again where it is, once its
         // wait is over (CodeRabbit on #3936); which view that is gets checked below
         let retry_due = self.prep.retry_at.is_some_and(|(_, at)| web_time::Instant::now() >= at);
-        if at.is_none() && self.prep.plan.is_none() && !self.prep.deferred_for_scan && !retry_due {
+        if at.is_none() && self.prep.plan.is_none() && self.prep.deferred_for_scan.is_none() && !retry_due {
             self.prep.advancing = false;
             return;
         }
         let scanning = self.face_scan_running();
-        if scanning && self.prep.plan.is_some() {
+        if scanning && let Some(p) = &self.prep.plan {
             // Remember the interruption even if the view or the jobs changed in the same frame.
+            self.prep.deferred_for_scan = Some(ScanDeferred::Waiting(p.sig));
             self.drop_plan();
-            self.prep.deferred_for_scan = true;
         }
-        if scanning && (at.is_none() || self.prep.deferred_for_scan) {
+        if scanning && (at.is_none() || self.prep.deferred_for_scan.is_some()) {
             return;
         }
         let (sig, ids) = self.view_signature(want.scope);
-        let mut restart_after_scan = false;
+        if matches!(self.prep.deferred_for_scan, Some(ScanDeferred::Resumed(view)) if view != sig) {
+            self.prep.deferred_for_scan = None;
+        }
         if let Some(p) = &self.prep.plan
             && (p.sig != sig || self.plan_outdated(p))
         {
             // the view changed while its photos were being planned (or the library, its preview cache or what a
             // photo is rendered from did): the plan is of another view, or its jobs are out of date
-            restart_after_scan = p.sig == sig && p.resumed_after_scan;
             self.drop_plan();
         }
         // (a plan that is still current is current as of this catalog: the next tick looks only at what changes from
@@ -752,20 +758,20 @@ impl Session {
             return;
         }
         // In the grid, start only work deferred by the scan or a retry for this view.
-        let resumed_after_scan = self.prep.deferred_for_scan || restart_after_scan;
-        if at.is_none() && !resumed_after_scan && self.prep.retry_at.is_none_or(|(view, _)| view != sig) {
+        let scan_deferred = self.prep.deferred_for_scan.is_some();
+        if at.is_none() && !scan_deferred && self.prep.retry_at.is_none_or(|(view, _)| view != sig) {
             self.prep.advancing = false;
             return;
         }
         if busy
-            || (at.is_some() && !resumed_after_scan && self.prep.steps < STEPS_BEFORE_BUILD)
+            || (at.is_some() && !scan_deferred && self.prep.steps < STEPS_BEFORE_BUILD)
             || self.prep.retry_at.is_some_and(|(view, at)| view == sig && web_time::Instant::now() < at)
             || self.library.as_ref().is_none_or(|l| !l.on_disk)
         {
             return;
         }
         if self.prep.started_for == Some(sig) || self.prep.declined_for == Some(sig) {
-            self.prep.deferred_for_scan = false;
+            self.prep.deferred_for_scan = None;
             return;
         }
         // the library's denoised pictures not indexed yet (it was just opened): every key would be
@@ -777,10 +783,10 @@ impl Session {
             return;
         }
         if scanning {
-            self.prep.deferred_for_scan = true;
+            self.prep.deferred_for_scan = Some(ScanDeferred::Waiting(sig));
             return;
         }
-        self.prep.deferred_for_scan = false;
+        self.prep.deferred_for_scan = None;
         self.prep.started_for = Some(sig);
         if ids.is_empty() {
             return;
@@ -819,7 +825,8 @@ impl Session {
         let plan = crate::cmd::previews::BuildPlan::new(self, ids, want.scope == Scope::Marked, Some(standard), sig);
         let (cache, revision) = (self.media.rendered.clone(), self.catalog.revision);
         let generation = cache.generation();
-        self.prep.plan = Some(Planning { sig, resumed_after_scan, plan, cache, generation, revision, standard });
+        self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, standard });
+        self.prep.deferred_for_scan = scan_deferred.then_some(ScanDeferred::Resumed(sig));
         self.advance_plan(at, backward);
     }
 
@@ -881,11 +888,12 @@ impl Session {
         self.drop_plan();
         let p = &mut self.prep;
         (p.started_for, p.declined_for, p.retry_at, p.checked_for) = (None, None, None, None);
-        p.deferred_for_scan = false;
+        p.deferred_for_scan = None;
         (p.steps_in, p.last_at, p.steps) = (None, None, 0);
     }
 
     /// Give up the plan under way; its view is prepared afresh when it is next due.
+    /// A scan-deferred view keeps its eligibility to resume in the grid.
     fn drop_plan(&mut self) {
         if self.prep.plan.take().is_some() {
             self.prep.started_for = None;
@@ -893,19 +901,13 @@ impl Session {
         self.prep.advancing = false;
     }
 
-    /// `library.cancelPreviews` while the photos of a build are being planned (nothing runs yet to cancel): the plan
-    /// is ended like its row's ✕ ends it ([`Self::decline_plan`]). A build that is running is the one cancelled instead.
+    /// Drop the active or deferred plan and decline its view, as if stopped from its row.
     pub(crate) fn cancel_prep_plan(&mut self) {
-        if self.preview_build.as_ref().is_some_and(|b| b.running()) {
-            return;
-        }
-        self.decline_plan();
-    }
-
-    /// The plan under way is dropped, and its view not prepared again, as if its build had been stopped from its row.
-    fn decline_plan(&mut self) {
-        if let Some(p) = &self.prep.plan {
-            self.prep.declined_for = Some(p.sig);
+        let deferred = self.prep.deferred_for_scan.take().map(|deferred| match deferred {
+            ScanDeferred::Waiting(sig) | ScanDeferred::Resumed(sig) => sig,
+        });
+        if let Some(sig) = self.prep.plan.as_ref().map(|p| p.sig).or(deferred) {
+            self.prep.declined_for = Some(sig);
         }
         self.drop_plan();
     }
@@ -927,6 +929,9 @@ impl Session {
         let slice = crate::cmd::previews::PLAN_SLICE;
         let done = crate::guard::catch("preparing photos", || planning.plan.advance(self, slice));
         self.prep.advancing = matches!(done, Ok(false));
+        if !self.prep.advancing {
+            self.prep.deferred_for_scan = None;
+        }
         // (what the build records if it ends cleanly: worked out once every photo is planned)
         let mut marker = None;
         let started = match done {

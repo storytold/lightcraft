@@ -1381,11 +1381,12 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!("library.cancelPreviews", "Cancel Preview Build", [], None, "{}", always, |s, _| {
-            if let Some(b) = &s.preview_build {
+            // Choose one target before signalling the worker, which can finish immediately.
+            if let Some(b) = s.preview_build.as_ref().filter(|b| b.running()) {
                 b.cancel.store(true, Ordering::Relaxed);
+            } else {
+                s.cancel_prep_plan();
             }
-            // (photos still being planned for a background build have no build to stop: that plan ends)
-            s.cancel_prep_plan();
             Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
         }),
     ]
