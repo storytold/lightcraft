@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-### Adding a curve point doesn't move the curve
+### Adding a curve point no longer bends the curve toward the pointer
 - Clicking the Tone Curve graph to add a point now puts it on the curve at the clicked spot's input value, as in
-  Lightroom Classic, so the photo doesn't change until you drag the point (LightCraft Classic issue #340). The point
+  Lightroom Classic, so a click no longer bends the curve toward the pointer (LightCraft Classic issue #340). The point
   used to land at the pointer's height, so a click a pixel off the line already bent the curve.
 
 ### Automatic sources for spots near a photo's edge
