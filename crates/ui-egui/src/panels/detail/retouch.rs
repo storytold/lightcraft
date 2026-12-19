@@ -7,7 +7,8 @@ use lightcraft_develop::SpotMode;
 // ------------------------------------------------------------------------ remove
 
 /// What of each Remove spot can be grabbed, as last drawn: `(spot, is source, screen points of
-/// its stroke, radius)`, the selected spot and the photo's long edge on screen (for [`grab_radius`]).
+/// its stroke, radius)`, the selected spot and the screen points per unit of the uncropped photo's
+/// long edge ([`CanvasMap::per_long`], for [`grab_radius`]).
 /// `brush_wheel` finds the spot under the pointer in it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct SpotBodies {
@@ -16,7 +17,7 @@ pub(super) struct SpotBodies {
     pub(super) long: f64,
 }
 
-/// How far from its stroke a spot is drawn (its outline) and can be grabbed, on a photo whose long edge is `long` on screen.
+/// How far from its stroke a spot is drawn (its outline) and can be grabbed, with `long` screen points per unit of the uncropped photo's long edge ([`CanvasMap::per_long`]).
 pub(super) fn grab_radius(s: &lightcraft_develop::Spot, long: f64) -> f32 {
     feather_band(s.mode == SpotMode::Fill, (s.size * long) as f32, s.feather as f32).1 + OUTLINE_GAP
 }
