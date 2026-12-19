@@ -536,7 +536,7 @@ fn from_library(
                 app.toast(ui.ctx(), crate::i18n::tr_format!("{field} set to {value}", field = field, value = v));
             }
             // (an edit that is applied but not saved comes back as an error too: say so)
-            Err(e) => app.toast(ui.ctx(), e),
+            Err(e) => app.toast_error(ui.ctx(), e),
         }
     }
     ui.add_space(6.0);
