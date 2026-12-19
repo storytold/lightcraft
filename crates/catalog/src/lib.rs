@@ -1841,6 +1841,8 @@ mod tests_looping_albums;
 #[cfg(test)]
 mod tests_opened_folder;
 #[cfg(test)]
+mod tests_policy;
+#[cfg(test)]
 mod tests_repair;
 #[cfg(test)]
 mod tests_rule_order;

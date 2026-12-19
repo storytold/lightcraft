@@ -45,6 +45,8 @@ impl OnDeleted {
 /// What an import does besides adding the photos.
 #[derive(Clone, Debug, Default)]
 pub struct ImportOptions {
+    /// Present only on a Copy handed out by a watched-folder scan.
+    pub watch: Option<super::WatchBatch>,
     /// A file that is in Recently Deleted: restore (default), skip, or import afresh.
     pub on_deleted: OnDeleted,
     pub mode: ImportMode,
@@ -59,6 +61,10 @@ pub struct ImportOptions {
     pub destination: Option<String>,
     /// Copy: the folders inside the destination.
     pub organize: Organize,
+    /// Where to file a copy with no capture date in the file or its sidecar.
+    pub missing_date: MissingDate,
+    /// Text supplied for this import's `{event}` tag in the folder and file-name templates.
+    pub event: String,
     /// Copy: a file-name template for the copies ([`crate::rename::expand`] tokens: `{name}`,
     /// `{seq:N}`, `{date:%Y%m%d}`, `{camera}`…), numbered from `rename_start`.
     pub rename: Option<String>,
@@ -88,8 +94,19 @@ pub struct ImportOptions {
     pub recipe: Vec<(String, f64)>,
 }
 
-/// How copies are filed in the destination. The date is the capture time, else the time of the
-/// import.
+/// A separate folder can keep undated files out of the dated folders, without changing
+/// their catalog dates or how they are renamed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MissingDate {
+    /// Use the modification date, then the import date (the original behaviour).
+    #[default]
+    File,
+    Unknown,
+    Zero,
+}
+
+/// How copies are filed in the destination.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Organize {
     /// `YYYY/YYYY-MM-DD/` by capture date.
@@ -97,6 +114,8 @@ pub enum Organize {
     ByDay,
     /// `YYYY/YYYY-MM/`.
     ByMonth,
+    /// A single `YYYY-MM/` folder, without a separate parent for the year.
+    YearMonth,
     /// All in the destination itself.
     Flat,
     /// A folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → `2026/20260114/`: the template's own
@@ -106,11 +125,12 @@ pub enum Organize {
 }
 
 impl Organize {
-    /// `date` | `month` | `flat`, or a folder template (anything with a `{`, `/` or `\`).
+    /// `date` | `month` | `yearMonth` | `flat`, or a folder template (anything with a `{`, `/` or `\`).
     pub fn parse(s: &str) -> Option<Organize> {
         match s {
             "date" | "day" | "byDay" => Some(Organize::ByDay),
             "month" | "byMonth" => Some(Organize::ByMonth),
+            "yearMonth" => Some(Organize::YearMonth),
             "flat" | "none" | "intoOneFolder" => Some(Organize::Flat),
             t if t.contains(['{', '/', '\\']) => Some(Organize::Template(t.trim().to_string())),
             _ => None,
@@ -119,14 +139,33 @@ impl Organize {
 
     /// The folders (inside the destination) a copy of `p` goes to.
     pub fn folders(&self, p: &Photo) -> Vec<String> {
+        self.folders_with_event(p, "")
+    }
+
+    /// The folders for this import, with its event name available to a custom template.
+    pub fn folders_with_event(&self, p: &Photo, event: &str) -> Vec<String> {
+        self.import_folders(p, event, true, MissingDate::File)
+    }
+
+    /// Resolve a review example and a real transfer identically. Capture metadata is
+    /// distinct from the file date that may already have filled in `p.captured`.
+    pub fn import_folders(&self, p: &Photo, event: &str, has_capture: bool, missing: MissingDate) -> Vec<String> {
+        if !has_capture && *self != Organize::Flat {
+            match missing {
+                MissingDate::File => {}
+                MissingDate::Unknown => return vec!["Unknown Date".into()],
+                MissingDate::Zero => return vec!["0000-00".into()],
+            }
+        }
         let date = p.date();
         let day = date.get(..10).filter(|d| d.len() == 10).unwrap_or("undated");
         let year = day.get(..4).unwrap_or("undated");
         match self {
             Organize::ByDay => vec![year.into(), day.into()],
             Organize::ByMonth => vec![year.into(), day.get(..7).unwrap_or("undated").into()],
+            Organize::YearMonth => vec![day.get(..7).unwrap_or("undated").into()],
             Organize::Flat => Vec::new(),
-            Organize::Template(t) => crate::rename::expand_folder(t, p, 1),
+            Organize::Template(t) => super::naming::folders(t, p, event),
         }
     }
 }
@@ -143,6 +182,10 @@ pub struct ImportCandidate {
     pub height: u32,
     pub file_size: u64,
     pub captured: Option<String>,
+    /// The displayed date came from the file's modification time. A review
+    /// must keep this distinction even when a later scan replaces its probes.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub date_from_file: bool,
     /// `"path"` (already in the library), `"content"` (same bytes in the library or earlier in this
     /// list): skipped by the import.
     pub duplicate: Option<String>,
