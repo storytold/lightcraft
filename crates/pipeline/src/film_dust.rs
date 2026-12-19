@@ -1130,14 +1130,16 @@ pub struct Piece {
 /// (a spot costs its box times its points). Radii are the defect's plus a margin so that it lies
 /// inside the part of the spot that replaces fully (feather 30: 0.76 of the radius), held to
 /// `min_r..=max_r`.
-fn footprint(f: &Finding, min_r: f32, max_r: f32) -> Vec<Piece> {
+pub fn footprint(f: &Finding, min_r: f32, max_r: f32) -> Vec<Piece> {
     let r = ((f.radius + 1.5) / 0.76).clamp(min_r.max(0.5), max_r.max(min_r).max(0.5));
     let mut mine: Vec<Piece> = Vec::new();
     if f.kind == Kind::Speck || f.points.len() < 2 {
         mine.push(Piece { points: vec![f.points[0]], radius: r, offset: None });
     } else {
-        let dense = resample(&f.points, (r / 3.0).max(1.0));
-        let per = ((16.0 * r) / (r / 3.0).max(1.0)).ceil() as usize;
+        let step = (r / 3.0).max(1.0);
+        let dense = resample(&f.points, step);
+        // rounded down (past float error): a chunk and its shared end point span `per` steps
+        let per = (16.0 * r / step + 1e-3).floor() as usize;
         for chunk in dense.chunks(per.max(2)) {
             // neighbors share an end point so the strokes meet
             mine.push(Piece { points: chunk.to_vec(), radius: r, offset: None });
@@ -1264,13 +1266,15 @@ fn choose_offset(
     for k in [2.4f32, 3.2, 4.2, 6.0] {
         for d in &dirs {
             let o = (d.0 * k * r, d.1 * k * r);
+            // every dab of the source, not only the sampled ones, stays on the scan and off the defects
+            let fits = |q: &(f32, f32)| {
+                let m = (q.0 + o.0, q.1 + o.1);
+                m.0 >= r + 2.0 && m.1 >= r + 2.0 && m.0 <= w - r - 2.0 && m.1 <= h - r - 2.0 && clear(m)
+            };
+            if !p.points.iter().all(fits) {
+                continue;
+            }
             let moved: Vec<(f32, f32)> = sample.iter().map(|q| (q.0 + o.0, q.1 + o.1)).collect();
-            if moved.iter().any(|q| q.0 < r + 2.0 || q.1 < r + 2.0 || q.0 > w - r - 2.0 || q.1 > h - r - 2.0) {
-                continue;
-            }
-            if !moved.iter().all(|q| clear(*q)) {
-                continue;
-            }
             let mut score = 0.0;
             for (q, m) in sample.iter().zip(&moved) {
                 let tgt = context(*q, normal);
@@ -1539,6 +1543,33 @@ mod tests {
         // a defect the caller refused is avoided too
         let (kept, _) = pieces(&img, std::slice::from_ref(&a), std::slice::from_ref(&b), 4.0, 60.0, 400, &|p| vec![p]);
         assert!(kept.len() == 1 && clear(&kept[0]), "{kept:?}");
+    }
+
+    /// A small defect between two of the points a source is scored at is avoided as well.
+    #[test]
+    fn no_dab_of_a_long_stroke_takes_its_source_from_a_defect() {
+        let img = Rgb32f::filled(1200, 700, [0.4; 3]);
+        let stroke = Finding { kind: Kind::Scratch, points: vec![(100.0, 300.0), (1060.0, 300.0)], radius: 44.1, strength: 2.0 };
+        // straight below the stroke, at the distance of the first source tried
+        let speck = Finding { kind: Kind::Speck, points: vec![(380.0, 444.0)], radius: 3.0, strength: 2.0 };
+        let (kept, _) = pieces(&img, &[stroke], std::slice::from_ref(&speck), 4.0, 60.0, 400, &|p| vec![p]);
+        for p in &kept {
+            let (dx, dy) = p.offset.expect("a source was found");
+            let near = p.points.iter().map(|q| (q.0 + dx - 380.0).hypot(q.1 + dy - 444.0)).fold(f32::INFINITY, f32::min);
+            assert!(near > p.radius + speck.radius, "a dab of the source is {near} px from the speck");
+        }
+    }
+
+    /// The strokes of a thin hair on a small scan stay within the length a spot may have.
+    #[test]
+    fn a_stroke_is_at_most_sixteen_radii_long() {
+        let hair = Finding { kind: Kind::Fiber, points: vec![(10.0, 10.0), (210.0, 10.0)], radius: 0.7, strength: 2.0 };
+        let cut = footprint(&hair, 1.0, 60.0);
+        assert!(cut.len() > 1);
+        for p in &cut {
+            let length: f32 = p.points.windows(2).map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1)).sum();
+            assert!(length <= 16.0 * p.radius + 0.01, "{length} px for a radius of {}", p.radius);
+        }
     }
 
     /// Hostile scans give no findings and no panic.

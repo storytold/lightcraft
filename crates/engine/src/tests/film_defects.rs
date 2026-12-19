@@ -350,6 +350,35 @@ fn a_stroke_is_clipped_to_the_area() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A scratch healed for most of its length is found again, and only the rest of it gets spots.
+#[test]
+fn the_uncovered_end_of_a_healed_scratch_is_found() {
+    let (mut s, id, dir) = session_with("part", scan_of(&[], true));
+    let along = |t: f32| (SCRATCH[0].0 + (SCRATCH[1].0 - SCRATCH[0].0) * t, SCRATCH[0].1 + (SCRATCH[1].1 - SCRATCH[0].1) * t);
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    let mut healed = spot_at(0.0, 0.0);
+    healed.points = (0..=75).map(|k| along(k as f32 / 100.0)).flat_map(|(x, y)| spot_at(x, y).points).collect();
+    d.spots.push(healed);
+    s.set_develop(id, d, "spot").unwrap();
+    s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap();
+    let points: Vec<_> = s.develop_of(id).unwrap().spots[1..].iter().flat_map(|sp| sp.points.clone()).collect();
+    let x_at = |t: f32| f64::from(along(t).0) / W as f64;
+    assert!(points.iter().any(|p| p.x > x_at(0.9)), "the end is healed: {points:?}");
+    assert!(points.iter().all(|p| p.x > x_at(0.5)), "the healed part is left alone: {points:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A scratch that crosses an area narrower than the gap between two of its points is healed there.
+#[test]
+fn a_stroke_across_a_very_narrow_area_leaves_a_dot_in_it() {
+    let (mut s, id, dir) = session_with("strip", scan_of(&[], true));
+    let (x0, x1) = (0.5001, 0.50013);
+    s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "area": {"x0": x0, "y0": 0.0, "x1": x1, "y1": 1.0}})).unwrap();
+    let points: Vec<_> = s.develop_of(id).unwrap().spots.iter().flat_map(|sp| sp.points.clone()).collect();
+    assert!(!points.is_empty() && points.iter().all(|p| p.x >= x0 && p.x <= x1), "{points:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `area: "crop"` searches the crop as it is shown, which lies in the frame rotated by the straighten
 /// angle, and not the same rectangle of the unrotated photo.
 #[test]

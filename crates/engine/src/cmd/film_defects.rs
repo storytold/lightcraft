@@ -189,18 +189,24 @@ fn in_convex(poly: &[Point], p: Point) -> bool {
     !(left && right)
 }
 
-/// `points` with extra points so that no two neighbors are more than 4 pixels apart: a thin
-/// polygon the line between two far points crosses has a point of the line in it.
-fn along(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
-    let mut out = Vec::with_capacity(points.len());
-    for (i, a) in points.iter().enumerate() {
-        out.push(*a);
-        if let Some(b) = points.get(i + 1) {
-            let n = ((b.0 - a.0).hypot(b.1 - a.1) / 4.0).ceil().min(10_000.0) as usize;
-            out.extend((1..n).map(|k| (a.0 + (b.0 - a.0) * k as f32 / n as f32, a.1 + (b.1 - a.1) * k as f32 / n as f32)));
+/// The part of the line from `a` to `b` in the convex polygon `poly` (edges included), as two
+/// fractions of the way; `None` when the line misses it.
+fn clip_line(poly: &[Point], a: Point, b: Point) -> Option<(f64, f64)> {
+    let edges = || poly.iter().enumerate().map(|(i, p)| (*p, poly[(i + 1) % poly.len()]));
+    // the polygon's winding says which side of an edge is inside
+    let winding = edges().map(|(p, q)| p.x * q.y - q.x * p.y).sum::<f64>().signum();
+    let (mut from, mut to) = (0.0f64, 1.0f64);
+    for (p, q) in edges() {
+        let side = |s: Point| winding * ((q.x - p.x) * (s.y - p.y) - (q.y - p.y) * (s.x - p.x));
+        let (da, db) = (side(a), side(b));
+        match (da < 0.0, db < 0.0) {
+            (true, true) => return None,
+            (true, false) => from = from.max(da / (da - db)),
+            (false, true) => to = to.min(da / (da - db)),
+            (false, false) => {}
         }
     }
-    out
+    (from <= to).then_some((from, to))
 }
 
 /// Finds the defects of the scan the plan names. Needs no session.
@@ -288,41 +294,62 @@ pub(crate) fn run_capped(
             })
             .count();
         // (a piece that only touches its neighbor's end is new)
-        let covered = inside * 10 >= pts.len() * 6;
-        if covered {
-            duplicates.set(duplicates.get() + 1);
-        }
-        covered
+        inside * 10 >= pts.len() * 6
     };
-    // both tests are made on the findings before the detector caps them, so the cap counts only
-    // what can become a spot (the search region is wider than the area, and the warp bends it)
-    let accept = |f: &film_dust::Finding| along(&f.points).iter().any(within) && !covered(&f.points);
+    // where the line between two points outside the area crosses it
+    let crossing = |a: (f32, f32), b: (f32, f32)| {
+        let (from, to) = clip_line(polygon.as_ref()?, norm(a), norm(b))?;
+        let t = (0.5 * (from + to)) as f32;
+        Some((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+    };
+    // the parts of a piece that become spots, and how many an existing spot covers: the runs of its
+    // points in the area (a run of one point is a dot), and a dot where it crosses an area narrower
+    // than the gap between two points
+    let usable = |piece: film_dust::Piece| -> (Vec<film_dust::Piece>, usize) {
+        let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
+        let mut last: Option<((f32, f32), bool)> = None;
+        for q in piece.points {
+            let inside = within(&q);
+            match (last, inside) {
+                (Some((_, true)), true) => runs.last_mut().into_iter().for_each(|run| run.push(q)),
+                (_, true) => runs.push(vec![q]),
+                (Some((p, false)), false) => runs.extend(crossing(p, q).map(|m| vec![m])),
+                _ => {}
+            }
+            last = Some((q, inside));
+        }
+        let all = runs.len();
+        let kept: Vec<_> =
+            runs.into_iter().filter(|r| !covered(r)).map(|points| film_dust::Piece { points, radius: piece.radius, offset: None }).collect();
+        let dropped = all - kept.len();
+        (kept, dropped)
+    };
+    let (min_r, max_r) = ((SPOT_SIZE.0 * long) as f32, (SPOT_SIZE.1 * long) as f32);
+    // made on the findings before the detector caps them, so the cap counts only what becomes a spot
+    // (the search region is wider than the area, and the warp bends it): a finding stays while any
+    // part of it is still to heal
+    let accept = |f: &film_dust::Finding| {
+        let mut dropped = 0;
+        for piece in film_dust::footprint(f, min_r, max_r) {
+            let (kept, covered) = usable(piece);
+            if !kept.is_empty() {
+                return true;
+            }
+            dropped += covered;
+        }
+        duplicates.set(duplicates.get() + usize::from(dropped > 0));
+        false
+    };
     let found = film_dust::detect_where(img, &options, cancel, progress, &accept);
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("cancelled".into());
     }
-    // a piece keeps the runs of its points that lie in the area (a run of one point is a dot) and
-    // drops those inside an existing spot
-    let refine = |piece: film_dust::Piece| -> Vec<film_dust::Piece> {
-        let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
-        let mut open = false;
-        for q in piece.points {
-            if !within(&q) {
-                open = false;
-                continue;
-            }
-            if !open {
-                runs.push(Vec::new());
-                open = true;
-            }
-            if let Some(run) = runs.last_mut() {
-                run.push(q);
-            }
-        }
-        runs.into_iter().filter(|r| !covered(r)).map(|points| film_dust::Piece { points, radius: piece.radius, offset: None }).collect()
+    let refine = |piece: film_dust::Piece| {
+        let (kept, covered) = usable(piece);
+        duplicates.set(duplicates.get() + covered);
+        kept
     };
-    let (pieces, capped) =
-        film_dust::pieces(img, &found.findings, &found.avoid, (SPOT_SIZE.0 * long) as f32, (SPOT_SIZE.1 * long) as f32, max_spots, &refine);
+    let (pieces, capped) = film_dust::pieces(img, &found.findings, &found.avoid, min_r, max_r, max_spots, &refine);
     let spots = pieces
         .iter()
         .map(|piece| {
