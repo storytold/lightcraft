@@ -474,40 +474,35 @@ fn section_bypass_and_local_adjustments_keep_v2_behavior() {
     assert_eq!(render_hash(&src, &info, &on(Process::V4, &s), &req), render_hash(&src, &info, &on(Process::V3, &s), &req));
     s.light = Default::default();
     s.disabled_sections.clear();
-    s.masks = vec![gradient(lightcraft_develop::LocalAdjustments { contrast: 40.0, whites: 60.0, blacks: -30.0, ..Default::default() })];
-    assert_eq!(render_hash(&src, &info, &on(Process::V4, &s), &req), render_hash(&src, &info, &on(Process::V3, &s), &req));
-}
-
-fn gradient(adjust: lightcraft_develop::LocalAdjustments) -> lightcraft_develop::Mask {
-    lightcraft_develop::Mask {
+    s.masks = vec![lightcraft_develop::Mask {
         components: vec![lightcraft_develop::MaskComponent {
             name: None,
             op: lightcraft_develop::MaskOp::Add,
             invert: false,
             shape: lightcraft_develop::MaskShape::Linear { start: lightcraft_geom::Point::new(0.2, 0.0), end: lightcraft_geom::Point::new(0.8, 1.0) },
         }],
-        adjust,
+        adjust: lightcraft_develop::LocalAdjustments { contrast: 40.0, whites: 60.0, blacks: -30.0, ..Default::default() },
         ..Default::default()
-    }
+    }];
+    assert_eq!(render_hash(&src, &info, &on(Process::V4, &s), &req), render_hash(&src, &info, &on(Process::V3, &s), &req));
 }
 
+/// Process V18: a raw on the fitted default curve with no tone fitted to its JPEG still has a camera curve, so the
+/// V4 operators build and Contrast and Blacks change its render (`light_v3::applies` and `LightOps::new` agree).
 #[test]
-fn v19_keeps_local_proraw_and_display_blacks() {
-    let src = scenes().remove(0);
-    let req = RenderRequest { depth: OutputDepth::U16, ..RenderRequest::fit(240, 240) };
-    for info in [camera_look(), SourceInfo { camera_tone: None, ..camera_look() }, crate::tests_proraw::proraw_info(), SourceInfo::default()] {
-        let hash = |p, s: &DevelopSettings| render_hash(&src, &info, &on(p, s), &req);
-        let mut s = DevelopSettings::for_raw(5200.0, 4.0);
-        let base = hash(Process::V18, &s);
-        for amount in [-50., 50.] {
-            if info.raw && info.proraw.is_none() {
-                s.masks = vec![gradient(lightcraft_develop::LocalAdjustments { blacks: amount, ..Default::default() })];
-            } else {
-                s.light.blacks = amount;
-            }
-            let edited = hash(Process::V18, &s);
-            assert_ne!(edited, base);
-            assert_eq!(hash(Process::V20, &s), edited);
-        }
+fn contrast_and_blacks_act_on_a_default_curve_raw_without_a_camera_tone() {
+    let info = SourceInfo { raw: true, camera_tone: None, default_tone: Some(0.0), ..Default::default() };
+    let base = DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let req = RenderRequest::fit(64, 16);
+    let src = &scenes()[0];
+    let plain = render(src, &info, &base, &req).image;
+    for (name, set) in
+        [("Contrast", (|s: &mut DevelopSettings| s.light.contrast = 60.0) as fn(&mut DevelopSettings)), ("Blacks", |s| s.light.blacks = -60.0)]
+    {
+        let mut s = base.clone();
+        set(&mut s);
+        assert!(light_v3::applies(&s, &info), "{name}");
+        assert!(LightOps::new(&s, &info).is_some(), "{name}");
+        assert_ne!(render(src, &info, &s, &req).image, plain, "{name} changes the render");
     }
 }
