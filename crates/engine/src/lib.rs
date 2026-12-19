@@ -198,6 +198,44 @@ pub(crate) struct CommittedStep {
     pending: Option<usize>,
 }
 
+/// The verified output is independent of whether the original was safe to
+/// reuse for face results.
+#[derive(Clone, Debug)]
+pub(crate) struct ConversionProof {
+    raw: String,
+    before: Option<import::RestoreStamp>,
+    after: import::RestoreStamp,
+    hash: String,
+}
+
+type ConversionHashes = HashMap<PhotoId, ConversionProof>;
+
+/// A desktop Redo that needed a fresh DNG read. The file guards on Windows
+/// stay alive through replay. A stale completion cannot redo a different step.
+pub struct CheckedDngRedo {
+    step: Arc<ConversionHashes>,
+    checked: Vec<(PhotoId, import::RestoreStamp, import::RestoreCheck)>,
+}
+
+impl CheckedDngRedo {
+    fn apply(self, session: &mut Session, fs: &dyn rename::MoveFs) -> Result<String> {
+        let Some(proofs) = session.redo.last_mut().and_then(|entry| entry.preserve_faces.as_mut()).filter(|p| Arc::ptr_eq(p, &self.step)) else {
+            return Err(EngineError::Other("The redo step changed while the DNG was being checked.".into()));
+        };
+        let updated = Arc::make_mut(proofs);
+        for (id, stamp, _) in &self.checked {
+            if let Some(proof) = updated.get_mut(id) {
+                proof.after = *stamp;
+            }
+        }
+        session.redo_checked_step(fs)
+    }
+
+    pub fn finish(self, session: &mut Session) -> Result<Value> {
+        session.execute_fn("edit.redo", |s| Ok(serde_json::json!({"redone": self.apply(s, &rename::RealFs)?})))
+    }
+}
+
 /// One undo step: the inverse op and a label.
 #[derive(Clone, Debug)]
 pub struct UndoEntry {
@@ -217,6 +255,8 @@ pub struct UndoEntry {
     pub(crate) stem_shares: rename::StemShares,
     /// Session-only selection displaced by removing photos from the displayed album.
     album_selection: Option<Box<(lightcraft_catalog::AlbumId, Selection)>>,
+    /// The file bytes changed in a verified lossless DNG conversion, but its sensor data was kept.
+    pub(crate) preserve_faces: Option<Arc<ConversionHashes>>,
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -302,6 +342,20 @@ fn sets_develop(op: &Op, id: PhotoId) -> bool {
 const MAX_FOLLOWED: usize = 256;
 
 /// The established clock precision for relative-date views and sidebar counts.
+/// The photo whose content, file or place `op` changes: what a running Duplicate cleanup must hear about.
+fn cleanup_owner(op: &Op) -> Option<PhotoId> {
+    match op {
+        Op::SetContent { id, .. }
+        | Op::Relink { id, .. }
+        | Op::SetFile { id, .. }
+        | Op::RemovePhoto { id }
+        | Op::SetLocal { id, .. }
+        | Op::SetDeleted { id, .. } => Some(*id),
+        Op::AddPhoto { photo } => Some(photo.id),
+        _ => None,
+    }
+}
+
 fn clock_minute(now: &str) -> &str {
     now.get(..16).unwrap_or(now)
 }
@@ -642,6 +696,9 @@ pub struct Session {
     pub before: HashMap<PhotoId, Arc<DevelopSettings>>,
     /// File probes from the last import review (`library.importPreview`), reused by the import.
     pub import_probes: std::collections::HashMap<String, media::ProbeInfo>,
+    /// Serialize duplicate claims with ownership changes. Workers resolve any new paths off the UI thread.
+    cleanup_identity: Arc<std::sync::Mutex<()>>,
+    cleanup_changes: Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>,
     /// The last Synchronize Folder scan, which `folder.synchronize` acts on while it is current
     /// (see [`Session::take_folder_changes`]).
     pub folder_changes: Option<sync::FolderChanges>,
@@ -828,6 +885,8 @@ impl Session {
             recent_keywords: Vec::new(),
             before: Default::default(),
             import_probes: Default::default(),
+            cleanup_identity: Arc::default(),
+            cleanup_changes: Vec::new(),
             folder_changes: None,
             detector_region_edits: Default::default(),
             activity: Default::default(),
@@ -1078,12 +1137,12 @@ impl Session {
     /// [`Session::commit`] for an op that brings its own white balance (a History step or version
     /// restore, a read of a sidecar): an Auto one is kept as it comes, not worked out again.
     pub(crate) fn commit_keeping_wb(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Keep)
+        self.commit_op(label, op, true, AutoWb::Keep, None)
     }
 
     /// A completed source read must leave newer pending reads usable.
     pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
-        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh)
+        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, None)
     }
 
     /// A committed edit (or a redone one) of the photo a drag is previewing comes after the drag's snapshot: what
@@ -1102,7 +1161,19 @@ impl Session {
         }
     }
 
-    fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb) -> Result<()> {
+    /// Convert verified equivalent sensor samples without discarding face results or the scan record.
+    pub(crate) fn commit_lossless_conversion(&mut self, label: &str, op: Op, verified: ConversionHashes) -> Result<()> {
+        self.commit_op(label, op, true, AutoWb::Refresh, Some(Arc::new(verified)))
+    }
+
+    fn commit_op(
+        &mut self,
+        label: &str,
+        mut op: Op,
+        invalidate_reads: bool,
+        auto_wb: AutoWb,
+        preserve_faces: Option<Arc<ConversionHashes>>,
+    ) -> Result<()> {
         // a running Fill view sees each place field typed while it runs (cmd::geocode)
         self.place_names.note_edit(&op);
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
@@ -1116,7 +1187,7 @@ impl Session {
             self.end_interaction()?;
         }
         let fwd = op.clone();
-        let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads) {
+        let (inv, failure) = match self.apply_through(op, Catalog::apply_new, invalidate_reads, preserve_faces.as_deref()) {
             Ok(inv) => (inv, None),
             Err(EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining })) => {
                 let remaining = *remaining;
@@ -1135,6 +1206,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: rename::StemShares::new(),
             album_selection,
+            preserve_faces,
         });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
@@ -1145,6 +1217,17 @@ impl Session {
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Tell a running Duplicate cleanup where the photos `ids` are now.
+    fn publish_cleanup_changes(catalog: &Catalog, changes: &mut Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>, ids: Vec<PhotoId>) {
+        for id in ids {
+            let path = catalog.photo(id).and_then(|p| match &p.source {
+                lightcraft_catalog::Source::File { path } => Some(path.to_owned()),
+                _ => None,
+            });
+            changes.retain(|tx| tx.send((id, path.clone())).is_ok());
+        }
     }
 
     /// Keep the latest committed settings as the base for any later previews during the drag.
@@ -1158,15 +1241,25 @@ impl Session {
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
     fn apply_catalog(&mut self, op: Op) -> Result<Op> {
-        self.apply_through(op, Catalog::apply, true)
+        self.apply_through(op, Catalog::apply, true, None)
     }
 
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
-    fn apply_through(&mut self, op: Op, apply: fn(&mut Catalog, Op) -> std::result::Result<Op, CatalogError>, invalidate_reads: bool) -> Result<Op> {
+    fn apply_through(
+        &mut self,
+        op: Op,
+        apply: fn(&mut Catalog, Op) -> std::result::Result<Op, CatalogError>,
+        invalidate_reads: bool,
+        preserve_faces: Option<&ConversionHashes>,
+    ) -> Result<Op> {
         // Retain only the affected IDs while the catalog consumes the operation. Cloning an
         // import batch here would clone every photo, although commit already keeps the journal copy.
         let mut invalidated = Vec::new();
+        let mut ownership = Vec::new();
+        if !self.cleanup_changes.is_empty() && Arc::weak_count(&self.cleanup_identity) == 0 {
+            self.cleanup_changes.clear();
+        }
         let mut denoise_changed = Vec::new();
         // photos whose Convert Negative goes on or off (the eye, Undo, a paste)
         let mut forget_measurements = Vec::new();
@@ -1179,6 +1272,9 @@ impl Session {
         let mut detector_regions_changed = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
+            if !self.cleanup_changes.is_empty() {
+                ownership.extend(cleanup_owner(op));
+            }
             // A rename keeps the content hash but invalidates a queued decoder's path.
             #[cfg(not(target_arch = "wasm32"))]
             if let Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::RemovePhoto { id } = op
@@ -1188,9 +1284,7 @@ impl Session {
             match op {
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
-                    // the same bytes on record (Convert to DNG keeps the raw's hash, or that it has none, and records the
-                    // DNG's size): the faces made from them stay, and the photo isn't searched again (issue #5680). A
-                    // Reload reads the file's hash, so other bytes still count as a change, hash on record or not
+                    // A change to file facts alone leaves the faces from the same bytes usable.
                     if self.catalog.photo(*id).is_none_or(|p| p.content_hash != *content_hash) {
                         replaced.push(*id);
                     }
@@ -1252,11 +1346,38 @@ impl Session {
                 _ => {}
             }
         }
-        // (a batch that was only partly taken back changed the catalog all the same: what hangs on its photos goes too)
-        let applied = apply(&mut self.catalog, op);
-        if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
-            return applied.map_err(Into::into);
-        }
+        // Never block the command thread on a worker doing file I/O. Only publish
+        // new references after the operation has actually changed the catalog.
+        let claim = if ownership.is_empty() {
+            None
+        } else {
+            Some(
+                self.cleanup_identity
+                    .try_lock()
+                    .map_err(|_| EngineError::Other("Duplicate cleanup is in progress. Try again when it finishes.".into()))?,
+            )
+        };
+        let applied = {
+            // Hold the discard lock through the catalog change and its retention updates.
+            #[cfg(not(target_arch = "wasm32"))]
+            let retention = self.preview_build.as_ref().filter(|b| b.running()).and_then(|b| b.discard_retention.as_ref());
+            #[cfg(not(target_arch = "wasm32"))]
+            let discard = retention.filter(|_| !invalidated.is_empty()).map(|r| cmd::previews::DiscardRetention::for_edit(r)).transpose()?;
+            let applied = apply(&mut self.catalog, op);
+            // A partially applied batch changed the catalog, so refresh its retention and caches too.
+            if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
+                return applied.map_err(Into::into);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(mut retention) = discard {
+                for &(id, _) in &invalidated {
+                    retention.update(id, self.catalog.photo(id).map(|p| &**p));
+                }
+            }
+            applied
+        };
+        Self::publish_cleanup_changes(&self.catalog, &mut self.cleanup_changes, ownership);
+        drop(claim);
         #[cfg(not(target_arch = "wasm32"))]
         if requeue_faces {
             self.faces.requeue_reserve();
@@ -1281,10 +1402,12 @@ impl Session {
         }
         #[cfg(not(target_arch = "wasm32"))]
         for id in replaced {
-            self.faces.content_replaced(id);
+            if preserve_faces.and_then(|verified| verified.get(&id)?.before).is_none() {
+                self.faces.content_replaced(id);
+            }
         }
         #[cfg(target_arch = "wasm32")]
-        let _ = replaced;
+        let _ = (replaced, preserve_faces);
         Ok(applied?)
     }
 
@@ -1341,7 +1464,7 @@ impl Session {
     /// an undo step, and it leaves the redo stack alone.
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
         let fwd = op.clone();
-        let applied = self.apply_through(op, Catalog::apply, false);
+        let applied = self.apply_through(op, Catalog::apply, false, None);
         let changed = match &applied {
             Ok(_) => &fwd,
             Err(EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. })) => remaining,
@@ -1392,8 +1515,8 @@ impl Session {
             return;
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
-        // Folder moves and partially applied file steps stay on their own.
-        if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty()) {
+        // Folder moves, partially applied file steps and lossless conversions stay on their own.
+        if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces.is_some()) {
             return;
         }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };
@@ -1407,6 +1530,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares,
             album_selection: None,
+            preserve_faces: None,
         });
     }
 
@@ -1584,6 +1708,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
+            preserve_faces: e.preserve_faces.clone(),
         });
         Ok(e.label)
     }
@@ -1611,6 +1736,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: e.stem_shares.clone(),
             album_selection: None,
+            preserve_faces: e.preserve_faces.clone(),
         })
     }
 
@@ -1618,7 +1744,43 @@ impl Session {
         self.redo_step_with(&rename::RealFs)
     }
 
+    /// Unchanged Unix files have a change time. On Windows the exposed
+    /// timestamps can survive an in-place edit, so verify every online output.
+    pub fn dng_redo_job(&self) -> Option<impl FnOnce() -> Result<CheckedDngRedo> + Send + use<>> {
+        let entry = self.redo.last()?;
+        let step = entry.preserve_faces.clone()?;
+        let Op::Batch { ops } = &entry.op else { return None };
+        let mut files = Vec::new();
+        for op in ops {
+            let Op::Relink { id, source: lightcraft_catalog::Source::File { path }, .. } = op else { continue };
+            let Some(proof) = step.get(id) else { continue };
+            if path != &proof.raw && (cfg!(windows) || import::copy_path_stamp(path) != Some(proof.after)) && std::fs::symlink_metadata(path).is_ok()
+            {
+                files.push((*id, path.clone(), proof.hash.clone()));
+            }
+        }
+        if files.is_empty() {
+            return None;
+        }
+        Some(move || {
+            let mut checked = Vec::new();
+            for (id, path, hash) in files {
+                let (stamp, guard) = import::check_dng_redo(path, hash)
+                    .ok_or_else(|| EngineError::Other("The converted DNG changed. Convert the original again.".into()))?;
+                checked.push((id, stamp, guard));
+            }
+            Ok(CheckedDngRedo { step, checked })
+        })
+    }
+
     pub(crate) fn redo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
+        if let Some(job) = self.dng_redo_job() {
+            return job()?.apply(self, fs);
+        }
+        self.redo_checked_step(fs)
+    }
+
+    fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
         let album_order = self.album_removal_order(&e.op);
         // Finish the drag with its original Auto Sync selection. A new edit
@@ -1653,6 +1815,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
+            preserve_faces: e.preserve_faces.clone(),
         });
         Ok(e.label)
     }
@@ -1676,11 +1839,36 @@ impl Session {
         self.active_spot = None;
     }
 
+    /// An offline destination remains undoable. Never replay a verified DNG's
+    /// facts onto a file known to have replaced it.
+    fn conversion_history(&self, entry: &UndoEntry) -> Result<Option<ConversionHashes>> {
+        let Some(verified) = &entry.preserve_faces else { return Ok(None) };
+        let Op::Batch { ops } = &entry.op else { return Ok(None) };
+        let mut unchanged = HashMap::new();
+        for step in ops {
+            let Op::Relink { id, source: lightcraft_catalog::Source::File { path }, .. } = step else { continue };
+            let Some(proof @ ConversionProof { raw, before, after, .. }) = verified.get(id) else { continue };
+            let Some(current) = self.catalog.photo(*id) else { continue };
+            let lightcraft_catalog::Source::File { path: from } = &current.source else { continue };
+            let undo = path == raw;
+            let (original, output) = if undo { (path, from) } else { (from, path) };
+            let stamp = import::copy_path_stamp(output);
+            if !undo && stamp != Some(*after) && std::fs::symlink_metadata(output).is_ok() {
+                return Err(EngineError::Other("The converted DNG changed. Convert the original again.".into()));
+            }
+            if stamp == Some(*after) && original == raw && before.is_some() && import::restore_stamp(original) == *before {
+                unchanged.insert(*id, proof.clone());
+            }
+        }
+        Ok(Some(unchanged))
+    }
+
     /// Apply an undo/redo op, first renaming the step's folder and moving the files its renames
     /// imply (all or nothing). Files that can't be moved back after a failure are reported and the
     /// library follows them (a logged change outside the undo history), so none goes missing; the
     /// folder is only moved back when no file was left behind at its new path.
     fn apply_with_files(&mut self, entry: &mut UndoEntry, fs: &dyn rename::MoveFs) -> Result<Op> {
+        let verified = self.conversion_history(entry)?;
         // The entry is detached from self.undo/self.redo: include it before any global
         // repair can retire, then retry revalidates it before moving its own packets.
         rename::validate_sidecars(fs, &entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
@@ -1727,7 +1915,7 @@ impl Session {
             entry.retry_inverse = inverses;
             return Err(EngineError::Other(format!("can't move the files back: {message}")));
         }
-        match self.apply_catalog(op.clone()) {
+        match self.apply_through(op.clone(), Catalog::apply, true, verified.as_ref()) {
             Ok(mut inv) => {
                 self.remember_committed_develop(op);
                 if !moves.is_empty() {

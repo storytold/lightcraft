@@ -24,6 +24,52 @@ use crate::LightcraftApp;
 
 pub type ControlResponse = Value;
 
+/// Read and decode status-query files on a tracked worker, then reply on completion. The
+/// response belongs to the snapshotted library, never a different library opened meanwhile.
+fn smart_preview_status(app: &mut LightcraftApp, params: &Value, reply: Sender<Value>) -> Outcome {
+    const LABEL: &str = "Smart Preview Status";
+    // A disconnected client may retry while its previous filesystem probe is still blocked.
+    if app.tasks.is_running(LABEL) {
+        return err("photo.smartPreview is already checking availability");
+    }
+    let job = match lightcraft_engine::cmd::previews::smart_status_job(&app.session, params) {
+        Ok(job) => job,
+        Err(e) => return err(e.to_string()),
+    };
+    let library = app.session.library_generation();
+    let started = crate::tasks::spawn(
+        app,
+        LABEL,
+        Some("smartPreviewStatus"),
+        move || lightcraft_engine::guard::catch(LABEL, job),
+        move |app, _, result| {
+            let response = if app.session.library_generation() != library {
+                failure("Smart Preview Status: another library was opened before the check ended")
+            } else {
+                match result {
+                    Ok(value) => success(value),
+                    Err(e) => failure(e),
+                }
+            };
+            let _ = reply.send(response);
+        },
+    );
+    match started {
+        Ok(()) => Outcome::Later,
+        Err(e) => err(e),
+    }
+}
+
+/// The commands that run on a worker thread and answer when it is done, not by holding this one.
+fn worker_command(app: &mut LightcraftApp, id: &str, params: &Value, reply: &Sender<Value>) -> Option<Outcome> {
+    match id {
+        // reads every photo
+        "library.findSimilar" => Some(crate::find_similar::ask(app, params, reply.clone())),
+        "photo.smartPreview" => Some(smart_preview_status(app, params, reply.clone())),
+        _ => None,
+    }
+}
+
 pub struct ControlRequest {
     pub method: String,
     pub params: Value,
@@ -444,9 +490,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 ctx.request_repaint();
                 return started;
             }
-            if id == "library.findSimilar" {
-                // reads every photo: on a worker thread, answered when it is done
-                let started = crate::find_similar::ask(app, &params, req.reply.clone());
+            if let Some(started) = worker_command(app, id, &params, &req.reply) {
                 ctx.request_repaint();
                 return started;
             }

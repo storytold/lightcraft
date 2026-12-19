@@ -35,6 +35,15 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     let files = crate::import::browse_files(&input, &dir.to_string_lossy(), subfolders);
     s.import_probes = input.take_probes();
     let files = files.map_err(|e| bad(C, format!("{path}: {e}")))?;
+    let mut deferred = Vec::new();
+    if let Some(probe) = super::recheck::file_probe(s) {
+        let stale = super::recheck::browsed_orfs(s, &files);
+        if !stale.is_empty() {
+            let checked = super::recheck::probe_job(s, probe, stale)();
+            super::recheck::apply(s, checked.results)?;
+            deferred = checked.deferred;
+        }
+    }
     // looking at a folder never brings its deleted photos back (importing the files does)
     let opts = ImportOptions { mode: ImportMode::Add, local: true, on_deleted: crate::import::OnDeleted::Skip, ..Default::default() };
     let report = import_with(s, &files, &opts)?;
@@ -44,14 +53,18 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     s.source = LibrarySource::Folder;
     s.keep_active_in_view();
     let shown = s.visible().len();
-    Ok(json!({
+    let mut result = json!({
         "path": dir_s,
         "subfolders": subfolders,
         "photos": shown,
         "new": report.imported.len(),
         "failed": report.failed.len(),
         "forgotten": forgotten,
-    }))
+    });
+    if !deferred.is_empty() {
+        result["deferred"] = json!(deferred);
+    }
+    Ok(result)
 }
 
 impl Session {
@@ -305,7 +318,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Browse Folder",
             [],
             None,
-            "{path, subfolders?: bool} — show a folder's photos without adding them to the library (they're read in place; edits go to XMP sidecars) → {path, photos, new}",
+            "{path, subfolders?: bool} — show a folder's photos in place, keep edits in XMP sidecars and recheck stale Local ORFs → {path, photos, new, deferred?: [[id, reason]] (offline preview upgrade needs a retry)}",
             always,
             browse
         ),

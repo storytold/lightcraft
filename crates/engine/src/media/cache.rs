@@ -71,6 +71,7 @@ impl Default for MediaCache {
             file_bytes: None,
             smart_dir: None,
             availability: Default::default(),
+            smart_availability: Default::default(),
             scenes: Vec::new(),
             rendered: Arc::new(PreviewCache::memory(rendered_budget(budget))),
             denoise: DenoiseIndex::default(),
@@ -478,13 +479,14 @@ impl MediaCache {
         // be offline is tried first and its smart preview is the render worker's fallback.
         #[cfg(not(target_arch = "wasm32"))]
         if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir) {
-            let sharded = crate::smart::sharded_file_path(dir, p);
-            let legacy = dir.join(crate::smart::file_name(p));
-            let sp = if self.availability.exists(&sharded.to_string_lossy()) == Some(true) { sharded } else { legacy };
-            // (a proxy cut short fails to load, like the offline original; the worker's fallback
-            // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
-            if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
-                return SourceRef::Smart { path: sp };
+            let sp = crate::smart::PreviewPath::new(dir, p);
+            // Jobs for an entire selection can queue at once. Check only the route here and
+            // decode the pixels on the worker after the rendered-cache lookup.
+            if self.availability.is_offline(path) {
+                let usable = if self.smart_availability.is_background() { self.smart_availability.exists(dir, p) } else { sp.has_candidate() };
+                if usable {
+                    return SourceRef::Smart { path: sp, decoded: None };
+                }
             }
             let mut r = self.origin_ref(&p.source, max_edge);
             if let SourceRef::File { fallback, camera_profile, outliers: o, lens: l, .. } = &mut r {

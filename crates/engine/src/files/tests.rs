@@ -63,15 +63,30 @@ use super::*;
 use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
 
 pub(crate) fn sensor_orf() -> Vec<u8> {
+    orf_strip(8, vec![17; 8 * 8 * 2])
+}
+
+/// Our synthetic lossless strip, following the 12-bit layout in craft-raw's orfc module
+/// (craft-libs#2356). Ten zero residuals per row: six 8-bit codes then four 6-bit codes.
+/// No embedded JPEG, so this also exercises sensor decoding in CI without a camera corpus.
+pub(crate) fn compressed_orf() -> Vec<u8> {
+    let mut strip = vec![0, 0, 0, 0, 1, 0, 0];
+    for _ in 0..8 {
+        strip.extend_from_slice(&[0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x41, 0x04]);
+    }
+    orf_strip(10, strip)
+}
+
+fn orf_strip(width: u32, strip: Vec<u8>) -> Vec<u8> {
     use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
     let mut raw = IfdBuilder::new();
-    raw.set(t::IMAGE_WIDTH, Value::Long(vec![8]));
+    raw.set(t::IMAGE_WIDTH, Value::Long(vec![width]));
     raw.set(t::IMAGE_LENGTH, Value::Long(vec![8]));
     raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
     raw.set(t::COMPRESSION, Value::Short(vec![1]));
     raw.set(t::PHOTOMETRIC, Value::Short(vec![1]));
     raw.set(t::MAKE, Value::Ascii("OLYMPUS IMAGING CORP.".into()));
-    raw.set_image(ImageData::Strips { rows_per_strip: 8, strips: vec![vec![17; 8 * 8 * 2]] });
+    raw.set_image(ImageData::Strips { rows_per_strip: 8, strips: vec![strip] });
     let mut sensor = TiffWriter::default().write(&[raw]).unwrap();
     sensor[..4].copy_from_slice(b"IIRO");
     sensor
