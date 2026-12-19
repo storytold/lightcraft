@@ -2420,13 +2420,15 @@ fn rendered_and_tagged(tone: CameraTone) -> (CameraTone, lightcraft_raw::profile
 }
 
 /// The shape of issue #5186: a narrow band (0.020 to 0.031) whose linear slope is about 5.8, flanked by flat
-/// segments, every segment well under the elasticity bound of the fits.
-fn spike_tone() -> CameraTone {
-    let xs: [f32; 32] = std::array::from_fn(|i| if i < 16 { 0.020 * 0.8f32.powi(15 - i as i32) } else { 0.031 * 1.25f32.powi(i as i32 - 16) });
-    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| {
-        let y = 0.418 * xs[i].powf(0.6) + if i >= 16 { 0.0513 } else { 0.0 };
-        [xs[i], y]
+/// segments, every segment well under the elasticity bound of the fits. The band holds `inside` knots of its own
+/// (a quantile fit bunches knots where the image has content).
+fn spike_tone(inside: usize) -> CameraTone {
+    let xs: [f32; 32] = std::array::from_fn(|i| match i {
+        0..=15 => 0.020 * 0.8f32.powi(15 - i as i32),
+        _ if i < 16 + inside => 0.020 * (0.031f32 / 0.020).powf((i - 15) as f32 / (inside + 1) as f32),
+        _ => 0.031 * 1.25f32.powi((i - 16 - inside) as i32),
     });
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| [xs[i], 0.418 * xs[i].powf(0.6) + 0.0513 * ((xs[i] - 0.020) / 0.011).clamp(0.0, 1.0)]);
     CameraTone::new(knots).unwrap()
 }
 
@@ -2434,14 +2436,24 @@ fn spike_tone() -> CameraTone {
 /// and the tags must spread it, keeping the knots away from it where they are.
 #[test]
 fn fitted_tone_narrow_slope_spike_is_spread() {
+    for inside in [0, 1, 3] {
+        assert_spike_spread(inside);
+    }
+}
+
+fn assert_spike_spread(inside: usize) {
     let linear_slope = |w: &[[f32; 2]]| (w[1][1] - w[0][1]) / (w[1][0] - w[0][0]);
     // the steepest linear slope around the band (the toe below it is steep in its own right)
     let max_slope =
         |tone: &CameraTone| tone.knots().windows(2).filter(|w| w[0][0] >= 0.012 && w[1][0] <= 0.06).map(linear_slope).fold(0.0f32, f32::max);
-    let fitted = spike_tone();
-    assert!(max_slope(&fitted) > 5.0, "the synthetic curve must carry the band's steep slope: {}", max_slope(&fitted));
+    let fitted = spike_tone(inside);
+    assert!(max_slope(&fitted) > 5.0, "the synthetic curve ({inside} knots in the band) must carry the band's steep slope: {}", max_slope(&fitted));
     let (rendered, tagged) = rendered_and_tagged(fitted);
-    assert!(max_slope(&rendered) < max_slope(&fitted), "the band's linear slope reaches the render: {}", max_slope(&rendered));
+    assert!(
+        max_slope(&rendered) < max_slope(&fitted),
+        "the band's linear slope ({inside} knots in the band) reaches the render: {}",
+        max_slope(&rendered)
+    );
     assert!(rendered.knots().windows(2).all(|w| w[1][1] >= w[0][1]), "the smoothed curve stays monotone");
     for (a, b) in fitted.knots().iter().zip(rendered.knots()) {
         assert_eq!(a[0], b[0], "the scene knots do not move");
@@ -2454,7 +2466,12 @@ fn fitted_tone_narrow_slope_spike_is_spread() {
     let plain = CameraLook { matrix: Mat3::IDENTITY, tone: fitted, hue_sat: None };
     let plain = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&plain)).unwrap();
     let plain = crate::files::dng_tone_curve(plain.profile.tone_curve.as_ref().unwrap()).expect("the unsmoothed tone curve");
-    assert!(max_slope(&tagged) < max_slope(&plain), "the band's linear slope reaches the DNG tags: {} vs {}", max_slope(&tagged), max_slope(&plain));
+    assert!(
+        max_slope(&tagged) < max_slope(&plain),
+        "the band's linear slope ({inside} knots in the band) reaches the DNG tags: {} vs {}",
+        max_slope(&tagged),
+        max_slope(&plain)
+    );
 }
 
 /// A smooth camera curve, with no band steeper than its neighbours, keeps its knots in the render, and the tags

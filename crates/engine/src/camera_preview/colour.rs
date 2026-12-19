@@ -197,16 +197,22 @@ fn smoothed_tone(tone: &CameraTone) -> CameraTone {
     CameraTone::new(flatten_spikes(*bounded.knots())).and_then(|t| t.with_chroma(*tone.chroma())).unwrap_or(bounded)
 }
 
-/// How far a segment's elasticity may rise above both of its neighbours' before it counts as a spike. A fitted
-/// segment can be well under [`MAX_TONE_ELASTICITY`] and still be a narrow steep band between flat ones (issue #5186: a
-/// linear slope of 5.8 over 0.020 to 0.031, an elasticity of about 2.2, flanked by segments under 1): it amplifies the
-/// noise of the tones in the band and compresses those next to it, so a smooth gradient splits into two levels.
+/// How far the average elasticity of a narrow band of segments may rise above that of the segment on each side of it
+/// before the band counts as a spike. A fitted band can be well under [`MAX_TONE_ELASTICITY`] and still be a narrow
+/// steep stretch between flat ones (issue #5186: a linear slope of 5.8 over 0.020 to 0.031, an elasticity of about
+/// 2.2, flanked by segments under 1): it amplifies the noise of the tones in the band and compresses those next to
+/// it, so a smooth gradient splits into two levels.
 const MAX_SPIKE_ELASTICITY: f64 = 1.0;
+/// Widest a spike made of several segments may be, in natural-log input (one stop). The knots of a quantile fit bunch
+/// where the image has content, so a narrow band can hold several; a wider rise is the curve's own shape. A spike of
+/// a single segment has no such limit.
+const MAX_SPIKE_WIDTH: f64 = std::f64::consts::LN_2;
 
-/// `knots` with each elasticity spike (a segment more than [`MAX_SPIKE_ELASTICITY`] steeper than both neighbours)
-/// spread over it and its two neighbours: the two inner knots of that window move onto the straight log-log line between
-/// the window's unchanged ends, so the window's average elasticity is kept and its monotonicity too. Knots
-/// away from a spike do not move, and a curve without one is returned as it is.
+/// `knots` with each elasticity spike spread: a run of segments, narrow ([`MAX_SPIKE_WIDTH`]) or single, whose
+/// end-to-end elasticity is more than [`MAX_SPIKE_ELASTICITY`] above that of the segment before it and of the one after
+/// it. The knots of the run move onto the straight log-log line between the unchanged outer ends of the run and its two
+/// neighbouring segments, so the band's slope is spread over them and monotonicity is kept. Knots away from a spike do
+/// not move, and a curve without one is returned as it is.
 fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
     let u: [f64; 32] = std::array::from_fn(|i| f64::from(knots[i][0]).ln());
     let mut v: [f64; 32] = std::array::from_fn(|i| (f64::from(knots[i][1]) + ELASTICITY_BLACK).ln());
@@ -215,14 +221,18 @@ fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
     }
     let mut moved = [false; 32];
     for _ in 0..64 {
-        let elasticity: [f64; 31] = std::array::from_fn(|i| (v[i + 1] - v[i]) / (u[i + 1] - u[i]));
+        let slope = |a: usize, b: usize| (v[b] - v[a]) / (u[b] - u[a]);
+        // the run of segments from knot a to knot b, between the segment before it and the one after it
         let spike = (1..30)
-            .map(|i| (i, elasticity[i] - elasticity[i - 1].max(elasticity[i + 1])))
-            .filter(|&(_, excess)| excess > MAX_SPIKE_ELASTICITY)
-            .max_by(|a, b| a.1.total_cmp(&b.1));
-        let Some((i, _)) = spike else { break };
-        for k in i..=i + 1 {
-            v[k] = v[i - 1] + (v[i + 2] - v[i - 1]) * (u[k] - u[i - 1]) / (u[i + 2] - u[i - 1]);
+            .flat_map(|a| (a + 1..31).map(move |b| (a, b)))
+            .filter(|&(a, b)| b == a + 1 || u[b] - u[a] <= MAX_SPIKE_WIDTH)
+            .map(|(a, b)| (a, b, slope(a, b) - slope(a - 1, a).max(slope(b, b + 1))))
+            .filter(|&(_, _, excess)| excess > MAX_SPIKE_ELASTICITY)
+            .max_by(|x, y| x.2.total_cmp(&y.2));
+        let Some((a, b, _)) = spike else { break };
+        let (lo, hi) = (a - 1, b + 1);
+        for k in a..=b {
+            v[k] = v[lo] + (v[hi] - v[lo]) * (u[k] - u[lo]) / (u[hi] - u[lo]);
             moved[k] = true;
         }
     }
