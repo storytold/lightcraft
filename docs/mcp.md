@@ -350,6 +350,16 @@ sequence in a folder, or an AV1 video (no audio). It runs in the background and 
 `cmd_slideshow_exportStatus` gives the result (`pages`, `files`, or `frames` / `samples` / `seconds` for video) or the
 error. With `wait: true` the call blocks and replies with the result.
 
+### Find photos with missing metadata
+
+Pass `{"filter":{"missing":"caption"}}` to `query_photos` to find blank captions.
+Other choices are `gps`, `keywords`, `title`, `camera`, `lens`, `creator`, `copyright`,
+`rating`, `flag` and `label`. You can combine this with other filters.
+
+In Connect mode the app must confirm `missingMetadataApplied: true` on each
+`catalog.query` page that uses this filter or a Missing Value rule. If an older app
+omits the confirmation, the MCP server returns a tool error and withholds the photo IDs.
+
 ### Preview-only raws after an update
 
 A raw LightCraft couldn't decode when it was imported is shown from its embedded preview
@@ -407,6 +417,16 @@ invalid params, -32002 resource not found).
 With `--library`, a command whose change can't be written to disk (disk full, …) is an error too:
 `saved in memory but not written to disk: <reason>; LightCraft will retry` — the change is applied in the session and
 written by the next successful save (see [control-protocol.md](control-protocol.md#when-the-library-cant-be-saved)).
+
+Use `command_run` with `photo.labHistogram` to count CIE Lab samples in
+a demo photo or an edited preview already decoded in memory. It takes an
+optional photo `id`, render `size` and scope `space`. The command returns an
+error if the requested preview would require loading a file. As in Pixel
+Values, Lab uses the sRGB appearance and D65 white. It measures the edit
+without the window's soft proofing or hidden color grading wheels, so its
+counts differ from the Edit panel's Lab histogram while either is on.
+The arrays `l`, `a` and `b` each sum to `total`. L* bins run from 0 to 100.
+Subtract 128 from an a* or b* index for its signed value.
 
 ## One-shot commands: `lightcraft-cli run`
 

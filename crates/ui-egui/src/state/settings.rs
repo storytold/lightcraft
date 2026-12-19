@@ -141,6 +141,9 @@ pub struct AppSettings {
     pub import_dropped_directly: bool,
     /// GPU rendering allowed (`app.gpu`).
     pub gpu: bool,
+    /// The first start on an older AMD graphics card on macOS has turned GPU rendering off once
+    /// (it has frozen such Macs, #5813, #5951); from then on the `gpu` choice is the user's.
+    pub older_amd_checked: bool,
     /// Use Windows DirectComposition to prevent VRR flicker; applies at next launch.
     pub compose_window: bool,
     /// Largest long edge (pixels) the user lets the loupe render at; 0 = Automatic (the size it is
@@ -180,6 +183,11 @@ pub struct AppSettings {
     /// leniently: a value this build doesn't know is the defaults, never the other settings lost.
     #[serde(deserialize_with = "lenient")]
     pub background_prep: lightcraft_engine::prep::PrepSettings,
+    /// The crop tool's saved aspect ratios and the built-in ones hidden (issue #1854), app-wide: handed to the session
+    /// at launch and kept in step with it, as `background_prep` is. Only what the commands would accept is kept; read
+    /// leniently, so a value that isn't a list of them never loses the other settings.
+    #[serde(deserialize_with = "lenient")]
+    pub crop_aspects: lightcraft_engine::cmd::crop_aspects::CropAspects,
     /// Shortcuts the user changed (Help ▸ Keyboard Shortcuts): command id → shortcut, `""` = none.
     pub keymap: crate::shortcuts::Keymap,
     /// Auto (follow the system), Dark or Light.
@@ -210,6 +218,11 @@ pub struct AppSettings {
     /// Photoshop moves the box over a still image (the tool's earlier behaviour). An unknown
     /// saved value keeps the Photoshop-style canvas.
     pub crop_interaction_style: String,
+    /// Convert Negative ▸ Film format: the format Crop to Frame is told ("auto", "35mm", "half", "pano",
+    /// "6x4.5", "6x6", "6x7", "6x8" or "6x9").
+    pub film_format: String,
+    /// Convert Negative ▸ Method: the detector Crop to Frame uses ("auto", "holder" or "picture").
+    pub frame_method: String,
     /// File ▸ Import Lightroom Catalog…: ask whether the catalog merges into the open library or
     /// gets a new one, or always merge (issue #2672; the window's "Don't ask again" picks that).
     #[serde(deserialize_with = "lenient")]
@@ -255,6 +268,7 @@ impl Default for AppSettings {
             close_dialogs_outside: false,
             import_dropped_directly: false,
             gpu: true,
+            older_amd_checked: false,
             compose_window: false,
             preview_limit: 0,
             external_editor: String::new(),
@@ -269,6 +283,7 @@ impl Default for AppSettings {
             grid_badges: GridBadges::Auto,
             loupe_messages: true,
             background_prep: Default::default(),
+            crop_aspects: Default::default(),
             keymap: Default::default(),
             appearance_mode: AppearanceMode::Dark,
             dark_theme: DarkTheme::Charcoal,
@@ -280,6 +295,8 @@ impl Default for AppSettings {
             zoom_to_focus: true,
             loupe_info: LoupeInfo::default(),
             crop_interaction_style: "photoshop".to_string(),
+            film_format: "auto".to_string(),
+            frame_method: "auto".to_string(),
             lightroom_import: LightroomImport::Ask,
             reduce_motion: None,
             lens_database: Default::default(),
@@ -486,6 +503,17 @@ mod loupe_info_tests {
         let read: AppSettings = serde_json::from_value(v).unwrap();
         assert_eq!(read.background_prep, lightcraft_engine::prep::PrepSettings::default());
         assert!(read.film_names);
+    }
+
+    /// A crop aspect list that isn't one (a hand-edited ui.json) reads as none and keeps the rest of the settings.
+    #[test]
+    fn a_crop_aspect_list_that_isnt_one_costs_nothing_else() {
+        assert!(serde_json::to_value(AppSettings::default()).unwrap().get("cropAspects").is_some(), "the key it is saved under");
+        for bad in [serde_json::json!(5), serde_json::json!("4x5"), serde_json::json!([["A", 4, 5]])] {
+            let read: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false, "cropAspects": bad})).unwrap();
+            assert!(read.crop_aspects.custom.is_empty() && read.crop_aspects.hidden.is_empty());
+            assert!(!read.film_names, "the rest of the settings are still read");
+        }
     }
 
     /// The lines chosen in View Options are saved with the app's settings; a settings file from

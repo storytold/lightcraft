@@ -1,5 +1,6 @@
 use super::sidecar::PacketVersion;
 use super::{HashMap, HashSet, Path, PathBuf, SidecarNaming};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Every sidecar that may belong to `path` (both naming conventions, `.xmp` and `.XMP`).
 pub(super) fn sidecars(path: &str) -> Vec<(PathBuf, SidecarNaming, bool)> {
@@ -27,6 +28,12 @@ pub(crate) trait MoveFs {
     /// Rename a single directory entry in place, changing only its case (`b` is `a` itself under
     /// another spelling, so it exists: [`Self::rename_no_replace`] would refuse).
     fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()>;
+    /// [`Self::respell`] without the listing afterwards that checks the folder took the new spelling: for a folder
+    /// where a respelling was already seen to take in one rename (issue #5849). A volume whose `respell` doesn't
+    /// list the folder leaves this to it.
+    fn respell_unchecked(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.respell(a, b)
+    }
     /// Copy `a` to a new file `b` (an independent copy, never a link), failing when `b` exists.
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()>;
     fn remove_file(&self, p: &Path) -> std::io::Result<()>;
@@ -37,12 +44,14 @@ pub(crate) trait MoveFs {
     /// case-insensitive volume `a.XMP` "exists" when only `a.xmp` is there; this tells the two
     /// apart. When the folder can't be listed: `true`, so nothing is skipped.
     fn listed(&self, p: &Path) -> bool {
-        let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return true };
-        let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-        match std::fs::read_dir(dir) {
-            Ok(entries) => entries.flatten().any(|e| e.file_name() == name),
-            Err(_) => true,
-        }
+        read_listed(p).unwrap_or(true)
+    }
+    /// [`Self::listed`], or `None` when the folder couldn't be read: for a caller that learns from the answer, where
+    /// "can't tell" isn't "listed" (issue #5849). The default only wraps `listed`, so it cannot tell an unreadable
+    /// folder from a listed name (`listed` answers `true` for both): an implementor whose `listed` reads a real
+    /// folder overrides this too, to return `None` there.
+    fn listed_seen(&self, p: &Path) -> Option<bool> {
+        Some(self.listed(p))
     }
     /// The names in folder `dir`, or `None` when it can't be listed or holds more than `budget`
     /// entries (it stops reading at that many, so a huge folder is never collected).
@@ -127,14 +136,19 @@ impl MoveFs for RealFs {
     }
 
     fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        respell_checked(self, a, b).map(|_| ())
+    }
+
+    fn listed_seen(&self, p: &Path) -> Option<bool> {
+        read_listed(p)
+    }
+
+    fn respell_unchecked(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         // A hard link or a symlink to the same inode is a distinct entry.
         if !is_respelling(self, a, b) || (!one_entry(a, b) && both_listed(self, a, b)) {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, b.display().to_string()));
         }
-        std::fs::rename(a, b)?;
-        // Some hosts (Linux on a FAT or exFAT volume) answer "done" and keep the old spelling when
-        // both names are one entry. Then the folder still lists `a`, not `b`: change it in two steps.
-        if self.listed(b) { Ok(()) } else { respell_through_temp(self, a, b) }
+        std::fs::rename(a, b)
     }
 
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
@@ -304,11 +318,30 @@ fn unaliased_folders(moves: &[(String, String)]) -> HashSet<&Path> {
 /// listed whole, and its names are all ASCII (a file system may treat other names alike in other
 /// cases), and the name is a plain one ([`crate::sync::plain_name`], no device names). A name the
 /// listing holds (in any case), a folder not listed or not listed whole, and every other question
-/// go to `inner` as before. A sidecar a move or copy brings into a listed folder is added to its names.
+/// go to `inner` as before. A sidecar a move or copy brings into a listed folder is added to its names, and one that
+/// a move or removal takes out of it leaves them.
+///
+/// Two more questions are answered from the batch's own record (issue #5849): [`MoveFs::listed`] and
+/// [`MoveFs::listed_seen`] for a plain ASCII `.xmp` name in a folder listed whole are answered from the exact
+/// spellings kept in `spelled` (updated by `rename_no_replace`, `copy_no_replace`, `remove_file` and `respell`),
+/// and [`MoveFs::respell`] skips the listing that checks the new spelling in a folder where one respelling was
+/// already seen to take in one rename. A folder where a respelling failed has its exact spellings dropped.
+/// [`MoveFs::stem_sibling`] is answered the same way for a folder listed whole whose names are all ASCII: from the
+/// photo names of that listing, kept in `photos` as files leave and arrive (a name found only in another case drops
+/// the folder's photo names, as for `spelled`), so a batch asks the disk for no photo beside a stem sidecar.
 pub(super) struct ListedSources<'a> {
     inner: &'a dyn MoveFs,
     /// folder → the `.xmp` names in it, lower-cased.
     pub(super) folders: std::cell::RefCell<HashMap<PathBuf, HashSet<String>>>,
+    /// The same folders → their `.xmp` names spelled exactly, kept as files leave and arrive: they answer
+    /// [`MoveFs::listed`] for an uppercase sidecar name without reading the folder again (issue #5849).
+    spelled: std::cell::RefCell<HashMap<PathBuf, HashSet<String>>>,
+    /// The same folders → their photo names (by extension), spelled exactly and grouped by stem, kept as files leave
+    /// and arrive: they answer [`MoveFs::stem_sibling`] without reading the folder again (issue #5849).
+    photos: std::cell::RefCell<HashMap<PathBuf, HashMap<String, HashSet<String>>>>,
+    /// Folder → whether a respelling there was seen to take in one rename (`true`: the volume changes case in place,
+    /// so later ones there skip the listing that checks it) or seen to need two (`false`) (issue #5849).
+    respells_in_place: std::cell::RefCell<HashMap<PathBuf, bool>>,
 }
 
 impl<'a> ListedSources<'a> {
@@ -326,7 +359,7 @@ impl<'a> ListedSources<'a> {
                 *leaving.entry(dir).or_default() += 1;
             }
         }
-        let mut folders = HashMap::new();
+        let (mut folders, mut spelled, mut photos) = (HashMap::new(), HashMap::new(), HashMap::new());
         for (dir, n) in leaving {
             if n < LIST_FOLDER_AT || !unaliased.contains(dir) {
                 continue;
@@ -336,16 +369,114 @@ impl<'a> ListedSources<'a> {
             let Some(left) = budget.checked_sub(names.len()) else { continue };
             budget = left;
             // (any name that is no ASCII text: the listing can't say what another name's other case is)
-            let xmp: Option<HashSet<String>> = names
+            let exact: Option<HashSet<String>> = names
                 .iter()
-                .map(|n| n.to_str().filter(|n| n.is_ascii()).map(str::to_ascii_lowercase))
+                .map(|n| n.to_str().filter(|n| n.is_ascii()).map(str::to_string))
                 .collect::<Option<Vec<_>>>()
-                .map(|v| v.into_iter().filter(|n| n.ends_with(".xmp")).collect());
-            if let Some(xmp) = xmp {
-                folders.insert(dir.to_path_buf(), xmp);
+                .map(|v| v.into_iter().filter(|n| n.to_ascii_lowercase().ends_with(".xmp")).collect());
+            if let Some(exact) = exact {
+                let mut by_stem: HashMap<String, HashSet<String>> = HashMap::new();
+                for name in names.iter().filter_map(|n| n.to_str()) {
+                    if let Some((stem, name)) = Self::photo_name(name) {
+                        by_stem.entry(stem).or_default().insert(name);
+                    }
+                }
+                photos.insert(dir.to_path_buf(), by_stem);
+                folders.insert(dir.to_path_buf(), exact.iter().map(|n| n.to_ascii_lowercase()).collect());
+                spelled.insert(dir.to_path_buf(), exact);
             }
         }
-        ListedSources { inner, folders: std::cell::RefCell::new(folders) }
+        ListedSources {
+            inner,
+            folders: std::cell::RefCell::new(folders),
+            spelled: std::cell::RefCell::new(spelled),
+            photos: std::cell::RefCell::new(photos),
+            respells_in_place: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// The stem and name of a photo (by extension), as [`crate::import_move::sibling_photo`] reads them.
+    fn photo_name(name: &str) -> Option<(String, String)> {
+        let path = Path::new(name);
+        crate::import::is_supported(path).then(|| (path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(), name.to_string()))
+    }
+
+    /// A file left `p`: its name leaves its folder's photo names. When the folder has the name only in another case,
+    /// the entry left under an alias: as in [`Self::left`], with `one_entry` every spelling of the name goes,
+    /// otherwise the folder's photo names are dropped and the folder is read again.
+    fn photo_left(&self, p: &Path, one_entry: bool) {
+        let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else { return };
+        let mut photos = self.photos.borrow_mut();
+        let Some(by_stem) = photos.get_mut(dir) else { return };
+        let Some((stem, name)) = Self::photo_name(name) else {
+            return;
+        };
+        if let Some(names) = by_stem.get_mut(&stem)
+            && names.remove(&name)
+        {
+            if names.is_empty() {
+                by_stem.remove(&stem);
+            }
+            return;
+        }
+        let alias = |n: &String| n.eq_ignore_ascii_case(&name);
+        if !by_stem.values().any(|names| names.iter().any(alias)) {
+            return;
+        }
+        if one_entry {
+            by_stem.values_mut().for_each(|names| names.retain(|n| !alias(n)));
+            by_stem.retain(|_, names| !names.is_empty());
+        } else {
+            photos.remove(dir);
+        }
+    }
+
+    /// A file arrived at `p`: a photo joins its folder's photo names.
+    fn photo_arrived(&self, p: &Path) {
+        let Some(dir) = p.parent() else { return };
+        let mut photos = self.photos.borrow_mut();
+        let Some(by_stem) = photos.get_mut(dir) else { return };
+        match p.file_name().and_then(|n| n.to_str()).filter(|n| n.is_ascii()) {
+            Some(name) => {
+                if let Some((stem, name)) = Self::photo_name(name) {
+                    by_stem.entry(stem).or_default().insert(name);
+                }
+            }
+            None => {
+                photos.remove(dir);
+            }
+        }
+    }
+
+    /// `p`'s folder and name when the listing can answer for it: a plain ASCII sidecar name in a folder listed whole.
+    fn listed_name<'p>(&self, p: &'p Path) -> Option<(PathBuf, &'p str)> {
+        let (dir, name) = (p.parent()?, p.file_name()?.to_str()?);
+        (self.spelled.borrow().contains_key(dir)
+            && p.to_str().is_some_and(|s| s.ends_with(name))
+            && name.is_ascii()
+            && name.len() > ".xmp".len()
+            && name.to_ascii_lowercase().ends_with(".xmp")
+            && crate::sync::plain_name(name)
+            && !crate::sync::asks_the_disk(name))
+        .then(|| (dir.to_path_buf(), name))
+    }
+
+    /// A file left `p`: its `.xmp` name leaves its folder's spellings. When the folder has the name only in another
+    /// case, the entry left under an alias and which spelling it had isn't known: with `one_entry` (a respelling,
+    /// where both names were one entry, so the volume folds case) every spelling of the name goes; otherwise the
+    /// folder's spellings are dropped, and its names are read from the folder again.
+    fn left(&self, p: &Path, one_entry: bool) {
+        let Some((dir, name)) = self.listed_name(p) else { return };
+        let mut spelled = self.spelled.borrow_mut();
+        let Some(names) = spelled.get_mut(&dir) else { return };
+        if names.remove(name) || !names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            return;
+        }
+        if one_entry {
+            names.retain(|n| !n.eq_ignore_ascii_case(name));
+        } else {
+            spelled.remove(&dir);
+        }
     }
 
     /// Whether the listing shows `p`, a sidecar name, is not there.
@@ -369,10 +500,14 @@ impl<'a> ListedSources<'a> {
         match p.file_name().and_then(|n| n.to_str()).filter(|n| n.is_ascii()) {
             Some(name) if name.to_ascii_lowercase().ends_with(".xmp") => {
                 xmp.insert(name.to_ascii_lowercase());
+                if let Some(names) = self.spelled.borrow_mut().get_mut(dir) {
+                    names.insert(name.to_string());
+                }
             }
             Some(_) => {}
             None => {
                 folders.remove(dir);
+                self.spelled.borrow_mut().remove(dir);
             }
         }
     }
@@ -391,14 +526,41 @@ impl MoveFs for ListedSources<'_> {
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         let moved = self.inner.rename_no_replace(a, b);
         if moved.is_ok() {
+            self.left(a, false);
+            self.photo_left(a, false);
             self.arrived(b);
+            self.photo_arrived(b);
         }
         moved
     }
     fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
-        let moved = self.inner.respell(a, b);
+        // (the check reads the folder itself, never the listing: it asks what the host did)
+        let dir = b.parent().filter(|d| a.parent() == Some(*d)).map(Path::to_path_buf);
+        let seen = dir.as_ref().and_then(|d| self.respells_in_place.borrow().get(d).copied());
+        let moved = match (seen, dir) {
+            (Some(true), _) => self.inner.respell_unchecked(a, b),
+            (Some(false), _) | (None, None) => respell_checked(self.inner, a, b).map(|_| ()),
+            // (one rename counts as taking only when the folder was seen not to list `b` before and to list it
+            // after: a destination already spelled so, or a folder that couldn't be read, says nothing about the volume)
+            (None, Some(d)) => {
+                let b_was_absent = self.inner.listed_seen(b) == Some(false);
+                respell_checked(self.inner, a, b).map(|after| {
+                    if let Some(in_place) = after.filter(|took| b_was_absent || !took) {
+                        self.respells_in_place.borrow_mut().insert(d, in_place);
+                    }
+                })
+            }
+        };
         if moved.is_ok() {
+            self.left(a, true);
+            self.photo_left(a, true);
             self.arrived(b);
+            self.photo_arrived(b);
+        } else if let Some(dir) = a.parent() {
+            // (a respelling that failed part-way may have left the file under a temporary name: what the folder
+            // holds isn't known any more, so its exact spellings are read from the disk again)
+            self.spelled.borrow_mut().remove(dir);
+            self.photos.borrow_mut().remove(dir);
         }
         moved
     }
@@ -406,17 +568,37 @@ impl MoveFs for ListedSources<'_> {
         let copied = self.inner.copy_no_replace(a, b);
         if copied.is_ok() {
             self.arrived(b);
+            self.photo_arrived(b);
         }
         copied
     }
     fn remove_file(&self, p: &Path) -> std::io::Result<()> {
-        self.inner.remove_file(p)
+        let removed = self.inner.remove_file(p);
+        if removed.is_ok() {
+            self.left(p, false);
+            self.photo_left(p, false);
+        }
+        removed
     }
     fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
-        self.inner.stem_sibling(sidecar)
+        // (a folder listed whole: its photo names answer, found or not, as `sibling_photo` reads them: by exact stem)
+        let photos = self.photos.borrow();
+        match (sidecar.parent().and_then(|d| photos.get(d)), sidecar.file_stem()) {
+            (Some(by_stem), Some(stem)) => by_stem.get(stem.to_string_lossy().as_ref()).and_then(|names| names.iter().min().cloned()),
+            _ => self.inner.stem_sibling(sidecar),
+        }
     }
     fn listed(&self, p: &Path) -> bool {
-        self.inner.listed(p)
+        match self.listed_name(p) {
+            Some((dir, name)) => self.spelled.borrow().get(&dir).is_some_and(|names| names.contains(name)),
+            None => self.inner.listed(p),
+        }
+    }
+    fn listed_seen(&self, p: &Path) -> Option<bool> {
+        match self.listed_name(p) {
+            Some((dir, name)) => Some(self.spelled.borrow().get(&dir).is_some_and(|names| names.contains(name))),
+            None => self.inner.listed_seen(p),
+        }
     }
     fn list_dir(&self, dir: &Path, budget: usize) -> Option<Vec<std::ffi::OsString>> {
         self.inner.list_dir(dir, budget)
@@ -513,16 +695,47 @@ fn both_listed(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
     false
 }
 
+/// Whether `p`'s folder lists an entry spelled exactly like it; `None` when the folder can't be read.
+fn read_listed(p: &Path) -> Option<bool> {
+    let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return None };
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
+    Some(std::fs::read_dir(dir).ok()?.flatten().any(|e| e.file_name() == name))
+}
+
+/// Respell `a` as `b` with [`MoveFs::respell_unchecked`], then check that the folder lists `b`: some hosts (Linux on
+/// a FAT or exFAT volume) answer "done" and keep the old spelling when both names are one entry, and then it
+/// changes in two steps. What the check saw: `Some(true)` the folder lists `b`, `Some(false)` it didn't (and the
+/// change took two steps), `None` the folder couldn't be read (the rename is trusted, as before).
+fn respell_checked(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<Option<bool>> {
+    fs.respell_unchecked(a, b)?;
+    match fs.listed_seen(b) {
+        Some(false) => respell_through_temp(fs, a, b).map(|()| Some(false)),
+        seen => Ok(seen),
+    }
+}
+
 /// Changes `a` to `b` (one entry under two spellings) by way of a free temporary name beside it,
 /// so each step is a real rename. When the second step fails, the file is put back under `a`; if
-/// that fails too, the error names where the file is.
+/// that fails too, the error names where the file is. The temporary name is short and doesn't
+/// include `a`'s, so a name near the length limit still has room for the hop (#5847). Each name is numbered from
+/// one counter for the process, so two hops at once in this process never try the same one (a volume without an exclusive rename
+/// would let the second replace the first); a name something else takes between the look and the rename is passed
+/// over for the next one only where the no-replace rename reports the collision (`AlreadyExists`). On a volume
+/// whose no-replace rename falls back to a plain rename, a file created after the look can still be replaced.
 fn respell_through_temp(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<()> {
-    let name = a.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let temp = (0..1000u32)
-        .map(|k| a.with_file_name(format!(".{name}.lc-respell-{}-{k}", std::process::id())))
-        .find(|p| !fs.exists(p))
-        .ok_or_else(|| std::io::Error::other(format!("no free temporary name beside {}", a.display())))?;
-    fs.rename_no_replace(a, &temp)?;
+    static TEMP_NAMES: AtomicU64 = AtomicU64::new(0);
+    let numbered = |_| a.with_file_name(format!(".lc-respell-{}-{}", std::process::id(), TEMP_NAMES.fetch_add(1, Ordering::Relaxed)));
+    let mut free = (0..1000u32).map(numbered).filter(|p| !fs.exists(p));
+    let temp = loop {
+        let Some(temp) = free.next() else {
+            return Err(std::io::Error::other(format!("no free temporary name beside {}", a.display())));
+        };
+        match fs.rename_no_replace(a, &temp) {
+            Ok(()) => break temp,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    };
     match fs.rename_no_replace(&temp, b) {
         Ok(()) => Ok(()),
         Err(e) => match fs.rename_no_replace(&temp, a) {
@@ -546,6 +759,7 @@ pub(super) fn move_one(fs: &dyn MoveFs, a: &Path, b: &Path) -> std::io::Result<(
 #[cfg(all(test, unix))]
 mod open_regular_tests {
     use super::{MoveFs, RealFs, open_regular, respell_through_temp, same_contents};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn packet_refuses_fifo_without_a_writer() -> std::io::Result<()> {
@@ -648,6 +862,85 @@ mod open_regular_tests {
         done?;
         assert_eq!(names, ["img_1.jpg"]);
         assert_eq!(kept?, b"photo");
+        Ok(())
+    }
+
+    /// A name of 240 characters, well inside the 255-byte limit, still changes case through the temporary name:
+    /// the hop's name no longer adds the source name's length (#5847).
+    #[test]
+    fn a_long_name_changes_case_through_the_temporary_name() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-long-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let stem = "a".repeat(236);
+        let (a, b) = (dir.join(format!("{stem}.JPG")), dir.join(format!("{stem}.jpg")));
+        std::fs::write(&a, b"photo")?;
+        let done = respell_through_temp(&RealFs, &a, &b);
+        let names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let kept = std::fs::read(&b);
+        std::fs::remove_dir_all(&dir)?;
+        done?;
+        assert_eq!(names, [format!("{stem}.jpg")]);
+        assert_eq!(kept?, b"photo");
+        Ok(())
+    }
+
+    /// [`RealFs`], except that the first temporary name asked about is taken by another file just after the look.
+    #[derive(Default)]
+    struct TakenAfterTheLook(std::cell::RefCell<Option<PathBuf>>);
+
+    impl MoveFs for TakenAfterTheLook {
+        fn exists(&self, p: &Path) -> bool {
+            let mut taken = self.0.borrow_mut();
+            if taken.is_none() && p.to_string_lossy().contains(".lc-respell-") && !RealFs.exists(p) {
+                let _ = std::fs::write(p, b"other");
+                *taken = Some(p.to_path_buf());
+                return false;
+            }
+            RealFs.exists(p)
+        }
+        fn is_file(&self, p: &Path) -> bool {
+            RealFs.is_file(p)
+        }
+        fn same_file(&self, a: &Path, b: &Path) -> bool {
+            RealFs.same_file(a, b)
+        }
+        fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.rename_no_replace(a, b)
+        }
+        fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.respell(a, b)
+        }
+        fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            RealFs.copy_no_replace(a, b)
+        }
+        fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+            RealFs.remove_file(p)
+        }
+        fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+            RealFs.stem_sibling(sidecar)
+        }
+    }
+
+    /// Given the first temporary name taken by another move between the look and the rename, when a name changes
+    /// case through a temporary one, then the next name is used: the change is made and the other file is untouched.
+    #[test]
+    fn a_temporary_name_taken_after_the_look_is_passed_over() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("lc-respell-taken-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let (a, b) = (dir.join("IMG_1.JPG"), dir.join("img_1.jpg"));
+        std::fs::write(&a, b"photo")?;
+        let fs = TakenAfterTheLook::default();
+        let done = respell_through_temp(&fs, &a, &b);
+        let mut names: Vec<_> = std::fs::read_dir(&dir)?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        names.sort();
+        let taken = fs.0.borrow().clone();
+        let (kept, other) = (std::fs::read(&b), taken.as_ref().map(std::fs::read));
+        std::fs::remove_dir_all(&dir)?;
+        done?;
+        let taken_name = taken.as_ref().and_then(|t| t.file_name()).map(|n| n.to_string_lossy().to_string());
+        assert_eq!(names, [taken_name.unwrap_or_default(), "img_1.jpg".to_string()]);
+        assert_eq!(kept?, b"photo");
+        assert_eq!(other.transpose()?, Some(b"other".to_vec()));
         Ok(())
     }
 

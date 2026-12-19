@@ -47,7 +47,8 @@ impl Panel {
                 })
                 .collect(),
         };
-        app.caches.unnamed = Some((app.session.catalog.revision, app.caches.faces_indexed, 0.0, Arc::new(list.clone())));
+        let scope = app.caches.people_scope(&app.session);
+        app.caches.unnamed = Some((app.session.catalog.revision, scope, app.caches.faces_indexed, 0.0, Arc::new(list.clone())));
         let view = HeadlessView::new();
         app.install_framework(&view.ctx);
         Self { app, view, list, now: 0.0, rects: vec![], hits: vec![], elements: vec![] }
