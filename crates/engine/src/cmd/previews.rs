@@ -752,12 +752,12 @@ pub(crate) fn start_planned(s: &mut Session, plan: BuildPlan, launch: Launch) ->
 /// The background preparation gives way to a build that was asked for; nothing replaces a build
 /// that was asked for (it carries on, and the photos it built are skipped by the next). The
 /// background one is stopped only once the request is known to be good (in [`launch_build`]): a
-/// request with bad ids leaves it running (CodeRabbit on #3544). The cancel flag of the build to
-/// give way to, if any, and whether a build runs that does not give way (`busy`: the request is
+/// request with bad ids leaves it running (CodeRabbit on #3544). Returns the build giving way,
+/// if any, and whether a build runs that does not give way (`busy`: the request is
 /// refused, or waits in line).
-fn give_way(s: &Session, background: bool) -> (Option<Arc<AtomicBool>>, bool) {
+fn give_way(s: &Session, background: bool) -> (Option<Arc<PreviewBuild>>, bool) {
     match s.preview_build.as_ref().filter(|b| b.running()) {
-        Some(b) if b.background && !background => (Some(b.cancel.clone()), false),
+        Some(b) if b.background && !background => (Some(b.clone()), false),
         Some(_) => (None, true),
         None => (None, false),
     }
@@ -816,7 +816,7 @@ fn launch_build(
     s: &mut Session,
     jobs: Vec<PhotoJobs>,
     launch: Launch,
-    gives_way: Option<Arc<AtomicBool>>,
+    gives_way: Option<Arc<PreviewBuild>>,
     adopted: Option<(TaskGuard, Arc<AtomicBool>)>,
 ) -> Result<Value> {
     let (edge, background, force, row, wait, from) = (launch.edge, launch.background, launch.force, launch.row, launch.wait, launch.from);
@@ -849,8 +849,8 @@ fn launch_build(
     let light = s.prep.light.clone();
     let work = move || run_all(jobs, &run.state, run.task.as_ref(), lanes, force, &light);
     if wait {
-        if let Some(cancel) = gives_way {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(build) = gives_way {
+            s.yield_preview_build(&build);
         }
         work();
         return Ok(state.json());
@@ -875,8 +875,8 @@ fn launch_build(
             s.preview_build = previous;
             return Err(bad(C, format!("could not start: {e}")));
         }
-        if let Some(cancel) = gives_way {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(build) = gives_way {
+            s.yield_preview_build(&build);
         }
     }
     #[cfg(target_arch = "wasm32")]
@@ -1094,15 +1094,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = if p.get("ids").is_some() || p.get("id").is_some() || s.selection.ids.len() > 1 { s.targets(p)? } else { s.visible_cloned() };
     let queue = background && queue_param(p);
     // (the background preparation gives way, as to Build Previews: once this one's worker has started)
-    let mut gives_way = None;
-    let mut busy = false;
-    if background && let Some(b) = s.preview_build.as_ref().filter(|b| b.running()) {
-        if b.background {
-            gives_way = Some(b.cancel.clone());
-        } else {
-            busy = true;
-        }
-    }
+    let (gives_way, busy) = if background { give_way(s, false) } else { (None, false) };
     if background && !queue && (busy || line_ahead(s)) {
         return Err(bad(C, REFUSED));
     }
@@ -1152,8 +1144,8 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
             s.preview_build = previous;
             return Err(bad(C, format!("could not start: {e}")));
         }
-        if let Some(cancel) = gives_way {
-            cancel.store(true, Ordering::Relaxed);
+        if let Some(build) = gives_way {
+            s.yield_preview_build(&build);
         }
         return Ok(state.json());
     }
