@@ -1051,6 +1051,9 @@ pub fn detect_where(
     }
     findings.sort_by(|a, b| b.strength.total_cmp(&a.strength));
     let (findings, avoid, capped) = select(findings, &mut skipped, opts.max_findings, cancel, accept);
+    if cancel.load(Ordering::Relaxed) {
+        return Found::default();
+    }
     Found { findings, skipped, capped, avoid }
 }
 
@@ -1223,16 +1226,21 @@ pub fn pieces(
     let (mut capped, mut unsourced) = (0, 0);
     for f in findings {
         let mut mine: Vec<Piece> = footprint(f, min_r, max_r).into_iter().flat_map(keep).collect();
-        if all.len() + mine.len() > max_spots {
+        if all.len() >= max_spots {
             capped += mine.len();
             continue;
         }
+        // (the sources first: a piece without one takes no place under the limit)
         let wanted = mine.len();
         mine.retain_mut(|p| {
             p.offset = choose_offset(&scan, p, &grid, reach, cell, size);
             p.offset.is_some()
         });
         unsourced += wanted - mine.len();
+        if all.len() + mine.len() > max_spots {
+            capped += mine.len();
+            continue;
+        }
         all.extend(mine);
     }
     (all, capped, unsourced)
@@ -1621,6 +1629,15 @@ mod tests {
         assert!(kept[0].offset.is_some_and(|o| o.0.abs() > 12.0 + kept[0].radius), "{kept:?}");
         let (kept, _, unsourced) = pieces(&img, &[stroke(300.0)], &[], 4.0, 60.0, 400, &|p| vec![p]);
         assert!(kept.is_empty() && unsourced > 0, "{kept:?}");
+    }
+
+    /// A piece without a clear source takes no place under the limit: the one beside it still gets the last spot.
+    #[test]
+    fn a_piece_without_a_source_does_not_use_up_the_limit() {
+        let img = Rgb32f::filled(400, 32, [0.4; 3]);
+        let stroke = Finding { kind: Kind::Scratch, points: vec![(100.0, 16.0), (204.0, 16.0)], radius: 3.06, strength: 2.0 };
+        let (kept, capped, unsourced) = pieces(&img, &[stroke], &[], 4.0, 60.0, 1, &|p| vec![p]);
+        assert_eq!((kept.len(), capped, unsourced), (1, 0, 1), "{kept:?}");
     }
 
     /// A weak finding the caller takes is reached behind more stronger ones than are read at a time.

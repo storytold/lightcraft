@@ -77,6 +77,8 @@ runs it in place, which is refused while a search runs.
 - Each spot has its source chosen on the scan, beside the defect and clear of every other finding,
   including the ones that get no spot (outside the area, covered, or left out by the cap). A defect with
   no clear place near it gets no spot and is counted in `noSource`.
+- The findings are read strongest first, 20,000 at a time. Once the limit is reached the rest is not read and
+  counts as `capped`, also where it lies outside the area, and lines are grouped within each 20,000.
 - Result: `{spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow,
   soft, line, parallel, duplicate, noSource}, capped}`.
 
