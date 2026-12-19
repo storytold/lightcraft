@@ -365,22 +365,33 @@ pub(crate) fn run_capped(
         duplicates.set(duplicates.get() + usize::from(covered && kept.is_empty()));
         kept
     };
-    let (pieces, capped, mut unsourced) = film_dust::pieces(img, &found.findings, &found.avoid, min_r, max_r, max_spots, &refine);
-    let mut spots = Vec::with_capacity(pieces.len());
-    for piece in &pieces {
-        let (Some(q), Some(d)) = (piece.points.first(), piece.offset) else { continue };
-        let (a, b) = (norm(*q), norm((q.0 + d.0, q.1 + d.1)));
-        let source = Point::new(b.x - a.x, b.y - a.y);
-        // the warp may scale the picture: the spot scales with the distance to its source, which stays as clear as on the scan
-        let away = (source.x * ow).hypot(source.y * oh);
-        let size = (f64::from(piece.radius) * away / f64::from(d.0.hypot(d.1)) / long).clamp(SPOT_SIZE.0, SPOT_SIZE.1);
-        // (a spot has a least size, and in a picture scaled down far enough that reaches its source)
-        if away < 2.0 * size * long {
-            unsourced += 1;
-            continue;
-        }
-        spots.push(Planned { points: piece.points.iter().map(|q| norm(*q)).collect(), size, source });
-    }
+    // the size of a piece's spot and where a source at `d` scan pixels lies from it, in the spots' frame; `None` when the
+    // source reaches the spot there
+    let placed = |piece: &film_dust::Piece, d: (f32, f32)| -> Option<(f64, Point)> {
+        let q = piece.points.first()?;
+        let a = norm(*q);
+        let from = |dx: f32, dy: f32| {
+            let b = norm((q.0 + dx, q.1 + dy));
+            Point::new(b.x - a.x, b.y - a.y)
+        };
+        let px = |p: Point| (p.x * ow).hypot(p.y * oh);
+        // the warp may scale the picture, each direction differently: the spot takes the larger scale and covers the defect
+        // (measured over 8 pixels, toward the middle of the scan)
+        let step = |v: f32, size: usize| if v * 2.0 > size as f32 { -8.0 } else { 8.0 };
+        let scale = px(from(step(q.0, w), 0.0)).max(px(from(0.0, step(q.1, h)))) / 8.0;
+        let size = (f64::from(piece.radius) * scale / long).clamp(SPOT_SIZE.0, SPOT_SIZE.1);
+        let source = from(d.0, d.1);
+        (px(source) >= 2.0 * size * long).then_some((size, source))
+    };
+    let (pieces, capped, unsourced) =
+        film_dust::pieces(img, &found.findings, &found.avoid, (min_r, max_r), max_spots, &refine, &|p, d| placed(p, d).is_some());
+    let spots = pieces
+        .iter()
+        .filter_map(|piece| {
+            let (size, source) = placed(piece, piece.offset?)?;
+            Some(Planned { points: piece.points.iter().map(|q| norm(*q)).collect(), size, source })
+        })
+        .collect();
     Ok(Detected {
         spots,
         findings: found.findings.len(),

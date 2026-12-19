@@ -350,6 +350,25 @@ fn a_spot_scales_with_the_geometry() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Geometry's Aspect stretches the picture one way: a spot grows with the stretch, whichever way its source lies, and
+/// every speck still gets one.
+#[test]
+fn a_spot_covers_a_defect_that_aspect_stretches() {
+    let specks = [(100.0, 100.0), (250.0, 120.0), (400.0, 200.0), (150.0, 350.0), (500.0, 400.0)];
+    let (mut s, id, dir) = session_with("aspect", scan_of(&specks, false));
+    let mut sizes = |aspect: f64| {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.geometry.aspect = aspect;
+        s.set_develop(id, d, "aspect").unwrap();
+        let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "add": false})).unwrap();
+        r["spots"].as_array().unwrap().iter().map(|v| v["size"].as_f64().unwrap()).collect::<Vec<_>>()
+    };
+    let (plain, stretched) = (sizes(0.0), sizes(100.0));
+    assert_eq!((plain.len(), stretched.len()), (5, 5));
+    assert!(plain.iter().zip(&stretched).all(|(a, b)| *b > 1.2 * a), "{plain:?} {stretched:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A spot with no opacity heals nothing, so the speck under it is still found.
 #[test]
 fn a_transparent_spot_does_not_cover_a_defect() {
