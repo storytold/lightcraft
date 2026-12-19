@@ -50,11 +50,12 @@ const LIST_FOLDER_AT: usize = 8;
 /// What a panic in the work is reported as.
 const WHAT: &str = "move files to the Trash";
 
-/// Source assignments must wait for file work, but can resume while its result is pending.
+/// Source assignments wait for file work and for the session to record any approved erase.
 /// File-moving commands wait until the session also finishes the catalog update.
 #[derive(Default)]
 pub(crate) struct TrashState {
     phase: AtomicU8,
+    erase_pending: AtomicBool,
 }
 
 impl TrashState {
@@ -66,8 +67,15 @@ impl TrashState {
         self.phase.load(Ordering::Acquire) != Self::IDLE
     }
 
-    pub(crate) fn working(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == Self::WORKING
+    pub(crate) fn check_close(&self) -> Result<()> {
+        if self.erase_pending.load(Ordering::Acquire) {
+            return Err(EngineError::Other("Wait for the file erase to finish before closing the library".into()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn protects_sources(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == Self::WORKING || self.erase_pending.load(Ordering::Acquire)
     }
 }
 
@@ -83,6 +91,7 @@ impl TrashLease {
 
 impl Drop for TrashLease {
     fn drop(&mut self) {
+        self.0.erase_pending.store(false, Ordering::Release);
         self.0.phase.store(TrashState::IDLE, Ordering::Release);
     }
 }
@@ -313,6 +322,12 @@ impl TrashPlan {
         })
     }
 
+    /// Keep the originating library open from approval until it has recorded the result.
+    /// Call before handing an approved erase to a background thread.
+    pub fn protect_erase(&self) {
+        self.lease.0.erase_pending.store(true, Ordering::Release);
+    }
+
     /// Photos to process, including catalog-only photos.
     pub fn len(&self) -> usize {
         self.named.len() + self.no_file.len()
@@ -404,6 +419,9 @@ impl TrashPlan {
     /// their disk has none. Stops after the file in hand when `cancel` is set. Never touches the
     /// catalog, and always returns (a panic is one photo's failure).
     pub(crate) fn work(self, survey: Survey, erase: &HashSet<PhotoId>, cancel: &AtomicBool, row: Option<&TaskHandle>, fs: &dyn MoveFs) -> TrashWork {
+        if !erase.is_empty() {
+            self.protect_erase();
+        }
         let TrashPlan { command: _, named, no_file, browsed, going: _, near, far, mut beside, library, bin, availability, lease } = self;
         // the photos named, by folder and file name (the other photos of one file are found by
         // it, a group at a time) and by file name alone (for the links checked before a file is
@@ -1135,6 +1153,12 @@ pub struct TrashWork {
 }
 
 impl TrashWork {
+    /// Last resort during forced exit when the session can no longer accept the result.
+    /// Leave completed moves in the system Trash instead of rolling them back on drop.
+    pub fn retain_completed(mut self) {
+        self.moved.groups.clear();
+    }
+
     /// Retain the identities for a later, separately confirmed erase.
     pub fn take_pending(&mut self) -> EraseMarks {
         std::mem::take(&mut self.pending)

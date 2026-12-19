@@ -168,7 +168,7 @@ impl Availability {
                 st.gone_generation += 1;
             }
             let before = st.known.insert(path.to_string(), (true, std::time::Instant::now()));
-            was_gone || before.is_some_and(|(there, _)| !there)
+            was_gone || before.map_or_else(|| st.queued.get(path) == Some(&true), |(there, _)| !there)
         };
         if changed {
             wake();
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn a_restore_supersedes_an_in_flight_probe_of_the_same_path() {
-        for sweep in [false, true] {
+        for (sweep, prefetch) in [(false, false), (false, true), (true, false)] {
             let mut a = Availability::default();
             let (started, wait_started) = std::sync::mpsc::channel();
             let (release, wait_release) = std::sync::mpsc::channel();
@@ -399,14 +399,21 @@ mod tests {
                 held(&wait_release).recv_timeout(Duration::from_secs(20)).unwrap();
                 false
             }));
-            a.run_in_background(Arc::new(|| {}));
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let count = wakes.clone();
+            a.run_in_background(Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            }));
             if sweep {
                 assert!(a.sweep(vec!["photo".into()]));
+            } else if prefetch {
+                assert_eq!(a.for_prefetch().exists("photo"), None);
             } else {
                 assert_eq!(a.exists("photo"), None);
             }
             wait_started.recv_timeout(Duration::from_secs(20)).unwrap();
             a.found("photo");
+            assert_eq!(wakes.load(Ordering::SeqCst), usize::from(!sweep && !prefetch));
             let generation = a.gone_generation();
             release.send(()).unwrap();
             wait_until("the in-flight probe to finish", || !lock(&a.state).worker);

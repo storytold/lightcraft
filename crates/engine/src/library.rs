@@ -906,6 +906,7 @@ impl Session {
     /// created ([`crate::lightroom_folder`]); a LightCraft library always opens, whatever else
     /// its folder holds.
     pub fn open_library(&mut self, dir: impl AsRef<Path>, seed_demo: bool) -> Result<&LoadReport> {
+        self.trash_state.check_close()?;
         let input = dir.as_ref().to_path_buf();
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
             return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
@@ -969,6 +970,7 @@ impl Session {
     }
 
     fn save_before_switch(&mut self) -> Result<()> {
+        self.trash_state.check_close()?;
         // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
         if !self.pending_log.is_empty()
             && let Err(e) = self.persist()
@@ -1494,6 +1496,7 @@ impl Session {
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written.
     pub fn close_library(&mut self) -> Result<()> {
+        self.trash_state.check_close()?;
         if self.library.is_none() {
             return Ok(());
         }

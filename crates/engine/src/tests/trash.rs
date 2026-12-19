@@ -890,6 +890,7 @@ fn commands_that_move_files_or_undo_wait_for_a_trash_job() {
         ("photo.convertToDng", json!({"ids": [ib]})),
         ("photo.relink", json!({"id": ib, "path": a})),
         ("library.findMissing", json!({"found": [], "missing": [], "ambiguous": []})),
+        ("library.findMissing", json!({"folder": dir.at("absent")})),
         // (a copy made while a run works would share a file that run is about to erase)
         ("photo.virtualCopy", json!({"ids": [ib]})),
         // (a new file named for the photo may be written where a file of the run was)
@@ -900,6 +901,10 @@ fn commands_that_move_files_or_undo_wait_for_a_trash_job() {
         let e = s.execute(command, params).unwrap_err().to_string();
         assert!(e.contains("being moved to the Trash"), "{command}: {e}");
     }
+    let stacks = (s.undo.len(), s.redo.len());
+    assert!(s.undo_step().is_err());
+    assert!(s.redo_step().is_err());
+    assert_eq!((s.undo.len(), s.redo.len()), stacks);
     assert!(exists(&a) && exists(&b));
     drop(plan);
     s.execute("photo.rename", &rename).unwrap();
@@ -1948,4 +1953,26 @@ fn a_new_case_variant_does_not_restore_a_different_original() {
     let r = work.finish(&mut s, "photo.trashFiles").unwrap();
     assert_eq!(r["shared"], 0);
     assert!(!exists(&upper) && exists(&lower) && has(&s, other));
+}
+
+#[test]
+fn approved_erase_keeps_its_library_open_until_finish() {
+    let dir = Scratch::new("approved-erase");
+    let mut s = session(&dir);
+    s.open_library(dir.0.join("library"), false).unwrap();
+    let next = dir.0.join("next");
+    let path = dir.file("nas/a.jpg", "original");
+    let id = PhotoId(add(&mut s, &path));
+    let stop = AtomicBool::new(false);
+    let mut plan = TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&stop, None);
+    plan.resolve(&s, &survey).unwrap();
+    plan.protect_erase();
+    assert!(s.open_library(&next, false).is_err() && s.close_library().is_err());
+    let work = plan.work_real(survey, &HashSet::from([id]), &stop, None);
+    assert!(!exists(&path));
+    assert!(s.open_library(&next, false).is_err() && s.close_library().is_err());
+    work.finish(&mut s, "photo.trashFiles").unwrap();
+    assert!(!has(&s, id.0));
+    s.open_library(&next, false).unwrap();
 }

@@ -661,6 +661,7 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
         return commit_find(s, plan);
     }
     let folder = str_param(p, "folder").ok_or_else(|| bad(C, "missing `folder`"))?;
+    s.refuse_while_trashing(C)?;
     let plan = plan_find_missing(&find_candidates(s), folder).map_err(|e| bad(C, e))?;
     commit_find(s, plan)
 }
