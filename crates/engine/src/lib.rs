@@ -1555,8 +1555,18 @@ impl Session {
     fn trash_step(&self, step: Option<&trash::TrashStep>) -> (Option<trash::TrashStep>, Option<String>) {
         let Some(step) = step else { return (None, None) };
         let bin = self.trash.clone();
-        let (back, note) = step.run(bin.as_ref());
-        (Some(back), note)
+        let ran = step.run(bin.as_ref(), &|sidecar| trash_job::library_holds(self, sidecar));
+        // (a file that did not come back is left alone: it is checked again as any other)
+        self.files_found(&ran.back);
+        (Some(ran.next), ran.note)
+    }
+
+    /// Files put back where they were: they are there now, whatever was cached about them (a
+    /// photo whose file the sweep found gone is not missing any more).
+    pub(crate) fn files_found(&self, paths: &[std::path::PathBuf]) {
+        for path in paths.iter().filter_map(|p| p.to_str()) {
+            self.media.availability.found(path);
+        }
     }
 
     pub fn undo_step(&mut self) -> Result<String> {

@@ -138,6 +138,25 @@ impl Availability {
         cached.map(|c| c.0)
     }
 
+    /// `path` is there now (a file put back by this app): the cache says so at once, instead of
+    /// keeping a "gone" answer until the next check. Wakes the UI when that changes an answer.
+    /// No effect in synchronous mode, which checks every time.
+    pub fn found(&self, path: &str) {
+        let Some(wake) = &self.background else { return };
+        let changed = {
+            let mut st = lock(&self.state);
+            let was_gone = st.gone.remove(path);
+            if was_gone {
+                st.gone_generation += 1;
+            }
+            let before = st.known.insert(path.to_string(), (true, std::time::Instant::now()));
+            was_gone || before.is_some_and(|(there, _)| !there)
+        };
+        if changed {
+            wake();
+        }
+    }
+
     /// Known to be missing (unknown counts as present).
     pub fn is_offline(&self, path: &str) -> bool {
         self.exists(path) == Some(false)
