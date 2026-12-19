@@ -38,6 +38,8 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         city: m.city.clone().unwrap_or_default(),
         state: m.state.clone().unwrap_or_default(),
         country: m.country.clone().unwrap_or_default(),
+        // shortcut: craft-metadata reads no `Iptc4xmpCore:CountryCode` yet; read it here once it does
+        country_code: String::new(),
         alt_text: m.alt_text.clone().unwrap_or_default(),
         extended_description: m.extended_description.clone().unwrap_or_default(),
         gps: m.gps.as_ref().map(|g| (g.latitude, g.longitude)),

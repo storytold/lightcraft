@@ -152,6 +152,7 @@ impl Photo {
             && m.city.is_empty()
             && m.state.is_empty()
             && m.country.is_empty()
+            && m.country_code.is_empty()
             && m.gps.is_none()
     }
 }

@@ -613,7 +613,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let v = json!({"title": m.title, "caption": m.caption, "altText": m.alt_text, "extendedDescription": m.extended_description,
                 "copyright": m.copyright, "copyrightStatus": m.copyright_status.id(), "usageTerms": m.usage_terms, "copyrightUrl": m.copyright_url,
                 "creator": m.creator, "filmStock": m.film_stock, "filmCamera": m.film_camera, "filmLens": m.film_lens,
-                "location": m.location, "city": m.city, "state": m.state, "country": m.country,
+                "location": m.location, "city": m.city, "state": m.state, "country": m.country, "countryCode": m.country_code,
                 "keywords": m.keywords});
             s.meta_clipboard = Some(v.clone());
             Ok(v)
@@ -991,7 +991,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Edit Info",
                 [],
                 None,
-                "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, filmStock?, filmCamera?, filmLens?, location?, city?, state?, country?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]}",
+                "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, filmStock?, filmCamera?, filmLens?, location?, city?, state?, country?, countryCode?: two letters (ISO 3166-1, e.g. FR; \"\" clears), gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]}",
                 has_selection,
                 |s, p| {
                     let strs = |k: &str| {
@@ -1011,6 +1011,13 @@ pub fn specs() -> Vec<CommandSpec> {
                             _ => return Err(bad("photo.setMeta", "gps is [latitude, longitude] in degrees")),
                         },
                         Some(_) => return Err(bad("photo.setMeta", "gps is \"lat, lon\", [lat, lon] or null")),
+                    };
+                    let country_code = match str_param(p, "countryCode") {
+                        Some(t) => Some(
+                            lightcraft_catalog::Meta::country_code_of(t)
+                                .ok_or_else(|| bad("photo.setMeta", format!("countryCode `{t}`: two letters (ISO 3166-1, e.g. FR)")))?,
+                        ),
+                        None => None,
                     };
                     let status = match str_param(p, "copyrightStatus") {
                         Some(t) => Some(
@@ -1039,6 +1046,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                         if let Some(st) = status {
                             m.copyright_status = st;
+                        }
+                        if let Some(cc) = &country_code {
+                            m.country_code.clone_from(cc);
                         }
                         for (k, field) in [
                             ("title", &mut m.title),

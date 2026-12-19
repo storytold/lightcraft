@@ -202,6 +202,10 @@ pub struct Meta {
     pub city: String,
     pub state: String,
     pub country: String,
+    /// ISO 3166-1 alpha-2 country code, upper case ("FR"; [`Meta::country_code_of`]). Left out of the
+    /// catalog JSON when empty, so older catalogs read unchanged.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub country_code: String,
     pub gps: Option<(f64, f64)>,
     pub title: String,
     pub caption: String,
@@ -240,6 +244,13 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// `text` as a country code: blank is none (`Some("")`), two ASCII letters are the code in upper
+    /// case, anything else isn't one (`None`).
+    pub fn country_code_of(text: &str) -> Option<String> {
+        let t = text.trim();
+        (t.is_empty() || (t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic()))).then(|| t.to_ascii_uppercase())
+    }
+
     /// Shutter speed in seconds: the exact [`Meta::exposure_time`] while `shutter` still shows it,
     /// otherwise whatever `shutter` says (set by hand, or a catalog from before the exact time was kept).
     pub fn shutter_seconds(&self) -> Option<f64> {
