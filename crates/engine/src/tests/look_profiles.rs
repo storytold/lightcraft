@@ -3106,3 +3106,56 @@ fn a_presets_camera_check_uses_the_profile_its_amount_composes() {
     let (d, kept) = apply_preset_to_photo(&preset("lc.color"), &current, Some(&original), 1.0, &info, &fits);
     assert_eq!((d.profile.id.as_str(), kept), ("lc.color", false));
 }
+
+/// A background folder read says `keptOwnProfile` with the command that commits it, and counts only the photos it
+/// committed: not the pump that read the file (its reply says nothing committed yet), not a photo that changed before the
+/// end and was dropped from the read.
+#[test]
+fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
+    let (mut s, id, src, lib) = library_with_s1_profile("pacedkept");
+    let folder = src.join("trip");
+    let (a, b) = (png_at(&folder.join("a.png")), png_at(&folder.join("b.png")));
+    s.execute("library.import", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+    for file in [&a, &b] {
+        let photo = s.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path == file)).unwrap();
+        let mut saved = (**photo).clone();
+        let mut named = (*saved.develop).clone();
+        named.profile.id = id.clone();
+        saved.develop = std::sync::Arc::new(named);
+        saved.rating = 3;
+        std::fs::write(Path::new(file).with_extension("xmp"), s.sidecar_packet_of(&saved)).unwrap();
+    }
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
+    let path = folder.to_string_lossy().into_owned();
+    s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
+    // the first photo is read in this pump; nothing is committed, so it says nothing of kept profiles
+    let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["running"], true, "{r}");
+    assert!(r.get("keptOwnProfile").is_none(), "{r}");
+    let r = loop {
+        let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+        if r["running"] == false {
+            break r;
+        }
+    };
+    assert_eq!(r["result"]["read"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(r["keptOwnProfile"], 2, "both committed photos kept their profile: {r}");
+    // the same, with the photo read first edited before the end: only the other, committed one is counted
+    let first = r["result"]["read"][0]["id"].as_u64().unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
+    s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
+    s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [first], "rating": 5})).unwrap();
+    let r = loop {
+        let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+        if r["running"] == false {
+            break r;
+        }
+    };
+    assert_eq!(r["result"]["failed"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
