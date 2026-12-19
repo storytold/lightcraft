@@ -140,7 +140,8 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
         let got = match crate::import::probe_with(&probe, std::slice::from_ref(&path)).pop() {
             Some(Ok(info)) => {
                 let got = ops_for(s, id, db, name, &info);
-                if got.is_ok() {
+                // only a file that names no lens model: a model that merely looks like a specification is a name
+                if got.is_ok() && info.lens_by_spec {
                     keys.extend(crate::lens_memory::LensKey::spec(&info.meta.camera, &info.meta.lens));
                 }
                 got

@@ -107,8 +107,9 @@ fn raw(id: u64) -> Photo {
     p
 }
 
-/// A session whose files read as `lens` (the lens field the import gives them).
-fn session(lens: &'static str) -> Session {
+/// A session whose files read as `lens` (the lens field the import gives them); `by_spec` when the file names no lens
+/// model and the field is made from its specification.
+fn session(lens: &'static str, by_spec: bool) -> Session {
     let mut s = Session::new();
     for id in [1, 2] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(raw(id)) }).unwrap();
@@ -117,7 +118,14 @@ fn session(lens: &'static str) -> Session {
         let mut meta = lightcraft_catalog::Meta { focal_mm: Some(35.0), ..Default::default() };
         meta.camera = "Testcam TC-1".into();
         meta.lens = lens.into();
-        Ok(crate::media::ProbeInfo { width: 600, height: 400, orientation: Some(Orientation::Normal), meta, ..Default::default() })
+        Ok(crate::media::ProbeInfo {
+            width: 600,
+            height: 400,
+            orientation: Some(Orientation::Normal),
+            meta,
+            lens_by_spec: by_spec,
+            ..Default::default()
+        })
     }));
     s.media.file_bytes = Some(Arc::new(|_: &str| Err("not read in tests".to_string())));
     s
@@ -130,7 +138,7 @@ fn choosing_remembers_only_for_a_lens_the_file_names_by_specification_and_forget
     let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     lens_memory::forget_all();
     let db = db();
-    let mut s = session(SPEC_24_70);
+    let mut s = session(SPEC_24_70, true);
     let r = crate::cmd::lens_choice::choose_from(&mut s, &db, VR, &[PhotoId(1)]).unwrap();
     assert_eq!(r["remembered"], 1, "{r}");
     assert_eq!(lens_memory::get(&key(SPEC_24_70)).as_deref(), Some(VR));
@@ -138,8 +146,13 @@ fn choosing_remembers_only_for_a_lens_the_file_names_by_specification_and_forget
     assert_eq!(again["remembered"], 0, "the same choice again changes nothing: {again}");
 
     lens_memory::forget_all();
-    let mut named = session("Testcam 24-70mm f/2.8E VR");
+    let mut named = session("Testcam 24-70mm f/2.8E VR", false);
     let r = crate::cmd::lens_choice::choose_from(&mut named, &db, VR, &[PhotoId(1)]).unwrap();
+    assert_eq!(r["remembered"], 0, "{r}");
+    assert!(lens_memory::get(&key(SPEC_24_70)).is_none());
+    // a lens model that only looks like a specification is still a name the file gave
+    let mut spec_text = session(SPEC_24_70, false);
+    let r = crate::cmd::lens_choice::choose_from(&mut spec_text, &db, VR, &[PhotoId(1)]).unwrap();
     assert_eq!(r["remembered"], 0, "{r}");
     assert!(lens_memory::get(&key(SPEC_24_70)).is_none());
 
@@ -166,4 +179,39 @@ fn a_choice_makes_photos_that_found_nothing_be_read_again() {
     assert!(coverage() == crate::cmd::lens_refresh::Coverage::Known, "and are listed");
     lens_memory::forget_all();
     assert_eq!(stamp(&db), before, "nothing remembered, the stamps are as they were");
+}
+
+/// A choice added makes photos that took a profile from the database be read again (it may be another one now);
+/// forgetting only lets photos that found nothing be read again: those that have a profile keep it.
+#[test]
+fn forgetting_choices_leaves_photos_that_have_a_profile_alone() {
+    let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    lens_memory::forget_all();
+    let (replaced, generation) = (crate::lens_profiles::replacements(), crate::lens_profiles::generation());
+    lens_memory::remember(key(SPEC_24_70), VR);
+    assert_ne!(crate::lens_profiles::replacements(), replaced, "a new choice may change a profile the database gave");
+    let (replaced, generation_before) = (crate::lens_profiles::replacements(), crate::lens_profiles::generation());
+    assert_ne!(generation_before, generation);
+    assert_eq!(lens_memory::forget_all(), 1);
+    assert_eq!(crate::lens_profiles::replacements(), replaced, "forgetting replaces no profile");
+    assert_ne!(crate::lens_profiles::generation(), generation_before, "but photos with none are looked up again");
+}
+
+/// What is saved is read back: a choice that would make the file larger than the largest file read is refused, and
+/// the choices kept so far stay.
+#[test]
+fn the_remembered_choices_stay_within_what_is_read_back() {
+    let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    lens_memory::forget_all();
+    let long = "x".repeat(200_000);
+    let mut kept = 0;
+    for i in 0..100 {
+        let key = LensKey::Spec { camera: format!("cam {i}"), lens: SPEC_24_70.into() };
+        if !lens_memory::remember(key, &long) {
+            break;
+        }
+        kept += 1;
+    }
+    assert!(kept > 0 && kept < 100, "the byte budget ends it: {kept}");
+    assert_eq!(lens_memory::forget_all(), kept, "everything accepted is still there");
 }
