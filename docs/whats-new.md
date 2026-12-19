@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Large libraries
+- Saving follows what changed, not the size of the library: the catalog file is rewritten when the changes since the
+  last rewrite have grown to a quarter of its size, where it used to be rewritten every 2000 changes. Importing 100,000
+  photos rewrote it 50 times (9.4 GB written); it is now 15 times (2.1 GB). Quitting no longer rewrites a large
+  catalog for a handful of changes. In the browser, where every save rewrites the whole log, the catalog is still
+  rewritten every 2000 changes. Numbers and the measurements behind them: `docs/catalog-persistence.md`.
+  A session that ends without a quit can leave up to 256 MB of log to replay at the next open.
+
 ### Automatic sources for spots near a photo's edge
 - A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
   that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
@@ -1492,13 +1500,6 @@
   in a flat area the noise alone decided which. Where neither guess is clearly better it now blends the two, so the
   noise looks like grain. Edges are as sharp as before. Thumbnails and previews that LightCraft rendered from a raw
   are redrawn; the camera's own embedded preview, shown for an unedited raw until its render is ready, is unchanged.
-
-### Large libraries
-- Saving follows what changed, not the size of the library: the catalog file is rewritten when the changes since the
-  last rewrite have grown to a quarter of its size, where it used to be rewritten every 2000 changes. Importing 100,000
-  photos rewrote it 50 times (9.4 GB written); it is now 15 times (2.1 GB). Quitting no longer rewrites a large
-  catalog for a handful of changes. In the browser, where every save rewrites the whole log, the catalog is still
-  rewritten every 2000 changes. Numbers and the measurements behind them: `docs/catalog-persistence.md`.
 
 ### Tab leaves the name field in New Album, New Smart Album and the name prompts
 - In New Album, New Smart Album, Save Metadata Preset and the other dialogs with one name field, the field has the

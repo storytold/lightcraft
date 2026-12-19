@@ -353,6 +353,47 @@ mod tests {
         assert_eq!(s.library.as_ref().unwrap().journal().policy.snapshot_share, 0);
     }
 
+    /// Over the browser's store a long log is compacted into a new snapshot by its length alone: after enough
+    /// commands the stored `catalog.snap` is replaced and `catalog.log` is shorter than the threshold, and
+    /// opening again from the stored files has the last edit. (The journal's policy can't be lowered from
+    /// here, so this runs more commands than the browser policy's `max_records`.)
+    #[test]
+    fn a_long_log_is_compacted_into_the_stored_snapshot() {
+        let mut disk = BTreeMap::new();
+        let files = Files::default();
+        let mut s = Session::new();
+        let stores = LibraryStores { dir: "browser".into(), catalog: Box::new(files.store()), files: Box::new(files.store()), on_disk: false };
+        s.open_library_in(stores, true).unwrap();
+        let max_records = s.library.as_ref().unwrap().journal().policy.max_records;
+        let id = s.selection.active.unwrap();
+        flush(&files, &mut disk);
+        let before = disk.get("catalog.snap").cloned().expect("the new library's snapshot is stored");
+        let records = |disk: &BTreeMap<String, Vec<u8>>| disk.get("catalog.log").map_or(0, |l| l.iter().filter(|b| **b == b'\n').count() as u64);
+        let mut rating = 0;
+        for i in 0..max_records + 100 {
+            rating = i % 5 + 1;
+            s.execute("photo.rate", &json!({"rating": rating})).unwrap();
+            if i % 100 == 99 {
+                flush(&files, &mut disk);
+                if disk.get("catalog.snap") != Some(&before) {
+                    break;
+                }
+            }
+        }
+        s.persist().unwrap();
+        flush(&files, &mut disk);
+        assert_ne!(disk.get("catalog.snap"), Some(&before), "the long log was compacted into a new snapshot");
+        assert!(records(&disk) < max_records, "the stored log is shorter than the threshold: {} records", records(&disk));
+        let files2 = Files::default();
+        for (k, v) in &disk {
+            files2.preload(k, v.clone());
+        }
+        let mut s2 = Session::new();
+        let stores = LibraryStores { dir: "browser".into(), catalog: Box::new(files2.store()), files: Box::new(files2.store()), on_disk: false };
+        s2.open_library_in(stores, true).unwrap();
+        assert_eq!(u64::from(s2.catalog.photo(id).unwrap().rating), rating, "the last edit survived");
+    }
+
     #[test]
     fn modification_order_puts_snapshot_before_log_reset() {
         let f = Files::default();

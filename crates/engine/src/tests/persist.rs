@@ -494,6 +494,48 @@ fn close_rewrites_a_large_snapshot_only_when_the_log_is_long() {
     assert_eq!(s2.catalog.photo(id).unwrap().rating, 5);
 }
 
+/// A large snapshot is rewritten on close once the log is long, whatever `close_bytes` says: after a quit the log
+/// is never longer than that. The log is long here (one record) but not due for compaction in the session, since
+/// one record is far smaller than the snapshot.
+#[test]
+fn close_compacts_a_long_log_of_a_large_snapshot() {
+    let store = Flaky::default();
+    let mut s = open(&store, true);
+    let id = s.selection.active.unwrap();
+    s.library.as_mut().unwrap().journal_mut().policy =
+        SnapshotPolicy { max_records: 1, max_bytes: u64::MAX, snapshot_share: 1, log_cap_bytes: u64::MAX, close_bytes: 0 };
+    let before = store.files.get("catalog.snap").unwrap();
+    s.execute("photo.rate", &json!({"rating": 1})).unwrap();
+    assert!(!store.files.get("catalog.log").unwrap_or_default().is_empty(), "not compacted in the session");
+    assert_eq!(store.files.get("catalog.snap").unwrap(), before);
+    s.close_library().unwrap();
+    assert!(store.files.get("catalog.log").unwrap_or_default().is_empty(), "closing compacted the long log");
+    assert_ne!(store.files.get("catalog.snap").unwrap(), before, "the snapshot was rewritten");
+    drop(s);
+    assert_eq!(open(&store, true).catalog.photo(id).unwrap().rating, 1);
+}
+
+/// A library whose upgrade could not be written when it was opened is upgraded when it is closed once the disk
+/// takes writes again, however large its snapshot and short its log.
+#[test]
+fn close_writes_an_upgrade_that_could_not_be_written() {
+    let store = Flaky::default();
+    let older =
+        format!("{{\"format\":\"lightcraft-catalog\",\"version\":8,\"seq\":0,\"catalog\":{}}}\n", lightcraft_catalog::Catalog::new().to_snapshot());
+    store.files.set("catalog.snap", older.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false);
+    let version = |store: &Flaky| {
+        let head: serde_json::Value = serde_json::from_slice(&store.files.get("catalog.snap").unwrap()).unwrap();
+        head["version"].as_u64().unwrap()
+    };
+    assert_eq!(version(&store), 8, "the upgrade could not be written at open");
+    s.library.as_mut().unwrap().journal_mut().policy.close_bytes = 0;
+    store.set_failing(false);
+    s.close_library().unwrap();
+    assert_eq!(version(&store), u64::from(lightcraft_catalog::journal::VERSION), "closing wrote the upgrade");
+}
+
 /// A quit whose flush of the log fails without the log's thread holding anything it can name (it timed out, or the
 /// thread is gone) still writes the closing snapshot of a large catalog: the quit comes after `flush_log` failed, and
 /// the snapshot is what saves the records the log may not have.
