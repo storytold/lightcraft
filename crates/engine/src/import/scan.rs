@@ -368,6 +368,32 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
             }
         }
     }
+    // The import restores a deleted DNG photo from its own file only when the file has the recorded bytes (the
+    // stored DNG is verified before it is relinked, and a file that differs fails). Those files are read here, so
+    // the review does not offer a restore by path that the import then refuses.
+    let deleted_dngs: Vec<(String, String)> = files
+        .iter()
+        .filter_map(|f| {
+            let (id, c, _) = by_path.get(Path::new(f))?;
+            let p = input.library.photo(*id)?;
+            if !p.deleted || p.local || c.local || !p.format.eq_ignore_ascii_case("DNG") {
+                return None;
+            }
+            crate::cmd::missing::stored_hash(p).map(|h| (f.clone(), h.to_owned()))
+        })
+        .collect();
+    let dng_paths: Vec<String> = deleted_dngs.iter().map(|(f, _)| f.clone()).collect();
+    let dng_reads = probe_all(input.probe.as_ref(), &dng_paths, &std::sync::atomic::AtomicUsize::new(0), &progress.cancel);
+    let mut unverified: HashMap<PathBuf, String> = HashMap::new();
+    for ((f, recorded), read) in deleted_dngs.into_iter().zip(dng_reads) {
+        let why = match read {
+            Ok(info) if info.content_hash.as_deref() == Some(recorded.as_str()) => continue,
+            Ok(info) if info.format.eq_ignore_ascii_case("DNG") => "this DNG could not be verified as the deleted photo's original".to_owned(),
+            Ok(_) => "the file at this deleted photo's path has changed".to_owned(),
+            Err(e) => e,
+        };
+        unverified.insert(PathBuf::from(f), why);
+    }
     let todo: Vec<String> = files.iter().filter(|f| !by_path.contains_key(Path::new(f))).cloned().collect();
     progress.total.store(todo.len(), Relaxed);
     // probes from a preceding `scan` are reused when the file is unchanged (same size); a file that
@@ -402,6 +428,13 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         if let Some((_, c, hash)) = by_path.get(Path::new(&f)) {
             let mut c = c.clone();
             c.name = Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
+            // a deleted photo's file that cannot be verified as its own is not a restore by path
+            if let Some(why) = unverified.remove(Path::new(&f)) {
+                c.duplicate = None;
+                c.error = Some(why);
+                out.push(c);
+                continue;
+            }
             // a browsed file the library has the content of (or an earlier file here promotes) is a duplicate
             if c.local
                 && let Some(h) = hash

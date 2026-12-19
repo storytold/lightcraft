@@ -6250,6 +6250,9 @@ fn assert_plain_dng_restore(s: &mut Session, id: PhotoId, paths: &[String], outp
 
     s.execute("photo.delete", &json!({"ids": [id.0]})).unwrap();
     std::fs::write(output, changed_dng_sample(bytes)).unwrap();
+    let scanned = crate::import::scan(s, &[output.to_string()]);
+    assert!(scanned[0].duplicate.is_none(), "not offered as a restore by path: {scanned:?}");
+    assert!(scanned[0].error.as_deref().is_some_and(|e| e.contains("deleted photo")), "the review says why: {scanned:?}");
     let stale = crate::import::import_with(s, &paths[..1], &ImportOptions::default()).unwrap();
     assert!(stale.failed.len() == 1 && stale.imported.is_empty() && stale.restored.is_empty(), "{stale:?}");
     assert!(s.catalog.photo(id).unwrap().deleted);
