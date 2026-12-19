@@ -826,6 +826,7 @@ fn a_shared_original_stays_when_undo_retries_its_sidecar_and_redo_runs() {
 
     let r = work.finish(&mut s, "photo.trashFiles").unwrap();
     assert_eq!((r["trashed"].as_u64(), r["shared"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert!(r["failed"][0]["why"].as_str().unwrap().contains("1 file could not be put back"), "{r}");
     assert!(exists(&a) && has(&s, shared));
     assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "new");
     std::fs::remove_file(&sidecar).unwrap();
@@ -1582,6 +1583,56 @@ fn a_folder_link_retargeted_after_the_original_moves_keeps_both_sidecars() {
 
 #[cfg(unix)]
 #[test]
+fn a_retargeted_catalog_folder_does_not_redirect_rollback_undo_or_redo() {
+    const C: &str = "photo.trashFiles";
+    for rollback in [false, true] {
+        let dir = Scratch::new(if rollback { "retarget-rollback" } else { "retarget-undo" });
+        let original = dir.file("original/a.jpg", "A");
+        let sidecar = dir.file("original/a.xmp", "old");
+        dir.file("other/unrelated.jpg", "B");
+        let link = dir.0.join("photos/link");
+        std::os::unix::fs::symlink(dir.0.join("photos/original"), &link).unwrap();
+        let linked = dir.at("link/a.jpg");
+        let linked_sidecar = dir.at("link/a.xmp");
+        let mut s = session(&dir);
+        s.media.availability.run_in_background(Arc::new(|| {}));
+        let id = PhotoId(add(&mut s, &linked));
+        let mut plan = TrashPlan::new(&s, &[id], C).unwrap();
+        let stop = AtomicBool::new(false);
+        let survey = plan.survey(&stop, None);
+        plan.resolve(&s, &survey).unwrap();
+        let work = plan.work_real(survey, &HashSet::new(), &stop, None);
+        cache_missing(&s, &[original.clone(), sidecar.clone(), linked.clone(), linked_sidecar.clone()]);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(dir.0.join("photos/other"), &link).unwrap();
+
+        if rollback {
+            assert_eq!(work.put_back(), None);
+        } else {
+            let r = work.finish(&mut s, C).unwrap();
+            assert_eq!(r["trashed"], 2, "{r}");
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "old");
+        assert!(!exists(&linked) && !exists(&linked_sidecar));
+        assert!(s.media.availability.is_gone(&linked) && s.media.availability.is_gone(&linked_sidecar));
+        assert!(!s.media.availability.is_gone(&original) && !s.media.availability.is_gone(&sidecar));
+
+        if !rollback {
+            std::fs::write(&linked, "NEW").unwrap();
+            std::fs::write(&linked_sidecar, "unchanged").unwrap();
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert!(!exists(&original) && !exists(&sidecar));
+            assert_eq!(std::fs::read_to_string(&linked).unwrap(), "NEW");
+            assert_eq!(std::fs::read_to_string(&linked_sidecar).unwrap(), "unchanged");
+            assert_eq!(in_bin(&dir).len(), 2);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn erasing_a_file_keeps_it_for_a_link_elsewhere_that_leads_through_it() {
     let dir = Scratch::new("links-through");
     let (keeps, plain, entry) = (dir.file("nas/one/b.jpg", "B"), dir.file("nas/two/b.jpg", "B"), dir.file("nas/three/t/b.jpg", "T"));
@@ -1714,6 +1765,37 @@ fn a_failed_rollback_counts_the_file_that_stayed_in_the_trash() {
         assert_eq!(std::fs::read_to_string(&a).unwrap(), "NEW");
         assert!(exists(&sidecar));
         assert!(s.media.availability.is_gone(&a) && !s.media.availability.is_gone(&sidecar));
+    }
+}
+
+#[test]
+fn rollback_reports_originals_lost_from_the_trash_without_counting_them_as_trashed() {
+    const C: &str = "photo.trashFiles";
+    for swapped in [false, true] {
+        let dir = Scratch::new(if swapped { "swapped-rollback" } else { "emptied-rollback" });
+        let a = dir.file("a.jpg", "A");
+        let sidecar = dir.file("a.xmp", "XMP");
+        let mut s = session(&dir);
+        let id = PhotoId(add(&mut s, &a));
+        let mut plan = TrashPlan::new(&s, &[id], C).unwrap();
+        let stop = AtomicBool::new(false);
+        let survey = plan.survey(&stop, None);
+        plan.resolve(&s, &survey).unwrap();
+        let work = plan.work_real(survey, &HashSet::new(), &stop, None);
+        let trashed = dir.0.join("bin/1-a.jpg");
+        std::fs::remove_file(&trashed).unwrap();
+        if swapped {
+            std::fs::write(&trashed, "unrelated").unwrap();
+        }
+        s.commit("Delete", s.catalog.delete_photos_permanently_ops(&[id])).unwrap();
+
+        let r = work.finish(&mut s, C).unwrap();
+        assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64()), (Some(0), Some(0)), "{r}");
+        assert!(r["failed"][0]["why"].as_str().unwrap().contains("1 file could not be put back"), "{r}");
+        assert!(!exists(&a) && exists(&sidecar));
+        if swapped {
+            assert_eq!(std::fs::read_to_string(trashed).unwrap(), "unrelated");
+        }
     }
 }
 
@@ -1975,4 +2057,49 @@ fn approved_erase_keeps_its_library_open_until_finish() {
     work.finish(&mut s, "photo.trashFiles").unwrap();
     assert!(!has(&s, id.0));
     s.open_library(&next, false).unwrap();
+}
+
+#[test]
+fn a_new_missing_case_variant_keeps_an_original_only_on_a_case_insensitive_disk() {
+    let dir = Scratch::new("new-case-alias");
+    let upper = dir.file("IMG.jpg", "original");
+    let lower = dir.at("img.jpg");
+    let is_alias = exists(&lower);
+    let mut s = session(&dir);
+    let id = PhotoId(add(&mut s, &upper));
+    let mut plan = TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
+    let stop = AtomicBool::new(false);
+    let survey = plan.survey(&stop, None);
+    plan.resolve(&s, &survey).unwrap();
+    let work = plan.work_real(survey, &HashSet::new(), &stop, None);
+    let other = add(&mut s, &lower);
+    let r = work.finish(&mut s, "photo.trashFiles").unwrap();
+    assert_eq!((r["shared"].as_u64(), r["trashed"].as_u64()), (Some(u64::from(is_alias)), Some(u64::from(!is_alias))), "{r}");
+    assert_eq!(exists(&upper), is_alias);
+    assert!(has(&s, other) && !has(&s, id.0));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_alias_through_another_directory_keeps_the_original_and_sidecar() {
+    let dir = Scratch::new("new-linked-alias");
+    let original = dir.file("original/a.jpg", "A");
+    let sidecar = dir.file("original/a.xmp", "XMP");
+    std::os::unix::fs::symlink(dir.0.join("photos/original"), dir.at("link")).unwrap();
+    let linked = dir.at("link/a.jpg");
+    let mut s = session(&dir);
+    s.media.availability.run_in_background(Arc::new(|| {}));
+    let id = PhotoId(add(&mut s, &original));
+    let mut plan = TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
+    let stop = AtomicBool::new(false);
+    let survey = plan.survey(&stop, None);
+    plan.resolve(&s, &survey).unwrap();
+    let work = plan.work_real(survey, &HashSet::new(), &stop, None);
+    let other = add(&mut s, &linked);
+    cache_missing(&s, std::slice::from_ref(&linked));
+    let r = work.finish(&mut s, "photo.trashFiles").unwrap();
+    assert_eq!((r["shared"].as_u64(), r["trashed"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert!(has(&s, other) && !has(&s, id.0) && exists(&sidecar));
+    assert_eq!(std::fs::read_to_string(&linked).unwrap(), "A");
+    assert!(!s.media.availability.is_gone(&linked));
 }

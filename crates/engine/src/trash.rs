@@ -183,9 +183,21 @@ fn refuse_folder(path: &Path) -> Result<(), BinError> {
 /// A file a step moved out of its place.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trashed {
-    /// Where it was, under its exact name (a sidecar's spelling is its own).
+    /// Its catalog spelling, or the sidecar's name under the catalog folder.
     pub from: PathBuf,
+    /// The entry moved, under the resolved parent. A final symlink moves as a link.
+    pub origin: PathBuf,
     pub now: Whereabouts,
+}
+
+impl Trashed {
+    pub(crate) fn still_trashed(&self) -> bool {
+        match &self.now {
+            Whereabouts::At { path, mark } => mark.as_ref().is_some_and(|was| FileMark::of(path).as_ref() == Some(was)),
+            Whereabouts::InTrash => true,
+            _ => false,
+        }
+    }
 }
 
 /// What became of a file `photo.trashFiles` took.
@@ -240,19 +252,37 @@ impl FileMark {
 /// A file undo put back, which a redo takes to the Trash again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Restored {
-    /// Where it is.
     from: PathBuf,
+    origin: PathBuf,
     /// What it looked like when it was put back (`None`: not checked, as for a sidecar).
     mark: Option<FileMark>,
 }
 
 impl Restored {
-    /// The file just put back at `from`. A sidecar is not marked: LightCraft and other apps
+    /// The file just put back at its origin. A sidecar is not marked: LightCraft and other apps
     /// rewrite sidecars, and whatever is there is still the photo's.
-    fn at(from: &Path) -> Restored {
-        let sidecar = from.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp"));
-        Restored { from: from.to_path_buf(), mark: if sidecar { None } else { FileMark::of(from) } }
+    fn at(file: &Trashed) -> Restored {
+        let sidecar = file.origin.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp"));
+        Restored { from: file.from.clone(), origin: file.origin.clone(), mark: if sidecar { None } else { FileMark::of(&file.origin) } }
     }
+}
+
+/// The recorded parent may have been removed, in which case put-back can recreate it.
+/// Refuse an existing component that now redirects the recorded origin through a link.
+fn check_origin(path: &Path) -> std::io::Result<()> {
+    for dir in path.ancestors().skip(1).filter(|d| !d.as_os_str().is_empty()) {
+        match std::fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(_) if dir.canonicalize()? != dir => return Err(std::io::Error::other("the original folder now leads somewhere else")),
+            Ok(_) => break,
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn proven_alias(origin: &Path, alias: &Path) -> bool {
+    lightcraft_catalog::safe_file::same_file_identity(origin, alias) == Some(true)
 }
 
 impl Whereabouts {
@@ -283,16 +313,41 @@ impl Taken {
         std::iter::once(&self.original).chain(&self.sidecars)
     }
 
-    /// Put the original back for another photo. If its path is occupied or the Trash cannot
-    /// restore it, keep the sidecars with it. Keep an undo record for any sidecars still out.
-    pub(crate) fn restore_shared(&mut self, bin: &dyn Bin, back: &mut Vec<PathBuf>) -> bool {
+    /// Put the original back to verify that a surviving photo can use it. The candidates may
+    /// include case variants whose identity can only be checked once the entry exists again.
+    pub(crate) fn restore_shared(&mut self, candidates: &[PathBuf], bin: &dyn Bin, back: &mut Vec<PathBuf>) -> (bool, Option<String>) {
         let mut undone = Undone::default();
-        if !matches!(undone.put(&self.original, &self.aliases, bin, back), Place::Back(_)) {
-            return false;
+        let mut found = Vec::new();
+        let Place::Back(original) = undone.put(&self.original, &self.aliases, bin, &mut found) else {
+            return (false, undone.note());
+        };
+        let mut shared = false;
+        for path in candidates.iter().filter(|path| proven_alias(&original.origin, path)) {
+            shared = true;
+            found.push(path.clone());
         }
+        if !shared {
+            let (taken, went) = take_again(&original, bin);
+            self.original = taken;
+            if went {
+                return (false, None);
+            }
+            back.extend(found);
+            for sidecar in &mut self.sidecars {
+                if let Place::Back(restored) = undone.put(sidecar, &[], bin, back) {
+                    *sidecar = in_place(&restored);
+                }
+            }
+            let mut why = "the original was put back to check a possible alias and could not be moved to the Trash again".to_string();
+            if let Some(note) = undone.note() {
+                why.push_str(&format!("; {note}"));
+            }
+            return (false, Some(why));
+        }
+        back.extend(found);
         self.original.now = Whereabouts::Shared;
         self.sidecars.retain(|sidecar| matches!(undone.put(sidecar, &[], bin, back), Place::Out(_)));
-        true
+        (true, undone.note())
     }
 }
 
@@ -346,6 +401,7 @@ pub(crate) fn files(n: usize) -> String {
 #[derive(Default)]
 struct Undone {
     failed: usize,
+    still_trashed: usize,
     elsewhere: usize,
     erased: usize,
     why: Option<String>,
@@ -360,17 +416,17 @@ impl Undone {
                 let put = if FileMark::swapped(mark, path) {
                     Err("another file has its name in the Trash now".to_string())
                 } else {
-                    bin.put_back(path, &t.from).map_err(|e| e.to_string())
+                    check_origin(&t.origin).and_then(|()| bin.put_back(path, &t.origin)).map_err(|e| e.to_string())
                 };
                 match put {
                     Ok(()) => {
-                        back.push(t.from.clone());
-                        // A folder link may have been retargeted while the file was out.
-                        back.extend(aliases.iter().filter(|p| lightcraft_catalog::safe_file::same_file(&t.from, p)).cloned());
-                        return Place::Back(Restored::at(&t.from));
+                        back.push(t.origin.clone());
+                        back.extend(std::iter::once(&t.from).chain(aliases).filter(|p| **p != t.origin && proven_alias(&t.origin, p)).cloned());
+                        return Place::Back(Restored::at(t));
                     }
                     Err(e) => {
                         self.failed += 1;
+                        self.still_trashed += usize::from(t.still_trashed());
                         self.why.get_or_insert(e);
                     }
                 }
@@ -379,7 +435,9 @@ impl Undone {
             Whereabouts::Erased => self.erased += 1,
             // it never left: nothing to put back, and the next redo takes it again (it keeps its
             // mark: the file may have been swapped while it was in place)
-            Whereabouts::InPlace { mark } => return Place::Back(Restored { from: t.from.clone(), mark: mark.clone() }),
+            Whereabouts::InPlace { mark } => {
+                return Place::Back(Restored { from: t.from.clone(), origin: t.origin.clone(), mark: mark.clone() });
+            }
             Whereabouts::Shared => {}
         }
         Place::Out(t.clone())
@@ -388,7 +446,8 @@ impl Undone {
     fn note(&self) -> Option<String> {
         let mut notes = Vec::new();
         if self.failed > 0 {
-            notes.push(format!("{} could not be put back from the Trash ({})", files(self.failed), self.why.clone().unwrap_or_default()));
+            let first = if self.failed > 1 { "first failure: " } else { "" };
+            notes.push(format!("{} could not be put back from the Trash ({first}{})", files(self.failed), self.why.as_deref().unwrap_or_default()));
         }
         if self.elsewhere > 0 {
             let (are, them) = if self.elsewhere == 1 { ("1 file is".to_string(), "it") } else { (format!("{} files are", self.elsewhere), "them") };
@@ -416,18 +475,18 @@ enum Original {
 
 /// `r` stays where it is (a redo could not move it to the Trash).
 fn in_place(r: &Restored) -> Trashed {
-    Trashed { from: r.from.clone(), now: Whereabouts::InPlace { mark: r.mark.clone() } }
+    Trashed { from: r.from.clone(), origin: r.origin.clone(), now: Whereabouts::InPlace { mark: r.mark.clone() } }
 }
 
 /// Move `r` to the Trash again: where it is now, and whether it went. (Never erased without being
 /// asked: a file that can't go stays where it is, and is not lost sight of.)
-fn take_again(r: &Restored, path: &Path, bin: &dyn Bin) -> (Trashed, bool) {
+fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, bool) {
     // (another file took the place: it is not the photo's, the Trash is not asked)
-    if FileMark::swapped(&r.mark, path) {
+    if check_origin(&r.origin).is_err() || FileMark::swapped(&r.mark, &r.origin) {
         return (in_place(r), false);
     }
-    match bin.trash(path) {
-        Ok(at) => (Trashed { from: r.from.clone(), now: Whereabouts::in_trash(at) }, true),
+    match bin.trash(&r.origin) {
+        Ok(at) => (Trashed { from: r.from.clone(), origin: r.origin.clone(), now: Whereabouts::in_trash(at) }, true),
         Err(_) => (in_place(r), false),
     }
 }
@@ -436,6 +495,10 @@ fn take_again(r: &Restored, path: &Path, bin: &dyn Bin) -> (Trashed, bool) {
 fn used_beside(listings: &mut HashMap<PathBuf, Option<Listing>>, sidecar: &Path) -> bool {
     let Some(folder) = sidecar.parent() else { return true };
     listings.entry(folder.to_path_buf()).or_insert_with(|| Listing::read(folder)).as_ref().is_none_or(|entries| entries.owners.holds(sidecar))
+}
+
+fn catalog_folder_still_matches(file: &Restored) -> bool {
+    file.from.parent().zip(file.origin.parent()).is_some_and(|(catalog, physical)| proven_alias(physical, catalog))
 }
 
 impl TrashStep {
@@ -456,7 +519,7 @@ impl TrashStep {
                     }
                     returned.push(Returned { original, aliases: taken.aliases.clone(), sidecars });
                 }
-                Ran { next: TrashStep::Again(returned), note: undone.note(), back, still_trashed: undone.failed + undone.elsewhere }
+                Ran { next: TrashStep::Again(returned), note: undone.note(), back, still_trashed: undone.still_trashed + undone.elsewhere }
             }
             TrashStep::Again(groups) => {
                 let (mut failed, mut stays) = (0usize, 0usize);
@@ -468,13 +531,13 @@ impl TrashStep {
                         Place::Back(r) => &r.from,
                         Place::Out(t) => &t.from,
                     };
-                    let folder =
-                        if g.sidecars.iter().any(|p| matches!(p, Place::Back(_))) { from.parent().and_then(|p| p.canonicalize().ok()) } else { None };
+                    let check_folder = g.sidecars.iter().any(|p| matches!(p, Place::Back(_)));
+                    let folder = check_folder.then(|| from.parent().and_then(|p| p.canonicalize().ok()));
                     let (original, state) = match &g.original {
                         Place::Out(t) if t.now == Whereabouts::Shared => (t.clone(), Original::Shared),
                         Place::Out(t) => (t.clone(), Original::Out),
                         Place::Back(r) => {
-                            let (t, went) = take_again(r, &r.from, bin);
+                            let (t, went) = take_again(r, bin);
                             if went {
                                 (t, Original::Went)
                             } else {
@@ -489,7 +552,7 @@ impl TrashStep {
                 let mut listings = HashMap::new();
                 for ((g, (state, folder)), taken) in groups.iter().zip(states).zip(&mut next) {
                     let parent = taken.original.from.parent();
-                    let folder = folder.filter(|real| parent.and_then(|p| p.canonicalize().ok()).as_ref() == Some(real));
+                    let retargeted = folder.is_some_and(|before| parent.and_then(|p| p.canonicalize().ok()) != before);
                     for place in &g.sidecars {
                         let t = match place {
                             Place::Out(t) => t.clone(),
@@ -500,25 +563,21 @@ impl TrashStep {
                                 in_place(r)
                             }
                             Place::Back(r) => {
-                                let name = r.from.file_name().filter(|_| r.from.parent() == parent);
-                                match folder.as_deref().zip(name).map(|(folder, name)| folder.join(name)) {
-                                    Some(path)
-                                        if library_uses(&r.from) || (path != r.from && library_uses(&path)) || used_beside(&mut listings, &path) =>
-                                    {
-                                        stays += 1;
-                                        in_place(r)
-                                    }
-                                    Some(path) => {
-                                        let (t, went) = take_again(r, &path, bin);
-                                        if !went {
-                                            failed += 1;
-                                        }
-                                        t
-                                    }
-                                    None => {
+                                if retargeted || r.origin.parent() != taken.original.origin.parent() || check_origin(&r.origin).is_err() {
+                                    failed += 1;
+                                    in_place(r)
+                                } else if library_uses(&r.origin)
+                                    || (r.origin != r.from && catalog_folder_still_matches(r) && library_uses(&r.from))
+                                    || used_beside(&mut listings, &r.origin)
+                                {
+                                    stays += 1;
+                                    in_place(r)
+                                } else {
+                                    let (t, went) = take_again(r, bin);
+                                    if !went {
                                         failed += 1;
-                                        in_place(r)
                                     }
+                                    t
                                 }
                             }
                         };
@@ -1909,11 +1968,11 @@ mod tests {
 
     /// A file put back that is not there to be read, so it carries no mark.
     fn restored(from: &str) -> Restored {
-        Restored { from: from.into(), mark: None }
+        Restored { from: from.into(), origin: from.into(), mark: None }
     }
 
     fn trashed(from: &str, now: Whereabouts) -> Trashed {
-        Trashed { from: from.into(), now }
+        Trashed { from: from.into(), origin: from.into(), now }
     }
 
     fn taken(original: Trashed, sidecars: Vec<Trashed>) -> Taken {
