@@ -47,12 +47,7 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     check(ui, "settings.closeDialogsOutside", &mut app.ui.settings.close_dialogs_outside, "Close a dialog by clicking outside it");
     heading(ui, t, "External Editing");
     row(ui, t, crate::i18n::tr("PhotoCraft"), |ui| {
-        field(
-            ui,
-            crate::text_field::TextField::singleline("field:photocraftPath", &mut app.ui.settings.photocraft_path)
-                .hint(crate::i18n::tr("Found automatically"))
-                .width(220.0),
-        );
+        program_field(app, ui, "field:photocraftPath", crate::i18n::tr("Found automatically"), |s| &mut s.photocraft_path);
     });
     edit_file_rows(ui, t, "photocraftFile", &mut app.ui.settings.photocraft_file);
     hint(
@@ -63,12 +58,7 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         ),
     );
     row(ui, t, crate::i18n::tr("Other editor"), |ui| {
-        field(
-            ui,
-            crate::text_field::TextField::singleline("field:externalEditor", &mut app.ui.settings.external_editor)
-                .hint(crate::i18n::tr("System default"))
-                .width(220.0),
-        );
+        program_field(app, ui, "field:externalEditor", crate::i18n::tr("System default"), |s| &mut s.external_editor);
     });
     edit_file_rows(ui, t, "externalFile", &mut app.ui.settings.external_file);
     hint(ui, t, crate::i18n::tr("Edit in Other Editor (⌥⌘E) opens the copy in this application (an app name on macOS, a program path elsewhere)."));
@@ -81,6 +71,79 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     );
     #[cfg(not(target_arch = "wasm32"))]
     lens_profiles(app, ui, t);
+}
+
+/// The two fields naming a program Edit In starts ([`program_field`]).
+const PROGRAM_FIELDS: [&str; 2] = ["field:photocraftPath", "field:externalEditor"];
+
+/// The field naming a program Edit In starts (`widget`, holding the setting `value` picks). Only
+/// the user's own typing sets it, since a client must not choose what runs (#2551): what a pass
+/// carrying synthetic input (the control channel, MCP) that may edit text changes is taken back,
+/// and so is a cut or paste for the rest of an edit it took part in (the field's menu does those a
+/// pass or two after the click, the host answering a paste with the clipboard's text). Input that
+/// only moves the pointer, scrolls or zooms edits nothing and takes no part. The user's typing in
+/// that edit stays: it never shares a pass with input that may edit ([`LightcraftApp::raw_input_hook`]).
+/// The host's pastes that answer a client's requests for the system clipboard (`ui.clipboard`
+/// paste without text, or any paste the host is asked for in a pass carrying a client's input
+/// that may edit, such as a pick from a field's menu, in another field) are taken back too, one
+/// host paste per outstanding request, since the user's click may have moved the focus here
+/// before the answers came. Both fail closed: when no answer comes (nothing on the clipboard, or
+/// a prompt's input barrier drops it), the user's own next paste here is the one taken back, the
+/// one after that stays; a paste the user asks for in such a pass, or a `ui.clipboard` paste
+/// asked for in one, counts as one more of the client's.
+/// A batch injected on a hidden logic tick reaches the next UI pass with the input that came since;
+/// the user's typing there waits for the pass after it. Giving back the text the edit began with
+/// (Esc) is not choosing a program, so that stays too.
+fn program_field(app: &mut LightcraftApp, ui: &mut egui::Ui, widget: &str, hint: &str, value: fn(&mut crate::state::AppSettings) -> &mut String) {
+    let id = crate::text_field::id(widget);
+    // a batch that only moves the pointer, scrolls or zooms edits nothing, so it is no client's part in the edit
+    let synthetic = app.synthetic_in_flight && app.synthetic_edits;
+    // what the last edit noted counts only while that edit goes on: one left when Settings closed
+    // or its tab changed is not this one's
+    let going_on = crate::text_field::was_editing(ui.ctx(), widget);
+    let client = synthetic || going_on && ui.data(|d| d.get_temp::<bool>(id.with("client"))).unwrap_or(false);
+    let before = value(&mut app.ui.settings).clone();
+    let r = field(ui, crate::text_field::TextField::singleline(widget, value(&mut app.ui.settings)).hint(hint).width(220.0));
+    let live = super::controls::live(ui);
+    let began = going_on.then(|| ui.data(|d| d.get_temp::<String>(id.with("began")))).flatten().unwrap_or_else(|| before.clone());
+    if live {
+        ui.data_mut(|d| {
+            d.insert_temp(id.with("client"), client && r.editing);
+            if r.editing {
+                d.insert_temp(id.with("began"), began.clone());
+            } else {
+                d.remove::<String>(id.with("began"));
+            }
+        });
+    }
+    let now = value(&mut app.ui.settings).clone();
+    if (synthetic || client && app.host_clipboard || app.client_pastes_asked > 0 && app.host_pastes > 0) && now != before && now != began {
+        *value(&mut app.ui.settings) = before;
+        // nor can the field's undo bring it back
+        let text = crate::text_field::text_id(id);
+        if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), text) {
+            state.set_undoer(Default::default());
+            state.store(ui.ctx(), text);
+        }
+        if live {
+            app.toast(ui.ctx(), crate::i18n::tr("Only you can set the editor: type it here yourself"));
+        }
+    }
+}
+
+/// The keyboard focus is on a field naming a program Edit In starts ([`program_field`]).
+pub(crate) fn program_field_focused(ctx: &egui::Context) -> bool {
+    PROGRAM_FIELDS.iter().any(|w| crate::text_field::focused(ctx, w))
+}
+
+/// `event` is an assistive technology's request to a field naming a program Edit In starts
+/// ([`program_field`]): it sets that field's value without giving it the focus first.
+pub(crate) fn program_field_targeted(event: &egui::Event) -> bool {
+    let egui::Event::AccessKitActionRequest(request) = event else { return false };
+    PROGRAM_FIELDS.iter().any(|w| {
+        let id = crate::text_field::id(w);
+        [id, crate::text_field::text_id(id)].iter().any(|id| id.accesskit_id() == request.target_node)
+    })
 }
 
 /// The live General Library/launch section. Host UI state still owns the launch preference.

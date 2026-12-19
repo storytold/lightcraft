@@ -244,6 +244,19 @@ pub struct ImportReport {
     /// Per-photo diagnostics from foreign XMP develop settings that could not be fully carried over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ImportWarning>,
+    /// Photos that kept their own profile because the import's preset (or default preset, or sidecar) names one made
+    /// for another camera, as commands report `keptOwnProfile`.
+    #[serde(rename = "keptOwnProfile", skip_serializing_if = "is_zero")]
+    pub kept_own_profile: usize,
+    /// Which photos those are (ids; [`Self::kept_own_profile`] counts them): a catalogue import goes on from what its
+    /// file step gave each new photo, so a photo that kept its own profile there and isn't given another by the
+    /// catalogue is still reported.
+    #[serde(skip)]
+    pub kept_own_profile_photos: std::collections::BTreeSet<u64>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl ImportReport {
@@ -262,6 +275,8 @@ impl ImportReport {
         self.skipped.unreadable += r.skipped.unreadable;
         self.skipped.unsupported += r.skipped.unsupported;
         self.warnings.extend(r.warnings);
+        self.kept_own_profile += r.kept_own_profile;
+        self.kept_own_profile_photos.extend(r.kept_own_profile_photos);
     }
 }
 
@@ -275,6 +290,9 @@ pub enum ImportWarningCode {
     UprightGeometry,
     /// One or more other XMP develop fields have no LightCraft mapping.
     UnmappedXmp,
+    /// Non-rendering XMP bookkeeping (a digest of state LightCraft does not reuse) was skipped:
+    /// unlike an adjustment it cannot make the photo differ from Lightroom (#3050).
+    SkippedXmpMetadata,
 }
 
 /// The saved Lightroom Upright mode associated with a foreign geometry transform.
