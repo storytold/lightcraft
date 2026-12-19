@@ -208,6 +208,14 @@ fn folder_shortcut_keeps_other_shortcuts_in_the_same_input_batch() {
     frames(&mut h);
     assert!(has(&h, raw), "the captured arrow expands the branch");
     assert_ne!(h.app.ui.show_clipping, clipping, "J also toggles clipping");
+
+    for pressed in [true, false] {
+        for key in [egui::Key::ArrowLeft, egui::Key::ArrowRight] {
+            h.app.synthetic.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: command });
+        }
+    }
+    frames(&mut h);
+    assert!(has(&h, raw), "collapse then expand in one batch leaves the branch open");
 }
 
 /// Selecting a folder in the Library pane and pressing Ctrl/Cmd+Right expands the folder and
@@ -852,7 +860,11 @@ fn focused_folders_leaf_does_not_fall_back_to_selected_branch() {
 
 #[test]
 fn library_collapse_before_draw_wins_over_selection_reveal() {
-    let mut h = start(library(&[("/2025/01/one.jpg", &[], "2025-01-05T10:00:00"), ("/2025/02/two.jpg", &[], "2025-02-05T10:00:00")]));
+    let mut h = start(library(&[
+        ("/2025/01/one.jpg", &[], "2025-01-05T10:00:00"),
+        ("/2025/02/two.jpg", &[], "2025-02-05T10:00:00"),
+        ("/2026/01/three.jpg", &[], "2026-01-05T10:00:00"),
+    ]));
     h.app.run("library.source", json!({"kind": "libraryFolder", "path": "/2025/01"})).unwrap();
     let r = h.app.run("folder.collapseAll", json!({"kind": "libraryFolder", "path": "/2025"})).unwrap();
     assert_eq!(r["open"], false);
@@ -867,6 +879,13 @@ fn library_collapse_before_draw_wins_over_selection_reveal() {
     h.app.run("folder.collapseAll", json!({"kind": "libraryFolder", "path": "/2025"})).unwrap();
     frames(&mut h);
     assert!(!has(&h, "source:libfolder:/2025/01"), "a pending Show in Folders must not undo an explicit collapse");
+
+    h.app.run("app.showInFolders", json!({"id": 3})).unwrap();
+    h.app.run("library.source", json!({"kind": "libraryFolder", "path": "/2025/02"})).unwrap();
+    h.app.run("folder.collapseAll", json!({"kind": "libraryFolder", "path": "/2025"})).unwrap();
+    frames(&mut h);
+    assert!(!has(&h, "source:libfolder:/2025/02"), "an unrelated Show in Folders must not reopen the collapsed branch");
+    assert!(has(&h, "source:libfolder:/2026/01"), "the pending Show in Folders still reveals its own branch");
 }
 
 #[test]

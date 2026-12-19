@@ -231,12 +231,7 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         ui.add_space(below);
     }
     let Some((out, drawn_lead)) = out else { return };
-    let live = ui.is_enabled()
-        && ui.is_visible()
-        && !ui.is_sizing_pass()
-        && !craft::ui::runtime::measure::active(ui.ctx())
-        && out.response.enabled()
-        && out.response.rect.intersects(ui.clip_rect());
+    let live = ui.is_enabled() && ui.is_visible() && !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) && out.response.enabled();
     if !live {
         return;
     }
@@ -262,6 +257,10 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else if out.response.has_focus() {
         // Focus is in the list but names no row yet: the command must not fall back to the selected folder.
         super::set_focused_folder(ui.ctx(), super::FocusedFolder::SectionLeaf(super::SidebarSection::ByDate));
+    }
+    // Clipping suppresses interaction and row updates, but does not move keyboard focus.
+    if !out.response.rect.intersects(ui.clip_rect()) {
+        return;
     }
     if let Some(first) = out.shown.first() {
         super::rows::note_row_height(ui, SALT, first.rect.height());

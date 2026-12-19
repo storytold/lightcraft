@@ -37,7 +37,7 @@ use local::{local_now, local_rows};
 pub(crate) use rows::disclosure_name;
 #[cfg(test)]
 pub(crate) use rows::{INDENT_STEP, MIN_INDENT_STEP, indent_step, step_for};
-use rows::{LIBFOLDER_REVEALED, SCROLL_TO_ROW, SideEvent, SideRow, SideSpec, content_width, set_tree_open, settle_layout, side_list};
+use rows::{SCROLL_TO_ROW, SideEvent, SideRow, SideSpec, content_width, set_tree_open, settle_layout, side_list};
 pub use sections::section_drag_feedback;
 pub(crate) use sections::{PlacedSection, adopt_drags, with_visible_right};
 
@@ -152,7 +152,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 && let Some(path) = app.ui.reveal_folder.take()
             {
                 app.ui.sidebar.reveal(SidebarSection::Folders);
-                ui.data_mut(|d| d.remove::<Option<String>>(egui::Id::unique(LIBFOLDER_REVEALED)));
+                let tree = app.caches.folder_tree(&app.session.catalog);
+                folders::reveal_folder_path(ui.ctx(), &tree, &path);
                 // …and the sidebar scrolls to it
                 ui.data_mut(|d| d.insert_temp(egui::Id::unique(SCROLL_TO_ROW), format!("libfolder:{path}").to_lowercase()));
             }
@@ -272,6 +273,9 @@ fn local_target(
     lookup: local::Lookup,
 ) -> Result<FocusedFolder, local::RowLookupError> {
     let (place, path) = local::row_for(app, ctx, path, place, lookup)?;
+    if local::at_disclosure_limit(&place, &path) {
+        return Ok(FocusedFolder::Leaf);
+    }
     if open || !local::branch_is_open(ctx, &place, &path) {
         local::require_listing(ctx, &path, lookup)?;
     }
@@ -315,7 +319,12 @@ fn untyped_folder_target(app: &mut LightcraftApp, ctx: &egui::Context, path: &st
 
 pub(crate) fn library_visible(app: &LightcraftApp) -> bool {
     !app.ui.fullscreen
-        && app.ui.docking.as_ref().map_or(app.ui.left_panel, |workspace| crate::docking::exposed_in(workspace, crate::docking::Panel::Library))
+        && app.ui.left_panel
+        && app.ui.docking.as_ref().is_none_or(|workspace| crate::docking::exposed_in(workspace, crate::docking::Panel::Library))
+}
+
+pub(crate) fn local_expansion_status(app: &LightcraftApp, ctx: &egui::Context) -> serde_json::Value {
+    if library_visible(app) && section_open(app, SidebarSection::Local) { local::listing_status(ctx) } else { serde_json::Value::Null }
 }
 
 fn section_open(app: &LightcraftApp, s: SidebarSection) -> bool {
@@ -389,6 +398,21 @@ fn revalidate_focused(app: &mut LightcraftApp, ctx: &egui::Context, focused: Foc
     valid.then_some(focused)
 }
 
+fn collapsed_descendant(target: &FocusedFolder, focused: &FocusedFolder) -> bool {
+    match (target, focused) {
+        (FocusedFolder::Library(parent), FocusedFolder::Library(child)) => {
+            !folders::same_folder(parent, child) && lightcraft_catalog::query::folder_within(child, parent)
+        }
+        (FocusedFolder::Local { place, path }, FocusedFolder::Local { place: other_place, path: child }) => {
+            local::same_folder(place, other_place) && local::is_descendant(child, path)
+        }
+        (FocusedFolder::Branch { kind: "date", key: parent, .. }, FocusedFolder::Branch { kind: "date", key: child, .. }) => {
+            child.strip_prefix(parent).is_some_and(|tail| tail.starts_with('-'))
+        }
+        _ => false,
+    }
+}
+
 /// `folder.expandAll` / `folder.collapseAll {path?, kind?, place?}`: expand or collapse the
 /// focused sidebar branch (falling back to the active folder when focus is outside the sidebar)
 /// and all of its nested subfolders in the Library pane (#3629).
@@ -457,13 +481,17 @@ pub(crate) fn folder_branch_command(
         return Err(crate::i18n::tr("no folder selected").to_string());
     };
 
+    if !open && focused_folder(ctx).is_some_and(|focused| collapsed_descendant(&target, &focused)) {
+        clear_focused_folder(ctx);
+    }
+
     match target {
         FocusedFolder::Library(path) => {
             if !open {
                 // Apply the pending selection reveal first, so the explicit collapse wins.
                 let tree = app.caches.folder_tree(&app.session.catalog);
                 reveal_chosen(app, ctx, &tree);
-                // Show in Folders otherwise clears the reveal marker on the next draw.
+                // A Show in Folders request inside the collapsed branch would reopen it.
                 if app.ui.reveal_folder.as_deref().is_some_and(|p| lightcraft_catalog::query::folder_within(p, &path)) {
                     app.ui.reveal_folder = None;
                 }

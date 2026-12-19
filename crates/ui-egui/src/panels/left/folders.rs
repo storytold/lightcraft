@@ -8,7 +8,7 @@ use super::rows::{
 };
 use super::{FolderNode, LibrarySource, LightcraftApp, Rect, Tokens, json, vec2};
 
-fn same_folder(a: &str, b: &str) -> bool {
+pub(super) fn same_folder(a: &str, b: &str) -> bool {
     a == b || lightcraft_catalog::query::folder_key(a) == lightcraft_catalog::query::folder_key(b)
 }
 
@@ -148,15 +148,17 @@ pub(super) fn reveal_chosen(app: &LightcraftApp, ctx: &egui::Context, tree: &[Fo
     }
     ctx.data_mut(|d| d.insert_temp(seen, now));
     let Some(chosen) = chosen else { return };
-    fn open_above(ctx: &egui::Context, nodes: &[FolderNode], chosen: &str) {
-        for n in nodes {
-            if lightcraft_catalog::query::folder_within(chosen, &n.path) && !same_folder(chosen, &n.path) {
-                set_tree_open_at(ctx, open_id_for(&n.path), true, false);
-                open_above(ctx, &n.children, chosen);
-            }
+    reveal_folder_path(ctx, tree, &chosen);
+}
+
+/// Open this path's ancestors without changing the last revealed selection.
+pub(super) fn reveal_folder_path(ctx: &egui::Context, tree: &[FolderNode], chosen: &str) {
+    for node in tree {
+        if lightcraft_catalog::query::folder_within(chosen, &node.path) && !same_folder(chosen, &node.path) {
+            set_tree_open_at(ctx, open_id_for(&node.path), true, false);
+            reveal_folder_path(ctx, &node.children, chosen);
         }
     }
-    open_above(ctx, tree, &chosen);
 }
 
 /// The Folders row that stands for folder `dir`, however it is spelled. `None` when no row is that

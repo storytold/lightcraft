@@ -304,7 +304,7 @@ pub(super) fn row_for(
         // (the listings the sidebar holds, never the disk: this runs on the UI thread, where a sleeping
         // NAS or a dropped share would freeze the window. A listing not held yet is started on a
         // worker, and the command asks to be tried again)
-        let listed = command_listing(ctx, &row, lookup).ok_or_else(|| pending_listing(&row))?.map_err(RowLookupError::Failure)?;
+        let listed = command_listing(ctx, &row, lookup)?;
         row = listed
             .children
             .iter()
@@ -318,7 +318,7 @@ pub(super) fn row_for(
 
 /// Wait for the target's own listing, including when the row itself is a saved root.
 pub(super) fn require_listing(ctx: &egui::Context, path: &str, lookup: Lookup) -> Result<(), RowLookupError> {
-    let listed = command_listing(ctx, path, lookup).ok_or_else(|| pending_listing(path))?.map_err(RowLookupError::Failure)?;
+    let listed = command_listing(ctx, path, lookup)?;
     listed.error.clone().map_or(Ok(()), |error| Err(RowLookupError::Failure(error)))
 }
 
@@ -340,19 +340,27 @@ fn browse_visit(ctx: &egui::Context, current: Option<&str>) -> u64 {
 }
 
 pub(super) fn focused_target(ctx: &egui::Context, place: String, path: String, open: bool, lookup: Lookup) -> FocusedFolder {
-    if folder_rest(&path, &place).is_some_and(|names| names.len() >= MAX_ROW_DEPTH) {
+    if at_disclosure_limit(&place, &path) {
         return FocusedFolder::Leaf;
     }
     match command_listing(ctx, &path, lookup) {
-        Some(Ok(listed)) => match &listed.error {
+        Ok(listed) => match &listed.error {
             Some(error) if open || !branch_is_open(ctx, &place, &path) => FocusedFolder::Failure(error.clone()),
             None if listed.children.is_empty() => FocusedFolder::Leaf,
             _ => FocusedFolder::Local { place, path },
         },
         _ if !open && branch_is_open(ctx, &place, &path) => FocusedFolder::Local { place, path },
-        Some(Err(error)) => FocusedFolder::Failure(error),
-        None => FocusedFolder::Pending(format!("`{path}` is {LISTING_PENDING}; try again in a moment")),
+        Err(RowLookupError::Pending(error)) => FocusedFolder::Pending(error),
+        Err(error) => FocusedFolder::Failure(error.into()),
     }
+}
+
+pub(super) fn at_disclosure_limit(place: &str, path: &str) -> bool {
+    folder_rest(path, place).is_some_and(|names| names.len() >= MAX_ROW_DEPTH)
+}
+
+pub(super) fn is_descendant(path: &str, parent: &str) -> bool {
+    !same_folder(path, parent) && folder_within(path, parent)
 }
 
 /// Whether disclosure state already opens this branch, including an inherited expansion.
@@ -376,7 +384,22 @@ fn revealed_key(place: &str, path: &str) -> egui::Id {
 }
 
 pub(super) fn set_branch_open(app: &LightcraftApp, ctx: &egui::Context, place: &str, path: &str, open: bool) {
-    set_tree_open_at(ctx, open_key(place, path), open, true);
+    let key = open_key(place, path);
+    let previous =
+        (open && branch_is_open(ctx, place, path)).then(|| super::rows::tree_inside_at(ctx, key, None)).flatten().filter(|said| said.is_open());
+    set_tree_open_at(ctx, key, open, true);
+    if let Some(old) = previous
+        && let Some(new) = super::rows::tree_inside_at(ctx, key, None)
+    {
+        ctx.data_mut(|d| {
+            let admitted = d.get_temp_mut_or_default::<LocalExpandAdmitted>(local_expand_admitted_id());
+            if let Some((stamp, _)) = admitted.by_origin.get_mut(&key)
+                && *stamp == old.at()
+            {
+                *stamp = new.at();
+            }
+        });
+    }
     if !open
         && app.session.source == LibrarySource::Folder
         && let Some(browse) = &app.session.browse
@@ -402,6 +425,12 @@ pub(super) fn set_branch_open(app: &LightcraftApp, ctx: &egui::Context, place: &
 /// `place`: the top-level folder this tree hangs from. A folder can be listed in more than one
 /// tree (Pictures on its own and inside Home): each row opens and closes by itself, and has a key
 /// of its own (#1093).
+#[derive(Clone, Copy, Default)]
+struct LocalAbove {
+    open: Option<Said>,
+    close: Option<Said>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flatten(
     ui: &egui::Ui,
@@ -414,30 +443,27 @@ fn flatten(
     transient: bool,
     rows: &mut Vec<SideRow>,
     meta: &mut HashMap<String, Meta>,
-    above: Option<Said>,
+    above: LocalAbove,
     admitted: &mut LocalExpandAdmitted,
+    listings: &mut LocalListings,
 ) {
     let open_id = open_key(place, path);
     let current = now.current.as_deref();
     let sel = current.is_some_and(|c| same_folder(c, path));
     let on_the_way = !sel && current.is_some_and(|c| folder_within(c, path));
-    let allowed_above = match above {
+    let allowed_above = match above.open {
         Some(said) if said.is_open() => {
-            if !tree_open(ui, open_id, false, above) || tree_open(ui, open_id, false, None) {
-                // A newer saying closed this row, or it is already explicitly open on its own:
-                // do not charge recursive-expand budget.
-                above
-            } else if admitted.admit(said, open_id) {
-                above
+            if !tree_open(ui, open_id, false, above.open) || tree_open(ui, open_id, false, above.close) || admitted.admit(said, open_id) {
+                above.open
             } else {
-                None
+                above.close
             }
         }
-        _ => above,
+        _ => above.open,
     };
     let mut open = tree_open(ui, open_id, false, allowed_above);
     // what an Alt-click on this folder's triangle (or folder.expandAll/collapseAll) said of the folders inside it
-    let inside = tree_inside(ui, open_id, allowed_above);
+    let inside = LocalAbove { open: tree_inside(ui, open_id, allowed_above), close: super::rows::tree_inside_close(ui, open_id, above.close) };
     if reveal && on_the_way {
         // opened once per browsed folder: collapsing it again afterwards sticks
         let revealed_id = revealed_key(place, path);
@@ -454,11 +480,25 @@ fn flatten(
     if open && depth < MAX_ROW_DEPTH {
         // An inherited open is the only extra read recursive expansion introduces.
         // A manually opened or browsed ancestor keeps the normal filesystem lane.
-        let recursive = allowed_above.filter(|_| !tree_open(ui, open_id, false, None)).map(|said| ReadLane::Recursive(said.origin()));
-        match fs_cached_with_lane(ui.ctx(), "subfolders", path, 2.0, list_subfolders, recursive) {
+        let recursive = allowed_above.filter(|_| !tree_open(ui, open_id, false, above.close)).map(|said| ReadLane::Recursive(said.origin()));
+        let listing = fs_cached_with_lane(ui.ctx(), "subfolders", path, 2.0, list_subfolders, recursive);
+        if allowed_above.is_some_and(Said::is_open) {
+            match &listing {
+                None => listings.pending = true,
+                Some(Ok(listed)) => {
+                    if let Some(error) = &listed.error {
+                        listings.errors.insert(path.to_owned(), error.clone());
+                    }
+                }
+                Some(Err(error)) => {
+                    listings.errors.insert(path.to_owned(), error.clone());
+                }
+            }
+        }
+        match listing {
             Some(Ok(listed)) => {
                 for (n, p) in &listed.children {
-                    flatten(ui, place, n, p, depth + 1, now, reveal, false, rows, meta, inside, admitted);
+                    flatten(ui, place, n, p, depth + 1, now, reveal, false, rows, meta, inside, admitted, listings);
                 }
             }
             None if !super::rows::measuring(ui) => {
@@ -474,14 +514,16 @@ pub(super) fn local_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, now: &Local
     let (local, current) = (&now.places, now.current.as_deref());
     let mut rows = Vec::new();
     let mut meta = HashMap::new();
+    let mut listings = LocalListings::default();
     let mut admitted = ui.data(|d| d.get_temp::<LocalExpandAdmitted>(local_expand_admitted_id())).unwrap_or_default();
     for (i, (name, path)) in local.places.iter().enumerate() {
         let transient = local.browse_root.as_deref() == Some(path.as_str());
         let reveal = local.owner == Some(i);
-        flatten(ui, path, name, path, 0, now, reveal, transient, &mut rows, &mut meta, None, &mut admitted);
+        flatten(ui, path, name, path, 0, now, reveal, transient, &mut rows, &mut meta, LocalAbove::default(), &mut admitted, &mut listings);
     }
     if !super::rows::measuring(ui) {
         ui.data_mut(|d| d.insert_temp(local_expand_admitted_id(), admitted));
+        listings.publish(app, ui.ctx());
     }
     let browse = app.services.pick_folder.is_some();
     if browse {
@@ -808,12 +850,51 @@ pub(super) enum Lookup {
     Interactive,
 }
 
-fn command_listing(ctx: &egui::Context, path: &str, lookup: Lookup) -> Option<Listing> {
+fn command_listing(ctx: &egui::Context, path: &str, lookup: Lookup) -> Result<Arc<Subfolders>, RowLookupError> {
     let lane = match lookup {
         Lookup::Named => ReadLane::Command,
         Lookup::Interactive => ReadLane::Interactive,
     };
-    fs_cached_with_lane(ctx, "subfolders", path, 2.0, list_subfolders, Some(lane))
+    match fs_cached_read(ctx, "subfolders", path, 2.0, list_subfolders, Some(lane)) {
+        Ok(Some(listing)) => listing.map_err(RowLookupError::Failure),
+        Ok(None) => Err(pending_listing(path)),
+        Err(ReadUnavailable::Capacity) => Err(RowLookupError::Pending(format!("Local listing workers are busy; retry `{path}` in a moment"))),
+        Err(ReadUnavailable::Spawn) => Err(RowLookupError::Pending(format!("Could not start listing `{path}` in Local; try again in a moment"))),
+    }
+}
+
+#[derive(Clone, Default)]
+struct LocalListings {
+    pending: bool,
+    errors: std::collections::BTreeMap<String, String>,
+}
+
+impl LocalListings {
+    fn id() -> egui::Id {
+        egui::Id::unique("local-expansion-listings")
+    }
+
+    fn publish(self, app: &mut LightcraftApp, ctx: &egui::Context) {
+        let notify = ctx.data_mut(|d| {
+            let noticed = d.get_temp_mut_or_default::<std::collections::BTreeMap<String, String>>(Self::id().with("noticed"));
+            let notify = !self.pending && !self.errors.is_empty() && self.errors != *noticed;
+            if !self.pending {
+                noticed.clone_from(&self.errors);
+            }
+            d.insert_temp(Self::id(), self);
+            notify
+        });
+        if notify {
+            app.toast(ctx, crate::i18n::tr("Some Local folders could not be listed"));
+        }
+    }
+}
+
+/// Status of recursive listings in the last drawn Local tree. The command
+/// acknowledges expansion immediately; callers can inspect the partial result.
+pub(in crate::panels) fn listing_status(ctx: &egui::Context) -> serde_json::Value {
+    let status = ctx.data(|d| d.get_temp::<LocalListings>(LocalListings::id())).unwrap_or_default();
+    serde_json::json!({"pending": status.pending, "errors": status.errors})
 }
 
 fn local_listing_pending_id() -> egui::Id {
@@ -899,6 +980,22 @@ fn fs_cached_with_lane<T: Clone + Send + 'static>(
     f: fn(&str) -> T,
     work: Option<ReadLane>,
 ) -> Option<T> {
+    fs_cached_read(ctx, kind, path, every, f, work).ok().flatten()
+}
+
+enum ReadUnavailable {
+    Capacity,
+    Spawn,
+}
+
+fn fs_cached_read<T: Clone + Send + 'static>(
+    ctx: &egui::Context,
+    kind: &'static str,
+    path: &str,
+    every: f64,
+    f: fn(&str) -> T,
+    work: Option<ReadLane>,
+) -> Result<Option<T>, ReadUnavailable> {
     use std::sync::atomic::Ordering;
     struct Entry<T> {
         value: Option<T>,
@@ -918,104 +1015,106 @@ fn fs_cached_with_lane<T: Clone + Send + 'static>(
             c
         }
     };
-    let lock = |c: &Cell<T>| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).value.clone();
-    let (running, origin_running, generation) = {
-        let mut e = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A visible expansion outranks named validation, which may never be retried.
-        // If the higher priority lane is full, keep the original result eligible.
-        let priority = match work {
-            Some(ReadLane::FocusPrefetch) => 0,
-            Some(ReadLane::Command) => 1,
-            Some(ReadLane::Recursive(_)) => 2,
-            Some(ReadLane::Interactive) => 3,
-            None => 4,
-        };
-        let replacing = e.running && priority > e.priority && e.value.is_none();
-        if !replacing && (e.running || e.at.is_some_and(|at| now >= at && now - at < every)) {
-            return e.value.clone();
-        }
-        let (running, origin_running) = if let Some(work) = work {
-            let lane = match work {
-                ReadLane::FocusPrefetch => RecursiveLane::FocusPrefetch,
-                ReadLane::Command => RecursiveLane::Command,
-                ReadLane::Interactive => RecursiveLane::Interactive,
-                ReadLane::Recursive(_) if e.value.is_none() => RecursiveLane::FirstListing,
-                ReadLane::Recursive(_) => RecursiveLane::Refresh,
-            };
-            let (running, limit) = lane.slot(ctx);
-            // Leave a deferred entry due; the next completing worker requests a repaint.
-            if running.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then(|| n + 1)).is_err() {
-                return e.value.clone();
-            }
-            let origin_running = if let ReadLane::Recursive(origin) = work
-                && e.value.is_none()
-            {
-                let count = first_listing_origin(ctx, origin);
-                if count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < LOCAL_FIRST_LISTINGS_PER_ORIGIN).then(|| n + 1)).is_err() {
-                    running.fetch_sub(1, Ordering::AcqRel);
-                    return e.value.clone();
-                }
-                Some(count)
-            } else {
-                None
-            };
-            (running, origin_running)
-        } else {
-            let running = fs_running_counter(ctx);
-            running.fetch_add(1, Ordering::AcqRel);
-            (running, None)
-        };
-        e.running = true;
-        e.priority = priority;
-        e.generation = e.generation.wrapping_add(1);
-        e.at = Some(now);
-        (running, origin_running, e.generation)
+    let mut e = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Open rows outrank validation reads, which may never be retried.
+    let priority = match work {
+        Some(ReadLane::FocusPrefetch) => 0,
+        Some(ReadLane::Command) => 1,
+        Some(ReadLane::Interactive) => 2,
+        Some(ReadLane::Recursive(_)) => 3,
+        None => 4,
     };
-    {
-        // (settled when the work ends however it ends: a listing that panics must not stay running, nor keep
-        // the count up, which `Headless::busy` waits on)
-        struct Settle<T> {
-            cell: Cell<T>,
-            count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-            origin_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
-            repaint: egui::Context,
-            generation: u64,
-        }
-        impl<T> Drop for Settle<T> {
-            fn drop(&mut self) {
-                {
-                    let mut entry = self.cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if entry.generation == self.generation {
-                        entry.running = false;
-                    }
-                }
-                // after the answer is stored: a frame that sees the count drop also sees the answer
-                if let Some(count) = &self.origin_count {
-                    count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                }
-                self.count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-                self.repaint.request_repaint();
-            }
-        }
-        let (path, settle) =
-            (path.to_string(), Settle { cell: cell.clone(), count: running, origin_count: origin_running, repaint: ctx.clone(), generation });
-        let work = move || {
-            let v = f(&path);
-            {
-                let mut entry = settle.cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if entry.generation == settle.generation {
-                    entry.value = Some(v);
-                }
-            }
-            drop(settle);
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        // (no thread to be had: the closure is dropped unrun, which settles it)
-        let _ = std::thread::Builder::new().name("lc-fs-list".into()).spawn(work);
-        #[cfg(target_arch = "wasm32")]
-        work();
+    let replacing = e.running && priority > e.priority && e.value.is_none();
+    if !replacing && (e.running || e.at.is_some_and(|at| now >= at && now - at < every)) {
+        return Ok(e.value.clone());
     }
-    lock(&cell)
+    let (running, origin_running) = if let Some(work) = work {
+        let lane = match work {
+            ReadLane::FocusPrefetch => RecursiveLane::FocusPrefetch,
+            ReadLane::Command => RecursiveLane::Command,
+            ReadLane::Interactive => RecursiveLane::Interactive,
+            ReadLane::Recursive(_) if e.value.is_none() => RecursiveLane::FirstListing,
+            ReadLane::Recursive(_) => RecursiveLane::Refresh,
+        };
+        let (running, limit) = lane.slot(ctx);
+        // Leave a deferred entry due; the next completing worker requests a repaint.
+        if running.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < limit).then(|| n + 1)).is_err() {
+            return e.value.clone().map_or(Err(ReadUnavailable::Capacity), |value| Ok(Some(value)));
+        }
+        let origin_running = if let ReadLane::Recursive(origin) = work
+            && e.value.is_none()
+        {
+            let count = first_listing_origin(ctx, origin);
+            if count.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < LOCAL_FIRST_LISTINGS_PER_ORIGIN).then(|| n + 1)).is_err() {
+                running.fetch_sub(1, Ordering::AcqRel);
+                return e.value.clone().map_or(Err(ReadUnavailable::Capacity), |value| Ok(Some(value)));
+            }
+            Some(count)
+        } else {
+            None
+        };
+        (running, origin_running)
+    } else {
+        let running = fs_running_counter(ctx);
+        running.fetch_add(1, Ordering::AcqRel);
+        (running, None)
+    };
+    // These reservations can be dropped on a failed spawn while the entry is locked.
+    struct Reservation {
+        count: Arc<std::sync::atomic::AtomicUsize>,
+        origin_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
+        repaint: egui::Context,
+    }
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            if let Some(count) = &self.origin_count {
+                count.fetch_sub(1, Ordering::AcqRel);
+            }
+            self.count.fetch_sub(1, Ordering::AcqRel);
+            self.repaint.request_repaint();
+        }
+    }
+    struct Settle<T> {
+        cell: Cell<T>,
+        generation: u64,
+        _reservation: Reservation,
+    }
+    impl<T> Drop for Settle<T> {
+        fn drop(&mut self) {
+            let mut entry = self.cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if entry.generation == self.generation {
+                entry.running = false;
+            }
+        }
+    }
+
+    let generation = e.generation.wrapping_add(1);
+    let path = path.to_string();
+    let worker_cell = cell.clone();
+    let reservation = Reservation { count: running, origin_count: origin_running, repaint: ctx.clone() };
+    let work = move || {
+        let settle = Settle { cell: worker_cell, generation, _reservation: reservation };
+        let v = f(&path);
+        let mut entry = settle.cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entry.generation == generation {
+            entry.value = Some(v);
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    // The worker cannot publish until we release the lock. If spawn fails, the old read
+    // keeps its generation and retry interval, and the closure releases the new slot.
+    if std::thread::Builder::new().name("lc-fs-list".into()).spawn(work).is_err() {
+        return e.value.clone().map_or(Err(ReadUnavailable::Spawn), |value| Ok(Some(value)));
+    }
+    e.running = true;
+    e.priority = priority;
+    e.generation = generation;
+    e.at = Some(now);
+    drop(e);
+    #[cfg(target_arch = "wasm32")]
+    work();
+    let value = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).value.clone();
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -1437,8 +1536,9 @@ mod tests {
         view.ctx.data_mut(|d| d.insert_temp(super::local_expand_admitted_id(), super::LocalExpandAdmitted::with_limit(3)));
         super::super::rows::set_tree_open_at(&view.ctx, super::open_key(&root_s, &root_s), true, true);
 
+        let view_ctx = view.ctx.clone();
         let mut time = 0.0;
-        let mut settle = |time: &mut f64| -> Vec<(String, egui::Rect)> {
+        let mut settle = |time: &mut f64, app: &mut crate::LightcraftApp| -> Vec<(String, egui::Rect)> {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut prev: Option<Vec<String>> = None;
             let ctx = view.ctx.clone();
@@ -1452,7 +1552,7 @@ mod tests {
                 *time += 0.016;
                 let raw = crate::headless::HeadlessView::raw_input(egui::vec2(300.0, 600.0), 1.0, *time, vec![]);
                 view.run(raw, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| super::local_rows(&mut app, ui, &now));
+                    egui::ScrollArea::vertical().show(ui, |ui| super::local_rows(app, ui, &now));
                 });
                 let widgets = crate::widgets::take_registry(&view.ctx);
                 if pending() == 0 {
@@ -1471,14 +1571,18 @@ mod tests {
         };
         let has = |w: &[(String, egui::Rect)], p: &std::path::Path| w.iter().any(|(id, _)| id == &format!("source:local:{}", p.to_string_lossy()));
 
-        let widgets = settle(&mut time);
+        let widgets = settle(&mut time, &mut app);
         assert!(has(&widgets, &root.join("c").join("leaf")), "c should expand and expose c/leaf");
 
         std::fs::create_dir_all(root.join("a").join("grand")).unwrap();
         time += 3.0;
-        let widgets = settle(&mut time);
+        let widgets = settle(&mut time, &mut app);
         assert!(has(&widgets, &root.join("a").join("grand")), "a's refreshed listing should show grand");
         assert!(has(&widgets, &root.join("c").join("leaf")), "completing a's listing must not revoke sibling c's expansion");
+
+        super::set_branch_open(&app, &view_ctx, &root_s, &root_s, true);
+        let widgets = settle(&mut time, &mut app);
+        assert!(has(&widgets, &root.join("c").join("leaf")), "repeating Expand All keeps the admitted sibling open");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

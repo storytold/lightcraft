@@ -92,6 +92,9 @@ fn say_at(ctx: &egui::Context, key: egui::Id, open: bool, with_inside: bool) {
         d.insert_temp(key, said);
         if with_inside {
             d.insert_temp(inside_key(key), said);
+            if !open {
+                d.insert_temp(key.with("last-inside-close"), said);
+            }
         }
     });
 }
@@ -117,6 +120,11 @@ pub(super) fn tree_inside(ui: &egui::Ui, key: egui::Id, above: Option<Said>) -> 
 /// The same inherited state read without a drawing UI.
 pub(super) fn tree_inside_at(ctx: &egui::Context, key: egui::Id, above: Option<Said>) -> Option<Said> {
     newest(ctx.data(|d| d.get_temp(inside_key(key))), above)
+}
+
+/// The newest recursive collapse, including one superseded by an expansion.
+pub(super) fn tree_inside_close(ui: &egui::Ui, key: egui::Id, above: Option<Said>) -> Option<Said> {
+    newest(ui.data(|d| d.get_temp(key.with("last-inside-close"))), above)
 }
 
 /// Open or close the tree row `key` from now on.

@@ -701,14 +701,18 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
             ctx.input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }));
         }
     }
-    let mut claimed_branch: Vec<(&'static str, Modifiers, Key)> = Vec::new();
-    for id in FOLDER_BRANCH_COMMANDS {
-        if let Some(sc) = shortcut_of(&app.ui.settings.keymap, id)
-            && let Some((m, k)) = parse(sc)
-            && let Some(chord) = to_craft_chord(ctx, m, k)
-            && craft::ui::runtime::keys::take_claimed(ctx, folder_branch_owner(), chord)
-        {
-            claimed_branch.push((id, m, k));
+    let branch_bindings: Vec<_> = FOLDER_BRANCH_COMMANDS
+        .into_iter()
+        .filter_map(|id| {
+            let (m, k) = parse(shortcut_of(&app.ui.settings.keymap, id)?)?;
+            Some((to_craft_chord(ctx, m, k)?, (id, m, k)))
+        })
+        .collect();
+    let branch_chords: Vec<_> = branch_bindings.iter().map(|(chord, _)| *chord).collect();
+    let mut claimed_branch = Vec::new();
+    while let Some(chord) = craft::ui::runtime::keys::take_first_claimed(ctx, folder_branch_owner(), &branch_chords) {
+        if let Some((_, binding)) = branch_bindings.iter().find(|(bound, _)| *bound == chord) {
+            claimed_branch.push(*binding);
         }
     }
     // Space held over a tool ends when the key is up, whoever has the keyboard by then
