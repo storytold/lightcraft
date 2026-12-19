@@ -2,7 +2,8 @@ use super::layers::cmd_layers;
 use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_wasm, cmd_wasm_for};
 use super::{
-    Command, PathBuf, USAGE, assets, cargo, ci_affected, ci_lock, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test, use_ci_caps,
+    Command, PathBuf, USAGE, assets, cargo, ci_affected, ci_lock, ci_prebuilt, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test,
+    use_ci_caps,
 };
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
@@ -170,13 +171,14 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let shard =
         shard_at.map(|i| args.get(i + 1).copied().ok_or_else(|| "ci: --shard needs k/N".to_owned()).and_then(shard::parse_shard)).transpose()?;
     let affected = args.contains(&"--affected");
-    let (packages, package_values) = package_args(args)?;
+    let (packages, mut option_values) = package_args(args)?;
+    // the values of --base, --shard and --prebuilt follow them
+    option_values.extend(args.iter().enumerate().filter(|(_, a)| matches!(**a, "--base" | "--shard" | "--prebuilt")).map(|(i, _)| i + 1));
     let unknown = args.iter().enumerate().find(|(i, a)| {
-        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard" | "--affected" | "-p" | "--package")
-            && base_at.is_none_or(|b| *i != b + 1)
-            && shard_at.is_none_or(|s| *i != s + 1)
-            && !package_values.contains(i)
+        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard" | "--affected" | "-p" | "--package" | "--prebuilt")
+            && !option_values.contains(i)
     });
+    let prebuilt = ci_prebuilt::option(args, shard.is_some(), !packages.is_empty())?;
     if let Some((_, other)) = unknown {
         return Err(format!("ci: unknown option `{other}`\n\n{USAGE}"));
     }
@@ -302,10 +304,15 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                         eprintln!("{}", ci_affected::nothing_to_run(s.k, s.n));
                         Ok(())
                     }
-                    Some(s) => {
-                        shard::run_shard(&root, s, scope.as_ref().unwrap_or(&packages), !packages.is_empty(), &ci_report::skip_log(&root, "test"))
-                            .and_then(|()| if s.k == 1 && packages.is_empty() { test(doctests(), "test") } else { Ok(()) })
-                    }
+                    Some(s) => shard::run_shard(
+                        &root,
+                        s,
+                        scope.as_ref().unwrap_or(&packages),
+                        !packages.is_empty(),
+                        prebuilt.as_deref(),
+                        &ci_report::skip_log(&root, "test"),
+                    )
+                    .and_then(|()| if s.k == 1 && packages.is_empty() { test(doctests(), "test") } else { Ok(()) }),
                     None => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
                 },
             }),

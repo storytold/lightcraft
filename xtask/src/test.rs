@@ -144,24 +144,30 @@ pub fn binaries(stdout: &str, packages: &BTreeMap<String, Package>) -> Vec<Binar
 /// line saying what runs `then`. Building with `-p` instead would resolve features per selection:
 /// different artifacts from `ci`'s workspace build, so it would recompile ~130 crates.
 pub fn build(packages: &BTreeMap<String, Package>, then: Option<&str>) -> Result<Vec<Binary>, String> {
-    build_scoped(packages, &["--workspace"], then)
+    build_scoped(packages, &["--workspace"], &[], then)
 }
 
 /// Build only the test targets of `packages` (`-p` each) and return their test binaries: for a
 /// fresh runner that tests a few packages (`ci --shard -p`), where no workspace build is there to
-/// reuse and building every crate would cost more than the per-selection features do.
-pub fn build_only(packages: &BTreeMap<String, Package>) -> Result<Vec<Binary>, String> {
+/// reuse and building every crate would cost more than the per-selection features do. `extra` are
+/// more cargo arguments (`--target TRIPLE` for a cross build, `ci --build-tests`).
+pub fn build_only(packages: &BTreeMap<String, Package>, extra: &[&str]) -> Result<Vec<Binary>, String> {
     let scope: Vec<&str> = packages.values().flat_map(|p| ["-p", p.name.as_str()]).collect();
-    build_scoped(packages, &scope, None)
+    build_scoped(packages, &scope, extra, None)
 }
 
-fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], then: Option<&str>) -> Result<Vec<Binary>, String> {
-    let what = format!("cargo test {} --no-run --lib --bins --tests", scope.join(" "));
+fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], extra: &[&str], then: Option<&str>) -> Result<Vec<Binary>, String> {
+    let what = format!("cargo test {} {} --no-run --lib --bins --tests", scope.join(" "), extra.join(" "));
     match then {
         Some(then) => eprintln!("$ {what} (then {then})"),
         None => eprintln!("$ {what}"),
     }
-    let args: Vec<&str> = ["test"].into_iter().chain(scope.iter().copied()).chain(["--no-run", "--message-format=json-render-diagnostics"]).collect();
+    let args: Vec<&str> = ["test"]
+        .into_iter()
+        .chain(scope.iter().copied())
+        .chain(extra.iter().copied())
+        .chain(["--no-run", "--message-format=json-render-diagnostics"])
+        .collect();
     let out = super::cargo()
         .args(crate::ci::with_test_targets(&args))
         .stderr(std::process::Stdio::inherit())
@@ -229,6 +235,8 @@ pub fn binary_command(root: &Path, binary: &Binary, skip_log: Option<&Path>, cap
     let dir = Path::new(&binary.manifest).parent().unwrap_or(root);
     let mut c = Command::new(&binary.exe);
     c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", &binary.package);
+    // `cargo xtask` gives the processes it starts .cargo/config.toml's `[env]`; a prebuilt xtask run outside cargo doesn't
+    c.envs(crate::ci_prebuilt::config_env(root));
     if let Some(log) = skip_log {
         c.env(crate::ci_report::SKIP_LOG_ENV, log);
     }

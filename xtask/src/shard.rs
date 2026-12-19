@@ -129,7 +129,7 @@ pub(crate) fn select(modules: Option<&BTreeMap<String, usize>>, shard: Shard) ->
 /// (`ci --shard -p`), build just those ([`test::build_only`]).
 fn test_binaries(packages: &std::collections::BTreeSet<String>, only: bool) -> Result<Vec<Binary>, String> {
     let selected = test::packages(&super::metadata()?, packages)?;
-    if only { test::build_only(&selected) } else { test::build(&selected, None) }
+    if only { test::build_only(&selected, &[]) } else { test::build(&selected, None) }
 }
 
 /// The command that runs a test binary as `cargo test` would ([`test::binary_command`]): from its
@@ -152,13 +152,28 @@ fn list(root: &Path, binary: &Binary, args: &[String], skip_log: &Path) -> Resul
 /// Run shard `shard`'s tests, checking first that the map was made for this many shards. Prints how
 /// many tests it listed in each test binary (`#[ignore]` ones included), so the shards of one commit
 /// can be added up.
-pub(crate) fn run_shard(root: &Path, shard: Shard, packages: &std::collections::BTreeSet<String>, only: bool, skip_log: &Path) -> Result<(), String> {
+///
+/// With `prebuilt` (`ci --shard --prebuilt DIR`) the binaries come from that directory
+/// ([`crate::ci_prebuilt`]) and nothing is built.
+pub(crate) fn run_shard(
+    root: &Path,
+    shard: Shard,
+    packages: &std::collections::BTreeSet<String>,
+    only: bool,
+    prebuilt: Option<&Path>,
+    skip_log: &Path,
+) -> Result<(), String> {
     let map = load_map(root)?;
     if map.shards != shard.n {
         return Err(format!("{MAP_FILE} is for {} shards, not {}: run `cargo xtask shard-map --shards {}`", map.shards, shard.n, shard.n));
     }
-    test::record_xtask();
-    let binaries = test_binaries(packages, only)?;
+    let binaries = match prebuilt {
+        Some(dir) => crate::ci_prebuilt::load(root, dir, packages)?,
+        None => {
+            test::record_xtask();
+            test_binaries(packages, only)?
+        }
+    };
     let mut counts = Vec::new();
     let mut failed = Vec::new();
     for binary in &binaries {
