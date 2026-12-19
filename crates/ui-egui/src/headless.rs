@@ -421,6 +421,7 @@ impl Headless {
         let app = &mut self.app;
         let mut cursor = egui::CursorIcon::Default;
         let commands = self.view.run(raw, |ui| {
+            crate::panels::left::reset_local_listing_pending(ui.ctx());
             app.logic(ui.ctx());
             app.ui(ui);
             cursor = ui.ctx().output(|output| output.cursor_icon);
@@ -460,6 +461,7 @@ impl Headless {
         self.app.renderer.in_flight() > 0
             || self.app.renderer.measuring_scopes()
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
+            || crate::panels::left::local_listing_pending(&self.view.ctx)
             || self.app.caches.album_recount_running()
             || self.app.caches.timeline_pending
             || self.app.merge.busy()

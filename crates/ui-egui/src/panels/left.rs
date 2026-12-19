@@ -32,7 +32,7 @@ use dates::date_rows;
 pub(crate) use folders::{created_text, folder_row_of, keep_selection_visible, move_photos, moved_text};
 use folders::{folder_rows, reveal_chosen};
 use keywords::keyword_rows;
-pub(crate) use local::{fs_cached, fs_cached_running, same_folder};
+pub(crate) use local::{fs_cached, fs_cached_running, local_listing_pending, observe_browse, reset_local_listing_pending, same_folder};
 use local::{local_now, local_rows};
 pub(crate) use rows::disclosure_name;
 #[cfg(test)]
@@ -216,6 +216,8 @@ pub(super) enum FocusedFolder {
     Library(String),
     Local { place: String, path: String },
     Branch { kind: &'static str, key: String, open_id: egui::Id },
+    Header(SidebarSection),
+    Pending(String),
     Leaf,
 }
 
@@ -247,7 +249,7 @@ fn text_param<'a>(p: &'a serde_json::Value, key: &str) -> Result<Option<&'a str>
 /// The Folders row that stands for `path`, if there is one.
 fn library_target(app: &mut LightcraftApp, path: &str) -> Option<FocusedFolder> {
     let tree = app.caches.folder_tree(&app.session.catalog);
-    folder_row_of(&tree, path).map(|node| FocusedFolder::Library(node.path.clone()))
+    folder_row_of(&tree, path).map(folders::focused_target)
 }
 
 /// The Local row that stands for `path`, in `place` or else in the most specific place holding it.
@@ -258,18 +260,24 @@ fn local_target(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Opt
 
 /// Prefer Folders for untyped paths, unless its match is an alias for a different native Unix path.
 fn untyped_folder_target(app: &mut LightcraftApp, ctx: &egui::Context, path: &str) -> Result<FocusedFolder, String> {
-    let library = library_target(app, path);
-    if let Some(FocusedFolder::Library(alias)) = &library
-        && !(cfg!(unix) && path.starts_with('/') && path.contains('\\') && !local::same_folder(path, alias))
+    let tree = app.caches.folder_tree(&app.session.catalog);
+    let library = folder_row_of(&tree, path);
+    if let Some(node) = library
+        && !(cfg!(unix) && path.starts_with('/') && path.contains('\\') && !local::same_folder(path, &node.path))
     {
-        return Ok(FocusedFolder::Library(alias.clone()));
+        return Ok(folders::focused_target(node));
     }
 
     match local_target(app, ctx, path, None) {
         Ok(target) => Ok(target),
         Err(e) if e.contains(local::LISTING_PENDING) => Err(e),
-        Err(_) => library.ok_or_else(|| format!("`{path}` is not a folder in Folders or Local")),
+        Err(_) => library.map(folders::focused_target).ok_or_else(|| format!("`{path}` is not a folder in Folders or Local")),
     }
+}
+
+pub(crate) fn library_visible(app: &LightcraftApp) -> bool {
+    !app.ui.fullscreen
+        && app.ui.docking.as_ref().map_or(app.ui.left_panel, |workspace| crate::docking::exposed_in(workspace, crate::docking::Panel::Library))
 }
 
 fn section_open(app: &LightcraftApp, s: SidebarSection) -> bool {
@@ -301,7 +309,11 @@ fn revalidate_focused(app: &mut LightcraftApp, ctx: &egui::Context, focused: Foc
             if !section_open(app, SidebarSection::Local) {
                 return None;
             }
-            return local_target(app, ctx, path, Some(place)).ok();
+            return match local::row_for(app, ctx, path, Some(place)) {
+                Ok((place, path)) => Some(local::focused_target(ctx, place, path)),
+                Err(e) if e.contains(local::LISTING_PENDING) => Some(FocusedFolder::Pending(e)),
+                Err(_) => None,
+            };
         }
         FocusedFolder::Branch { kind, ref key, .. } => match kind {
             "albumFolder" => {
@@ -324,7 +336,8 @@ fn revalidate_focused(app: &mut LightcraftApp, ctx: &egui::Context, focused: Foc
             }
             _ => false,
         },
-        FocusedFolder::Leaf => true,
+        FocusedFolder::Header(section) => section.available() && !app.ui.sidebar.is_hidden(section),
+        FocusedFolder::Leaf | FocusedFolder::Pending(_) => true,
     };
     valid.then_some(focused)
 }
@@ -366,7 +379,7 @@ pub(crate) fn folder_branch_command(
         return Err("`kind` requires `path`".into());
     } else if let Some(focused) = focused_folder(ctx)
         // a panel that is not drawn keeps the row that was focused when it last was
-        .filter(|_| !app.ui.fullscreen && crate::docking::exposed(app, crate::docking::Panel::Library))
+        .filter(|_| library_visible(app))
         .and_then(|f| {
             let valid = revalidate_focused(app, ctx, f);
             if valid.is_none() {
@@ -397,6 +410,10 @@ pub(crate) fn folder_branch_command(
                 // Apply the pending selection reveal first, so the explicit collapse wins.
                 let tree = app.caches.folder_tree(&app.session.catalog);
                 reveal_chosen(app, ctx, &tree);
+                // Show in Folders otherwise clears the reveal marker on the next draw.
+                if app.ui.reveal_folder.as_deref().is_some_and(|p| lightcraft_catalog::query::folder_within(p, &path)) {
+                    app.ui.reveal_folder = None;
+                }
             }
             rows::set_tree_open_at(ctx, folders::open_id_for(&path), open, true);
             ctx.request_repaint();
@@ -416,6 +433,7 @@ pub(crate) fn folder_branch_command(
             ctx.request_repaint();
             Ok(json!({"kind": kind, "path": key, "open": open}))
         }
-        FocusedFolder::Leaf => Err(crate::i18n::tr("focused item has no subfolders").to_string()),
+        FocusedFolder::Pending(e) => Err(e),
+        FocusedFolder::Leaf | FocusedFolder::Header(_) => Err(crate::i18n::tr("focused item has no subfolders").to_string()),
     }
 }

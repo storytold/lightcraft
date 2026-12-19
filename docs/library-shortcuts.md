@@ -89,11 +89,11 @@ Fixed keys.
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:98cb40b9b7407de5d348ce76551e6cee32ac8e8f209e4b70dab28059e04dbb8e -->
+<!-- coderabbit-ai-generated-section:v1:dc9854f2da3019574717caf12bc49376f2dbb2ade796b6d48cba6adf6f86acb5 -->
 
 In the Library sidebar (**Folders**, **Local**, **Albums**, **Keywords**, and **By Date**), `⌘→` (`Ctrl+Right` on Windows and Linux) expands the focused branch and all of its nested subfolders (`folder.expandAll`), and `⌘←` (`Ctrl+Left` on Windows and Linux) collapses the focused branch and all of its nested subfolders (`folder.collapseAll`). Unmodified `→` and `←` continue to expand or collapse one level at a time. Both commands are listed and rebindable in **Help → Keyboard Shortcuts** and yield to text fields, dialogs, popups, sliders, and full-screen mode.
 
-Local opens up to 256 descendant folders automatically per expansion. A larger branch can stay partly collapsed; expand the remaining folders separately. Automation returns this cap as `descendantLimit` when it accepts a Local expansion; listings load in the background.
+Local shows folders up to eight levels below each place. Within that depth, it opens up to 256 descendant folders automatically per expansion. If the expansion reaches the 256-folder cap, expand the remaining branches separately. Automation returns this cap as `descendantLimit`; listings load in the background.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
