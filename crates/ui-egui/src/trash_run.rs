@@ -16,8 +16,10 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use lightcraft_catalog::PhotoId;
+use lightcraft_engine::EngineError;
 use lightcraft_engine::activity::{Cancel, TaskGuard};
 use lightcraft_engine::trash_job::{EraseMarks, Survey, TrashPlan, TrashWork};
+use serde_json::Value;
 
 use crate::LightcraftApp;
 use crate::i18n::{tr, tr_format};
@@ -53,7 +55,7 @@ enum Stage {
     /// Some have none: the Erase question is up (or waits for the window to be free).
     Asking { plan: Box<TrashPlan>, survey: Survey, ids: Vec<u64>, shown: bool, answer: Option<bool> },
     /// The files are moving.
-    Working,
+    Working { retain_on_disconnect: Arc<AtomicBool> },
 }
 
 enum Msg {
@@ -132,18 +134,31 @@ pub fn start(app: &mut LightcraftApp, ids: Vec<u64>, originals: Option<Arc<Erase
 /// The files move now: `erase` may be erased where their disk has no Trash.
 fn start_work(app: &mut LightcraftApp, ctx: &egui::Context, plan: TrashPlan, survey: Survey, erase: &[u64]) {
     let Some(run) = app.trash_run.as_mut() else { return };
-    run.stage = Stage::Working;
+    let retain_on_disconnect = Arc::new(AtomicBool::new(false));
+    run.stage = Stage::Working { retain_on_disconnect: retain_on_disconnect.clone() };
     run.guard.detail("");
-    let (tx, rx) = std::sync::mpsc::channel();
+    // On native, an undelivered result stays on the worker. Even a disconnect racing a
+    // completed move leaves the worker in charge of retaining or putting back the files.
+    // The browser runs inline and needs a slot for its result.
+    let (tx, rx) = std::sync::mpsc::sync_channel(usize::from(cfg!(target_arch = "wasm32")));
     run.rx = rx;
     let (handle, stop) = (run.guard.handle(), run.cancel.clone());
+    if !erase.is_empty() {
+        plan.protect_erase();
+    }
     let erase: HashSet<PhotoId> = erase.iter().map(|i| PhotoId(*i)).collect();
     let job = move || {
         let msg = match lightcraft_engine::guard::catch(WHAT, || plan.work_real(survey, &erase, &stop, Some(&handle))) {
             Ok(work) => Msg::Worked(work),
             Err(why) => Msg::Crashed(why),
         };
-        let _ = tx.send(msg);
+        if let Err(std::sync::mpsc::SendError(Msg::Worked(work))) = tx.send(msg) {
+            if retain_on_disconnect.load(Ordering::Acquire) {
+                work.retain_completed();
+            } else if let Some(note) = work.put_back() {
+                log::error!("Trash worker rollback: {note}");
+            }
+        }
     };
     if spawn("lc-trash-work", job).is_err() {
         app.trash_run = None;
@@ -175,7 +190,7 @@ fn say_stopped(app: &mut LightcraftApp, ctx: &egui::Context, n: usize) {
 /// and no other run is at work (its OK starts a run of its own); dropped when another library was
 /// opened meanwhile (those ids are other photos there).
 pub fn ask_erase_later(app: &mut LightcraftApp) {
-    if app.ui.dialog.is_some() || app.trash_run.is_some() {
+    if app.ui.dialog.is_some() || app.trash_run.is_some() || app.quit_waiting_for_trash {
         return;
     }
     let Some((mut ids, library, marks)) = app.trash_erase_later.take() else { return };
@@ -246,7 +261,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         _ if !up => Vec::new(),
         _ => return,
     };
-    let Stage::Asking { plan, survey, .. } = std::mem::replace(&mut run.stage, Stage::Working) else { return };
+    let Stage::Asking { plan, survey, .. } = std::mem::replace(&mut run.stage, Stage::Surveying) else { return };
     start_work(app, ctx, *plan, survey, &erase);
 }
 
@@ -294,9 +309,25 @@ fn received(app: &mut LightcraftApp, ctx: &egui::Context, msg: Msg) {
                 return;
             }
             let pending = run.erase.is_none().then(|| work.take_pending());
-            match app.session.execute_fn(COMMAND, |s| work.finish(s, COMMAND)) {
-                Ok(r) => crate::panels::trash_files::report(app, ctx, &r, &run.asked, run.library, pending),
-                Err(e) => app.toast_for(ctx, e.to_string(), 12.0),
+            let mut applied = None;
+            let result = app.session.execute_fn(COMMAND, |s| {
+                applied = Some(work.finish(s, COMMAND)?);
+                Ok(Value::Null)
+            });
+            let save_error = match result {
+                Ok(_) => None,
+                Err(e @ EngineError::NotSaved(_)) if applied.is_some() => {
+                    // The finish report below already announces the save failure.
+                    app.ui.unsaved_seen = app.session.unsaved().is_some();
+                    Some(e.to_string())
+                }
+                Err(e) => {
+                    app.toast_for(ctx, e.to_string(), 12.0);
+                    return;
+                }
+            };
+            if let Some(r) = applied {
+                crate::panels::trash_files::report(app, ctx, &r, &run.asked, run.library, pending, save_error);
             }
         }
         Msg::Crashed(why) => {
@@ -306,28 +337,44 @@ fn received(app: &mut LightcraftApp, ctx: &egui::Context, msg: Msg) {
     }
 }
 
-/// Stop after the file in hand and settle the worker's result before the library is saved.
-pub fn settle_for_quit(app: &mut LightcraftApp) {
+/// Delay a normal quit until frame polling can settle the cancelled run.
+pub(crate) fn defer_quit(app: &mut LightcraftApp) -> bool {
+    let Some(run) = &app.trash_run else { return false };
+    run.cancel.store(true, Ordering::Relaxed);
+    app.quit_waiting_for_trash = true;
+    true
+}
+
+/// When frames have already stopped, give cancelled file work a short chance to report back.
+/// A same-library worker detached at this point keeps its completed moves in the Trash.
+pub(crate) fn settle_at_exit(app: &mut LightcraftApp) {
     let Some(run) = app.trash_run.take() else { return };
     run.cancel.store(true, Ordering::Relaxed);
     if matches!(run.stage, Stage::Asking { shown: true, .. }) && erase_question_up(app) {
         app.ui.dialog = None;
     }
-    // A survey cannot move files. Once work starts, the result must be applied or rolled back.
-    if !matches!(run.stage, Stage::Working) {
+    let Stage::Working { retain_on_disconnect } = &run.stage else { return };
+    if run.stopping || run.library != app.session.library_generation() {
+        // The disconnected worker puts the files back on its own thread.
         return;
     }
-    match run.rx.recv() {
+    #[cfg(not(target_arch = "wasm32"))]
+    let result = run.rx.recv_timeout(Duration::from_millis(100));
+    #[cfg(target_arch = "wasm32")]
+    let result = run.rx.try_recv();
+    match result {
         Ok(Msg::Worked(work)) => {
-            if run.stopping || run.library != app.session.library_generation() {
-                if let Some(note) = work.put_back() {
-                    log::error!("quit: {note}");
-                }
-            } else if let Err(e) = app.session.execute_fn(COMMAND, |s| work.finish(s, COMMAND)) {
+            if let Err(e) = app.session.execute_fn(COMMAND, |s| work.finish(s, COMMAND)) {
                 log::error!("quit: finishing Move Files to Trash: {e}");
             }
         }
         Ok(Msg::Crashed(why)) => log::error!("quit: {why}"),
-        Ok(Msg::Surveyed(..)) | Err(_) => log::error!("quit: the Trash worker stopped without reporting its result"),
+        Ok(Msg::Surveyed(..)) => log::error!("quit: the Trash worker stopped without reporting its result"),
+        Err(e) => {
+            retain_on_disconnect.store(true, Ordering::Release);
+            log::warn!(
+                "quit: could not collect the Trash worker's result ({e}); completed file moves stay in the Trash and may still be listed in the library"
+            );
+        }
     }
 }

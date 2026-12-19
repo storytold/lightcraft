@@ -176,7 +176,15 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
 /// Say what a run did (`photo.trashFiles`'s answer `r`). Photos found to be on a disk without a
 /// Trash only as their files were tried get the Erase question now, unless they were `asked`
 /// about before anything moved or this run already had permission to erase.
-pub(crate) fn report(app: &mut LightcraftApp, ctx: &egui::Context, r: &Value, asked: &HashSet<u64>, library: u64, pending: Option<EraseMarks>) {
+pub(crate) fn report(
+    app: &mut LightcraftApp,
+    ctx: &egui::Context,
+    r: &Value,
+    asked: &HashSet<u64>,
+    library: u64,
+    pending: Option<EraseMarks>,
+    save_error: Option<String>,
+) {
     let n = |key: &str| r[key].as_u64().unwrap_or(0);
     let (trashed, erased, photos) = (n("trashed"), n("erased"), n("removed"));
     let mut said = Vec::new();
@@ -215,7 +223,8 @@ pub(crate) fn report(app: &mut LightcraftApp, ctx: &egui::Context, r: &Value, as
     if n("sidecarsLeft") > 0 {
         said.push(crate::i18n::tr_format!("Sidecars left in place: {n}", n = n("sidecarsLeft")));
     }
-    let plain = failed.is_empty() && n("stopped") == 0 && n("missing") == 0 && n("sidecarsLeft") == 0 && n("shared") == 0;
+    let plain = save_error.is_none() && failed.is_empty() && n("stopped") == 0 && n("missing") == 0 && n("sidecarsLeft") == 0 && n("shared") == 0;
+    said.extend(save_error);
     if !said.is_empty() {
         app.toast_for(ctx, said.join(" · "), if plain { 4.0 } else { 12.0 });
     }

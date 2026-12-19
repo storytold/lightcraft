@@ -104,6 +104,7 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            quit_waiting_for_trash: false,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: Default::default(),
@@ -823,10 +824,9 @@ impl LightcraftApp {
         }
     }
 
-    /// Quitting: file work in the background stops after the file in hand, and what it did is
-    /// settled before the catalog is saved.
-    pub fn finish_background_file_work(&mut self) {
-        trash_run::settle_for_quit(self);
+    /// A host is already exiting and can no longer settle Trash work on later frames.
+    pub fn finish_background_file_work_at_exit(&mut self) {
+        trash_run::settle_at_exit(self);
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
@@ -1187,7 +1187,7 @@ impl LightcraftApp {
 impl Drop for LightcraftApp {
     fn drop(&mut self) {
         if self.trash_run.is_some() {
-            self.finish_background_file_work();
+            self.finish_background_file_work_at_exit();
             if let Err(e) = self.session.close_library() {
                 log::error!("saving the library failed: {e}");
             }

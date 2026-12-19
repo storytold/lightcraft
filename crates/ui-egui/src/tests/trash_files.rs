@@ -162,7 +162,10 @@ fn app(dir: &Scratch, rel: &[&str]) -> (Headless, Vec<u64>, Vec<String>) {
 
 /// [`app`], with the gate files in a `slow` folder wait at, closed.
 fn app_gated(dir: &Scratch, rel: &[&str]) -> (Headless, Vec<u64>, Vec<String>, OpenGateOnDrop) {
-    let mut session = lightcraft_engine::Session::new();
+    app_in(lightcraft_engine::Session::new(), dir, rel)
+}
+
+fn app_in(mut session: lightcraft_engine::Session, dir: &Scratch, rel: &[&str]) -> (Headless, Vec<u64>, Vec<String>, OpenGateOnDrop) {
     let gate = Arc::new(Gate::default());
     session.trash = Arc::new(FolderBin { dir: dir.0.join("bin"), next: Mutex::new(0), gate: gate.clone() });
     let (mut ids, mut paths) = (Vec::new(), Vec::new());
@@ -529,24 +532,23 @@ fn a_later_erase_question_waits_for_another_dialog() {
 }
 
 #[test]
-fn quitting_waits_for_the_file_in_hand() {
+fn quit_anyway_keeps_running_frames_until_the_file_in_hand_is_settled() {
     let dir = Scratch::new("quit");
     let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "slow/b.jpg", "slow/c.jpg"]);
     run(&mut h, "library.select", json!({"ids": ids}));
     run(&mut h, "dialog.trashFiles", json!({}));
     confirm_and_go(&mut h);
     assert!(wait_arrived(&mut h, &gate, 1));
-    // (as Quit Anyway does: the stop is set before the file in hand is let go)
-    h.app.session.activity.cancel_all();
-    let opener = {
-        let gate = gate.0.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            gate.open();
-        })
-    };
-    assert!(crate::panels::notices::may_close(&mut h.app));
-    opener.join().unwrap();
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    assert!(matches!(h.app.quit_prompt, Some(crate::QuitPrompt::Tasks(_))));
+    assert!(h.step_until(T, |h| has(h, "button:quitAnyway")));
+    h.step();
+    let r = h.request("ui.clickWidget", json!({"id": "button:quitAnyway"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.quit_waiting_for_trash));
+    assert!(!h.quit_requested() && h.app.trash_run.is_some() && exists(&paths[0]));
+    gate.open();
+    assert!(h.step_until(T, Headless::quit_requested));
     assert!(h.app.trash_run.is_none());
     assert!(!in_library(&h, ids[0]) && !exists(&paths[0]), "the file in hand went, and its photo left");
     assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 1, "it is in the Trash");
@@ -554,17 +556,76 @@ fn quitting_waits_for_the_file_in_hand() {
 }
 
 #[test]
-fn quitting_after_a_library_switch_puts_the_file_in_hand_back() {
+fn forced_exit_after_a_library_switch_puts_the_file_in_hand_back() {
     let dir = Scratch::new("quit-after-switch");
     let (mut h, _, paths, gate) = app_gated(&dir, &["slow/a.jpg"]);
     run(&mut h, "dialog.trashFiles", json!({}));
     confirm_and_go(&mut h);
     assert!(wait_arrived(&mut h, &gate, 1));
-    h.app.session.open_library(dir.0.join("other/lib"), false).unwrap();
+    let other = dir.0.join("other/lib");
+    let generation = h.app.session.library_generation();
+    for command in ["app.openLibrary", "app.newLibrary"] {
+        let err = h.app.run(command, json!({"path": other})).unwrap_err();
+        assert!(err.contains("Move Files to Trash"), "{err}");
+    }
+    assert_eq!(h.app.session.library_generation(), generation);
+    assert!(!other.exists());
+    // Session callers can still switch during a move with no erase approval.
+    h.app.session.open_library(other, false).unwrap();
+    h.app.finish_background_file_work_at_exit();
+    assert!(h.app.trash_run.is_none());
     gate.open();
-    h.app.finish_background_file_work();
+    assert!(h.step_until(T, |h| Arc::strong_count(&h.app.session.trash) == 1));
     assert!(exists(&paths[0]), "the file was restored to the old library's folder");
     assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 0);
+}
+
+#[test]
+fn forced_exit_retains_the_file_in_hand_after_disconnecting_the_worker() {
+    let dir = Scratch::new("forced-exit");
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "slow/b.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    assert!(wait_arrived(&mut h, &gate, 1));
+    h.app.finish_background_file_work_at_exit();
+    assert!(h.app.trash_run.is_none() && exists(&paths[0]));
+    gate.open();
+    // The worker owns the last extra reference to the bin through result disposal.
+    assert!(h.step_until(T, |h| Arc::strong_count(&h.app.session.trash) == 1));
+    assert!(!exists(&paths[0]) && exists(&paths[1]));
+    assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 1);
+}
+
+#[test]
+fn an_applied_trash_run_reports_its_moves_and_offers_erase_when_saving_fails() {
+    let dir = Scratch::new("not-saved");
+    let store = super::quit_unsaved::Unplugged::default();
+    let mut session = lightcraft_engine::Session::new();
+    session
+        .open_library_in(
+            lightcraft_engine::library::LibraryStores {
+                dir: dir.0.join("lib"),
+                catalog: Box::new(store.clone()),
+                files: Box::new(lightcraft_catalog::MemStore::new()),
+                on_disk: false,
+            },
+            false,
+        )
+        .unwrap();
+    let (mut h, ids, paths, gate) = app_in(session, &dir, &["slow/a.jpg", "far/b.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    assert!(wait_arrived(&mut h, &gate, 1));
+    store.unplug();
+    gate.open();
+    assert!(h.step_until(T, |h| h.app.trash_run.is_none()));
+    assert!(h.app.session.unsaved().is_some());
+    assert!(!in_library(&h, ids[0]) && !exists(&paths[0]));
+    assert!(in_library(&h, ids[1]) && exists(&paths[1]));
+    assert!(toast(&h).contains("Files moved to the Trash: 1") && toast(&h).contains("drive unplugged"), "{}", toast(&h));
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::TrashFiles(TrashAsk::Erase { ids: asked, .. })) if *asked == [ids[1]]));
 }
 
 #[test]
@@ -573,7 +634,7 @@ fn trash_summary_counts_the_files_that_moved_after_erase_was_allowed() {
     let (mut h, _, _) = app(&dir, &["a.jpg"]);
     let (ctx, library) = (h.view.ctx.clone(), h.app.session.library_generation());
     let result = json!({"trashed": 1, "erased": 0, "removed": 1});
-    crate::panels::trash_files::report(&mut h.app, &ctx, &result, &Default::default(), library, None);
+    crate::panels::trash_files::report(&mut h.app, &ctx, &result, &Default::default(), library, None, None);
     assert!(toast(&h).contains("Files moved to the Trash: 1"), "{}", toast(&h));
 }
 
