@@ -269,10 +269,11 @@ fn local_target(
     path: &str,
     place: Option<&str>,
     open: bool,
+    lookup: local::Lookup,
 ) -> Result<FocusedFolder, local::RowLookupError> {
-    let (place, path) = local::row_for(app, ctx, path, place)?;
+    let (place, path) = local::row_for(app, ctx, path, place, lookup)?;
     if open || !local::branch_is_open(ctx, &place, &path) {
-        local::require_listing(ctx, &path)?;
+        local::require_listing(ctx, &path, lookup)?;
     }
     Ok(FocusedFolder::Local { place, path })
 }
@@ -289,9 +290,9 @@ fn untyped_folder_target(app: &mut LightcraftApp, ctx: &egui::Context, path: &st
         // A Folders row only has children for subfolders with imported photos, so a childless one
         // may still be a disk folder that Local can expand.
         if matches!(target, FocusedFolder::Leaf) {
-            match local_target(app, ctx, path, None, open) {
+            match local_target(app, ctx, path, None, open, local::Lookup::Named) {
                 // Only a Local row with subfolders (or one still being listed) is worth acting on.
-                Ok(FocusedFolder::Local { place, path }) => match local::focused_target(ctx, place, path, open) {
+                Ok(FocusedFolder::Local { place, path }) => match local::focused_target(ctx, place, path, open, local::Lookup::Named) {
                     FocusedFolder::Leaf => {}
                     expandable => return Ok(expandable),
                 },
@@ -303,7 +304,7 @@ fn untyped_folder_target(app: &mut LightcraftApp, ctx: &egui::Context, path: &st
         return Ok(target);
     }
 
-    match local_target(app, ctx, path, None, open) {
+    match local_target(app, ctx, path, None, open, local::Lookup::Named) {
         Ok(target) => Ok(target),
         Err(local::RowLookupError::Pending(e) | local::RowLookupError::Failure(e)) => Err(e),
         Err(local::RowLookupError::Refused(_)) => {
@@ -346,8 +347,8 @@ fn revalidate_focused(app: &mut LightcraftApp, ctx: &egui::Context, focused: Foc
             if !section_open(app, SidebarSection::Local) {
                 return None;
             }
-            return match local::row_for(app, ctx, path, Some(place)) {
-                Ok((place, path)) => Some(local::focused_target(ctx, place, path, open)),
+            return match local::row_for(app, ctx, path, Some(place), local::Lookup::Interactive) {
+                Ok((place, path)) => Some(local::focused_target(ctx, place, path, open, local::Lookup::Interactive)),
                 Err(local::RowLookupError::Pending(e)) => Some(FocusedFolder::Pending(e)),
                 Err(local::RowLookupError::Failure(e)) => Some(FocusedFolder::Failure(e)),
                 Err(local::RowLookupError::Refused(_)) => None,
@@ -407,9 +408,13 @@ pub(crate) fn folder_branch_command(
     let explicit_place = text_param(p, "place")?;
     let kind = text_param(p, "kind")?;
     let named = text_param(p, "path")?;
+    let selected_folder = |target| match target {
+        FocusedFolder::Leaf => Err(crate::i18n::tr("The selected folder has no subfolders").to_string()),
+        target => Ok(target),
+    };
     let target = if let Some(path) = named {
         match kind {
-            Some("local") => local_target(app, ctx, path, explicit_place, open)?,
+            Some("local") => local_target(app, ctx, path, explicit_place, open, local::Lookup::Named)?,
             Some("libraryFolder") => {
                 if explicit_place.is_some() {
                     return Err("`place` is only valid for local folders".into());
@@ -417,7 +422,7 @@ pub(crate) fn folder_branch_command(
                 library_target(app, path).ok_or_else(|| format!("`{path}` is not a folder in Folders"))?
             }
             Some(other) => return Err(format!("unknown folder kind `{other}` (expected libraryFolder or local)")),
-            None if explicit_place.is_some() => local_target(app, ctx, path, explicit_place, open)?,
+            None if explicit_place.is_some() => local_target(app, ctx, path, explicit_place, open, local::Lookup::Named)?,
             None => untyped_folder_target(app, ctx, path, open)?,
         }
     } else if explicit_place.is_some() {
@@ -439,14 +444,15 @@ pub(crate) fn folder_branch_command(
     } else if app.session.source == LibrarySource::LibraryFolder
         && let Some(path) = app.session.library_folder.clone()
     {
-        library_target(app, &path).ok_or_else(|| crate::i18n::tr("The selected folder is not listed in Folders").to_string())?
+        selected_folder(library_target(app, &path).ok_or_else(|| crate::i18n::tr("The selected folder is not listed in Folders").to_string())?)?
     } else if app.session.source == LibrarySource::Folder
         && let Some(path) = app.session.browse.as_ref().map(|b| b.path.clone())
     {
-        local_target(app, ctx, &path, None, open).map_err(|e| match e {
+        let (place, path) = local::row_for(app, ctx, &path, None, local::Lookup::Interactive).map_err(|e| match e {
             local::RowLookupError::Pending(e) | local::RowLookupError::Failure(e) => e,
             local::RowLookupError::Refused(_) => crate::i18n::tr("The selected folder is not listed in Local").to_string(),
-        })?
+        })?;
+        selected_folder(local::focused_target(ctx, place, path, open, local::Lookup::Interactive))?
     } else {
         return Err(crate::i18n::tr("no folder selected").to_string());
     };

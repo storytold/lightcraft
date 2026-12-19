@@ -927,6 +927,14 @@ fn focused_local_leaf_refuses_instead_of_acting_on_selected_folder() {
     assert_eq!(r["ok"], false, "{r}");
     assert!(r["error"].as_str().unwrap_or_default().contains("no subfolders"), "{r}");
     assert!(has(&h, &row), "the selected parent must stay expanded");
+
+    h.app.run("library.browse", json!({"path": child})).unwrap();
+    frames(&mut h);
+    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("outside-library")));
+    let refused = execute(&mut h, "folder.expandAll", json!({}));
+    assert_eq!(refused["error"], "The selected folder has no subfolders", "{refused}");
+    let explicit = execute(&mut h, "folder.expandAll", json!({"kind": "local", "path": child}));
+    assert_eq!(explicit["ok"], true, "an explicitly named empty Local folder remains valid: {explicit}");
     let _ = std::fs::remove_dir_all(&root);
 }
 

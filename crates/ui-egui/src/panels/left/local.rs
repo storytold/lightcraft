@@ -263,7 +263,13 @@ fn pending_listing(path: &str) -> RowLookupError {
 /// as its listing spells it, however the caller spelled either. `place` picks one occurrence of a
 /// folder that several places hold (e.g. Pictures at top level vs. inside Home); without it, the
 /// most specific place holding `path` is used.
-pub(super) fn row_for(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Option<&str>) -> Result<(String, String), RowLookupError> {
+pub(super) fn row_for(
+    app: &LightcraftApp,
+    ctx: &egui::Context,
+    path: &str,
+    place: Option<&str>,
+    lookup: Lookup,
+) -> Result<(String, String), RowLookupError> {
     if !SidebarSection::Local.available() {
         return Err("Local folders are not available here".into());
     }
@@ -298,16 +304,22 @@ pub(super) fn row_for(app: &LightcraftApp, ctx: &egui::Context, path: &str, plac
         // (the listings the sidebar holds, never the disk: this runs on the UI thread, where a sleeping
         // NAS or a dropped share would freeze the window. A listing not held yet is started on a
         // worker, and the command asks to be tried again)
-        let listed = command_listing(ctx, &row).ok_or_else(|| pending_listing(&row))?.map_err(RowLookupError::Failure)?;
-        row = listed.iter().find(|(_, p)| same_folder(p, &joined)).ok_or_else(unlisted)?.1.clone();
+        let listed = command_listing(ctx, &row, lookup).ok_or_else(|| pending_listing(&row))?.map_err(RowLookupError::Failure)?;
+        row = listed
+            .children
+            .iter()
+            .find(|(_, p)| same_folder(p, &joined))
+            .ok_or_else(|| listed.error.clone().map_or_else(|| unlisted().into(), RowLookupError::Failure))?
+            .1
+            .clone();
     }
     Ok((place, row))
 }
 
 /// Wait for the target's own listing, including when the row itself is a saved root.
-pub(super) fn require_listing(ctx: &egui::Context, path: &str) -> Result<(), RowLookupError> {
-    command_listing(ctx, path).ok_or_else(|| pending_listing(path))?.map_err(RowLookupError::Failure)?;
-    Ok(())
+pub(super) fn require_listing(ctx: &egui::Context, path: &str, lookup: Lookup) -> Result<(), RowLookupError> {
+    let listed = command_listing(ctx, path, lookup).ok_or_else(|| pending_listing(path))?.map_err(RowLookupError::Failure)?;
+    listed.error.clone().map_or(Ok(()), |error| Err(RowLookupError::Failure(error)))
 }
 
 pub(crate) fn observe_browse(app: &LightcraftApp, ctx: &egui::Context) -> u64 {
@@ -327,13 +339,16 @@ fn browse_visit(ctx: &egui::Context, current: Option<&str>) -> u64 {
     })
 }
 
-pub(super) fn focused_target(ctx: &egui::Context, place: String, path: String, open: bool) -> FocusedFolder {
+pub(super) fn focused_target(ctx: &egui::Context, place: String, path: String, open: bool, lookup: Lookup) -> FocusedFolder {
     if folder_rest(&path, &place).is_some_and(|names| names.len() >= MAX_ROW_DEPTH) {
         return FocusedFolder::Leaf;
     }
-    match command_listing(ctx, &path) {
-        Some(Ok(children)) if children.is_empty() => FocusedFolder::Leaf,
-        Some(Ok(_)) => FocusedFolder::Local { place, path },
+    match command_listing(ctx, &path, lookup) {
+        Some(Ok(listed)) => match &listed.error {
+            Some(error) if open || !branch_is_open(ctx, &place, &path) => FocusedFolder::Failure(error.clone()),
+            None if listed.children.is_empty() => FocusedFolder::Leaf,
+            _ => FocusedFolder::Local { place, path },
+        },
         _ if !open && branch_is_open(ctx, &place, &path) => FocusedFolder::Local { place, path },
         Some(Err(error)) => FocusedFolder::Failure(error),
         None => FocusedFolder::Pending(format!("`{path}` is {LISTING_PENDING}; try again in a moment")),
@@ -441,8 +456,8 @@ fn flatten(
         // A manually opened or browsed ancestor keeps the normal filesystem lane.
         let recursive = allowed_above.filter(|_| !tree_open(ui, open_id, false, None)).map(|said| ReadLane::Recursive(said.origin()));
         match fs_cached_with_lane(ui.ctx(), "subfolders", path, 2.0, list_subfolders, recursive) {
-            Some(Ok(children)) => {
-                for (n, p) in children.iter() {
+            Some(Ok(listed)) => {
+                for (n, p) in &listed.children {
                     flatten(ui, place, n, p, depth + 1, now, reveal, false, rows, meta, inside, admitted);
                 }
             }
@@ -752,23 +767,53 @@ fn unlisted_ancestors(path: &str) -> Vec<String> {
     std::path::Path::new(path).ancestors().filter(|p| lightcraft_engine::walk::is_hidden_path(p)).map(|p| p.to_string_lossy().to_string()).collect()
 }
 
-type Listing = Result<Arc<Vec<(String, String)>>, String>;
-
-fn list_subfolders(path: &str) -> Listing {
-    let error = |e| format!("cannot list subfolders of `{path}`: {e}");
-    let mut children = Vec::new();
-    for entry in std::fs::read_dir(path).map_err(error)? {
-        let entry = entry.map_err(error)?;
-        if entry.file_type().map_err(error)?.is_dir() && !lightcraft_engine::walk::is_hidden_entry(&entry) {
-            children.push((entry.file_name().to_string_lossy().into_owned(), entry.path().to_string_lossy().into_owned()));
-        }
-    }
-    children.sort_by_key(|(name, _)| name.to_lowercase());
-    Ok(children.into())
+/// Keep usable rows even when enumeration is incomplete. Command validation can
+/// still distinguish a partial result from a complete listing with no children.
+#[derive(Default)]
+struct Subfolders {
+    children: Vec<(String, String)>,
+    error: Option<String>,
 }
 
-fn command_listing(ctx: &egui::Context, path: &str) -> Option<Listing> {
-    fs_cached_with_lane(ctx, "subfolders", path, 2.0, list_subfolders, Some(ReadLane::Command))
+type Listing = Result<Arc<Subfolders>, String>;
+
+fn collect_subfolders(path: &str, entries: impl IntoIterator<Item = std::io::Result<Option<(String, String)>>>) -> Subfolders {
+    let mut listed = Subfolders::default();
+    for entry in entries {
+        match entry {
+            Ok(Some(child)) => listed.children.push(child),
+            Ok(None) => {}
+            Err(error) => {
+                listed.error.get_or_insert_with(|| format!("cannot list all subfolders of `{path}`: {error}"));
+            }
+        }
+    }
+    listed.children.sort_by_key(|(name, _)| name.to_lowercase());
+    listed
+}
+
+fn list_subfolders(path: &str) -> Listing {
+    let entries = std::fs::read_dir(path).map_err(|error| format!("cannot list subfolders of `{path}`: {error}"))?;
+    let entries = entries.map(|entry| {
+        let entry = entry?;
+        Ok((entry.file_type()?.is_dir() && !lightcraft_engine::walk::is_hidden_entry(&entry))
+            .then(|| (entry.file_name().to_string_lossy().into_owned(), entry.path().to_string_lossy().into_owned())))
+    });
+    Ok(Arc::new(collect_subfolders(path, entries)))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Lookup {
+    Named,
+    Interactive,
+}
+
+fn command_listing(ctx: &egui::Context, path: &str, lookup: Lookup) -> Option<Listing> {
+    let lane = match lookup {
+        Lookup::Named => ReadLane::Command,
+        Lookup::Interactive => ReadLane::Interactive,
+    };
+    fs_cached_with_lane(ctx, "subfolders", path, 2.0, list_subfolders, Some(lane))
 }
 
 fn local_listing_pending_id() -> egui::Id {
@@ -817,6 +862,7 @@ enum RecursiveLane {
     Refresh,
     FocusPrefetch,
     Command,
+    Interactive,
 }
 
 impl RecursiveLane {
@@ -826,6 +872,7 @@ impl RecursiveLane {
             Self::Refresh => ("local-recursive-refreshes", MAX_LOCAL_FS_WORKERS - LOCAL_FIRST_LISTING_SLOTS),
             Self::FocusPrefetch => ("local-focus-prefetches", 4),
             Self::Command => ("local-command-listings", 4),
+            Self::Interactive => ("local-interactive-listings", 4),
         };
         (ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique(id)).clone()), limit)
     }
@@ -836,6 +883,7 @@ enum ReadLane {
     Recursive(egui::Id),
     FocusPrefetch,
     Command,
+    Interactive,
 }
 
 fn first_listing_origin(ctx: &egui::Context, origin: egui::Id) -> Arc<std::sync::atomic::AtomicUsize> {
@@ -873,13 +921,14 @@ fn fs_cached_with_lane<T: Clone + Send + 'static>(
     let lock = |c: &Cell<T>| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).value.clone();
     let (running, origin_running, generation) = {
         let mut e = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Foreground work may replace a stalled first read from a lower priority lane.
-        // If this lane is full, keep the original worker's result eligible for the cache.
+        // A visible expansion outranks named validation, which may never be retried.
+        // If the higher priority lane is full, keep the original result eligible.
         let priority = match work {
             Some(ReadLane::FocusPrefetch) => 0,
-            Some(ReadLane::Recursive(_)) => 1,
-            Some(ReadLane::Command) => 2,
-            None => 3,
+            Some(ReadLane::Command) => 1,
+            Some(ReadLane::Recursive(_)) => 2,
+            Some(ReadLane::Interactive) => 3,
+            None => 4,
         };
         let replacing = e.running && priority > e.priority && e.value.is_none();
         if !replacing && (e.running || e.at.is_some_and(|at| now >= at && now - at < every)) {
@@ -889,6 +938,7 @@ fn fs_cached_with_lane<T: Clone + Send + 'static>(
             let lane = match work {
                 ReadLane::FocusPrefetch => RecursiveLane::FocusPrefetch,
                 ReadLane::Command => RecursiveLane::Command,
+                ReadLane::Interactive => RecursiveLane::Interactive,
                 ReadLane::Recursive(_) if e.value.is_none() => RecursiveLane::FirstListing,
                 ReadLane::Recursive(_) => RecursiveLane::Refresh,
             };
@@ -978,12 +1028,12 @@ mod tests {
     fn focused_prefetch_does_not_block_direct_work_and_pending_targets_retry() {
         use std::sync::atomic::{AtomicBool, Ordering};
         static RELEASE: AtomicBool = AtomicBool::new(false);
-        fn slow_listing(_: &str) -> Result<std::sync::Arc<Vec<(String, String)>>, String> {
+        fn slow_listing(_: &str) -> super::Listing {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !RELEASE.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                 std::thread::yield_now();
             }
-            Ok(std::sync::Arc::new(Vec::new()))
+            Ok(std::sync::Arc::new(super::Subfolders::default()))
         }
         RELEASE.store(false, Ordering::Release);
         let ctx = egui::Context::default();
@@ -994,15 +1044,73 @@ mod tests {
         assert_eq!(super::RecursiveLane::FirstListing.slot(&ctx).0.load(Ordering::Acquire), 0, "prefetch reserves no recursive listing capacity");
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while matches!(super::require_listing(&ctx, path), Err(super::RowLookupError::Pending(_))) {
+        while matches!(super::require_listing(&ctx, path, super::Lookup::Named), Err(super::RowLookupError::Pending(_))) {
             assert!(std::time::Instant::now() < deadline);
             std::thread::yield_now();
         }
-        assert!(super::require_listing(&ctx, path).is_ok(), "an explicitly targeted empty folder remains valid");
+        assert!(super::require_listing(&ctx, path, super::Lookup::Named).is_ok(), "an explicitly targeted empty folder remains valid");
         assert_eq!(super::RecursiveLane::FocusPrefetch.slot(&ctx).0.load(Ordering::Acquire), 1, "the command finished without the prefetch");
         assert_eq!(super::fs_cached_running(&ctx), 0, "command validation does not keep Headless busy");
         RELEASE.store(true, Ordering::Release);
         assert!(super::list_subfolders("/a-folder-that-does-not-exist-lightcraft-test").is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn stalled_named_validation_does_not_own_interactive_or_recursive_reads() {
+        use super::{Lookup, ReadLane, RecursiveLane, fs_cached_with_lane, require_listing};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        fn stalled(_: &str) -> super::Listing {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !RELEASE.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            Err("stale named read".into())
+        }
+
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..RecursiveLane::Command.slot(&ctx).1)
+            .map(|index| {
+                let path = dir.path().join(index.to_string());
+                std::fs::create_dir(&path).unwrap();
+                path.to_string_lossy().into_owned()
+            })
+            .collect();
+        for path in &paths {
+            assert!(fs_cached_with_lane(&ctx, "subfolders", path, 2.0, stalled, Some(ReadLane::Command)).is_none());
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let recursive = Some(ReadLane::Recursive(egui::Id::unique("accepted-expansion")));
+        loop {
+            if let Some(listed) = fs_cached_with_lane(&ctx, "subfolders", &paths[0], 2.0, super::list_subfolders, recursive) {
+                assert!(listed.is_ok(), "the accepted expansion supplies the listing");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let healthy = dir.path().to_str().unwrap();
+        while matches!(require_listing(&ctx, healthy, Lookup::Interactive), Err(super::RowLookupError::Pending(_))) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(require_listing(&ctx, healthy, Lookup::Interactive).is_ok());
+        let (running, limit) = RecursiveLane::Command.slot(&ctx);
+        assert_eq!(running.load(Ordering::Acquire), limit, "healthy work finished while named workers were stalled");
+        RELEASE.store(true, Ordering::Release);
+    }
+
+    #[test]
+    fn partial_listing_keeps_healthy_children_and_reports_the_error() {
+        let listed = super::collect_subfolders(
+            "/photos",
+            [Ok(Some(("z".into(), "/photos/z".into()))), Err(std::io::Error::other("unreadable entry")), Ok(Some(("a".into(), "/photos/a".into())))],
+        );
+        assert_eq!(listed.children.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["a", "z"]);
+        assert!(listed.error.unwrap().contains("unreadable entry"));
     }
 
     #[test]
@@ -1132,7 +1240,7 @@ mod tests {
         assert!(std::process::Command::new("chflags").arg("hidden").arg(dir.join("Hidden")).status().unwrap().success());
         let expected = if cfg!(any(windows, target_os = "macos")) { vec!["Shown"] } else { vec!["Hidden", "Shown"] };
         let listed = super::list_subfolders(&dir.to_string_lossy()).unwrap();
-        assert_eq!(listed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), expected);
+        assert_eq!(listed.children.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), expected);
         let unlisted = super::unlisted_ancestors(&dir.join(".dot/Photos").to_string_lossy());
         assert!(unlisted.contains(&dir.join(".dot").to_string_lossy().to_string()));
         if cfg!(any(windows, target_os = "macos")) {
