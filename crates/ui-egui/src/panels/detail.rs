@@ -420,11 +420,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     draw_wipe_line(app.ui.before_after, &p, turned_corners(img_rect, wipe.main_turn), line);
     let over = OverPhoto { photo: &photo, d: &d, map: &map, canvas, img_rect, fullscreen, crop_tool, crop_transformed: transformed };
     photo_overlays(app, ui, &p, &over);
+    let selecting_area = !navigating && super::scopes::area::select(app, ui, &resp, img_rect, canvas);
     // Cursor selection must also run on gesture frames, when tool input is suppressed.
-    if !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
+    if !selecting_area && !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
         general_cursor(app, ui, &resp, img_rect, main_area);
     }
-    if !navigating {
+    if !navigating && !selecting_area {
         let tv = ToolView { right, map: &map, frame: &frame, d: &d, id, split, native, aspect };
         tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
     }

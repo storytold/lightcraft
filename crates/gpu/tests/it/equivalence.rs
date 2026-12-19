@@ -1098,8 +1098,13 @@ fn display_exposure_shoulder_matches() {
         // Dehaze before the compression, in the plain gain's domain of its airlight, on both
         s.effects.dehaze = 60.0;
         check(&format!("V22 display Exposure +{ev}, Highlights -60, Dehaze 60"), &src, &info, &s, &req);
+        // a negative Dehaze adds its haze after the compression, towards the compressed airlight, on both
+        s.effects.dehaze = -60.0;
+        check(&format!("V22 display Exposure +{ev}, Highlights -60, Dehaze -60"), &src, &info, &s, &req);
         // an existing V19 edit keeps its plain gain on both
         s.process = Process::V19.version();
+        check(&format!("V19 display Exposure +{ev}, Highlights -60, Dehaze -60"), &src, &info, &s, &req);
+        s.effects.dehaze = 60.0;
         check(&format!("V19 display Exposure +{ev}, Highlights -60, Dehaze 60"), &src, &info, &s, &req);
     }
     // a mask brightening the whole frame takes the same shoulder on its own gain, on both

@@ -79,6 +79,12 @@ pub enum Icon {
     RotateDrag,
     Flip,
     Invert,
+    /// Two overlapping discs, all filled: the mask grows by the new part.
+    MaskAdd,
+    /// A disc with a bite taken out by a second, outlined one: the new part is cut away.
+    MaskSubtract,
+    /// Two outlined discs with the overlap filled: only where both apply.
+    MaskIntersect,
     Dots,
     Video,
     Heart,
@@ -117,6 +123,11 @@ pub enum Icon {
     /// A virtual copy: a page with a folded corner.
     VirtualCopy,
 }
+
+/// The circles of the mask Add, Subtract and Intersect icons: their radius and their centres' x.
+const PAIR_R: f32 = 5.75;
+const PAIR_L: f32 = 7.75;
+const PAIR_R_X: f32 = 12.25;
 
 struct Pen<'a> {
     p: &'a Painter,
@@ -158,6 +169,22 @@ impl Pen<'_> {
     }
     fn rect_fill(&self, x0: f32, y0: f32, x1: f32, y1: f32, round: f32) {
         self.p.rect_filled(Rect::from_min_max(self.pt(x0, y0), self.pt(x1, y1)), round * self.k, self.s.color);
+    }
+    /// Points around a circle, for the mask icons, which draw every circle from the same points so that filled and
+    /// outlined circles come out the same size.
+    fn round(&self, cx: f32, cy: f32, r: f32) -> Vec<Pos2> {
+        (0..48)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::TAU / 48.0;
+                self.pt(cx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect()
+    }
+    fn ring(&self, cx: f32, cy: f32, r: f32) {
+        self.p.add(Shape::closed_line(self.round(cx, cy, r), self.s));
+    }
+    fn disc(&self, cx: f32, cy: f32, r: f32) {
+        self.p.add(Shape::convex_polygon(self.round(cx, cy, r), self.s.color, Stroke::NONE));
     }
     fn arc(&self, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
         let n = 24;
@@ -582,8 +609,11 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.arc(10.0, 16.0, 4.5, 215.0, 325.0);
         }
         Picker => {
-            pen.line(&[(4.0, 16.0), (11.5, 8.5)]);
-            pen.closed(&[(11.0, 5.0), (15.0, 9.0), (17.0, 7.0), (13.0, 3.0)]);
+            // An eyedropper pointing down-left: a round bulb, a collar across the stem, a glass tube and its tip
+            pen.dot(14.8, 5.2, 3.2);
+            pen.line(&[(10.4, 5.2), (14.8, 9.6)]);
+            pen.closed(&[(11.8, 6.6), (13.4, 8.2), (6.2, 15.4), (4.6, 13.8)]);
+            pen.line(&[(5.4, 14.6), (3.0, 17.0)]);
         }
         Rotate => {
             pen.arc(10.0, 10.0, 6.5, 200.0, 470.0);
@@ -601,19 +631,71 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.fill(&[(12.0, 5.0), (12.0, 15.0), (17.0, 15.0)], color);
         }
         Invert => {
-            pen.circle(10.0, 10.0, 7.0);
+            // as tall as the two-circle mask icons beside it
+            pen.ring(10.0, 10.0, PAIR_R);
             pen.p.add(Shape::convex_polygon(
                 (0..=16)
                     .map(|i| {
                         pen.pt(
-                            10.0 + 7.0 * ((90.0 + i as f32 * 180.0 / 16.0f32).to_radians()).cos(),
-                            10.0 + 7.0 * ((90.0 + i as f32 * 180.0 / 16.0f32).to_radians()).sin(),
+                            10.0 + PAIR_R * ((90.0 + i as f32 * 180.0 / 16.0f32).to_radians()).cos(),
+                            10.0 + PAIR_R * ((90.0 + i as f32 * 180.0 / 16.0f32).to_radians()).sin(),
                         )
                     })
                     .collect(),
                 color,
                 Stroke::NONE,
             ));
+        }
+        // The three two-circle icons share one pair of circles, sized so they fill as much of the grid as Invert's
+        // disc. Filled parts reach the outer edge of the outlines (radius plus half the stroke), so a filled
+        // circle looks as big as an outlined one.
+        MaskAdd => {
+            pen.disc(PAIR_L, 10.0, PAIR_R + 0.75);
+            pen.disc(PAIR_R_X, 10.0, PAIR_R + 0.75);
+        }
+        MaskSubtract => {
+            // The left disc less the right one: a strip of triangles between the left circle's outer arc and the right
+            // circle's arc inside it, so no face colour has to be painted over the bite. A mesh has no smoothed edge,
+            // so outlines are drawn over its edges.
+            let theta = ((PAIR_R_X - PAIR_L) / 2.0 / PAIR_R).acos();
+            let n = 32;
+            let at = |cx: f32, from: f32, span: f32, i: usize| {
+                let t = from + span * i as f32 / n as f32;
+                pen.pt(cx + PAIR_R * t.cos(), 10.0 + PAIR_R * t.sin())
+            };
+            let mut mesh = egui::epaint::Mesh::default();
+            for i in 0..=n {
+                mesh.colored_vertex(at(PAIR_L, theta, std::f32::consts::TAU - 2.0 * theta, i), color);
+                mesh.colored_vertex(at(PAIR_R_X, std::f32::consts::PI - theta, 2.0 * theta, i), color);
+            }
+            for i in 0..n as u32 {
+                let q = 2 * i;
+                mesh.add_triangle(q, q + 1, q + 2);
+                mesh.add_triangle(q + 1, q + 2, q + 3);
+            }
+            pen.p.add(Shape::mesh(mesh));
+            // the left circle's outline only outside the right one, so the empty circle has nothing drawn inside it
+            let deg = theta.to_degrees();
+            pen.arc(PAIR_L, 10.0, PAIR_R, deg, 360.0 - deg);
+            pen.ring(PAIR_R_X, 10.0, PAIR_R);
+        }
+        MaskIntersect => {
+            // The lens is convex: the left circle's arc inside the right one, then the right circle's inside the left.
+            let theta = ((PAIR_R_X - PAIR_L) / 2.0 / PAIR_R).acos();
+            let n = 12;
+            let arc = |from: f32, cx: f32| -> Vec<Pos2> {
+                (0..=n)
+                    .map(|i| {
+                        let a = from + 2.0 * theta * i as f32 / n as f32;
+                        pen.pt(cx + PAIR_R * a.cos(), 10.0 + PAIR_R * a.sin())
+                    })
+                    .collect()
+            };
+            let mut lens = arc(-theta, PAIR_L);
+            lens.extend(arc(std::f32::consts::PI - theta, PAIR_R_X));
+            pen.p.add(Shape::convex_polygon(lens, color, Stroke::NONE));
+            pen.ring(PAIR_L, 10.0, PAIR_R);
+            pen.ring(PAIR_R_X, 10.0, PAIR_R);
         }
         Video => {
             pen.rect(2.5, 5.0, 13.0, 15.0, 1.5);

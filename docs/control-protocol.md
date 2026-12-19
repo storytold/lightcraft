@@ -149,12 +149,12 @@ filmstrip is visible.
 | `engine.execute {command: "map.clearCache"}` | — | Deletes every cached tile (all sources) → `{bytes, tiles, dir}` deleted |
 | `engine.execute {command: "map.state"}` | — | The Map view as drawn last frame (app only) → `{lat, lon, zoom, maxZoom, source, offline, attribution, shown, canvas: {x, y, width, height}, filmstrip, pins: [{ids, count, selected, x, y, lat, lon}], clusterCount, clusterMs, withGps, withoutGps, lockMarkers, movingPin: {id, x, y}, hovered, drop: {count, x, y, lat, lon}, miniMap: {photo, lat, lon, zoom, rect, pin, tiles}}` (`miniMap`: the Info panel's map, null when not drawn); `selected` is how many of a pin's photos are selected, `x`/`y` are screen points, at most 500 pins listed. See `docs/map.md` |
 | `engine.execute {command: "map.fit"}`, `map.setView`, `map.zoomIn`, `map.zoomOut` | `map.setView {lat?, lon?, zoom?}` | The Map view (UI commands): fit the photos with a position; set the centre (lat −90…90, lon wrapped) and zoom (0…24, shown within the source's own range), anything else refused; one zoom level in / out → the map state |
-| `engine.execute {command: "map.search"}`, `map.find` | `{query, limit?}`, `map.find {query}` | The map's search: typed coordinates, else places from the offline place names (name prefix first, then a later word's, most populous first) → `{coordinates}` or `{places: [{name, state, country, iso, lat, lon, population}]}`; `map.find` (UI command) centres the map on the first and shows the search pin (`""` removes it) → the map state |
+| `engine.execute {command: "map.search"}`, `map.find` | `{query, limit?}`, `map.find {query}` | The map's search: typed coordinates, else places from the offline place names (name prefix first, then a later word's, most populous first) → typed coordinates: `{coordinates: {lat, lon}, places: []}`; a place name: `{places: [{name, state, country, iso, lat, lon, population}], attribution}`; `map.find` (UI command) centres the map on the first and shows the search pin (`""` removes it) → the map state |
 | `engine.execute {command: "map.lockMarkers"}` | `{on?}` | Lock Markers on / off, toggles without `on` (UI command; ⌘K / Ctrl+K in the Map view; `map.toggleLock` and `map.lock` are older names) → `{on}` |
 | `engine.execute {command: "map.showPins"}` | `{on?}`; `map.showLocations {on?}`; `map.settings` | Hide Pins (H in the Map view) and the saved locations list (O) on / off, toggling without `on` → `{on}`; `map.settings` opens Settings ▸ Map (UI commands) |
 | `engine.execute {command: "map.locationFilter"}` | `{mode?: visible\|tagged\|untagged\|none}` | The Map view's location filter (UI command): narrows the photos in view over the library's filter while the Map view is shown → `{mode, visible, tagged, untagged, all, area, countMs, shown}`. See `docs/map.md` → Location filter |
 | `engine.execute {command: "map.locations"}` | `map.location.add {name, lat, lon, radius?, private?}` or `{name, fromSelection: true}`, `map.location.update {id, …}`, `map.location.remove {id}`, `map.location.photos {id, inView?}`, `map.locations.confirm {}` (keep the list after entries were left out: `incomplete`); app: `map.location.show {id}`, `map.location.select {id}`, `map.location.new {name?}` | The library's saved locations (`locations.json`) → `{locations: [{id, name, lat, lon, radius, private, folder, photos, inView}], count, folders: [{id, name, parent, open, photos, inView}], incomplete, countMs}`. Not undo steps. See `docs/map.md` → Saved locations |
-| `engine.execute {command: "map.folder.add"}` | `{name, parent?}`; `map.folder.update {id, name?, parent?, open?}`, `map.folder.remove {id}`, `map.folder.photos {id, inView?}`; `map.location.add` / `.update` take `folder` (null: the top level) | Folders of saved locations, nested at most 16 deep: a folder never goes inside itself or a folder it holds; deleting one moves what it holds up to its parent; a folder's counts cover every location inside it, at any depth, each photo once. Not undo steps |
+| `engine.execute {command: "map.folder.add"}` | `{name, parent?}`; `map.folder.update {id, name?, parent?, open?}`, `map.folder.remove {id}`, `map.folder.photos {id, inView?}`; `map.location.add` / `.update` take `folder` (null: the top level) | Folders of saved locations, nested at most 16 deep: a folder never goes inside itself or a folder it holds; deleting one moves what it holds up to its parent; a folder's counts cover every location inside it, at any depth, each photo once. `map.folder.add` / `.update` → the folder `{id, name, parent, open, photos, inView}`, `map.folder.remove` → `{removed, name, movedTo}`; when `locations.json` can't be written they still succeed with the change made in memory only and add `notSaved`: the error (the write is retried until it lands, and the library won't close before it does). Not undo steps |
 | `engine.execute {command: "map.trackLog"}` | `{path?, gpx?, active?, offset?, clear?}`; app: `map.loadTrackLog {path?}` (a worker thread), `map.trackLog.autoTag {offset?}`, `map.trackLog.setOffset {offset?}`, `map.trackLog.fit` | The Map view's track log (session only) → `{loaded, path, name, points, tracks, active, start, end, duration, offset, startLocal, endLocal, generation, …}`; `photo.autoTagTracklog {loaded: true}` tags from it. See `docs/map.md` → Track logs |
 | `engine.execute {command: "photo.setGps"}` | `{ids?, lat, lon}` | Sets the photos' position (default: the selection), one undo step "Set GPS Coordinates"; lat −90…90, lon wrapped into −180…180, unknown ids refused → `{updated, lat, lon}`; what a drop on the Map view runs |
 | `engine.execute {command: "photo.removeGps"}` | `{ids?}` | Clears the photos' position (default: the selection), one undo step "Remove GPS Coordinates"; unknown ids are refused; `photo.clearGps` is its older name → `{changed, cleared}` |
@@ -380,6 +380,26 @@ empty) and `button:dialogCancel`. With `"alwaysMerge"` (`ui.set {"settings": {"l
 or Settings ▸ General `dropdown:settingsLightroomImport`, then `settingsLightroomImport:ask|alwaysMerge`), or in a session in memory, it imports into the open
 library without asking.
 
+### Measuring part of a photo
+
+`photo.vectorscope` and `photo.waveform` accept `area: [left, top, right, bottom]` in fractions of
+the edited photo's width and height, measured from its top left after cropping. Both intervals
+must increase and stay in the range 0 to 1. For example, `{"area":[0.25,0.25,0.75,0.75]}`
+measures the centre quarter of the picture. Counts include pixels touched by the rectangle.
+The result echoes the rectangle as `area` when one was given, and its counts (`total`, `peak`, `columns`
+and the cells) are of that rectangle only. `at` still takes photo coordinates. A point outside the
+rectangle returns `null`.
+
+The same `area` on `view.vectorscope` or `view.waveform` sets the shared rectangle on the active
+photo. Omit it to keep the current measurement or use `area: null` for the whole photo.
+Changing photos or libraries clears the selection, even between commands queued in the same frame.
+Changes that reshape the image, such as a crop or disabling a perspective correction, also clear it.
+While a new measurement is pending, the marker follows the area and pixel columns of the displayed plot.
+In the Edit panel choose **Select Area…** (`selectArea: true`)
+to drag on a single photo or enter the four edges as percentages. **Done** closes the controls
+and keeps the measurement live during edits. **Whole Photo** clears it. Pixel Values continues
+to read anywhere on the photo.
+
 ## External controllers
 
 External apps can use this channel to send commands and poll the running desktop app for feedback
@@ -512,7 +532,10 @@ one pixel.
 
   `tour.jsonl` holds one request per line (`#` comments allowed), e.g.
   `{"method": "ui.set", "params": {"view": "detail", "right": "edit", "openSections": ["optics"]}}`
-  then `{"method": "ui.screenshot"}`. Replies are printed to stdout. A failed request
+  then `{"method": "ui.screenshot"}`. The Masking panel's groups of sliders open the same way:
+  `"maskOpenGroups": ["maskLight", "maskColor", "maskEffectsGroup", "maskDetail"]` (Light alone is open at first;
+  the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
+  `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
   run — but the exit status is non-zero when any request failed, as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without

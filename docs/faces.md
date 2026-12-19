@@ -256,8 +256,10 @@ suggest names for the ones you have not:
   of 76.8 % at 24 pixels), and no pair of two different people matched either way. It doubles the time the model takes per
   face. Faces scanned before this are embedded again, once, by the next scan.
 - Everything stays on your computer. The embeddings (one short list of numbers per face) are cached in the library folder in
-  `face-embeddings-<model id>.bin`, one file per model, so switching models back and forth does not start over; they are
-  not part of the catalog and not written to XMP.
+  `face-embeddings-<model id>.bin`, one file per model, so switching models back and forth does not start over; if a
+  file's `<model id>@<sha256>` tag changes, the old cache is moved aside to `face-embeddings-<model id>.<hash>[.n].bin`
+  rather than overwritten (nothing reads or prunes those archives yet; each is about the size of the cache it was, which can grow beyond 1 GiB). They are not part of
+  the catalog and not written to XMP.
 
 ### The background scan
 
@@ -383,7 +385,7 @@ a recognition model installed. Controls and review counts follow the selected in
   is its field (or a top-level parameter when `target` is absent). MCP tools preserve these
   details in `structuredContent`, including per-step failures in `command_batch`.
 
-These commands require a build supporting catalog format 24 (discover them through
+These commands require a build supporting catalog format 25 (discover them through
 `engine.commands` / MCP `command_list`); they are not available in older builds.
 
 Select all in ignored-face review selects the current page only. On a person's page it selects the displayed confirmed faces (up to 5,000), not hidden results.
@@ -394,9 +396,9 @@ Face naming, ignore/restore, and face-box edits remain catalog-only through
 Undo and Redo, even when automatic XMP writing is enabled. They do not mark photos as developed
 or add develop-history entries. Manual Detect Faces uses the same catalog-only commit/history policy. The ignored-face review refreshes for metadata/membership changes (including direct-session commands and deletion/restoration) and indexed-crop changes; unrelated ratings do not refetch the page. Unrelated changes preserve the page and selection; changed review entries clear selections so stale region indices cannot be reused. Reading XMP retains local ignored regions, even when the foreign region list omits them; matching boxes keep their original ignored data. Mixed commands and merged Undo/Redo write XMP only for photos with ordinary metadata or develop changes; photos with face-only changes keep their sidecars untouched. If both kinds of changes affect the same photo, its ordinary change still triggers the normal metadata write.
 
-Ignored faces require **catalog format 24**, following format 23 for recording the profile a photo had
-when another app's sidecar was read. Opening an existing library (format 23 or earlier) upgrades its
-catalog automatically, preserving those profile records, marked Import steps, smart albums with
+Ignored faces require **catalog format 25**, following format 24 for per-photo film toning controls.
+Opening an existing library (format 24 or earlier) upgrades its catalog automatically, preserving
+film toning, profiles recorded when reading sidecars, marked Import steps, smart albums with
 missing-metadata filters, measured lens shading, measurement borders, source facts, chosen lens
 profiles, lens lookup stamps, per-photo denoiser settings, burst ranks, Lens Blur settings, existing
 face assignments and boxes, and ignore decisions from earlier feature builds. The replaced snapshot

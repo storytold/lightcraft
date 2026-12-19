@@ -550,7 +550,8 @@ pub fn compress_exposed(c: [f32; 3], gain: f32, knee: f32) -> [f32; 3] {
 ///
 /// The scene stage reads it off the pixel right after the plain gain and applies it after Dehaze, which divides out
 /// an airlight scaled by the plain gain ([`FinishParams::air`]): Dehaze on a compressed pixel would take the gap
-/// between the two for veil and darken the image as Exposure rises. The factor comes from the source's level, so
+/// between the two for veil and darken the image as Exposure rises. A negative Dehaze, which adds haze, comes after
+/// it instead, towards the airlight compressed the same way, so it can't swap two tones it brings close. The factor comes from the source's level, so
 /// the source's white lands on white without Dehaze, and with Dehaze when the airlight is white (`air_pre` 1).
 /// Otherwise Dehaze lifts white above 1, to `(1 − air_pre·(1 − t)) / t` for a transmission `t`. Dehaze (whose result
 /// grows with the gain) keeps raising Exposure from darkening a pixel.
@@ -973,10 +974,11 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
     let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe] = local.values;
     // The plain gain here. Process V22's compression towards white is read off this pixel (`exposure_scale`, so the
     // source's white lands on white also with Dehaze on) and applied after Dehaze, so Moiré, Defringe and Dehaze see
-    // the plain gain's pixel exactly as V19's, and V22 is V19's result compressed instead of clipped. A brush or
-    // mask's local Exposure takes the same shoulder on its own gain, after it.
+    // the plain gain's pixel exactly as V19's, and V22 is V19's result compressed instead of clipped. A negative
+    // Dehaze is the exception: it adds its haze after the compression. A brush or mask's local Exposure takes the
+    // same shoulder on its own gain, after it.
     let mut color = if fp.gain == 1.0 { raw } else { raw.map(|value| value * fp.gain) };
-    let shoulder = exposure_scale(color, fp.gain, fp.expo_knee);
+    let mut shoulder = exposure_scale(color, fp.gain, fp.expo_knee);
 
     let moire = (l_moire + 0.5 * l_noise.max(0.0)).clamp(-1.0, 1.0);
     if moire != 0.0
@@ -1011,7 +1013,13 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
             color = color.map(|value| ((value - fp.air * (1.0 - transmission)) / transmission).max(0.0));
         } else {
             let amount = (-dehaze).min(1.0) * 0.7 * (0.35 + 0.65 * veil);
-            color = color.map(|value| value + (fp.air * 0.9 - value) * amount);
+            // Adding haze pulls every pixel towards one level, so it comes after the compression, towards the airlight
+            // compressed the same way: the factor read before it is larger for a darker pixel, and applied after it
+            // would lift that pixel past a brighter neighbour the haze had brought close.
+            let air = fp.air * exposure_scale([fp.air; 3], fp.gain, fp.expo_knee);
+            color = color.map(|value| value * shoulder);
+            shoulder = 1.0;
+            color = color.map(|value| value + (air * 0.9 - value) * amount);
         }
     }
     if shoulder != 1.0 {
@@ -1320,6 +1328,36 @@ mod tests {
                 assert!((0..3).all(|c| u16::from(b[c]) + 2 >= u16::from(a[c])), "x {x} at +{ev} EV: {b:?} after {a:?}");
             }
             last = next;
+        }
+    }
+
+    /// A negative Dehaze pulls the tones together, and with Exposure raised on a JPEG it still keeps them in order: a
+    /// darker patch stays darker than the brighter frame around it, as on V19.
+    #[test]
+    fn negative_dehaze_keeps_the_tones_in_order_with_exposure_raised() {
+        let inside = |x: usize, y: usize| (26..38).contains(&x) && (26..38).contains(&y);
+        let src = lightcraft_raster::Rgb32f::from_fn(64, 64, |x, y| [if inside(x, y) { 0.45 } else { 0.5 }; 3]);
+        let mean = |r: &crate::Rendered, patch: bool| {
+            let (mut sum, mut n) = (0.0, 0.0);
+            for y in 0..64 {
+                for x in 0..64 {
+                    let core = (29..35).contains(&x) && (29..35).contains(&y);
+                    let far = !(18..46).contains(&x) || !(18..46).contains(&y);
+                    if (patch && core) || (!patch && far) {
+                        sum += f64::from(r.image.get(x, y)[1]);
+                        n += 1.0;
+                    }
+                }
+            }
+            sum / n
+        };
+        for process in [Process::V19, Process::V22] {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            s.light.exposure = 1.0;
+            s.effects.dehaze = -100.0;
+            let r = crate::render(&src, &SourceInfo::default(), &s, &crate::RenderRequest::fit(64, 64));
+            let (patch, around) = (mean(&r, true), mean(&r, false));
+            assert!(patch < around, "{process:?}: the darker patch renders at {patch:.1}, its brighter frame at {around:.1}");
         }
     }
 

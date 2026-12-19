@@ -102,6 +102,28 @@ fn a_rejected_model_file_says_why_in_settings() {
 use super::*;
 use std::sync::Arc;
 
+#[test]
+fn denoise_manifest_help_copies_a_valid_example() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    assert_eq!(h.request("engine.execute", json!({"command": "app.language.english"}), t)["ok"], true);
+    let dir = std::env::temp_dir().join(format!("lc-manifest-help-{}", std::process::id()));
+    h.app.session.set_denoise_models_dir(Some(dir));
+    h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "denoise".into() });
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "denoise:manifestHelp"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.painted_text().iter().any(|s| s.contains("Save denoise-model.json")));
+    h.request("ui.scroll", json!({"dy": -500.0}), t);
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "denoise:copyManifestExample"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let manifest = lightcraft_denoise::manifest::parse(h.view.clipboard.as_bytes()).unwrap();
+    assert_eq!(manifest.id, "my-bayer-model");
+}
+
 /// The pretend host has a clipboard, as a desktop does: text the UI copies lands in it, and a
 /// cut, copy or paste request (from a context menu) comes back as that event on the next frame.
 #[test]
@@ -5889,7 +5911,7 @@ fn composition_grid_tracks_the_photo_without_editing_it_or_replacing_crop_guides
 }
 
 /// F: full-screen preview (arrows step, I cycles the info overlay, Esc exits); ⌘I cycles the
-/// overlay in Detail; ⇧⌘F asks the host for window full screen.
+/// overlay in Detail; ⇧⌘F (⌃⌘F on macOS) asks the host for window full screen.
 #[test]
 fn full_screen_preview_and_info_overlay_by_keyboard() {
     use crate::state::InfoOverlay;
@@ -5920,9 +5942,11 @@ fn full_screen_preview_and_info_overlay_by_keyboard() {
     assert_eq!(h.app.ui.info_overlay, InfoOverlay::Exposure);
     h.request("ui.key", json!({"key": "i", "cmd": true}), t);
     assert_eq!(h.app.ui.info_overlay, InfoOverlay::Off);
-    h.request("ui.key", json!({"key": "f", "cmd": true, "shift": true}), t);
+    // ⌃⌘F on macOS (the system's key), ⇧⌘F elsewhere
+    let window_full_screen = json!({"key": "f", "cmd": true, "ctrl": cfg!(target_os = "macos"), "shift": !cfg!(target_os = "macos")});
+    h.request("ui.key", window_full_screen.clone(), t);
     assert!(h.app.window_is_fullscreen);
-    h.request("ui.key", json!({"key": "f", "cmd": true, "shift": true}), t);
+    h.request("ui.key", window_full_screen, t);
     assert!(!h.app.window_is_fullscreen);
     h.settle(SETTLE);
 }

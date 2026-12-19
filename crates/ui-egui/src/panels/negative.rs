@@ -3,8 +3,9 @@
 //! Simple shows the film preset and six sliders. Advanced adds the film base and a gray point
 //! picked from the scan with the selector (the `negBase` / `negGray` canvas tools, which run
 //! `develop.negativePick`), how the measurement balances colour, the tone profile, white balance,
-//! colour look and the tone sliders. The sliders are develop controls (`negative.*`); everything
-//! else goes through `develop.negative`.
+//! colour look, the tone sliders and the toning controls (colour separation, highlight, shadow and
+//! mid-tone tints, roll-offs). The sliders are develop controls (`negative.*`); everything else,
+//! the measurement border included, goes through `develop.negative`.
 
 use egui::{Color32, Sense, vec2};
 use lightcraft_catalog::PhotoId;
@@ -24,6 +25,62 @@ const SIMPLE: [&str; 6] = ["negative.exposure", "negative.brightness", "negative
 /// The tone sliders Advanced adds.
 const ADVANCED: [&str; 7] =
     ["negative.highlights", "negative.shadows", "negative.whites", "negative.blacks", "negative.fade", "negative.glow", "negative.range"];
+
+/// The toning controls under the tone sliders: colour separation, then each tint under its small
+/// heading, then the roll-offs.
+const TONING: [(Option<&str>, &[&str]); 5] = [
+    (None, &["negative.separation"]),
+    (Some("Highlight Tint"), &["negative.highlightHue", "negative.highlightAmount", "negative.highlightReach"]),
+    (Some("Shadow Tint"), &["negative.shadowHue", "negative.shadowAmount", "negative.shadowReach"]),
+    (Some("Mid-tone Tint"), &["negative.midHue", "negative.midAmount"]),
+    (None, &["negative.highlightRolloff", "negative.shadowRolloff"]),
+];
+
+/// The Border slider: the share of each edge the measurement leaves out, in percent. It is not a
+/// develop control (it belongs to the measurement, which `develop.negative` makes), so it has its
+/// own spec.
+const BORDER: lightcraft_develop::ControlSpec = lightcraft_develop::ControlSpec {
+    id: "negative.border",
+    label: "Border",
+    section: lightcraft_develop::Section::Negative,
+    min: 0.0,
+    max: 45.0,
+    default: lightcraft_develop::DEFAULT_MEASURE_BORDER * 100.0,
+    step: 0.5,
+    decimals: 1,
+    track: lightcraft_develop::Track::Plain,
+};
+
+/// The Border slider. A drag or a typed value is shown as it moves, and the scan is measured again
+/// once, when it ends: one undo step, with the border the photo keeps for later measurements.
+fn border_slider(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, stored: f64) {
+    let draft_key = egui::Id::unique(("negative-border-draft", id.0));
+    let stored = (stored * 1e8).round() / 1e6;
+    // A draft belongs to a drag that goes on from frame to frame. When the row was not drawn in the
+    // frame before (Simple, another photo, the panel closed), that drag is over and its gesture end
+    // never reaches this row: the stored border shows.
+    let seen_key = egui::Id::unique(("negative-border-seen", id.0));
+    let frame = ui.ctx().cumulative_frame_nr();
+    if ui.data(|d| d.get_temp::<u64>(seen_key)).is_none_or(|seen| frame > seen.saturating_add(1)) {
+        ui.data_mut(|d| d.remove_temp::<f64>(draft_key));
+    }
+    ui.data_mut(|d| d.insert_temp(seen_key, frame));
+    let draft = ui.data(|d| d.get_temp::<f64>(draft_key));
+    let out = crate::widgets::slider_salted(ui, &BORDER, draft.unwrap_or(stored), true, None, egui::Id::unique(id.0));
+    if out.cancelled {
+        ui.data_mut(|d| d.remove_temp::<f64>(draft_key));
+        return;
+    }
+    let value = out.value.or(draft);
+    if out.drag_stopped {
+        ui.data_mut(|d| d.remove_temp::<f64>(draft_key));
+        if let Some(v) = value.filter(|v| (v - stored).abs() > 1e-9) {
+            set(app, ui, json!({"border": v}));
+        }
+    } else if let Some(v) = out.value {
+        ui.data_mut(|d| d.insert_temp(draft_key, v));
+    }
+}
 
 /// Menu labels of the tone profiles, colour looks and white-balance presets, by the film model's
 /// names.
@@ -231,6 +288,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         picker_row(app, ui, "negBase", "Film Base", n.base, if n.measured.is_some() { "Measured" } else { "From Preset" });
         picker_row(app, ui, "negGray", "Gray Point", n.gray, "None");
         choice(app, ui, "balance", "Measure", if n.measure_neutral { "neutral" } else { "scene" }, &BALANCES, None);
+        border_slider(app, ui, id, n.measure_border);
     }
     for c in SIMPLE {
         control(app, ui, &d, c, true);
@@ -243,6 +301,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         choice(app, ui, "wb", "White Balance", wb, &WBS, None);
         for c in ADVANCED {
             control(app, ui, &d, c, true);
+        }
+        for (title, ids) in TONING {
+            if let Some(title) = title {
+                crate::panels::edit::sub_title(ui, title);
+            }
+            for c in ids {
+                control(app, ui, &d, c, true);
+            }
         }
     }
     divider(ui);

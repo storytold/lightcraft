@@ -633,7 +633,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v23_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v24_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -645,7 +645,7 @@ fn upgrades_from_v15_through_v23_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in 15..=23 {
+    for version in 15..=24 {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -998,12 +998,12 @@ fn op_variants_are_versioned() {
             Op::SetSidecarReadProfile { .. } => 23,
         }
     }
-    /// v24: `RegionKind::IgnoredFace`; v23: `Photo.sidecar_read_profile`;
+    /// v25: `RegionKind::IgnoredFace`; v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`;
     /// v22: `HistoryStep.start`; v21: `Filter.missing` in saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 24;
+    const NEWEST_FIELDS: u32 = 25;
     let newest = since(&Op::SetSidecarReadProfile { id: PhotoId(1), profile: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
@@ -1051,6 +1051,31 @@ fn v15_relink_replays_without_kind_and_new_classification_has_an_exact_inverse()
     drop(journal);
     let (_, reopened, _) = Journal::open(Box::new(store)).unwrap();
     assert_eq!((reopened.photo(id).unwrap().kind, reopened.photo(id).unwrap().format.as_str()), (MediaKind::Image, "PNG"));
+}
+
+#[test]
+fn format_21_toning_controls_survive_the_upgrade() {
+    let (catalog, _, _) = legacy_parts();
+    let id = catalog.photos().next().unwrap().id;
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(21, &catalog, ""));
+    let mut settings = (*catalog.photo(id).unwrap().develop).clone();
+    let n = &mut settings.negative;
+    (n.separation, n.highlight_hue, n.highlight_amount, n.highlight_reach) = (0.3, 40.0, 0.5, 20.0);
+    (n.shadow_hue, n.shadow_amount, n.shadow_reach, n.mid_hue, n.mid_amount) = (210.0, 0.4, 25.0, 120.0, 0.2);
+    (n.highlight_rolloff, n.shadow_rolloff) = (0.6, 0.7);
+    let expected = n.clone();
+    let set = Op::SetDevelop { id, settings: Arc::new(settings), label: "Toning".into(), edited: None };
+    files.set(LOG, format!("{}\n", encode_record(3, &set)).into_bytes());
+
+    let (journal, reopened, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!(report.upgraded_from, Some(21));
+    assert_eq!(reopened.photo(id).unwrap().develop.negative, expected);
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    drop(journal);
+    let (_, again, _) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!(again.photo(id).unwrap().develop.negative, expected);
 }
 
 #[test]
@@ -1199,7 +1224,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in 18..=23 {
+    for version in 18..=24 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
         files.set(SNAPSHOT, snap_at(version, &base, ""));
@@ -1248,6 +1273,15 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         if profile.is_some() {
             journal.append(&[Op::SetSidecarReadProfile { id: photo.id, profile: profile.clone() }]).unwrap();
         }
+        let toning = (version >= 24).then(|| {
+            let mut settings = (*photo.develop).clone();
+            settings.negative.separation = 0.3;
+            settings.negative.highlight_amount = 0.5;
+            Arc::new(settings)
+        });
+        if let Some(settings) = &toning {
+            journal.append(&[Op::SetDevelop { id: photo.id, settings: settings.clone(), label: "Toning".into(), edited: None }]).unwrap();
+        }
         drop(journal);
 
         let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
@@ -1262,6 +1296,9 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
             assert!(reopened.history.last().is_some_and(|step| step.start), "the format-22 Import marker survives the upgrade");
         }
         assert_eq!(reopened.sidecar_read_profile, profile, "the format-23 sidecar profile survives the upgrade");
+        if let Some(settings) = toning {
+            assert_eq!(reopened.develop.negative, settings.negative, "the format-24 film toning survives the upgrade");
+        }
         if let Some(lens) = shading {
             assert_eq!(reopened.embedded_lens.as_deref(), Some(&lens));
         }
