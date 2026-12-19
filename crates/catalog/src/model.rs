@@ -331,6 +331,11 @@ pub struct HistoryStep {
     pub label: String,
     #[serde(deserialize_with = "crate::shared::deserialize")]
     pub settings: Arc<DevelopSettings>,
+    /// Whether History added this step below a photo's first edit, holding the photo's settings before it (the
+    /// [`IMPORT_STEP`](crate::IMPORT_STEP), #4203). Older catalogs have no such step: an edit they labelled Import is
+    /// an ordinary step, trimmed like the others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -414,6 +419,13 @@ pub struct Photo {
     /// unedited, and Reset returns to them.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::shared::deserialize_optional")]
     pub import_look: Option<Arc<DevelopSettings>>,
+    /// The photo's profile id when another app's XMP sidecar (one without LightCraft's develop settings, `lc:settings`)
+    /// was last read into it: an import, Read Metadata from File, a re-read. LightCraft's read never applies that
+    /// sidecar's profile reference (`crs:Look`), so its first save beside it keeps the reference while the photo still
+    /// has this profile, and removes it once the profile changed (the engine's sidecar save). `None` when no such
+    /// sidecar was read, or a save has since written LightCraft's settings beside the reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_read_profile: Option<String>,
     /// Assisted culling scores (`None` until analysed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<Analysis>,
@@ -500,13 +512,17 @@ pub fn preview_stamp_for(format: &str, preview_only: &Option<String>) -> String 
 }
 
 impl Photo {
-    /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps; the cursor moves with
-    /// its step, or to the oldest step kept when its own is dropped. Returns how many were dropped.
+    /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps, plus an Import step
+    /// ([`HistoryStep::start`]) at the bottom; the cursor moves with its step, or to the oldest step
+    /// kept after the Import step when its own is dropped. Returns how many were dropped.
     pub fn trim_history(&mut self) -> usize {
-        let n = self.history.len().saturating_sub(crate::HISTORY_LIMIT);
+        let drop = crate::history_overflow(&self.history);
+        let (from, n) = (drop.start, drop.len());
         if n > 0 {
-            self.history.drain(..n);
-            self.history_cursor = self.history_cursor.map(|c| c.saturating_sub(n));
+            self.history.drain(drop);
+            // a cursor after the dropped steps moves with its step; one on a dropped step goes to the oldest kept
+            // after the Import step (or the Import step itself, if that was where it was)
+            self.history_cursor = self.history_cursor.map(|c| if c < from { c } else { c.saturating_sub(n).max(from) });
         }
         n
     }
@@ -550,6 +566,7 @@ impl Photo {
             copy_of: None,
             copy_name: None,
             import_look: None,
+            sidecar_read_profile: None,
             analysis: None,
             preview_only: None,
             preview_checked: String::new(),

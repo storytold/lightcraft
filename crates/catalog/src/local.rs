@@ -351,6 +351,7 @@ impl Op {
             | Op::SetContent { id, .. }
             | Op::SetEmbeddedLens { id, .. }
             | Op::SetLensChecked { id, .. }
+            | Op::SetSidecarReadProfile { id, .. }
             | Op::SetAsShotWb { id, .. }
             | Op::SetSourceWb { id, .. } => out(*id),
             Op::AddAlbum { album } => {

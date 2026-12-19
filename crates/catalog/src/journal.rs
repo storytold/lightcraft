@@ -51,7 +51,8 @@
 //! for a library left in an older format because its files could not be kept or its upgrade
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
-//! source facts before v18, measured lens shading before v20.)
+//! source facts before v18, measured lens shading before v20, missing-metadata smart album
+//! filters before v21.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -76,6 +77,9 @@
 //! | 18 | probed source classification and white balance on Relink and Reload | `Op::Relink.kind`, `Op::SetSourceWb`, `Photo.source_relative_wb` |
 //! | 19 | the measurement border kept per photo | `Negative.measure_border` (develop settings) |
 //! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
+//! | 21 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
+//! | 22 | History's Import step is marked, so an older edit labelled Import is trimmed as an edit (#4203) | `HistoryStep.start` |
+//! | 23 | the profile a photo had when another app's sidecar was read | `Op::SetSidecarReadProfile`, `Photo.sidecar_read_profile` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -134,9 +138,14 @@ const SOURCE_FACTS_FORMAT_VERSION: u32 = 18;
 /// The format that records and replays measured lens shading (`VignettePolynomial::Attenuation`); an older reader
 /// refuses the whole library on one.
 const ATTENUATION_FORMAT_VERSION: u32 = 20;
+/// The format that records and replays smart album filters on missing metadata (`Filter.missing`); an older reader
+/// silently drops the constraint.
+const MISSING_FORMAT_VERSION: u32 = 21;
+/// The format that marks History's Import step (`HistoryStep.start`).
+const START_STEP_FORMAT_VERSION: u32 = 22;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 23;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -333,11 +342,34 @@ fn record(seq: u64, body: String) -> String {
     format!("{{\"seq\":{seq},\"crc\":{crc},\"op\":{body}}}")
 }
 
-/// A log-only tag for an edit whose snapshot does not yet protect its denoiser pin.
+/// A log-only tag for an edit the snapshot of a library left in an older format does not yet protect: an older build
+/// that knows no such op refuses the library instead of dropping what the edit holds.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 enum ProtectedOp<T> {
+    /// A denoiser pin (format 15).
     PinnedDenoise { change: T },
+    /// History's Import step, marked [`HistoryStep::start`](crate::HistoryStep::start) (format 22): a build from
+    /// format 15 to 21 reads `PinnedDenoise` and would drop the marker, so this tag is new.
+    StartStep { change: T },
+}
+
+impl<T> ProtectedOp<T> {
+    fn change(self) -> T {
+        match self {
+            ProtectedOp::PinnedDenoise { change } | ProtectedOp::StartStep { change } => change,
+        }
+    }
+}
+
+fn has_start_step(op: &Op) -> bool {
+    match op {
+        Op::AddPhoto { photo } => photo.history.iter().any(|h| h.start),
+        Op::SetHistory { history, .. } => history.iter().any(|h| h.start),
+        Op::PushHistory { step, .. } => step.start,
+        Op::Batch { ops } => ops.iter().any(has_start_step),
+        _ => false,
+    }
 }
 
 fn has_attenuation(lens: &lightcraft_develop::EmbeddedLens) -> bool {
@@ -387,7 +419,7 @@ fn decode_line(line: &str) -> Line {
     if crc32fast::hash(body.as_bytes()) != crc {
         return Line::Bad;
     }
-    match serde_json::from_str(body).or_else(|_| serde_json::from_str(body).map(|ProtectedOp::PinnedDenoise { change }| change)) {
+    match serde_json::from_str(body).or_else(|_| serde_json::from_str(body).map(ProtectedOp::change)) {
         Ok(op) => Line::Record(seq, op),
         Err(_) => Line::Newer(seq),
     }
@@ -851,7 +883,8 @@ impl Journal {
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
             // again). Only ops older readers cannot replay (source facts before v18, lens shading
-            // before v20) must wait for an upgrade ([`Journal::needs_snapshot_for`]): refusing every append would
+            // before v20, missing-metadata filters before v21) must wait for an upgrade
+            // ([`Journal::needs_snapshot_for`]): refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
             // the library as it is here (`behind_at`), which an older build reads.
@@ -1047,10 +1080,16 @@ impl Journal {
         std::mem::take(&mut self.kept_written)
     }
 
+    /// A preset can outlive a session in the same way as an album. Older
+    /// readers of the library would silently ignore a missing-field filter.
+    pub fn needs_snapshot_for_filter(&self, filter: &crate::Filter) -> bool {
+        self.behind.is_some_and(|version| version < MISSING_FORMAT_VERSION) && filter.tests_missing_metadata()
+    }
+
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
-    /// must upgrade it first: source facts before v18, measured lens shading before v20. Always
-    /// false when the library is in this build's format. Other format changes need not block
-    /// writes when an upgrade is deferred.
+    /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
+    /// filters on missing metadata before v21. Always false when the library is in this build's
+    /// format. Other format changes need not block writes when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
@@ -1062,6 +1101,8 @@ impl Journal {
                 Op::AddPhoto { photo } if facts && photo.source_relative_wb.is_some() => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
                 Op::AddPhoto { photo } if shading && photo.embedded_lens.as_deref().is_some_and(has_attenuation) => return true,
+                Op::AddAlbum { album } if album.smart.as_deref().is_some_and(|f| self.needs_snapshot_for_filter(f)) => return true,
+                Op::SetAlbumRules { rules, .. } if self.needs_snapshot_for_filter(rules) => return true,
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
@@ -1075,14 +1116,18 @@ impl Journal {
             return Ok(());
         }
         if self.needs_snapshot_for(ops) {
-            return Err(CatalogError::Io(format!("save a format v{VERSION} snapshot before journaling source facts or lens shading")));
+            return Err(CatalogError::Io(format!(
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading or missing-metadata filters"
+            )));
         }
         let t0 = web_time::Instant::now();
         let mut buf = String::new();
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some_and(|version| version < DENOISER_FORMAT_VERSION) && has_denoiser_pin(op) {
+            let line = if self.behind.is_some_and(|version| version < START_STEP_FORMAT_VERSION) && has_start_step(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::StartStep { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < DENOISER_FORMAT_VERSION) && has_denoiser_pin(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
             } else {
                 encode_record(seq, op)

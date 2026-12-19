@@ -1775,9 +1775,11 @@ fn lut_profiles_match() {
         return;
     }
     let src = scene(1, 900, 600);
-    let raw = SourceInfo { raw: true, ..Default::default() };
-    lightcraft_pipeline::lut::register("lut:gpu-test-17", look_lut(17, 1.0));
-    lightcraft_pipeline::lut::register("lut:gpu-test-domain", look_lut(9, 1.2));
+    let mut raw = SourceInfo { raw: true, ..Default::default() };
+    // (the render resolves imported profiles through its source info's snapshot of them)
+    for (id, lut) in [("lut:gpu-test-17", look_lut(17, 1.0)), ("lut:gpu-test-domain", look_lut(9, 1.2))] {
+        raw.profiles.set(id, lightcraft_pipeline::imported::Registration { lut: Some(lut), ..Default::default() });
+    }
     for (id, amount) in [("lut:gpu-test-17", 100.0), ("lut:gpu-test-17", 160.0), ("lut:gpu-test-domain", 60.0)] {
         for (name, edit) in [("default", (|_| {}) as Edit), ("saturated + curves + grain", saturated as Edit)] {
             let mut s = DevelopSettings::default();
@@ -1847,7 +1849,8 @@ fn hdr_float_render_matches() {
         s.light.blacks = -30.0;
         check_hdr(&format!("{p:?} HDR typical"), &src, &raw, &s, &req, true);
     }
-    lightcraft_pipeline::lut::register("lut:gpu-test-hdr", look_lut(17, 1.0));
+    let mut with_lut = raw.clone();
+    with_lut.profiles.set("lut:gpu-test-hdr", lightcraft_pipeline::imported::Registration { lut: Some(look_lut(17, 1.0)), ..Default::default() });
     let cases: [(&str, Edit); 7] = [
         ("HDR vignette out", |s| s.vignette.amount = -40.0),
         ("HDR vignette lighten", |s| s.vignette.amount = 40.0),
@@ -1871,7 +1874,39 @@ fn hdr_float_render_matches() {
     for (name, edit) in cases {
         let mut s = hdr(Process::LATEST);
         edit(&mut s);
-        check_hdr(name, &src, &raw, &s, &req, true);
+        check_hdr(name, &src, &with_lut, &s, &req, true);
+    }
+    // a profile made for SDR only: the photo's darkening vignette darkens the range up to SDR white and keeps the
+    // headroom above it (`VIG_KEEP`), in each style
+    // (a look that changes the photo, at Amount 100: an empty one, or one at 0 %, isn't in the render at all, and being
+    // made for SDR only then keeps nothing)
+    let mut look_settings = DevelopSettings::default();
+    look_settings.light.contrast = 30.0;
+    let look = lightcraft_pipeline::profiles::Look::new(&look_settings, true);
+    let (mut sdr_only, mut not_sdr_only) = (raw.clone(), raw.clone());
+    let reg = |sdr_only: bool| lightcraft_pipeline::imported::Registration { look: Some(look.clone()), sdr_only, ..Default::default() };
+    sdr_only.profiles.set("lut:gpu-test-sdr-only", reg(true));
+    not_sdr_only.profiles.set("lut:gpu-test-sdr-only", reg(false));
+    for style in [VignetteStyle::HighlightPriority, VignetteStyle::PaintOverlay, VignetteStyle::ColorPriority] {
+        let mut s = hdr(Process::LATEST);
+        s.profile.id = "lut:gpu-test-sdr-only".into();
+        s.profile.amount = 100.0;
+        s.vignette.amount = -60.0;
+        s.vignette.style = style;
+        s.vignette.highlights = 50.0;
+        // the headroom kept (`VIG_KEEP`) shows on the CPU first: a bright vignetted pixel differs from the same look
+        // without the flag, so the comparison below covers that branch
+        let float = |info: &SourceInfo| {
+            let r = render(&src, info, &s, &RenderRequest { depth: lightcraft_pipeline::OutputDepth::F32Hdr, ..req });
+            match r.deep.map(|d| d.samples) {
+                Some(lightcraft_pipeline::DeepSamples::F32(v)) => v,
+                _ => panic!("float samples"),
+            }
+        };
+        let (kept, plain) = (float(&sdr_only), float(&not_sdr_only));
+        let bright_differs = kept.iter().zip(&plain).any(|(a, b)| a.max(*b) > 1.0 && (a - b).abs() > 1e-3);
+        assert!(bright_differs, "{style:?}: being made for SDR only keeps the vignetted headroom");
+        check_hdr(&format!("HDR SDR-only vignette {style:?}"), &src, &sdr_only, &s, &req, true);
     }
     // Apple ProRAW: Lightroom's chain with the highlights lifted past white
     let proraw = SourceInfo { proraw: Some(proraw_tone()), ..raw.clone() };
@@ -2100,6 +2135,46 @@ fn device_histogram_is_exact() {
     let r = lightcraft_gpu::render(&src, &raw, &s, &req, None).expect("gpu render");
     assert_eq!((r.image.width, r.image.height), (500, 400));
     assert_eq!(r.histogram, lightcraft_raster::Histogram::of_srgb8(&r.image), "window");
+}
+
+/// Issue #5147: an imported camera profile's curve, per channel in linear ProPhoto
+/// (`SourceInfo::camera_tone_rgb`), renders the same on the GPU as on the CPU.
+#[test]
+fn profile_tone_curve_per_channel() {
+    if !gpu() {
+        return;
+    }
+    // an S-shaped curve with a toe, like a camera profile's `ProfileToneCurve`
+    let s = |x: f32| x.powf(1.6) / (x.powf(1.6) + 0.25f32.powf(1.6));
+    let curve = lightcraft_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
+        [x, (s(x) / s(1.0)).min(0.9995)]
+    }))
+    .unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(curve), camera_tone_rgb: true, ..Default::default() };
+    // saturated reds and oranges at several levels, a few greys and blues, some above white
+    let mut src = Rgb32f::filled(64, 64, [0.0; 3]);
+    for (i, p) in src.data.iter_mut().enumerate() {
+        let (x, y) = ((i % 64) as f32 / 63.0, (i / 64) as f32 / 63.0);
+        let level = 0.02 + 1.4 * x;
+        *p = match (y * 4.0) as usize {
+            0 => [level, level * 0.15, level * 0.05],
+            1 => [level, level * 0.45, level * 0.1],
+            2 => [level * 0.2, level * 0.3, level],
+            _ => [level; 3],
+        };
+    }
+    let src = Arc::new(src);
+    let s = DevelopSettings::default();
+    let req = RenderRequest::fit(64, 64);
+    let cpu = render(&src, &info, &s, &req).image;
+    let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("GPU render without CPU fallback").image;
+    let (_, max, _) = diff(&cpu, &gpu);
+    assert!(max <= 1, "CPU and GPU differ by {max} levels");
+    // and it is not the luminance tone map
+    let lum = render(&src, &SourceInfo { camera_tone_rgb: false, ..info }, &s, &req).image;
+    let (_, max, _) = diff(&cpu, &lum);
+    assert!(max > 4, "the per-channel curve renders like the luminance one");
 }
 
 /// #3037: an oriented JPEG (also the input for preview-only raws). The crop spans

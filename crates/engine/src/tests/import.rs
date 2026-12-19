@@ -2002,16 +2002,15 @@ fn cube_luts_become_profiles() {
     assert_eq!(listed(&mut s), Some(json!({"id": id, "name": "Warm Test", "group": "Film Looks", "favorite": true, "imported": true})));
     // the library keeps it
     drop(s);
-    lightcraft_pipeline::lut::unregister(&id);
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
     assert!(s.lut_profiles.iter().any(|p| p.id == id));
     assert!(s.profile_favorites.contains(&id), "imported LUT favorite survives reopen");
     assert_eq!(s.profile_info(&id), Some(("Warm Test", "Film Looks")));
-    assert!(lightcraft_pipeline::lut::get(&id).is_some(), "registered again on open");
+    assert!(s.media.imported_profiles.lut(&id).is_some(), "registered again on open");
     assert!(listed(&mut s).is_some_and(|p| p["favorite"] == true), "listed after reopen");
     s.execute("profile.deleteImported", &json!({"id": id})).unwrap();
-    assert!(lightcraft_pipeline::lut::get(&id).is_none());
+    assert!(s.media.imported_profiles.lut(&id).is_none());
     assert_eq!(listed(&mut s), None, "a deleted profile is no longer listed");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
@@ -2047,13 +2046,12 @@ fn cube_profiles_follow_a_moved_library() {
     s.persist().unwrap();
     s.close_library().unwrap();
     drop(s);
-    // a new process: nothing registered until the library is opened
-    lightcraft_pipeline::lut::unregister(&id);
+    // a new process
     std::fs::rename(&old, &new).unwrap();
 
     let mut s = Session::new().with_fs();
     s.open_library(&new, false).unwrap();
-    assert!(lightcraft_pipeline::lut::get(&id).is_some(), "the LUT is found in the moved library");
+    assert!(s.media.imported_profiles.lut(&id).is_some(), "the LUT is found in the moved library");
     let file = s.lut_profiles.iter().find(|p| p.id == id).map(|p| PathBuf::from(&p.file)).unwrap();
     assert!(file.starts_with(&new), "the saved path follows the library: {}", file.display());
     s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
@@ -2067,9 +2065,8 @@ fn cube_profiles_follow_a_moved_library() {
         s.lut_profiles.iter_mut().find(|p| p.id == id).unwrap().file = saved.clone();
         s.save_prefs().unwrap();
         s.close_library().unwrap();
-        lightcraft_pipeline::lut::unregister(&id);
         s.open_library(&new, false).unwrap();
-        assert!(lightcraft_pipeline::lut::get(&id).is_some(), "the LUT saved as {saved} is found");
+        assert!(s.media.imported_profiles.lut(&id).is_some(), "the LUT saved as {saved} is found");
     }
     s.close_library().unwrap();
     drop(s);
@@ -2107,12 +2104,11 @@ fn cube_import_without_a_library_leaves_no_temp_copy() {
     let mut s = Session::new().with_fs();
     let r = s.execute("profile.import", &json!({"paths": [src.join("mem.cube").to_string_lossy()]})).unwrap();
     let id = r["imported"][0]["id"].as_str().unwrap().to_string();
-    assert!(lightcraft_pipeline::lut::get(&id).is_some(), "usable in this session");
+    assert!(s.media.imported_profiles.lut(&id).is_some(), "usable in this session");
     let file = s.lut_profiles.iter().find(|p| p.id == id).unwrap().file.clone();
     assert!(file.is_empty(), "no file kept without a library: {file}");
     drop(s);
     assert!(!leak.exists(), "{} left behind", leak.display());
-    lightcraft_pipeline::lut::unregister(&id);
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -2196,11 +2192,7 @@ fn cube_imported_twice_is_one_profile() {
         .execute("profile.import", &json!({"paths": [src.join("Twice Looks").to_string_lossy(), src.join("Twice Looks").to_string_lossy()]}))
         .unwrap();
     assert_eq!(batch["imported"].as_array().map(Vec::len), Some(1), "{batch}");
-    let redone_id = redone["imported"][0]["id"].as_str().unwrap().to_string();
     drop(s);
-    lightcraft_pipeline::lut::unregister(&id);
-    lightcraft_pipeline::lut::unregister(&other);
-    lightcraft_pipeline::lut::unregister(&redone_id);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
