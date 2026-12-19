@@ -142,12 +142,20 @@ pub enum Process {
     /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process here (pull requests #5557 and #5563 claim
     /// them): a saved 20 or 21 renders as V19.
     V22,
+    /// V22, with an imported camera profile's own tone curve (a `.dcp`'s `ProfileToneCurve`) applied hue preserving
+    /// on linear ProPhoto channels, as Adobe applies it, instead of on luminance
+    /// (`lightcraft_pipeline::SourceInfo::camera_tone_rgb`, issue #5147); V1 to V22 keep it on luminance.
+    V23,
+    /// V23, with the vignette's Paint style flattening the corner onto a paint level of its own
+    /// (`lightcraft_pipeline::finish::PAINT_LEVEL`) instead of rendering as Color (issue #905); V1 to V23
+    /// render Paint like Color.
+    V24,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19).
-    pub const ALL: [Process; 17] = [
+    pub const ALL: [Process; 19] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -165,8 +173,10 @@ impl Process {
         Process::V18,
         Process::V19,
         Process::V22,
+        Process::V23,
+        Process::V24,
     ];
-    pub const LATEST: Process = Process::V22;
+    pub const LATEST: Process = Process::V24;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -187,6 +197,8 @@ impl Process {
             Process::V18 => ProcessVersion(18),
             Process::V19 => ProcessVersion(19),
             Process::V22 => ProcessVersion(22),
+            Process::V23 => ProcessVersion(23),
+            Process::V24 => ProcessVersion(24),
         }
     }
 }
@@ -244,6 +256,12 @@ pub struct DevelopSettings {
     pub channel_mixer: ChannelMixer,
     /// Section on/off toggles (the "eye" buttons on panel headers): section id → enabled.
     pub disabled_sections: Vec<String>,
+    /// Set only on the settings a render resolves (the pipeline's `profiles::effective`): the profile's imported look
+    /// put something of its own in them. A look's point curve applies only where the photo has none of its own, so
+    /// whether it applied can't be read from the resolved curve (the photo's own may equal it); the resolution step
+    /// records it here. Never stored (not serialized) and `false` on any settings a photo holds.
+    #[serde(skip)]
+    pub profile_look_applied: bool,
 }
 
 impl Default for DevelopSettings {
@@ -279,6 +297,7 @@ impl Default for DevelopSettings {
             calibration: Calibration::default(),
             channel_mixer: ChannelMixer::default(),
             disabled_sections: Vec::new(),
+            profile_look_applied: false,
         }
     }
 }
@@ -353,10 +372,51 @@ pub struct Negative {
     /// stored JSON at [`DEFAULT_MEASURE_BORDER`].
     #[serde(skip_serializing_if = "is_default_border")]
     pub measure_border: f64,
+    /// Advanced: added to the film's colour separation (its pre-saturation), -50..50; 0 keeps the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub separation: f64,
+    /// Advanced: hue (degrees) of the highlight toning added to the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub highlight_hue: f64,
+    /// Advanced: strength of that toning (0 adds none).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub highlight_amount: f64,
+    /// Advanced: how far down the tones the highlight toning reaches.
+    #[serde(skip_serializing_if = "is_default_reach")]
+    pub highlight_reach: f64,
+    /// Advanced: hue (degrees) of the shadow toning added to the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shadow_hue: f64,
+    /// Advanced: strength of that toning.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shadow_amount: f64,
+    /// Advanced: how far up the tones the shadow toning reaches.
+    #[serde(skip_serializing_if = "is_default_reach")]
+    pub shadow_reach: f64,
+    /// Advanced: hue (degrees) of the mid-tone balance added to the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mid_hue: f64,
+    /// Advanced: strength of the mid-tone balance.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mid_amount: f64,
+    /// Advanced: roll-off of the highlights into white.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub highlight_rolloff: f64,
+    /// Advanced: roll-off of the shadows into black.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shadow_rolloff: f64,
 }
 
 /// The border a photo's measurement leaves out until one is stated: 8 % of each edge.
 pub const DEFAULT_MEASURE_BORDER: f64 = 0.08;
+
+/// How far the highlight and shadow toning reach until a photo states another (0..100): the film
+/// model's own default.
+pub const DEFAULT_TONING_REACH: f64 = 30.0;
+
+fn is_default_reach(v: &f64) -> bool {
+    *v == DEFAULT_TONING_REACH
+}
 
 fn is_default_border(b: &f64) -> bool {
     *b == DEFAULT_MEASURE_BORDER
@@ -414,6 +474,17 @@ impl Default for Negative {
             measured: None,
             measure_neutral: true,
             measure_border: DEFAULT_MEASURE_BORDER,
+            separation: 0.0,
+            highlight_hue: 0.0,
+            highlight_amount: 0.0,
+            highlight_reach: DEFAULT_TONING_REACH,
+            shadow_hue: 0.0,
+            shadow_amount: 0.0,
+            shadow_reach: DEFAULT_TONING_REACH,
+            mid_hue: 0.0,
+            mid_amount: 0.0,
+            highlight_rolloff: 0.0,
+            shadow_rolloff: 0.0,
         }
     }
 }
@@ -422,6 +493,18 @@ impl Default for NegativeMeasurement {
     /// No measurement: the levels at 0 and the balance neutral (1 = none).
     fn default() -> Self {
         Self { base: [0.0; 3], black: [0.0; 3], white: [0.0; 3], balance: [1.0; 3] }
+    }
+}
+
+/// A tint hue in degrees brought into 0..360 by going round the circle (400° is 40°, −30° is 330°). A hue
+/// already in 0..=360 is kept as it is, so the slider's end stays at 360. Not finite: `default`.
+pub(crate) fn wrap_hue(v: f64, default: f64) -> f64 {
+    if !v.is_finite() {
+        default
+    } else if (0.0..=360.0).contains(&v) {
+        v
+    } else {
+        v.rem_euclid(360.0)
     }
 }
 
@@ -455,6 +538,17 @@ impl Negative {
         n.glow = fit(n.glow, -100.0, 100.0, 0.0);
         n.range = fit(n.range, 1.0, 10.0, 3.0);
         n.measure_border = fit(n.measure_border, 0.0, 0.45, DEFAULT_MEASURE_BORDER);
+        n.separation = fit(n.separation, -50.0, 50.0, 0.0);
+        n.highlight_hue = wrap_hue(n.highlight_hue, 0.0);
+        n.highlight_amount = fit(n.highlight_amount, 0.0, 100.0, 0.0);
+        n.highlight_reach = fit(n.highlight_reach, 0.0, 100.0, DEFAULT_TONING_REACH);
+        n.shadow_hue = wrap_hue(n.shadow_hue, 0.0);
+        n.shadow_amount = fit(n.shadow_amount, 0.0, 100.0, 0.0);
+        n.shadow_reach = fit(n.shadow_reach, 0.0, 100.0, DEFAULT_TONING_REACH);
+        n.mid_hue = wrap_hue(n.mid_hue, 0.0);
+        n.mid_amount = fit(n.mid_amount, 0.0, 100.0, 0.0);
+        n.highlight_rolloff = fit(n.highlight_rolloff, 0.0, 100.0, 0.0);
+        n.shadow_rolloff = fit(n.shadow_rolloff, 0.0, 100.0, 0.0);
         n.base = n.base.map(unit);
         n.gray = n.gray.map(unit);
         n.measured = n.measured.map(|m| NegativeMeasurement {

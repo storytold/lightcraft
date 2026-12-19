@@ -13,6 +13,8 @@ use lightcraft_catalog::Rule;
 
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
+/// Pointer requests play out one frame per event, so a long gesture can outlast `T` in slow (instrumented) builds.
+const INPUT: Duration = Duration::from_secs(120);
 
 fn detail(panel: &str) -> Headless {
     let services = Services { png: None, ..Default::default() };
@@ -20,7 +22,11 @@ fn detail(panel: &str) -> Headless {
 }
 
 fn detail_with_app(app: LightcraftApp, panel: &str) -> Headless {
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    detail_sized(app, panel, [1200.0, 800.0])
+}
+
+fn detail_sized(app: LightcraftApp, panel: &str, size: [f32; 2]) -> Headless {
+    let mut h = Headless::new(app, size, 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": panel}), T);
@@ -35,7 +41,7 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
 }
 
 fn pointer(h: &mut Headless, events: serde_json::Value) {
-    let r = h.request("ui.pointer", json!({"events": events}), T);
+    let r = h.request("ui.pointer", json!({"events": events}), INPUT);
     assert_eq!(r["ok"], true, "{r}");
 }
 
@@ -45,6 +51,12 @@ fn develop(h: &Headless) -> lightcraft_develop::DevelopSettings {
 }
 
 fn click(h: &mut Headless, id: &str) {
+    // a photo with masks shows the tiles of a new mask once New Mask is open
+    let on_screen = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    if id.starts_with("maskNew:") && !on_screen(h, id) && on_screen(h, "button:maskNewToggle") {
+        let r = h.request("ui.clickWidget", json!({"id": "button:maskNewToggle"}), T);
+        assert_eq!(r["ok"], true, "button:maskNewToggle: {r}");
+    }
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
 }
@@ -179,7 +191,7 @@ fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     exec(&mut h, "mask.add", json!({"kind": "sky"}));
     let r = h.request("ui.set", json!({"brushSize": 0.15, "brushFeather": 0.0, "brushFlow": 100.0}), T);
     assert_eq!(r["ok"], true, "{r}");
-    click(&mut h, "button:maskMinus:1");
+    click(&mut h, "button:maskSubComp");
     click(&mut h, "maskComp:subtract:brush");
     brush_at(&mut h, 0.5, 0.5);
     assert!(mask_coverage(&h, 0, 50, 50) < 0.01, "Subtract > Brush must remove sky coverage");
@@ -200,7 +212,7 @@ fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     h.app.ui.brush_erase = true;
     brush_at(&mut h, 0.5, 0.5);
     assert!(mask_coverage(&h, 0, 50, 50) > 0.99);
-    click(&mut h, "button:maskPlus:1");
+    click(&mut h, "button:maskAddComp");
     click(&mut h, "maskComp:add:brush");
     brush_at(&mut h, 0.25, 0.5);
     assert!(mask_coverage(&h, 0, 25, 50) > 0.99, "Add must be composed after Subtract");
@@ -335,6 +347,9 @@ fn mask_adjustments_hide_overlay_without_disabling_the_mask() {
     // Changing the shape needs the overlay; changing the image needs an unobscured preview.
     exec(&mut h, "mask.refine", json!({"value": 10.0}));
     assert!(shown(&h), "Refine Edges is the mask's shape, not a setting");
+    // (a short window, so the panel's sliders are below its first screen)
+    h.request("ui.resize", json!({"width": 1200.0, "height": 520.0}), T);
+    h.settle(SETTLE);
     // The dock header pushes this adjustment below the initial viewport. Exercise the
     // actual visible slider rather than sending a synthetic click outside its clipped body.
     let panel = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1;
@@ -1232,7 +1247,9 @@ fn smart_album_rule_editor_creates_and_edits() {
 /// picking a field from a submenu changes the rule and gives it an operator of that field.
 #[test]
 fn smart_album_field_menu_groups_fields_in_submenus() {
-    let mut h = detail("panel.edit");
+    // (a window tall enough for the whole field menu below the rule's field button)
+    let services = Services { png: None, ..Default::default() };
+    let mut h = detail_sized(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), "panel.edit", [1200.0, 900.0]);
     exec(&mut h, "dialog.smartAlbum", json!({"name": "Grouped"}));
     let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
     let r = h.request("ui.clickWidget", json!({"id": "ruleField:rules-0"}), T);
@@ -2475,6 +2492,243 @@ fn second_window_shows_the_active_photo() {
 }
 
 #[test]
+fn second_window_tiles_keep_their_thumbnails_when_the_main_grid_evicts_its_own() {
+    let library = SyntheticLibrary::with_photos("second-idle", 3);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids": &ids[..2], "active": ids[0]}));
+    // Simulate a full main grid scrolled past the selection. Only the third
+    // photo still belongs to the main grid's working set.
+    let keep = [ids[2]].into_iter().collect();
+    for mode in ["compare", "survey"] {
+        exec(&mut h, "view.secondWindow", json!({"view":mode}));
+        assert!(h.settle(SETTLE));
+        assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()));
+        h.app.renderer.evict_thumbs(&keep, keep.len());
+        assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()), "{mode} would have to remake a visible thumbnail");
+    }
+    exec(&mut h, "view.secondWindow", json!({"show":false}));
+    h.step();
+    h.app.renderer.evict_thumbs(&keep, keep.len());
+    assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_none()));
+}
+
+#[test]
+fn second_window_grid_and_comparisons_select_without_changing_the_main_view() {
+    use crate::render::Slot;
+    let library = SyntheticLibrary::with_photos("second-views", 5);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    h.view.ctx.enable_accesskit();
+    let ids = h.app.session.visible_cloned();
+    let click = |h: &mut Headless, widget: &str| {
+        let r = h.request("ui.clickWidget", json!({"id":widget}), T);
+        assert_eq!(r["ok"], true, "{widget} {r}");
+        h.settle(SETTLE);
+    };
+    exec(&mut h, "library.select", json!({"ids":[ids[0]]}));
+    let shown = exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    assert_eq!(shown["show"], true);
+    h.settle(SETTLE);
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let name = &h.app.session.catalog.photo(ids[1]).unwrap().file_name;
+    assert!(tree.nodes.iter().any(|(_, n)| n.label().is_some_and(|s| s.starts_with(name)) && n.supports_action(egui::accesskit::Action::Focus)));
+    click(&mut h, &format!("secondPhoto:{}", ids[1].0));
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert_eq!(h.app.renderer.textures[&Slot::Main].photo, ids[1]);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    click(&mut h, "button:secondView-compare");
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(0)].photo, ids[1]);
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2]);
+    assert!(h.app.ui.compare.is_none());
+    click(&mut h, &format!("secondPhoto:{}", ids[2].0));
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+    assert!(h.app.session.selection.contains(ids[1]));
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(0)].photo, ids[1], "the left photo stays on the left");
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2]);
+    let updated = h.request("ui.set", json!({"brushSize": 0.15}), T);
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert!(h.settle(SETTLE));
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2], "an unrelated setting keeps the active photo on the right");
+    exec(&mut h, "library.select", json!({"ids":[ids[3]],"mode":"add"}));
+    h.settle(SETTLE);
+    // (left, right) as the panes show them; each photo keeps its own tile slot, so find it there
+    let pair = |h: &Headless| {
+        let (a, b) = h.app.ui.second_compare.unwrap();
+        let painted = |id| h.app.renderer.textures.iter().any(|(s, t)| matches!(s, Slot::SecondTile(_)) && t.photo == id);
+        assert!(painted(a) && painted(b));
+        [a, b]
+    };
+    let shown = pair(&h);
+    assert_eq!(shown[0], ids[3], "a new selection starts a different comparison");
+    click(&mut h, &format!("secondPhoto:{}", shown[1].0));
+    assert_eq!(pair(&h), shown, "activating the right photo must not substitute a third one");
+    click(&mut h, &format!("secondPhoto:{}", shown[0].0));
+    click(&mut h, "button:secondView-survey");
+    let mut painted: Vec<_> = (0..3).map(|i| h.app.renderer.textures[&Slot::SecondTile(i)].photo).collect();
+    painted.sort_by_key(|id| id.0);
+    let mut expected = ids[1..4].to_vec();
+    expected.sort_by_key(|id| id.0);
+    assert_eq!(painted, expected);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    assert!(h.app.run("view.secondWindow", json!({"view":"missing"})).is_err());
+    exec(&mut h, "view.photoGrid", json!({}));
+    assert_eq!(h.app.ui.second_view, crate::state::SecondView::Survey);
+    click(&mut h, "button:secondView-loupe");
+    assert_eq!(h.app.renderer.textures[&Slot::Second].photo, ids[3]);
+    assert!(h.app.renderer.wanted(Slot::SecondTile(0)).is_none());
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid);
+    exec(&mut h, "view.secondWindow", json!({"show":false}));
+    h.settle(SETTLE);
+    assert!(h.app.renderer.wanted(Slot::Second).is_none());
+}
+
+#[test]
+fn second_window_survey_keeps_each_photos_render_slot_when_the_selection_changes() {
+    use crate::render::Slot;
+    let library = SyntheticLibrary::with_photos("second-survey-slots", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1], ids[2]],"active":ids[0]}));
+    exec(&mut h, "view.secondWindow", json!({"view":"survey"}));
+    h.settle(SETTLE);
+    let slot_of = |h: &Headless, id| (0..4).find(|&i| h.app.renderer.textures.get(&Slot::SecondTile(i)).is_some_and(|t| t.photo == id));
+    let before = [ids[1], ids[2]].map(|id| slot_of(&h, id));
+    assert!(before.iter().all(Option::is_some), "{before:?}");
+    exec(&mut h, "library.select", json!({"ids":[ids[0]],"mode":"toggle"}));
+    h.settle(SETTLE);
+    assert_eq!([ids[1], ids[2]].map(|id| slot_of(&h, id)), before, "photos that stay keep their renders");
+    assert_eq!(slot_of(&h, ids[0]), None);
+    exec(&mut h, "library.select", json!({"ids":[ids[3]],"mode":"add"}));
+    h.settle(SETTLE);
+    assert_eq!([ids[1], ids[2]].map(|id| slot_of(&h, id)), before, "a photo joining does not move the others");
+    assert!(slot_of(&h, ids[3]).is_some());
+}
+
+#[test]
+fn second_window_survey_and_compare_keep_the_selection_when_activating_a_main_compare_photo() {
+    let library = SyntheticLibrary::with_photos("second-compare-selection", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1]],"active":ids[0]}));
+    exec(&mut h, "view.compare", json!({}));
+    crate::panels::compare::select_with_modifier(&mut h.app, ids[2], false).unwrap();
+    let selected = h.app.session.selection.ids.clone();
+    assert_eq!(selected.len(), 3);
+    for (view, pick) in [("survey", ids[1]), ("survey", ids[2]), ("compare", ids[0])] {
+        exec(&mut h, "view.secondWindow", json!({"view":view}));
+        assert!(h.settle(SETTLE));
+        let r = h.request("ui.clickWidget", json!({"id":format!("secondPhoto:{}",pick.0)}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.settle(SETTLE));
+        assert_eq!(h.app.session.selection.ids, selected);
+        assert_eq!(h.app.session.active(), Some(pick));
+        let (a, b) = h.app.ui.compare.unwrap();
+        assert!([a, b].contains(&pick.0), "the rating target must stay visible");
+    }
+}
+
+#[test]
+fn a_second_window_grid_click_cannot_select_a_photo_in_another_library() {
+    let first = SyntheticLibrary::with_photos("second-click-first", 2);
+    let next = SyntheticLibrary::with_photos("second-click-next", 2);
+    let open = |session: &mut lightcraft_engine::Session, dir: &std::path::Path, paths: &[std::path::PathBuf]| {
+        session.open_library(dir, false).unwrap();
+        session.execute("library.import", &json!({"paths": paths})).unwrap();
+        session.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+        let ids = session.visible_cloned();
+        session.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+        ids
+    };
+    for release_in_flight in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        let ids = open(&mut session, &root.path().join("first"), first.paths());
+        let (active, target) = (ids[0], ids[1]);
+        let mut h = detail_with_app(LightcraftApp::new(session, Services::default()), "panel.edit");
+        exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+        assert!(h.settle(SETTLE));
+        let click = json!({"id": format!("secondPhoto:{}", target.0)});
+        h.app.ui.focus_search = true;
+        h.step();
+        assert!(h.view.ctx.text_edit_focused());
+        let (hover_tx, hover_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.admit_gesture(&h.view.ctx, "ui.hoverWidget".into(), click.clone(), hover_tx).unwrap();
+        h.app.admit_gesture(&h.view.ctx, "ui.clickWidget".into(), click.clone(), tx).unwrap();
+        // A host paste request has no synthetic input of its own.
+        let (paste_tx, paste_rx) = std::sync::mpsc::channel();
+        h.app.admit_gesture(&h.view.ctx, "ui.clipboard".into(), json!({"action":"paste"}), paste_tx).unwrap();
+        h.step(); // resolve the queue
+        h.step(); // finish the hover, whose reply waits for the queue to drain
+        h.step(); // deliver the click's pointer move
+        let dir = root.path().join("next");
+        let paths = next.paths().to_vec();
+        let switch = move |app: &mut LightcraftApp| {
+            assert_eq!(open(&mut app.session, &dir, &paths), ids, "the library reuses the same photo ids");
+        };
+        if release_in_flight {
+            h.step(); // deliver the press, then switch after the host accepts the release
+            h.set_after_raw_input_hook(switch);
+        } else {
+            switch(&mut h.app);
+        }
+        assert!(h.settle(SETTLE));
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(h.app.session.active(), Some(active), "{reply}");
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(hover_rx.try_recv().unwrap()["ok"], true);
+        let paste = paste_rx.try_recv().unwrap();
+        assert_eq!(paste["ok"], true, "{paste}");
+        assert!(!h.view.ctx.input(|i| i.pointer.any_down()));
+        assert_eq!(h.request("ui.clickWidget", click, T)["ok"], true);
+        assert_eq!(h.app.session.active(), Some(target));
+    }
+}
+
+#[test]
+fn second_window_grid_keeps_the_main_compare_target_on_screen() {
+    let library = SyntheticLibrary::with_photos("second-main-compare", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1]],"active":ids[0]}));
+    exec(&mut h, "view.compare", json!({}));
+    exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id":format!("secondPhoto:{}", ids[2].0)}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+    assert_eq!(h.app.ui.compare, Some((ids[0].0, ids[2].0)), "rating keys must act on the photo shown");
+}
+
+#[test]
+fn second_window_grid_tabs_through_photos_beyond_the_viewport() {
+    let library = SyntheticLibrary::with_photos("second-grid-focus", 24);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    h.app.ui.thumb_size = 240.0;
+    h.view.ctx.enable_accesskit();
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0]]}));
+    exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    h.settle(SETTLE);
+    let tile = |h: &Headless, i: usize| crate::control::widget_hit(&h.app, &format!("secondPhoto:{}", ids[i].0));
+    let last = ids.len() - 1;
+    assert!(tile(&h, last).is_none(), "later rows start off screen");
+    let first = tile(&h, 0).unwrap().id;
+    h.view.ctx.memory_mut(|m| m.request_focus(first));
+    h.step();
+    for (shift, i) in (1..=last).map(|i| (false, i)).chain((0..last).rev().map(|i| (true, i))) {
+        let r = h.request("ui.key", json!({"key":"Tab","shift":shift}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let hit = tile(&h, i).unwrap_or_else(|| panic!("photo {i} was not built"));
+        assert!(h.view.ctx.memory(|m| m.has_focus(hit.id)), "Tab should focus photo {i}, reverse={shift}");
+        assert!(hit.interact_rect.is_positive(), "photo {i} is clipped away");
+    }
+    assert_eq!(h.app.session.active(), Some(ids[0]), "walking focus leaves the selection alone");
+}
+
+#[test]
 fn second_window_previews_thumbnails_and_locks_a_reference_without_reselecting() {
     let library = SyntheticLibrary::with_photos("second-follow", 12);
     let mut h = Headless::new(library.app(), [1600.0, 960.0], 1.0);
@@ -3445,7 +3699,7 @@ fn gradient_shortcuts_and_components_wait_for_a_drag() {
     assert!(develop(&h).masks.is_empty(), "a drag without the tool draws nothing");
 
     exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
-    click(&mut h, "button:maskMinus:1");
+    click(&mut h, "button:maskSubComp");
     click(&mut h, "maskComp:subtract:linear");
     assert_eq!(develop(&h).masks[0].components.len(), 1, "picking it adds nothing yet");
     assert_eq!(h.app.ui.tool, "draw:linear:subtract");
@@ -4146,10 +4400,10 @@ fn another_new_mask_puts_down_a_picked_gradient() {
     let d = develop(&h);
     assert_eq!((d.masks.len(), d.masks[0].components.len()), (1, 1), "the drag drew no gradient");
 
-    click(&mut h, "button:maskPlus:1");
+    click(&mut h, "button:maskAddComp");
     click(&mut h, "maskComp:add:linear");
     assert_eq!(h.app.ui.tool, "draw:linear:add");
-    click(&mut h, "button:maskPlus:1");
+    click(&mut h, "button:maskAddComp");
     click(&mut h, "maskComp:add:luminanceRange");
     assert!(crate::panels::detail::gradient_tool(&h.app.ui.tool).is_none(), "put down: {}", h.app.ui.tool);
     let before = develop(&h).masks[0].components.len();
@@ -4330,8 +4584,7 @@ fn a_slow_pointer_pick_still_waits_for_a_drag() {
 
     let mut h = detail("panel.masking");
     exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
-    let mid = h.app.session.active_mask.expect("a selected mask");
-    click(&mut h, &format!("button:maskPlus:{mid}"));
+    click(&mut h, "button:maskAddComp");
     held_click(&mut h, "maskComp:add:linear");
     assert_eq!(h.app.ui.tool, "draw:linear:add", "the menu row picks the tool");
     assert_eq!(develop(&h).masks[0].components.len(), 1, "and adds nothing yet");
@@ -4400,4 +4653,80 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
     let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
     let last = h.app.widgets.iter().find(|(w, _)| w == "slider:lens_blur_transition").map(|(_, r)| *r).expect("the Transition slider is drawn");
     assert!(panel.contains_rect(last), "the Transition slider {last:?} is out of the right panel {panel:?}");
+}
+
+fn on_screen(h: &Headless, id: &str) -> usize {
+    h.app.widgets.iter().filter(|(w, _)| w == id).count()
+}
+
+fn rect_of(h: &Headless, id: &str) -> egui::Rect {
+    h.app.widgets.iter().find(|(w, _)| w == id).unwrap_or_else(|| panic!("no widget {id} on screen")).1
+}
+
+/// With masks, the tiles wait behind New Mask; choosing one makes its mask and puts them away.
+#[test]
+fn new_mask_opens_the_tiles_and_choosing_one_adds_a_mask_and_closes_them() {
+    let mut h = detail("panel.masking");
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 1, "with no masks the tiles show");
+    assert_eq!(on_screen(&h, "button:maskNewToggle"), 0, "and there is no New Mask button");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 0, "the tiles are put away once there is a mask");
+    assert_eq!(on_screen(&h, "button:maskNewToggle"), 1);
+    click(&mut h, "button:maskNewToggle");
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 1, "New Mask opens the tiles");
+    click(&mut h, "maskNew:luminanceRange");
+    h.step();
+    h.step();
+    assert_eq!(develop(&h).masks.len(), 2, "the tile made a mask");
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 0, "and the tiles closed");
+}
+
+/// The selected mask's parts sit under its row and above the next mask's row.
+#[test]
+fn parts_are_laid_out_between_their_masks_row_and_the_next() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    exec(&mut h, "mask.select", json!({"id": 1}));
+    exec(&mut h, "mask.addComponent", json!({"id": 1, "op": "subtract", "kind": "linear"}));
+    h.step();
+    h.step();
+    let (row, first, second, next) = (rect_of(&h, "mask:1"), rect_of(&h, "component:0"), rect_of(&h, "component:1"), rect_of(&h, "mask:2"));
+    assert!(row.bottom() <= first.top(), "{row:?} {first:?}");
+    assert!(first.bottom() <= second.top(), "{first:?} {second:?}");
+    assert!(second.bottom() <= next.top(), "{second:?} {next:?}");
+}
+
+/// Everything the overlay used to show in the panel is in the options its row opens.
+#[test]
+fn the_overlay_options_hold_every_overlay_control_and_escape_closes_them() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "button:maskOverlay"), 1, "Show Overlay is in the row");
+    assert_eq!(on_screen(&h, "button:maskOverlayOptions"), 1);
+    let options = ["dropdown:maskOverlayMode", "slider:ui.maskOverlayOpacity", "button:maskOverlayAll", "check:maskPins", "maskOverlayColor:e61e28"];
+    for id in options {
+        assert_eq!(on_screen(&h, id), 0, "{id} waits in the options");
+    }
+    click(&mut h, "button:maskOverlayOptions");
+    for _ in 0..4 {
+        h.step();
+    }
+    for id in options {
+        assert_eq!(on_screen(&h, id), 1, "{id} is reachable in the options");
+    }
+    let r = h.request("ui.key", json!({"key": "escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    for id in options {
+        assert_eq!(on_screen(&h, id), 0, "Escape closes the options: {id}");
+    }
 }

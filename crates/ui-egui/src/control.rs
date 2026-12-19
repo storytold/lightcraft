@@ -2,6 +2,8 @@
 //!
 //! Methods (JSON-lines over the host's transport):
 //! - `engine.execute {command, params}` / `ui.menu.invoke`: run any engine or UI command
+//! - `engine.executeWithFileTypes {command, params}`: `engine.execute` for a catalog import with
+//!   `fileTypes` or an inspection with `typesOnly` (an older app refuses it instead of ignoring them)
 //! - `engine.commands`: engine + UI commands with enablement
 //! - `ui.inspect`: UI state, panels, view, canvas/image rects, perf
 //! - `ui.widgets {filter?}`: every registered widget id → rect (sliders, buttons, thumbnails…)
@@ -55,6 +57,16 @@ fn smart_preview_status(app: &mut LightcraftApp, params: &Value, reply: Sender<V
     match started {
         Ok(()) => Outcome::Later,
         Err(e) => err(e),
+    }
+}
+
+/// The commands that run on a worker thread and answer when it is done, not by holding this one.
+fn worker_command(app: &mut LightcraftApp, id: &str, params: &Value, reply: &Sender<Value>) -> Option<Outcome> {
+    match id {
+        // reads every photo
+        "library.findSimilar" => Some(crate::find_similar::ask(app, params, reply.clone())),
+        "photo.smartPreview" => Some(smart_preview_status(app, params, reply.clone())),
+        _ => None,
     }
 }
 
@@ -185,6 +197,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "hoverPreview": app.hover_preview.as_ref().map(|h| h.label.clone()),
         "status": app.ui.status,
         "copied": app.copied,
+        "clipboardPhoto": app.clipboard_photo,
         "notices": app.notices.iter().map(|n| &n.text).collect::<Vec<_>>(),
         // the heading (English key) of the notice on screen, the first in the queue unless a quit prompt
         // or the previous library's low-disk notice keeps it off screen
@@ -195,7 +208,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "unsaved": app.session.unsaved().map(|(n, e)| json!({"ops": n, "error": e})),
         "libraryProblem": app.library_problem.as_ref().map(crate::panels::library_problem::LibraryProblem::to_json),
         "scan": app.scan.as_ref().map(crate::import::ScanTask::status),
-        "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "last": app.last_export_result},
+        "export": {"running": app.export.as_ref().map(crate::export_task::ExportTask::status), "queued": crate::export_task::waiting(app), "last": app.last_export_result},
         "import": app.import.as_ref().map(crate::import::ImportTask::status),
         "tasks": app.tasks.labels(),
         // every long-running task in flight and every task waiting in line (`activity.list`); the stack draws the running ones
@@ -389,6 +402,59 @@ pub(crate) fn widget_target_visible(ctx: &egui::Context, hit: Option<crate::widg
     top_modal == at_layer && !above_modal
 }
 
+/// Older hosts reject the file types method before dispatch, so they cannot
+/// silently ignore a selection and import every file instead.
+fn command_request(req: &ControlRequest) -> Result<(&str, Value), &'static str> {
+    let p = &req.params;
+    let id = p["command"].as_str().or_else(|| p["id"].as_str()).ok_or("missing `command`")?;
+    let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
+    if req.method == "engine.executeWithFileTypes" {
+        match id {
+            "library.importLightroom" | "file.importLightroom" if params.get("fileTypes").is_some() => {}
+            "library.inspectLightroom" if params.get("typesOnly").is_some() => {}
+            _ => return Err("expected a catalog import with fileTypes or an inspection with typesOnly"),
+        }
+    }
+    Ok((id, params))
+}
+
+/// Whether a dialog confirmed over the control channel stays open: the import review, the rule editor and the
+/// one-line prompts stay open on an error, as with their buttons.
+fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Result<T, String>) -> bool {
+    (r.is_err()
+        && (d.waits_for_path_copy()
+            || matches!(
+                d,
+                crate::state::Dialog::Import { .. }
+                    | crate::state::Dialog::SamModel { .. }
+                    | crate::state::Dialog::SmartRules { .. }
+                    | crate::state::Dialog::SaveEffect { .. }
+                    | crate::state::Dialog::CaptureTime { .. }
+                    | crate::state::Dialog::LensDatabase { .. }
+                    // a report that can't be written or opened keeps what was typed (#1128 review)
+                    | crate::state::Dialog::ReportBug { .. }
+                    | crate::state::Dialog::TextPrompt { .. }
+            )))
+        || (r.is_ok() && crate::panels::dialogs::keeps_open(app, d))
+        || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, d))
+}
+
+/// Why `ui.set` refuses the UI state `u` it was asked for, if it does.
+fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
+    if !u.lab_channels.contains(&true) {
+        return Some("ui.set: keep at least one Lab channel visible".to_string());
+    }
+    // the programs Edit In starts are the user's to choose, never a client's (#2551)
+    let (now, asked) = (&app.ui.settings, &u.settings);
+    if asked.external_editor != now.external_editor || asked.photocraft_path != now.photocraft_path {
+        return Some(
+            "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings → External Editing, not by a client"
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -397,9 +463,11 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
-        "engine.execute" | "ui.menu.invoke" | "command" => {
-            let Some(id) = s("command").or(s("id")) else { return err("missing `command`") };
-            let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
+        "engine.execute" | "ui.menu.invoke" | "command" | "engine.executeWithFileTypes" => {
+            let (id, params) = match command_request(req) {
+                Ok(command) => command,
+                Err(why) => return err(why),
+            };
             if id == "library.missing" {
                 // looks at every photo's file: on a worker thread, answered when it is done
                 let started = crate::missing_sweep::ask(app, req.reply.clone());
@@ -422,14 +490,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 ctx.request_repaint();
                 return started;
             }
-            if id == "library.findSimilar" {
-                // reads every photo: on a worker thread, answered when it is done
-                let started = crate::find_similar::ask(app, &params, req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            if id == "photo.smartPreview" {
-                let started = smart_preview_status(app, &params, req.reply.clone());
+            if let Some(started) = worker_command(app, id, &params, &req.reply) {
                 ctx.request_repaint();
                 return started;
             }
@@ -493,12 +554,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             lightcraft_develop::presets::deep_merge(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
-                    // the programs Edit In starts are the user's to choose, never a client's (#2551)
-                    let (now, asked) = (&app.ui.settings, &u.settings);
-                    if asked.external_editor != now.external_editor || asked.photocraft_path != now.photocraft_path {
-                        return err(
-                            "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings → External Editing, not by a client",
-                        );
+                    if let Some(refused) = ui_set_refusal(app, &u) {
+                        return err(refused);
                     }
                     if let Err(error) = u.fold_legacy_scope_key(p) {
                         return err(error);
@@ -523,10 +580,17 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         }
                     }
                     u.collapsed_sidebar.clear();
+                    if let Err(e) = crate::panels::histogram::prepare_change(app, u.histogram, u.histogram_mode) {
+                        ctx.request_repaint();
+                        return err(e);
+                    }
                     u.toast = app.ui.toast.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
+                    u.keep_second_compare(&app.ui);
+                    u.metadata_failed_toast = app.ui.metadata_failed_toast.clone();
                     u.second_follow = app.ui.second_follow;
                     u.masks_hidden = app.ui.masks_hidden.clone();
+                    u.mask_create_open = app.ui.mask_create_open;
                     // the panel a tool panel took the place of, to put back when it closes, survives a ui.set
                     u.tool_return = app.ui.tool_return;
                     u.right_seen = app.ui.right_seen;
@@ -543,6 +607,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.crop_pan_photo = app.ui.crop_pan_photo;
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
+                    u.keep_picked_aspect(&app.ui);
+                    u.scope_region = app.ui.scope_region;
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)
                     u.map.keep_unsaved(&app.ui.map);
                     let right_changed = u.right != app.ui.right;
@@ -569,24 +635,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
                     _ => {}
                 }
-                // the import review, the rule editor and the one-line prompts stay open on an error, as with their buttons
-                if (r.is_err()
-                    && (d.waits_for_path_copy()
-                        || matches!(
-                            d,
-                            crate::state::Dialog::Import { .. }
-                                | crate::state::Dialog::SamModel { .. }
-                                | crate::state::Dialog::SmartRules { .. }
-                                | crate::state::Dialog::SaveEffect { .. }
-                                | crate::state::Dialog::CaptureTime { .. }
-                                | crate::state::Dialog::LensDatabase { .. }
-                                // a report that can't be written or opened keeps what was typed (#1128 review)
-                                | crate::state::Dialog::ReportBug { .. }
-                                | crate::state::Dialog::TextPrompt { .. }
-                        )))
-                    || (r.is_ok() && crate::panels::dialogs::keeps_open(app, &d))
-                    || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, &d))
-                {
+                if dialog_stays_open(app, &d, &r) {
                     app.ui.dialog = Some(d);
                 }
                 wrap(r)
@@ -739,9 +788,16 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         return Err(NO_EXPORT_FOLDER.into());
     }
     let to = Destination { dir: dir.clone(), exact };
-    // Add to Apple Photos: refused here, before anything is written, when it can't be done
-    let after = app.session.after_export(&opts)?;
     let background = p.get("background").and_then(Value::as_bool).unwrap_or(false) && app.services.write_shared.is_some();
+    // Add to Apple Photos: refused here, before anything is written, when it can't be done. An export that
+    // waits behind a running one reserves Photos when it starts (the running one may hold it; issue #2965), and
+    // is refused now only for what it could never do.
+    let after = if background && crate::export_task::exports_waiting_or_running(app) {
+        app.session.check_after_export(&opts)?;
+        None
+    } else {
+        Some(app.session.after_export(&opts)?)
+    };
     // `{album}` in the subfolder that comes out empty: in the result, and in what the background export says when
     // it ends (the Export dialog, Export with Previous, Export with Preset)
     let warning = lightcraft_engine::export::subfolder_album_warning_for(&app.session, &opts, &to, &ids);
@@ -749,6 +805,10 @@ pub fn export_active(app: &mut LightcraftApp, p: &Value) -> Result<Value, String
         let items = lightcraft_engine::export::prepare_batch(&mut app.session, &ids, &opts)?;
         crate::export_task::start(app, items, opts, to, after, warning.clone())?
     } else {
+        let after = match after {
+            Some(after) => after,
+            None => app.session.after_export(&opts)?,
+        };
         let w = app.services.write.as_mut().ok_or("no writer")?;
         let files = export_batch(&mut app.session, &ids, &opts, &to, &mut |path, bytes| w(path, bytes), lightcraft_engine::export::Disk::native())?;
         let mut out = json!({"files": files});

@@ -25,6 +25,8 @@ pub(crate) enum Surface {
     Grid,
     /// The strip under the loupe.
     Film,
+    /// The second window's grid, which shows only the failure mark.
+    Second,
 }
 
 /// The sizes, in points, of a surface's marks.
@@ -94,7 +96,7 @@ impl Metrics {
 impl Surface {
     pub(crate) fn metrics(self) -> Metrics {
         match self {
-            Surface::Grid => Metrics {
+            Surface::Grid | Surface::Second => Metrics {
                 star: 12.0,
                 star_pitch: 13.0,
                 digit: 7.0,
@@ -154,7 +156,11 @@ impl Surface {
             Mark::Failed => ("badge:failed", "film:failed"),
             Mark::Offline => ("badge:offline", "film:offline"),
         };
-        format!("{}:{}", if self == Surface::Grid { grid } else { film }, id.0)
+        match self {
+            Surface::Grid => format!("{grid}:{}", id.0),
+            Surface::Film => format!("{film}:{}", id.0),
+            Surface::Second => format!("second:{grid}:{}", id.0),
+        }
     }
 }
 
@@ -397,15 +403,26 @@ pub(crate) fn spoken_rating(rating: u8) -> String {
 
 /// What the failure mark says on hover: why the photo has no thumbnail, in plain words, where to
 /// go from there, and the error itself. (The loupe's pill uses the same two headlines.)
-pub(crate) fn failure_text(offline: bool, error: &str) -> String {
+fn failure_text(surface: Surface, offline: bool, error: &str) -> String {
     if online_only(error) {
         // not a failure: the grid doesn't download an online-only original for its thumbnail
         let head = crate::i18n::tr("Online only · no preview kept");
-        let hint = crate::i18n::tr("Open the photo to download it, or build its previews.");
+        let hint = crate::i18n::tr(if surface == Surface::Second {
+            "Open the photo in the main window to download it, or build its previews."
+        } else {
+            "Open the photo to download it, or build its previews."
+        });
         return format!("{head}\n{hint}");
     }
     let head = crate::i18n::tr(if offline { "Original offline · no smart preview" } else { "This photo can't be opened" });
-    format!("{head}\n{}\n{error}", failure_hint(offline))
+    let hint = match (surface, offline) {
+        (Surface::Second, true) => {
+            crate::i18n::tr("In the main window’s grid, right-click the photo and choose Locate Missing File… to find it again.")
+        }
+        (Surface::Second, false) => crate::i18n::tr("In the main window’s grid, right-click the photo and choose Reload from Disk to try again."),
+        (_, offline) => failure_hint(offline),
+    };
+    format!("{head}\n{hint}\n{error}")
 }
 
 /// Where to go from a failed render, in the photo's context menu (the grid's and the loupe's): find
@@ -519,6 +536,24 @@ pub(crate) fn online_only(error: &str) -> bool {
     error == lightcraft_engine::media::ONLINE_ONLY
 }
 
+/// The failure mark of a thumbnail in the second grid, with recovery steps for the main window.
+pub(crate) fn second_failure(app: &LightcraftApp, ui: &mut egui::Ui, photo: &Photo, rect: Rect, error: String) {
+    let th = Thumb {
+        surface: Surface::Second,
+        photo,
+        rect,
+        stack: None,
+        marks: false,
+        extras: false,
+        hot: false,
+        failure: None,
+        surround: false,
+        marks_scale: 1.0,
+    };
+    let t = Tokens::get(ui.ctx());
+    failure_mark(app, ui, &th, &t, &error);
+}
+
 fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, error: &str) {
     let id = th.photo.id;
     let side = (th.rect.width().min(th.rect.height()) * 0.4).clamp(12.0, 22.0);
@@ -529,7 +564,7 @@ fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, 
     let target = icon.expand(4.0).intersect(th.rect);
     register(ui, th.surface.widget(Mark::Failed, id), target);
     let offline = matches!(&th.photo.source, lightcraft_catalog::Source::File { path } if app.session.media.availability.is_offline(path));
-    let text = failure_text(offline, error);
+    let text = failure_text(th.surface, offline, error);
     let resp = ui.interact(target, egui::Id::unique((th.surface, "thumb-failed", id.0)), Sense::hover()).on_hover_text(&text);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.replace('\n', ": ")));
 }
@@ -1051,12 +1086,12 @@ mod tests {
 
     #[test]
     fn a_missing_original_points_at_locate_and_anything_else_at_reload() {
-        let missing = failure_text(true, "No such file");
+        let missing = failure_text(Surface::Grid, true, "No such file");
         assert!(missing.contains("Original offline") && missing.contains("Locate Missing File") && missing.ends_with("No such file"), "{missing}");
-        let broken = failure_text(false, "bad header");
+        let broken = failure_text(Surface::Grid, false, "bad header");
         assert!(broken.contains("can't be opened") && broken.contains("Reload from Disk") && !broken.contains("Locate"), "{broken}");
         // an online-only original isn't broken: the grid just doesn't download it
-        let cloud = failure_text(false, lightcraft_engine::media::ONLINE_ONLY);
+        let cloud = failure_text(Surface::Grid, false, lightcraft_engine::media::ONLINE_ONLY);
         assert!(cloud.contains("Online only") && !cloud.contains("can't be opened") && !cloud.contains("Reload"), "{cloud}");
     }
 }

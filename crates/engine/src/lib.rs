@@ -62,6 +62,7 @@ pub mod lightroom_job;
 mod lightroom_sqlite;
 pub mod locations;
 pub mod logging;
+pub mod look_profiles;
 pub mod map;
 pub mod media;
 pub mod memory;
@@ -84,6 +85,7 @@ pub mod proof;
 pub(crate) mod read_file;
 pub mod relocate;
 pub mod rename;
+pub mod scope;
 pub mod segment;
 pub mod sidecar;
 pub mod slide;
@@ -340,6 +342,20 @@ fn sets_develop(op: &Op, id: PhotoId) -> bool {
 const MAX_FOLLOWED: usize = 256;
 
 /// The established clock precision for relative-date views and sidebar counts.
+/// The photo whose content, file or place `op` changes: what a running Duplicate cleanup must hear about.
+fn cleanup_owner(op: &Op) -> Option<PhotoId> {
+    match op {
+        Op::SetContent { id, .. }
+        | Op::Relink { id, .. }
+        | Op::SetFile { id, .. }
+        | Op::RemovePhoto { id }
+        | Op::SetLocal { id, .. }
+        | Op::SetDeleted { id, .. } => Some(*id),
+        Op::AddPhoto { photo } => Some(photo.id),
+        _ => None,
+    }
+}
+
 fn clock_minute(now: &str) -> &str {
     now.get(..16).unwrap_or(now)
 }
@@ -447,6 +463,12 @@ pub struct Session {
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
+    /// The photos the running command left on their own profile because the profile it carried to them is made for
+    /// another camera ([`Session::carried_onto`], [`Session::develop_op`]): Sync, Paste, Auto Sync and presets on a
+    /// mixed-camera selection. [`Session::run_command`] reports how many as the command's `keptOwnProfile`: photos,
+    /// not events, so a photo named twice (or reached by two steps of one command) counts once
+    /// ([`Session::note_kept_own_profile`]).
+    pub(crate) kept_own_profile: std::sync::Mutex<std::collections::BTreeSet<PhotoId>>,
     /// Set by `cmd::develop::edit_naming_wb` and `develop.merge` right before `set_develop`: the edit names its white
     /// balance, so an interaction preview records it as requested even when it equals the one shown.
     names_wb: bool,
@@ -625,6 +647,9 @@ pub struct Session {
     /// The user's point-curve presets (`curve.*`; built-ins: [`cmd::curves::builtin_presets`]),
     /// persisted in prefs.json.
     pub curve_presets: Vec<cmd::curves::CurvePreset>,
+    /// The crop tool's saved and hidden aspect ratios (`crop.customAspect.save`…). App-wide, not the library's: the
+    /// host keeps them (the app in `ui.json`) and hands them to the session; opening a library leaves them as they are.
+    pub crop_aspects: cmd::crop_aspects::CropAspects,
     /// Imported camera profiles (`.dcp`).
     pub dcp_profiles: Vec<cmd::dcp_profiles::DcpEntry>,
     /// Mask effect presets (the Masking panel's Effect menu).
@@ -759,6 +784,7 @@ impl Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             auto_sync: false,
+            kept_own_profile: Default::default(),
             names_wb: false,
             catalog: Catalog::new(),
             source: LibrarySource::All,
@@ -841,6 +867,7 @@ impl Session {
             metadata_presets: Vec::new(),
             filter_presets: Vec::new(),
             curve_presets: Vec::new(),
+            crop_aspects: Default::default(),
             dcp_profiles: Vec::new(),
             mask_effects: Vec::new(),
             mask_tool_effects: Default::default(),
@@ -1009,8 +1036,33 @@ impl Session {
             self.auto_wb_kept.clear();
         }
         self.depth += 1;
+        // (a command run by another counts for both: the outer one's photos are put back after it, with the inner one's
+        // when it succeeded; a command that failed changed none of its photos, so they kept nothing)
+        let outer = self.take_kept_own_profile();
         // last-resort guard: a panic in a command is that command's error, not a crash
         let mut r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
+        let inner = self.take_kept_own_profile();
+        let kept = inner.len();
+        // (the outermost command's photos are counted and dropped: none are kept past it, so the set never grows over a
+        // session, nor holds photo ids of a library closed since)
+        if self.depth > 1 {
+            let mut held = self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *held = outer;
+            if r.is_ok() {
+                held.extend(inner);
+            }
+        }
+        // photos an edit carried to that kept their own profile (made for another camera than theirs): a partial
+        // result, said so in the result rather than counted as changed like the rest
+        if kept > 0 {
+            match &mut r {
+                Ok(Value::Object(o)) => {
+                    o.insert("keptOwnProfile".into(), Value::from(kept));
+                }
+                Ok(v @ Value::Null) => *v = serde_json::json!({"keptOwnProfile": kept}),
+                _ => {}
+            }
+        }
         self.depth -= 1;
         // an Auto white balance that stayed as it was (its photo's pixels didn't load) is told, not only logged
         if self.depth == 0 && !self.auto_wb_kept.is_empty() {
@@ -1167,6 +1219,17 @@ impl Session {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Tell a running Duplicate cleanup where the photos `ids` are now.
+    fn publish_cleanup_changes(catalog: &Catalog, changes: &mut Vec<std::sync::mpsc::Sender<(PhotoId, Option<String>)>>, ids: Vec<PhotoId>) {
+        for id in ids {
+            let path = catalog.photo(id).and_then(|p| match &p.source {
+                lightcraft_catalog::Source::File { path } => Some(path.to_owned()),
+                _ => None,
+            });
+            changes.retain(|tx| tx.send((id, path.clone())).is_ok());
+        }
+    }
+
     /// Keep the latest committed settings as the base for any later previews during the drag.
     fn remember_committed_develop(&mut self, op: &Op) {
         if let Some(interaction) = self.interaction.as_mut().filter(|i| sets_develop(op, i.photo))
@@ -1198,24 +1261,25 @@ impl Session {
             self.cleanup_changes.clear();
         }
         let mut denoise_changed = Vec::new();
+        // photos whose Convert Negative goes on or off (the eye, Undo, a paste)
+        let mut forget_measurements = Vec::new();
         let mut reads_only = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut requeue_faces = false;
         // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
         let mut detector_regions_changed = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             if !self.cleanup_changes.is_empty() {
-                match op {
-                    Op::SetContent { id, .. }
-                    | Op::Relink { id, .. }
-                    | Op::SetFile { id, .. }
-                    | Op::RemovePhoto { id }
-                    | Op::SetLocal { id, .. }
-                    | Op::SetDeleted { id, .. } => ownership.push(*id),
-                    Op::AddPhoto { photo } => ownership.push(photo.id),
-                    _ => {}
-                }
+                ownership.extend(cleanup_owner(op));
+            }
+            // A rename keeps the content hash but invalidates a queued decoder's path.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::RemovePhoto { id } = op
+            {
+                requeue_faces |= self.faces.in_flight.contains(id);
             }
             match op {
                 Op::SetContent { id, content_hash, .. } => {
@@ -1225,10 +1289,23 @@ impl Session {
                         replaced.push(*id);
                     }
                 }
-                Op::SetDevelop { id, settings, .. }
-                    if self.catalog.photo(*id).is_some_and(|p| p.develop.enhance.denoise_model != settings.enhance.denoise_model) =>
-                {
-                    denoise_changed.push(*id);
+                Op::SetDevelop { id, settings, .. } => {
+                    if let Some(p) = self.catalog.photo(*id) {
+                        if p.develop.enhance.denoise_model != settings.enhance.denoise_model {
+                            denoise_changed.push(*id);
+                        }
+                        // A batch can leave a failed measurement without a preview to
+                        // check against the next raw decode. Invalidate it on a change
+                        // of decode inputs as well as a real change of conversion state.
+                        // (only an imported camera profile is a decode input: a creative profile is applied after decoding)
+                        let camera_salt = |id: &str| if cmd::dcp_profiles::is_dcp_id(id) { self.media.camera_profile_salt(p, id) } else { 0 };
+                        let profile_changed =
+                            p.develop.profile.id != settings.profile.id && camera_salt(&p.develop.profile.id) != camera_salt(&settings.profile.id);
+                        let raw_changed = p.develops_raw() && (profile_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels());
+                        if raw_changed || lightcraft_pipeline::negative::enabled(&p.develop) != lightcraft_pipeline::negative::enabled(settings) {
+                            forget_measurements.push(*id);
+                        }
+                    }
                 }
                 Op::Relink { id, kind, .. } => {
                     invalidated.push((*id, true));
@@ -1299,19 +1376,20 @@ impl Session {
             }
             applied
         };
-        for id in ownership {
-            let path = self.catalog.photo(id).and_then(|p| match &p.source {
-                lightcraft_catalog::Source::File { path } => Some(path.to_owned()),
-                _ => None,
-            });
-            self.cleanup_changes.retain(|tx| tx.send((id, path.clone())).is_ok());
-        }
+        Self::publish_cleanup_changes(&self.catalog, &mut self.cleanup_changes, ownership);
         drop(claim);
+        #[cfg(not(target_arch = "wasm32"))]
+        if requeue_faces {
+            self.faces.requeue_reserve();
+        }
         for id in detector_regions_changed {
             *self.detector_region_edits.entry(id).or_default() += 1;
         }
         for id in denoise_changed {
             self.denoise_photo_changed(id);
+        }
+        for id in forget_measurements {
+            self.media.forget_unmeasurable(id);
         }
         for id in reads_only {
             self.reload_tickets.invalidate(id);
@@ -1344,6 +1422,18 @@ impl Session {
             e.folder = Some(folder);
         }
         result
+    }
+
+    /// The last face result is waiting for the UI. Collect it even before the next progress tick.
+    pub fn face_scan_drained(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.faces.queue.is_empty() && !self.faces.in_flight.is_empty() && self.faces.worker.as_ref().is_some_and(faces_worker::Worker::drained)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// Changes when face embeddings or their display boxes are inserted, replaced, or cleared.
@@ -2220,7 +2310,9 @@ impl Session {
             .filter(|x| **x != id)
             .filter_map(|x| self.develop_of(*x).map(|d| (*x, d)))
             .filter_map(|(x, d)| {
-                let mut synced = lightcraft_develop::apply_partial(&d, &delta, 1.0);
+                // a profile made for another camera than this photo's stays off it: it keeps its own profile and
+                // Amount, also when the edit changed only the active photo's Amount
+                let mut synced = self.carried_onto(x, Some(&new.profile.id), &d, &delta);
                 // a choice sent without a measurement leaves a measured photo's pair together
                 let choice_only = delta.get("negative").and_then(Value::as_object).is_some_and(|n| !n.contains_key("measured"));
                 if choice_only && d.negative.measured.is_some() {
@@ -2255,9 +2347,24 @@ impl Session {
         }
     }
 
+    /// Photo `id` kept its own profile in the running command (see [`Session::kept_own_profile`]).
+    pub(crate) fn note_kept_own_profile(&self, id: PhotoId) {
+        self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id);
+    }
+
+    /// The photos that kept their own profile so far in the running command, taken (none are left).
+    pub(crate) fn take_kept_own_profile(&self) -> std::collections::BTreeSet<PhotoId> {
+        std::mem::take(&mut *self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
     /// The op that sets a photo's develop settings and appends a History entry (for batches).
+    ///
+    /// Every edit commits through here, so the camera rule holds whatever the edit: a profile made for another camera
+    /// than the photo's doesn't go on it, and it keeps its own ([`presets::fit_profile`], counted for the running
+    /// command's `keptOwnProfile`). A request naming such a profile for one photo is refused before it gets here
+    /// ([`Session::profile_misfit`]); edits that carry settings leave it out first ([`Session::carried_onto`]).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
-        self.develop_op_with_lens_blur(id, settings, label, LensBlurKeep::default())
+        self.develop_op_with(id, settings, label, false, LensBlurKeep::default())
     }
 
     /// [`Session::develop_op`] for an edit that may bring Lens Blur geometry in (a paste, sync,
@@ -2265,8 +2372,31 @@ impl Session {
     /// frame they came in, while the others (kept from the photo's own settings) turn with an
     /// orientation change like the photo does.
     pub(crate) fn develop_op_with_lens_blur(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep) -> Option<Op> {
-        self.catalog.photo(id)?;
+        self.develop_op_with(id, settings, label, false, keep)
+    }
+
+    /// [`Self::develop_op_with_lens_blur`] for an edit that carries settings to photos (Paste, Paste from Previous,
+    /// Sync, a preset), or `None` when the camera rule made the carry a no-op: the photo kept its own profile (the
+    /// carried one is made for another camera, [`presets::fit_profile`] / [`Session::carried_onto`], counted for
+    /// `keptOwnProfile`) and so the settings it would set are its own already. Such a photo gets no History entry, and
+    /// an edit that changes no photo so makes no undo step (which would clear the redo history). A carry the camera
+    /// rule didn't touch is recorded as asked, even when it sets the photo's own settings again (a repeat paste is a
+    /// History entry and an undo step).
+    pub(crate) fn develop_op_carried(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep) -> Option<Op> {
+        self.develop_op_with(id, settings, label, true, keep)
+    }
+
+    /// Whether photo `id` kept its own profile in the running command ([`Self::note_kept_own_profile`]).
+    fn kept_own_profile_now(&self, id: PhotoId) -> bool {
+        self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id)
+    }
+
+    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: bool, keep: LensBlurKeep) -> Option<Op> {
+        let photo = self.catalog.photo(id)?;
         let mut settings = settings;
+        if presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings) {
+            self.note_kept_own_profile(id);
+        }
         self.pin_denoiser(id, &mut settings);
         // old masks (on the corrected frame) go onto the photo, from the frame they were drawn on:
         // masks this edit kept, under the photo's settings before it (a geometry edit then moves
@@ -2346,6 +2476,10 @@ impl Session {
                     lightcraft_pipeline::mask_space::turn_red_eye(eye, t, &old, &new);
                 }
             }
+        }
+        // (only the camera rule makes a carry a no-op: a carry of the photo's own settings without it is recorded)
+        if carried && self.kept_own_profile_now(id) && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
+            return None;
         }
         let settings = Arc::new(settings);
         let step = lightcraft_catalog::HistoryStep { label: label.into(), settings: settings.clone(), start: false };
@@ -2471,11 +2605,18 @@ impl Session {
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
             return Ok(());
         }
+        // Restoring the start may momentarily turn conversion off or revert
+        // its raw decode. Keep the final failure if the same preview survives.
+        let frame = media::NegativeFrame::from(&last);
+        let failed = self.media.unmeasurable_preview(i.photo, frame).map(Arc::downgrade);
         // Restore the start silently, then commit the final value as one step. A conversion that changed works its Auto
         // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white
         // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
         self.set_develop(i.photo, last, &i.label)?;
+        if let Some(image) = failed.and_then(|image| image.upgrade()) {
+            self.media.remember_unmeasurable(i.photo, &image, frame);
+        }
         // Inside a command, its ordinary auto-write already covers this commit.
         if self.depth == 0 {
             self.write_deferred_sidecar(i.photo, i.deferred_sidecar);
@@ -2666,6 +2807,20 @@ impl Session {
             f.library_folder = Some(self.library_folder.clone().unwrap_or_else(|| ".".into()));
         }
         f
+    }
+
+    /// Whether photo `id` matches what the view asks (its source, folder, filter bar and [`Session::narrow`]),
+    /// stacks aside: a member of a collapsed stack that matches is shown once the stack opens. Nothing is changed.
+    pub fn view_matches(&self, id: PhotoId) -> bool {
+        self.filter_matches(id) && self.catalog.photo(id).is_some_and(|p| self.narrow.as_ref().is_none_or(|rules| rules.matches(p, &self.catalog)))
+    }
+
+    /// [`Session::view_matches`] without the view's narrowing: the source, folder and filter bar alone. Relative
+    /// rules ("in the last N days") are asked at the session's clock, as [`Session::visible`] asks them.
+    pub fn filter_matches(&self, id: PhotoId) -> bool {
+        lightcraft_catalog::rules::set_now(Some((self.clock)()));
+        let f = self.view_filter(self.source, &self.filter);
+        self.catalog.photo(id).is_some_and(|p| f.matches(p, &self.catalog))
     }
 
     /// The photos the People view lists people and unnamed faces from: the ones the view shows (its source over the

@@ -26,6 +26,9 @@ impl LightcraftApp {
             // File → Add from Device lists cards scanned in the background: show hot-plugs
             let repaint = ctx.clone();
             lightcraft_engine::devices::on_change(move || repaint.request_repaint());
+            // Task starts, cancellations and completions wake the main window even if it is idle.
+            let repaint = ctx.clone();
+            self.session.activity.set_wake(move || repaint.request_repaint_of(egui::ViewportId::ROOT));
             // "is the original there?" (grid, Info panel, Missing Photos) answers from a cache a
             // worker fills: a sleeping NAS or a dropped share never stalls a frame
             let repaint = ctx.clone();
@@ -91,7 +94,13 @@ impl LightcraftApp {
         if self.queued_input_needs_repaint() {
             ctx.request_repaint();
         }
+        self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
+        if self.ui.right != crate::state::RightPanel::Edit || self.ui.fullscreen || self.ui.scopes.is_empty() {
+            self.ui.scope_region.selecting = false;
+        }
         self.renderer.measure_scope = self.ui.scopes.front();
+        self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
+        self.renderer.scope_region = self.ui.scope_region;
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
         import::poll_scan(self, ctx);
@@ -296,6 +305,7 @@ impl LightcraftApp {
         self.last_time = t;
         panels::denoise::pump_ui_input(self, ctx, now);
         panels::faces::pump_ui_input(self, ctx, now);
+        self.pace_previews(ctx);
         // A prompt or the blocking library window owns the library too: files dropped while either
         // is up wait in the queue and are imported on the first UI pass after it goes away, never
         // behind it. With no library open the window's `hold_dropped` path still takes the photos
@@ -356,7 +366,14 @@ impl LightcraftApp {
         // (the first library shown takes the place of none: nothing was searching another one)
         if self.shown_library.is_some() {
             crate::find_similar::library_changed(self);
+            // the aspect ratios picked per photo are of the other library's photos, which share ids with these
+            self.ui.crop_aspect_picked.clear();
+            // The control queue may have already set an area on the new library.
+            self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
+            self.renderer.scope_region = self.ui.scope_region;
             self.ui.second_follow = crate::state::SecondFollow::Normal;
+            self.ui.second_compare = None;
+            self.cancel_stale_second_photo(generation);
         }
         self.shown_library = Some(generation);
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {
@@ -504,6 +521,7 @@ impl LightcraftApp {
         // (a tool panel opened some other way still remembers the panel it took the place of)
         self.ui.note_right();
         self.ui.second_hover = None;
+        self.renderer.thumbs_in_use.clear();
         // panels set it again this frame while the pointer rests on a preset or profile
         self.hover_preview = None;
         // (and the mask pin or component row under the pointer: the overlay shows that mask)
@@ -518,8 +536,8 @@ impl LightcraftApp {
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
             panels::second::show(self, &ctx);
-            panels::dialogs::show_root(self, ui, notice_blocks);
             updates_ui::show(self, &ctx);
+            panels::dialogs::show_root(self, ui, notice_blocks);
             panels::library_problem::show(self, &ctx, notice_blocks);
             // (the prompt last, above every other modal of the pass)
             if notice_blocks {
@@ -549,8 +567,8 @@ impl LightcraftApp {
         super::shell::show(self, background);
         self.lights_out(&ctx);
         panels::second::show(self, &ctx);
-        panels::dialogs::show_root(self, ui, notice_blocks);
         updates_ui::show(self, &ctx);
+        panels::dialogs::show_root(self, ui, notice_blocks);
         panels::library_problem::show(self, &ctx, notice_blocks);
         // The prompt is shown after every other modal of the pass: the framework makes the last modal shown the one
         // that takes the window's hits, and the prompt stands above whatever dialog it covers.
@@ -579,7 +597,7 @@ impl LightcraftApp {
         // AppKit moves the window on a drag anywhere in the title-bar band unless the window isn't
         // movable: it stops being movable while the pointer is on a bar control or a panel over it
         #[cfg(target_os = "macos")]
-        craft_window::title_bar::sync_movable(&ctx, &mut self.window_movable);
+        crate::title_bar::sync_movable(&ctx, &mut self.window_movable);
         if notice_blocks {
             // Keep the real press/release state for the next pass: an ordinary click spans host
             // frames, and resetting it above must only hide it from this pass's dialogs.

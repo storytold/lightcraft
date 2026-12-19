@@ -54,6 +54,9 @@ pub struct PreviewBuild {
     /// [`test_gate`]). Captured by `build` on the calling thread; production builds never have one.
     #[cfg(test)]
     pub(crate) gate: Option<Arc<test_gate::PreviewGate>>,
+    /// Test-only: this build's render pools, at rest and light ([`Self::pool`]).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) pools: std::sync::Mutex<[Option<Arc<rayon::ThreadPool>>; 2]>,
 }
 
 impl PreviewBuild {
@@ -100,6 +103,47 @@ impl PreviewBuild {
 
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// The pool this build renders on: the process-wide one ([`crate::prep::render_pool`]).
+    #[cfg(all(not(test), not(target_arch = "wasm32")))]
+    fn pool(&self, light: bool) -> std::result::Result<Arc<rayon::ThreadPool>, String> {
+        crate::prep::render_pool(light)
+    }
+
+    /// Tests: a pool of this build's own, as wide as the process-wide one. Tests run many builds at once in
+    /// one process; on a shared pool a worker waiting in a nested call picks up another test's whole
+    /// render (one that may wait for its test to release it), so builds would stall past the tests' waits.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn pool(&self, light: bool) -> std::result::Result<Arc<rayon::ThreadPool>, String> {
+        let mut pools = self.pools.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = &mut pools[usize::from(light)];
+        if let Some(pool) = slot {
+            return Ok(pool.clone());
+        }
+        let pool = crate::prep::new_render_pool(light)?;
+        *slot = Some(pool.clone());
+        Ok(pool)
+    }
+
+    /// Only the render belongs on the pool. Queue, foreground and shared-photo waits stay on
+    /// the lane. As in the face scan, decodes count at the memory gate but must never wait there:
+    /// a worker doing nested parallel work may pick up a second job while holding a permit.
+    fn render(&self, jobs: Vec<RenderJob>, force: bool, light: &AtomicBool) -> Option<bool> {
+        let render = || run_photo_cancellable(jobs, Some(&self.cancel), force);
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.background {
+            return match self.pool(light.load(Ordering::Relaxed)) {
+                Ok(pool) => pool.install(render),
+                Err(e) => {
+                    *self.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                    None
+                }
+            };
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = light;
+        render()
     }
 }
 
@@ -510,7 +554,7 @@ fn online_only(jobs: &[RenderJob]) -> bool {
 /// Build every photo of `jobs` on `lanes` threads. `force`: render even the photos whose previews
 /// are there. `task`: the build's own row (`None`: another job's row shows it, e.g. the import's
 /// Getting photos ready).
-fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>, lanes: usize, force: bool) {
+fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>, lanes: usize, force: bool, light: &AtomicBool) {
     let total = jobs.len();
     let queue = std::sync::Mutex::new(jobs.into_iter().map(Some).collect::<Vec<_>>());
     let work = || {
@@ -519,7 +563,7 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 break;
             }
             // the background preparation waits while the photo on screen is being made
-            if state.background && crate::prep::wait_for_foreground(&state.cancel) {
+            if state.background && (state.error().is_some() || crate::prep::wait_for_foreground(&state.cancel)) {
                 break;
             }
             let next = {
@@ -549,8 +593,7 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 if let Some(gate) = &state.gate {
                     gate.enter();
                 }
-                let outcome =
-                    crate::guard::catch("building previews", || run_photo_cancellable(photo_jobs, Some(&state.cancel), force)).unwrap_or(Some(false));
+                let outcome = crate::guard::catch("building previews", || state.render(photo_jobs, force, light)).unwrap_or(Some(false));
                 let Some(ok) = outcome else { break };
                 if !ok {
                     state.failed.fetch_add(1, Ordering::Relaxed);
@@ -803,11 +846,13 @@ fn launch_build(
     let run = Running { task, state: state.clone() };
     // the background preparation leaves most of the machine to the photo on screen and the user
     let lanes = if background { crate::prep::background_lanes() } else { lanes(jobs.len(), edge.is_none()) };
+    let light = s.prep.light.clone();
+    let work = move || run_all(jobs, &run.state, run.task.as_ref(), lanes, force, &light);
     if wait {
         if let Some(cancel) = gives_way {
             cancel.store(true, Ordering::Relaxed);
         }
-        run_all(jobs, &run.state, run.task.as_ref(), lanes, force);
+        work();
         return Ok(state.json());
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -816,14 +861,13 @@ fn launch_build(
         // the row stays while the worker runs (it is dropped with the closure, however that ends)
         #[cfg(test)]
         let started = if test_gate::take_fail_spawn() {
-            drop(run);
+            drop(work);
             Err(std::io::Error::other("no thread (test)"))
         } else {
-            std::thread::Builder::new().name("lc-build-previews".into()).spawn(move || run_all(jobs, &run.state, run.task.as_ref(), lanes, force))
+            std::thread::Builder::new().name("lc-build-previews".into()).spawn(work)
         };
         #[cfg(not(test))]
-        let started =
-            std::thread::Builder::new().name("lc-build-previews".into()).spawn(move || run_all(jobs, &run.state, run.task.as_ref(), lanes, force));
+        let started = std::thread::Builder::new().name("lc-build-previews".into()).spawn(work);
         if let Err(e) = started {
             // never started: not left "running", which would hold every later build back, and the
             // build it was to replace carries on
