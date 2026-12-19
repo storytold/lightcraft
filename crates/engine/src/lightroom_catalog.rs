@@ -1557,7 +1557,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let just_imported: HashSet<PhotoId> = files.imported.iter().copied().map(PhotoId).collect();
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
-    let mut preserved = 0;
+    // Photos whose edits were kept: two catalog rows can resolve to one library photo, which counts once.
+    let mut preserved = HashSet::new();
     // (per photo: two catalogue rows that resolve to one photo of the library count it once, as it stands after both)
     let mut kept_own_profile: std::collections::HashMap<PhotoId, bool> = std::collections::HashMap::new();
     // Library photos in Recently Deleted that a catalog photo matched: they stay there (only an
@@ -1714,7 +1715,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         let keep_develop = existing_id.is_some() && stored_edited && !update_existing;
         let previous_develop = (p.develop.clone(), p.edited.clone());
         if keep_develop {
-            preserved += 1;
+            preserved.insert(p.id);
         }
         // the catalog's settings replace the photo's, and an untouched photo's are a file import's (one this run just
         // added already has them, its XMP sidecar's settings included). (Its import look is what an earlier import gave
@@ -1855,7 +1856,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         s.commit("Import Lightroom Catalog", Op::Batch { ops })?;
     }
     s.merge_undo(s.undo.len().saturating_sub(undo0), "Import Lightroom Catalog");
-    let mut report = json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved,"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids});
+    let mut report = json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved.len(),"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids});
     // (photos that kept their own profile, the one the default preset, the sidecar or the catalogue carried being made
     // for another camera, as a file import says)
     let kept_own_profile = kept_own_profile.values().filter(|k| **k).count();

@@ -1333,6 +1333,24 @@ fn an_index_naming_one_album_for_two_collections_gives_the_second_its_own() {
     assert_ne!(picks.id, old);
     assert_eq!(picks.photos.len(), 1);
 }
+/// Two catalog rows that resolve to one library photo keep its edits once, so the report counts one photo.
+#[test]
+fn two_rows_for_one_edited_photo_report_one_preserved_edit() {
+    let mut s = crate::Session::new();
+    let data = sample();
+    apply(&mut s, data.clone(), false).unwrap();
+    let id = s.catalog.photos().find(|p| p.copy_of.is_none()).unwrap().id;
+    s.set_develop(id, lightcraft_develop::DevelopSettings::default(), "Personal edit").unwrap();
+    let mut again = data;
+    again.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    let mut twin = again.photos[0].clone();
+    twin.source_id = 3;
+    twin.uuid = "test-twin".into();
+    twin.image = row(json!({"id_local":3,"rating":5,"pick":1,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    again.photos.push(twin);
+    let r = apply(&mut s, again, false).unwrap();
+    assert_eq!(r["preservedExistingEdits"], 1);
+}
 #[test]
 fn preserves_existing_edits_and_rejects_invalid_structure_before_mutation() {
     let mut s = crate::Session::new();
