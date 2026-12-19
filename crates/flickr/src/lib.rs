@@ -424,7 +424,8 @@ impl Client {
         let boundary = format!("lightcraft-{}", oauth::unique());
         let body = multipart(&boundary, &p, file_name, bytes);
         let limits = self.limits(cancel);
-        let mut r = http::post(&Url::parse(&url)?, &[("Content-Type", format!("multipart/form-data; boundary={boundary}"))], &body, &limits)?;
+        let mut r = http::post_checked(&Url::parse(&url)?, &[("Content-Type", format!("multipart/form-data; boundary={boundary}"))], &body, &limits)
+            .map_err(upload_send_error)?;
         drop(body);
         let answer = r.read_to_end(MAX_ANSWER, &limits);
         if r.status != 200 {
@@ -442,6 +443,17 @@ impl Client {
             Error::Protocol(e) => Error::Unconfirmed(e),
             e => e,
         })
+    }
+}
+
+/// How a failed upload request reads. A secure connection that breaks once the whole photo has
+/// gone out, while Flickr's status and headers are awaited, leaves the photo's fate unknown, as a
+/// stall or a reset there does ([`Error::outcome_unknown`]); one that breaks before (the
+/// handshake, the send) means nothing reached Flickr.
+fn upload_send_error(e: http::PostError) -> Error {
+    match e {
+        http::PostError { error: HttpError::Tls(e), sent: true } => Error::Unconfirmed(e),
+        http::PostError { error, .. } => Error::Http(error),
     }
 }
 

@@ -521,47 +521,29 @@ pub fn get(url: &Url, headers: &[(&str, String)], limits: &Limits) -> Result<Res
 /// Send `POST url` with extra `headers` (the caller names the `Content-Type`) and `body`, then
 /// read the status line and headers. The body is sent with its `Content-Length`.
 pub fn post(url: &Url, headers: &[(&str, String)], body: &[u8], limits: &Limits) -> Result<Response, HttpError> {
-    request("POST", url, headers, Some(body), limits)
+    post_checked(url, headers, body, limits).map_err(|e| e.error)
+}
+
+/// A failed [`post_checked`]: why, and whether the whole request, body included, had gone out
+/// before it failed. Once it had, the server may have acted on it whatever the error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostError {
+    pub error: HttpError,
+    pub sent: bool,
+}
+
+/// [`post`], also saying whether the request had been sent in full when it failed: an upload
+/// that can't be repeated safely tells "never arrived" from "arrived, answer lost" with it.
+pub fn post_checked(url: &Url, headers: &[(&str, String)], body: &[u8], limits: &Limits) -> Result<Response, PostError> {
+    request_checked("POST", url, headers, Some(body), limits)
 }
 
 fn request(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>, limits: &Limits) -> Result<Response, HttpError> {
-    // `path` and `host` are public fields: nothing that could end the request line or a header may reach the wire
-    let plain = |s: &str| !s.bytes().any(|b| b <= 0x20 || b == 0x7f);
-    if !url.path.starts_with('/') || !plain(&url.path) || !plain(&url.host) {
-        return Err(HttpError::BadUrl("the path must start with '/', and the host and path must have no space or control character".into()));
-    }
-    let mut req = format!("{method} {} HTTP/1.1\r\nHost: {}\r\n", url.path, url.host_header());
-    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
-        req.push_str(&format!("User-Agent: LightCraft/{}\r\n", env!("CARGO_PKG_VERSION")));
-    }
-    req.push_str("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
-    for (k, v) in headers {
-        if v.chars().any(|c| c == '\r' || c == '\n') || k.chars().any(|c| c == '\r' || c == '\n' || c == ':') {
-            return Err(HttpError::BadUrl("header with a line break".into()));
-        }
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if let Some(body) = body {
-        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    req.push_str("\r\n");
-    let mut stream = Stream::connect(url, limits)?;
-    stream.write_all(req.as_bytes(), limits)?;
-    let sent = body.map_or(Ok(()), |body| stream.write_all(body, limits));
-    let mut conn = Conn { stream, buf: Vec::new(), pos: 0 };
-    let (status, headers) = match sent {
-        Ok(()) => read_final_head(&mut conn, limits)?,
-        // the server may have answered (413 Payload Too Large…) and stopped reading before the
-        // whole body went: its answer says more than the broken send. When none can be read (a
-        // reset can drop it), the send's own error stands. A cancel is never read past.
-        Err(HttpError::Cancelled) => return Err(HttpError::Cancelled),
-        Err(e) => match read_final_head(&mut conn, limits) {
-            Ok(head) => head,
-            // cancelled while waiting for that answer: a cancel, not a failed send
-            Err(HttpError::Cancelled) => return Err(HttpError::Cancelled),
-            Err(_) => return Err(e),
-        },
-    };
+    request_checked(method, url, headers, body, limits).map_err(|e| e.error)
+}
+
+fn request_checked(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>, limits: &Limits) -> Result<Response, PostError> {
+    let (status, headers, conn, sent) = send_and_read_head(method, url, headers, body, limits).map_err(|(error, sent)| PostError { error, sent })?;
     let find = |name: &str| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
     let body = if status == 204 || status == 304 || (100..200).contains(&status) {
         BodyMode::Done
@@ -571,11 +553,65 @@ fn request(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u
         // RFC 9110: `1*DIGIT`; `u64::from_str` alone would also take a leading '+'
         let v = n.trim();
         let len = if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) { v.parse::<u64>().ok() } else { None };
-        BodyMode::Length(len.ok_or_else(|| HttpError::Protocol(format!("bad Content-Length `{n}`")))?)
+        BodyMode::Length(len.ok_or_else(|| PostError { error: HttpError::Protocol(format!("bad Content-Length `{n}`")), sent })?)
     } else {
         BodyMode::Close
     };
     Ok(Response { status, headers, conn, body })
+}
+
+/// Connect, send the request and read the final status and headers, with whether the whole request
+/// had been written. An error comes with whether the whole request had been written before it.
+#[allow(clippy::type_complexity)]
+fn send_and_read_head(
+    method: &str,
+    url: &Url,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    limits: &Limits,
+) -> Result<(u16, Vec<(String, String)>, Conn, bool), (HttpError, bool)> {
+    let unsent = |e| (e, false);
+    // `path` and `host` are public fields: nothing that could end the request line or a header may reach the wire
+    let plain = |s: &str| !s.bytes().any(|b| b <= 0x20 || b == 0x7f);
+    if !url.path.starts_with('/') || !plain(&url.path) || !plain(&url.host) {
+        return Err(unsent(HttpError::BadUrl("the path must start with '/', and the host and path must have no space or control character".into())));
+    }
+    let mut req = format!("{method} {} HTTP/1.1\r\nHost: {}\r\n", url.path, url.host_header());
+    if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("user-agent")) {
+        req.push_str(&format!("User-Agent: LightCraft/{}\r\n", env!("CARGO_PKG_VERSION")));
+    }
+    req.push_str("Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        if v.chars().any(|c| c == '\r' || c == '\n') || k.chars().any(|c| c == '\r' || c == '\n' || c == ':') {
+            return Err(unsent(HttpError::BadUrl("header with a line break".into())));
+        }
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(body) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    req.push_str("\r\n");
+    let mut stream = Stream::connect(url, limits).map_err(unsent)?;
+    stream.write_all(req.as_bytes(), limits).map_err(unsent)?;
+    let sent = body.map_or(Ok(()), |body| stream.write_all(body, limits));
+    let mut conn = Conn { stream, buf: Vec::new(), pos: 0 };
+    let fully_sent = sent.is_ok();
+    let (status, headers) = match sent {
+        // the whole request is out: whatever goes wrong reading the answer (a TLS failure, a reset,
+        // a stall), the server may have acted on it
+        Ok(()) => read_final_head(&mut conn, limits).map_err(|e| (e, true))?,
+        // the server may have answered (413 Payload Too Large…) and stopped reading before the
+        // whole body went: its answer says more than the broken send. When none can be read (a
+        // reset can drop it), the send's own error stands. A cancel is never read past.
+        Err(HttpError::Cancelled) => return Err(unsent(HttpError::Cancelled)),
+        Err(e) => match read_final_head(&mut conn, limits) {
+            Ok(head) => head,
+            // cancelled while waiting for that answer: a cancel, not a failed send
+            Err(HttpError::Cancelled) => return Err(unsent(HttpError::Cancelled)),
+            Err(_) => return Err(unsent(e)),
+        },
+    };
+    Ok((status, headers, conn, fully_sent))
 }
 
 /// The final status and its headers. Interim answers (`100 Continue`, `103 Early Hints`) come
@@ -978,5 +1014,57 @@ mod tests {
         let mut r = get(&Url::parse(&addr).unwrap(), &[], &limits).unwrap();
         assert!(matches!(r.read_to_end(4, &limits), Err(HttpError::Protocol(_))));
         server.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests_post_checked {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    fn limits(cancel: &AtomicBool) -> Limits<'_> {
+        Limits { connect: Duration::from_secs(2), stall: Duration::from_secs(2), cancel, deadline: None }
+    }
+
+    /// The whole request went out, then the connection broke before any answer: the server may
+    /// have acted on it, and the error says the request was sent.
+    #[test]
+    fn a_break_after_the_whole_request_says_it_was_sent() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = vec![b'x'; 4096];
+        let n = body.len();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // read the head and the whole body, then hang up without a word
+            let mut got = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !got.windows(4).position(|w| w == b"\r\n\r\n").is_some_and(|i| got.len() >= i + 4 + n) {
+                let k = s.read(&mut buf).unwrap();
+                if k == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..k]);
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/up")).unwrap();
+        let e = post_checked(&url, &[("Content-Type", "application/octet-stream".into())], &body, &limits(&cancel)).err().unwrap();
+        server.join().unwrap();
+        assert!(e.sent, "the request was out before the answer failed: {e:?}");
+    }
+
+    /// Nothing listening: the request never went, and the error says so.
+    #[test]
+    fn a_refused_connection_was_never_sent() {
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let cancel = AtomicBool::new(false);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/up")).unwrap();
+        let e = post_checked(&url, &[("Content-Type", "application/octet-stream".into())], b"x", &limits(&cancel)).err().unwrap();
+        assert!(!e.sent && matches!(e.error, HttpError::Connect(_)), "{e:?}");
     }
 }
