@@ -99,6 +99,7 @@ impl LightcraftApp {
             headless_host: false,
             notices: vec![],
             updates_rt: Default::default(),
+            auto_import_retries: Default::default(),
             quit_prompt: None,
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),

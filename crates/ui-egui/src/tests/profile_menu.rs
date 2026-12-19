@@ -64,7 +64,7 @@ fn other_cameras_profiles_stay_out_of_favorites_recent_and_the_browser() {
     let look = |camera: &str| Some(LookInfo { camera_model: camera.into(), supports_amount: true, ..Default::default() });
     for (id, group, camera) in [("lut:cam-other", "Other Camera Looks", "Nobody Cam ZZ"), ("lut:cam-any", "Any Camera Looks", "")] {
         let p = LutProfile { id: id.into(), name: id.into(), group: group.into(), file: String::new(), look: look(camera) };
-        p.publish(&mut app.session.media.imported_profiles, None);
+        p.publish(&mut app.session.media.imported_profiles, None, None);
         app.session.lut_profiles.push(p);
         app.session.profile_favorites.push(id.into());
         app.session.note_profile_used(id);

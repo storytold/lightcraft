@@ -7,6 +7,7 @@ use super::{
     Align2, Color32, Histogram, Icon, LightcraftApp, PhotoId, Rect, RichText, RightPanel, Sense, Slot, Stroke, Tokens, divider, json, paint, pos2,
     register, vec2,
 };
+use craft::theme::TypeRole;
 
 // ------------------------------------------------------------------------------ histogram
 
@@ -138,6 +139,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     }
     // an owned painter: the clipping buttons below borrow the Ui mutably
     let p = &ui.painter().clone();
+    let body = Tokens::role(ui, TypeRole::Body);
     p.rect_filled(r, 0.0, t.field);
     let plot = Rect::from_min_max(r.min + vec2(0.0, 6.0), pos2(r.right(), r.bottom() - 26.0 - legend));
     // Lightroom Classic's tonal zones (Blacks / Shadows / Exposure / Highlights / Whites across the
@@ -258,7 +260,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     // the tonal zone the pointer is on replaces the EXIF strip while it is there
     if let Some(text) = zone.as_ref().and_then(|a| a.readout()) {
         register(ui, "histogramReadout", r);
-        p.text(pos2(r.left() + r.width() / 2.0, r.bottom() - 13.0), Align2::CENTER_CENTER, text, t.font(12.5), t.text_label);
+        p.text(pos2(r.left() + r.width() / 2.0, r.bottom() - 13.0), Align2::CENTER_CENTER, text, body.clone(), t.text_label);
     } else if let Some(ph) = app.session.catalog.photo(id) {
         let m = &ph.meta;
         let parts: Vec<String> = [
@@ -275,7 +277,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
             let text = parts.join(" · ");
             let y = r.bottom() - 13.0;
             let x = r.left() + r.width() / 2.0;
-            p.text(pos2(x, y), Align2::CENTER_CENTER, text, t.font(12.5), t.text_label);
+            p.text(pos2(x, y), Align2::CENTER_CENTER, text, body.clone(), t.text_label);
         }
     }
 }
@@ -293,7 +295,7 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.section, gap.section)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(crate::i18n::tr("Soft Proofing")).color(t.text).strong());
+            ui.label(RichText::new(crate::i18n::tr("Soft Proofing")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 use craft::ui::choice::Swatch;
                 let mut dest = app.ui.proof.dest_warning;
@@ -325,7 +327,7 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
         });
         ui.add_space(gap.row);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(crate::i18n::tr("Profile:")).color(t.text_label));
+            ui.label(RichText::new(crate::i18n::tr("Profile:")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_label));
             let cur = app.ui.proof.space;
             let device = app.ui.proof_profile.as_ref().map(|(_, n)| n.clone());
             let shown = device.clone().unwrap_or_else(|| cur.label().to_string());
@@ -421,7 +423,7 @@ fn proof_options(ui: &mut egui::Ui, intent: &mut lightcraft_engine::proof::Proof
     use lightcraft_engine::proof::ProofIntent;
     let mut proposed = *intent;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(crate::i18n::tr("Intent:")).color(Tokens::get(ui.ctx()).text_label));
+        ui.label(RichText::new(crate::i18n::tr("Intent:")).font(Tokens::role(ui, TypeRole::Body)).color(Tokens::get(ui.ctx()).text_label));
         for (i, label) in [(ProofIntent::Perceptual, "Perceptual"), (ProofIntent::Relative, "Relative")] {
             if proof_button(ui, &format!("button:proofIntent-{}", i.name()), label, *intent == i) {
                 proposed = i;
