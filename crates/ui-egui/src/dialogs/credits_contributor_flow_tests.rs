@@ -304,7 +304,8 @@ impl Fixture {
     }
     fn tab_to(&mut self, name: &str) {
         self.frame(vec![Event::PointerGone]);
-        for _ in 0..128 {
+        // Every contributor name is a link and a Tab stop, so a full Tab cycle grows with the list.
+        for _ in 0..CONTRIBUTORS.len() + 128 {
             let element = self.target(name, None);
             if self.focused(&element) {
                 return;
