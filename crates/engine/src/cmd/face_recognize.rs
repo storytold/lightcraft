@@ -197,12 +197,26 @@ struct Arranged {
     suggestions: std::collections::HashMap<(u64, usize), (String, f32)>,
 }
 
-/// `faces.unnamed {limit?: 600}`: the faces nobody has named, to be named a group at a time. With recognition running,
-/// faces that look alike are next to each other, and a face the named faces recognise carries the name they suggest.
+/// `faces.unnamed {limit?: 600, scope?: "view"}`: the faces nobody has named, to be named a group at a time. With
+/// recognition running, faces that look alike are next to each other, and a face the named faces recognise carries the
+/// name they suggest. `scope: "view"` keeps to the photos the view shows, as the People view does
+/// ([`Session::people_filter`]: under All Photos, Missing Photos and Recently Deleted, the library by the filter bar).
 fn unnamed(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "faces.unnamed";
     let limit = p.get("limit").and_then(Value::as_u64).map_or(600, |n| usize::try_from(n).unwrap_or(600)).clamp(1, MAX_UNNAMED);
+    let shown: Option<std::collections::HashSet<lightcraft_catalog::PhotoId>> = match p.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(v) if v.as_str() == Some("view") => {
+            let f = s.people_filter();
+            // "in the last…" rules count back from the session clock, as the view's do
+            lightcraft_catalog::rules::set_now(Some((s.clock)()));
+            // the default filter lets the whole library through, as no scope does
+            (f != lightcraft_catalog::Filter::default()).then(|| s.catalog.query(&f, &lightcraft_catalog::Sort::default()).into_iter().collect())
+        }
+        Some(v) => return Err(bad(C, format!("unknown scope {v}: leave it out for the whole library, or \"view\""))),
+    };
     let mut all: Vec<(u64, usize, lightcraft_geom::Rect)> = Vec::new();
-    for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
+    for ph in s.catalog.photos().filter(|ph| ph.in_library() && shown.as_ref().is_none_or(|v| v.contains(&ph.id))) {
         for (index, r) in ph.meta.regions.iter().enumerate() {
             if r.kind == lightcraft_meta::RegionKind::Face && r.name.is_none() {
                 all.push((ph.id.0, index, r.rect));
@@ -232,6 +246,8 @@ struct Similar {
     ready: bool,
     /// Photos the background scan has still to do.
     pending: usize,
+    complete: bool,
+    matching: (usize, usize),
 }
 
 fn rect_json(r: &lightcraft_geom::Rect) -> Value {
@@ -248,6 +264,15 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
     let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "missing `name`"))?;
     let key = name.to_lowercase();
     let limit = p.get("more").and_then(Value::as_u64).map_or(120, |n| usize::try_from(n).unwrap_or(120)).min(1000);
+    let budget = p.get("budgetMs").and_then(Value::as_u64).map(|ms| std::time::Duration::from_millis(ms.clamp(1, 20)));
+    // The UI already holds the confirmed list. Polling the matcher must not rebuild thousands
+    // of JSON objects and parse them again on every animation frame.
+    if p["moreOnly"] == true {
+        let similar = imp::similar(s, &key, limit, budget);
+        return Ok(
+            json!({"more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
+        );
+    }
     let (mut shown, mut total, mut confirmed) = (name.to_string(), 0usize, Vec::new());
     for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
         for (index, r) in ph.meta.regions.iter().enumerate() {
@@ -263,9 +288,13 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    let similar = if total > 0 { imp::similar(s, &key, limit) } else { Similar { items: Vec::new(), ready: false, pending: 0 } };
+    let similar = if total > 0 {
+        imp::similar(s, &key, limit, budget)
+    } else {
+        Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
+    };
     Ok(
-        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending}),
+        json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "complete": similar.complete, "matching": {"done": similar.matching.0, "total": similar.matching.1}}),
     )
 }
 
@@ -280,7 +309,6 @@ mod imp {
     use lightcraft_faces::runtime::Embedder;
     use lightcraft_geom::Rect;
     use lightcraft_meta::{Region, RegionKind};
-    use rayon::prelude::*;
     use serde_json::{Value, json};
 
     use super::super::bad;
@@ -333,11 +361,15 @@ mod imp {
             lightcraft_faces::OutputSpec::Embedding { dim } => dim as usize,
             _ => return Err(bad(cmd, "the chosen model is not a recognition model")),
         };
-        let cache = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(format!("face-embeddings-{id}.bin")));
-        s.faces.index.reset(&tag, dim, cache);
-        s.faces.queue.clear();
-        s.faces.queue_stamp = None;
-        s.faces.in_flight.clear();
+        // Clearing the choice unloads the model. Choosing it again can reuse its index,
+        // including a session's in-memory entries that have no file to reload them from.
+        if s.faces.index.tag != tag || s.faces.index.dim != dim {
+            let cache = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(format!("face-embeddings-{id}.bin")));
+            s.faces.index.reset(&tag, dim, cache);
+            // an error from saving the previous model's index says nothing about this one
+            s.faces.last_save_error = None;
+        }
+        s.faces.reset_scan();
         s.faces.embedder = Some((tag, embedder.clone()));
         Ok(embedder)
     }
@@ -362,6 +394,9 @@ mod imp {
     fn prepare(s: &mut Session, id: PhotoId, search: bool) -> Option<Prepared> {
         let tag = s.faces.index.tag.clone();
         let photo = s.catalog.photo(id)?.clone();
+        if search && !photo.in_library() {
+            return None;
+        }
         let todo: Vec<Rect> =
             photo.meta.regions.iter().filter(|r| r.kind == RegionKind::Face && s.faces.index.needs(id.0, &r.rect)).map(|r| r.rect).collect();
         // finding faces needs the detector the user may not have downloaded: such a photo is left unsearched, not marked as searched
@@ -390,7 +425,14 @@ mod imp {
         for rect in found {
             meta.regions.push(Region { rect: *rect, kind: RegionKind::Face, name: None, description: Some(format!("{MARK}{LABEL}")) });
         }
+        let before = s.catalog.revision;
         if s.apply_system(Op::SetMeta { id, meta: Box::new(meta) }).is_ok() {
+            // Only unnamed regions were appended. Preserve any intervening user edit as a stale stamp.
+            if let Some((revision, _)) = s.faces.suggestions.as_mut().and_then(|job| job.stamp.as_mut())
+                && *revision == before
+            {
+                *revision = s.catalog.revision;
+            }
             // regions are not written to XMP, so no sidecar may be rewritten for this
             s.skip_auto_write = true;
         }
@@ -399,11 +441,10 @@ mod imp {
     /// Take a finished photo into the index (ignored when it was made for another model or another library, or from
     /// a file the photo no longer has: issue #1524). Returns (embedded, failed).
     fn ingest(s: &mut Session, d: Done) -> (usize, usize) {
-        s.faces.in_flight.remove(&d.id);
         if d.epoch != s.faces.epoch || d.tag != s.faces.index.tag {
             return (0, 0);
         }
-        if s.catalog.photo(d.id).is_none_or(|p| crate::media::content_key(p) != d.content) {
+        if s.catalog.photo(d.id).is_none_or(|p| !p.in_library() || crate::media::content_key(p) != d.content) {
             return (0, 0);
         }
         if d.detect_wanted {
@@ -437,6 +478,11 @@ mod imp {
     fn collect(s: &mut Session) -> (usize, usize) {
         let finished = s.faces.worker.as_ref().map(Worker::finished).unwrap_or_default();
         finished.into_iter().fold((0, 0), |(e, f), d| {
+            // A synchronous faces.index may have worked on this photo too. Only the
+            // worker that took a slot in this reserve can give it back.
+            if d.epoch == s.faces.epoch {
+                s.faces.in_flight.remove(&d.id);
+            }
             let (de, df) = ingest(s, d);
             (e + de, f + df)
         })
@@ -490,8 +536,13 @@ mod imp {
             let (e, f) = embed_photo(s, *id, &embedder)?;
             (embedded, failed, done) = (embedded + e, failed + f, done + 1);
         }
-        if let Err(e) = s.faces.index.save() {
-            log::warn!("could not save the face embeddings: {e}");
+        match s.faces.index.save() {
+            Ok(()) => s.faces.last_save_error = None,
+            Err(e) => {
+                let msg = e.to_string();
+                log::warn!("could not save the face embeddings: {msg}");
+                s.faces.last_save_error = Some(msg);
+            }
         }
         Ok(json!({
             "model": s.faces.index.tag,
@@ -501,6 +552,7 @@ mod imp {
             "pendingPhotos": todo.len().saturating_sub(done),
             "indexedFaces": s.faces.index.len(),
             "ms": started.elapsed().as_secs_f64() * 1000.0,
+            "saveError": s.faces.save_error(),
         }))
     }
 
@@ -637,28 +689,44 @@ mod imp {
         // and what is already running finishes
         let pace = Pace::parse(p.get("pace").and_then(Value::as_str));
         let target = target_workers(pace);
+        // A host that wakes less often needs more work in reserve between refills. Keep the
+        // old 50 ms default for other callers, and bound even an untrusted interval.
+        let refill = match p.get("refillMs") {
+            None | Some(Value::Null) => 50,
+            Some(ms) => ms.as_u64().ok_or_else(|| bad(C, "refillMs must be a non-negative integer"))?.clamp(50, 250),
+        };
+        let reserve = (target + PREFETCH) * refill.div_ceil(50) as usize;
         // a model that has finished downloading is installed and switched on here, whether or not recognition was on
         finish_downloads(s);
         let enabled = s.face_models_dir.clone().is_some_and(|d| enabled_cached(s, &d));
         if !enabled {
-            track(s, 0);
-            return Ok(json!({"active": false}));
+            if s.faces.task.is_some() {
+                s.faces.reset_scan();
+            }
+            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
         }
         if s.faces.retry_at.is_some_and(|t| Instant::now() < t) {
             track(s, 0);
-            return Ok(json!({"active": false}));
+            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
         }
         let Ok(embedder) = current_with(s, C, false) else {
             // the chosen model is gone or broken: look again in a few seconds, not every frame
+            if s.faces.embedder.is_some() || s.faces.task.is_some() {
+                s.faces.model_changed();
+            }
             s.faces.retry_at = Some(Instant::now() + Duration::from_secs(3));
-            track(s, 0);
-            return Ok(json!({"active": false}));
+            return Ok(json!({"active": false, "saveError": s.faces.save_error()}));
         };
         s.faces.retry_at = None;
         let (embedded, _) = collect(s);
         if (s.faces.index.has_unsaved() || s.faces.scanned.has_unsaved()) && s.faces.saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
-            if let Err(e) = s.faces.index.save() {
-                log::warn!("could not save the face embeddings: {e}");
+            match s.faces.index.save() {
+                Ok(()) => s.faces.last_save_error = None,
+                Err(e) => {
+                    let msg = e.to_string();
+                    log::warn!("could not save the face embeddings: {msg}");
+                    s.faces.last_save_error = Some(msg);
+                }
             }
             if let Err(e) = s.faces.scanned.save() {
                 log::warn!("could not save the list of searched photos: {e}");
@@ -673,17 +741,21 @@ mod imp {
             s.faces.queue_stamp = Some(s.catalog.revision);
         }
         if target > 0 && s.faces.worker.is_none() && !s.faces.queue.is_empty() {
-            s.faces.worker = Worker::start(max_workers());
+            s.faces.worker = Worker::start(max_workers(), s.faces.epoch);
         }
-        // the workers are allowed `target` photos at once; a couple more wait behind them, so a worker that finishes has its
-        // next photo at once instead of waiting for the next frame to hand it one
+        // A prepared job can share the preview already in memory. The same worker and
+        // memory limits govern new decodes, even with a longer refill interval.
         if let Some(w) = &s.faces.worker {
             w.allow(target, pace);
         }
         // the GPU is held back the same way: a light pace leaves it mostly free for the window's own renders
         let (runs, share) = crate::faces_worker::gpu_pace(pace);
         lightcraft_gpu::faces::set_pace(runs, share);
-        while target > 0 && s.faces.in_flight.len() < target + PREFETCH {
+        // File checks for these jobs can wait for the next progress wake. A visible
+        // request for the same path will still wake the window as soon as it is ready.
+        let prefetch = s.media.availability.for_prefetch();
+        let visible = std::mem::replace(&mut s.media.availability, prefetch);
+        while target > 0 && s.faces.in_flight.len() < reserve {
             let Some(id) = s.faces.queue.pop() else { break };
             let Some(job) = prepare(s, id, true) else { continue };
             if s.faces.worker.as_ref().is_some_and(|w| w.submit(embedder.clone(), job)) {
@@ -692,8 +764,15 @@ mod imp {
                 break;
             }
         }
+        s.media.availability = visible;
         let pending = s.faces.queue.len() + s.faces.in_flight.len();
         let peak = track(s, pending as u64);
+        if pending > 0
+            && s.faces.queue.is_empty()
+            && let Some(worker) = &s.faces.worker
+        {
+            worker.wake_when_done(&s.activity);
+        }
         Ok(json!({
             "active": true,
             "inFlight": s.faces.in_flight.len(),
@@ -703,6 +782,7 @@ mod imp {
             "searchedPhotos": s.faces.scanned.len(),
             "workers": target,
             "embedded": embedded,
+            "saveError": s.faces.save_error(),
         }))
     }
 
@@ -710,50 +790,63 @@ mod imp {
     /// is scored like a suggestion (the mean of its two closest faces of theirs) and kept above four fifths of the
     /// model's suggestion bar, since a person looks at these before anything is named. Only faces already embedded can be
     /// found; `ready` says whether recognition is running at all.
-    pub fn similar(s: &mut Session, key: &str, limit: usize) -> Similar {
-        let none = Similar { items: Vec::new(), ready: false, pending: 0 };
+    pub fn similar(s: &mut Session, key: &str, limit: usize, budget: Option<Duration>) -> Similar {
+        let none = Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) };
         let Some(dir) = s.face_models_dir.clone() else { return none };
         if !enabled_cached(s, &dir) {
             return none;
         }
         let Ok(embedder) = current_with(s, "faces.person", false) else { return none };
         let pending = s.faces.queue.len() + s.faces.in_flight.len();
-        let (mut gallery, mut candidates): (Vec<Arc<[f32]>>, Vec<(u64, usize, Rect, Arc<[f32]>)>) = (Vec::new(), Vec::new());
-        for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
-            for (index, r) in ph.meta.regions.iter().enumerate().filter(|(_, r)| r.kind == RegionKind::Face) {
-                let Some(e) = s.faces.index.get(ph.id.0, &r.rect) else { continue };
-                match r.name.as_deref() {
-                    Some(n) if n.trim().to_lowercase() == key => gallery.push(e.clone()),
-                    Some(_) => {}
-                    None => candidates.push((ph.id.0, index, r.rect, e.clone())),
+        let stamp = (s.catalog.revision, s.faces.index.generation);
+        if s.faces.suggestions.as_ref().is_none_or(|job| job.name != key || job.tag != s.faces.index.tag) {
+            s.faces.suggestions = Some(crate::person_suggestions::Suggestions::new(key.to_string(), s.faces.index.tag.clone()));
+        }
+        if s.faces
+            .suggestions
+            .as_mut()
+            .is_some_and(|job| job.index_edits != s.faces.index.edit_generation || job.refresh_needed(stamp, budget.is_none()))
+        {
+            let (mut gallery, mut candidates) = (Vec::new(), Vec::new());
+            for ph in s.catalog.photos().filter(|ph| ph.in_library()) {
+                for (index, r) in ph.meta.regions.iter().enumerate().filter(|(_, r)| r.kind == RegionKind::Face) {
+                    let Some(e) = s.faces.index.get(ph.id.0, &r.rect) else { continue };
+                    let is_person = r.name.as_deref().is_some_and(|n| n.trim().to_lowercase() == key);
+                    if r.name.is_some() && !is_person {
+                        continue;
+                    }
+                    let face = crate::person_suggestions::Face {
+                        key: (ph.id.0, index),
+                        rect: r.rect,
+                        view: s.faces.index.view(ph.id.0, &r.rect).unwrap_or(r.rect),
+                        embedding: e.clone(),
+                    };
+                    if is_person {
+                        gallery.push(face);
+                    } else {
+                        candidates.push(face);
+                    }
+                }
+            }
+            if let Some(job) = &mut s.faces.suggestions {
+                job.index_edits = s.faces.index.edit_generation;
+                if budget.is_some() {
+                    job.refresh_incremental(gallery, candidates, stamp);
+                } else {
+                    job.refresh(gallery, candidates, stamp);
                 }
             }
         }
-        let ready = Similar { items: Vec::new(), ready: true, pending };
-        if gallery.is_empty() {
-            return ready;
-        }
+        let Some(job) = &mut s.faces.suggestions else { return none };
+        job.step(budget);
         let bar = embedder.manifest().thresholds.match_cosine.unwrap_or(DEFAULT_THRESHOLD) * 0.8;
-        let refs: Vec<&[f32]> = gallery.iter().map(|e| &e[..]).collect();
-        // every unnamed face against every face of theirs: some 400 million comparisons for a person with 4 000 faces
-        // in a library of 90 000, so on every core (minutes on one)
-        let mut scored: Vec<(f32, u64, usize, Rect)> = candidates
-            .into_par_iter()
-            .filter_map(|(photo, index, rect, e)| {
-                let score = matching::person_score(&e, &refs, matching::TOP_FACES)?;
-                (score >= bar).then_some((score, photo, index, rect))
-            })
-            .collect();
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        scored.truncate(limit);
-        let items = scored
+        let items = job.results(bar, limit)
             .into_iter()
-            .map(|(score, photo, index, rect)| {
-                let view = s.face_view(PhotoId(photo), rect);
-                json!({"photo": photo, "index": index, "rect": super::rect_json(&rect), "view": super::rect_json(&view), "score": score})
+            .map(|(face, score)| {
+                json!({"photo": face.key.0, "index": face.key.1, "rect": super::rect_json(&face.rect), "view": super::rect_json(&face.view), "score": score})
             })
             .collect();
-        Similar { items, ..ready }
+        Similar { items, ready: true, pending, complete: job.current_complete(), matching: job.progress() }
     }
 
     /// Most faces put in order of likeness (the order is a pass over every pair of them).
@@ -1035,6 +1128,44 @@ mod imp {
             let _ = std::fs::remove_dir_all(&d);
         }
 
+        /// Issue #5392: a content update that keeps the photo's content hash (Convert to DNG records the DNG's size) is no
+        /// new file: the faces embedded from it and the record that it was searched stay, so faces the user deleted
+        /// don't come back.
+        #[test]
+        fn a_content_update_with_the_same_hash_keeps_the_faces() {
+            let (mut s, d) = loaded("same-content");
+            let (a, _) = two_photos(&s);
+            // the photo's content hash on record, as an import from a file gives it
+            let p = s.catalog.photo(a).unwrap().clone();
+            let hashed = Op::SetContent {
+                id: a,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size,
+                content_hash: Some("raw".into()),
+                preview_only: p.preview_only.clone(),
+                preview_checked: p.preview_checked.clone(),
+            };
+            s.catalog.apply(hashed).unwrap();
+            let rect = region(0.2, None).rect;
+            s.faces.index.insert(a.0, &rect, unit(&[(0, 1.0)]));
+            s.faces.scanned.insert(a.0);
+            let p = s.catalog.photo(a).unwrap().clone();
+            let resized = Op::SetContent {
+                id: a,
+                width: p.width,
+                height: p.height,
+                file_size: p.file_size + 1000,
+                content_hash: p.content_hash.clone(),
+                preview_only: p.preview_only.clone(),
+                preview_checked: p.preview_checked.clone(),
+            };
+            s.commit("Convert 1 Photo to DNG", resized).unwrap();
+            assert!(s.faces.index.get(a.0, &rect).is_some() && s.faces.scanned.contains(a.0), "the faces stay");
+            assert!(!needs_search(&s, s.catalog.photo(a).unwrap()), "the photo isn't searched again");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
         /// A Reload that finds the file replaced (an outside edit) gives the photo other pixels: what a worker made from
         /// the old file is dropped when it comes back, the faces already embedded from it are forgotten and the photo is
         /// searched again (issue #1524).
@@ -1085,13 +1216,13 @@ mod imp {
             put(&mut s, b, 0.1, unit(&[(0, 0.95), (1, 0.05)])); // looks just like Ann
             put(&mut s, b, 0.5, unit(&[(1, 1.0)])); // looks like Bob, not Ann
             put(&mut s, c, 0.3, unit(&[(0, 0.8), (1, 0.6)])); // somewhat like Ann
-            let r = similar(&mut s, "ann", 10);
+            let r = similar(&mut s, "ann", 10, None);
             assert!(r.ready);
             let found: Vec<(u64, u64)> = r.items.iter().map(|i| (i["photo"].as_u64().unwrap(), i["index"].as_u64().unwrap())).collect();
             assert_eq!(found, vec![(b.0, 0), (c.0, 0)], "best first; the face that looks like Bob is left out");
             assert!(r.items[0]["score"].as_f64().unwrap() > r.items[1]["score"].as_f64().unwrap());
-            assert_eq!(similar(&mut s, "ann", 1).items.len(), 1, "capped");
-            assert!(similar(&mut s, "nobody", 10).items.is_empty());
+            assert_eq!(similar(&mut s, "ann", 1, None).items.len(), 1, "capped");
+            assert!(similar(&mut s, "nobody", 10, None).items.is_empty());
             let _ = std::fs::remove_dir_all(&d);
         }
     }
@@ -1120,8 +1251,8 @@ mod imp {
         Ok(serde_json::json!({"active": false}))
     }
 
-    pub fn similar(_: &mut Session, _: &str, _: usize) -> super::Similar {
-        super::Similar { items: Vec::new(), ready: false, pending: 0 }
+    pub fn similar(_: &mut Session, _: &str, _: usize, _: Option<std::time::Duration>) -> super::Similar {
+        super::Similar { items: Vec::new(), ready: false, pending: 0, complete: true, matching: (0, 0) }
     }
 
     pub fn arrange_unnamed(_: &mut Session, _: &mut Vec<(u64, usize, lightcraft_geom::Rect)>, _: usize) -> super::Arranged {
@@ -1136,7 +1267,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces",
             [],
             None,
-            "{budgetMs?: 200, ids?: [photo ids to do first]} → {embedded, photosDone, pendingPhotos, indexedFaces, ms} — embed the faces in the library with the chosen recognition model, as many photos as fit in the time (at least one); call again until `pendingPhotos` is 0. `budgetMs: 0` only reports",
+            "{budgetMs?: 200, ids?: [photo ids to do first]} → {embedded, photosDone, pendingPhotos, indexedFaces, ms, saveError} — embed the faces in the library with the chosen recognition model, as many photos as fit in the time (at least one); call again until `pendingPhotos` is 0. `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null). `budgetMs: 0` only reports",
             super::always,
             imp::index
         ),
@@ -1154,7 +1285,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Index Faces in the Background",
             [],
             None,
-            "{pace?: pause | light | normal | full} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers} — cheap to call every frame: takes in what the background workers have finished and gives them the next photos, as many at once as the pace allows (none when paused, one when light, half the machine's threads when normal, four fifths when full); inactive until face recognition is on in Settings with a model chosen",
+            "{pace?: pause | light | normal | full, refillMs?: 50} → {active, inFlight, pendingPhotos, indexedFaces, searchedPhotos, workers, embedded, saveError} — collects finished photos and queues work until the next call (refillMs defaults to 50 and is limited to 50–250 ms). Pace limits simultaneous decodes (none when paused, one when light, half the machine's threads when normal, four fifths when full). Inactive (only `active` and `saveError`) until face recognition is on in Settings with a model chosen; `saveError` is why the embeddings could not be written to the cache file, or that the cache file could not be loaded (else null)",
             super::always,
             imp::pump
         ),
@@ -1172,7 +1303,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Unnamed Faces",
             [],
             None,
-            "{limit?: 600} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready} — the faces nobody has named; with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. `view` is the box to show the face by. Name them with `faces.nameFaces`",
+            "{limit?: 600, scope?: \"view\"} → {total, faces: [{photo, index, rect, view, suggestion: {name, score} | null}], ordered, ready} — the faces nobody has named, in the library or, with `scope: \"view\"`, in the photos the view shows (its source and filter bar, the person filter aside: what the People view lists; under All Photos, Missing Photos and Recently Deleted the library, by the filter bar); with recognition running, look-alikes are next to each other and a face the named ones recognise carries the name they suggest. `view` is the box to show the face by. Name them with `faces.nameFaces`",
             super::always,
             unnamed
         ),
@@ -1190,7 +1321,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Faces of a Person",
             [],
             None,
-            "{name, more?: 120} → {name, total, confirmed: [{photo, index, rect}], more: [{photo, index, rect, score}], ready, pendingPhotos} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on); confirm one with `faces.setName`",
+            "{name, more?: 120, budgetMs?: 1..20, moreOnly?: false} → {name, total, confirmed: [{photo, index, rect, view}], more: [{photo, index, rect, view, score}], ready, pendingPhotos, complete, matching: {done, total}} — the faces named `name` across the library, and the unnamed faces that look most like them (best first, already embedded ones only, once recognition is on). With budgetMs, poll until complete; fully scored suggestions appear during matching, with checked-face progress. New scan arrivals wait for the active pass to finish. moreOnly omits name, total and confirmed for lightweight continuation queries. Without budgetMs, waits for all matches. Confirm with `faces.setName` or `faces.nameFaces`",
             super::always,
             person
         ),

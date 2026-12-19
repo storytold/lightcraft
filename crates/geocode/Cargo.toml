@@ -9,5 +9,8 @@ description = "LightCraft offline reverse geocoding: GPS position to sublocation
 workspace = true
 
 [dependencies]
-miniz_oxide = { workspace = true }
+craft-zip = { workspace = true }
 serde = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

@@ -51,7 +51,7 @@ fn edited_photo(c: &mut Catalog, i: u64) -> Photo {
             2 => d.wb.tint = (i % 11) as f64 + step as f64,
             _ => d.detail.sharpen_amount = 40.0 + step as f64,
         }
-        p.history.push(HistoryStep { label: "Edit".into(), settings: Arc::new(d.clone()) });
+        p.history.push(HistoryStep { label: "Edit".into(), settings: Arc::new(d.clone()), start: false });
     }
     p.develop = p.history.last().map(|s| s.settings.clone()).unwrap_or_default();
     p.edited = Some("2026-09-30T12:00:00".into());
@@ -98,7 +98,7 @@ fn photo(c: &mut Catalog, i: u64) -> Photo {
         let s = Arc::new(d);
         p.develop = s.clone();
         p.edited = Some("2026-09-30T12:00:00".into());
-        p.history = vec![HistoryStep { label: "Exposure".into(), settings: s }];
+        p.history = vec![HistoryStep { label: "Exposure".into(), settings: s, start: false }];
         p.rating = (i % 6) as u8;
     }
     p
