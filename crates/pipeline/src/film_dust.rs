@@ -20,7 +20,8 @@
 //! the vessel and line detection literature (Lindeberg's scale-space normalization of derivatives).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use lightcraft_geom::Orientation;
 use lightcraft_raster::Rgb32f;
@@ -968,7 +969,7 @@ pub fn detect_where(
         }
     }
     let total = tiles.len();
-    let done = AtomicUsize::new(0);
+    let done = Mutex::new(0);
     let per: Vec<Vec<Cand>> = tiles
         .par_iter()
         .map(|t| {
@@ -976,7 +977,11 @@ pub fn detect_where(
                 return Vec::new();
             }
             let c = tile_candidates(&scan, *t, z_lo, &sigma_set);
-            progress(done.fetch_add(1, Ordering::Relaxed) + 1, total);
+            // counted and reported under one lock: the last count reported is the last tile's
+            let mut n = done.lock().unwrap_or_else(PoisonError::into_inner);
+            *n += 1;
+            progress(*n, total);
+            drop(n);
             c
         })
         .collect();
@@ -1045,12 +1050,47 @@ pub fn detect_where(
         }
     }
     findings.sort_by(|a, b| b.strength.total_cmp(&a.strength));
-    findings.truncate(20_000);
-    drop_parallel_families(&mut findings, &mut skipped);
-    let (mut findings, mut avoid): (Vec<Finding>, Vec<Finding>) = findings.into_iter().partition(|f| accept(f));
-    let capped = findings.len().saturating_sub(opts.max_findings);
-    avoid.extend(findings.split_off(findings.len().min(opts.max_findings)));
+    let (findings, avoid, capped) = select(findings, &mut skipped, opts.max_findings, cancel, accept);
     Found { findings, skipped, capped, avoid }
+}
+
+/// How many findings [`select`] reads at a time.
+const BATCH: usize = 20_000;
+
+/// Of `findings` (strongest first), at most `max` that `accept` takes, the others, and how many the
+/// limit left out. They are read in batches, and once `max` are taken the weaker batches are left
+/// out unread. Parallel families are looked for within a batch.
+fn select(
+    findings: Vec<Finding>,
+    skipped: &mut Skipped,
+    max: usize,
+    cancel: &AtomicBool,
+    accept: &dyn Fn(&Finding) -> bool,
+) -> (Vec<Finding>, Vec<Finding>, usize) {
+    let (mut taken, mut others, mut capped) = (Vec::new(), Vec::new(), 0);
+    let mut left = findings.into_iter();
+    loop {
+        let mut batch: Vec<Finding> = left.by_ref().take(BATCH).collect();
+        if batch.is_empty() {
+            return (taken, others, capped);
+        }
+        if taken.len() >= max || cancel.load(Ordering::Relaxed) {
+            capped += batch.len();
+            others.extend(batch);
+            continue;
+        }
+        drop_parallel_families(&mut batch, skipped);
+        for f in batch {
+            if !accept(&f) {
+                others.push(f);
+            } else if taken.len() < max {
+                taken.push(f);
+            } else {
+                capped += 1;
+                others.push(f);
+            }
+        }
+    }
 }
 
 /// Strokes with four or more neighbors of nearly the same direction close by (railings, lines of
@@ -1152,11 +1192,12 @@ pub fn footprint(f: &Finding, min_r: f32, max_r: f32) -> Vec<Piece> {
     mine
 }
 
-/// Spots for `findings` (see [`footprint`]). `keep` takes each piece and returns the parts of it to
-/// keep (none drops it, a clip returns a part), before its source is chosen. At most `max_spots`
-/// come back (a finding is never cut), strongest first; the second value counts the pieces dropped
-/// by the cap. The sources keep clear of every piece of `findings` and of `avoid`, whether or not
-/// `keep` and the cap let it through, so a source never lands on a defect that is left unhealed.
+/// Spots for `findings` (see [`footprint`]), each with its source. `keep` takes each piece and returns
+/// the parts of it to keep (none drops it, a clip returns a part), before its source is chosen. At
+/// most `max_spots` come back (a finding is never cut), strongest first; the second value counts the
+/// pieces dropped by the cap, the third those dropped because no source near them is clear. The
+/// sources keep clear of every piece of `findings` and of `avoid`, whether or not `keep` and the cap
+/// let it through, so a source never lands on a defect that is left unhealed.
 pub fn pieces(
     src: &Rgb32f,
     findings: &[Finding],
@@ -1165,40 +1206,40 @@ pub fn pieces(
     max_r: f32,
     max_spots: usize,
     keep: &dyn Fn(Piece) -> Vec<Piece>,
-) -> (Vec<Piece>, usize) {
+) -> (Vec<Piece>, usize, usize) {
     let cell = 64.0f32;
     let mut grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>> = HashMap::new();
     let mut rmax = 1.0f32;
-    let mut mark = |p: &Piece| {
+    for p in findings.iter().chain(avoid).flat_map(|f| footprint(f, min_r, max_r)) {
         rmax = rmax.max(p.radius);
         for q in &p.points {
             grid.entry(((q.0 / cell) as i32, (q.1 / cell) as i32)).or_default().push((q.0, q.1, p.radius));
         }
-    };
+    }
+    let scan = Scan::measure(src);
+    let reach = ((2.0 * rmax + 2.0) / cell).ceil() as i32;
+    let size = (src.width as f32, src.height as f32);
     let mut all: Vec<Piece> = Vec::new();
-    let mut capped = 0;
+    let (mut capped, mut unsourced) = (0, 0);
     for f in findings {
-        let whole = footprint(f, min_r, max_r);
-        whole.iter().for_each(&mut mark);
-        let mine: Vec<Piece> = whole.into_iter().flat_map(keep).collect();
+        let mut mine: Vec<Piece> = footprint(f, min_r, max_r).into_iter().flat_map(keep).collect();
         if all.len() + mine.len() > max_spots {
             capped += mine.len();
             continue;
         }
+        let wanted = mine.len();
+        mine.retain_mut(|p| {
+            p.offset = choose_offset(&scan, p, &grid, reach, cell, size);
+            p.offset.is_some()
+        });
+        unsourced += wanted - mine.len();
         all.extend(mine);
     }
-    for f in avoid {
-        footprint(f, min_r, max_r).iter().for_each(&mut mark);
-    }
-    let scan = Scan::measure(src);
-    let reach = ((2.0 * rmax + 2.0) / cell).ceil() as i32;
-    let (w, h) = (src.width as f32, src.height as f32);
-    for p in all.iter_mut() {
-        p.offset = choose_offset(&scan, p, &grid, reach, cell, (w, h));
-    }
-    (all, capped)
+    (all, capped, unsourced)
 }
 
+/// Where the source of `p` lies from it: beside a stroke, around a dot, and around a stroke with no
+/// room beside it. `None` when every place tried leaves the scan or meets a defect of `grid`.
 fn choose_offset(
     scan: &Scan<'_>,
     p: &Piece,
@@ -1213,12 +1254,6 @@ fn choose_offset(
     let stroke = n >= 2;
     let (a, b) = (p.points[0], p.points[n - 1]);
     let tl = (b.0 - a.0).hypot(b.1 - a.1);
-    let dirs: Vec<(f32, f32)> = if stroke && tl > 1.0 {
-        let (nx, ny) = (-(b.1 - a.1) / tl, (b.0 - a.0) / tl);
-        vec![(nx, ny), (-nx, -ny)]
-    } else {
-        (0..16).map(|i| (i as f32 / 16.0 * std::f32::consts::TAU).cos_sin()).collect()
-    };
     let clear = |q: (f32, f32)| -> bool {
         let (cx, cy) = ((q.0 / cell) as i32, (q.1 / cell) as i32);
         for dy in -reach..=reach {
@@ -1262,31 +1297,35 @@ fn choose_offset(
         let c = scan.l(q.0, q.1);
         (c - 0.25 * (scan.l(q.0 - 2.0, q.1) + scan.l(q.0 + 2.0, q.1) + scan.l(q.0, q.1 - 2.0) + scan.l(q.0, q.1 + 2.0))).abs()
     };
-    let mut best: Option<(f32, (f32, f32))> = None;
-    for k in [2.4f32, 3.2, 4.2, 6.0] {
-        for d in &dirs {
-            let o = (d.0 * k * r, d.1 * k * r);
-            // every dab of the source, not only the sampled ones, stays on the scan and off the defects
-            let fits = |q: &(f32, f32)| {
-                let m = (q.0 + o.0, q.1 + o.1);
-                m.0 >= r + 2.0 && m.1 >= r + 2.0 && m.0 <= w - r - 2.0 && m.1 <= h - r - 2.0 && clear(m)
-            };
-            if !p.points.iter().all(fits) {
-                continue;
-            }
-            let moved: Vec<(f32, f32)> = sample.iter().map(|q| (q.0 + o.0, q.1 + o.1)).collect();
-            let mut score = 0.0;
-            for (q, m) in sample.iter().zip(&moved) {
-                let tgt = context(*q, normal);
-                let src_mean = (scan.l(m.0, m.1) + context(*m, normal)) * 0.5;
-                score += (tgt - src_mean).abs() + 0.5 * (grain(*m) - grain(*q)).abs();
-            }
-            if best.is_none_or(|b| score < b.0) {
-                best = Some((score, o));
+    let search = |dirs: &[(f32, f32)]| {
+        let mut best: Option<(f32, (f32, f32))> = None;
+        for k in [2.4f32, 3.2, 4.2, 6.0] {
+            for d in dirs {
+                let o = (d.0 * k * r, d.1 * k * r);
+                // every dab of the source, not only the sampled ones, stays on the scan and off the defects
+                let fits = |q: &(f32, f32)| {
+                    let m = (q.0 + o.0, q.1 + o.1);
+                    m.0 >= r + 2.0 && m.1 >= r + 2.0 && m.0 <= w - r - 2.0 && m.1 <= h - r - 2.0 && clear(m)
+                };
+                if !p.points.iter().all(fits) {
+                    continue;
+                }
+                let moved: Vec<(f32, f32)> = sample.iter().map(|q| (q.0 + o.0, q.1 + o.1)).collect();
+                let mut score = 0.0;
+                for (q, m) in sample.iter().zip(&moved) {
+                    let tgt = context(*q, normal);
+                    let src_mean = (scan.l(m.0, m.1) + context(*m, normal)) * 0.5;
+                    score += (tgt - src_mean).abs() + 0.5 * (grain(*m) - grain(*q)).abs();
+                }
+                if best.is_none_or(|b| score < b.0) {
+                    best = Some((score, o));
+                }
             }
         }
-    }
-    best.map(|b| b.1)
+        best.map(|b| b.1)
+    };
+    let around: Vec<(f32, f32)> = (0..16).map(|i| (i as f32 / 16.0 * std::f32::consts::TAU).cos_sin()).collect();
+    normal.and_then(|(nx, ny)| search(&[(nx, ny), (-nx, -ny)])).or_else(|| search(&around))
 }
 
 trait CosSin {
@@ -1439,7 +1478,7 @@ mod tests {
         let found = run(&img, 50.0);
         assert_eq!(found.findings.len(), 1, "{found:?}");
         assert_eq!(found.findings[0].kind, Kind::Scratch);
-        let (pieces, capped) = pieces(&img, &found.findings, &found.avoid, 4.0, 60.0, 400, &|p| vec![p]);
+        let (pieces, capped, _) = pieces(&img, &found.findings, &found.avoid, 4.0, 60.0, 400, &|p| vec![p]);
         assert_eq!(capped, 0);
         assert!(pieces.len() > 1, "a long scratch is cut into several spots");
         for p in &pieces {
@@ -1534,14 +1573,14 @@ mod tests {
             (a.points[0].0 + dx - b.points[0].0).hypot(a.points[0].1 + dy - b.points[0].1) >= 2.0 * r + 2.0
         };
         // the limit leaves the second defect without a spot
-        let (kept, capped) = pieces(&img, &[a.clone(), b.clone()], &[], 4.0, 60.0, 1, &|p| vec![p]);
+        let (kept, capped, _) = pieces(&img, &[a.clone(), b.clone()], &[], 4.0, 60.0, 1, &|p| vec![p]);
         assert_eq!((kept.len(), capped), (1, 1));
         assert!(clear(&kept[0]), "{:?}", kept[0]);
         // the filter drops the second one's piece
-        let (kept, _) = pieces(&img, &[a.clone(), b.clone()], &[], 4.0, 60.0, 400, &|p| if p.points[0].0 > 105.0 { Vec::new() } else { vec![p] });
+        let (kept, _, _) = pieces(&img, &[a.clone(), b.clone()], &[], 4.0, 60.0, 400, &|p| if p.points[0].0 > 105.0 { Vec::new() } else { vec![p] });
         assert!(kept.len() == 1 && clear(&kept[0]), "{kept:?}");
         // a defect the caller refused is avoided too
-        let (kept, _) = pieces(&img, std::slice::from_ref(&a), std::slice::from_ref(&b), 4.0, 60.0, 400, &|p| vec![p]);
+        let (kept, _, _) = pieces(&img, std::slice::from_ref(&a), std::slice::from_ref(&b), 4.0, 60.0, 400, &|p| vec![p]);
         assert!(kept.len() == 1 && clear(&kept[0]), "{kept:?}");
     }
 
@@ -1552,7 +1591,7 @@ mod tests {
         let stroke = Finding { kind: Kind::Scratch, points: vec![(100.0, 300.0), (1060.0, 300.0)], radius: 44.1, strength: 2.0 };
         // straight below the stroke, at the distance of the first source tried
         let speck = Finding { kind: Kind::Speck, points: vec![(380.0, 444.0)], radius: 3.0, strength: 2.0 };
-        let (kept, _) = pieces(&img, &[stroke], std::slice::from_ref(&speck), 4.0, 60.0, 400, &|p| vec![p]);
+        let (kept, _, _) = pieces(&img, &[stroke], std::slice::from_ref(&speck), 4.0, 60.0, 400, &|p| vec![p]);
         for p in &kept {
             let (dx, dy) = p.offset.expect("a source was found");
             let near = p.points.iter().map(|q| (q.0 + dx - 380.0).hypot(q.1 + dy - 444.0)).fold(f32::INFINITY, f32::min);
@@ -1570,6 +1609,28 @@ mod tests {
             let length: f32 = p.points.windows(2).map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1)).sum();
             assert!(length <= 16.0 * p.radius + 0.01, "{length} px for a radius of {}", p.radius);
         }
+    }
+
+    /// A stroke with no room beside it takes its source along its own line, and one with no clear place at all gets no spot.
+    #[test]
+    fn a_spot_without_a_clear_source_is_left_out() {
+        let img = Rgb32f::filled(400, 32, [0.4; 3]);
+        let stroke = |x1: f32| Finding { kind: Kind::Scratch, points: vec![(150.0, 16.0), (x1, 16.0)], radius: 3.06, strength: 2.0 };
+        let (kept, _, unsourced) = pieces(&img, &[stroke(162.0)], &[], 4.0, 60.0, 400, &|p| vec![p]);
+        assert!(kept.len() == 1 && unsourced == 0, "{kept:?}");
+        assert!(kept[0].offset.is_some_and(|o| o.0.abs() > 12.0 + kept[0].radius), "{kept:?}");
+        let (kept, _, unsourced) = pieces(&img, &[stroke(300.0)], &[], 4.0, 60.0, 400, &|p| vec![p]);
+        assert!(kept.is_empty() && unsourced > 0, "{kept:?}");
+    }
+
+    /// A weak finding the caller takes is reached behind more stronger ones than are read at a time.
+    #[test]
+    fn refused_findings_do_not_hide_a_weaker_one() {
+        let all: Vec<Finding> =
+            (0..BATCH + 5).map(|i| Finding { kind: Kind::Speck, points: vec![(i as f32, 0.0)], radius: 1.0, strength: 2.0 }).collect();
+        let last = all[all.len() - 1].points[0];
+        let (taken, others, capped) = select(all, &mut Skipped::default(), 4, &AtomicBool::new(false), &|f| f.points[0] == last);
+        assert_eq!((taken.len(), others.len(), capped), (1, BATCH + 4, 0));
     }
 
     /// Hostile scans give no findings and no panic.

@@ -61,7 +61,8 @@ pub enum AreaSpec {
 pub struct Planned {
     pub points: Vec<Point>,
     pub size: f64,
-    pub source: Option<Point>,
+    /// Where its source lies from it.
+    pub source: Point,
 }
 
 /// What a run found.
@@ -71,6 +72,8 @@ pub struct Detected {
     pub skipped: film_dust::Skipped,
     pub capped: usize,
     pub duplicates: usize,
+    /// Spots left out because no source near them is clear of other defects.
+    pub unsourced: usize,
 }
 
 fn area_param(p: &Value, c: &str) -> Result<Option<AreaSpec>> {
@@ -128,38 +131,50 @@ pub fn plan(s: &mut Session, p: &Value, c: &str) -> Result<Plan> {
 pub(crate) fn tiff_px_per_mm(path: &str) -> Option<f32> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
-    let mut head = [0u8; 8];
-    f.read_exact(&mut head).ok()?;
-    let little = match &head[..4] {
-        [0x49, 0x49, 0x2a, 0] => true,
-        [0x4d, 0x4d, 0, 0x2a] => false,
+    let read = |f: &mut std::fs::File, n: usize| {
+        let mut b = vec![0u8; n];
+        f.read_exact(&mut b).ok().map(|()| b)
+    };
+    let (little, big) = match read(&mut f, 4)?[..] {
+        [0x49, 0x49, 0x2a, 0] => (true, false),
+        [0x4d, 0x4d, 0, 0x2a] => (false, false),
+        [0x49, 0x49, 0x2b, 0] => (true, true),
+        [0x4d, 0x4d, 0, 0x2b] => (false, true),
         _ => return None,
     };
-    let u16_of = |b: [u8; 2]| if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) };
-    let u32_of = |b: [u8; 4]| if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) };
-    f.seek(SeekFrom::Start(u64::from(u32_of([head[4], head[5], head[6], head[7]])))).ok()?;
-    let mut n = [0u8; 2];
-    f.read_exact(&mut n).ok()?;
-    let (mut x_res, mut unit) = (None, 2u16);
-    for _ in 0..u16_of(n).min(256) {
-        let mut e = [0u8; 12];
-        f.read_exact(&mut e).ok()?;
-        let (tag, value) = (u16_of([e[0], e[1]]), [e[8], e[9], e[10], e[11]]);
-        match tag {
-            296 => unit = u16_of([value[0], value[1]]),
-            282 => x_res = Some(u64::from(u32_of(value))),
+    let uint = |b: &[u8]| {
+        let add = |v: u64, byte: &u8| (v << 8) | u64::from(*byte);
+        if little { b.iter().rev().fold(0, add) } else { b.iter().fold(0, add) }
+    };
+    // a BigTIFF states the size of its offsets (8) and a zero first, and counts in 8 bytes
+    if big && uint(&read(&mut f, 4)?[..2]) != 8 {
+        return None;
+    }
+    let word = if big { 8 } else { 4 };
+    let directory = uint(&read(&mut f, word)?);
+    f.seek(SeekFrom::Start(directory)).ok()?;
+    let n = uint(&read(&mut f, if big { 8 } else { 2 })?);
+    let (mut x_res, mut unit) = (None, 2);
+    for _ in 0..n.min(256) {
+        let entry = read(&mut f, 4 + 2 * word)?;
+        let value = &entry[4 + word..];
+        match uint(&entry[..2]) {
+            296 => unit = uint(&value[..2]),
+            282 => x_res = Some(value.to_vec()),
             _ => {}
         }
     }
-    // the rational is stored away from the entry: numerator and denominator
-    f.seek(SeekFrom::Start(x_res?)).ok()?;
-    let mut r = [0u8; 8];
-    f.read_exact(&mut r).ok()?;
-    let denominator = u32_of([r[4], r[5], r[6], r[7]]);
+    // numerator and denominator: in the entry of a BigTIFF, away from it otherwise
+    let mut r = x_res?;
+    if !big {
+        f.seek(SeekFrom::Start(uint(&r))).ok()?;
+        r = read(&mut f, 8)?;
+    }
+    let (numerator, denominator) = (uint(&r[..4]), uint(&r[4..]));
     if denominator == 0 {
         return None;
     }
-    let value = f64::from(u32_of([r[0], r[1], r[2], r[3]])) / f64::from(denominator);
+    let value = numerator as f64 / denominator as f64;
     let per_inch = match unit {
         2 => value,
         3 => value * 2.54,
@@ -232,7 +247,9 @@ pub(crate) fn run_capped(
     let (ow, oh) = if o.swaps_axes() { (h, w) } else { (w, h) };
     let (ow, oh) = (ow as f64, oh as f64);
     // scan pixels -> the spots' normalized coordinates: orientation, then the lens and perspective warp
-    let frame = lightcraft_pipeline::geometry::Frame::with_lens(w, h, &plan.settings, false, info.lens.as_ref());
+    // (an automatic Upright stored without its transform is solved here, as the renderer does)
+    let settings = lightcraft_pipeline::upright::resolve(img, &info, &plan.settings);
+    let frame = Frame::with_lens(w, h, &settings, false, info.lens.as_ref());
     let warp = frame.warp.as_ref().filter(|wp| wp.moves_pixels());
     let norm = |q: (f32, f32)| -> Point {
         let (x, y) = film_dust::to_oriented(o, w, h, (f64::from(q.0), f64::from(q.1)));
@@ -246,7 +263,7 @@ pub(crate) fn run_capped(
     // the marked area as a convex polygon in the spots' frame: a rectangle, or the crop's quad
     let polygon: Option<Vec<Point>> = plan.area.map(|a| match a {
         AreaSpec::Rect(a) => vec![Point::new(a[0], a[1]), Point::new(a[2], a[1]), Point::new(a[2], a[3]), Point::new(a[0], a[3])],
-        AreaSpec::Crop => Frame::with_lens(w, h, &plan.settings, true, info.lens.as_ref()).crop_quad_norm().to_vec(),
+        AreaSpec::Crop => Frame::with_lens(w, h, &settings, true, info.lens.as_ref()).crop_quad_norm().to_vec(),
     });
     // the polygon's outline as a rectangle of the scan: through the warp and the inverse orientation,
     // widened by a margin because the warp bends its edges; the findings there are checked against the
@@ -285,59 +302,57 @@ pub(crate) fn run_capped(
     let existing: Vec<(Vec<Point>, f64)> = plan.settings.spots.iter().map(|sp| (sp.points.clone(), sp.size * long)).collect();
     let duplicates = std::cell::Cell::new(0usize);
     let within = |q: &(f32, f32)| polygon.as_ref().is_none_or(|poly| in_convex(poly, norm(*q)));
-    let covered = |pts: &[(f32, f32)]| {
-        let inside = pts
-            .iter()
-            .filter(|q| {
-                let n = norm(**q);
-                existing.iter().any(|(pts, r)| pts.iter().any(|e| ((e.x - n.x) * ow).hypot((e.y - n.y) * oh) < *r))
-            })
-            .count();
-        // (a piece that only touches its neighbor's end is new)
-        inside * 10 >= pts.len() * 6
+    let covered = |q: &(f32, f32)| {
+        let n = norm(*q);
+        existing.iter().any(|(pts, r)| pts.iter().any(|e| ((e.x - n.x) * ow).hypot((e.y - n.y) * oh) < *r))
     };
-    // where the line between two points outside the area crosses it
+    // where the line between two points outside the area crosses it, when a scan point lies there
     let crossing = |a: (f32, f32), b: (f32, f32)| {
         let (from, to) = clip_line(polygon.as_ref()?, norm(a), norm(b))?;
         let t = (0.5 * (from + to)) as f32;
-        Some((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t))
+        Some((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t)).filter(within)
     };
-    // the parts of a piece that become spots, and how many an existing spot covers: the runs of its
-    // points in the area (a run of one point is a dot), and a dot where it crosses an area narrower
-    // than the gap between two points
-    let usable = |piece: film_dust::Piece| -> (Vec<film_dust::Piece>, usize) {
+    // the parts of a piece that become spots, and whether an existing spot covers any of it: the runs
+    // of its points that are in the area and not covered (a run of one point is a dot), and a dot
+    // where it crosses an area narrower than the gap between two points
+    let usable = |piece: film_dust::Piece| -> (Vec<film_dust::Piece>, bool) {
         let mut runs: Vec<Vec<(f32, f32)>> = Vec::new();
+        let (mut open, mut met) = (false, false);
         let mut last: Option<((f32, f32), bool)> = None;
         for q in piece.points {
             let inside = within(&q);
-            match (last, inside) {
-                (Some((_, true)), true) => runs.last_mut().into_iter().for_each(|run| run.push(q)),
-                (_, true) => runs.push(vec![q]),
-                (Some((p, false)), false) => runs.extend(crossing(p, q).map(|m| vec![m])),
-                _ => {}
+            let point = match last {
+                _ if inside => Some(q),
+                Some((p, false)) => crossing(p, q),
+                _ => None,
+            };
+            let hit = point.as_ref().is_some_and(covered);
+            met |= hit;
+            let free = point.filter(|_| !hit);
+            match (free, runs.last_mut()) {
+                (Some(p), Some(run)) if inside && open => run.push(p),
+                (Some(p), _) => runs.push(vec![p]),
+                (None, _) => {}
             }
+            open = inside && free.is_some();
             last = Some((q, inside));
         }
-        let all = runs.len();
-        let kept: Vec<_> =
-            runs.into_iter().filter(|r| !covered(r)).map(|points| film_dust::Piece { points, radius: piece.radius, offset: None }).collect();
-        let dropped = all - kept.len();
-        (kept, dropped)
+        (runs.into_iter().map(|points| film_dust::Piece { points, radius: piece.radius, offset: None }).collect(), met)
     };
     let (min_r, max_r) = ((SPOT_SIZE.0 * long) as f32, (SPOT_SIZE.1 * long) as f32);
     // made on the findings before the detector caps them, so the cap counts only what becomes a spot
     // (the search region is wider than the area, and the warp bends it): a finding stays while any
     // part of it is still to heal
     let accept = |f: &film_dust::Finding| {
-        let mut dropped = 0;
+        let mut met = false;
         for piece in film_dust::footprint(f, min_r, max_r) {
             let (kept, covered) = usable(piece);
             if !kept.is_empty() {
                 return true;
             }
-            dropped += covered;
+            met |= covered;
         }
-        duplicates.set(duplicates.get() + usize::from(dropped > 0));
+        duplicates.set(duplicates.get() + usize::from(met));
         false
     };
     let found = film_dust::detect_where(img, &options, cancel, progress, &accept);
@@ -346,23 +361,27 @@ pub(crate) fn run_capped(
     }
     let refine = |piece: film_dust::Piece| {
         let (kept, covered) = usable(piece);
-        duplicates.set(duplicates.get() + covered);
+        duplicates.set(duplicates.get() + usize::from(covered && kept.is_empty()));
         kept
     };
-    let (pieces, capped) = film_dust::pieces(img, &found.findings, &found.avoid, min_r, max_r, max_spots, &refine);
+    let (pieces, capped, unsourced) = film_dust::pieces(img, &found.findings, &found.avoid, min_r, max_r, max_spots, &refine);
     let spots = pieces
         .iter()
-        .map(|piece| {
+        .filter_map(|piece| {
+            let (q, d) = (*piece.points.first()?, piece.offset?);
+            let (a, b) = (norm(q), norm((q.0 + d.0, q.1 + d.1)));
             let points: Vec<Point> = piece.points.iter().map(|q| norm(*q)).collect();
-            let source = piece.offset.map(|d| {
-                let q = piece.points[0];
-                let (a, b) = (norm(q), norm((q.0 + d.0, q.1 + d.1)));
-                Point::new(b.x - a.x, b.y - a.y)
-            });
-            Planned { points, size: f64::from(piece.radius) / long, source }
+            Some(Planned { points, size: f64::from(piece.radius) / long, source: Point::new(b.x - a.x, b.y - a.y) })
         })
         .collect();
-    Ok(Detected { spots, findings: found.findings.len(), skipped: found.skipped, capped: capped + found.capped, duplicates: duplicates.get() })
+    Ok(Detected {
+        spots,
+        findings: found.findings.len(),
+        skipped: found.skipped,
+        capped: capped + found.capped,
+        duplicates: duplicates.get(),
+        unsourced,
+    })
 }
 
 /// The report of a run, and the spots it adds when `plan.add`: one undo step.
@@ -383,6 +402,7 @@ pub fn apply(s: &mut Session, plan: &Plan, d: Detected) -> Result<Value> {
     let skipped = json!({
         "weak": d.skipped.weak, "shape": d.skipped.shape, "edge": d.skipped.edge, "colored": d.skipped.colored,
         "glow": d.skipped.glow, "soft": d.skipped.soft, "line": d.skipped.line, "parallel": d.skipped.parallel, "duplicate": d.duplicates,
+        "noSource": d.unsourced,
     });
     if !plan.add || d.spots.is_empty() {
         return Ok(json!({"spots": out, "added": 0, "skipped": skipped, "capped": d.capped}));
@@ -394,18 +414,14 @@ pub fn apply(s: &mut Session, plan: &Plan, d: Detected) -> Result<Value> {
     }
     let mut dd = (*s.develop_of(plan.id).ok_or_else(|| bad(c, "no photo"))?).clone();
     for sp in &d.spots {
-        let mut spot = Spot {
+        dd.spots.push(Spot {
             mode: SpotMode::Heal,
             points: sp.points.clone(),
             size: sp.size.clamp(SPOT_SIZE.0, SPOT_SIZE.1),
             feather: FEATHER,
             opacity: 100.0,
-            source_offset: sp.source,
-        };
-        if spot.source_offset.is_none() {
-            spot.source_offset = super::masks::pick_source(s, plan.id, &dd, &spot, None);
-        }
-        dd.spots.push(spot);
+            source_offset: Some(sp.source),
+        });
     }
     s.set_develop(plan.id, dd, "Find Film Defects")?;
     Ok(json!({"spots": out, "added": d.spots.len(), "skipped": skipped, "capped": d.capped}))
@@ -417,7 +433,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Find Film Defects",
         [],
         None,
-        "{sensitivity?: 0..100 (35; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there) or \"crop\" (the photo's crop, with its straighten angle; the whole scan when there is no crop)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots; findings inside an existing spot are left out, and a stroke that leaves the area is cut at its edge; refused while the photo is being adjusted in an interaction) → {spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate}, capped}",
+        "{sensitivity?: 0..100 (35; 75 with an area), add?: bool (true), pxPerMm?: pixels per millimeter of film (the TIFF's resolution tag, else the long edge over 36 mm), area?: {x0, y0, x1, y1} (normalized, as spots; search only there) or \"crop\" (the photo's crop, with its straighten angle; the whole scan when there is no crop)} — find dust, hairs and scratches on a film scan (marks that are dark in every channel, read at the scan's full size before the negative is converted) and add a heal spot on each, a dot for a speck and a stroke for a hair or scratch (one undo step, at most 400 spots; findings inside an existing spot are left out, and a stroke that leaves the area is cut at its edge; refused while the photo is being adjusted in an interaction) → {spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow, soft, line, parallel, duplicate, noSource}, capped}",
         has_active,
         |s, p| {
             let c = "spot.findFilmDefects";

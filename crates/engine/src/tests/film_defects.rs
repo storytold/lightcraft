@@ -220,6 +220,22 @@ fn a_tiffs_resolution_tag_sets_the_scale() {
     assert_eq!(read(tiff(true, 2, 72, 1)), None, "a screen resolution is not a scan's");
     assert_eq!(read(tiff(true, 2, 6400, 0)), None, "a zero denominator states nothing, as a missing tag");
     assert_eq!(read(b"not a tiff at all".to_vec()), None);
+    // a BigTIFF: 8-byte counts and offsets, and the rational in the entry itself
+    let big_tiff = |little: bool| {
+        let put = |b: &mut Vec<u8>, v: u64, n: usize| {
+            let bytes = v.to_le_bytes();
+            if little { b.extend(&bytes[..n]) } else { b.extend(bytes[..n].iter().rev()) }
+        };
+        let mut b = if little { vec![0x49, 0x49] } else { vec![0x4d, 0x4d] };
+        for (v, n) in [(43, 2), (8, 2), (0, 2), (16, 8), (2, 8)] {
+            put(&mut b, v, n);
+        }
+        for (v, n) in [(282, 2), (5, 2), (1, 8), (6400, 4), (1, 4), (296, 2), (3, 2), (1, 8), (2, 2), (0, 6)] {
+            put(&mut b, v, n);
+        }
+        b
+    };
+    assert_eq!((read(big_tiff(true)), read(big_tiff(false))), (Some(inch), Some(inch)), "BigTIFF");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -271,6 +287,48 @@ fn the_spot_limit_counts_what_is_added_not_what_is_found() {
     s.set_develop(id, d, "spot").unwrap();
     let found = super::super::cmd::film_defects::run_capped(&plan(&mut s), &cancel, &|_, _| {}, 4).unwrap();
     assert_eq!((found.spots.len(), found.capped, found.duplicates), (4, 0, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An automatic Upright stored without its transform moves the spots as the renderer moves the picture.
+#[test]
+fn a_spot_follows_an_upright_that_is_not_solved_yet() {
+    use crate::media::{DecodedSource, SourceRef};
+    use lightcraft_develop::Upright;
+    let (mut s, _id, dir) = session("upright");
+    // wide bands tilted by 3 degrees, and a speck far from the center in the middle of one
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let (sx, sy) = (520.0f32, 122.7f32);
+    let mut img = lightcraft_raster::Rgb32f::new(W, H);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let noise = (state >> 40) as f32 / (1u64 << 24) as f32 - 0.5;
+        let (x, y) = ((i % W) as f32 + 0.5, (i / W) as f32 + 0.5);
+        let band = ((y + x * 3f32.to_radians().tan()) / 100.0).floor() as i32 % 2;
+        let dark = (5.0 - (x - sx).hypot(y - sy)).clamp(0.0, 1.0);
+        let v = (if band == 0 { 0.3 } else { 0.42 }) * (0.08 * noise - dark).exp();
+        *px = [v, 0.8 * v, 0.6 * v];
+    }
+    let mut plan = super::super::cmd::film_defects::plan(&mut s, &json!({"pxPerMm": 250, "sensitivity": 60}), "spot.findFilmDefects").unwrap();
+    let mut settings = (*plan.settings).clone();
+    let mut speck = |settings: &lightcraft_develop::DevelopSettings| {
+        plan.settings = std::sync::Arc::new(settings.clone());
+        plan.source = SourceRef::Loaded(Box::new(DecodedSource::new(std::sync::Arc::new(img.clone()), None)));
+        let found = super::super::cmd::film_defects::run(&plan, &std::sync::atomic::AtomicBool::new(false), &|_, _| {}).unwrap();
+        let near = |p: &lightcraft_geom::Point| (p.x - f64::from(sx) / W as f64).hypot(p.y - f64::from(sy) / H as f64);
+        let dots = found.spots.iter().filter(|sp| sp.points.len() == 1).map(|sp| sp.points[0]);
+        dots.min_by(|a, b| near(a).total_cmp(&near(b))).filter(|p| near(p) < 0.08).expect("the speck")
+    };
+    let off = speck(&settings);
+    settings.geometry.upright = Upright::Level;
+    settings.geometry.upright_transform = None;
+    let unsolved = speck(&settings);
+    let solved = lightcraft_pipeline::upright::resolve(&img, &lightcraft_pipeline::SourceInfo::default(), &settings).into_owned();
+    let stored = speck(&solved);
+    assert!((stored.x - off.x).hypot(stored.y - off.y) > 0.01, "the bands are leveled: {off:?} {stored:?}");
+    assert!((unsolved.x - stored.x).hypot(unsolved.y - stored.y) < 1e-6, "{unsolved:?} {stored:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -350,28 +408,39 @@ fn a_stroke_is_clipped_to_the_area() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A scratch healed for most of its length is found again, and only the rest of it gets spots.
+/// A scratch healed for part of its length is found again, and the rest of it gets spots from the edge
+/// of the healed part on, wherever that edge lies in the strokes it is cut into.
 #[test]
 fn the_uncovered_end_of_a_healed_scratch_is_found() {
-    let (mut s, id, dir) = session_with("part", scan_of(&[], true));
-    let along = |t: f32| (SCRATCH[0].0 + (SCRATCH[1].0 - SCRATCH[0].0) * t, SCRATCH[0].1 + (SCRATCH[1].1 - SCRATCH[0].1) * t);
-    let mut d = (*s.develop_of(id).unwrap()).clone();
-    let mut healed = spot_at(0.0, 0.0);
-    healed.points = (0..=75).map(|k| along(k as f32 / 100.0)).flat_map(|(x, y)| spot_at(x, y).points).collect();
-    d.spots.push(healed);
-    s.set_develop(id, d, "spot").unwrap();
-    s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap();
-    let points: Vec<_> = s.develop_of(id).unwrap().spots[1..].iter().flat_map(|sp| sp.points.clone()).collect();
-    let x_at = |t: f32| f64::from(along(t).0) / W as f64;
-    assert!(points.iter().any(|p| p.x > x_at(0.9)), "the end is healed: {points:?}");
-    assert!(points.iter().all(|p| p.x > x_at(0.5)), "the healed part is left alone: {points:?}");
-    let _ = std::fs::remove_dir_all(&dir);
+    let at = |t: f32| (SCRATCH[0].0 + (SCRATCH[1].0 - SCRATCH[0].0) * t, SCRATCH[0].1 + (SCRATCH[1].1 - SCRATCH[0].1) * t);
+    let length = f64::from((SCRATCH[1].0 - SCRATCH[0].0).hypot(SCRATCH[1].1 - SCRATCH[0].1));
+    let png = scan_of(&[], true);
+    for end in [60, 65, 70, 75, 80, 85] {
+        let (mut s, id, dir) = session_with("part", png.clone());
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        let mut healed = spot_at(0.0, 0.0);
+        healed.points = (0..=end).map(|k| at(k as f32 / 100.0)).flat_map(|(x, y)| spot_at(x, y).points).collect();
+        // where the healed part ends, along the scratch
+        let edge = f64::from(end) / 100.0 + healed.size * W as f64 / length;
+        d.spots.push(healed);
+        s.set_develop(id, d, "spot").unwrap();
+        s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap();
+        let d = s.develop_of(id).unwrap();
+        let along = |p: &lightcraft_geom::Point| (p.x * W as f64 - f64::from(SCRATCH[0].0)) / f64::from(SCRATCH[1].0 - SCRATCH[0].0);
+        let added: Vec<f64> = d.spots[1..].iter().flat_map(|sp| sp.points.iter().map(along)).collect();
+        let (first, last) = added.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), t| (lo.min(*t), hi.max(*t)));
+        assert!((first - edge).abs() < 0.03 && last > 0.95, "healed up to {edge}: the new spots cover {first} to {last}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A scratch that crosses an area narrower than the gap between two of its points is healed there.
 #[test]
 fn a_stroke_across_a_very_narrow_area_leaves_a_dot_in_it() {
     let (mut s, id, dir) = session_with("strip", scan_of(&[], true));
+    // an area between two neighboring scan coordinates holds no point a dot could have (searched first, while no spot covers the place)
+    let between = json!({"pxPerMm": 250, "add": false, "area": {"x0": 0.500000015625, "y0": 0.0, "x1": 0.500000021875, "y1": 1.0}});
+    assert_eq!(s.execute("spot.findFilmDefects", &between).unwrap()["spots"].as_array().unwrap().len(), 0);
     let (x0, x1) = (0.5001, 0.50013);
     s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "area": {"x0": x0, "y0": 0.0, "x1": x1, "y1": 1.0}})).unwrap();
     let points: Vec<_> = s.develop_of(id).unwrap().spots.iter().flat_map(|sp| sp.points.clone()).collect();

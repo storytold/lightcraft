@@ -17,7 +17,7 @@ while the image is dye density with its own color. Its edges are sharp and it si
    follows the grain. Only ridge centers count (the gradient is small there and the strength is a local
    maximum across the ridge), so the dark side of an edge is not a candidate.
 2. Ridge pixels are joined by hysteresis. A candidate is a speck (compact), a fiber (thin, curved,
-   up to 30 % of the long edge, no corners, not a closed loop) or a scratch (thin, straight, long).
+   at most 8 mm long, no corners, not a closed loop) or a scratch (thin, straight, long).
 3. A candidate is dropped when its flanks are not equally brighter after removing a steady gradient
    (edges), when its channels do not all darken (colored structure), when its edge is wider than a
    defect's (the 20 to 80 % rise of its cross profile; a speck on a smooth surround may have a soft
@@ -31,9 +31,10 @@ while the image is dye density with its own color. Its edges are sharp and it si
 
 Sensitivity is 0 to 100 (default 35, 75 for an area). It sets the seed strength (10.5 to 5.5 grain
 units), the least depth (0.12 to 0.04 in the natural log of the transmittance ratio) and the widest edge
-(4 to 8 px of 20 to 80 % rise). Higher finds fainter defects and never fewer. The values were fitted on
-six frames of one 6400 dpi roll of color negatives (pixels of 4 µm) and checked on five others. The
-edge width limit and the scales are in millimeters of film (see Resolution).
+(4 to 8 px of 20 to 80 % rise). Higher lets fainter marks through. It can also join two marks into one
+candidate, which is then judged as a whole. The values were fitted on six frames of one 6400 dpi roll of
+color negatives (pixels of 4 µm) and checked on five others. The edge width limit and the scales are in
+millimeters of film (see Resolution).
 
 ## Resolution
 
@@ -65,9 +66,10 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
   the detector caps its findings, so they do not use up the cap, and a second run adds only what the
   cap left out of the first. A stroke longer than 16 radii is cut into several spots.
 - Each spot has its source chosen on the scan, beside the defect and clear of every other finding,
-  including the ones that get no spot (outside the area, covered, or left out by the cap).
+  including the ones that get no spot (outside the area, covered, or left out by the cap). A defect with
+  no clear place near it gets no spot and is counted in `noSource`.
 - Result: `{spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow,
-  soft, line, parallel, duplicate}, capped}`.
+  soft, line, parallel, duplicate, noSource}, capped}`.
 
 ## Limits
 
