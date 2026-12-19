@@ -1173,10 +1173,18 @@ impl Session {
         let mut reads_only = Vec::new();
         // photos whose file was replaced: the faces made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut requeue_faces = false;
         // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
         let mut detector_regions_changed = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
+            // A rename keeps the content hash but invalidates a queued decoder's path.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::RemovePhoto { id } = op
+            {
+                requeue_faces |= self.faces.in_flight.contains(id);
+            }
             match op {
                 Op::SetContent { id, content_hash, .. } => {
                     invalidated.push((*id, true));
@@ -1249,6 +1257,10 @@ impl Session {
         if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
             return applied.map_err(Into::into);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if requeue_faces {
+            self.faces.requeue_reserve();
+        }
         for id in detector_regions_changed {
             *self.detector_region_edits.entry(id).or_default() += 1;
         }
@@ -1287,6 +1299,18 @@ impl Session {
             e.folder = Some(folder);
         }
         result
+    }
+
+    /// The last face result is waiting for the UI. Collect it even before the next progress tick.
+    pub fn face_scan_drained(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.faces.queue.is_empty() && !self.faces.in_flight.is_empty() && self.faces.worker.as_ref().is_some_and(faces_worker::Worker::drained)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     /// Changes when face embeddings or their display boxes are inserted, replaced, or cleared.

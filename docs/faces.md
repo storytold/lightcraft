@@ -272,9 +272,10 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   again. These boxes are LightCraft's own bookkeeping: not an undo step, never written to a sidecar.
 - Photos you have named faces in go first, then the rest. Raw files are read through the camera's embedded preview (much
   faster than decoding the raw); everything else is rendered at 2048 pixels.
-- **How hard it works follows what you are doing.** The app tells the engine on every call to `faces.pump`, which is made
-  about 20 times a second while there is work and a few times a minute otherwise (the window is not redrawn for it at any
-  other time). Dragging, typing or scrolling: nothing new is started. The pointer moving, or the window minimized:
+- **How hard it works follows what you are doing.** While there is work, an idle window updates progress about four
+  times a second. If it is already drawing frames, the app calls `faces.pump` up to 20 times a second. A change of pace
+  or the last worker finishing can bring the next update forward. Dragging, typing or scrolling starts no new work.
+  When the pointer moves or the window is minimized, the scan runs at
   **light**, one photo at a time on two threads. Idle for three seconds, or the window still on screen but with another
   app in front (you are working elsewhere): **normal**, half of the processor's threads. Idle and looking at the progress
   (Settings ▸ Faces, or the People view): **full**, four fifths. Photos already running are never interrupted, and a
@@ -289,8 +290,10 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   1.5 GiB, unless `LIGHTCRAFT_MEMORY_MB` says otherwise; a container's or cgroup's memory limit counts as the RAM when
   smaller) is given to them: about four photos at once on a default setup,
   whatever the core count. Eight at once was not much faster and needed about twice the memory (a 2.0 GB peak against
-  1.1 GB). `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. A couple more photos wait behind
-  the running ones, so a worker that finishes has its next photo at once.
+  1.1 GB). `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. The app queues enough work to
+  keep workers busy between updates. With its 250 ms refill interval, the limit for running and waiting photos together
+  is five times the worker count plus ten. At light pace that means one running photo and up to 14 waiting. Other callers
+  can set `refillMs` on `faces.pump`. The default is 50 ms and the engine limits the interval to 50–250 ms.
 - **Earlier scan speed (a different runner).** A mixed raw and JPEG library of 184 photos (the raws read through their embedded previews, 73 photos searched
   for faces) took about 29 seconds on that machine at full pace: roughly 6 photos a second, so the first scan of 10,000 photos
   is a matter of half an hour; after that only new photos are looked at. Settings ▸ Faces shows how many are left, with a progress bar, and the activity stack shows "Finding faces" meanwhile. After you accept a model's terms
