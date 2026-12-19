@@ -183,6 +183,430 @@ fn the_disk_cache_default_grows_with_the_library() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A source wider than the loupe and its next build step.
+fn import_wide(s: &mut Session, root: &Path, seed: u8) -> PhotoId {
+    let name = format!("wide-{seed}.png");
+    let path = root.join("shoot").join(&name);
+    let wide = lightcraft_raster::Rgba8::from_fn(4400, 128, |x, y| [(x % 251) as u8, y as u8, seed, 255]);
+    let png = crate::export::ExportOptions { format: crate::export::ExportFormat::Png, ..Default::default() };
+    std::fs::write(&path, crate::export::encode_image(&wide, &png).unwrap()).unwrap();
+    s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    s.catalog.photos().find(|p| p.file_name == name).unwrap().id
+}
+
+fn large_library(tag: &str) -> (Session, PathBuf, PhotoId) {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let (mut s, root, _) = library(tag, 1);
+    let wide = import_wide(&mut s, &root, 120);
+    for i in 3..=1600 {
+        let photo = Photo::new(PhotoId(i), Source::Demo { scene: 0 }, &format!("{i}.jpg"), "JPEG", 6000, 4000, "");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    s.close_library().unwrap();
+    drop(s);
+    (reopen(&root), root, wide)
+}
+
+#[test]
+fn an_automatic_build_keeps_an_existing_view_that_already_fits_the_loupe() {
+    let (mut s, root, ids) = library("prep-between-steps", 3);
+    let id = import_wide(&mut s, &root, 120);
+    let build = |s: &mut Session, edge: Option<usize>| {
+        let options = json!({"ids": [id.0], "edge": edge, "wait": true});
+        s.execute("library.buildPreviews", &options).unwrap()
+    };
+    assert_eq!(build(&mut s, Some(3008))["failed"], 0);
+    s.note_loupe_edge(3000);
+    let before = s.media.rendered.disk().unwrap().writes.load(Ordering::Relaxed);
+    assert_eq!(build(&mut s, None)["skipped"], 1, "the menu should accept an existing loupe preview");
+    assert_eq!(s.media.rendered.disk().unwrap().writes.load(Ordering::Relaxed), before);
+    let b = prepare_view(&mut s, &ids);
+    assert!(b.skipped.load(Ordering::Relaxed) > 0, "preparation also keeps the existing view");
+    assert!(s.prep.prepared[0].edge >= s.loupe_edge);
+    drop(s);
+    let mut s = reopen(&root);
+    s.note_loupe_edge(3060);
+    assert!(s.prep.prepared[0].edge < s.loupe_edge, "only the smaller view is ready");
+    let b = prepare_view(&mut s, &ids);
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    assert!(b.skipped.load(Ordering::Relaxed) < b.total, "the photo now actually needs a larger preview");
+    assert_eq!(s.loupe_job(id, s.loupe_edge, s.loupe_edge, true).unwrap().run().quick, Some(QuickSource::Cached));
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_unwritable_size_hint_is_kept_until_preferences_can_be_saved() {
+    let (mut s, root, id) = large_library("diskroom-prefs");
+    let small = s.cache_bytes();
+    let prefs = root.join("lib/prefs.json");
+    let _ = std::fs::remove_file(&prefs);
+    std::fs::create_dir_all(prefs.join("blocked")).unwrap();
+    let built = s.execute("library.buildPreviews", &json!({"edge": 3840, "ids": [id.0], "wait": true})).unwrap();
+    assert_eq!(built["failed"], 0);
+    s.finish_preview_budget();
+    assert!(s.cache_bytes() > small, "keep room even though the hint could not be saved");
+    assert_eq!(s.unsaved(), None);
+    std::fs::remove_dir_all(&prefs).unwrap();
+    s.save_prefs().unwrap();
+    drop(s);
+    let s = reopen(&root);
+    assert!(s.cache_bytes() > small, "the next successful save included the size");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clearing_previews_with_unwritable_preferences_does_not_hold_a_library_open() {
+    let (mut s, root, id) = large_library("diskroom-clear");
+    let small = s.cache_bytes();
+    let built = s.execute("library.buildPreviews", &json!({"edge": 3840, "ids": [id.0], "wait": true})).unwrap();
+    assert_eq!(built["failed"], 0);
+    s.finish_preview_budget();
+    assert!(s.media.rendered.disk().unwrap().size() > 0);
+    let prefs = root.join("lib/prefs.json");
+    std::fs::remove_file(&prefs).unwrap();
+    std::fs::create_dir_all(prefs.join("blocked")).unwrap();
+    s.execute("library.clearPreviews", &json!({})).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().size(), 0);
+    assert_eq!(s.cache_bytes(), small);
+    assert_eq!(s.unsaved(), None, "the discarded cache is not an unsaved user edit");
+    s.open_library(root.join("other"), false).unwrap();
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_partial_build_keeps_room_for_only_the_previews_it_made() {
+    let (mut s, root, id) = large_library("diskroom-partial");
+    let small = s.cache_bytes();
+    let little = s.catalog.photos().find(|p| p.file_name == "p00.png").unwrap().id;
+    std::fs::remove_file(root.join("shoot/p00.png")).unwrap();
+    let r = s.execute("library.buildPreviews", &json!({"edge": 8192, "ids": [id.0, little.0], "wait": true, "force": true})).unwrap();
+    assert_eq!(r["failed"], 1);
+    assert_eq!(r["done"], 2);
+    drop(s);
+    let mut s = reopen(&root);
+    let retained = s.cache_bytes();
+    assert!(retained > small, "the successful photo still needs room");
+    assert!(retained < 2 * small, "one large photo must not multiply the allowance for every photo");
+    s.note_loupe_edge(3840);
+    let large = s.cache_bytes();
+    assert!(large > retained);
+    s.note_loupe_edge(1440);
+    assert_eq!(s.cache_bytes(), large, "the previews left by browsing still need room");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn separate_builds_make_room_for_both_selections_without_double_counting_rewrites() {
+    let (mut s, root, a) = large_library("diskroom-selections");
+    let b = import_wide(&mut s, &root, 121);
+    let build = |s: &mut Session, id: PhotoId| {
+        let r = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [id.0], "wait": true, "force": true})).unwrap();
+        assert_eq!(r["failed"], 0);
+        s.cache_bytes()
+    };
+    let one = build(&mut s, a);
+    assert_eq!(build(&mut s, a), one);
+    let both = build(&mut s, b);
+    assert!(both > one);
+    drop(s);
+    let mut s = reopen(&root);
+    assert_eq!(build(&mut s, a), both);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_oversized_request_for_a_small_photo_does_not_grow_the_library_budget() {
+    let (mut s, root, _) = large_library("diskroom-native");
+    let small = s.cache_bytes();
+    let id = s.catalog.photos().find(|p| p.file_name == "p00.png").unwrap().id;
+    let build = json!({"edge": 8192, "ids": [id.0], "wait": true});
+    s.execute("library.buildPreviews", &build).unwrap();
+    let r = s.execute("library.buildPreviews", &build).unwrap();
+    assert_eq!(r["skipped"], 1);
+    assert_eq!(s.cache_bytes(), small, "the original is smaller than the standard preview");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// #5905: the first grid thumbnail written on reopening must not trim a 4K build to the small-screen budget.
+#[test]
+fn the_automatic_cache_keeps_room_for_prepared_views_before_the_loupe_opens() {
+    let (mut s, root, _) = large_library("diskroom-large");
+    let small = s.cache_bytes();
+    s.note_loupe_edge(3840);
+    let large = s.cache_bytes();
+    assert!(large > 2 * small, "room for the larger JPEGs as well as thumbnails");
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "ordinary browsing without a build");
+    s.set_cache_mb(512).unwrap();
+    s.note_loupe_edge(0);
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), 512 << 20, "a resized loupe respects the manual limit");
+    s.set_cache_mb(0).unwrap();
+    s.prep.remember(crate::prep::Prepared { view: 1, edge: 3840 });
+    assert_eq!(s.cache_bytes(), large, "the saved size protects the previews at startup");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A menu or CLI build has no background-prepared view, and its status can be replaced at any time.
+#[test]
+fn an_explicit_build_keeps_its_cache_space_after_a_no_op_and_restart() {
+    let (mut s, root, id) = large_library("diskroom-explicit");
+    let small = s.cache_bytes();
+    let build = json!({"edge": 3840, "ids": [id.0], "wait": true});
+    let r = s.execute("library.buildPreviews", &build).unwrap();
+    assert_eq!(r["failed"], 0, "{r}");
+    let large = s.media.rendered.disk().unwrap().budget();
+    assert!(large > small, "an explicit build size before opening the loupe");
+    s.execute("library.buildPreviews", &json!({"ids": [], "edge": 8192, "wait": true})).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "an empty build should leave the files alone");
+    drop(s);
+    let mut s = reopen(&root);
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "room before the first new thumbnail");
+    s.set_cache_mb(512).unwrap();
+    assert_eq!(s.cache_bytes(), 512 << 20, "an explicit limit still wins");
+    s.set_cache_mb(0).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large);
+    s.execute("library.clearPreviews", &json!({})).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), small, "the discarded previews no longer need space");
+    drop(s);
+    let s = reopen(&root);
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), small);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn automatic_space_follows_the_large_views_left_after_pruning() {
+    let (mut s, root, a) = large_library("diskroom-pruned");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    let build = |s: &mut Session, id: PhotoId| {
+        let r = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [id.0], "wait": true})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        s.cache_bytes()
+    };
+    let one = build(&mut s, a);
+    let both = build(&mut s, b);
+    assert!(both > one && one > small);
+    s.set_cache_mb(1).unwrap();
+    drop(s);
+    let mut s = reopen(&root);
+    let a_key = s.view_key(s.catalog.photo(a).unwrap(), true);
+    let b_key = s.view_key(s.catalog.photo(b).unwrap(), true);
+    let disk = s.media.rendered.disk().unwrap();
+    // Keep only the recently used view. The amount of space depends on the encoded image.
+    assert!(disk.get(b_key).is_some());
+    let hex = b_key.to_string();
+    let bytes = std::fs::metadata(disk.dir().join(&hex[..2]).join(format!("{hex}.lcthumb"))).unwrap().len();
+    disk.set_budget(bytes + bytes / 2);
+    disk.prune();
+    assert!(disk.dims(a_key).is_none());
+    assert!(disk.dims(b_key).is_some());
+    s.set_cache_mb(0).unwrap();
+    assert_eq!(s.cache_bytes(), one, "only the surviving preview still needs space");
+    drop(s);
+    let mut s = reopen(&root);
+    assert_eq!(s.cache_bytes(), one);
+    assert_eq!(build(&mut s, a), both, "the rebuilt view needs space again");
+    for clean_close in [true, false] {
+        if !clean_close {
+            assert_eq!(build(&mut s, b), one);
+        }
+        s.set_cache_mb(1).unwrap();
+        let disk = s.media.rendered.disk().unwrap();
+        disk.set_budget(1);
+        disk.prune();
+        assert_eq!(disk.size(), 0);
+        if clean_close {
+            s.close_library().unwrap();
+        }
+        drop(s);
+        s = reopen(&root);
+        s.set_cache_mb(0).unwrap();
+        assert_eq!(s.cache_bytes(), small, "an empty cache must not restore the old allowance (clean close: {clean_close})");
+    }
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn returning_to_automatic_counts_a_view_restored_after_a_manual_limit_pruned_it() {
+    let (mut s, root, a) = large_library("diskroom-deferred");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    let result = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a.0, b.0], "wait": true})).unwrap();
+    assert_eq!(result["failed"], 0, "{result}");
+    let both = s.cache_bytes();
+    s.set_cache_mb(64).unwrap();
+    let manual = s.cache_bytes();
+    let key = s.view_key(s.catalog.photo(b).unwrap(), true);
+    let disk = s.media.rendered.disk().unwrap();
+    let image = disk.get(key).unwrap();
+    disk.set_budget(1);
+    disk.prune();
+    assert_eq!(disk.size(), 0);
+    disk.set_budget(manual);
+
+    // One build ends while both large views are gone. A later loupe write restores just b.
+    let result = s.execute("library.buildPreviews", &json!({"edge": 512, "ids": [a.0], "force": true, "wait": true})).unwrap();
+    assert_eq!(result["failed"], 0, "{result}");
+    assert_eq!(s.cache_bytes(), manual);
+    assert!(s.media.rendered.disk().unwrap().put(key, &image));
+    s.set_cache_mb(0).unwrap();
+    let room = s.cache_bytes();
+    assert!(small < room && room < both, "the manual build must not discard the restored view's allowance");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_interrupted_return_to_automatic_recovers_the_views_left_by_the_last_writer() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, a) = large_library("diskroom-interrupted");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    let result = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a.0, b.0], "wait": true})).unwrap();
+    assert_eq!(result["failed"], 0, "{result}");
+    let both = s.cache_bytes();
+    s.set_cache_mb(1).unwrap();
+    let disk = s.media.rendered.disk().unwrap();
+    disk.set_budget(1);
+    disk.prune();
+    assert_eq!(disk.size(), 0);
+
+    let gate = PreviewGate::new();
+    let release = ReleaseOnDrop(gate.clone());
+    test_gate::install(gate.clone());
+    s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a.0], "force": true})).unwrap();
+    assert!(gate.wait_entered(1));
+    s.set_cache_mb(0).unwrap();
+    drop(release);
+    let build = s.preview_build.as_ref().unwrap();
+    assert!(wait_finished(build));
+    assert_eq!(build.failed.load(Ordering::Relaxed), 0);
+    drop(s); // no tick or clean close to save the finished build
+
+    let s = reopen(&root);
+    let room = s.media.rendered.disk().unwrap().budget();
+    assert!(small < room && room < both, "only the rebuilt view needs space after reopening");
+    assert_eq!(s.cache_bytes(), room);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_all_hit_build_recovers_the_allowance_for_previews_without_a_saved_hint() {
+    let (mut s, root, id) = large_library("diskroom-hits");
+    let small = s.cache_bytes();
+    // Populate the old cache without a build or a prepared-view marker.
+    let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(4096));
+    assert!(crate::cmd::previews::run_photo(jobs));
+    drop(s);
+    let mut s = reopen(&root);
+    assert_eq!(s.cache_bytes(), small);
+    let r = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [id], "wait": true})).unwrap();
+    assert_eq!(r["skipped"], 1);
+    assert!(s.media.rendered.disk().unwrap().budget() > small);
+    drop(s);
+    let s = reopen(&root);
+    assert!(s.cache_bytes() > small);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn disjoint_cache_hits_add_space_only_for_new_photos_even_across_restarts() {
+    let (mut s, root, a) = large_library("diskroom-overlap");
+    let b = import_wide(&mut s, &root, 121);
+    let c = import_wide(&mut s, &root, 122);
+    for id in [a, b, c] {
+        let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(4096));
+        assert!(crate::cmd::previews::run_photo(jobs));
+    }
+    drop(s);
+    let hit = |s: &mut Session, ids: &[PhotoId]| {
+        let r = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": ids, "wait": true})).unwrap();
+        assert_eq!(r["skipped"], ids.len());
+        s.cache_bytes()
+    };
+    let mut s = reopen(&root);
+    let one = hit(&mut s, &[a]);
+    let two = hit(&mut s, &[b]);
+    assert!(two > one);
+    assert_eq!(hit(&mut s, &[a, b]), two);
+    drop(s);
+    let mut s = reopen(&root);
+    let three = hit(&mut s, &[c, b]);
+    assert!(three > two);
+    assert_eq!(hit(&mut s, &[b, a, c]), three);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn switching_libraries_during_a_build_keeps_only_the_finished_views() {
+    let (mut s, root, a) = large_library("diskroom-switch");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    // The second photo is held by another render until after the switch.
+    let jobs = crate::cmd::previews::jobs_for(&mut s, b, Some(4096));
+    let held = crate::cmd::previews::hold_building(b.0, &jobs).unwrap();
+    s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a, b]})).unwrap();
+    let build = s.preview_build.clone().unwrap();
+    for _ in 0..1500 {
+        if build.done.load(Ordering::Relaxed) > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(build.done.load(Ordering::Relaxed), 1);
+    assert_eq!(build.failed.load(Ordering::Relaxed), 0);
+    let reserved = s.cache_bytes();
+    let damaged = root.join("damaged");
+    std::fs::create_dir(&damaged).unwrap();
+    std::fs::write(damaged.join("catalog.snap"), b"{").unwrap();
+    assert!(s.switch_library(&damaged).is_err());
+    assert!(!build.cancel.load(Ordering::Relaxed), "a failed switch leaves the build running");
+    assert_eq!(s.cache_bytes(), reserved);
+    s.open_library(root.join("other"), false).unwrap();
+    assert_eq!(s.cache_bytes(), crate::media::DISK_CACHE_BYTES);
+    drop(held);
+    assert!(wait_finished(&build));
+    s.open_library(root.join("lib"), false).unwrap();
+    let kept = s.media.rendered.disk().unwrap().budget();
+    assert!(kept > small, "the first preview still needs space");
+    assert!(kept < reserved, "the second preview was never written");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_finished_async_preview_build_keeps_space_only_in_its_library() {
+    let (mut s, root, id) = large_library("diskroom-async");
+    let small = s.cache_bytes();
+    s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [id.0]})).unwrap();
+    let b = s.preview_build.clone().unwrap();
+    assert!(wait_finished(&b));
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    let large = s.cache_bytes();
+    assert!(large > small);
+    s.open_library(root.join("other"), false).unwrap();
+    assert_eq!(s.cache_bytes(), crate::media::DISK_CACHE_BYTES, "another library has its own budget");
+    s.open_library(root.join("lib"), false).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large);
+    std::fs::remove_file(root.join("shoot/wide-120.png")).unwrap();
+    let r = s.execute("library.buildPreviews", &json!({"edge": 8192, "ids": [id.0], "force": true, "wait": true})).unwrap();
+    assert_eq!(r["failed"], 1, "{r}");
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "a failed rebuild releases its extra reservation");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Notes 47 and 49: a build skips photos whose previews are there (built before, or by the loupe),
 /// renders those whose preview is too small, and its previews are on disk when it is done (they
 /// were left to a writer that skips writes when it falls behind).
@@ -449,6 +873,29 @@ pub(super) fn prepare_view(s: &mut Session, ids: &[PhotoId]) -> std::sync::Arc<c
     assert!(!b.running(), "built");
     s.prep_tick(mode, Some(ids[2]), false);
     b
+}
+
+/// #5905: an extra strip of canvas after a restart should cost neither a plan nor a render.
+#[test]
+fn a_slightly_wider_loupe_reuses_the_finished_build_after_reopening() {
+    let (mut s, root, ids) = library("prep-resize", 3);
+    // Include a photo wider than either loupe so a source-size cap cannot hide an undersized preview.
+    let id = import_wide(&mut s, &root, 120);
+    s.loupe_edge = 3000;
+    let b = prepare_view(&mut s, &ids);
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    drop(s);
+
+    let mut s = reopen(&root);
+    s.loupe_edge = 3060;
+    for &photo in &ids {
+        s.prep_tick(crate::prep::Mode::Library, Some(photo), false);
+    }
+    assert!(s.preview_build.is_none() && s.prep.planned == 0, "the saved view is still prepared");
+    let r = s.loupe_job(id, s.loupe_edge, s.loupe_edge, true).unwrap().run();
+    assert_eq!(r.quick, Some(QuickSource::Cached), "the file on disk fits the wider loupe");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A photo edited after its view was prepared, where the spot check on reopen doesn't look, is
@@ -1480,6 +1927,24 @@ fn a_retry_due_in_the_grid_does_not_start_another_view() {
     assert!(s.preview_build.is_none() && !s.prep_planning(), "no plan from the grid for another view");
     drop(s);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// #5905: a window resize within one preview size keeps the slices already planned.
+#[test]
+fn a_resize_during_planning_keeps_jobs_that_still_fit() {
+    let (mut s, root, ids) = library("prep-slice-resize", 7);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    s.loupe_edge = 3750;
+    start_planning(&mut s, &ids, mode);
+    s.loupe_edge = 3840;
+    let b = finish_planning(&mut s, &ids, mode);
+    drop(hold);
+    b.cancel.store(true, Ordering::Relaxed);
+    assert!(wait_finished(&b));
+    assert_eq!(s.prep.planned, ids.len(), "no slice planned twice");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// CodeRabbit on #3936: the loupe's size changes while the photos are planned (the standard edge grows from 2048 to

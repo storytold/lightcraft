@@ -204,6 +204,52 @@ pub const STEPS_BEFORE_BUILD: usize = 3;
 /// How long a view whose build couldn't start waits before trying again.
 pub const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Largest stored view for each photo. Consecutive ids with the same edge
+/// need just one entry, so building a whole library need not put an entry
+/// per photo in its preferences. An edge of zero ends a run.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(crate) struct ViewEdges(std::collections::BTreeMap<u64, u16>);
+
+impl ViewEdges {
+    fn edge(&self, id: u64) -> u16 {
+        self.0.range(..=id).next_back().map_or(0, |(_, &e)| e)
+    }
+
+    pub(crate) fn keep(&mut self, id: u64, edge: usize) {
+        let edge = edge.min(8192) as u16;
+        let old = self.edge(id);
+        if edge <= old || usize::from(edge) <= crate::cmd::previews::STANDARD_EDGE {
+            return;
+        }
+        // Split at this photo only. Join it to an equal neighbour on either side.
+        if let Some(after) = id.checked_add(1) {
+            if self.0.get(&after) == Some(&edge) {
+                self.0.remove(&after);
+            } else {
+                self.0.entry(after).or_insert(old);
+            }
+        }
+        if self.0.range(..id).next_back().is_some_and(|(_, &e)| e == edge) {
+            self.0.remove(&id);
+        } else {
+            self.0.insert(id, edge);
+        }
+    }
+
+    /// Count runs without expanding any range read from the preferences.
+    pub(crate) fn extra(&self) -> u64 {
+        let mut last = u64::MAX;
+        let mut bytes = 0u64;
+        for (&first, &edge) in self.0.iter().rev() {
+            let count = (last - first).saturating_add(1);
+            bytes = bytes.saturating_add(count.saturating_mul(crate::media::preview_extra_bytes(usize::from(edge))));
+            last = first.saturating_sub(1);
+        }
+        bytes
+    }
+}
+
 /// The background preparation's state in a session.
 #[derive(Default)]
 pub struct PrepState {
@@ -248,6 +294,16 @@ pub struct PrepState {
     /// most [`MAX_PREPARED`]; kept in the library's `prefs.json`, so opening the library again
     /// doesn't go over its photos.
     pub prepared: Vec<Prepared>,
+    /// Builds of the same library can overlap. They share the high-water mark per photo.
+    pub(crate) view_edges: Arc<std::sync::Mutex<ViewEdges>>,
+    /// Cached total so asking for the budget every frame doesn't scan the ranges.
+    pub(crate) retained_extra: u64,
+    /// An earlier session or a build still writing may have pruned the cache under its explicit limit.
+    pub(crate) verify_on_automatic: bool,
+    /// Keep a replaced background build here until its last lane has stopped writing.
+    pub(crate) reservations: Vec<Arc<PreviewBuild>>,
+    /// Largest loupe used in this library since the cache was opened or discarded.
+    pub(crate) largest_loupe: usize,
     /// What the running build records if it ends cleanly, with the library it was started in:
     /// (library generation, what it prepares).
     pending: Option<(u64, Prepared)>,
@@ -472,27 +528,31 @@ pub(crate) fn prepared_marker(s: &Session, sig: u64, ids: &[u64]) -> u64 {
 /// (in the view's order), so no frame goes over the whole view for it.
 pub(crate) struct ViewMarker {
     h: lightcraft_preview::Hasher128,
-    /// Most photos share their settings: each shared value is hashed once, by its address. (The settings are held,
-    /// so their address isn't reused by other settings while the marker is worked out; an address, not a pointer, so
-    /// the plan can be sent with the session.)
-    settings: std::collections::HashMap<usize, (Arc<lightcraft_develop::DevelopSettings>, u64)>,
+    settings: ViewSettings,
+}
+
+/// Hash each shared settings value once. Keep the Arc so the address cannot be
+/// reused while computing the keys. A plan must be sendable with the session.
+#[derive(Default)]
+struct ViewSettings(std::collections::HashMap<usize, (Arc<lightcraft_develop::DevelopSettings>, u64)>);
+
+impl ViewSettings {
+    fn hash(&mut self, settings: &Arc<lightcraft_develop::DevelopSettings>) -> u64 {
+        self.0.entry(Arc::as_ptr(settings).addr()).or_insert_with(|| (settings.clone(), settings.hash64() ^ crate::files::hot_pixel_key(settings))).1
+    }
 }
 
 impl ViewMarker {
     pub(crate) fn new(sig: u64) -> Self {
         let mut h = lightcraft_preview::Hasher128::new();
         h.u64(sig);
-        ViewMarker { h, settings: std::collections::HashMap::new() }
+        ViewMarker { h, settings: ViewSettings::default() }
     }
 
     pub(crate) fn add(&mut self, s: &Session, id: PhotoId) {
         self.h.u64(id.0);
         let Some(p) = s.catalog.photo(id) else { return };
-        let hash = self
-            .settings
-            .entry(Arc::as_ptr(&p.develop).addr())
-            .or_insert_with(|| (p.develop.clone(), p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop)))
-            .1;
+        let hash = self.settings.hash(&p.develop);
         let key = s.original_view_key(p, true, hash, s.aidefringe_identity(p));
         self.h.u64(key.0 as u64).u64((key.0 >> 64) as u64);
     }
@@ -577,10 +637,70 @@ impl Session {
         self.prep.settings()
     }
 
+    /// Check only after an eviction or when returning to Automatic, including
+    /// recovery if the session ended before that check could finish. Ordinary
+    /// frames and library opens still use the saved total.
+    pub(crate) fn refresh_preview_sizes(&mut self) -> bool {
+        let mut views = self.prep.view_edges.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut changed = false;
+        let pending = self.prep.verify_on_automatic;
+        // With a manual limit, leave the prune flag on the cache. Only Automatic
+        // needs the headers, and only after the last writer has finished or retired.
+        if self.cache_mb == 0
+            && self.prep.reservations.is_empty()
+            && let Some(disk) = self.media.rendered.disk()
+            && (disk.take_pruned() || pending)
+            && !views.0.is_empty()
+        {
+            self.prep.verify_on_automatic = false;
+            changed = pending; // clear the saved request even when all views survived
+            // Iterate real photos, never expand ranges supplied by a preferences file.
+            let mut kept = ViewEdges::default();
+            let mut settings = ViewSettings::default();
+            for photo in self.catalog.photos().filter(|p| views.edge(p.id.0) != 0) {
+                let (key, original) = self.view_keys_with_hash(photo, true, settings.hash(&photo.develop));
+                for (w, h) in original.into_iter().chain([key]).filter_map(|k| disk.dims(k)) {
+                    kept.keep(photo.id.0, w.max(h));
+                }
+            }
+            if views.0 != kept.0 {
+                *views = kept;
+                // The old whole-view markers can no longer promise a complete set.
+                self.prep.prepared.clear();
+                self.prep.pending = None;
+                self.prep.largest_loupe = self.loupe_edge;
+                changed = true;
+            }
+        }
+        let extra = views.extra();
+        changed |= self.prep.retained_extra != extra;
+        self.prep.retained_extra = extra;
+        changed
+    }
+
+    /// Discard the hints too, even if some files could only be trimmed later.
+    /// A worker finishing after the clear mustn't restore a view or its reservation.
+    pub(crate) fn forget_preview_sizes(&mut self) {
+        self.prep.pending = None;
+        self.prep.reservations.clear();
+        self.prep.largest_loupe = self.loupe_edge;
+        // A late worker still holds the old map and can't repopulate this one.
+        let previous = std::mem::take(&mut self.prep.view_edges);
+        self.prep.retained_extra = 0;
+        self.prep.verify_on_automatic = false;
+        let changed = !previous.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.is_empty() || !self.prep.prepared.is_empty();
+        self.prep.prepared.clear();
+        self.fit_disk_cache();
+        if changed {
+            self.save_preview_sizes();
+        }
+    }
+
     /// Advance the background preparation (cheap; call every frame). `mode`: what the user is doing;
     /// `at`: the photo in the loupe (`None` in the grid), `backward`: stepping back.
     pub fn prep_tick(&mut self, mode: Mode, at: Option<PhotoId>, backward: bool) {
         self.follow_library();
+        self.finish_preview_budget();
         // the ✕ of the row the plan holds: its photos are not planned any further, nor that view again
         if self.prep.plan.as_ref().is_some_and(|p| p.plan.cancelled()) {
             self.decline_plan();
@@ -621,7 +741,11 @@ impl Session {
                 && !b.cancel.load(Ordering::Relaxed)
                 && b.failed.load(Ordering::Relaxed) == 0
                 && b.error().is_none()
-                && let Some((generation, marker)) = pending
+                && let Some((generation, marker)) = pending.map(|(generation, mut marker)| {
+                    // A reused loupe preview may fit the current canvas but not the next step.
+                    marker.edge = b.sizes.prepared_edge(marker.edge);
+                    (generation, marker)
+                })
                 && generation == self.library_generation()
                 && self.prep.prepared.first() != Some(&marker)
             {
@@ -762,6 +886,7 @@ impl Session {
         let plan = crate::cmd::previews::BuildPlan::new(self, ids, want.scope == Scope::Marked, Some(standard), sig);
         let (cache, revision) = (self.media.rendered.clone(), self.catalog.revision);
         let generation = cache.generation();
+        let standard = crate::cmd::previews::preview_step(standard);
         self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, standard });
         self.advance_plan(at, backward);
     }
@@ -785,13 +910,12 @@ impl Session {
     /// cache as it was and fail), or the settings, file or presence of a photo it has planned changed since the plan was last found
     /// current (its jobs would render, and be keyed, as it was). A rating, a keyword or a photo's analysis (which no
     /// job reads) changes none of them. (A catalog the library has just loaded doesn't know what changed since its
-    /// revision, but nothing has when the revision is the same.) The standard preview edge changing (the loupe's size)
-    /// outdates every job.
+    /// revision, but nothing has when the revision is the same.) A resize only invalidates the plan
+    /// when it changes the size the jobs will actually render.
     fn plan_outdated(&self, p: &Planning) -> bool {
         const RENDERED_FROM: lightcraft_catalog::Aspects =
             lightcraft_catalog::Aspects::DEVELOP.with(lightcraft_catalog::Aspects::FILE).with(lightcraft_catalog::Aspects::PRESENCE);
-        // (the loupe's size changed the standard edge: the jobs would make previews of the old size; CodeRabbit on #3936)
-        p.plan.edge() != Some(crate::cmd::previews::standard_edge(self))
+        p.standard != crate::cmd::previews::preview_step(crate::cmd::previews::standard_edge(self))
             || !Arc::ptr_eq(&p.cache, &self.media.rendered)
             || p.cache.generation() != p.generation
             || (self.catalog.revision != p.revision && self.rendered_photos_changed(p, RENDERED_FROM))
@@ -873,7 +997,8 @@ impl Session {
             Ok(true) => {
                 marker = Some(Prepared { view: plan.view_marker(), edge: standard });
                 let launch = crate::cmd::previews::Launch {
-                    edge: plan.edge(),
+                    edge: Some(standard),
+                    minimum: Some(crate::cmd::previews::standard_edge(self)),
                     background: true,
                     force: false,
                     row: true,
@@ -952,6 +1077,24 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrading_the_middle_of_a_run_only_charges_that_photo() {
+        let mut views = ViewEdges::default();
+        let extra = crate::media::preview_extra_bytes;
+        // A late worker fills a hole. Another build later overlaps that range.
+        for id in [42, 44, 43, u64::MAX] {
+            views.keep(id, 3072);
+        }
+        assert_eq!(views.extra(), 4 * extra(3072));
+        views.keep(43, 4096);
+        views.keep(43, 3072);
+        assert_eq!(views.extra(), 3 * extra(3072) + extra(4096));
+        for id in [44, 42, 43] {
+            views.keep(id, 4096);
+        }
+        assert_eq!(views.extra(), extra(3072) + 3 * extra(4096));
+    }
 
     #[test]
     fn a_patch_changes_only_what_it_names_and_is_kept_in_range() {

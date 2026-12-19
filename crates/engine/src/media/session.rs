@@ -400,6 +400,11 @@ impl crate::Session {
     /// a view rendered before the photo's AI Denoise result was there is not shown as the denoised one.
     pub(crate) fn view_keys(&self, p: &Photo, apply_crop: bool) -> (Hash128, Option<Hash128>) {
         let settings_hash = p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop);
+        self.view_keys_with_hash(p, apply_crop, settings_hash)
+    }
+
+    /// The same keys when many photos share one settings hash.
+    pub(crate) fn view_keys_with_hash(&self, p: &Photo, apply_crop: bool, settings_hash: u64) -> (Hash128, Option<Hash128>) {
         let original = self.original_view_key(p, apply_crop, settings_hash, self.aidefringe_salt(p));
         let smart_wb = self.smart_wb_key(p);
         (Self::with_smart_wb(original, smart_wb), (smart_wb != 0).then_some(original))
