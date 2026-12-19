@@ -312,7 +312,10 @@ fn prepare_guarded(
         let work = Work::File {
             path: path.clone(),
             read: session.media.file_bytes.clone(),
-            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref()),
+            packet: crate::sidecar::with_look(
+                crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref(), o.metadata),
+                crate::profile_refs::sidecar_look(&p.develop, &session.lut_profiles).as_ref(),
+            ),
             dng,
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {
@@ -371,6 +374,25 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
     src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(36))
 }
 
+/// Issue #2965: exports that waited their turn are checked, when they start, against `now` (the library as it is
+/// then: more photos may have been catalogued while they waited) and still against the library they were
+/// prepared in, which a library switch while they waited may have closed. The guard is only ever widened.
+pub fn refresh_guards(items: &mut [PreparedExport], mut now: crate::originals::OriginalGuard) {
+    let mut before: Vec<&std::sync::Arc<crate::originals::OriginalGuard>> = Vec::new();
+    for item in items.iter() {
+        if !before.iter().any(|g| std::sync::Arc::ptr_eq(g, &item.guard)) {
+            before.push(&item.guard);
+        }
+    }
+    for g in before {
+        now.include(g);
+    }
+    let now = std::sync::Arc::new(now);
+    for item in items {
+        item.guard = now.clone();
+    }
+}
+
 /// Working memory the spots of `s` add to rendering photo `p` at `out` pixels: the copies of what
 /// they read from the image before any of them ran ([`lightcraft_pipeline::spots::snapshot_bytes`]).
 fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::DevelopSettings, apply_crop: bool, out: (usize, usize)) -> usize {
@@ -383,6 +405,53 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    /// The finished pixels for a desktop clipboard. No encoded file, sidecar or metadata
+    /// leaves the renderer. Run on a worker under the same memory limit as a file export.
+    /// `None` as soon as `cancel` is set, including while waiting for the memory limit. The render
+    /// itself has no way to stop, so one that has begun finishes on its own thread, holding its
+    /// memory until then, and its pixels are dropped.
+    pub fn clipboard_image(self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<Option<super::Rgba8>, String> {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+        let (tx, rx) = channel();
+        let flag = cancel.clone();
+        std::thread::Builder::new()
+            .name("lc-clipboard-render".into())
+            .spawn(move || {
+                let _ = tx.send(self.render_clipboard(&flag));
+            })
+            .map_err(|e| format!("could not start the render: {e}"))?;
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(done) => return done,
+                Err(RecvTimeoutError::Timeout) if cancel.load(Ordering::Relaxed) => return Ok(None),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err("the clipboard render stopped unexpectedly".into()),
+            }
+        }
+    }
+
+    fn render_clipboard(self, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<super::Rgba8>, String> {
+        let Work::Render(work) = self.work else { return Err("only a rendered photo can be copied".into()) };
+        let RenderWork { job, opts, .. } = *work;
+        if opts.effective_depth() != OutputDepth::U8 || opts.effective_space() != super::OutputSpace::Srgb || opts.hdr_output() {
+            return Err("the clipboard needs an 8-bit sRGB photo".into());
+        }
+        let Some(_held) = crate::memory::export_gate().acquire_unless(self.weight, cancel) else { return Ok(None) };
+        crate::guard::catch("preparing a photo for the clipboard", || {
+            let logo = opts
+                .watermark
+                .as_ref()
+                .map(|wm| wm.image.trim())
+                .filter(|path| !path.is_empty())
+                .map(super::watermark::watermark_logo_checked)
+                .transpose()?;
+            let mut image = job.run().rendered?.image;
+            super::encoding::finish_8bit_in_place(&mut image, &opts, logo.as_deref());
+            Ok(Some(image))
+        })?
+    }
+
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {
@@ -585,15 +654,33 @@ impl AfterExport {
 }
 
 impl crate::Session {
+    /// What [`Self::after_export`] refuses other than another import holding Photos, checked without reserving
+    /// the import: an export that waits its turn is refused when it is asked for if it could never add to Photos,
+    /// and reserves the import only when it starts (issue #2965).
+    pub fn check_after_export(&self, o: &ExportOptions) -> Result<(), String> {
+        if !o.add_to_photos {
+            return Ok(());
+        }
+        if let Some(why) = apple_photos_unsupported() {
+            return Err(why.into());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.apple_photos.as_ref().ok_or_else(|| crate::apple_photos::unavailable().to_string())?;
+            crate::apple_photos::check_album(o.photos_album.trim())
+        }
+        #[cfg(target_arch = "wasm32")]
+        Err("Apple Photos is only available on macOS".into())
+    }
+
     /// What an export with `o` does after writing its files; an error, before anything is written,
     /// when it asks for Apple Photos and this platform or session has no way to reach it, or
     /// another import is reserved or running. For Photos the import slot is reserved from now on.
     pub fn after_export(&self, o: &ExportOptions) -> Result<AfterExport, String> {
+        // one list of refusals for both: an export that waits its turn is refused for the same reasons
+        self.check_after_export(o)?;
         if !o.add_to_photos {
             return Ok(AfterExport::default());
-        }
-        if let Some(why) = apple_photos_unsupported() {
-            return Err(why.into());
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

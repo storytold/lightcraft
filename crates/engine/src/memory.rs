@@ -174,6 +174,23 @@ impl WorkGate {
         Permit { gate: self, bytes }
     }
 
+    /// [`WorkGate::acquire`] that gives up, returning `None`, once `cancel` is set while waiting.
+    pub fn acquire_unless(&self, bytes: usize, cancel: &std::sync::atomic::AtomicBool) -> Option<Permit<'_>> {
+        use std::sync::atomic::Ordering;
+        let mut g = self.lock();
+        while g.0 > 0 && g.0.saturating_add(bytes as u128) > g.1 as u128 {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            g = self.cv.wait_timeout(g, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        g.0 = g.0.saturating_add(bytes as u128);
+        Some(Permit { gate: self, bytes })
+    }
+
     /// Hold `bytes` without waiting (interactive work): counted, so background work waits for it.
     pub fn acquire_urgent(&self, bytes: usize) -> Permit<'_> {
         let mut g = self.lock();
@@ -406,12 +423,5 @@ mod tests {
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(budget(), default_budget());
         assert!(s.execute("app.memoryBudget", &serde_json::json!({"mb": 32})).is_err(), "an explicit budget is still at least 64 MB");
-    }
-
-    /// Prints what the budget is sized from; run by hand inside and outside a limited scope.
-    #[test]
-    #[ignore = "diagnostic: prints the RAM and default budget this process sees"]
-    fn prints_the_default_budget() {
-        println!("total_ram {:?} MiB, default_budget {} MiB", total_ram().map(|b| b >> 20), default_budget() >> 20);
     }
 }

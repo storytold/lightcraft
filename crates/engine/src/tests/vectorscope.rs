@@ -4,6 +4,43 @@ use serde_json::json;
 
 use super::demo;
 
+#[test]
+fn lab_histogram_uses_the_decoded_image_without_loading_a_file() {
+    use crate::media::SourceLevel;
+    use lightcraft_catalog::{Op, Photo, Source};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mut s = crate::Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let source = Source::File { path: "sample.png".into() };
+    let photo = Photo::new(id, source, "sample.png", "png", 64, 64, "");
+    s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let called = Arc::new(AtomicBool::new(false));
+    let loader = called.clone();
+    s.media.file_loader = Some(Arc::new(move |_, _, _| {
+        loader.store(true, Ordering::Relaxed);
+        Err("no decoded image".into())
+    }));
+    let params = json!({"id": id.0, "size": 64});
+    assert!(s.execute("photo.labHistogram", &params).is_err());
+    assert!(!called.load(Ordering::Relaxed));
+
+    s.media.insert(id, SourceLevel::Thumb, Arc::new(lightcraft_raster::Rgb32f::new(64, 64)));
+    let h = s.execute("photo.labHistogram", &params).unwrap();
+    let total = h["total"].as_u64().unwrap();
+    assert!(total > 0);
+    for channel in ["l", "a", "b"] {
+        let count = h[channel].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).sum::<u64>();
+        assert_eq!(count, total);
+    }
+    for extra in [json!({"id": id.0, "size": 64, "at": [0.5, 0.5]}), json!({"id": id.0, "size": 64, "cells": true})] {
+        assert!(s.execute("photo.labHistogram", &extra).is_err(), "{extra}");
+    }
+}
+
 /// Taking the colour out of a photo pulls its scope into the centre: every pixel lands in the grey
 /// cells, so the busiest cell holds (nearly) all of them, and the colour under a point has no hue.
 #[test]
@@ -55,6 +92,35 @@ fn the_grid_is_opt_in_and_bad_parameters_are_refused() {
         json!({"id": 9999}),
     ] {
         assert!(s.execute("photo.vectorscope", &bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn selected_area_stops_at_exact_pixel_edges_and_keeps_subpixel_selections() {
+    use crate::scope::ScopeArea;
+    let image = lightcraft_raster::Rgba8::from_fn(10, 10, |x, y| [x as u8, y as u8, 0, 255]);
+    let exact = ScopeArea::new([0.7, 0.2, 0.8, 0.3]).unwrap().crop(&image);
+    let tiny = ScopeArea::new([0.74, 0.24, 0.75, 0.25]).unwrap().crop(&image);
+    assert_eq!(exact.data, [[7, 2, 0, 255]]);
+    assert_eq!(tiny.data, exact.data);
+}
+
+#[test]
+fn selected_area_limits_both_scopes_and_keeps_points_in_photo_coordinates() {
+    let mut s = demo();
+    for command in ["photo.vectorscope", "photo.waveform"] {
+        let all = s.execute(command, &json!({"size":128, "at":[0.25, 0.25]})).unwrap();
+        let area = json!([0.0, 0.0, 0.5, 0.5]);
+        let part = s.execute(command, &json!({"size":128, "area":area, "at":[0.25, 0.25]})).unwrap();
+        let outside = s.execute(command, &json!({"size":128, "area":area, "at":[0.75, 0.25]})).unwrap();
+        assert_eq!(part["area"], area);
+        assert!(part["total"].as_u64().unwrap() > 0 && part["total"].as_u64() < all["total"].as_u64());
+        assert_eq!(part["at"], all["at"]);
+        assert!(part["at"].is_object() && outside["at"].is_null());
+        for bad in [json!([0, 0, 1]), json!([0, 0, 1, 1.1]), json!([1, 0, 0, 1]), json!([0, 0, 0, 1]), json!([false, 0, 1, 1])] {
+            let err = s.execute(command, &json!({"size":128, "area":bad})).unwrap_err();
+            assert!(err.to_string().contains("area"), "{command} {bad}: {err}");
+        }
     }
 }
 

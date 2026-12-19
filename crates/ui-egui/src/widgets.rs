@@ -357,6 +357,11 @@ pub fn escape_taken(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(egui::Id::unique("lc-escape-taken"))) == Some(ctx.cumulative_frame_nr())
 }
 
+/// Whether a widget whose automation id starts with `prefix` was drawn so far in this pass.
+pub(crate) fn drawn(ctx: &egui::Context, prefix: &str) -> bool {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::unique("lc-registry")).rects.iter().any(|(id, _)| id.starts_with(prefix)))
+}
+
 /// Take this pass's registered rectangles and their egui hit owners. The app publishes both only
 /// for a completed, nondiscarded pass.
 pub fn take_registries(ctx: &egui::Context) -> (Vec<(String, Rect)>, Vec<(String, WidgetHit)>) {
@@ -602,19 +607,25 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
 /// Its output keeps framework activation through tooltip chains; a menu it opens is a framework `Menu`
 /// opened by its response with `Trigger::Click`.
 pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active, text_button::Face::Filled)
+    text_button::show(ui, id, label, None, active, text_button::Face::Filled)
+}
+
+/// A [`text_button`] showing `label` whose accessible name is `name` (already translated), for a row of buttons whose
+/// labels alone would read the same ("Delete" in every row) or are only a glyph ("↑"): the name says what it acts on.
+pub fn text_button_named(ui: &mut Ui, id: &str, label: &str, name: &str, active: bool) -> TextButtonOutput {
+    text_button::show(ui, id, label, Some(name), active, text_button::Face::Filled)
 }
 
 /// A [`text_button`] with a 1 px outline, for a strip or card filled with the canvas colour: in
 /// Paper the plain button fill is within 1.01:1 of the canvas and would read as bare text.
 pub fn text_button_outlined(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active, text_button::Face::Outlined)
+    text_button::show(ui, id, label, None, active, text_button::Face::Outlined)
 }
 
 /// A [`text_button`] of the same size with no fill until hovered, for actions beside the thing
 /// they act on (a header's Reset, a banner's action): the Ghost rule in `button.rs`.
 pub fn text_button_quiet(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active, text_button::Face::Quiet)
+    text_button::show(ui, id, label, None, active, text_button::Face::Quiet)
 }
 
 /// The width of a [`text_button`] whose label is `text_width` wide.
@@ -684,6 +695,20 @@ fn split_key_hint(tip: &str) -> (&str, Option<&str>) {
 /// An icon-only SDK button. `active` keeps the selected tool-strip face.
 pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, tooltip: &str) -> IconButtonOutput {
     icon_button::show(ui, id, icon, size, active, enabled, tooltip)
+}
+
+/// [`icon_button`] with the ordinary filled button face (the face of [`text_button`]) over the whole of `size`, for a row
+/// of icon buttons that sit with text buttons. `active` is the pressed face.
+pub(crate) fn icon_button_filled(
+    ui: &mut Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> IconButtonOutput {
+    icon_button::show_filled(ui, id, icon, size, active, enabled, tooltip)
 }
 
 /// [`icon_button`] named `name` as it is, not as a tooltip with a key hint in brackets: for a name that

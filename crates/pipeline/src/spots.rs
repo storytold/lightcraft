@@ -80,20 +80,21 @@ pub fn score_radii(r: f32) -> [[f32; 3]; 2] {
     [ring(r * 1.05, r * 1.6), ring(r * 0.2, r * 0.9)]
 }
 
-/// Samples of `img` along the spokes at three radii (spoke by spoke); `None` when one falls
+/// Samples of `img` along the spokes at three radii (spoke by spoke); `None` for one that falls
 /// outside the image.
-fn ring_stats(img: &Rgb32f, c: (f32, f32), radii: [f32; 3]) -> Option<Vec<[f32; 3]>> {
-    let mut out = Vec::new();
-    for (cos, sin) in ring_dirs() {
-        for rr in radii {
+fn ring_samples(img: &Rgb32f, c: (f32, f32), radii: [f32; 3]) -> impl Iterator<Item = Option<[f32; 3]>> + '_ {
+    ring_dirs().into_iter().flat_map(move |(cos, sin)| {
+        radii.map(|rr| {
             let (x, y) = (c.0 + cos * rr, c.1 + sin * rr);
-            if x < 0.0 || y < 0.0 || x >= img.width as f32 || y >= img.height as f32 {
-                return None;
-            }
-            out.push(img.sample_bilinear(x, y));
-        }
-    }
-    Some(out)
+            let outside = x < 0.0 || y < 0.0 || x >= img.width as f32 || y >= img.height as f32;
+            (!outside).then(|| img.sample_bilinear(x, y))
+        })
+    })
+}
+
+/// [`ring_samples`], `None` when one falls outside the image.
+fn ring_stats(img: &Rgb32f, c: (f32, f32), radii: [f32; 3]) -> Option<Vec<[f32; 3]>> {
+    ring_samples(img, c, radii).collect()
 }
 
 fn score(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32) -> f32 {
@@ -112,6 +113,33 @@ fn score(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32) -> f32 {
         let mean_a: f32 = a.iter().map(|p| p[1].max(0.0).sqrt()).sum::<f32>() / a.len() as f32;
         let var: f32 = ins.iter().map(|p| (p[1].max(0.0).sqrt() - mean_a).powi(2)).sum::<f32>() / ins.len() as f32;
         s += var * a.len() as f32 * 0.5;
+    }
+    s
+}
+
+/// [`score`] over the samples that lie inside the image for both target and source, as a mean so that
+/// fewer samples don't score better; `f32::MAX` when they share none. For spots at the photo's edge,
+/// whose own surroundings are cut off.
+fn score_partial(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32) -> f32 {
+    let [around, within] = score_radii(r);
+    let (mut sum, mut mean_a, mut n) = (0.0f32, 0.0f32, 0usize);
+    for (p, q) in ring_samples(img, target, around).zip(ring_samples(img, source, around)) {
+        let (Some(p), Some(q)) = (p, q) else { continue };
+        for c in 0..3 {
+            let (u, v) = (p[c].max(0.0).sqrt(), q[c].max(0.0).sqrt());
+            sum += (u - v) * (u - v);
+        }
+        mean_a += p[1].max(0.0).sqrt();
+        n += 1;
+    }
+    if n == 0 {
+        return f32::MAX;
+    }
+    let (n, mut s) = (n as f32, sum / n as f32);
+    mean_a /= n;
+    let inside: Vec<f32> = ring_samples(img, source, within).flatten().map(|p| p[1].max(0.0).sqrt()).collect();
+    if !inside.is_empty() {
+        s += inside.iter().map(|g| (g - mean_a).powi(2)).sum::<f32>() / inside.len() as f32 * 0.5;
     }
     s
 }
@@ -156,7 +184,9 @@ pub fn auto_source(img: &Rgb32f, target: (f32, f32), r: f32) -> (f32, f32) {
 
 /// A source offset (normalized, as [`Spot::source_offset`]) for `spot` on `src` developed with
 /// `s`: the best match, or with `avoid` (the current offset) the best one at least a spot radius
-/// away from it ("refresh source"). `None` when no candidate fits in the image.
+/// away from it ("refresh source"). Unlike the render of a saved spot without a source (which keeps
+/// its look), this takes the whole stroke into account, so the source stays inside the photo where it
+/// can. `None` when no source fits.
 pub fn pick_source(
     src: &Rgb32f,
     info: &crate::SourceInfo,
@@ -164,13 +194,34 @@ pub fn pick_source(
     spot: &Spot,
     avoid: Option<Point>,
 ) -> Option<Point> {
-    SourceProxy::new(src, info, s)?.pick(spot, avoid)
+    SourceProxy::new(src, info, s)?.pick_for_stroke(spot, avoid)
 }
 
 /// The small render of a photo that sources are picked on, made once for all of its spots.
 pub(crate) struct SourceProxy {
     img: Rgb32f,
     frame: Frame,
+}
+
+/// A spot on a [`SourceProxy`]: its radius, the offset to avoid and the conversions to and from the proxy's
+/// pixels.
+struct PickSetup {
+    to_out: lightcraft_geom::Affine,
+    to_norm: lightcraft_geom::Affine,
+    r: f32,
+    avoid: Option<(f32, f32)>,
+}
+
+impl PickSetup {
+    fn far(&self, d: &(f32, f32)) -> bool {
+        self.avoid.is_none_or(|a| ((d.0 - a.0).powi(2) + (d.1 - a.1).powi(2)).sqrt() > self.r)
+    }
+
+    /// The normalized offset of pixel offset `d` at pixel `t`.
+    fn offset(&self, t: Point, d: (f32, f32)) -> Point {
+        let (n0, n1) = (self.to_norm.apply(t), self.to_norm.apply(Point::new(t.x + d.0 as f64, t.y + d.1 as f64)));
+        Point::new(n1.x - n0.x, n1.y - n0.y)
+    }
 }
 
 impl SourceProxy {
@@ -187,21 +238,67 @@ impl SourceProxy {
         Some(SourceProxy { img, frame })
     }
 
-    /// [`pick_source`] on this render.
-    pub(crate) fn pick(&self, spot: &Spot, avoid: Option<Point>) -> Option<Point> {
-        let (img, frame) = (&self.img, &self.frame);
-        let (w, h) = (img.width, img.height);
+    fn setup(&self, spot: &Spot, avoid: Option<Point>) -> PickSetup {
+        let (frame, w, h) = (&self.frame, self.img.width, self.img.height);
         let (to_out, to_norm) = (frame.norm_to_out(w, h), frame.out_to_norm(w, h));
-        let t = to_out.apply(*spot.points.first()?);
         let r = radius_px(spot.size, frame.px_per_long(w)) as f32;
         let avoid = avoid.map(|o| {
             let (a, b) = (to_out.apply(Point::new(0.0, 0.0)), to_out.apply(o));
             ((b.x - a.x) as f32, (b.y - a.y) as f32)
         });
-        let far = |d: &(f32, f32)| avoid.is_none_or(|a| ((d.0 - a.0).powi(2) + (d.1 - a.1).powi(2)).sqrt() > r);
-        let d = ranked_sources(img, (t.x as f32, t.y as f32), r).into_iter().find(far)?;
-        let (n0, n1) = (to_norm.apply(t), to_norm.apply(Point::new(t.x + d.0 as f64, t.y + d.1 as f64)));
-        Some(Point::new(n1.x - n0.x, n1.y - n0.y))
+        PickSetup { to_out, to_norm, r, avoid }
+    }
+
+    /// The source a saved spot without one renders with, from the stroke's first point alone. It must not
+    /// change, so that such spots keep their look and windowed renders match the whole one; new and
+    /// refreshed sources use [`SourceProxy::pick_for_stroke`].
+    pub(crate) fn pick(&self, spot: &Spot, avoid: Option<Point>) -> Option<Point> {
+        let s = self.setup(spot, avoid);
+        let t = s.to_out.apply(*spot.points.first()?);
+        let d = ranked_sources(&self.img, (t.x as f32, t.y as f32), s.r).into_iter().find(|d| s.far(d))?;
+        Some(s.offset(t, d))
+    }
+
+    /// [`SourceProxy::pick`] for a new or refreshed source: the best source from the first point that
+    /// takes the whole stroke's box (what it writes, clipped to the photo) inside the photo. When none
+    /// does, as near an edge, the candidate that overruns the photo least, then scores best on the
+    /// surroundings both of it and the target have inside.
+    pub(crate) fn pick_for_stroke(&self, spot: &Spot, avoid: Option<Point>) -> Option<Point> {
+        let img = &self.img;
+        let s = self.setup(spot, avoid);
+        let pts: Vec<Point> = spot.points.iter().map(|p| s.to_out.apply(*p)).collect();
+        let first = *pts.first()?;
+        if !pts.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+            return None;
+        }
+        let (w, h, r) = (img.width as f64, img.height as f64, s.r as f64);
+        let fold = |f: fn(f64, f64) -> f64, init: f64, g: fn(&Point) -> f64| pts.iter().map(g).fold(init, f);
+        let x0 = (fold(f64::min, f64::INFINITY, |p| p.x) - r).max(0.0);
+        let y0 = (fold(f64::min, f64::INFINITY, |p| p.y) - r).max(0.0);
+        let x1 = (fold(f64::max, f64::NEG_INFINITY, |p| p.x) + r).min(w);
+        let y1 = (fold(f64::max, f64::NEG_INFINITY, |p| p.y) + r).min(h);
+        if !(x0 < x1 && y0 < y1) {
+            return None;
+        }
+        // how far the box moved by `d` passes a side of the photo
+        let overrun = |d: &(f32, f32)| {
+            let (dx, dy) = (d.0 as f64, d.1 as f64);
+            (-(x0 + dx)).max(-(y0 + dy)).max(x1 + dx - w).max(y1 + dy - h).max(0.0)
+        };
+        let at = (first.x as f32, first.y as f32);
+        if let Some(d) = ranked_sources(img, at, s.r).into_iter().find(|d| s.far(d) && overrun(d) == 0.0) {
+            return Some(s.offset(first, d));
+        }
+        let inside = pts.iter().find(|p| p.x >= 0.0 && p.y >= 0.0 && p.x < w && p.y < h).unwrap_or(&first);
+        let at = (inside.x as f32, inside.y as f32);
+        let mut best: Option<((f64, f32), (f32, f32))> = None;
+        for d in candidates(s.r).into_iter().filter(|d| s.far(d)) {
+            let key = (overrun(&d), score_partial(img, at, (at.0 + d.0, at.1 + d.1), s.r));
+            if best.is_none_or(|(b, _)| key.0.total_cmp(&b.0).then(key.1.total_cmp(&b.1)).is_lt()) {
+                best = Some((key, d));
+            }
+        }
+        best.map(|(_, d)| s.offset(first, d))
     }
 }
 
@@ -1074,6 +1171,65 @@ mod tests {
 
     fn spot_at(x: f64, y: f64, size: f64, offset: Option<Point>) -> Spot {
         Spot { points: vec![Point::new(x, y)], size, source_offset: offset, ..Default::default() }
+    }
+
+    /// Horizontal stripes: a source level with the target matches it exactly, however far along x.
+    fn striped_rows() -> Rgb32f {
+        Rgb32f::from_fn(480, 320, |_, y| {
+            let v = 0.3 + 0.25 * (y as f32 * 0.35).sin() + 0.15 * (y as f32 * 0.11).sin();
+            [v, v * 0.8, v * 0.6]
+        })
+    }
+
+    /// The source `pick_source` gives `spot` takes the box the stroke writes (clipped to the photo) inside the
+    /// photo, give or take a proxy pixel.
+    fn assert_source_stays_inside(img: &Rgb32f, spot: &Spot) {
+        let off = pick_source(img, &crate::SourceInfo::default(), &DevelopSettings::default(), spot, None)
+            .unwrap_or_else(|| panic!("no source for {spot:?}"));
+        let (rx, ry) = (spot.size, spot.size * img.width as f64 / img.height as f64);
+        let span = |f: fn(&Point) -> f64, r: f64| {
+            let lo = spot.points.iter().map(f).fold(f64::INFINITY, f64::min) - r;
+            let hi = spot.points.iter().map(f).fold(f64::NEG_INFINITY, f64::max) + r;
+            (lo.max(0.0), hi.min(1.0))
+        };
+        let ((x0, x1), (y0, y1)) = (span(|p| p.x, rx), span(|p| p.y, ry));
+        let tol = 0.004;
+        assert!(
+            x0 + off.x >= -tol && x1 + off.x <= 1.0 + tol && y0 + off.y >= -tol && y1 + off.y <= 1.0 + tol,
+            "the source {off:?} of {:?} leaves the photo (box {x0:.3}..{x1:.3} x {y0:.3}..{y1:.3})",
+            spot.points
+        );
+    }
+
+    #[test]
+    fn a_source_picked_near_an_edge_stays_inside_the_photo() {
+        let img = striped_rows();
+        for at in [(0.01, 0.5), (0.99, 0.5), (0.5, 0.01), (0.5, 0.99), (0.01, 0.01), (0.99, 0.99)] {
+            assert_source_stays_inside(&img, &spot_at(at.0, at.1, 0.03, None));
+        }
+    }
+
+    #[test]
+    fn a_source_picked_for_a_stroke_running_into_an_edge_stays_inside_the_photo() {
+        let img = striped_rows();
+        // into each edge, and out from one
+        for (from, to) in
+            [((0.3, 0.5), (0.01, 0.5)), ((0.7, 0.5), (0.99, 0.5)), ((0.5, 0.3), (0.5, 0.01)), ((0.5, 0.7), (0.5, 0.99)), ((0.99, 0.5), (0.7, 0.5))]
+        {
+            let spot = Spot { points: vec![Point::new(from.0, from.1), Point::new(to.0, to.1)], size: 0.03, ..Default::default() };
+            assert_source_stays_inside(&img, &spot);
+        }
+    }
+
+    #[test]
+    fn a_spot_without_a_source_renders_the_same_source_as_before() {
+        // the first point's best source, near the edge or not (saved spots keep their look)
+        let img = striped_rows();
+        let proxy = SourceProxy::new(&img, &crate::SourceInfo::default(), &DevelopSettings::default()).unwrap();
+        let spot = spot_at(0.5, 0.5, 0.03, None);
+        assert_eq!(proxy.pick(&spot, None), proxy.pick_for_stroke(&spot, None), "away from the edges both agree");
+        let spot = spot_at(0.99, 0.5, 0.03, None);
+        assert_eq!(proxy.pick(&spot, None), None, "the render of a saved spot at the edge has no source of its own");
     }
 
     #[test]

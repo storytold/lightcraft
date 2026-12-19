@@ -34,6 +34,8 @@ pub struct ImportTask {
     /// With a backup folder: photos backed up, and photos imported without a backup copy.
     pub backed_up: usize,
     pub no_backup: usize,
+    /// Photos that kept their own profile: the import's preset names one made for another camera (`keptOwnProfile`).
+    pub kept_own_profile: usize,
     /// Structured diagnostics from foreign XMP develop settings.
     pub warnings: Vec<ImportWarning>,
     undo0: usize,
@@ -476,6 +478,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             task.kept += len("kept");
             task.backed_up += len("backups");
             task.no_backup += len("backupFailed");
+            task.kept_own_profile = task.kept_own_profile.saturating_add(crate::app::kept_own_profile_count(&v));
             for k in v["backupFailed"].as_array().into_iter().flatten() {
                 log::warn!("import: no backup copy of {}: {}", k["path"].as_str().unwrap_or(""), k["reason"].as_str().unwrap_or(""));
             }
@@ -549,6 +552,9 @@ fn xmp_warning_text(warning: &ImportWarning) -> String {
         ImportWarningCode::UnmappedXmp => {
             crate::i18n::tr_format!("XMP adjustments were not imported for {path}: {fields}.", path = path, fields = field_list(&warning.fields),)
         }
+        ImportWarningCode::SkippedXmpMetadata => {
+            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {path}: {fields}.", path = path, fields = field_list(&warning.fields),)
+        }
     }
 }
 
@@ -577,7 +583,8 @@ fn grouped_warnings(warnings: &[ImportWarning]) -> Vec<(&ImportWarning, usize)> 
                 }
                 _ => "upright:unsupported".to_owned(),
             },
-            ImportWarningCode::UnmappedXmp => {
+            // the two unmapped buckets hold disjoint fields, so they share one set-shaped key
+            ImportWarningCode::UnmappedXmp | ImportWarningCode::SkippedXmpMetadata => {
                 let mut fields = w.fields.clone();
                 fields.sort_unstable();
                 format!("xmp:{}", fields.join("\u{1f}"))
@@ -639,11 +646,18 @@ fn warning_line(w: &ImportWarning, n: usize) -> String {
         ImportWarningCode::UnmappedXmp => {
             crate::i18n::tr_format!("XMP adjustments were not imported for {n} photos: {fields}.", n = n, fields = field_list(&w.fields),)
         }
+        ImportWarningCode::SkippedXmpMetadata => {
+            crate::i18n::tr_format!("Non-rendering XMP metadata was skipped for {n} photos: {fields}.", n = n, fields = field_list(&w.fields),)
+        }
     }
 }
 
 fn xmp_warnings_text(warnings: &[ImportWarning]) -> String {
-    let groups = grouped_warnings(warnings);
+    let mut groups = grouped_warnings(warnings);
+    // render-affecting warnings outrank bookkeeping before the cap bites, or six early
+    // metadata groups can push a lost adjustment into "+N more" (#4338 review); the sort is
+    // stable, so first-seen import order holds inside each class
+    groups.sort_by_key(|(w, _)| matches!(w.code, ImportWarningCode::SkippedXmpMetadata));
     let mut lines: Vec<String> = groups.iter().take(MAX_WARNING_LINES).map(|(w, n)| warning_line(w, *n)).collect();
     if groups.len() > MAX_WARNING_LINES {
         lines.push(crate::i18n::tr_format!("+{n} more", n = groups.len() - MAX_WARNING_LINES));
@@ -712,6 +726,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
 fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask) {
     if task.auto && task.failed > 0 {
         let mut msg = crate::i18n::tr_format!("Auto Import: {} added, {} failed", task.imported, task.failed);
+        msg.push_str(&kept_own_profile_text(task));
         if let Some((_, reason)) = &task.auto_error {
             msg.push('\n');
             msg.push_str(reason);
@@ -722,9 +737,12 @@ fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask)
         }
         app.toast_for(ctx, msg, 8.0);
     } else if !task.warnings.is_empty() {
-        app.toast_for(ctx, xmp_warnings_text(&task.warnings), 8.0);
+        // (an Auto Import's photos that kept their own profile are said here too, as without warnings)
+        let kept = crate::app::kept_own_profile_text(task.kept_own_profile).filter(|_| task.auto).map(|t| format!("{t}\n\n")).unwrap_or_default();
+        app.toast_for(ctx, kept + &xmp_warnings_text(&task.warnings), 8.0);
     } else if task.auto && task.imported > 0 {
-        app.toast(ctx, crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported)));
+        let added = crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported));
+        app.toast(ctx, added + &kept_own_profile_text(task));
     } else if !task.auto && task.failed > 0 {
         app.toast(ctx, crate::i18n::tr_format!("{} photo{} not readable", task.failed, crate::i18n::plural_s(task.failed)));
     }
@@ -764,7 +782,14 @@ fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
     if task.failed > 0 {
         msg.push_str(&crate::i18n::tr_format!(" · {} not readable", task.failed));
     }
+    msg.push_str(&kept_own_profile_text(task));
     msg
+}
+
+/// The photos that kept their own profile, as the summary says it (empty when none did): their preset's profile is
+/// made for another camera, so the import didn't give them all of it.
+fn kept_own_profile_text(task: &ImportTask) -> String {
+    crate::app::kept_own_profile_text(task.kept_own_profile).map(|t| format!(" · {t}")).unwrap_or_default()
 }
 
 /// The photos among `ids` that are in Recently Deleted (each once).
@@ -802,4 +827,44 @@ fn show_existing(app: &mut LightcraftApp, ctx: &egui::Context, existing: &[u64])
     };
     app.toast_for(ctx, msg, 6.0);
     true
+}
+
+#[cfg(test)]
+mod kept_profile_tests {
+    use super::*;
+
+    /// An Auto Import whose photos kept their own profile says so also when it has XMP warnings to show. Before, the
+    /// warnings-only toast left the count out, so those photos were passed over.
+    #[test]
+    fn an_auto_import_with_warnings_says_which_photos_kept_their_profile() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let mut task = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false).auto();
+        (task.imported, task.kept_own_profile) = (2, 1);
+        task.warnings.push(ImportWarning {
+            path: "/photos/a.jpg".into(),
+            code: ImportWarningCode::UnmappedXmp,
+            profile: None,
+            mode: None,
+            fields: vec!["Foo".into()],
+        });
+        quiet_finish(&mut app, &ctx, &task);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
+        // A failed placement can occur in the same batch as a retained profile and XMP warnings.
+        let reason = "The destination is read-only";
+        task.failed = 1;
+        task.auto_error = Some(("b.jpg".into(), reason.into()));
+        app.ui.toast = None;
+        quiet_finish(&mut app, &ctx, &task);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains(reason) && toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
+        // a browse import says nothing of the kind, as without warnings
+        let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, true);
+        (browse.kept_own_profile, browse.warnings) = (1, task.warnings.clone());
+        app.ui.toast = None;
+        quiet_finish(&mut app, &ctx, &browse);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(!toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
+    }
 }

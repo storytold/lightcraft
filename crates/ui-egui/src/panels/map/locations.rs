@@ -156,10 +156,10 @@ pub fn zoom_for(radius: f64) -> f64 {
     (40_075_016.0 / (r * 2.0 * 3.0)).log2().clamp(2.0, 17.0)
 }
 
-/// A row dragged in the list (egui's drag-and-drop payload): it moves into the folder it is
-/// dropped on, or to the top level when dropped on the list's header.
+/// A row dragged in the list (egui's drag-and-drop payload, with the library it was picked up in):
+/// it moves into the folder it is dropped on, or to the top level when dropped on the list's header.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Moving {
+pub(crate) enum Moving {
     Location(u64),
     Folder(u64),
 }
@@ -252,34 +252,53 @@ fn group<'a>(locations: &'a [SavedLocation], folders: &'a [LocationFolder]) -> C
     by
 }
 
-/// The folders whose photos are all selected, found from the locations' ids in one pass (no id list is
-/// kept per folder). A folder holds a photo when any location in it (at any depth) does.
-fn folders_all_selected(
-    locations: &[SavedLocation],
-    folders: &[LocationFolder],
-    held: &HashMap<u64, Vec<u64>>,
-    selected: &HashSet<u64>,
-) -> HashSet<u64> {
+/// The photos each folder holds (any location in it, at any depth, each photo once), from the
+/// locations' photos `held`. A folder's are its own locations' plus its subfolders', merged deepest
+/// first, so a location's photos are gone through once, not again for every folder above it.
+fn folder_photos(locations: &[SavedLocation], folders: &[LocationFolder], held: &HashMap<u64, Vec<u64>>) -> HashMap<u64, Vec<u64>> {
     let parent: HashMap<u64, Option<u64>> = folders.iter().map(|f| (f.id, f.parent)).collect();
-    // per folder: holds a photo, holds one not selected
-    let mut seen: HashMap<u64, (bool, bool)> = HashMap::new();
-    for l in locations {
-        let ids = held.get(&l.id).map_or(&[][..], Vec::as_slice);
-        if ids.is_empty() {
-            continue;
+    // levels above a folder (a loop, or a folder that is missing, ends the walk)
+    let depth = |id: u64| {
+        let mut at = parent.get(&id).copied().flatten();
+        let mut d = 0;
+        while let Some(p) = at.filter(|_| d < MAX_DEPTH) {
+            d += 1;
+            at = parent.get(&p).copied().flatten();
         }
-        let unselected = ids.iter().any(|id| !selected.contains(id));
-        let mut at = l.folder;
-        // (a loop, or a folder that is missing, ends the walk)
-        for _ in 0..=folders.len() {
-            let Some(f) = at else { break };
-            let e = seen.entry(f).or_default();
-            e.0 = true;
-            e.1 |= unselected;
-            at = parent.get(&f).copied().flatten();
+        d
+    };
+    let mut sets: HashMap<u64, HashSet<u64>> = HashMap::new();
+    for l in locations {
+        if let Some(f) = l.folder.filter(|f| parent.contains_key(f)) {
+            sets.entry(f).or_default().extend(held.get(&l.id).into_iter().flatten().copied());
         }
     }
-    seen.into_iter().filter(|(_, (any, unselected))| *any && !*unselected).map(|(f, _)| f).collect()
+    let mut order: Vec<&LocationFolder> = folders.iter().collect();
+    order.sort_by_key(|f| std::cmp::Reverse(depth(f.id)));
+    for f in order {
+        if let Some(p) = f.parent.filter(|p| parent.contains_key(p))
+            && let Some(mine) = sets.remove(&f.id)
+        {
+            sets.entry(p).or_default().extend(mine.iter().copied());
+            sets.insert(f.id, mine);
+        }
+    }
+    sets.into_iter().map(|(f, s)| (f, s.into_iter().collect())).collect()
+}
+
+/// The folders whose photos (see [`folder_photos`]) are all selected; each folder's photos are
+/// gone through once, and a folder stops at its first photo not selected.
+fn folders_all_selected(folder_held: &HashMap<u64, Vec<u64>>, selected: &HashSet<u64>) -> HashSet<u64> {
+    folder_held
+        .iter()
+        .filter(|(_, ids)| !ids.is_empty() && ids.len() <= selected.len() && ids.iter().all(|id| selected.contains(id)))
+        .map(|(f, _)| *f)
+        .collect()
+}
+
+/// A row's own scope: its widget ids come from `key` (`push_id` would still mix in the draw order).
+fn row_scope(ui: &egui::Ui, key: (&str, u64)) -> egui::UiBuilder {
+    egui::UiBuilder::new().scope_id(ui.scope_id().with(("map-row", key)))
 }
 
 /// What the list draws from: the saved locations and folders, and the photos in view inside each.
@@ -287,13 +306,16 @@ struct Tree<'a> {
     by_parent: Children<'a>,
     /// photos in view inside each location, by id; and how many each folder holds
     held: &'a HashMap<u64, Vec<u64>>,
-    held_folders: &'a HashMap<u64, usize>,
+    held_folders: &'a HashMap<u64, Vec<u64>>,
     /// the folders whose photos are all selected (see [`folders_all_selected`])
     folder_all: &'a HashSet<u64>,
     selected: &'a HashSet<u64>,
     t: &'a Tokens,
     /// Photos are carried from the filmstrip: a location row takes them (its centre becomes theirs).
     carrying: bool,
+    /// The library open ([`lightcraft_engine::Session::library_generation`]): a row's drag payload
+    /// carries it, so a row picked up before another library was opened moves nothing there.
+    library: u64,
     /// The rows drawn, in order, for the keys; and the key the focused row took this frame.
     nav: RefCell<Vec<NavRow>>,
     key: Cell<Option<(Moving, egui::Key)>>,
@@ -371,14 +393,16 @@ impl<'a> Tree<'a> {
             return;
         }
         let (folders, locations) = self.children(parent);
+        // each row's widget ids come from what it shows, not where it is drawn: a folder opening above
+        // the focused row leaves the focus on it
         for f in folders {
-            self.folder_row(ui, m, f, depth, ask);
+            ui.scope_builder(row_scope(ui, ("folder", f.id)), |ui| self.folder_row(ui, m, f, depth, ask));
             if f.open {
                 self.level(ui, m, Some(f.id), depth + 1, ask);
             }
         }
         for l in locations {
-            self.location_row(ui, m, l, depth, ask);
+            ui.scope_builder(row_scope(ui, ("location", l.id)), |ui| self.location_row(ui, m, l, depth, ask));
         }
     }
 
@@ -477,7 +501,7 @@ impl<'a> Tree<'a> {
     }
 
     fn folder_row(&self, ui: &mut egui::Ui, m: &mut MapUi, f: &LocationFolder, depth: usize, ask: &mut Option<Ask>) {
-        let count = self.held_folders.get(&f.id).copied().unwrap_or(0);
+        let count = self.held_folders.get(&f.id).map_or(0, Vec::len);
         let all = self.folder_all.contains(&f.id);
         let row = ui.horizontal(|ui| {
             ui.add_space(6.0 + indent(depth));
@@ -515,7 +539,7 @@ impl<'a> Tree<'a> {
             let spoken = crate::i18n::tr_format!("{name} (folder)", name = f.name);
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, resp.enabled(), picked, spoken.clone()));
             crate::widgets::register_response(format!("map:folder:{}", f.id), resp.rect, &resp);
-            resp.dnd_set_drag_payload(Moving::Folder(f.id));
+            resp.dnd_set_drag_payload((self.library, Moving::Folder(f.id)));
             self.nav_row(ui, &resp, Moving::Folder(f.id), f.parent, f.open);
             if resp.clicked() {
                 *ask = Some(Ask::Folder(f.id, "pick", Value::Null));
@@ -540,11 +564,12 @@ impl<'a> Tree<'a> {
         });
         // a row dropped on a folder goes into it (not onto itself or the folder it is in: nothing to do;
         // a folder onto one it holds: the model refuses)
-        if let Some(p) = row.response.dnd_release_payload::<Moving>() {
-            if self.moves(*p, Some(f.id)) {
-                *ask = Some(Ask::Move(*p, Some(f.id)));
+        // (one picked up in another library: nothing)
+        if let Some(p) = row.response.dnd_release_payload::<(u64, Moving)>().filter(|p| p.0 == self.library) {
+            if self.moves(p.1, Some(f.id)) {
+                *ask = Some(Ask::Move(p.1, Some(f.id)));
             }
-        } else if row.response.dnd_hover_payload::<Moving>().is_some() {
+        } else if row.response.dnd_hover_payload::<(u64, Moving)>().is_some_and(|p| p.0 == self.library) {
             ui.painter().rect_stroke(row.response.rect, 3.0, Stroke::new(1.5, self.t.pick), egui::StrokeKind::Inside);
         }
         // Delete… asks first
@@ -592,7 +617,7 @@ impl<'a> Tree<'a> {
             let label = if l.private { format!("🔒 {}", l.name) } else { l.name.clone() };
             let resp = name_label(ui, m.active_location == Some(l.id), &label).interact(egui::Sense::click_and_drag());
             crate::widgets::register_response(format!("map:location:{}", l.id), resp.rect, &resp);
-            resp.dnd_set_drag_payload(Moving::Location(l.id));
+            resp.dnd_set_drag_payload((self.library, Moving::Location(l.id)));
             self.nav_row(ui, &resp, Moving::Location(l.id), l.folder, false);
             if resp.clicked() {
                 *ask = Some(Ask::Location(l.id, "goto", Value::Null));
@@ -642,7 +667,7 @@ impl<'a> Tree<'a> {
         });
         // Delete… asks first
         if m.confirm_delete == Some(l.id) {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add_space(24.0 + indent(depth));
                 ui.label(egui::RichText::new(crate::i18n::tr_format!("Delete “{name}”?", name = l.name)).small().color(self.t.text));
                 let d = ui.small_button(crate::i18n::tr("Delete"));
@@ -665,10 +690,23 @@ impl<'a> Tree<'a> {
             if !m.radius_typed {
                 text = radius_text(l.radius, unit);
             }
-            ui.horizontal(|ui| {
-                ui.add_space(24.0 + INDENT * depth as f32);
+            // wrapped: at the panel's least width the field, unit, Apply and Cancel don't fit on one line
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(24.0 + indent(depth));
                 let before = text.clone();
                 let begin = ui.data_mut(|d| d.remove_temp::<bool>(radius_begin_key())).unwrap_or(false);
+                // typing or a paste in the field is an edit, even one leaving the text as shown
+                let typing = crate::text_field::focused(ui.ctx(), "field:locationRadius")
+                    && ui.input(|i| {
+                        i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::Text(_)
+                                    | egui::Event::Paste(_)
+                                    | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
+                            )
+                        })
+                    });
                 let r = crate::text_field::TextField::singleline("field:locationRadius", &mut text)
                     .begin_edit(begin)
                     .label(crate::i18n::tr("Radius"))
@@ -676,7 +714,7 @@ impl<'a> Tree<'a> {
                     .select_on_focus(true)
                     .show(ui);
                 // (the text compared: the framework field doesn't mark its response changed)
-                m.radius_typed |= text != before;
+                m.radius_typed |= typing || text != before;
                 if r.ending == Some(crate::text_field::Ending::Return) {
                     done = Some(true);
                 } else if escaped(ui.ctx(), &r, "field:locationRadius") {
@@ -869,7 +907,8 @@ fn row_menu(ui: &egui::Ui, resp: &egui::Response, add: impl FnOnce(&mut egui::Ui
 /// screen), named `label` for screen readers: `Some(Some(name))` when committed, `Some(None)` when
 /// cancelled or left.
 fn rename_field(ui: &mut egui::Ui, widget: &str, label: &str, text: &mut String) -> Option<Option<String>> {
-    let r = crate::text_field::TextField::singleline(widget, text).label(label).width(120.0).show(ui);
+    // what the row's controls leave, so a deep row's field ends inside a narrow navigator
+    let r = crate::text_field::TextField::singleline(widget, text).label(label).width(ui.available_width().min(120.0)).show(ui);
     if !r.editing {
         crate::text_field::focus(ui.ctx(), widget);
         // a row just made may be below the part of the list shown: bring it in view to type into
@@ -918,11 +957,12 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         });
     });
     crate::widgets::register(ui, "map:locations:header", header.response.rect);
-    // a row dropped on the header goes to the top level
-    if let Some(p) = header.response.dnd_release_payload::<Moving>() {
+    // a row dropped on the header goes to the top level (one picked up in another library: nothing)
+    let library = app.session.library_generation();
+    if let Some(p) = header.response.dnd_release_payload::<(u64, Moving)>().filter(|p| p.0 == library) {
         // (tree is made below: the drop is checked there)
-        dropped_on_header = Some(*p);
-    } else if header.response.dnd_hover_payload::<Moving>().is_some() {
+        dropped_on_header = Some(p.1);
+    } else if header.response.dnd_hover_payload::<(u64, Moving)>().is_some_and(|p| p.0 == library) {
         ui.painter().rect_stroke(header.response.rect, 3.0, Stroke::new(1.5, t.pick), egui::StrokeKind::Inside);
     }
     ui.add_space(6.0);
@@ -952,32 +992,29 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         ui.add_space(4.0);
     }
     let selected: HashSet<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
-    // which photos each location and folder holds: found again only when the points or what the
-    // locations hold change (not when a folder is opened or closed)
+    // which photos each location and folder holds: found again only when the points, what the
+    // locations hold or the location filter's narrowing change (not when a folder is opened or closed)
     let revision = app.session.map.locations.membership_revision();
-    if app.map_points.inside.as_ref().is_none_or(|(r, _)| *r != revision) {
-        let saved = &app.session.map.locations;
+    // while the location filter narrows the photos in view, only the ones it leaves (the selection follows it)
+    let narrowed = app.session.narrow.is_some().then(|| app.session.visible_shared());
+    let key = (revision, narrowed.as_ref().map_or(0, |(g, _)| *g));
+    let locations = app.session.map.locations.list().to_vec();
+    let folders = app.session.map.locations.folders().to_vec();
+    if app.map_points.inside.as_ref().is_none_or(|(k, _)| *k != key) {
+        let shown: Option<HashSet<u64>> = narrowed.map(|(_, ids)| ids.iter().map(|p| p.0).collect());
         // one index of the points by latitude: each circle looks only at those in its band
         // shortcut: each location keeps the ids of its photos (its checkbox selects them), so many large
         // overlapping locations hold many ids; keep counts and find the ids on a click if that shows up
-        let index = lightcraft_engine::locations::PositionIndex::new(app.map_points.points.iter().map(|p| (p.id, Some((p.pos.lat, p.pos.lon)))));
-        let inside: HashMap<u64, Vec<u64>> = saved.list().iter().map(|l| (l.id, index.inside(&l.circle()))).collect();
-        let folders: HashMap<u64, usize> = saved
-            .folders()
-            .iter()
-            .map(|f| {
-                let union: HashSet<u64> = saved.locations_in(f.id).iter().filter_map(|l| inside.get(&l.id)).flatten().copied().collect();
-                (f.id, union.len())
-            })
-            .collect();
-        app.map_points.inside = Some((revision, inside));
-        app.map_points.folder_inside = folders;
+        let index = lightcraft_engine::locations::PositionIndex::new(
+            app.map_points.points.iter().filter(|p| shown.as_ref().is_none_or(|s| s.contains(&p.id))).map(|p| (p.id, Some((p.pos.lat, p.pos.lon)))),
+        );
+        let inside: HashMap<u64, Vec<u64>> = locations.iter().map(|l| (l.id, index.inside(&l.circle()))).collect();
+        app.map_points.folder_inside = folder_photos(&locations, &folders, &inside);
+        app.map_points.inside = Some((key, inside));
     }
-    let locations = app.session.map.locations.list().to_vec();
-    let folders = app.session.map.locations.folders().to_vec();
     let none = HashMap::new();
     let held = app.map_points.inside.as_ref().map_or(&none, |(_, h)| h);
-    let folder_all = folders_all_selected(&locations, &folders, held, &selected);
+    let folder_all = folders_all_selected(&app.map_points.folder_inside, &selected);
     let tree = Tree {
         by_parent: group(&locations, &folders),
         held,
@@ -986,6 +1023,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
         selected: &selected,
         t: &t,
         carrying: app.ui.dragging_photos.is_some(),
+        library,
         nav: RefCell::new(Vec::new()),
         key: Cell::new(None),
     };
@@ -1045,7 +1083,8 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
             };
             match r {
                 // moved perhaps into a closed folder, where it can't be seen: say so
-                Ok(_) => {
+                Ok(v) => {
+                    report(app, &ctx, Ok(v));
                     let name = name.unwrap_or_default();
                     m.said = Some(match to.and_then(|f| app.session.map.locations.folder(f)) {
                         Some(f) => crate::i18n::tr_format!("Moved “{name}” into “{folder}”", name = name, folder = f.name),
@@ -1080,8 +1119,10 @@ fn new_location(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, cen
     }
     match app.run("map.location.add", p) {
         Ok(v) => {
-            if let Err(e) = reveal(app, v["folder"].as_u64()) {
-                app.toast(ctx, e);
+            // made, but maybe not written (`notSaved`): said once, after the reveal's own writes
+            match reveal(app, v["folder"].as_u64()) {
+                Ok(last) => report(app, ctx, Ok(last.unwrap_or_else(|| v.clone()))),
+                Err(e) => app.toast(ctx, e),
             }
             m.active_location = v["id"].as_u64();
             // one name at a time: a folder's open field is left
@@ -1094,16 +1135,32 @@ fn new_location(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, cen
 }
 
 /// Open `folder` and every folder above it, so a row just made in it is listed (and named in place).
-pub(super) fn reveal(app: &mut LightcraftApp, folder: Option<u64>) -> Result<(), String> {
+/// Returns the answer of the last write, if any: each write saves the whole file, so a later one that
+/// succeeds clears an earlier `notSaved`, and a failing one keeps it.
+pub(super) fn reveal(app: &mut LightcraftApp, folder: Option<u64>) -> Result<Option<Value>, String> {
+    let mut last = None;
     let mut at = folder;
     for _ in 0..MAX_DEPTH {
-        let Some(f) = at.and_then(|id| app.session.map.locations.folder(id).cloned()) else { return Ok(()) };
+        let Some(f) = at.and_then(|id| app.session.map.locations.folder(id).cloned()) else { break };
         if !f.open {
-            app.run("map.folder.update", json!({"id": f.id, "open": true}))?;
+            last = Some(app.run("map.folder.update", json!({"id": f.id, "open": true}))?);
         }
         at = f.parent;
     }
-    Ok(())
+    Ok(last)
+}
+
+/// A refusal, or a change made but not written to disk (`notSaved`: the engine keeps it and
+/// writes it with the next change), as a toast.
+fn report(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>) {
+    match r {
+        Err(e) => app.toast(ctx, e),
+        Ok(v) => {
+            if let Some(e) = v.get("notSaved").and_then(Value::as_str) {
+                app.toast(ctx, crate::i18n::tr_format!("Changed, but the saved locations could not be written: {error}", error = e));
+            }
+        }
+    }
 }
 
 /// The folder button and New Folder Inside: a folder in `parent` (which opens, with those above it),
@@ -1114,8 +1171,9 @@ fn new_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, paren
     let parent = parent.filter(|f| app.session.map.locations.folder(*f).is_some());
     match app.run("map.folder.add", json!({"name": name, "parent": parent})) {
         Ok(v) => {
-            if let Err(e) = reveal(app, parent) {
-                app.toast(ctx, e);
+            match reveal(app, parent) {
+                Ok(last) => report(app, ctx, Ok(last.unwrap_or_else(|| v.clone()))),
+                Err(e) => app.toast(ctx, e),
             }
             m.renaming_folder = v["id"].as_u64().map(|id| (id, name));
             m.renaming = None;
@@ -1170,16 +1228,20 @@ fn act_folder(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, id: u
         }
         _ => Ok(Value::Null),
     };
-    if let Err(e) = r {
-        app.toast(ctx, e);
-    }
+    report(app, ctx, r);
 }
 
 /// Add the photos in view inside location or folder `id` (`command`: its `….photos`) to the
 /// selection, or take them out of it (the active one kept when it stays).
 fn select_inside(app: &mut LightcraftApp, command: &str, id: u64, add: bool) -> Result<Value, String> {
     let found = app.session.execute(command, &json!({"id": id, "inView": true})).map_err(|e| e.to_string())?;
-    let inside: Vec<u64> = found["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    let mut inside: Vec<u64> = found["ids"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+    // while the location filter narrows the photos in view, only the ones it leaves: the selection follows it
+    if app.session.narrow.is_some() {
+        let (_, shown) = app.session.visible_shared();
+        let shown: HashSet<u64> = shown.iter().map(|p| p.0).collect();
+        inside.retain(|id| shown.contains(id));
+    }
     if add {
         return app.run("library.select", json!({"ids": inside, "mode": "add"}));
     }
@@ -1301,9 +1363,7 @@ fn act(app: &mut LightcraftApp, ctx: &egui::Context, m: &mut MapUi, view: (&mut 
         },
         _ => Ok(Value::Null),
     };
-    if let Err(e) = r {
-        app.toast(ctx, e);
-    }
+    report(app, ctx, r);
 }
 
 /// `map.state` → `locations`: each location drawn last frame `{id, x, y, radiusPx, active}`.
@@ -1338,10 +1398,13 @@ mod tests {
             folder: Some(folder),
         };
         let locations = [loc(10, 1), loc(11, 2)];
-        let held = HashMap::from([(10, vec![7]), (11, vec![8, 9])]);
-        let all = folders_all_selected(&locations, &folders, &held, &HashSet::from([7, 8, 9]));
+        // (photo 7 is in both locations: the outer folder holds it once)
+        let held = HashMap::from([(10, vec![7]), (11, vec![7, 8, 9])]);
+        let photos = folder_photos(&locations, &folders, &held);
+        assert_eq!(photos.get(&1).map(Vec::len), Some(3), "{photos:?}");
+        let all = folders_all_selected(&photos, &HashSet::from([7, 8, 9]));
         assert!(all.contains(&1) && all.contains(&2));
-        let some = folders_all_selected(&locations, &folders, &held, &HashSet::from([7, 8]));
+        let some = folders_all_selected(&photos, &HashSet::from([7, 8]));
         assert!(!some.contains(&1) && !some.contains(&2));
     }
 
@@ -1423,7 +1486,7 @@ mod tests {
         ctx.enable_accesskit();
         let folders = [LocationFolder { id: 1, name: "Trips".into(), parent: None, open: true }];
         let locations = [SavedLocation { id: 2, name: "Home".into(), lat: 1.0, lon: 1.0, radius: 100.0, private: false, folder: Some(1) }];
-        let (held, held_folders) = (HashMap::from([(2, vec![7])]), HashMap::from([(1, 1usize)]));
+        let (held, held_folders) = (HashMap::from([(2, vec![7])]), HashMap::from([(1, vec![7])]));
         let selected = HashSet::new();
         let t = Tokens::get(&ctx);
         let tree = Tree {
@@ -1434,6 +1497,7 @@ mod tests {
             selected: &selected,
             t: &t,
             carrying: false,
+            library: 0,
             nav: RefCell::new(Vec::new()),
             key: Cell::new(None),
         };
