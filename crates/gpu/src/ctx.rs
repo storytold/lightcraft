@@ -1268,6 +1268,50 @@ mod tests {
         }
     }
 
+    /// The finish kernel holds a colour to a colour table's space (`lut_hold`: powers and two matrix products) only
+    /// for a table that clips to it in HDR, behind a branch of its own: never inside a `select` (which evaluates both
+    /// sides) or anywhere else every pixel with a table on would pay for it. Before, it sat in a `select`.
+    #[test]
+    fn the_finish_kernel_holds_to_a_tables_space_only_in_a_branch_of_its_own() {
+        use wgpu::naga::{Block, Function, Handle, Statement};
+        // (the calls of `hold` the block makes outside a branch whose block calls nothing else)
+        fn unguarded(b: &Block, hold: Handle<Function>, out: &mut usize) {
+            for st in b.iter() {
+                match st {
+                    Statement::Call { function, .. } if *function == hold => *out += 1,
+                    Statement::If { accept, reject, .. } => {
+                        for side in [accept, reject] {
+                            let calls: Vec<_> =
+                                side.iter().filter_map(|s| if let Statement::Call { function, .. } = s { Some(*function) } else { None }).collect();
+                            if calls != [hold] {
+                                unguarded(side, hold, out);
+                            }
+                        }
+                    }
+                    Statement::Block(inner) => unguarded(inner, hold, out),
+                    Statement::Loop { body, continuing, .. } => {
+                        unguarded(body, hold, out);
+                        unguarded(continuing, hold, out);
+                    }
+                    Statement::Switch { cases, .. } => cases.iter().for_each(|c| unguarded(&c.body, hold, out)),
+                    _ => {}
+                }
+            }
+        }
+        let finish = super::MODULES.iter().find(|m| m.src.contains("fn lut_hold(")).unwrap();
+        let module = wgpu::naga::front::wgsl::parse_str(&super::module_source(finish, &super::constants())).unwrap();
+        let hold = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("lut_hold")).unwrap().0;
+        let mut out = 0;
+        for (_, f) in module.functions.iter() {
+            unguarded(&f.body, hold, &mut out);
+        }
+        for e in &module.entry_points {
+            unguarded(&e.function.body, hold, &mut out);
+        }
+        assert_eq!(out, 0, "`lut_hold` runs outside a branch of its own");
+        assert!(super::MODULES.iter().all(|m| !m.src.contains("select(e, lut_hold(")));
+    }
+
     #[test]
     fn limits_override_parses() {
         assert_eq!(super::parse_limits("webgpu"), Some((128 << 20, 256 << 20)));

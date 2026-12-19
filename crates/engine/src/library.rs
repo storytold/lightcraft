@@ -1095,7 +1095,7 @@ impl Session {
         let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
         self.lut_profiles = luts;
         settings.warnings.extend(refused);
-        crate::cmd::lut_profiles::register_all(self, profiles.as_deref());
+        settings.warnings.extend(crate::cmd::lut_profiles::register_all(self, profiles.as_deref()));
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
         self.keyword_sets = prefs.keyword_sets;

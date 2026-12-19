@@ -64,6 +64,7 @@ Beta-blocking gaps (B) total **~230–430 h**; with the stability and platform w
 ## Closed recently (kept for calibration)
 
 - 2026-11-19: Reload refreshes same-file originals and copies together with one probe, keeps all selected metadata targets, and leaves independently relinked copies on their own file. Reload freshness follows the family and file; preview rechecks also cover copies whose parent uses another file or is already current. Edits, legacy shutter repair and one-step Undo are preserved. Existing feature hardened; no ranked gap or readiness estimate changes.
+- 2026-11-01: Add to Album in the Photo and photo context menus follows the sidebar folder hierarchy and custom ordering (#3525, the remaining menu portion of #2362). Only ordinary albums are destinations; empty and smart-only folders are omitted. No ranked gap or headline feature count closes.
 
 - 2026-11-04: persistent ignore/restore for individual and selected faces (#1873), with catalog-only Undo/Redo and paginated review without a recognition model. People remains partial: separated unnamed clusters and per-person rejection are not included; no ranked gap or headline count closes.
 
@@ -120,6 +121,7 @@ Offline Fill view fills missing City, State and Country in the current folder/fi
 | 2026-11-12 | patch | Gap 19: film-negative conversion no longer needs a plug-in (Photo ▸ Convert Negative); the gap stays open, hours unchanged |
 | 2026-11-11 | patch | LRC-LIB-PEOPLE: ignored faces use catalog format 14 after Lens Blur took format 13 on main; the upgrade preserves Lens Blur, shared masks and earlier ignore decisions; no ranked gap/count change |
 | 2026-11-09 | patch | LRC-LIB-PEOPLE: require reviewed boxes in every ignore action, make retries no-ops, expose retained metadata/page/error details, follow changed photos in a derived ignored-face index, and cover literal legacy masks/faces plus Detect Faces catalog-only history; partial status and counts unchanged |
+| 2026-11-09 | minor | Add to Album follows the sidebar folder order on both menus (#3525). Deep branches are bounded, user names stay literal, and the control menu tree documents its optional submenu ID. Ranked gaps and feature counts are unchanged. |
 | 2026-11-16 | minor | LR-VIEW-SECONDWINDOW: a **2** display toggle makes the existing second window accessible from the bottom toolbar; no ranked gap closes, estimates and readiness counts unchanged |
 | 2026-11-01 | minor | Gap 13: Lightroom catalog backup zips import directly, and a backup of an imported catalog adds no collection twice (#2592); the gap stays open |
 | 2026-11-07 | correction | Compressed ORF sensor support withdrawn pending provenance review; embedded preview fallback remains. Coverage regenerated without the removed decoder: 557 verified, 665 unverified, 187 preview-only, 37 unsupported; 94% use-weighted coverage. |

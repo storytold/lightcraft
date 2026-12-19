@@ -35,10 +35,12 @@ use serde::{Deserialize, Serialize};
 use crate::Session;
 use crate::media::ProbeInfo;
 
+mod auto_read;
 mod commit;
 mod defaults;
 mod files;
 mod job;
+mod negative_read;
 mod reads;
 mod scan;
 mod types;
@@ -68,7 +70,7 @@ pub use scan::{
 use scan::{library_files, library_hashes};
 pub use types::{
     BackupCopy, Duplicate, FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning, ImportWarningCode,
-    Kept, Moved, OnDeleted, Organize, Skipped,
+    Kept, Moved, NotMeasured, OnDeleted, Organize, Skipped,
 };
 
 mod listed_folders;
