@@ -62,6 +62,35 @@ fn click(h: &mut Headless, id: &str) {
     }
 }
 
+/// Leaving an edited photo saves an automatic version. A failed append leaves
+/// the new selection in memory, so the rating target must still be on screen.
+#[test]
+fn compare_shows_the_new_active_photo_even_when_its_predecessor_could_not_be_saved() {
+    let store = Unplugged::default();
+    let mut s = lightcraft_engine::Session::new();
+    let stores = LibraryStores { dir: "unplugged".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    let ids = s.visible_cloned()[..4].to_vec();
+    let mut app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    app.run("library.select", json!({"ids": &ids[..2], "active": ids[0]})).unwrap();
+    app.run("view.compare", json!({})).unwrap();
+    app.run("library.select", json!({"ids": ids, "active": ids[1]})).unwrap();
+    // Survey keeps every tile selected. Grid replaces the selection with the pair.
+    for (next, keep) in [(ids[2], true), (ids[3], false)] {
+        app.run("develop.set", json!({"control": "light.exposure", "value": 0.4})).unwrap();
+        store.fail.store(true, Ordering::SeqCst);
+        let err = app.run("compare.set", json!({"id": next, "keepSelection": keep})).unwrap_err();
+        assert!(err.contains("drive unplugged"), "{err}");
+        assert!(app.session.unsaved().is_some());
+        assert_eq!(app.session.active(), Some(next));
+        assert_eq!(app.ui.compare, Some((ids[0].0, next.0)));
+        assert_eq!(app.session.selection.ids, if keep { ids.clone() } else { vec![ids[0], next] });
+        store.fail.store(false, Ordering::SeqCst);
+        app.run("photo.rate", json!({"rating": 4, "ids": [next]})).unwrap();
+        assert!(app.session.unsaved().is_none());
+    }
+}
+
 #[test]
 fn quitting_with_unsaved_changes_asks_first() {
     let store = Unplugged::default();

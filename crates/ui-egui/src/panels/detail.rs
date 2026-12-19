@@ -62,7 +62,7 @@ pub(crate) use info::{draw_focus_point, failed_pill, loupe_pill, rendering_overd
 use lens_blur::{lens_blur_brush_overlay, lens_blur_shape_overlay};
 use look_ahead::BEHIND;
 pub use look_ahead::LookAhead;
-pub(crate) use look_ahead::{Prepare, look_ahead};
+pub(crate) use look_ahead::{Prepare, look_ahead, thumbs_around};
 use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_overlay};
 pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};

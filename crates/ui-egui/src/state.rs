@@ -17,7 +17,7 @@ pub use settings::{
 pub use view::{
     BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP, FOCUS_KEYWORDS_PASSES,
     InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH,
-    RightPanel, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+    RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
 };
 
 /// Which photo to show on the second display. Photo ids only apply
@@ -760,8 +760,12 @@ pub struct UiState {
     pub lights_out: LightsOut,
     /// Window ▸ Second Window.
     pub second_window: bool,
+    pub second_view: SecondView,
     #[serde(skip)]
     pub second_follow: SecondFollow,
+    /// The second window keeps its own left and right photos as focus moves between them.
+    #[serde(skip)]
+    pub second_compare: Option<(lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId)>,
     /// Grid or filmstrip thumbnail under the pointer or keyboard focus this frame.
     #[serde(skip)]
     pub second_hover: Option<lightcraft_catalog::PhotoId>,
@@ -1152,7 +1156,9 @@ impl Default for UiState {
             lights_out: LightsOut::On,
             slideshow: None,
             second_window: false,
+            second_view: SecondView::Loupe,
             second_follow: SecondFollow::Normal,
+            second_compare: None,
             second_hover: None,
             keyword_painter: None,
             keyword_painter_text: String::new(),
@@ -1226,6 +1232,13 @@ impl UiState {
     pub fn forget_hidden_panels_once_shown(&mut self) {
         if self.hidden_panels.is_some() && !self.no_panel_shown() {
             self.hidden_panels = None;
+        }
+    }
+
+    /// Keep the second window's pane order across `ui.set` even when the right photo is active.
+    pub(crate) fn keep_second_compare(&mut self, current: &Self) {
+        if self.second_window && self.second_view == SecondView::Compare {
+            self.second_compare = current.second_compare;
         }
     }
 
