@@ -22,7 +22,11 @@ fn detail(panel: &str) -> Headless {
 }
 
 fn detail_with_app(app: LightcraftApp, panel: &str) -> Headless {
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    detail_sized(app, panel, [1200.0, 800.0])
+}
+
+fn detail_sized(app: LightcraftApp, panel: &str, size: [f32; 2]) -> Headless {
+    let mut h = Headless::new(app, size, 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": panel}), T);
@@ -1243,7 +1247,9 @@ fn smart_album_rule_editor_creates_and_edits() {
 /// picking a field from a submenu changes the rule and gives it an operator of that field.
 #[test]
 fn smart_album_field_menu_groups_fields_in_submenus() {
-    let mut h = detail("panel.edit");
+    // (a window tall enough for the whole field menu below the rule's field button)
+    let services = Services { png: None, ..Default::default() };
+    let mut h = detail_sized(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), "panel.edit", [1200.0, 900.0]);
     exec(&mut h, "dialog.smartAlbum", json!({"name": "Grouped"}));
     let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
     let r = h.request("ui.clickWidget", json!({"id": "ruleField:rules-0"}), T);

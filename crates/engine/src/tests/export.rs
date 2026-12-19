@@ -793,6 +793,38 @@ fn export_sidecars_follow_the_conflict_policy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An Original export's sidecar carries the film fields under the export's metadata policy, as a rendered export does:
+/// All writes the three, All except camera the stock only, Copyright and None none.
+#[test]
+fn an_original_exports_sidecar_follows_the_metadata_policy_for_film_fields() {
+    use crate::export::{Destination, MetadataPolicy};
+    let (mut s, id, dir, _src, _) = library_with_jpeg("export-film-policy");
+    let params = json!({"ids": [id.0], "filmStock": "Portra 400", "filmCamera": "Pentax K1000", "filmLens": "SMC 50mm f/2"});
+    s.execute("photo.setMeta", &params).unwrap();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let to = Destination { dir: out.to_string_lossy().to_string(), exact: None };
+    for (policy, want) in [
+        (MetadataPolicy::All, [true, true, true]),
+        (MetadataPolicy::AllExceptCamera, [true, false, false]),
+        (MetadataPolicy::Copyright, [false, false, false]),
+        (MetadataPolicy::None, [false, false, false]),
+    ] {
+        let o = ExportOptions {
+            format: ExportFormat::Original,
+            naming: "{name}".into(),
+            metadata: policy,
+            conflict: crate::export::Conflict::Overwrite,
+            ..Default::default()
+        };
+        disk_batch(&mut s, id, &o, &to).unwrap();
+        let xmp = std::fs::read_to_string(out.join("IMG_1.xmp")).unwrap();
+        let has = ["lc:filmStock", "lc:filmCamera", "lc:filmLens"].map(|name| xmp.contains(name));
+        assert_eq!(has, want, "{policy:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Issue #93: the native writer truncated the target first; a failure mid-write (full disk,
 /// unplugged drive) now leaves the previous file intact and no partial one.
 #[test]

@@ -698,7 +698,7 @@ fn a_profiles_folder_that_cant_be_made_fails_each_file() {
     std::fs::create_dir_all(&files).unwrap();
     std::fs::write(files.join("cam.dcp"), write_dcp(&swapping_profile("Cam")).unwrap()).unwrap();
     std::fs::write(files.join("warm.cube"), "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
-    let look = crate::tests::look_profiles::look_xmp("No Folder", Some("No Folder Pack"), "AB12", r#"crs:Contrast2012="+30""#, false);
+    let look = crate::tests::look_profiles::look_xmp("No Folder", Some("No Folder Pack"), "AB12", r#"crs:Contrast2012="+30""#, None);
     std::fs::write(files.join("look.xmp"), look).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();

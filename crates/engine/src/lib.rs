@@ -2879,6 +2879,12 @@ impl Session {
     pub fn selected(&self) -> Vec<PhotoId> {
         if self.selection.ids.is_empty() { self.selection.active.into_iter().collect() } else { self.selection.ids.clone() }
     }
+
+    /// [`Self::selected`] as album commands take it: a collapsed stack shows as one photo, but the
+    /// stack is what was picked, so it comes whole (issue #4977). Ids named outright stay as they are.
+    pub fn selected_with_stacks(&self) -> Vec<PhotoId> {
+        self.catalog.with_collapsed_stacks(&self.selected())
+    }
 }
 
 /// Automatic versions kept per photo.

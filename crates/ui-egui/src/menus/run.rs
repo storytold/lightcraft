@@ -221,6 +221,37 @@ fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, Strin
     }
 }
 
+fn histogram_command(app: &mut LightcraftApp, command: &str, p: &Value) -> Result<Value, String> {
+    use crate::state::HistogramMode;
+    let mode = match p.get("mode").filter(|v| !v.is_null()) {
+        Some(value) => Some(serde_json::from_value::<HistogramMode>(value.clone()).map_err(|_| format!("{command}: mode must be rgb or lab"))?),
+        None => None,
+    };
+    let mut channels = app.ui.lab_channels;
+    let mut setting = command == "view.setHistogram" || mode.is_some();
+    for (field, key) in channels.iter_mut().zip(["l", "a", "b"]) {
+        if let Some(on) = bool_param(command, p, key)? {
+            *field = on;
+            setting = true;
+        }
+    }
+    if !channels.contains(&true) {
+        return Err(format!("{command}: keep at least one Lab channel visible"));
+    }
+    let visibility = bool_param(command, p, "show")?;
+    let toggle = !setting && visibility.is_none();
+    let show = visibility.unwrap_or(if toggle { !app.ui.histogram } else { app.ui.histogram });
+    let mode = mode.unwrap_or(app.ui.histogram_mode);
+    crate::panels::histogram::prepare_change(app, show, mode)?;
+    app.ui.histogram = show;
+    app.ui.histogram_mode = mode;
+    app.ui.lab_channels = channels;
+    if toggle {
+        return Ok(Value::Null);
+    }
+    Ok(json!({"show":show,"mode":mode,"l":channels[0],"a":channels[1],"b":channels[2]}))
+}
+
 /// Refuse `selectArea: true` where the controls would not stay open: they close at once unless the Edit panel is
 /// open, the view is not full screen and a scope (`scope` once `show` is applied, or another one) is on.
 fn scope_selectable(app: &LightcraftApp, command: &str, p: &Value, scope: crate::state::Scope, show: bool) -> Result<(), String> {
@@ -1296,10 +1327,7 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             Ok(json!({"on": app.ui.hdr_visualize}))
         }
         "view.softProof" => view_soft_proof_command(app, id, p),
-        "view.histogram" => {
-            app.ui.histogram = !app.ui.histogram;
-            Ok(Value::Null)
-        }
+        "view.histogram" | "view.setHistogram" => histogram_command(app, id, p),
         "view.pixelValues" => {
             // {show?, format?: rgb | rgbPercent | hsl | hsb | lab}; no params toggles the strip, a
             // format alone leaves it shown or hidden; a bad value changes nothing
@@ -2911,10 +2939,10 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
     v["failed"].as_array().into_iter().flatten().map(failed_line)
 }
 
-/// What an import says about the profiles it imported (`rows`: `{existing?, updated?, colorTable?, cameraModel?,
-/// unmapped?}` each, see [`profile_row_note`]): how many are new, how many were updated by a new version of their file,
-/// how many were there already (the same file again), and for
-/// each what of them can't be used — their colour table (missing from its file, or not supported), the
+/// What an import says about the profiles it imported (`rows`: `{existing?, updated?, colorTable?, tableError?,
+/// curveAssumed?, cameraModel?, unmapped?}` each, see [`profile_row_note`]): how many are new, how many were updated by
+/// a new version of their file, how many were there already (the same file again), and for
+/// each what of them can't be used — their colour table (and why), the
 /// camera they are made for — and the settings they don't carry over. Each clause speaks of its own profiles only.
 fn profile_news(rows: &[Value], news: &mut ImportNews) {
     let (old, new): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|i| i["existing"] == true);
@@ -2966,14 +2994,21 @@ fn profile_notes(rows: &[&Value]) -> String {
     out
 }
 
-/// What the toast says about one imported profile's row (`{colorTable?, cameraModel?}`): fixed messages with the
-/// camera as a parameter, so each is one translatable message (the row's English `note` is for the control channel,
-/// never looked up). `None`: nothing to say.
+/// What the toast says about one imported profile's row (`{colorTable?, tableError?, curveAssumed?, cameraModel?}`):
+/// fixed messages with the reason and the camera as parameters, so each is one translatable message (the row's
+/// English `note` is for the control channel, not looked up). `None`: nothing to say.
 pub(crate) fn profile_row_note(r: &Value) -> Option<String> {
+    let reason = r["tableError"].as_str().map(str::trim).filter(|e| !e.is_empty());
     let mut said: Vec<String> = Vec::new();
-    match r["colorTable"].as_str() {
-        Some("notSupported") => said.push(crate::i18n::tr("its colour table isn't supported yet").to_string()),
-        Some("missing") => said.push(crate::i18n::tr("its colour table is missing from its file").to_string()),
+    match (r["colorTable"].as_str(), reason) {
+        (Some("notSupported"), Some(reason)) => said.push(crate::i18n::tr_format!("its colour table can't be used: {reason}", reason = reason)),
+        (Some("notSupported"), None) => said.push(crate::i18n::tr("its colour table can't be used").to_string()),
+        (Some("unreadable"), Some(reason)) => said.push(crate::i18n::tr_format!("its colour table can't be read now: {reason}", reason = reason)),
+        (Some("unreadable"), None) => said.push(crate::i18n::tr("its colour table can't be read now").to_string()),
+        (Some("missing"), _) => said.push(crate::i18n::tr("its colour table is missing from its file").to_string()),
+        (Some("supported"), _) if r["curveAssumed"] == true => {
+            said.push(crate::i18n::tr("its colour table applies with an assumed tone curve (Rec. 2020's)").to_string());
+        }
         _ => {}
     }
     if let Some(camera) = r["cameraModel"].as_str().filter(|c| !c.trim().is_empty()) {

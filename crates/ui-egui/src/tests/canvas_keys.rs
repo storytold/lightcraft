@@ -51,6 +51,529 @@ fn key(h: &mut Headless, name: &str, shift: bool) {
     h.step();
 }
 
+fn put_faces(h: &mut Headless, count: usize) {
+    let id = h.app.session.active().unwrap();
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.regions = (0..count)
+        .map(|i| {
+            let x = 0.2 + i as f64 * 0.3;
+            lightcraft_meta::Region {
+                rect: lightcraft_geom::Rect { x0: x, y0: 0.3, x1: x + 0.2, y1: 0.6 },
+                kind: lightcraft_meta::RegionKind::Face,
+                name: None,
+                description: None,
+            }
+        })
+        .collect();
+    h.app.session.commit("setup", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+}
+
+fn focus_faces(h: &mut Headless, count: usize) {
+    let id = h.app.session.active().unwrap();
+    put_faces(h, count);
+    exec(h, "view.faceBoxes", json!({"show":true}));
+    h.view.ctx.enable_accesskit();
+    focus(h, &format!("face:{}:0", id.0));
+}
+
+#[test]
+fn face_box_tabs_move_resize_and_delete_in_view_coordinates_without_deleting_the_photo() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 1);
+    exec(&mut h, "photo.rotateRight", json!({"ids":[id.0]}));
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    h.view.ctx.enable_accesskit();
+    h.step();
+    h.step();
+    let handle = canvas_keys::id(&format!("face:{}:0", id.0));
+    let focused = |h: &Headless| h.view.ctx.memory(|m| m.focused()) == Some(handle);
+    for _ in 0..200 {
+        key(&mut h, "tab", false);
+        if focused(&h) {
+            break;
+        }
+    }
+    assert!(focused(&h), "Tab reaches the face with the pointer away from it");
+    let accessible = h.view.accesskit.as_ref().unwrap();
+    let node =
+        accessible.nodes.iter().map(|(_, n)| n).find(|n| n.label().is_some_and(|s| s.starts_with("Add name") && s.contains("editable"))).unwrap();
+    assert_eq!(node.role(), egui::accesskit::Role::Button);
+    assert!(node.supports_action(egui::accesskit::Action::Focus));
+    let shown = |h: &Headless| {
+        let photo = h.app.session.catalog.photo(id).unwrap();
+        photo.develop.orientation.map_norm_rect(photo.meta.regions[0].rect)
+    };
+    let before = shown(&h);
+    key(&mut h, "right", false);
+    let moved = shown(&h);
+    assert!(moved.x0 > before.x0 && moved.x1 > before.x1);
+    assert_eq!(moved.y0, before.y0);
+    assert!(focused(&h));
+    key(&mut h, "down", true);
+    let resized = shown(&h);
+    assert!(resized.y1 > moved.y1 && resized.y0 == moved.y0);
+    assert!(focused(&h));
+    key(&mut h, "delete", false);
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert!(photo.meta.regions.is_empty() && !photo.deleted);
+    assert_eq!(h.app.session.active(), Some(id));
+    for expected in [resized, moved, before] {
+        exec(&mut h, "edit.undo", json!({}));
+        assert_eq!(shown(&h), expected);
+    }
+}
+
+#[test]
+fn face_box_tab_order_is_independent_of_the_hovered_box() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap().0;
+    put_faces(&mut h, 2);
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    h.view.ctx.enable_accesskit();
+    h.step();
+    let first = format!("face:{id}:0");
+    let second = format!("face:{id}:1");
+    let center = h.app.widgets.iter().find(|(w, _)| *w == format!("canvasHandle:{first}")).unwrap().1.center();
+    h.events.push(egui::Event::PointerMoved(center));
+    h.step();
+    let handles = [canvas_keys::id(&first), canvas_keys::id(&second)];
+    let mut visited = Vec::new();
+    for _ in 0..200 {
+        key(&mut h, "tab", false);
+        if let Some(focused) = h.view.ctx.memory(|m| m.focused()).filter(|id| handles.contains(id)) {
+            visited.push(focused);
+            if visited.len() == handles.len() {
+                break;
+            }
+        }
+    }
+    assert_eq!(visited, handles);
+}
+
+#[test]
+fn an_external_face_removal_does_not_transfer_delete_to_the_next_face() {
+    let mut h = detail("panel.edit");
+    h.app.ui.settings.confirm_delete = false;
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 2);
+    let other = h.app.session.catalog.photo(id).unwrap().meta.regions[1].clone();
+    exec(&mut h, "photo.removeRegion", json!({"id":id,"index":0}));
+    key(&mut h, "delete", false);
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert_eq!(photo.meta.regions, [other]);
+    assert!(!photo.deleted && h.app.ui.dialog.is_none());
+}
+
+#[test]
+fn a_small_imported_face_can_move_without_shrinking_or_changing_its_size() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 1);
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    let before = lightcraft_geom::Rect { x0: 0.2, y0: 0.3, x1: 0.203, y1: 0.304 };
+    meta.regions[0].rect = before;
+    h.app.session.commit("small imported box", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    focus(&mut h, &format!("face:{}:0", id.0));
+    key(&mut h, "right", false);
+    let moved = h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+    assert!(moved.x0 > before.x0 && (moved.width() - before.width()).abs() < 1e-12);
+    assert_eq!((moved.y0, moved.y1), (before.y0, before.y1));
+    let smaller = lightcraft_geom::Rect { x1: moved.x0 + moved.width() / 2.0, ..moved };
+    assert!(h.app.run("photo.setRegion", json!({"id":id,"index":0,"rect":smaller})).is_err());
+    key(&mut h, "right", true);
+    let wider = h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+    assert!(wider.width() > moved.width());
+    assert_eq!((wider.y0, wider.y1), (moved.y0, moved.y1));
+}
+
+#[test]
+fn removing_the_last_face_by_keyboard_keeps_repeated_delete_off_the_photo() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    h.app.ui.settings.confirm_delete = false;
+    focus_faces(&mut h, 1);
+    for (pressed, repeat) in [(true, false), (true, true), (false, false)] {
+        h.events.push(egui::Event::Key { key: egui::Key::Delete, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE });
+        h.step();
+    }
+    key(&mut h, "delete", false);
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert!(photo.meta.regions.is_empty());
+    assert!(!photo.deleted, "a held key or another press escaped the face overlay");
+    assert_eq!(h.app.session.active(), Some(id));
+    assert!(h.app.ui.dialog.is_none());
+    let focus = h.view.ctx.memory(|m| m.focused());
+    assert!(focus.is_some(), "the overlay keeps focus after the last removal");
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let (_, node) = tree.nodes.iter().find(|(id, _)| *id == tree.focus).expect("focused overlay in AccessKit");
+    assert!(node.label().or_else(|| node.value()).is_some_and(|s| s.starts_with("Face boxes")), "{node:?}");
+    key(&mut h, "tab", false);
+    assert_ne!(h.view.ctx.memory(|m| m.focused()), focus, "Tab leaves the face overlay");
+}
+
+#[test]
+fn deleting_a_face_twice_keeps_the_photo_in_its_album_and_the_other_box_intact() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    let album = exec(&mut h, "album.create", json!({"name":"Faces","ids":[id]}));
+    exec(&mut h, "library.source", json!({"kind":"album","id":album["id"]}));
+    focus_faces(&mut h, 2);
+    let other = h.app.session.catalog.photo(id).unwrap().meta.regions[1].rect;
+    key(&mut h, "delete", false);
+    key(&mut h, "delete", false);
+    assert_eq!(h.app.session.visible(), &[id]);
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert_eq!(photo.meta.regions.len(), 1);
+    assert_eq!(photo.meta.regions[0].rect, other);
+    assert!(h.app.ui.dialog.is_none());
+}
+
+#[test]
+fn naming_a_face_by_mouse_leaves_the_arrows_for_photo_navigation() {
+    let mut h = detail("panel.edit");
+    let vis = h.app.session.visible_cloned();
+    let id = vis[0];
+    exec(&mut h, "library.select", json!({"ids":[id.0]}));
+    put_faces(&mut h, 1);
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    h.step();
+    let center = h.app.widgets.iter().find(|(w, _)| *w == format!("canvasHandle:face:{}:0", id.0)).unwrap().1.center();
+    h.events.push(egui::Event::PointerMoved(center));
+    h.step();
+    h.step();
+    let clicked = h.request("ui.clickWidget", json!({"id":"regionLabel:0"}), T);
+    assert_eq!(clicked["ok"], true, "{clicked}");
+    h.step();
+    h.step();
+    assert!(h.app.ui.name_edit.is_some());
+    h.events.push(egui::Event::Text("River".into()));
+    h.step();
+    key(&mut h, "enter", false);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].name.as_deref(), Some("River"));
+    let face = h.app.session.catalog.photo(id).unwrap().meta.regions[0].clone();
+    key(&mut h, "right", false);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0], face);
+    assert_eq!(h.app.session.active(), Some(vis[1]));
+}
+
+#[test]
+fn a_face_replaced_while_naming_does_not_inherit_the_editor_or_delete() {
+    for exit in ["escape", "enter"] {
+        let mut h = detail("panel.edit");
+        h.app.ui.settings.confirm_delete = false;
+        let id = h.app.session.active().unwrap();
+        focus_faces(&mut h, 2);
+        let other = h.app.session.catalog.photo(id).unwrap().meta.regions[1].clone();
+        key(&mut h, "enter", false);
+        h.step();
+        h.step();
+        assert!(h.app.ui.name_edit.is_some());
+        h.events.push(egui::Event::Text("River".into()));
+        h.step();
+        exec(&mut h, "photo.removeRegion", json!({"id":id,"index":0}));
+        key(&mut h, exit, false);
+        key(&mut h, "delete", false);
+        let photo = h.app.session.catalog.photo(id).unwrap();
+        assert_eq!(photo.meta.regions, [other]);
+        assert!(!photo.deleted && h.app.ui.dialog.is_none());
+    }
+}
+
+#[test]
+fn removing_a_face_leaves_the_arrows_for_the_photo_and_modified_delete_for_shortcuts() {
+    let mut h = detail("panel.edit");
+    let vis = h.app.session.visible_cloned();
+    let id = vis[0];
+    exec(&mut h, "library.select", json!({"ids":[id.0]}));
+    h.app.ui.settings.keymap.insert("photo.increaseRating".into(), "Shift+Delete".into());
+    focus_faces(&mut h, 1);
+    let before = h.app.session.catalog.photo(id).unwrap().rating;
+    key(&mut h, "delete", true);
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert!(photo.rating > before);
+    assert_eq!(photo.meta.regions.len(), 1);
+    key(&mut h, "delete", false);
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.regions.is_empty());
+    key(&mut h, "right", false);
+    assert_eq!(h.app.session.active(), Some(vis[1]));
+}
+
+#[test]
+fn a_shift_change_after_delete_does_not_send_the_press_to_the_photo() {
+    for key in [egui::Key::Delete, egui::Key::Backspace] {
+        let mut h = detail("panel.edit");
+        let id = h.app.session.active().unwrap();
+        h.app.ui.settings.confirm_delete = false;
+        focus_faces(&mut h, 1);
+        let press = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        h.events.extend([egui::Event::ModifiersChanged(egui::Modifiers::NONE), press, egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)]);
+        h.step();
+        let photo = h.app.session.catalog.photo(id).unwrap();
+        assert!(!photo.deleted && h.app.ui.dialog.is_none(), "Delete escaped to the photo");
+        assert!(photo.meta.regions.is_empty(), "the unmodified press belongs to the box");
+    }
+}
+
+#[test]
+fn face_arrows_use_shift_at_the_press_even_after_a_release_in_the_same_frame() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 1);
+    let rect = |h: &Headless| h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+    let before = rect(&h);
+    let press = |modifiers| egui::Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers };
+    h.events.extend([
+        egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
+        press(egui::Modifiers::SHIFT),
+        egui::Event::ModifiersChanged(egui::Modifiers::NONE),
+    ]);
+    h.step();
+    let resized = rect(&h);
+    assert!(resized.width() > before.width() && resized.x0 == before.x0);
+    h.events.extend([press(egui::Modifiers::NONE), egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)]);
+    h.step();
+    let moved = rect(&h);
+    assert!(moved.x0 > resized.x0 && (moved.width() - resized.width()).abs() < 1e-12);
+}
+
+#[test]
+fn a_repeated_face_arrow_does_not_swallow_undo_in_the_same_frame() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 1);
+    let original = h.app.session.catalog.photo(id).unwrap().meta.regions.clone();
+    let press = |key, modifiers, repeat| egui::Event::Key { key, physical_key: None, pressed: true, repeat, modifiers };
+    h.events.push(press(egui::Key::ArrowRight, egui::Modifiers::NONE, false));
+    h.step();
+    assert_ne!(h.app.session.catalog.photo(id).unwrap().meta.regions, original);
+    h.events.extend([
+        press(egui::Key::ArrowRight, egui::Modifiers::NONE, true),
+        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+        press(egui::Key::Z, egui::Modifiers::COMMAND, false),
+    ]);
+    h.step();
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions, original);
+}
+
+#[test]
+fn a_face_name_draft_cannot_revive_when_an_identical_box_takes_its_slot_between_frames() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 2);
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    let first = meta.regions[0].clone();
+    meta.regions.insert(1, first.clone());
+    h.app.session.commit("duplicate imported boxes", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    focus(&mut h, &format!("face:{}:0", id.0));
+    key(&mut h, "enter", false);
+    h.step();
+    h.step();
+    h.events.push(egui::Event::Text("River".into()));
+    h.step();
+    assert_eq!(h.app.ui.name_edit.as_ref().unwrap().text, "River");
+    h.app.run("photo.removeRegion", json!({"id":id,"index":0})).unwrap();
+    h.app.run("photo.setRegion", json!({"id":id,"index":1,"rect":first.rect})).unwrap();
+    key(&mut h, "enter", false);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions, [first.clone(), first]);
+}
+
+#[test]
+fn a_face_moved_away_from_focus_announces_its_new_geometry_once() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 2);
+    let announcements = |h: &Headless| {
+        let tree = h.view.accesskit.as_ref().unwrap();
+        tree.nodes
+            .iter()
+            .filter(|(node_id, node)| {
+                *node_id != tree.focus
+                    && node.live() == Some(egui::accesskit::Live::Polite)
+                    && node.label().is_some_and(|s| s.contains("face box"))
+                    && node.value().is_some_and(|s| s.contains("width"))
+            })
+            .count()
+    };
+    assert_eq!(announcements(&h), 0);
+    let mut rect = h.app.session.catalog.photo(id).unwrap().meta.regions[1].rect;
+    rect.x1 += 0.1;
+    h.app.run("photo.setRegion", json!({"id":id,"index":1,"rect":rect})).unwrap();
+    h.step();
+    assert_eq!(announcements(&h), 1);
+    h.step();
+    assert_eq!(announcements(&h), 0);
+    assert!(h.view.ctx.memory(|m| m.has_focus(canvas_keys::id(&format!("face:{}:0", id.0)))));
+}
+
+#[test]
+fn a_repeated_face_delete_does_not_swallow_undo_in_the_same_frame() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    h.app.ui.settings.confirm_delete = false;
+    focus_faces(&mut h, 1);
+    let original = h.app.session.catalog.photo(id).unwrap().meta.regions.clone();
+    let press = |key, modifiers, repeat| egui::Event::Key { key, physical_key: None, pressed: true, repeat, modifiers };
+    h.events.push(press(egui::Key::Delete, egui::Modifiers::NONE, false));
+    h.step();
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.regions.is_empty());
+    h.events.extend([
+        press(egui::Key::Delete, egui::Modifiers::NONE, true),
+        egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+        press(egui::Key::Z, egui::Modifiers::COMMAND, false),
+    ]);
+    h.step();
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert!(!photo.deleted && h.app.ui.dialog.is_none());
+    assert_eq!(photo.meta.regions, original);
+}
+
+#[test]
+fn a_focused_box_outside_the_zoomed_view_never_deletes_the_photo() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    h.app.ui.settings.confirm_delete = false;
+    focus_faces(&mut h, 1);
+    h.app.run("view.navigate", json!({"zoom":{"percent":400.0}})).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    let handle = format!("canvasHandle:face:{}:0", id.0);
+    assert!(!h.app.widgets.iter().any(|(key, _)| key == &handle), "the box is off screen");
+    key(&mut h, "delete", false);
+    let photo = h.app.session.catalog.photo(id).unwrap();
+    assert!(!photo.deleted && h.app.ui.dialog.is_none());
+    assert_eq!(photo.meta.regions.len(), 1, "an invisible box is not a deletion target");
+}
+
+#[test]
+fn removing_a_later_box_keeps_the_unchanged_faces_name_draft() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 2);
+    key(&mut h, "enter", false);
+    h.step();
+    h.step();
+    h.events.push(egui::Event::Text("River".into()));
+    h.step();
+    exec(&mut h, "photo.removeRegion", json!({"id":id,"index":1}));
+    key(&mut h, "enter", false);
+    let face = &h.app.session.catalog.photo(id).unwrap().meta.regions[0];
+    assert_eq!(face.name.as_deref(), Some("River"));
+}
+
+#[test]
+fn a_pointer_drag_does_not_move_a_replacement_face() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 2);
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    let other = h.app.session.catalog.photo(id).unwrap().meta.regions[1].clone();
+    drag_first_face(&mut h, |app| {
+        app.run("photo.removeRegion", json!({"id":id,"index":0})).unwrap();
+    });
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions, [other]);
+}
+
+#[test]
+fn a_pointer_drag_cannot_move_an_identical_face_restored_by_undo() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 2);
+    let mut meta = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    meta.regions[0].rect.x1 = meta.regions[0].rect.x0 + 0.003;
+    meta.regions[1] = meta.regions[0].clone();
+    let original = meta.regions.clone();
+    h.app.session.commit("duplicate imported boxes", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    exec(&mut h, "photo.removeRegion", json!({"id":id,"index":0}));
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    drag_first_face(&mut h, |app| {
+        app.run("edit.undo", json!({})).unwrap();
+    });
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions, original);
+}
+
+fn drag_first_face(h: &mut Headless, during_drag: impl FnOnce(&mut LightcraftApp)) {
+    let id = h.app.session.active().unwrap();
+    let start = h.app.widgets.iter().find(|(k, _)| *k == format!("canvasHandle:face:{}:0", id.0)).unwrap().1.center();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.push(egui::Event::PointerMoved(start));
+    h.step();
+    h.step();
+    h.events.push(button(start, true));
+    h.step();
+    for dx in [15.0, 30.0] {
+        h.events.push(egui::Event::PointerMoved(start + egui::vec2(dx, 0.0)));
+        h.step();
+    }
+    during_drag(&mut h.app);
+    let end = start + egui::vec2(50.0, 0.0);
+    h.events.push(egui::Event::PointerMoved(end));
+    h.step();
+    h.events.push(button(end, false));
+    h.step();
+    h.step();
+}
+
+#[test]
+fn a_rotated_face_can_shrink_to_the_minimum_and_keep_focus() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    put_faces(&mut h, 1);
+    exec(&mut h, "photo.setRegion", json!({"id":id,"index":0,"rect":{"x0":0.2,"x1":0.4,"y0":0.3,"y1":0.31}}));
+    exec(&mut h, "photo.rotateRight", json!({"ids":[id.0]}));
+    exec(&mut h, "view.faceBoxes", json!({"show":true}));
+    let handle = format!("face:{}:0", id.0);
+    focus(&mut h, &handle);
+    let rect = |h: &Headless| h.app.session.catalog.photo(id).unwrap().meta.regions[0].rect;
+    let original = rect(&h);
+    key(&mut h, "left", true);
+    let smaller = rect(&h);
+    assert!(smaller.height() < original.height());
+    key(&mut h, "left", true);
+    assert_eq!(rect(&h), smaller, "further shrinking stops at the limit");
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(canvas_keys::id(&handle)));
+}
+
+#[test]
+fn accepting_a_face_name_returns_delete_to_that_box() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 1);
+    key(&mut h, "enter", false);
+    h.step();
+    h.step();
+    h.events.push(egui::Event::Text("River".into()));
+    h.step();
+    key(&mut h, "enter", false);
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].name.as_deref(), Some("River"));
+    let face = canvas_keys::id(&format!("face:{}:0", id.0));
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(face), "return from a name to its box");
+    key(&mut h, "delete", false);
+    assert!(h.app.ui.dialog.is_none(), "Delete reached the photo after naming a face");
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.regions.is_empty());
+}
+
+#[test]
+fn cancelling_a_face_name_returns_backspace_to_the_same_face() {
+    let mut h = detail("panel.edit");
+    let id = h.app.session.active().unwrap();
+    focus_faces(&mut h, 1);
+    key(&mut h, "enter", false);
+    h.step();
+    h.step();
+    assert!(h.app.ui.name_edit.is_some());
+    key(&mut h, "escape", false);
+    assert!(h.app.ui.name_edit.is_none());
+    h.step();
+    assert_eq!(h.view.ctx.memory(|m| m.focused()), Some(canvas_keys::id(&format!("face:{}:0", id.0))));
+    key(&mut h, "backspace", false);
+    assert!(h.app.ui.dialog.is_none());
+    assert!(h.app.session.catalog.photo(id).unwrap().meta.regions.is_empty());
+}
+
 #[test]
 fn crop_corner_moves_with_the_arrows_and_shift_moves_further() {
     let mut h = detail("panel.crop");

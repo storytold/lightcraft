@@ -833,23 +833,31 @@ impl Session {
             .collect()
     }
 
+    /// What is said about imported profile `id` in the profile menu and browser: its colour table's state and why,
+    /// the camera it is made for (the fields of [`crate::cmd::lut_profiles::LutProfile::report_fields`]); `None` for
+    /// any other profile.
+    pub fn imported_profile_report(&self, id: &str) -> Option<Value> {
+        let p = self.lut_profiles.iter().find(|p| p.id == id)?;
+        let mut v = json!({"id": p.id});
+        p.report_fields_in(&mut v, &self.media.imported_profiles);
+        Some(v)
+    }
+
     /// The profile menu: favourites, recent, then every group (`profiles.menu`). An imported profile made for one camera
     /// (`cameraModel`) is offered only while the photo it is for is from that camera.
     pub fn profile_menu(&self) -> Value {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
         let imported = self.offered_profiles();
-        let fits = |id: &str| imported.iter().any(|p| p.0 == id);
+        let fits = |id: &str| imported.iter().any(|p| p.0 == id) || !self.lut_profiles.iter().any(|p| p.id == id);
         let imported_item = |(id, name, group): &(String, String, String)| {
             let mut v = json!({"id": id, "name": name, "group": group, "favorite": self.profile_favorites.contains(id), "imported": true});
             if let Some(d) = self.dcp_profiles.iter().find(|d| &d.id == id) {
                 v["cameraModel"] = json!(d.camera_model);
             }
-            if let Some(t) = self.lut_profiles.iter().find(|p| &p.id == id).and_then(crate::cmd::lut_profiles::LutProfile::missing_table) {
-                v["colorTable"] = json!(t);
-            }
-            if let Some(m) = self.lut_profiles.iter().find(|p| &p.id == id).and_then(crate::cmd::lut_profiles::LutProfile::camera_model) {
-                v["cameraModel"] = json!(m);
+            // (its colour table's state and why, the camera it is made for, and all of it in words: `note`)
+            if let Some(p) = self.lut_profiles.iter().find(|p| &p.id == id) {
+                p.report_fields_in(&mut v, &self.media.imported_profiles);
             }
             v
         };
