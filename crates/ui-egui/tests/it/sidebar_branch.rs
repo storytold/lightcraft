@@ -1166,7 +1166,11 @@ fn focused_local_leaf_refuses_instead_of_acting_on_selected_folder() {
     assert_eq!(r["ok"], true, "{r}");
     let row = format!("source:local:{}", child.display());
     assert!(h.step_until(T, |h| has(h, &row)));
+    // The child is open through the recursive expansion, so until its own listing lands the
+    // command cannot tell a leaf from a branch and treats it as an open one: wait for the listing.
+    assert!(h.settle(T));
     press_key(&mut h, "Down", &[]);
+    assert!(h.settle(T));
     let r = execute(&mut h, "folder.collapseAll", json!({}));
     assert_eq!(r["ok"], false, "{r}");
     assert!(r["error"].as_str().unwrap_or_default().contains("no subfolders"), "{r}");
