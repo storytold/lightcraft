@@ -443,6 +443,30 @@ fn cmd_arrows_operate_on_focused_item_not_selected_item() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// A chord followed by an arrow in the same input batch acts on the row that had focus when it was pressed,
+/// not on the row the later arrow moves to (#3629).
+#[test]
+fn cmd_arrow_acts_on_the_row_focused_before_a_later_arrow_in_the_batch() {
+    let mut h = start(library(&[
+        ("/2025/01/RAW/one.jpg", &[], "2025-01-05T10:00:00"),
+        ("/2025/02/two.jpg", &[], "2025-02-05T10:00:00"),
+        ("/2026/01/RAW/three.jpg", &[], "2026-01-05T10:00:00"),
+        ("/2026/02/Exports/four.jpg", &[], "2026-02-05T10:00:00"),
+    ]));
+    let (y2025_child, y2026_raw) = ("source:libfolder:/2025/01", "source:libfolder:/2026/01/RAW");
+    assert!(!has(&h, y2025_child) && !has(&h, y2026_raw), "both start collapsed");
+    click(&mut h, "source:libfolder:/2025", false);
+    let command = egui::Modifiers::COMMAND | if h.view.ctx.os().is_mac() { egui::Modifiers::MAC_CMD } else { egui::Modifiers::CTRL };
+    for pressed in [true, false] {
+        for (key, modifiers) in [(egui::Key::ArrowRight, command), (egui::Key::ArrowDown, egui::Modifiers::NONE)] {
+            h.app.synthetic.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+        }
+    }
+    frames(&mut h);
+    assert!(has(&h, y2025_child), "Cmd/Ctrl+Right expands the row that had focus when it was pressed (2025)");
+    assert!(!has(&h, y2026_raw), "the row the later Down moved to (2026) stays collapsed");
+}
+
 /// When a folder appears under overlapping Local places (e.g. Pictures at top level and inside
 /// Home), `folder.expandAll` / `folder.collapseAll` accepts an explicit `place` to address a
 /// specific occurrence, defaults to the most specific containing place, and returns the chosen

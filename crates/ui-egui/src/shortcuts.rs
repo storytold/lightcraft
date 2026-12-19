@@ -782,12 +782,25 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     {
         return;
     }
-    // The sidebar applies navigation as it draws. Resolve captured commands afterwards
-    // so a lead move in this input batch can update the branch target.
+    // The sidebar applies navigation as it draws. A chord with no navigation or pointer press before it in this
+    // input batch acts on the focus the last pass recorded, so it runs now, in input order. One that follows
+    // navigation is resolved after the sidebar drew, so the lead move in this batch updates the branch target; so
+    // is every chord after it, which keeps the chords in input order.
     if !claimed_branch.is_empty() {
-        ctx.data_mut(|data| {
-            data.get_temp_mut_or_default::<Vec<&'static str>>(deferred_branch_key()).extend(claimed_branch.into_iter().map(|(_, (id, _, _))| id));
-        });
+        let chords: Vec<usize> = claimed_branch.iter().filter_map(|(place, _)| *place).collect();
+        let moves = navigation_places(ctx, &chords);
+        let mut later = Vec::new();
+        for (place, (id, _, _)) in claimed_branch {
+            let after_move = !later.is_empty() || place.is_none_or(|place| moves.iter().any(|at| *at < place));
+            if after_move {
+                later.push(id);
+            } else {
+                fire_command(app, ctx, id, false);
+            }
+        }
+        if !later.is_empty() {
+            ctx.data_mut(|data| data.get_temp_mut_or_default::<Vec<&'static str>>(deferred_branch_key()).extend(later));
+        }
     }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
         return;
@@ -822,6 +835,18 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     for f in fire {
         fire_command(app, ctx, &f, rotate_fires);
     }
+}
+
+/// The places among this pass's events of the key and pointer presses that can move the sidebar's focus or lead, apart
+/// from the folder-branch chords at `chords` (expanding a branch leaves the lead where it was).
+fn navigation_places(ctx: &egui::Context, chords: &[usize]) -> Vec<usize> {
+    craft::ui::runtime::keys::pass_events(ctx)
+        .into_iter()
+        .filter(|(place, event)| {
+            !chords.contains(place) && matches!(event, egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { pressed: true, .. })
+        })
+        .map(|(place, _)| place)
+        .collect()
 }
 
 /// Left/Right presses the pointer over a Develop value readout took from the sliders, kept for after the panels drew
