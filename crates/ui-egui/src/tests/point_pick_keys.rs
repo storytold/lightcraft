@@ -240,18 +240,26 @@ fn a_cropped_photo_has_its_cursor_at_the_displayed_center_and_picks_as_a_click_t
     let mut h = edit_with(&crop);
     arm(&mut h, "wbPicker");
     tab_to_cursor(&mut h);
+    assert!(h.settle(SETTLE), "the cropped photo's layout settled before picking");
     let img = h.app.image_rect.expect("the photo on screen");
     let at = cursor_at(&h);
     assert!((at - img.center()).length() < 2.0, "the cursor {at:?} starts at the displayed photo's center {:?}", img.center());
     assert_eq!(cursor_node(&h).expect("the cursor").1, "x 50%, y 50%");
+    let before = develop(&h);
     key(&mut h, "enter", false);
     let by_keys = develop(&h).wb;
+    assert_ne!(by_keys, before.wb, "Return picked a new white balance");
 
-    let mut c = edit_with(&crop);
-    arm(&mut c, "wbPicker");
-    click_at(&mut c, at);
-    assert_eq!(c.app.ui.tool, "");
-    assert_eq!(by_keys, develop(&c).wb, "the same pick as a click at the cursor's point");
+    // Undo the keyboard pick so the click starts with the same photo and crop in the same window.
+    let r = h.request("engine.execute", json!({"command": "edit.undo"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(develop(&h).wb, before.wb);
+    arm(&mut h, "wbPicker");
+    assert!(h.settle(SETTLE), "the cropped photo's layout settled before clicking");
+    assert_eq!(h.app.image_rect, Some(img), "both picks use the same photo geometry");
+    click_at(&mut h, at);
+    assert_eq!(h.app.ui.tool, "");
+    assert_eq!(by_keys, develop(&h).wb, "the same pick as a click at the cursor's point");
 }
 
 #[test]
