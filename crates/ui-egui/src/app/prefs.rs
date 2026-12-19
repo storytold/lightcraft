@@ -119,12 +119,7 @@ impl LightcraftApp {
             return;
         }
         let (fullscreen, maximized) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized));
-        let check_preview = std::mem::take(&mut self.fullscreen_preview_check_host);
         if let Some(fs) = fullscreen {
-            if check_preview && !fs && self.ui.window_fullscreen.is_none() && self.window_fullscreen_request_outstanding.is_none() {
-                self.ui.window_fullscreen = Some(true);
-                self.fullscreen_preview_entered_window = true;
-            }
             // A direct command can queue preview entry against the previous snapshot. Yield to
             // newly reported external fullscreen if no fullscreen command has been sent yet.
             if fs
@@ -155,6 +150,17 @@ impl LightcraftApp {
             }
         }
         self.sync_window_fullscreen_transition(ctx);
+        // A preview that borrowed existing or pending fullscreen gets one chance to acquire
+        // it if the host reports windowed after the borrowed request has expired.
+        if self.fullscreen_preview_check_host
+            && (fullscreen == Some(true) || (self.ui.window_fullscreen.is_none() && self.window_fullscreen_request_outstanding.is_none()))
+        {
+            self.fullscreen_preview_check_host = false;
+            if fullscreen == Some(false) {
+                self.ui.window_fullscreen = Some(true);
+                self.fullscreen_preview_entered_window = true;
+            }
+        }
     }
 
     /// Effective native window full-screen state, accounting for any queued or in-flight request

@@ -541,3 +541,26 @@ fn direct_preview_reenters_after_external_fullscreen_exit() {
     assert!(!h.app.ui.fullscreen && !h.window_fullscreen);
     assert_eq!(h.window_commands.last(), Some(&ViewportCommand::Fullscreen(false)));
 }
+
+#[test]
+fn active_preview_retries_after_borrowed_manual_request_expires() {
+    let (_lib, mut h) = demo_app("fullscreen-window-borrowed-request-timeout");
+    assert!(h.app.run("view.enterFullScreen", json!({"on": true})).is_ok());
+    h.step();
+    // The host ignored the first request. Start preview while that request is pending.
+    h.window_fullscreen = false;
+    h.window_commands.clear();
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+    assert!(h.window_commands.is_empty());
+    assert!(!h.window_fullscreen);
+
+    h.time += 3.0;
+    h.step();
+    assert!(h.app.ui.fullscreen && h.window_fullscreen);
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(true)]);
+
+    key(&mut h, Key::Escape);
+    assert!(!h.app.ui.fullscreen && !h.window_fullscreen);
+    assert_eq!(h.window_commands.last(), Some(&ViewportCommand::Fullscreen(false)));
+}
