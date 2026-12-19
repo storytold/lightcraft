@@ -67,6 +67,11 @@ pub(crate) fn display_label(chip: &FilterChip, filter: &lightcraft_catalog::Filt
     if crate::i18n::language() == crate::i18n::Locale::En {
         return chip.label.clone();
     }
+    if chip.clear.get("missing").is_some()
+        && let Some(label) = filter.missing.as_deref().and_then(|field| lightcraft_catalog::rules::choice_label("missing", field))
+    {
+        return crate::i18n::tr_format!("Missing {field}", field = tr(label));
+    }
     if chip.clear.get("ruleSet").is_some()
         && let Some(rules) = &filter.rule_set
     {
@@ -194,7 +199,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
             });
         }
     }
-    if crate::widgets::text_button_outlined(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
+    if crate::widgets::text_button_quiet(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
         app.ui.search.clear();
         let _ = app.run("library.clearFilter", json!({}));
     }

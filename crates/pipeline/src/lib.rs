@@ -46,6 +46,7 @@ pub mod grading_stage;
 #[rustfmt::skip]
 mod grading_stage_model;
 pub mod hs_range;
+pub mod imported;
 pub mod lens_blur;
 pub mod light_v3;
 // generated (`light_v3_params.rs`), kept in its own compact layout
@@ -137,6 +138,10 @@ pub struct SourceInfo {
     /// the developed pixels (Bradford, linear Rec.2020).
     pub camera_color: Option<Arc<CameraColor>>,
     pub camera_tone: Option<tone::CameraTone>,
+    /// `camera_tone` is an imported DNG camera profile's (`.dcp`) `ProfileToneCurve`: the tone map
+    /// then runs per channel in linear ProPhoto RGB, as Adobe applies a profile's curve (DNG SDK
+    /// `RefBaselineRGBTone`), instead of on luminance (issue #5147, [`default_tone::rgb_tone`]).
+    pub camera_tone_rgb: bool,
     /// The raw is rendered through a camera profile without a tone curve of its own (a DCP without
     /// `ProfileToneCurve`, such as Adobe Standard): from process V18 its base tone is the fitted default curve,
     /// with the scene shifted by this many stops, the camera's measured exposure offset
@@ -155,6 +160,14 @@ pub struct SourceInfo {
     /// Noise reduction sizes its radii in the original's pixels ([`Plan::detail_scale`]), so a
     /// preview looks like the full-size render scaled down (issue #960).
     pub native_long: Option<usize>,
+    /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
+    /// limits match the original export without aspect-ratio rounding, #5527).
+    pub native_size: Option<(usize, usize)>,
+    /// The imported creative profiles a render can resolve a profile id to: the session's
+    /// catalogue as it was when the render job was built ([`imported`]). The render reads an
+    /// imported profile's LUT and look only from here, so what the session holds later (another
+    /// library, the profile imported again) changes neither the job's pixels nor its cache keys.
+    pub profiles: imported::ImportedProfiles,
 }
 
 impl Default for SourceInfo {
@@ -168,11 +181,14 @@ impl Default for SourceInfo {
             legacy_relative_wb: false,
             camera_color: None,
             camera_tone: None,
+            camera_tone_rgb: false,
             default_tone: None,
             mattes: None,
             local_tone: None,
             proraw: None,
             native_long: None,
+            native_size: None,
+            profiles: Default::default(),
         }
     }
 }
@@ -373,6 +389,12 @@ pub fn native_output_size(src_w: usize, src_h: usize, s: &DevelopSettings) -> (f
 /// The geometric frame `render` uses for `src` (lens data, automatic CA estimate included).
 pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_crop: bool) -> geometry::Frame {
     let mut frame = geometry::Frame::with_lens(src.width, src.height, s, apply_crop, info.lens.as_ref());
+    frame.native_size = info.native_size.or_else(|| {
+        let src_long = src.width.max(src.height);
+        let nl = info.native_long.filter(|&n| n > src_long && src_long > 0)?;
+        let scale = nl as f64 / src_long as f64;
+        Some((((src.width as f64 * scale).round() as usize).max(1), ((src.height as f64 * scale).round() as usize).max(1)))
+    });
     if s.optics.remove_ca && s.section_enabled("optics") {
         frame.add_lateral_ca(optics::estimate_lateral_ca(src));
         if apply_crop {
@@ -467,6 +489,10 @@ impl StageCache {
             let planes = pl.log_l.iter().chain(pl.base.iter().map(|x| &x.1)).chain(pl.clarity.iter().map(|x| &x.1));
             for p in planes.chain(pl.texture.iter().map(|x| &x.1)).chain(pl.sharpen.iter().map(|x| &x.1)).chain(pl.dark.iter().map(|x| &x.1)) {
                 add(Arc::as_ptr(p) as usize, size(p));
+            }
+            // the chroma plane of a Moiré or Noise mask is a whole colour image (#6007)
+            if let Some((_, c)) = &pl.chroma {
+                add(Arc::as_ptr(c) as usize, size(c));
             }
         }
         total
@@ -585,7 +611,7 @@ const CONTEXT_PROXY_EDGE: usize = 512;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
-    let mut settings: Cow<'a, DevelopSettings> = match profiles::effective(s) {
+    let mut settings: Cow<'a, DevelopSettings> = match profiles::effective(s, info) {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
         Cow::Owned(o) => Cow::Owned(upright::resolve(src, info, &o).into_owned()),
     };
@@ -639,7 +665,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             // (spots grow the rendered window of 8-bit renders, the lens blur that of every
             // render; a grown window is cut back to the request)
             let work = if req.depth == OutputDepth::U8 { spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win) } else { win };
-            let mut work = lens_blur::window_for_reads(s, full_w, full_h, px_per_long, work);
+            let mut work = lens_blur::window_for_reads(s, masks::max_masks(&frame, full_w, full_h), full_w, full_h, px_per_long, work);
             if local::joint_colour_nr(s)
                 && let Some(params) = local::nrc_params(s, detail_scale)
             {
@@ -742,37 +768,38 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
     let t = profiling().then(std::time::Instant::now);
     let (lum, _) = local::nr_params(s, p.detail_scale);
     // the source oriented and prefiltered once for all tiles
-    let sampled = full.sample_windows(src, *fw, *fh, &windows);
-    let tiles: Vec<Rgb32f> = windows
-        .into_iter()
-        .zip(sampled)
-        .map(|(t, mut img)| {
-            let frame = if (t.w, t.h) == (*fw, *fh) { full.clone() } else { full.window(*fw, *fh, t) };
-            let tile = Plan {
-                settings: Cow::Borrowed(s),
-                frame,
-                w: t.w,
-                h: t.h,
-                eyes: Vec::new(),
-                fixed_air: None,
-                hs_range: None,
-                keep: None,
-                mattes: None,
-                lens_subject: None,
-                full: p.full.clone(),
-                frame_context: None,
-                ..*p
-            };
-            negative::apply_in(&mut img, s, Some(&tile.frame));
-            local_tone::apply(&mut img, info, &tile);
-            local::white_balance_for_nr(&mut img, info, s, p.signed_nr);
-            local::apply_luminance_nr(&mut img, lum, local::nr_contrast_weight(s));
-            img
+    let mut tiles = timed("noise tile sampling", || full.sample_windows(src, *fw, *fh, &windows));
+    // Each batch writes disjoint tiles in place. The fit still sees frame order.
+    const BATCH: usize = 4;
+    timed("noise tile preparation", || {
+        for_rows(&mut tiles, BATCH, |batch, chunk| {
+            for (img, t) in chunk.iter_mut().zip(&windows[batch * BATCH..]) {
+                let frame = if (t.w, t.h) == (*fw, *fh) { full.clone() } else { full.window(*fw, *fh, *t) };
+                let tile = Plan {
+                    settings: Cow::Borrowed(s),
+                    frame,
+                    w: t.w,
+                    h: t.h,
+                    eyes: Vec::new(),
+                    fixed_air: None,
+                    hs_range: None,
+                    keep: None,
+                    mattes: None,
+                    lens_subject: None,
+                    full: p.full.clone(),
+                    frame_context: None,
+                    ..*p
+                };
+                negative::apply_in(img, s, Some(&tile.frame));
+                local_tone::apply(img, info, &tile);
+                local::white_balance_for_nr(img, info, s, p.signed_nr);
+                local::apply_luminance_nr(img, lum, local::nr_contrast_weight(s));
+            }
         })
-        .collect();
-    let noise = nrc_joint::noise_of_tiles(&tiles);
+    });
+    let noise = timed("noise tile fit", || nrc_joint::noise_of_owned_tiles(tiles));
     if let Some(t) = t {
-        eprintln!("    nr colour noise model ({} tiles): {:.0} ms", tiles.len(), t.elapsed().as_secs_f64() * 1e3);
+        eprintln!("    nr colour noise model ({} tiles): {:.0} ms", windows.len(), t.elapsed().as_secs_f64() * 1e3);
     }
     Some(noise)
 }
@@ -976,6 +1003,7 @@ fn prepare_cpu(
         Some(e) => e.sampled.clone(),
         None => Arc::new(frame.sample(src_img, w, h)),
     };
+    let cache_target = shared.map(|(source, cache)| (source, cache, Arc::clone(&sampled)));
     lap("sample", t);
 
     let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
@@ -984,7 +1012,7 @@ fn prepare_cpu(
         Some((_, img)) => img,
         None => {
             // Without a cache the resampled buffer is ours: work on it in place.
-            let mut img = if shared.is_some() { (*sampled).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
+            let mut img = Arc::unwrap_or_clone(sampled);
             let (_, b) = *black.get_or_insert_with(|| (plan.black_key, black_noise(src_img, info, plan)));
             lin_cpu(&mut img, info, plan, b);
             if colour_noise.is_none() {
@@ -1014,7 +1042,7 @@ fn prepare_cpu(
     }
     prep.hs_range = plan.hs_range;
     lap("prepare", t);
-    if let Some((a, c)) = shared {
+    if let Some((a, c, sampled)) = cache_target {
         c.put(CacheEntry { src: Arc::downgrade(a), geo, sampled, lin: Some((lin_key, lin)), colour_noise, black_noise: black, planes });
     }
     prep
@@ -1093,6 +1121,9 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     let mut img = plan.frame.sample(src, plan.w, plan.h);
     lin_cpu(&mut img, info, &plan, black_noise(src, info, &plan));
     if plan.signed_nr {
+        // Signed samples are clamped to black only after noise reduction, as the render does: clamped first, the
+        // noise of a dark area no longer averages out and tints the picked colour (#5639).
+        local::denoise(&mut img, &plan.settings, plan.detail_scale, colour_noise(src, info, &plan).as_ref());
         local::clamp_after_nr(&mut img);
     }
     let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);

@@ -174,3 +174,149 @@ fn hdr_histogram_shows_the_range_above_sdr_white_on_a_fixed_scale() {
     // the SDR rendition's own histogram has nothing above white
     assert!(render(&src, &raw(), &hdr_on(3.0), &req).histogram.hdr.is_none());
 }
+
+/// A profile made for SDR only (`crs:SupportsHighDynamicRange="False"`) shapes the range up to SDR white: in an HDR
+/// render its look's darkening vignette (a Paint Overlay at -100) darkens that part and leaves the excess above it,
+/// where an ordinary profile's look darkens the whole value as before.
+#[test]
+fn an_sdr_only_looks_vignette_keeps_the_hdr_headroom() {
+    let (w, h) = (96, 64);
+    let mut src = Rgb32f::new(w, h);
+    src.data.fill([6.0, 6.0, 6.0]);
+    let mut look = DevelopSettings::default();
+    look.vignette.amount = -100.0;
+    look.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+    let corner_and_centre = |sdr_only: bool| {
+        let mut info = raw();
+        let reg = crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), sdr_only, ..Default::default() };
+        info.profiles.set("test:sdr-only-vignette", reg);
+        let mut s = hdr_on(3.0);
+        s.profile.id = "test:sdr-only-vignette".into();
+        s.profile.amount = 100.0;
+        let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
+        let out = render(&src, &info, &s, &req);
+        let (ow, oh) = (out.image.width, out.image.height);
+        let Some(DeepSamples::F32(v)) = out.deep.map(|d| d.samples) else { panic!("float samples") };
+        let at = |x: usize, y: usize| v[(y * ow + x) * 3];
+        (at(0, 0), at(ow / 2, oh / 2))
+    };
+    let (corner, centre) = corner_and_centre(true);
+    assert!(centre > 1.5, "the centre is above SDR white: {centre}");
+    assert!(corner < centre, "the vignette darkens: {corner} vs {centre}");
+    assert!(corner >= centre - 1.0 - 1e-3, "the excess above SDR white stays: corner {corner}, centre {centre}");
+    let (plain_corner, plain_centre) = corner_and_centre(false);
+    assert!((plain_centre - centre).abs() < 1e-4, "{plain_centre} vs {centre}");
+    assert!(plain_corner < 0.05, "an ordinary look darkens the whole value: {plain_corner}");
+}
+
+/// A profile made for SDR only at an Amount that applies none of it (0 % of a look with an Amount) is not in the
+/// render: the photo's own darkening vignette darkens the whole HDR value, as with no profile. Before, the profile's
+/// being made for SDR only still kept the headroom from the photo's own vignette.
+#[test]
+fn an_sdr_only_profile_at_no_amount_leaves_the_photos_vignette_alone() {
+    let (w, h) = (96, 64);
+    let mut src = Rgb32f::new(w, h);
+    src.data.fill([6.0, 6.0, 6.0]);
+    let mut look = DevelopSettings::default();
+    look.light.contrast = 30.0;
+    let corner = |profile: Option<(f64, bool)>| {
+        let mut info = raw();
+        let mut s = hdr_on(3.0);
+        s.vignette.amount = -100.0;
+        s.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+        if let Some((amount, supports_amount)) = profile {
+            let reg = crate::imported::Registration {
+                look: Some(crate::profiles::Look::new(&look, supports_amount)),
+                sdr_only: true,
+                ..Default::default()
+            };
+            info.profiles.set("test:sdr-only-at-zero", reg);
+            s.profile.id = "test:sdr-only-at-zero".into();
+            s.profile.amount = amount;
+        }
+        let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
+        let out = render(&src, &info, &s, &req);
+        let Some(DeepSamples::F32(v)) = out.deep.map(|d| d.samples) else { panic!("float samples") };
+        v[0]
+    };
+    let plain = corner(None);
+    assert!(plain < 0.05, "the photo's own vignette darkens the whole value: {plain}");
+    let at_zero = corner(Some((0.0, true)));
+    assert!((at_zero - plain).abs() < 1e-4, "at 0 % the profile changes nothing: {at_zero} vs {plain}");
+    // a profile without an Amount applies at any: the headroom stays
+    assert!(corner(Some((0.0, false))) > 0.4, "a profile without an Amount is in the render: the headroom stays");
+}
+
+/// A profile made for SDR only whose look is only a master point curve, on a photo with a master curve of its own (which
+/// stays: two point curves don't add up), applies nothing: the photo's own darkening vignette darkens the whole HDR
+/// value at 100 % as at 0 %. With no curve of its own the look's curve applies, and the headroom stays. Before, the
+/// Amount alone decided, and the photo's vignette darkened the highlights less at 100 % although nothing of the look was
+/// in the render.
+#[test]
+fn an_sdr_only_look_the_photos_own_curve_blocks_leaves_the_photos_vignette_alone() {
+    let (w, h) = (96, 64);
+    let mut src = Rgb32f::new(w, h);
+    src.data.fill([6.0, 6.0, 6.0]);
+    let mut look = DevelopSettings::default();
+    look.curve.master = vec![lightcraft_geom::Point::new(0.0, 0.1), lightcraft_geom::Point::new(1.0, 1.0)];
+    let corner = |amount: f64, own_curve: bool| {
+        let mut info = raw();
+        let reg = crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), sdr_only: true, ..Default::default() };
+        info.profiles.set("test:sdr-only-curve", reg);
+        let mut s = hdr_on(3.0);
+        s.vignette.amount = -100.0;
+        s.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+        if own_curve {
+            s.curve.master = vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(1.0, 0.9)];
+        }
+        s.profile.id = "test:sdr-only-curve".into();
+        s.profile.amount = amount;
+        let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
+        let out = render(&src, &info, &s, &req);
+        let Some(DeepSamples::F32(v)) = out.deep.map(|d| d.samples) else { panic!("float samples") };
+        v[0]
+    };
+    let (at_zero, at_full) = (corner(0.0, true), corner(100.0, true));
+    assert!((at_full - at_zero).abs() < 1e-4, "the look applies nothing: {at_full} vs {at_zero}");
+    assert!(corner(100.0, false) > 0.4, "the look's curve applies: the headroom stays");
+}
+
+/// A profile made for SDR only whose look is only a master point curve, on a photo whose own master curve is that very
+/// curve (as the look gives it at 100 %): the photo's curve stays and the look applies nothing, so the photo's own
+/// darkening vignette darkens the whole HDR value at 100 % as at 0 %. Before, the resolved curve equalling the look's
+/// counted as the look having applied, and at 100 % the vignette kept the headroom. A look curve that does apply (the
+/// photo has no curve of its own) still keeps it.
+#[test]
+fn an_sdr_only_look_whose_curve_the_photo_already_has_leaves_the_photos_vignette_alone() {
+    let (w, h) = (96, 64);
+    let mut src = Rgb32f::new(w, h);
+    src.data.fill([6.0, 6.0, 6.0]);
+    let curve = vec![lightcraft_geom::Point::new(0.0, 0.1), lightcraft_geom::Point::new(1.0, 1.0)];
+    let mut look = DevelopSettings::default();
+    look.curve.master = curve.clone();
+    let render_at = |amount: f64, own_curve: bool| {
+        let mut info = raw();
+        let reg = crate::imported::Registration { look: Some(crate::profiles::Look::new(&look, true)), sdr_only: true, ..Default::default() };
+        info.profiles.set("test:sdr-only-same-curve", reg);
+        let mut s = hdr_on(3.0);
+        s.vignette.amount = -100.0;
+        s.vignette.style = lightcraft_develop::VignetteStyle::PaintOverlay;
+        if own_curve {
+            s.curve.master = curve.clone();
+        }
+        s.profile.id = "test:sdr-only-same-curve".into();
+        s.profile.amount = amount;
+        let applied = info.profiles.get(&s.profile.id).unwrap().applied_to(&crate::profiles::effective(&s, &info), amount);
+        let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
+        let out = render(&src, &info, &s, &req);
+        let Some(DeepSamples::F32(v)) = out.deep.map(|d| d.samples) else { panic!("float samples") };
+        (v[0], applied)
+    };
+    let ((at_zero, applied_at_zero), (at_full, applied_at_full)) = (render_at(0.0, true), render_at(100.0, true));
+    assert!(!applied_at_zero && !applied_at_full, "the photo's own curve stays: the look applied nothing");
+    assert!(at_zero < 0.05, "the photo's own vignette darkens the whole value: {at_zero}");
+    assert!((at_full - at_zero).abs() < 1e-4, "the vignette is the same at 100 % as at 0 %: {at_full} vs {at_zero}");
+    let (applying, applied) = render_at(100.0, false);
+    assert!(applied, "a look curve that applies counts");
+    assert!(applying > 0.4, "the look's curve applies: the headroom stays ({applying})");
+}
