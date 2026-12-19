@@ -110,6 +110,11 @@ keeps the chosen groups open on refusal so they can be corrected and retried. A 
 shows progress in Activity. “Settings pasted” appears after a synchronous paste applies settings
 to at least one destination, including destinations that already had those settings.
 
+Builds without the AI model (the web build, the CLI and MCP, where the model can never be
+installed) do not recompute: the same pastes apply every chosen group immediately, and the
+Object and Describe components keep the shapes stored with the copied masks, which render without
+the model. Those shapes were computed on the source photo, so check them on each destination.
+
 Subject, Sky and Background already evaluate on each photo during rendering; their current
 heuristic/model limitations are unchanged. Sync Settings, Auto Sync and presets are not covered
 by this paste-specific recomputation yet.

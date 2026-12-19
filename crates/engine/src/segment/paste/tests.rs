@@ -51,9 +51,32 @@ fn copied() -> (Session, PhotoId, PhotoId) {
     (s, source, target)
 }
 
+#[test]
+fn a_build_without_the_model_pastes_ai_masks_with_their_stored_shapes() {
+    if crate::segment::Segmenter::AVAILABLE {
+        return;
+    }
+    for command in ["develop.paste", "develop.pastePrevious"] {
+        let (mut s, _, target) = copied();
+        let commits = s.commits();
+        let out = s.execute(command, &json!({"ids": [target.0], "groups": ["light", "masks"]})).unwrap();
+        assert_eq!(out["changed"], 1, "{command}");
+        assert!(out.get("pending").is_none());
+        let after = s.develop_of(target).unwrap();
+        assert_eq!(after.light.exposure, 0.7);
+        assert_eq!(after.masks, settings().masks, "{command}: the stored shapes stay");
+        assert_eq!(s.commits(), commits + 1);
+        assert!(s.activity.list().is_empty());
+    }
+}
+
 /// These commands formerly succeeded by installing the source photo's cached segmentation.
 #[test]
 fn paste_ai_masks_requires_a_model_without_changing_any_destination() {
+    // (a build without the model pastes the stored shapes instead: see the test above)
+    if !crate::segment::Segmenter::AVAILABLE {
+        return;
+    }
     #[cfg(feature = "sam")]
     if lightcraft_segment::remote::configured().is_some() {
         // Change only the child's environment so other tests can run in parallel.
@@ -117,6 +140,10 @@ fn manual_masks_still_paste_immediately_in_one_undo_step() {
 
 #[test]
 fn paste_bounds_inference_work_before_cloning_the_clipboard_for_all_targets() {
+    // (a build without the model recomputes nothing, so there is no inference work to bound)
+    if !crate::segment::Segmenter::AVAILABLE {
+        return;
+    }
     let (mut s, _, target) = copied();
     let before = s.develop_of(target).unwrap();
     let partial = s.clipboard.clone().unwrap();

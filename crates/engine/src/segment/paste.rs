@@ -40,7 +40,9 @@ impl Session {
         if ids.is_empty() {
             return Ok(json!({"changed": 0}));
         }
-        let copied_ai = prepare_paste_partial(&mut partial)?;
+        // A build without the AI model (the web build, the CLI and MCP) cannot recompute selections: its paste keeps
+        // the copied shapes, which render without the model, and applies everything immediately.
+        let copied_ai = if super::Segmenter::AVAILABLE { prepare_paste_partial(&mut partial)? } else { 0 };
         // Bound inference work before expanding the settings to every target.
         if copied_ai.saturating_mul(ids.len()) > MAX_SELECTIONS {
             return Err(crate::EngineError::Other(TOO_MANY.into()));
