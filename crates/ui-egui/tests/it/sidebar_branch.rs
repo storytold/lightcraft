@@ -218,6 +218,16 @@ fn folder_shortcut_keeps_other_shortcuts_in_the_same_input_batch() {
         frames(&mut h);
         assert_eq!(has(&h, raw), expected_open, "both chords must run in input order");
     }
+    for (shortcut, rebound_modifiers) in [("J", egui::Modifiers::NONE), ("Shift+J", egui::Modifiers::SHIFT)] {
+        h.app.run("app.setShortcut", json!({"id": "folder.expandAll", "shortcut": shortcut})).unwrap();
+        for pressed in [true, false] {
+            for (key, modifiers) in [(egui::Key::ArrowLeft, command), (egui::Key::J, rebound_modifiers)] {
+                h.app.synthetic.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+            }
+        }
+        frames(&mut h);
+        assert!(has(&h, raw), "{shortcut} runs after the preceding collapse command");
+    }
 }
 
 /// Selecting a folder in the Library pane and pressing Ctrl/Cmd+Right expands the folder and
@@ -871,9 +881,37 @@ fn by_date_keeps_its_focused_branch_when_scrolled_out_of_view() {
     frames(&mut h);
     let last = h.app.widgets.iter().find(|(id, _)| id == "source:date:1926").expect("By Date is still present in the sidebar").1;
     assert!(last.bottom() < 0.0, "even the last date row scrolled above the window: {last:?}");
+    let retained = h.app.widgets.iter().find(|(id, _)| id == "source:date:2025").expect("the held focus row stays addressable").1;
+    assert!(retained.bottom() < 0.0, "the retained row has an offscreen automation rectangle: {retained:?}");
     let result = h.app.run("folder.collapseAll", json!({})).unwrap();
     assert_eq!(result["kind"], "date");
     assert_eq!(result["path"], "2025", "the out-of-view list still owns focus");
+}
+
+#[test]
+fn folders_keep_the_focused_branch_when_scrolled_out_of_view() {
+    let photos: Vec<_> = (1926..=2025).map(|year| (format!("/folder-{year}/sub/one.jpg"), format!("{year}-01-05T10:00:00"))).collect();
+    let refs: Vec<_> = photos.iter().map(|(path, date)| (path.as_str(), &[][..], date.as_str())).collect();
+    let mut h = start(library(&refs));
+    let r = h.request(
+        "ui.set",
+        json!({"sidebar": [{"id": "albums", "hidden": true}, "folders", "byDate", {"id": "local", "hidden": true}, {"id": "keywords", "hidden": true}]}),
+        T,
+    );
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+    click(&mut h, "source:libfolder:/folder-1926", false);
+    h.app.run("folder.collapseAll", json!({"path": "/folder-1926", "kind": "libraryFolder"})).unwrap();
+    frames(&mut h);
+    press_key(&mut h, "Down", &[]);
+    assert_eq!(h.app.run("folder.expandAll", json!({})).unwrap()["path"], "/folder-1927");
+    frames(&mut h);
+    let r = h.request("ui.scroll", json!({"dy": -10000.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h);
+    let last = h.app.widgets.iter().find(|(id, _)| id == "source:libfolder:/folder-2025").expect("Folders remains in the sidebar").1;
+    assert!(last.bottom() < 0.0, "the Folders list is above the window: {last:?}");
+    assert_eq!(h.app.run("folder.collapseAll", json!({})).unwrap()["path"], "/folder-1927", "the clipped list retains its lead");
 }
 
 #[test]

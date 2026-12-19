@@ -866,6 +866,14 @@ fn built_rows(ui: &egui::Ui, rows: Vec<SideRow>, salt: &str, want: Option<&Strin
     let top = ui.cursor().top();
     let reveal = want.and_then(|want| rows.iter().position(|row| row.id.to_lowercase() == *want));
     let (built, above, below) = rows_in_view(ui, total, height, reveal);
+    let (built, above, below) = if built.is_empty() && total > 0 {
+        // Keep the same styled collection and its focus ID when every real row is clipped.
+        let lead = ui.data(|d| d.get_temp::<String>(egui::Id::unique(("left-list-lead", salt))));
+        let at = lead.and_then(|key| rows.iter().position(|row| row.key == key)).unwrap_or_else(|| built.start.min(total - 1));
+        (at..at + 1, at as f32 * height, (total - at - 1) as f32 * height)
+    } else {
+        (built, above, below)
+    };
     let shown: Vec<SideRow> = rows[built.clone()].to_vec();
     let (left, width) = (ui.cursor().left(), ui.available_width());
     for (at, row) in rows.iter().enumerate().filter(|(at, row)| !built.contains(at) && row.register) {
@@ -1095,7 +1103,19 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
         CollectionEvent::LeadMoved { key, .. } => Some(key.clone()),
         _ => None,
     });
-    let current_lead = moved_lead.or(drawn_lead);
+    let retained = ui.data(|d| d.get_temp::<String>(lead_id)).filter(|key| source.has_row(key) && !source.index.contains_key(key));
+    // The collection can report a new default lead as its window moves. Keep
+    // the last focused row unless the user actually navigated or clicked.
+    let current_lead = retained
+        .filter(|_| {
+            !ui.input(|input| input.pointer.any_pressed())
+                && !craft::ui::runtime::keys::pass_events(ui.ctx()).iter().any(|(_, event)| {
+                    matches!(event, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::PageUp | egui::Key::PageDown | egui::Key::Home | egui::Key::End, pressed: true, modifiers, .. }
+                        if !modifiers.command && !modifiers.ctrl && !modifiers.alt)
+                })
+        })
+        .or(moved_lead)
+        .or(drawn_lead);
     if let Some(key) = &current_lead {
         ui.data_mut(|d| d.insert_temp(lead_id, key.clone()));
     }

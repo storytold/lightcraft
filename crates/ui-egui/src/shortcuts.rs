@@ -660,7 +660,7 @@ fn folder_branch_shortcuts_live(app: &LightcraftApp, ctx: &egui::Context) -> boo
         && !crate::canvas_keys::has_focus(ctx)
 }
 
-/// Holds the active modified shortcuts for `folder.expandAll` and `folder.collapseAll` so the
+/// Holds the active shortcuts for `folder.expandAll` and `folder.collapseAll` so the
 /// framework's sidebar tree does not turn `Ctrl`/`Cmd` + Left/Right into horizontal move intents
 /// before app shortcuts run (#3629). Yields to text fields, dialogs, popups, and plain arrow keys.
 pub(crate) fn hold_folder_branch_shortcuts(app: &LightcraftApp, ctx: &egui::Context) {
@@ -675,7 +675,9 @@ pub(crate) fn hold_folder_branch_shortcuts(app: &LightcraftApp, ctx: &egui::Cont
                 || m.mac_cmd
                 || m.ctrl
                 || m.alt
-                || (m.shift && matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown)))
+                || (m.shift && matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown))
+                // Rebound letters and function keys must share the captured commands' order.
+                || !matches!(k, Key::Tab | Key::Space | Key::Enter | Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown))
             && let Some(chord) = to_craft_chord(ctx, m, k)
         {
             craft::ui::runtime::keys::capture(ctx, folder_branch_owner(), chord);
@@ -710,11 +712,35 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
         .collect();
     let branch_chords: Vec<_> = branch_bindings.iter().map(|(chord, _)| *chord).collect();
     let mut claimed_branch = Vec::new();
-    while let Some(chord) = craft::ui::runtime::keys::take_first_claimed(ctx, folder_branch_owner(), &branch_chords) {
+    while let Some((chord, place)) = craft::ui::runtime::keys::take_first_claimed_placed(ctx, folder_branch_owner(), &branch_chords) {
         if let Some((_, binding)) = branch_bindings.iter().find(|(bound, _)| *bound == chord) {
-            claimed_branch.push(*binding);
+            claimed_branch.push((place, *binding));
         }
     }
+    if folder_branch_shortcuts_live(app, ctx) {
+        // The framework may still have last frame's captures after rebinding. Insert
+        // a remaining branch shortcut at its original position beside captured chords.
+        let original = craft::ui::runtime::keys::pass_events(ctx);
+        ctx.input_mut(|input| {
+            let mut original = original.iter();
+            input.events.retain(|event| {
+                let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = event else { return true };
+                let Some((_, binding @ (_, m, k))) = branch_bindings.iter().find(|(_, (_, m, k))| {
+                    !matches!(k, Key::Tab | Key::Space | Key::Enter | Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown)
+                        && key_matches(*key, *physical_key, *modifiers, *m, *k)
+                }) else {
+                    return true;
+                };
+                if app.native_shortcuts.contains(&format(*m, *k).unwrap_or_default()) {
+                    return true;
+                }
+                let Some((place, _)) = original.find(|(_, before)| before == event) else { return true };
+                claimed_branch.push((Some(*place), *binding));
+                false
+            });
+        });
+    }
+    claimed_branch.sort_by_key(|(place, _)| *place);
     // Space held over a tool ends when the key is up, whoever has the keyboard by then
     crate::space_hand::tick(app, ctx);
     // the host's clipboard events of this pass, read now whoever has the keyboard: one a dialog or field had must
@@ -732,7 +758,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
         if !crate::panels::notices::blocks_input(app) && !crate::panels::library_problem::blocks_dialog_input(app) {
             let mac = ctx.os().is_mac();
             ctx.input_mut(|i| {
-                for (_, m, key) in &claimed_branch {
+                for (_, (_, m, key)) in &claimed_branch {
                     let mut modifiers = *m;
                     modifiers.mac_cmd |= m.command && mac;
                     modifiers.ctrl |= m.command && !mac;
@@ -760,7 +786,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     // so a lead move in this input batch can update the branch target.
     if !claimed_branch.is_empty() {
         ctx.data_mut(|data| {
-            data.get_temp_mut_or_default::<Vec<&'static str>>(deferred_branch_key()).extend(claimed_branch.into_iter().map(|(id, _, _)| id));
+            data.get_temp_mut_or_default::<Vec<&'static str>>(deferred_branch_key()).extend(claimed_branch.into_iter().map(|(_, (id, _, _))| id));
         });
     }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {

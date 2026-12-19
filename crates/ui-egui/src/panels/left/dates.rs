@@ -156,21 +156,21 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let height = super::rows::row_height(ui, SALT);
     let lead_id = egui::Id::unique(("left-list-lead", SALT));
     let total = all.shown.len();
-    let (built, above, below) = super::rows::rows_in_view(ui, total, height, None);
-    let (built, above, below) = if built.is_empty() {
+    let (window, above, below) = super::rows::rows_in_view(ui, total, height, None);
+    let (built, above, below) = if window.is_empty() {
         // Keep the collection's focus owner alive even when no rows intersect the clip.
         let lead = ui.data(|d| d.get_temp::<String>(lead_id));
-        let at = lead.as_ref().and_then(|key| all.index.get(key)).copied().unwrap_or_else(|| built.start.min(total - 1));
+        let at = lead.as_ref().and_then(|key| all.index.get(key)).copied().unwrap_or_else(|| window.start.min(total - 1));
         (at..at + 1, at as f32 * height, (total - at - 1) as f32 * height)
     } else {
-        (built, above, below)
+        (window.clone(), above, below)
     };
     let (left, top) = (ui.cursor().left(), ui.cursor().top());
     // Deeper source trees may widen the shared scroll content. Date rows don't need that width:
     // leave the extra room to the other trees rather than putting the date counts offscreen.
     let width = ui.available_width().min((super::sections::visible_right(ui) - left).max(0.0));
-    for (at, row) in all.shown.iter().enumerate().filter(|(at, _)| !built.contains(at)) {
-        // a row left out keeps its name for the control channel, at where it would be
+    for (at, row) in all.shown.iter().enumerate().filter(|(at, _)| !window.contains(at)) {
+        // Offscreen rows keep their control names, including the one built only to keep focus.
         let place = egui::Rect::from_min_size(egui::pos2(left, top + at as f32 * height), egui::vec2(width, height));
         super::register(ui, format!("source:date:{}", row.key), place);
     }

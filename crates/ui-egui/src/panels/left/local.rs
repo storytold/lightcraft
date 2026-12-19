@@ -26,7 +26,7 @@ pub(super) fn local_now(app: &mut LightcraftApp, ui: &egui::Ui) -> Option<LocalN
     if !SidebarSection::Local.available() {
         return None;
     }
-    let (builtin, _) = builtin_places(app, ui.ctx());
+    let (builtin, _) = builtin_places(app, ui.ctx(), None);
     let browsing = app.session.browse.clone().filter(|_| app.session.source == LibrarySource::Folder);
     let current = browsing.as_ref().map(|b| b.path.clone());
     let visit = observe_browse(app, ui.ctx());
@@ -82,13 +82,13 @@ fn default_places(home: &str) -> Vec<(&'static str, String)> {
 type PlaceList = Vec<(String, String)>;
 
 /// The confirmed built-ins and the defaults whose first directory check is still running.
-fn builtin_places(app: &LightcraftApp, ctx: &egui::Context) -> (PlaceList, PlaceList) {
+fn builtin_places(app: &LightcraftApp, ctx: &egui::Context, work: Option<ReadLane>) -> (PlaceList, PlaceList) {
     if let Some(places) = &app.services.local_places {
         return (places.clone(), Vec::new());
     }
     let (mut confirmed, mut pending) = (Vec::new(), Vec::new());
     for (name, path) in default_places(&home_folder()) {
-        match fs_cached_ctx(ctx, "is-dir", &path, 5.0, |p| Path::new(p).is_dir()) {
+        match fs_cached_with_lane(ctx, "is-dir", &path, 5.0, |p| Path::new(p).is_dir(), work) {
             Some(true) => confirmed.push((crate::i18n::tr(name).to_string(), path)),
             Some(false) => {}
             None => pending.push((crate::i18n::tr(name).to_string(), path)),
@@ -163,6 +163,10 @@ impl LocalExpandAdmitted {
         Self { limit, ..Self::default() }
     }
 
+    fn contains(&self, said: Said, id: egui::Id) -> bool {
+        self.by_origin.get(&said.origin()).is_some_and(|(stamp, set)| *stamp == said.at() && set.contains(&id))
+    }
+
     fn admit(&mut self, said: Said, id: egui::Id) -> bool {
         let (stamp, set) = self.by_origin.entry(said.origin()).or_default();
         if *stamp != said.at() {
@@ -209,7 +213,7 @@ fn dot_ancestors(path: &str) -> Vec<String> {
 fn known_places(app: &LightcraftApp, ctx: &egui::Context) -> (PlaceList, Vec<String>) {
     let cached = ctx.data(|d| d.get_temp::<CachedLocalPlaces>(local_places_cache_id()));
     let browsing = app.session.browse.as_ref().filter(|_| app.session.source == LibrarySource::Folder).map(|b| b.path.as_str());
-    let (mut builtin, pending) = builtin_places(app, ctx);
+    let (mut builtin, pending) = builtin_places(app, ctx, Some(ReadLane::PlaceValidation));
     // A differently spelled saved root may be replaced by the built-in row when this check
     // completes. Wait for that check before writing disclosure state under either spelling.
     let pending: PlaceList = pending.into_iter().filter(|(_, p)| !app.ui.local_roots.iter().any(|r| r == p)).collect();
@@ -374,14 +378,14 @@ pub(super) fn is_descendant(path: &str, parent: &str) -> bool {
 }
 
 /// The effective recursive instruction inherited by a row whose ancestors are open.
-/// Work on a snapshot so validation does not consume the renderer's admission budget.
-fn open_ancestors(ctx: &egui::Context, place: &str, path: &str, admitted: &mut LocalExpandAdmitted) -> Option<LocalAbove> {
+/// Only count admissions the renderer has confirmed for this instruction.
+fn open_ancestors(ctx: &egui::Context, place: &str, path: &str, admitted: &LocalExpandAdmitted) -> Option<LocalAbove> {
     let names = folder_rest(path, place)?;
     let mut row = Path::new(place).to_path_buf();
     let mut above = LocalAbove::default();
     for name in names {
         let key = open_key(place, &row.to_string_lossy());
-        let allowed = above.allowed(ctx, key, |said| admitted.admit(said, key));
+        let allowed = above.allowed(ctx, key, |said| admitted.contains(said, key));
         if !super::rows::tree_open_at(ctx, key, false, allowed) {
             return None;
         }
@@ -393,10 +397,10 @@ fn open_ancestors(ctx: &egui::Context, place: &str, path: &str, admitted: &mut L
 
 /// Whether disclosure state already opens this branch, including an inherited expansion.
 pub(super) fn branch_is_open(ctx: &egui::Context, place: &str, path: &str) -> bool {
-    let mut admitted = expansion_admissions(ctx);
+    let admitted = expansion_admissions(ctx);
     let key = open_key(place, path);
-    open_ancestors(ctx, place, path, &mut admitted).is_some_and(|above| {
-        let allowed = above.allowed(ctx, key, |said| admitted.admit(said, key));
+    open_ancestors(ctx, place, path, &admitted).is_some_and(|above| {
+        let allowed = above.allowed(ctx, key, |said| admitted.contains(said, key));
         super::rows::tree_open_at(ctx, key, false, allowed)
     })
 }
@@ -408,14 +412,21 @@ fn revealed_key(place: &str, path: &str) -> egui::Id {
 /// Change the branch and report whether it was reachable through its ancestors.
 pub(super) fn set_branch_open(app: &LightcraftApp, ctx: &egui::Context, place: &str, path: &str, open: bool) -> bool {
     let key = open_key(place, path);
-    let mut admitted = expansion_admissions(ctx);
-    let ancestors = open_ancestors(ctx, place, path, &mut admitted);
-    let previous = ancestors
-        .filter(|_| open)
-        .map(|above| above.allowed(ctx, key, |said| admitted.admit(said, key)))
-        .filter(|above| super::rows::tree_open_at(ctx, key, false, *above))
-        .and_then(|above| super::rows::tree_inside_at(ctx, key, above))
-        .filter(|said| said.is_open() && said.origin() == key);
+    let admitted = expansion_admissions(ctx);
+    let ancestors = open_ancestors(ctx, place, path, &admitted);
+    // A plain disclosure close hides a branch without invalidating its recursive instruction.
+    // Find the winning instruction through collapsed ancestors independently of reachability.
+    let previous = if open && let Some(names) = folder_rest(path, place) {
+        let mut row = Path::new(place).to_path_buf();
+        let mut inherited = None;
+        for name in names {
+            inherited = super::rows::tree_inside_at(ctx, open_key(place, &row.to_string_lossy()), inherited);
+            row.push(name);
+        }
+        super::rows::tree_inside_at(ctx, key, inherited).filter(|said| said.is_open() && said.origin() == key)
+    } else {
+        None
+    };
     set_tree_open_at(ctx, key, open, true);
     let replacement = previous.zip(super::rows::tree_inside_at(ctx, key, None));
     ctx.data_mut(|d| {
@@ -494,9 +505,8 @@ fn expansion_below(ctx: &egui::Context, place: &str, path: &str, admitted: &Loca
         }
         // The saved expansion can still be active even when the filesystem listing
         // hides it. Disclosure and admission state can be checked without that listing.
-        let mut snapshot = admitted.clone();
-        open_ancestors(ctx, place, branch, &mut snapshot).is_some_and(|above| {
-            let allowed = above.allowed(ctx, key, |said| snapshot.admit(said, key));
+        open_ancestors(ctx, place, branch, admitted).is_some_and(|above| {
+            let allowed = above.allowed(ctx, key, |said| admitted.contains(said, key));
             super::rows::tree_open_at(ctx, key, false, allowed)
                 && super::rows::tree_inside_at(ctx, key, allowed).is_some_and(|said| said.is_open() && said.origin() == key)
         })
@@ -542,9 +552,12 @@ fn flatten(
     rows.push(SideRow::new(id, "folder", name).key(key.clone()).depth(depth).group(open, format!("folderToggle:{path}")).tip(path));
     meta.insert(key, Meta { path: path.to_string(), name: name.to_string(), depth, transient, place: place.to_string() });
     if open {
-        // An inherited open is the only extra read recursive expansion introduces.
-        // A manually opened or browsed ancestor keeps the normal filesystem lane.
-        let recursive = allowed_above.filter(|_| !tree_open(ui, open_id, false, above.close)).map(|said| ReadLane::Recursive(said.origin()));
+        // An expansion owns the listing at its origin as well as the rows it opened.
+        // Rows opened independently by navigation still use the ordinary filesystem lane.
+        let own_expansion = inside.open.filter(|said| said.is_open() && said.origin() == open_id && admitted.requested.contains_key(&open_id));
+        let recursive = own_expansion
+            .or_else(|| allowed_above.filter(|_| !tree_open(ui, open_id, false, above.close)))
+            .map(|said| ReadLane::Recursive(said.origin()));
         let listing = fs_cached_with_lane(ui.ctx(), "subfolders", path, 2.0, list_subfolders, recursive);
         let affects_expansion =
             || inside.open.is_some_and(Said::is_open) || allowed_above.is_some_and(Said::is_open) || expansion_below(ui.ctx(), place, path, admitted);
@@ -1010,6 +1023,7 @@ enum RecursiveLane {
     FocusPrefetch,
     Command,
     Interactive,
+    PlaceValidation,
 }
 
 impl RecursiveLane {
@@ -1020,6 +1034,7 @@ impl RecursiveLane {
             Self::FocusPrefetch => ("local-focus-prefetches", 4),
             Self::Command => ("local-command-listings", 4),
             Self::Interactive => ("local-interactive-listings", 4),
+            Self::PlaceValidation => ("local-place-validation", 4),
         };
         (ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique(id)).clone()), limit)
     }
@@ -1031,6 +1046,7 @@ enum ReadLane {
     FocusPrefetch,
     Command,
     Interactive,
+    PlaceValidation,
 }
 
 fn first_listing_origin(ctx: &egui::Context, origin: egui::Id) -> Arc<std::sync::atomic::AtomicUsize> {
@@ -1085,7 +1101,7 @@ fn fs_cached_read<T: Clone + Send + 'static>(
     // Open rows outrank validation reads, which may never be retried.
     const RECURSIVE_PRIORITY: u8 = 3;
     let priority = match work {
-        Some(ReadLane::FocusPrefetch) => 0,
+        Some(ReadLane::FocusPrefetch | ReadLane::PlaceValidation) => 0,
         Some(ReadLane::Command) => 1,
         Some(ReadLane::Interactive) => 2,
         Some(ReadLane::Recursive(_)) => RECURSIVE_PRIORITY,
@@ -1111,6 +1127,7 @@ fn fs_cached_read<T: Clone + Send + 'static>(
             ReadLane::FocusPrefetch => RecursiveLane::FocusPrefetch,
             ReadLane::Command => RecursiveLane::Command,
             ReadLane::Interactive => RecursiveLane::Interactive,
+            ReadLane::PlaceValidation => RecursiveLane::PlaceValidation,
             ReadLane::Recursive(_) if e.value.is_none() => RecursiveLane::FirstListing,
             ReadLane::Recursive(_) => RecursiveLane::Refresh,
         };
@@ -1629,6 +1646,53 @@ mod tests {
         }
         assert!(!admitted.admit(stamp, root.with("new-child")), "the original budget is still exhausted");
         assert!(admitted.admit(stamp, first), "a previously opened child stays open");
+    }
+
+    #[test]
+    fn only_drawn_admissions_make_inherited_ancestors_reachable() {
+        use super::super::rows::set_tree_open_at;
+        let ctx = egui::Context::default();
+        let root = "/photos";
+        let child = "/photos/child";
+        let path = "/photos/child/target";
+        let root_key = super::open_key(root, root);
+        let child_key = super::open_key(root, child);
+        let mut admissions = super::LocalExpandAdmitted::with_limit(1);
+        set_tree_open_at(&ctx, root_key, true, true);
+        assert!(super::open_ancestors(&ctx, root, path, &admissions).is_none(), "an undrawn expansion cannot promise a child a slot");
+        assert!(admissions.admit(super::super::rows::tree_inside_at(&ctx, root_key, None).unwrap(), child_key));
+        assert!(super::open_ancestors(&ctx, root, path, &admissions).is_some(), "the renderer has admitted the child");
+    }
+
+    #[test]
+    fn a_plain_parent_close_preserves_the_hidden_expansions_admissions() {
+        use super::super::rows::{set_tree_open_at, tree_inside_at};
+        let ctx = egui::Context::default();
+        let app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let root = "/photos";
+        let child = "/photos/child";
+        let root_key = super::open_key(root, root);
+        let child_key = super::open_key(root, child);
+        let admitted = child_key.with("earlier-child");
+        set_tree_open_at(&ctx, root_key, true, false);
+        assert!(super::set_branch_open(&app, &ctx, root, child, true));
+        let stamp = tree_inside_at(&ctx, child_key, None).unwrap();
+        let mut admissions = super::LocalExpandAdmitted::with_limit(1);
+        assert!(admissions.admit(stamp, admitted));
+        ctx.data_mut(|d| d.insert_temp(super::local_expand_admitted_id(), admissions));
+
+        set_tree_open_at(&ctx, root_key, false, false);
+        assert!(!super::set_branch_open(&app, &ctx, root, child, true));
+        let mut admissions = super::expansion_admissions(&ctx);
+        let renewed = tree_inside_at(&ctx, child_key, None).unwrap();
+        assert!(!admissions.admit(renewed, child_key.with("new-child")));
+        assert!(admissions.admit(renewed, admitted));
+
+        set_tree_open_at(&ctx, root_key, false, true);
+        set_tree_open_at(&ctx, root_key, true, false);
+        assert!(super::set_branch_open(&app, &ctx, root, child, true));
+        let fresh = tree_inside_at(&ctx, child_key, None).unwrap();
+        assert!(super::expansion_admissions(&ctx).admit(fresh, child_key.with("new-child")), "recursive collapse resets the admission budget");
     }
 
     #[test]
