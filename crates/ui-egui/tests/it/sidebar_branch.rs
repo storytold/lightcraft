@@ -768,6 +768,25 @@ fn focused_folders_leaf_does_not_fall_back_to_selected_branch() {
     let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
     assert_eq!(r["ok"], false, "the focused childless /2025/01 must refuse: {r}");
     assert!(has(&h, "source:libfolder:/2025/01"), "the selected parent stays expanded");
+
+    // Hide Folders without drawing another frame: the recorded leaf must be revalidated.
+    h.app.ui.sidebar.set_hidden(lightcraft_ui_egui::sidebar::SidebarSection::Folders, true);
+    let r = h.app.run("folder.collapseAll", json!({})).unwrap();
+    assert_eq!(r["path"], "/2025", "the hidden leaf no longer blocks the selected-folder fallback");
+}
+
+#[test]
+fn library_collapse_before_draw_wins_over_selection_reveal() {
+    let mut h = start(library(&[("/2025/01/one.jpg", &[], "2025-01-05T10:00:00"), ("/2025/02/two.jpg", &[], "2025-02-05T10:00:00")]));
+    h.app.run("library.source", json!({"kind": "libraryFolder", "path": "/2025/01"})).unwrap();
+    let r = h.app.run("folder.collapseAll", json!({"kind": "libraryFolder", "path": "/2025"})).unwrap();
+    assert_eq!(r["open"], false);
+    frames(&mut h);
+    assert!(!has(&h, "source:libfolder:/2025/01"), "the selected child stays under its collapsed parent");
+
+    h.app.run("library.source", json!({"kind": "libraryFolder", "path": "/2025/02"})).unwrap();
+    frames(&mut h);
+    assert!(has(&h, "source:libfolder:/2025/02"), "a later selection still reveals its ancestors");
 }
 
 #[test]
@@ -799,15 +818,19 @@ fn local_collapse_before_first_draw_is_not_undone_by_browse_reveal() {
 #[test]
 fn local_branch_command_keeps_literal_backslashes_distinct_from_nested_folders() {
     let root = std::env::temp_dir().join(format!("lc-local-backslash-{}\\", std::process::id()));
-    let literal = root.join(r"a");
+    let literal = root.join(r"a\b");
     let nested = root.join("a").join("b");
     std::fs::create_dir_all(literal.join("literal-child")).unwrap();
     std::fs::create_dir_all(nested.join("nested-child")).unwrap();
 
-    let mut h = start(Session::new());
+    let catalog_path = nested.join("imported").join("photo.jpg").to_string_lossy().replace('\\', "/");
+    let mut h = start(library(&[(&catalog_path, &[], "2025-01-05T10:00:00")]));
     h.app.run("local.addRoot", json!({"path": root})).unwrap();
-    let r = execute(&mut h, "folder.expandAll", json!({"kind": "local", "path": format!("{}/", literal.display())}));
+    let catalog = h.app.run("folder.collapseAll", json!({"kind": "libraryFolder", "path": literal})).unwrap();
+    assert_eq!(catalog["kind"], "libraryFolder", "the catalog has an alias for the same spelling");
+    let r = execute(&mut h, "folder.expandAll", json!({"path": format!("{}/", literal.display())}));
     assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["kind"], "local", "a native Local match takes precedence over the catalog alias");
     click(&mut h, &toggle("folder", root.display()), false);
     let literal_child = format!("source:local:{}", literal.join("literal-child").display());
     assert!(h.step_until(T, |h| has(h, &literal_child)), "the literal row was expanded");

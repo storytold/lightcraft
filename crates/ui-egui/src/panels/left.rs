@@ -178,7 +178,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     SidebarSection::Folders => {
                         let tree = app.caches.folder_tree(&app.session.catalog);
                         section(app, ui, s, tree.len(), |app, ui| {
-                            reveal_chosen(app, ui, &tree);
+                            reveal_chosen(app, ui.ctx(), &tree);
                             folder_rows(app, ui, &tree);
                         })
                     }
@@ -255,6 +255,22 @@ fn library_target(app: &mut LightcraftApp, path: &str) -> Option<FocusedFolder> 
 fn local_target(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Option<&str>) -> Result<FocusedFolder, String> {
     let (place, path) = local::row_for(app, ctx, path, place)?;
     Ok(FocusedFolder::Local { place, path })
+}
+
+/// Prefer Folders for untyped paths, unless its match is an alias for a different native Unix path.
+fn untyped_folder_target(app: &mut LightcraftApp, ctx: &egui::Context, path: &str) -> Result<FocusedFolder, String> {
+    let library = library_target(app, path);
+    if let Some(FocusedFolder::Library(alias)) = &library
+        && !(cfg!(unix) && path.starts_with('/') && path.contains('\\') && !local::same_folder(path, alias))
+    {
+        return Ok(FocusedFolder::Library(alias.clone()));
+    }
+
+    match local_target(app, ctx, path, None) {
+        Ok(target) => Ok(target),
+        Err(e) if e.contains(local::LISTING_PENDING) => Err(e),
+        Err(_) => library.ok_or_else(|| format!("`{path}` is not a folder in Folders or Local")),
+    }
 }
 
 fn section_open(app: &LightcraftApp, s: SidebarSection) -> bool {
@@ -343,13 +359,7 @@ pub(crate) fn folder_branch_command(
             }
             Some(other) => return Err(format!("unknown folder kind `{other}` (expected libraryFolder or local)")),
             None if explicit_place.is_some() => local_target(app, ctx, path, explicit_place)?,
-            None => match library_target(app, path) {
-                Some(target) => target,
-                None => local_target(app, ctx, path, None).map_err(|e| {
-                    // (a listing still on its way is not a refusal: the caller can try again)
-                    if e.contains(local::LISTING_PENDING) { e } else { format!("`{path}` is not a folder in Folders or Local") }
-                })?,
-            },
+            None => untyped_folder_target(app, ctx, path)?,
         }
     } else if explicit_place.is_some() {
         return Err("`place` requires `path`".into());
@@ -384,6 +394,11 @@ pub(crate) fn folder_branch_command(
 
     match target {
         FocusedFolder::Library(path) => {
+            if !open {
+                // Apply the pending selection reveal first, so the explicit collapse wins.
+                let tree = app.caches.folder_tree(&app.session.catalog);
+                reveal_chosen(app, ctx, &tree);
+            }
             rows::set_tree_open_at(ctx, folders::open_id_for(&path), open, true);
             ctx.request_repaint();
             Ok(json!({"kind": "libraryFolder", "path": path, "open": open}))

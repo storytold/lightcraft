@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use super::FocusedFolder;
 use super::albums::pointer_over_row;
 use super::rows::{
-    LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list,
-    submenu, tree_inside, tree_open,
+    LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_at,
+    set_tree_open_with, side_list, submenu, tree_inside, tree_open,
 };
 use super::{FolderNode, LibrarySource, LightcraftApp, Rect, Tokens, json, vec2};
 
@@ -88,7 +88,7 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
     if let Some(key) = out.focused_key.as_deref()
         && let Some(m) = meta.get(key)
     {
-        super::set_focused_folder(ui.ctx(), focused_target(m.node));
+        super::set_focused_folder(ui.ctx(), FocusedFolder::Library(m.node.path.clone()));
     }
     let mut request = None;
     for event in &out.events {
@@ -138,26 +138,25 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
 
 /// Whenever the shown folder changes (a click, an agent, a rename or its undo), open the rows
 /// above it so it is on screen; folding one by hand afterwards sticks until the choice changes.
-pub(super) fn reveal_chosen(app: &LightcraftApp, ui: &egui::Ui, tree: &[FolderNode]) {
+pub(super) fn reveal_chosen(app: &LightcraftApp, ctx: &egui::Context, tree: &[FolderNode]) {
     let shown = app.session.library_folder.clone().filter(|_| app.session.source == LibrarySource::LibraryFolder);
     let chosen = shown.filter(|c| !lightcraft_catalog::query::folder_key(c).is_empty());
     let seen = egui::Id::unique(LIBFOLDER_REVEALED);
     let now = chosen.as_deref().map(lightcraft_catalog::query::folder_key);
-    if ui.data(|d| d.get_temp::<Option<String>>(seen)) == Some(now.clone()) {
+    if ctx.data(|d| d.get_temp::<Option<String>>(seen)) == Some(now.clone()) {
         return;
     }
-    ui.data_mut(|d| d.insert_temp(seen, now));
+    ctx.data_mut(|d| d.insert_temp(seen, now));
     let Some(chosen) = chosen else { return };
-    fn open_above(ui: &egui::Ui, nodes: &[FolderNode], chosen: &str) {
+    fn open_above(ctx: &egui::Context, nodes: &[FolderNode], chosen: &str) {
         for n in nodes {
             if lightcraft_catalog::query::folder_within(chosen, &n.path) && !same_folder(chosen, &n.path) {
-                let key = lightcraft_catalog::query::folder_key(&n.path);
-                set_tree_open(ui, egui::Id::unique(("libfolder-open", key)), true);
-                open_above(ui, &n.children, chosen);
+                set_tree_open_at(ctx, open_id_for(&n.path), true, false);
+                open_above(ctx, &n.children, chosen);
             }
         }
     }
-    open_above(ui, tree, &chosen);
+    open_above(ctx, tree, &chosen);
 }
 
 /// The Folders row that stands for folder `dir`, however it is spelled. `None` when no row is that
