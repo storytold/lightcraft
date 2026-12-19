@@ -23,6 +23,8 @@ lightcraft-develop = { workspace = true }
 lightcraft-scenes = { workspace = true }
 lightcraft-pipeline = { workspace = true }
 lightcraft-gpu = { workspace = true }
+# the memory the process may use (cgroup limits on Linux) for the budget
+lightcraft-sysmem = { workspace = true }
 lightcraft-catalog = { workspace = true }
 web-time = { workspace = true }
 lightcraft-preview = { workspace = true }
@@ -74,6 +76,8 @@ rawnind-model = ["denoise", "lightcraft-denoise/rawnind-model", "lightcraft-deno
 # Construct RAW errors using the same TIFF package as craft-raw.
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lightcraft-testkit = { workspace = true }
+# `safe_file::without_hard_links`: the Lightroom archive's tests on a volume without hard links
+lightcraft-catalog = { workspace = true, features = ["fault-injection"] }
 # HDR JPEG XL tests read the file's colour encoding
 craft-jxl = { workspace = true }
 # Lossless synthetic HEIC files (the import test; decoded when the codecs' `heif` feature is on).
@@ -81,3 +85,14 @@ craft-heif = { workspace = true, features = ["testdata"] }
 libc = { workspace = true }
 craft-tiff = { workspace = true }
 crc32fast = { workspace = true }
+
+# the user's id, for the Trash a disk keeps (safe calls: this crate forbids `unsafe`)
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# the Finder's Trash (photo.trashFiles): NSFileManager says where the file went, so undo can put it back,
+# and whether a folder's disk has a Trash (NSPathUtilities: the Trash directory search); objc2 for the
+# autorelease pool those calls need on a worker thread
+objc2 = { workspace = true }
+objc2-foundation = { workspace = true, features = ["NSFileManager", "NSURL", "NSString", "NSError", "NSPathUtilities"] }

@@ -98,6 +98,7 @@ USAGE:
         --deghost none|low|medium|high   --no-align   --bracket N (HDR panorama)
         --projection auto|spherical|cylindrical|perspective   --boundary-warp 0..100
         --auto-crop   --fill-edges   --no-auto-settings
+        --max-megapixels N   (panorama, hdr-panorama) largest output size in megapixels
         --preview OUT.png   only render a ≤ 1024 px preview (nothing written next to the files)
   lightcraft-cli synth-merge hdr|panorama -o DIR
       Write synthetic merge inputs (procedural scene; bracketed DNGs or overlapping PNG views).
@@ -134,8 +135,6 @@ USAGE:
 #[global_allocator]
 static ALLOC: dhat::Alloc = dhat::Alloc;
 
-/// Why `--library DIR` can't be opened; for a library open in another program, how to work with
-/// that one instead (issue #99).
 /// Print the open library's warnings (an unlockable library, damaged settings files) on stderr:
 /// stdout carries command results / MCP protocol messages only.
 fn library_warnings(session: &mut Session, who: &str) {
@@ -144,10 +143,11 @@ fn library_warnings(session: &mut Session, who: &str) {
     }
 }
 
+/// Why the library cannot be opened and how several clients can share one owner.
 fn library_error(dir: &str, e: lightcraft_engine::EngineError) -> String {
     match e {
         lightcraft_engine::EngineError::LibraryInUse(why) => format!(
-            "{dir}: {why}\nTo work with the library while the app has it open, start the app with `--control PORT` and use `lightcraft-cli mcp --connect 127.0.0.1:PORT`."
+            "{dir}: {why}\nUse only one headless `mcp --library` connection per library. To share it, close any headless owner, open the library in the desktop app with `--control PORT` and use `lightcraft-cli mcp --connect 127.0.0.1:PORT` for each client."
         ),
         e @ lightcraft_engine::EngineError::LightroomCatalog { .. } => format!(
             "{e}\nOpen a LightCraft library with `--library DIR` (an empty folder makes a new one) and run `library.importLightroom` with the catalog's path."
@@ -441,7 +441,12 @@ fn mcp(args: &[String]) -> Result<(), String> {
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
-                    let r = h.session.open_library(dir, demo).map_err(|e| library_error(dir, e))?;
+                    let r = h.session.open_library(dir, demo).map_err(|e| {
+                        let message = library_error(dir, e);
+                        // Clients may show only the protocol reply, never stderr (#579).
+                        Server::reject_stdio(&message);
+                        message
+                    })?;
                     eprintln!("lightcraft-cli mcp: opened library {dir} ({r:?})");
                     library_warnings(&mut h.session, "lightcraft-cli mcp");
                     h
@@ -451,8 +456,14 @@ fn mcp(args: &[String]) -> Result<(), String> {
             };
             if !files.is_empty() {
                 let paths = expand_paths(&files);
-                let r = h.session.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
-                eprintln!("lightcraft-cli mcp: imported {} photo(s)", r["imported"].as_array().map_or(0, Vec::len));
+                // A folder with no photos yet still serves (photos come later through `import`);
+                // `library.import` refuses an empty list, which would end the server before it starts.
+                if paths.is_empty() {
+                    eprintln!("lightcraft-cli mcp: no photos found in {}; nothing imported", files.join(", "));
+                } else {
+                    let r = h.session.execute("library.import", &json!({"paths": paths})).map_err(|e| e.to_string())?;
+                    eprintln!("lightcraft-cli mcp: imported {} photo(s)", r["imported"].as_array().map_or(0, Vec::len));
+                }
             }
             Box::new(h)
         }
@@ -489,6 +500,9 @@ fn merge(args: &[String]) -> Result<(), String> {
             }
             "--boundary-warp" => {
                 p.insert("boundaryWarp".into(), json!(take_value(args, &mut i, "--boundary-warp")?.parse::<f64>().map_err(|e| e.to_string())?));
+            }
+            "--max-megapixels" => {
+                p.insert("maxMegapixels".into(), json!(take_value(args, &mut i, "--max-megapixels")?.parse::<f64>().map_err(|e| e.to_string())?));
             }
             "--auto-crop" => {
                 p.insert("autoCrop".into(), json!(true));
@@ -1059,11 +1073,12 @@ fn snapshot(args: &[String]) -> Result<(), String> {
         }
         eprintln!("lightcraft-cli snapshot: wrote {path} ({}×{})", r["result"]["width"], r["result"]["height"]);
     }
-    // a background export started by the script finishes before we exit (its files would be cut off)
-    if h.app.export.is_some() {
+    // a background export started by the script finishes before we exit (its files would be cut off), and so do
+    // the ones waiting their turn behind it
+    if h.exporting() {
         eprintln!("lightcraft-cli snapshot: waiting for the background export");
         let te = std::time::Instant::now();
-        while h.app.export.is_some() && te.elapsed() < std::time::Duration::from_secs(3600) {
+        while h.exporting() && te.elapsed() < std::time::Duration::from_secs(3600) {
             h.step();
             std::thread::sleep(std::time::Duration::from_millis(20));
         }

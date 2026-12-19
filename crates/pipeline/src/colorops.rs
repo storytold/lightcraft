@@ -3,31 +3,165 @@
 use std::ops::Deref;
 
 use lightcraft_color::Mat3;
+use lightcraft_color::perceptual::{oklab_from_2020, oklab_to_2020};
 use lightcraft_develop::{Calibration, ChannelMixer, DevelopSettings, MixRow, Process};
 
 pub use craft_develop::colorops::{
     CALIB_HUE, CALIB_SAT, POINT_WORDS, PointK, SHADOW_TINT, WheelK, band_hues, band_weights, calibrate, oklch_hue_of_srgb_hue,
 };
 
+/// The operation whose input a targeted adjustment or picker needs.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ColorInput {
+    Mixer,
+    /// A new Point Color entry follows any existing entries.
+    Point,
+    Bw,
+}
+
+/// OkLCh from mean OkLab over a 3×3 footprint of the SDR proxy, at normalized photo coordinates.
+/// Sample in working space before output gamut mapping, encoding and dithering.
+pub fn sample(
+    src: &lightcraft_raster::Rgb32f,
+    info: &crate::SourceInfo,
+    settings: &DevelopSettings,
+    pos: lightcraft_geom::Point,
+    input: ColorInput,
+) -> Result<[f32; 3], String> {
+    use crate::finish::{FinishParams, FinishParamsInput, Stop, finish_with};
+    use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
+    let req = crate::RenderRequest::fit(384, 384);
+    let effective = settings.effective();
+    let rendition = crate::settings_for(&effective, &req);
+    crate::check_brush_budget(src, info, &rendition, &req)?;
+    let plan = crate::plan(src, info, &rendition, &req);
+    let p = crate::prepare_cpu(&crate::Src::Borrowed(src), info, &plan, &req, None, &mut None);
+    let (w, h) = (plan.w, plan.h);
+    let mut fp = FinishParams::new(FinishParamsInput {
+        settings: &plan.settings,
+        frame: &plan.frame,
+        info,
+        image_size: (w, h),
+        px_per_long: p.px_per_long,
+        air_pre: p.air,
+        hs_range: p.hs_range,
+        space: req.space,
+        draft: req.quality == crate::Quality::Draft,
+    });
+    // Truncate after profile expansion, which can itself add curves, mixer edits and grading.
+    let ops = &mut fp.ops.ops;
+    ops.bw = None;
+    ops.grading = None;
+    if input == ColorInput::Point {
+        ops.vibrance = 0.;
+        ops.saturation = 0.;
+    }
+    // V18's Colour Grading acts after every probe's target
+    fp.ops.measured_grading = None;
+    let pixels = finish_with(&p, &fp, false, Stop::Color(input), |_, _, rgb| rgb);
+    let q = plan.frame.norm_to_out(w, h).apply(pos);
+    let mut lab = [0.; 3];
+    let mut direction = [0.; 2];
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let x = (q.x.floor() + dx as f64).clamp(0., (w - 1) as f64) as usize;
+            let y = (q.y.floor() + dy as f64).clamp(0., (h - 1) as f64) as usize;
+            let value = pixels[y * w + x];
+            let v = if input == ColorInput::Bw {
+                // The B&W stop carries OkLCh, including hue at zero chroma.
+                let [l, c, h] = value;
+                let (sin, cos) = h.sin_cos();
+                direction[0] += cos;
+                direction[1] += sin;
+                [l, c * cos, c * sin]
+            } else {
+                oklab_from_2020(value)
+            };
+            for i in 0..3 {
+                lab[i] += v[i] / 9.;
+            }
+        }
+    }
+    let mut lch = lab_to_lch(lab);
+    // Keep the usual chroma-weighted mean whenever it has a direction.
+    // For an entirely desaturated patch use the circular mean of the hues.
+    if input == ColorInput::Bw && lch[1] == 0.0 {
+        lch[2] = direction[1].atan2(direction[0]);
+    }
+    Ok(lch)
+}
+
 /// The colour tools' parameters, resolved once per render (fields are read by the GPU kernel).
 #[derive(Clone, Debug)]
-pub struct ColorOps(pub craft_develop::colorops::ColorOps);
+pub struct ColorOps {
+    pub ops: craft_develop::colorops::ColorOps,
+    /// Process V18's Colour Grading from its fitted model (`ops.grading` is `None` from V18 on).
+    pub measured_grading: Option<crate::grading_stage::GradingStage>,
+}
 
 impl Deref for ColorOps {
     type Target = craft_develop::colorops::ColorOps;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.ops
     }
 }
 
 impl ColorOps {
+    /// The shared renderer exposes only final RGB. Stop in OkLCh at its B&W
+    /// weights, before the neutral conversion can discard the band angle.
+    pub(crate) fn bw_input(&self, rgb: [f32; 3], local_sat: f32, local_hue: f32) -> [f32; 3] {
+        use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
+        use std::f32::consts::{PI, TAU};
+
+        let [mut l, mut c, mut h] = lab_to_lch(oklab_from_2020(rgb));
+        if self.mixer {
+            let weights = band_weights(h);
+            let mix = |row: &[f32; 8]| weights.iter().zip(row).map(|(w, v)| w * v).sum::<f32>();
+            let amount = (c / 0.12).min(1.);
+            h += mix(&self.hue) * amount;
+            c *= (1. + mix(&self.sat)).max(0.);
+            l += mix(&self.lum) * amount * l.max(0.05).sqrt();
+        }
+        for point in &self.points {
+            [l, c, h] = point.apply([l, c, h]);
+        }
+        if self.vibrance != 0. {
+            let low = 1. - (c / 0.22).clamp(0., 1.);
+            let angle = (h - self.skin + PI).rem_euclid(TAU) - PI;
+            let skin = if self.vibrance > 0. { 1. - 0.6 * (-(angle / 0.35).powi(2)).exp() } else { 1. };
+            c *= (1. + self.vibrance * low * low * skin * 1.2).max(0.);
+        }
+        [l, c * (1. + self.saturation + local_sat).max(0.), h + local_hue]
+    }
+
     pub fn new(s: &DevelopSettings) -> ColorOps {
         let mut ops = craft_develop::colorops::ColorOps::new(&crate::bridge::to_craft_settings(s));
         if let Some((wheels, _, _)) = ops.grading.as_mut() {
             wheels[3] = global_wheel(wheels[3], s.process.process());
         }
-        ColorOps(ops)
+        // from process V18 the colour stage applies the mixer (`crate::mixer_stage`)
+        ops.mixer &= s.process.process() < Process::V18;
+        // and Colour Grading from its fitted model (`crate::grading_stage`), last, as the earlier grading
+        if s.process.process() >= Process::V18 {
+            ops.grading = None;
+        }
+        ColorOps { ops, measured_grading: crate::grading_stage::GradingStage::new(s) }
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.ops.is_identity() && self.measured_grading.is_none()
+    }
+
+    /// The colour tools on linear Rec.2020, then V18's Colour Grading on OkLab. `local_sat` (−1..1) and `local_hue`
+    /// (radians) come from masks.
+    #[inline]
+    pub fn apply(&self, rgb: [f32; 3], local_sat: f32, local_hue: f32) -> [f32; 3] {
+        let out = self.ops.apply(rgb, local_sat, local_hue);
+        match &self.measured_grading {
+            Some(g) => oklab_to_2020(g.apply(oklab_from_2020(out))),
+            None => out,
+        }
     }
 }
 
@@ -157,6 +291,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retained_bw_input_matches_shared_render_band_by_band() {
+        use lightcraft_color::perceptual::oklab_from_2020;
+        let mut ops = ColorOps::new(&DevelopSettings::default());
+        ops.ops.mixer = true;
+        ops.ops.hue = [0.3; 8];
+        ops.ops.sat = [-0.3; 8];
+        ops.ops.lum = [0.1; 8];
+        ops.ops.vibrance = 0.7;
+        ops.ops.saturation = -0.3;
+        for rgb in [[0.65, 0.1, 0.1], [0.1, 0.15, 0.5], [0.15, 0.22, 0.16]] {
+            let [l, c, h] = ops.bw_input(rgb, 0.1, 1.8);
+            for (i, weight) in band_weights(h).into_iter().enumerate() {
+                let mut bands = [0.; 8];
+                bands[i] = 1.;
+                ops.ops.bw = Some(bands);
+                let rendered = oklab_from_2020(ops.apply(rgb, 0.1, 1.8))[0];
+                let expected = l + weight * (c / 0.2).min(1.) * 0.25;
+                assert!((rendered - expected).abs() < 1e-5, "{i}: {rendered} vs {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn bw_probe_keeps_rotated_band_weights_when_desaturated() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+        use lightcraft_geom::Point;
+        let src = lightcraft_raster::Rgb32f::from_fn(32, 32, |_, _| [0.05, 0.25, 0.03]);
+        let pos = Point::new(0.5, 0.5);
+        let probe = |hue, global, local| {
+            let mut s = DevelopSettings::default();
+            s.color.saturation = global;
+            let mut mask = Mask::default();
+            mask.components.push(MaskComponent {
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Radial { center: pos, rx: 0.4, ry: 0.4, angle: 0.0, feather: 0.0, invert: false },
+            });
+            mask.adjust.hue = hue;
+            mask.adjust.saturation = local;
+            s.masks.push(mask);
+            sample(&src, &crate::SourceInfo::default(), &s, pos, ColorInput::Bw).unwrap()
+        };
+        assert_ne!(band_weights(probe(0., 0., 0.)[2]), band_weights(probe(120., 0., 0.)[2]));
+        for hue in [0., 120.] {
+            let expected = band_weights(probe(hue, 0., 0.)[2]);
+            for (global, local) in [(-100., 0.), (0., -100.), (-50., -50.)] {
+                let [_, chroma, h] = probe(hue, global, local);
+                assert!(chroma < 1e-5);
+                let actual = band_weights(h);
+                assert!(actual.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-4), "{actual:?} vs {expected:?}");
+            }
+        }
+    }
+
+    #[test]
     fn v13_global_wheel_tints_less_and_earlier_processes_keep_it() {
         let tint = |p: Process, global: bool| {
             let mut s = DevelopSettings { process: p.version(), ..Default::default() };
@@ -180,6 +370,20 @@ mod tests {
         assert!(v13.0.abs() < v10.0.abs() && v13.1.abs() < v10.1.abs(), "V13's Global wheel tints less: {v13:?} {v10:?}");
         assert_eq!((v13.0.signum(), v13.1.signum(), v13.2), (v10.0.signum(), v10.1.signum(), v10.2), "same hue, same luminance");
         assert_eq!(tint(Process::V10, false), tint(Process::V13, false), "the shadows wheel is unchanged");
+    }
+
+    #[test]
+    fn v18_leaves_the_mixer_to_the_mixer_stage() {
+        // from V18 `crate::mixer_stage` applies the mixer, so `ColorOps` must not apply it again
+        let mut s = DevelopSettings { process: Process::V7.version(), ..DevelopSettings::default() };
+        s.mixer.blue.sat = -100.0;
+        assert!(ColorOps::new(&s).mixer);
+        // V17 still applies the earlier mixer, and has no mixer stage
+        s.process = Process::V17.version();
+        assert!(ColorOps::new(&s).mixer);
+        assert!(crate::mixer_stage::MixerStage::new(&s).is_none());
+        s.process = Process::V18.version();
+        assert!(!ColorOps::new(&s).mixer);
     }
 
     /// Issue #2158: the channel mixer is a plain output × input matrix, applied ahead of the calibration primaries.

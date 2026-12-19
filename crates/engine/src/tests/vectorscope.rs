@@ -58,6 +58,56 @@ fn the_grid_is_opt_in_and_bad_parameters_are_refused() {
     }
 }
 
+#[test]
+fn selected_area_stops_at_exact_pixel_edges_and_keeps_subpixel_selections() {
+    use crate::scope::ScopeArea;
+    let image = lightcraft_raster::Rgba8::from_fn(10, 10, |x, y| [x as u8, y as u8, 0, 255]);
+    let exact = ScopeArea::new([0.7, 0.2, 0.8, 0.3]).unwrap().crop(&image);
+    let tiny = ScopeArea::new([0.74, 0.24, 0.75, 0.25]).unwrap().crop(&image);
+    assert_eq!(exact.data, [[7, 2, 0, 255]]);
+    assert_eq!(tiny.data, exact.data);
+}
+
+#[test]
+fn selected_area_limits_both_scopes_and_keeps_points_in_photo_coordinates() {
+    let mut s = demo();
+    for command in ["photo.vectorscope", "photo.waveform"] {
+        let all = s.execute(command, &json!({"size":128, "at":[0.25, 0.25]})).unwrap();
+        let area = json!([0.0, 0.0, 0.5, 0.5]);
+        let part = s.execute(command, &json!({"size":128, "area":area, "at":[0.25, 0.25]})).unwrap();
+        let outside = s.execute(command, &json!({"size":128, "area":area, "at":[0.75, 0.25]})).unwrap();
+        assert_eq!(part["area"], area);
+        assert!(part["total"].as_u64().unwrap() > 0 && part["total"].as_u64() < all["total"].as_u64());
+        assert_eq!(part["at"], all["at"]);
+        assert!(part["at"].is_object() && outside["at"].is_null());
+        for bad in [json!([0, 0, 1]), json!([0, 0, 1, 1.1]), json!([1, 0, 0, 1]), json!([0, 0, 0, 1]), json!([false, 0, 1, 1])] {
+            let err = s.execute(command, &json!({"size":128, "area":bad})).unwrap_err();
+            assert!(err.to_string().contains("area"), "{command} {bad}: {err}");
+        }
+    }
+}
+
+/// The scopes say which space they measured in, plot the same photo differently in another, and
+/// refuses a space it can't measure.
+#[test]
+fn a_scope_space_is_echoed_changes_the_plot_and_a_bad_one_is_refused() {
+    let mut s = demo();
+    let srgb = s.execute("photo.vectorscope", &json!({"size": 128})).unwrap();
+    let p3 = s.execute("photo.vectorscope", &json!({"size": 128, "space": "displayP3"})).unwrap();
+    assert_eq!(srgb["space"], json!("srgb"));
+    assert_eq!(p3["space"], json!("displayP3"));
+    assert!(p3["total"].as_u64().unwrap() > 0, "{p3}");
+    let w = s.execute("photo.waveform", &json!({"size": 64, "space": "rec2020"})).unwrap();
+    assert_eq!(w["space"], json!("rec2020"));
+    // the same photo's pixels are the same colours, so the cells held in each space differ
+    let mut cells = |space: &str| s.execute("photo.vectorscope", &json!({"size": 128, "space": space, "cells": true})).unwrap()["counts"].clone();
+    assert_ne!(cells("srgb"), cells("rec2020"));
+    for bad in [json!({"space": "prophoto"}), json!({"space": 3}), json!({"space": "nonsense"})] {
+        assert!(s.execute("photo.vectorscope", &bad).is_err(), "{bad}");
+        assert!(s.execute("photo.waveform", &bad).is_err(), "{bad}");
+    }
+}
+
 /// A read keeps the file it decoded for the next render, as a render for the screen does.
 #[test]
 fn the_decoded_photo_is_kept_for_the_next_render() {
