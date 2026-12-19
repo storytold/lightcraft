@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### An empty Folders section offers the import
+- The sidebar's Folders section, when it has no imported folders yet, now offers Import Photos… and (in the desktop
+  app) Import from Folder… as rows under "No imported folders yet", instead of only saying it is empty. Folders' header
+  also has a + like Albums' and Keywords', with the same two items, so the import is there when Folders is not empty
+  either. Hovering Local's header now says what it is: "Folders on this computer, browsed without adding them".
+
 ### Find missing photos on another drive
 - File ▸ Find Missing Photos on Other Drives looks for each missing photo at the same path on the other drives: another
   drive letter on Windows, or another disk under /Volumes, /media or /mnt. A library whose drive letter changed, or whose
