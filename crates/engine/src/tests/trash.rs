@@ -689,6 +689,7 @@ fn a_job_finished_in_another_library_puts_the_files_back() {
     let dir = Scratch::new("other-library");
     let paths: Vec<String> = (1..=2).map(|i| dir.file(&format!("p{i}.jpg"), "x")).collect();
     let mut s = session(&dir);
+    s.media.availability.run_in_background(Arc::new(|| {}));
     let ids: Vec<PhotoId> = paths.iter().map(|p| PhotoId(add(&mut s, p))).collect();
     let never = AtomicBool::new(false);
     let mut plan = TrashPlan::new(&s, &ids, "photo.trashFiles").unwrap();
@@ -696,10 +697,14 @@ fn a_job_finished_in_another_library_puts_the_files_back() {
     plan.resolve(&s, &survey).unwrap();
     let work = plan.work(survey, &HashSet::new(), &never, None, &RealFs);
     assert!(paths.iter().all(|p| !exists(p)), "the files moved");
-    s.library_identity = Arc::new(());
-    let e = work.finish(&mut s, "photo.trashFiles").unwrap_err().to_string();
+    let mut other = Session::new();
+    other.media.availability.run_in_background(Arc::new(|| {}));
+    cache_missing(&s, &paths);
+    cache_missing(&other, &paths);
+    let e = work.finish(&mut other, "photo.trashFiles").unwrap_err().to_string();
     assert!(e.contains("they were put back"), "{e}");
     assert!(paths.iter().all(|p| exists(p)) && in_bin(&dir).is_empty());
+    assert!(paths.iter().all(|p| !s.media.availability.is_gone(p) && other.media.availability.is_gone(p)));
 }
 
 #[test]
@@ -908,6 +913,7 @@ fn a_work_dropped_without_finish_puts_its_files_back_and_frees_the_lease() {
     let a = dir.file("a.jpg", "A");
     let sidecar = dir.file("a.xmp", "<xmp/>");
     let mut s = session(&dir);
+    s.media.availability.run_in_background(Arc::new(|| {}));
     let ia = add(&mut s, &a);
     let mut plan = TrashPlan::new(&s, &[PhotoId(ia)], "photo.trashFiles").unwrap();
     let never = AtomicBool::new(false);
@@ -916,9 +922,11 @@ fn a_work_dropped_without_finish_puts_its_files_back_and_frees_the_lease() {
     let work = plan.work(survey, &HashSet::new(), &never, None, &RealFs);
     assert!(!exists(&a) && !exists(&sidecar), "the files are in the Trash while the work waits");
     assert!(TrashPlan::new(&s, &[PhotoId(ia)], "photo.trashFiles").is_err(), "and the lease is held");
+    cache_missing(&s, std::slice::from_ref(&a));
     // (the job's result was never collected: the app quit, or its thread panicked)
     drop(work);
     assert!(exists(&a) && exists(&sidecar) && in_bin(&dir).is_empty(), "back where they were");
+    assert!(!s.media.availability.is_gone(&a));
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "A");
     assert!(has(&s, ia), "the photo never left the library");
     assert!(TrashPlan::new(&s, &[PhotoId(ia)], "photo.trashFiles").is_ok(), "the lease is free again");
@@ -930,6 +938,7 @@ fn a_work_on_the_real_disk_says_what_it_did_not_reach_and_puts_its_files_back_wh
     let (a, b) = (dir.file("a.jpg", "A"), dir.file("b.jpg", "B"));
     let sidecar = dir.file("a.xmp", "<xmp/>");
     let mut s = session(&dir);
+    s.media.availability.run_in_background(Arc::new(|| {}));
     let ids = [PhotoId(add(&mut s, &a)), PhotoId(add(&mut s, &b))];
     let stop = AtomicBool::new(false);
     let mut plan = TrashPlan::new(&s, &ids, "photo.trashFiles").unwrap();
@@ -938,8 +947,10 @@ fn a_work_on_the_real_disk_says_what_it_did_not_reach_and_puts_its_files_back_wh
     let work = plan.work_real(survey, &HashSet::new(), &stop, None);
     assert_eq!(work.stopped(), 0);
     assert!(!exists(&a) && !exists(&b) && !exists(&sidecar), "everything is in the Trash");
+    cache_missing(&s, &[a.clone(), b.clone()]);
     assert_eq!(work.put_back(), None, "and comes back without a note");
     assert!(exists(&a) && exists(&b) && exists(&sidecar) && in_bin(&dir).is_empty());
+    assert!(!s.media.availability.is_gone(&a) && !s.media.availability.is_gone(&b));
     assert!(ids.iter().all(|id| has(&s, id.0)), "no photo left the library");
     assert!(TrashPlan::new(&s, &ids, "photo.trashFiles").is_ok(), "the lease is free again");
     // stopped before the work: every photo is one it did not reach
@@ -1332,6 +1343,11 @@ fn wait_for(what: &str, cond: impl Fn() -> bool) {
     }
 }
 
+fn cache_missing(s: &Session, paths: &[String]) {
+    assert!(s.media.availability.sweep(paths.to_vec()));
+    wait_for("the sweep", || paths.iter().all(|path| s.media.availability.is_gone(path)));
+}
+
 #[test]
 fn an_undo_that_puts_a_file_back_says_so_to_the_availability_cache() {
     let dir = Scratch::new("avail");
@@ -1341,8 +1357,7 @@ fn an_undo_that_puts_a_file_back_says_so_to_the_availability_cache() {
     let id = add(&mut s, &a);
     trash(&mut s, &[id]);
     // the sweep finds the file gone
-    assert!(s.media.availability.sweep(vec![a.clone()]));
-    wait_for("the sweep", || s.media.availability.is_gone(&a));
+    cache_missing(&s, std::slice::from_ref(&a));
     // an undo that can't put it back leaves that alone
     std::fs::write(&a, "IN THE WAY").unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
@@ -1382,7 +1397,9 @@ fn a_stop_right_after_a_file_went_lets_its_other_spelling_leave_with_it() {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut s = Session::new();
     s.trash = Arc::new(CancelOnTrash { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, cancel: cancel.clone() });
-    let (one, two) = (add(&mut s, &real), add(&mut s, &dir.at("link/b.jpg")));
+    s.media.availability.run_in_background(Arc::new(|| {}));
+    let linked = dir.at("link/b.jpg");
+    let (one, two) = (add(&mut s, &real), add(&mut s, &linked));
     let ids = [PhotoId(one), PhotoId(two)];
     let mut plan = TrashPlan::new(&s, &ids, C).unwrap();
     let survey = plan.survey(&AtomicBool::new(false), None);
@@ -1390,6 +1407,15 @@ fn a_stop_right_after_a_file_went_lets_its_other_spelling_leave_with_it() {
     let r = plan.work(survey, &HashSet::new(), &cancel, None, &RealFs).finish(&mut s, C).unwrap();
     assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64(), r["stopped"].as_u64()), (Some(2), Some(1), Some(0)), "{r}");
     assert!(!has(&s, one) && !has(&s, two) && !exists(&real));
+    cache_missing(&s, &[real.clone(), linked.clone()]);
+    std::fs::write(&real, "IN THE WAY").unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(s.media.availability.is_gone(&real) && s.media.availability.is_gone(&linked));
+    s.execute("edit.redo", &json!({})).unwrap();
+    std::fs::remove_file(&real).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(exists(&real) && exists(&linked) && in_bin(&dir).is_empty());
+    assert!(!s.media.availability.is_gone(&real) && !s.media.availability.is_gone(&linked));
 }
 
 #[cfg(target_os = "linux")]
@@ -1594,6 +1620,44 @@ fn a_photo_relinked_while_the_files_moved_stays_with_its_new_file() {
     assert!(has(&s, one) && !has(&s, two) && !exists(&shared), "the file stays in the Trash with the photo that left");
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(has(&s, two) && exists(&shared));
+}
+
+#[test]
+fn a_failed_rollback_counts_the_file_that_stayed_in_the_trash() {
+    const C: &str = "photo.trashFiles";
+    for relink in [false, true] {
+        let dir = Scratch::new(if relink { "blocked-relink-rollback" } else { "blocked-delete-rollback" });
+        let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "XMP"));
+        let mut s = session(&dir);
+        s.media.availability.run_in_background(Arc::new(|| {}));
+        let id = PhotoId(add(&mut s, &a));
+        let mut ids = vec![id];
+        if relink {
+            ids.push(PhotoId(add(&mut s, &dir.file("b.jpg", "B"))));
+        }
+        let mut plan = TrashPlan::new(&s, &ids, C).unwrap();
+        let never = AtomicBool::new(false);
+        let survey = plan.survey(&never, None);
+        plan.resolve(&s, &survey).unwrap();
+        let work = plan.work_real(survey, &HashSet::new(), &never, None);
+        cache_missing(&s, &[a.clone(), sidecar.clone()]);
+        std::fs::write(&a, "NEW").unwrap();
+        if relink {
+            let new = dir.file("new.jpg", "N");
+            s.commit("Relink", Op::SetFile { id, file_name: "new.jpg".into(), source: Source::File { path: new } }).unwrap();
+        } else {
+            let op = s.catalog.delete_photos_permanently_ops(&[id]);
+            s.commit("Delete", op).unwrap();
+        }
+        let r = work.finish(&mut s, C).unwrap();
+        assert_eq!(r["removed"].as_u64(), Some(u64::from(relink)), "{r}");
+        assert_eq!(r["trashed"].as_u64(), Some(in_bin(&dir).len() as u64), "{r}");
+        assert_eq!(r["failed"][0]["id"], id.0, "{r}");
+        assert!(r["failed"][0]["why"].as_str().unwrap().contains("1 file could not be put back"), "{r}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "NEW");
+        assert!(exists(&sidecar));
+        assert!(s.media.availability.is_gone(&a) && !s.media.availability.is_gone(&sidecar));
+    }
 }
 
 #[test]

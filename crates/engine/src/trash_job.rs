@@ -36,10 +36,11 @@ use lightcraft_catalog::{PhotoId, Source, file_name_index_key, folder_index_key,
 use serde_json::{Value, json};
 
 use crate::activity::TaskHandle;
+use crate::availability::Availability;
 use crate::cmd::bad;
 use crate::rename::MoveFs;
 use crate::sidecar::{SidecarNaming, sidecar_path};
-use crate::trash::{Bin, BinError, Listing, Taken, TrashHere, TrashStep, Trashed, Whereabouts, another_uses, list};
+use crate::trash::{Bin, BinError, Listing, Ran, Taken, TrashHere, TrashStep, Trashed, Whereabouts, another_uses, files, list};
 use crate::{EngineError, Result, Session};
 
 /// From this many originals gone from one folder, the folder is listed once instead of probed per
@@ -156,6 +157,7 @@ pub struct TrashPlan {
     beside: Kept,
     library: Arc<()>,
     bin: Arc<dyn Bin>,
+    availability: Availability,
     lease: TrashLease,
 }
 
@@ -316,6 +318,7 @@ impl TrashPlan {
             beside,
             library: s.library_identity.clone(),
             bin: s.trash.clone(),
+            availability: s.media.availability.clone(),
             lease,
         })
     }
@@ -411,7 +414,7 @@ impl TrashPlan {
     /// their disk has none. Stops after the file in hand when `cancel` is set. Never touches the
     /// catalog, and always returns (a panic is one photo's failure).
     pub(crate) fn work(self, survey: Survey, erase: &HashSet<PhotoId>, cancel: &AtomicBool, row: Option<&TaskHandle>, fs: &dyn MoveFs) -> TrashWork {
-        let TrashPlan { command: _, named, no_file, browsed, going: _, near, far, mut beside, library, bin, lease } = self;
+        let TrashPlan { command: _, named, no_file, browsed, going: _, near, far, mut beside, library, bin, availability, lease } = self;
         // the photos named, by folder and file name (the other photos of one file are found by
         // it, a group at a time) and by file name alone (for the links checked before a file is
         // erased)
@@ -438,7 +441,7 @@ impl TrashPlan {
             owner: HashMap::new(),
             removed: Vec::with_capacity(no_file.len()),
             left: HashSet::new(),
-            moved: Moved { groups: Vec::new(), bin: Arc::clone(&bin) },
+            moved: Moved { groups: Vec::new(), bin: Arc::clone(&bin), availability },
             gone: Vec::new(),
             stayed: Vec::new(),
             kept: HashSet::new(),
@@ -673,14 +676,19 @@ impl<'a> Worker<'a> {
     /// moved).
     fn went(&mut self, p: &Planned, now: Whereabouts, others: &[&Planned]) {
         let erased = now == Whereabouts::Erased;
-        self.gone.push(Gone { path: p.path.clone(), folder: p.folder.clone(), key: p.key.clone(), erased, group: self.moved.groups.len() });
-        self.moved.groups.push((p.id, Taken { original: Trashed { from: p.file.clone(), now }, sidecars: Vec::new() }));
+        let group = self.moved.groups.len();
+        self.gone.push(Gone { path: p.path.clone(), folder: p.folder.clone(), key: p.key.clone(), erased, group });
+        self.moved.groups.push((p.id, Taken { original: Trashed { from: p.file.clone(), now }, aliases: Vec::new(), sidecars: Vec::new() }));
+        let aliases = &mut self.moved.groups[group].1.aliases;
         self.done.insert(p.file.clone(), p.id);
         // another spelling of it (a linked folder's) went with it, also when the work stops here;
         // a hard link or other entry that is still there is another file, and goes by itself
         for q in others {
-            if q.file != p.file && std::fs::symlink_metadata(&q.file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-                self.done.insert(q.file.clone(), p.id);
+            if q.file != p.file
+                && std::fs::symlink_metadata(&q.file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && self.done.insert(q.file.clone(), p.id).is_none()
+            {
+                aliases.push(q.file.clone());
             }
         }
         self.leave(p.id);
@@ -1082,6 +1090,7 @@ struct Moved {
     /// The files each photo took along (its own first, then its sidecars).
     groups: Vec<(PhotoId, Taken)>,
     bin: Arc<dyn Bin>,
+    availability: Availability,
 }
 
 impl Moved {
@@ -1091,7 +1100,13 @@ impl Moved {
 
     fn put_back(&mut self) -> Option<String> {
         let groups = self.take().into_iter().map(|(_, group)| group).collect();
-        TrashStep::PutBack(groups).run(self.bin.as_ref(), &|_| false).note
+        self.rollback(groups).note
+    }
+
+    fn rollback(&self, groups: Vec<Taken>) -> Ran {
+        let ran = TrashStep::PutBack(groups).run(self.bin.as_ref(), &|_| false);
+        self.availability.files_found(&ran.back);
+        ran
     }
 }
 
@@ -1127,11 +1142,6 @@ pub struct TrashWork {
     _lease: TrashLease,
 }
 
-/// " (note)" after a sentence, when there is one.
-fn with_note(note: Option<String>) -> String {
-    note.map(|n| format!(" ({n})")).unwrap_or_default()
-}
-
 impl TrashWork {
     /// Retain the identities for a later, separately confirmed erase.
     pub fn take_pending(&mut self) -> EraseMarks {
@@ -1144,9 +1154,9 @@ impl TrashWork {
     }
 
     /// Take the photos whose files went out of the library, as one undo step that puts the files
-    /// back, and say what happened (`photo.trashFiles`'s answer). Files of photos that are gone or
-    /// changed meanwhile, or whose file another photo now is, are put back first (a file that
-    /// cannot come back stays in the Trash with its sidecars and its undo record).
+    /// back, and say what happened (`photo.trashFiles`'s answer). First try to put back files of
+    /// photos that are gone or changed meanwhile, or whose file another photo now uses. Report
+    /// failed restores, and keep the undo record for files taken with a photo that still leaves.
     pub fn finish(self, s: &mut Session, c: &str) -> Result<Value> {
         let TrashWork {
             pending: _,
@@ -1165,11 +1175,8 @@ impl TrashWork {
             _lease,
         } = self;
         if !Arc::ptr_eq(&library, &s.library_identity) {
-            let note = moved.put_back();
-            return Err(EngineError::Other(format!(
-                "another library was opened while the files were being moved: they were put back{}",
-                with_note(note)
-            )));
+            let outcome = moved.put_back().unwrap_or_else(|| "they were put back".into());
+            return Err(EngineError::Other(format!("another library was opened while the files were being moved: {outcome}")));
         }
         let mut groups: HashMap<PhotoId, Taken> = moved.take().into_iter().collect();
         let bin = moved.bin.as_ref();
@@ -1182,6 +1189,7 @@ impl TrashWork {
             .collect();
         // (erased files can't come back: they are counted all the same)
         let mut lost = 0usize;
+        let mut stranded = 0usize;
         let changed_ids: HashSet<PhotoId> = changed.iter().copied().collect();
         removed.retain(|id| !changed_ids.contains(id));
         // the photos that leave with a file another photo took, by that photo
@@ -1205,8 +1213,8 @@ impl TrashWork {
                     }
                     None => {
                         lost += taken.files().filter(|t| t.now == Whereabouts::Erased).count();
-                        let ran = TrashStep::PutBack(vec![taken]).run(bin, &|_| false);
-                        s.files_found(&ran.back);
+                        let ran = moved.rollback(vec![taken]);
+                        stranded += ran.still_trashed;
                         if let Some(note) = ran.note {
                             why = format!("{why}: {note}");
                         }
@@ -1234,7 +1242,7 @@ impl TrashWork {
             if paths.contains(path) {
                 let mut back = Vec::new();
                 if group.restore_shared(bin, &mut back) {
-                    s.files_found(&back);
+                    moved.availability.files_found(&back);
                     shared.insert(*id);
                     if group.sidecars.is_empty() {
                         groups.remove(id);
@@ -1244,21 +1252,24 @@ impl TrashWork {
         }
         let taken: Vec<Taken> = removed.iter().filter_map(|id| groups.remove(id)).collect();
         // (whatever is left belongs to no photo leaving: back where it was)
-        for (_, g) in groups.drain() {
-            let ran = TrashStep::PutBack(vec![g]).run(bin, &|_| false);
-            s.files_found(&ran.back);
+        for (id, group) in groups {
+            lost += group.files().filter(|t| t.now == Whereabouts::Erased).count();
+            let ran = moved.rollback(vec![group]);
+            stranded += ran.still_trashed;
+            if let Some(why) = ran.note {
+                failed.push(json!({"id": id.0, "path": planned.get(&id).cloned().flatten(), "why": why}));
+            }
         }
         let erased_now = taken.iter().flat_map(Taken::files).filter(|t| t.now == Whereabouts::Erased).count();
-        let trashed = taken.iter().flat_map(Taken::files).filter(|t| matches!(t.now, Whereabouts::At { .. } | Whereabouts::InTrash)).count();
+        let trashed_now = taken.iter().flat_map(Taken::files).filter(|t| matches!(t.now, Whereabouts::At { .. } | Whereabouts::InTrash)).count();
+        let trashed = trashed_now + stranded;
         let erased = erased_now + lost;
         if removed.is_empty() {
-            // nothing went. A stop is not an error, and neither is a photo on a disk without a
-            // Trash, even beside failures: it is named in `noTrash` so the person can be asked
-            // about it. Neither is a file that was erased and could not come back. Failures
-            // alone say why
-            if failed.is_empty() || !no_trash.is_empty() || lost > 0 {
+            // Report files that remain out even when no photos left the library. A stop or
+            // a disk without a Trash also returns a result so the caller can report it.
+            if failed.is_empty() || !no_trash.is_empty() || erased > 0 || trashed > 0 {
                 return Ok(json!({
-                    "removed": 0, "trashed": 0, "erased": lost, "missing": 0, "shared": 0, "sidecarsLeft": 0,
+                    "removed": 0, "trashed": trashed, "erased": erased, "missing": 0, "shared": 0, "sidecarsLeft": 0,
                     "noTrash": no_trash, "failed": failed, "skipped": browsed, "stopped": stopped
                 }));
             }
@@ -1269,7 +1280,7 @@ impl TrashWork {
         let before = s.visible_cloned();
         let n = removed.len();
         let whose = if n == 1 { "Photo's".to_string() } else { format!("{n} Photos'") };
-        let label = if trashed == 0 && erased_now > 0 { format!("Erase {whose} Files") } else { format!("Move {whose} Files to Trash") };
+        let label = if trashed_now == 0 && erased_now > 0 { format!("Erase {whose} Files") } else { format!("Move {whose} Files to Trash") };
         // a slider drag open on one of the photos that leave is its own undo step first, as for
         // Delete Permanently: undo then brings the photo back with its edit (a drag on a photo
         // that stays goes on: this runs after the files moved, which may have taken a while)
@@ -1280,12 +1291,15 @@ impl TrashWork {
         });
         if let Err(e) = committed {
             // the library did not take the change: the files go back where they were
-            let ran = TrashStep::PutBack(taken).run(bin, &|_| false);
-            s.files_found(&ran.back);
-            return Err(EngineError::Other(match ran.note {
-                Some(note) => format!("{e}; {note}"),
-                None => e.to_string(),
-            }));
+            let ran = moved.rollback(taken);
+            let mut why = e.to_string();
+            if let Some(note) = ran.note {
+                why.push_str(&format!("; {note}"));
+            }
+            if stranded > 0 {
+                why.push_str(&format!("; {} could not be put back during the earlier rollback", files(stranded)));
+            }
+            return Err(EngineError::Other(why));
         }
         if let Some(entry) = s.undo.last_mut() {
             entry.trash = Some(TrashStep::PutBack(taken));

@@ -54,6 +54,8 @@ struct State {
     /// The files found not there (and not found there since).
     gone: HashSet<String>,
     worker: bool,
+    /// The worker's current check, cleared if a restore supersedes its answer.
+    in_flight: Option<String>,
     /// Bumped when the sweep under way is dropped for another one ([`Availability::restart_sweeps`]).
     sweep_epoch: u64,
     /// Whether file work a sweep gives way to is going on.
@@ -158,6 +160,9 @@ impl Availability {
         let Some(wake) = &self.background else { return };
         let changed = {
             let mut st = lock(&self.state);
+            if st.in_flight.as_deref() == Some(path) {
+                st.in_flight = None;
+            }
             let was_gone = st.gone.remove(path);
             if was_gone {
                 st.gone_generation += 1;
@@ -167,6 +172,13 @@ impl Availability {
         };
         if changed {
             wake();
+        }
+    }
+
+    /// Publish the paths that a file operation successfully restored.
+    pub(crate) fn files_found(&self, paths: &[std::path::PathBuf]) {
+        for path in paths.iter().filter_map(|p| p.to_str()) {
+            self.found(path);
         }
     }
 
@@ -265,7 +277,7 @@ impl Availability {
                         }
                         st = lock(&state);
                     }
-                    match st.queue.pop_front() {
+                    let (path, asked) = match st.queue.pop_front() {
                         Some(p) => (p, true),
                         None => loop {
                             let Some(p) = st.sweep.pop_front() else {
@@ -277,12 +289,17 @@ impl Availability {
                                 break (p, false);
                             }
                         },
-                    }
+                    };
+                    st.in_flight = Some(path.clone());
+                    (path, asked)
                 };
                 let ok = probe(&path);
                 let wakes = {
                     let mut st = lock(&state);
                     let notify = asked && st.queued.remove(&path).unwrap_or_default();
+                    if st.in_flight.take().is_none() {
+                        continue;
+                    }
                     let gone_changed = if ok { st.gone.remove(&path) } else { st.gone.insert(path.clone()) };
                     let prev = st.known.insert(path, (ok, std::time::Instant::now()));
                     let changed = prev.map(|p| p.0) != Some(ok);
@@ -367,6 +384,35 @@ mod tests {
         while !done() {
             assert!(std::time::Instant::now() < deadline, "timed out waiting: {what}");
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_restore_supersedes_an_in_flight_probe_of_the_same_path() {
+        for sweep in [false, true] {
+            let mut a = Availability::default();
+            let (started, wait_started) = std::sync::mpsc::channel();
+            let (release, wait_release) = std::sync::mpsc::channel();
+            let wait_release = Mutex::new(wait_release);
+            a.set_probe(Arc::new(move |_| {
+                started.send(()).unwrap();
+                held(&wait_release).recv_timeout(Duration::from_secs(20)).unwrap();
+                false
+            }));
+            a.run_in_background(Arc::new(|| {}));
+            if sweep {
+                assert!(a.sweep(vec!["photo".into()]));
+            } else {
+                assert_eq!(a.exists("photo"), None);
+            }
+            wait_started.recv_timeout(Duration::from_secs(20)).unwrap();
+            a.found("photo");
+            let generation = a.gone_generation();
+            release.send(()).unwrap();
+            wait_until("the in-flight probe to finish", || !lock(&a.state).worker);
+            assert!(!a.is_gone("photo"));
+            assert_eq!(a.gone_generation(), generation);
+            assert_eq!(a.exists("photo"), Some(true));
         }
     }
 
