@@ -176,7 +176,8 @@ pub struct SnapshotPolicy {
     /// The log must also have reached this share of the snapshot's size: 4 = a quarter of it.
     /// 0: no such condition (a long log is compacted whatever the snapshot's size).
     pub snapshot_share: u64,
-    /// A log this large is compacted in any case.
+    /// A log this large is compacted in any case, with one exception: after a compaction fails, the next
+    /// attempt waits for another `max_records` records, so the log can pass this size while writes keep failing.
     pub log_cap_bytes: u64,
     /// Closing the library compacts whatever log there is while the snapshot is at most this
     /// large (rewriting it is quick, and the next open has nothing to replay). A larger snapshot
@@ -846,7 +847,8 @@ impl Journal {
             pending: None,
             retry_at_records: 0,
             tail_dirty: false,
-            snapshot_due: false,
+            // a repaired snapshot is only repaired in memory: the next compaction or the quit writes it
+            snapshot_due: !report.repaired.is_empty(),
         };
         let log = log.unwrap_or_default();
 

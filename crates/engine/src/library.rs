@@ -1551,8 +1551,8 @@ impl Session {
             (Err(EngineError::NotSaved(e)), Err(s)) if lib.journal.seq() == before => Err(EngineError::NotSaved(format!("{e}; snapshot: {s}"))),
             (_, Err(s)) => Err(s.into()),
         };
-        // ownership not confirmed yet: the closing snapshot holds its changes now, so it is written
-        // (or the close fails below with what's left unsaved)
+        // ownership not confirmed yet: its changes are on disk now, in the flushed log or in the
+        // closing snapshot (or the close fails below with what's left unsaved)
         if result.is_ok() && !(self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty()) {
             self.gps_unconfirmed.clear();
             self.captured_unconfirmed.clear();

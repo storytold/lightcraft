@@ -21,8 +21,10 @@ A snapshot rewrites the whole catalog, so its cost grows with the library. `Snap
 Before, the log was compacted every 2000 records or 16 MB, and on every quit. For a small library nothing changes. For
 a large one, saving follows what changed and not the library's size, and after a quit the log is still never longer
 than 2000 records or 16 MB, so what a damaged record in it can cost is what it was. A session that ends without a quit
-(a crash, a power cut) leaves the log as long as it had grown, up to a quarter of the snapshot or 256 MB; a damaged
-record in it costs the records after it, which are kept as `catalog.log.damaged-<seq>`.
+(a crash, a power cut) leaves the log as long as it had grown, up to the larger of 2000 records (16 MB) and a quarter of the snapshot, and at
+most 256 MB; a damaged record in it costs the records after it, which are kept as `catalog.log.damaged-<seq>`. The one
+exception is a compaction that fails (a full disk, a share that can't be reached): the next attempt waits for another
+2000 records, so the log can pass the 256 MB while writes keep failing.
 
 Writing a few times the final snapshot during an import holds up to a snapshot of 1 GB (four times the 256 MB cap).
 Beyond it the cap is what makes a log due, and the snapshot is rewritten once per 256 MB of log.

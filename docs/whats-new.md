@@ -3,11 +3,11 @@
 ## Unreleased
 
 ### Large libraries
-- Saving follows what changed, not the size of the library: the catalog file is rewritten when the changes since the
-  last rewrite have grown to a quarter of its size, where it used to be rewritten every 2000 changes. Importing 100,000
-  photos rewrote it 50 times (9.4 GB written); it is now 15 times (2.1 GB). Quitting no longer rewrites a large
-  catalog for a handful of changes. In the browser, where every save rewrites the whole log, the catalog is still
-  rewritten every 2000 changes. Numbers and the measurements behind them: `docs/catalog-persistence.md`.
+- Saving follows what changed, not the size of the library: the catalog file is rewritten once there are at least 2000
+  changes since the last rewrite and they have grown to a quarter of its size, where it used to be rewritten every
+  2000 changes. Importing 100,000 photos rewrote it 50 times (9.4 GB written); it is now 15 times (2.1 GB). Quitting no
+  longer rewrites a large catalog for a handful of changes. In the browser, where every save rewrites the whole log,
+  the catalog is still rewritten every 2000 changes. Numbers and the measurements behind them: `docs/catalog-persistence.md`.
   A session that ends without a quit can leave up to 256 MB of log to replay at the next open.
 
 ### Automatic sources for spots near a photo's edge
