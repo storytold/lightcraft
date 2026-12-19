@@ -114,6 +114,22 @@ fn not_now_is_remembered_and_the_next_start_does_not_ask() {
     assert_eq!(read.lens_database, Offer::Ask);
 }
 
+/// The lens list's order is saved with the settings, and a value this version doesn't read lists by name instead of
+/// spoiling the settings.
+#[test]
+fn the_lens_order_is_saved_and_a_damaged_one_lists_by_name() {
+    use lightcraft_engine::lens_profiles::LensOrder;
+    let (mut app, _root) = desktop("order");
+    app.ui.settings.lens_order = LensOrder::MakerFocal;
+    let saved = serde_json::to_value(&app.ui.settings).expect("settings save");
+    let read: crate::state::AppSettings = serde_json::from_value(saved.clone()).expect("settings read");
+    assert_eq!(read.lens_order, LensOrder::MakerFocal);
+    let mut damaged = saved;
+    damaged["lensOrder"] = serde_json::json!("sideways");
+    let read: crate::state::AppSettings = serde_json::from_value(damaged).expect("a bad value doesn't spoil the settings");
+    assert_eq!(read.lens_order, LensOrder::Name);
+}
+
 /// Settings' Download Lens Database downloads it (after a Not Now, too) and remembers the yes.
 #[test]
 fn the_settings_button_downloads_the_database() {

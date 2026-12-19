@@ -20,6 +20,11 @@
   contrasty profile, such as red fruit in flash light, no longer come out paler and lighter than intended. This is
   rendering process 23: photos you already edited keep their look until you choose Photo ▸ Update to Current Process.
 
+### Lens profile list ordered by make and focal length
+- Settings ▸ General ▸ Lens profiles has a new "Lens list order". "By make and focal length" lists Optics ▸ Lens
+  Profile by lens maker, then shortest focal length, so a maker's older and newer names for one lens family (a
+  "Zoom-Nikkor" and a "Nikkor" 24-70mm) stay together. "By name" is the default and lists them as before.
+
 ### Older Nikon raws open with their own white balance
 - A Nikon D70 raw could open nearly colourless with a green cast, because the white balance it records was not read
   (issue #6035). It is now read, so the photo opens close to the camera's JPEG; thumbnails and smart previews are
