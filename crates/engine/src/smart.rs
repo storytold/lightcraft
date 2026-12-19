@@ -134,6 +134,32 @@ impl PreviewPath {
         found
     }
 
+    /// Give the file this identity's usable proxy holds to `to`, for a photo whose raw data are unchanged under
+    /// another identity (a lossless conversion): the same interpretation only, and nothing that `to` already has.
+    /// The proxy is linked, or copied where links are not possible; the old name stays for Undo.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn carry_to(&self, to: &PreviewPath) -> bool {
+        if self.raw != to.raw || to.has_candidate() {
+            return false;
+        }
+        let Some(from) = self.load_candidates().into_iter().find(|path| compatible_header(path, self.raw)) else { return false };
+        let target = to.write_path();
+        if let Some(dir) = target.parent()
+            && std::fs::create_dir_all(dir).is_err()
+        {
+            return false;
+        }
+        if std::fs::hard_link(&from, target).is_ok() {
+            return true;
+        }
+        let tmp = target.with_extension("tmp");
+        let copied = std::fs::copy(&from, &tmp).and_then(|_| std::fs::rename(&tmp, target)).is_ok();
+        if !copied {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        copied
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn load(&self) -> Result<crate::media::DecodedSource, String> {
         self.load_with_path().map(|(_, source)| source)

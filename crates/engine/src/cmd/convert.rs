@@ -372,10 +372,27 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !ops.is_empty() {
         let n = converted.len();
+        let before: Vec<_> = verified.keys().filter_map(|id| s.catalog.photo(*id).cloned()).collect();
         s.commit_lossless_conversion(&format!("Convert {n} Photo{} to DNG", if n == 1 { "" } else { "s" }), Op::Batch { ops }, verified)
             .map_err(|e| bad(C, e.to_string()))?;
+        carry_conversion_caches(s, &before);
     }
     Ok(json!({"converted": converted, "skipped": skipped}))
+}
+
+/// The conversion keeps the raw data and gives the photo the DNG's content identity: what was made from the
+/// raw under the old one (its Smart Preview, its AI Denoise picture) moves to the new, so the photo keeps editing
+/// offline and keeps its denoised picture. A proxy the new identity cannot use (another raw interpretation, an
+/// ORF's of unknown decoder) is left alone.
+fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_catalog::Photo>]) {
+    for old in before {
+        let Some(new) = s.catalog.photo(old.id).cloned() else { continue };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = s.media.smart_dir.as_deref() {
+            crate::smart::PreviewPath::new(dir, old).carry_to(&crate::smart::PreviewPath::new(dir, &new));
+        }
+        s.denoise_carry_over(old, &new);
+    }
 }
 
 fn relink_converted_source(

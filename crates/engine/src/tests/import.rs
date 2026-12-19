@@ -6906,6 +6906,49 @@ fn relink_updates_source_classification_and_keeps_offline_undo_redo() {
     }
 }
 
+/// A lossless conversion changes the photo's content identity but not its raw data: a raw whose decoding did not change
+/// keeps the Smart Preview it was edited from, so it still edits with its original offline.
+#[test]
+fn convert_to_dng_keeps_the_offline_smart_preview_of_a_non_orf_raw() {
+    use lightcraft_catalog::Op;
+    let dir = super::TestDir::new("convert-keeps-smart-preview");
+    let raw = dir.join("sensor.nef");
+    let input = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    std::fs::write(&raw, &input).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let mut original = (**s.catalog.photo(id).unwrap()).clone();
+    original.format = "NEF".into();
+    original.set_preview_only(None);
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(original) }).unwrap();
+    let before = s.catalog.photo(id).unwrap().clone();
+    let previews = dir.join("previews");
+    std::fs::create_dir_all(&previews).unwrap();
+    s.media.smart_dir = Some(previews.clone());
+    let pixels = lightcraft_raster::Rgb32f { width: 2, height: 2, data: vec![[0.2; 3]; 4] };
+    let proxy = crate::smart::encode(&pixels, Some(&lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() })).unwrap();
+    let old = crate::smart::PreviewPath::new(&previews, &before);
+    std::fs::create_dir_all(old.write_path().parent().unwrap()).unwrap();
+    std::fs::write(old.write_path(), &proxy).unwrap();
+
+    let converted = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+    let output = converted["converted"][0]["path"].as_str().unwrap().to_string();
+    let after = s.catalog.photo(id).unwrap().clone();
+    assert_ne!(after.content_hash, before.content_hash, "the generated file has its own identity");
+    let carried = crate::smart::PreviewPath::new(&previews, &after);
+    assert_ne!(carried.write_path(), old.write_path());
+    assert_eq!(std::fs::read(carried.write_path()).unwrap(), proxy, "the converted photo has the proxy under its own identity");
+    assert_eq!(std::fs::read(old.write_path()).unwrap(), proxy, "the old name stays for Undo");
+
+    std::fs::remove_file(&output).unwrap();
+    s.media.forget(id);
+    let source = s.media.source_ref(&after, crate::media::SourceLevel::Preview).load_source().unwrap();
+    assert!(source.from_proxy, "with the DNG offline the photo edits from its Smart Preview");
+    assert_eq!(s.execute("photo.smartPreview", &json!({"id": id.0})).unwrap()["smartPreview"], true);
+}
+
 #[test]
 fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
     use lightcraft_catalog::{MediaKind, Op, Source};
@@ -6957,8 +7000,14 @@ fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
         assert_eq!((&after.meta, &after.develop), (&before.meta, &before.develop));
         std::fs::remove_file(output).unwrap();
         s.media.forget(id);
-        assert!(s.media.source_ref(&after, crate::media::SourceLevel::Preview).load_source().is_err(), "old ORF pixels cannot supply a missing DNG");
-        assert_eq!(s.execute("photo.smartPreview", &json!({"id": id.0})).unwrap()["smartPreview"], false);
+        // a proxy this decoder wrote carries over to the DNG; one of unknown provenance or another interpretation does not
+        let carried = before.preview_only.is_none();
+        assert_eq!(
+            s.media.source_ref(&after, crate::media::SourceLevel::Preview).load_source().is_ok(),
+            carried,
+            "only a proxy of the same interpretation supplies a missing DNG"
+        );
+        assert_eq!(s.execute("photo.smartPreview", &json!({"id": id.0})).unwrap()["smartPreview"], carried);
         assert_eq!(std::fs::read(&legacy).unwrap(), proxy, "old proxies remain available for recovery");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.catalog.photo(id).unwrap(), &before);
