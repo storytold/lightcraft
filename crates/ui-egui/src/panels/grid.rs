@@ -1587,7 +1587,10 @@ fn context_menu_stack_and_edits(app: &mut LightcraftApp, ui: &mut egui::Ui, id: 
         let _ = app.run("dialog.pasteSettings", json!({}));
     }
     if Row::new(crate::i18n::tr("Auto Fix")).show(ui) {
-        let _ = app.run("develop.autoFix", json!({}));
+        // (a second one while the first runs is refused: say so, as the Edit panel's button does)
+        if let Err(e) = app.run("develop.autoFix", json!({})) {
+            app.toast(ui.ctx(), e);
+        }
     }
     if Row::new(crate::i18n::tr("Reset Edits")).show(ui) {
         let _ = app.run("develop.reset", json!({}));
