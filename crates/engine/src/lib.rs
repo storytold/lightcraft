@@ -2246,22 +2246,17 @@ impl Session {
                 if wb_changed {
                     sync_same::synced_wb(&ainfo, &old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
-                // a changed crop takes this photo's shape, as Sync and Paste give it (issue #3056).
-                // The refit starts from this photo's crop with the delta applied (a changed geometry
-                // arrives whole, the active photo's rect with its angle, issue #5909) under the lock the
-                // edit was made with, and sets only the rect and lock the edit changed (the refit keeps
-                // the angle and the flips).
+                // A new lock can leave the active rect unchanged (3:2 on a 3:2 photo, or locking
+                // the current crop). Refit that rect too: the target's rect may not fit the lock.
+                // Unlocking alone leaves the target's geometry untouched.
                 let crop = delta.get("crop");
                 let rect_changed = crop.and_then(|c| c.get("geometry")).is_some_and(|g| g.get("rect").is_some());
                 let aspect_changed = crop.is_some_and(|c| c.get("aspect").is_some());
-                if (rect_changed || aspect_changed)
+                if (rect_changed || (aspect_changed && new.crop.aspect.is_some()))
                     && let (Some(from), Some(to)) = (self.oriented_dims(id, new.orientation), self.oriented_dims(x, synced.orientation))
                 {
-                    let start = lightcraft_develop::Crop { aspect: new.crop.aspect, ..synced.crop };
-                    let fit = start.refit(from, to);
-                    if rect_changed {
-                        synced.crop.geometry.rect = fit.geometry.rect;
-                    }
+                    let fit = new.crop.refit(from, to);
+                    synced.crop.geometry.rect = fit.geometry.rect;
                     if aspect_changed {
                         synced.crop.aspect = fit.aspect;
                     }

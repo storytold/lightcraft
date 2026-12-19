@@ -1562,6 +1562,31 @@ fn auto_sync_refits_a_crop_like_sync() {
     assert_eq!(auto.0, synced.0);
 }
 
+#[test]
+fn auto_sync_refits_a_crop_when_only_the_lock_changes() {
+    for aspect in ["3x2", "current"] {
+        let mut s = demo();
+        let (a, _, tall) = photos_by_shape(&mut s);
+        s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+        if aspect == "current" {
+            s.execute("crop.set", &json!({"rect": [0.3, 0.2, 0.7, 0.8]})).unwrap();
+        }
+        let before = s.develop_of(a).unwrap().crop.geometry;
+        s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+        s.execute("crop.aspect", &json!({"aspect": aspect})).unwrap();
+        let active = s.develop_of(a).unwrap().crop;
+        assert_eq!(active.geometry, before);
+        let target = s.develop_of(tall).unwrap().crop;
+        assert_eq!(target.aspect, active.aspect);
+        let (w, h) = target.aspect.unwrap();
+        let r = crop_px(&s, tall);
+        assert!((r.aspect() - w as f64 / h as f64).abs() < 1e-6, "{aspect}: {r:?} under {w}:{h}");
+        let c = target.geometry.rect.center();
+        let centre = lightcraft_geom::Rect::UNIT.center();
+        assert!((c.x - centre.x).abs() < 1e-6 && (c.y - centre.y).abs() < 1e-6);
+    }
+}
+
 /// A new crop rect on the active photo goes over with its angle (issue #5909) and is refitted to a
 /// photo of another shape, staying inside it.
 #[test]
