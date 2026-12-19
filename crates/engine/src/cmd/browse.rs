@@ -779,22 +779,19 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     // Complete them before the directory moves; an unavailable repair leaves it in place.
     s.repair_sidecars_with(&crate::rename::RealFs).map_err(|e| e.to_string())?;
     rename_folder_on_disk(&from, &to)?;
-    // (the photos of the library that went along: not browsed-only ones in Local, not the ones in Recently Deleted,
-    // and a virtual copy shares its original's file, so it is not another photo)
     let fold_case = s.library.as_ref().is_some_and(|l| src.starts_with(&l.dir));
-    let in_library = s
-        .catalog
-        .photos()
-        .filter(|p| p.in_library() && p.copy_of.is_none())
-        .filter(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if rest_under(Path::new(path), src, fold_case).is_some()))
-        .count();
+    // `in_library` counts the photos of the library that went along, out of the same ones the relink walks: not
+    // browsed-only ones in Local, not the ones in Recently Deleted, and a virtual copy shares its original's file,
+    // so it is not another photo
+    let mut in_library = 0usize;
     let mut ops: Vec<Op> = s
         .catalog
         .photos()
         .filter_map(|p| match &p.source {
-            lightcraft_catalog::Source::File { path } => {
-                rest_under(Path::new(path), src, fold_case).map(|rel| (p.id, p.file_name.clone(), dst.join(rel)))
-            }
+            lightcraft_catalog::Source::File { path } => rest_under(Path::new(path), src, fold_case).map(|rel| {
+                in_library += usize::from(p.in_library() && p.copy_of.is_none());
+                (p.id, p.file_name.clone(), dst.join(rel))
+            }),
             _ => None,
         })
         .map(|(id, file_name, np)| Op::Relink {

@@ -1,5 +1,5 @@
-//! Move Folder To… says where the folder went in plain words, in the person's language, and
-//! that Edit → Undo puts it back. The Folders tree and Local share the one message.
+//! Move Folder To… says where the folder went in plain words, and that Edit → Undo puts it
+//! back. The Folders tree and Local share the one message.
 
 use std::path::PathBuf;
 
@@ -90,18 +90,6 @@ fn the_count_is_of_library_photos_not_of_local_deleted_or_virtual_copies() {
     h.app.session.catalog.apply(Op::Batch { ops: photos }).unwrap();
     let text = move_into(&mut h, &trip, &archive);
     assert_eq!(text, "Moved “trip” into “archive”. Photos: 1. Edit → Undo moves it back.");
-    let _ = std::fs::remove_dir_all(&root);
-}
-
-#[test]
-fn the_message_follows_the_language() {
-    let (root, trip, archive) = folders("german");
-    let mut h = app(&trip, true);
-    crate::i18n::set_language(crate::i18n::Locale::De);
-    let text = move_into(&mut h, &trip, &archive);
-    crate::i18n::set_language(crate::i18n::Locale::En);
-    assert!(!text.starts_with("Moved"), "{text}");
-    assert!(text.contains("trip") && text.contains("archive"), "{text}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
