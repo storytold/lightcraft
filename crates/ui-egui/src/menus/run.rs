@@ -3110,6 +3110,16 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
                 !(zip && stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}"))))
             });
         }
+        // a failed save of the mask effects is a problem of the library's settings, not an unreadable input file (#6072)
+        if let Some(failed) = shown["failed"].as_array_mut() {
+            failed.retain(|f| {
+                let mask_effects = f.get(0).and_then(Value::as_str) == Some("mask effects");
+                if mask_effects {
+                    news.problems.push(format!("mask effects: {}", f.get(1).and_then(Value::as_str).unwrap_or_default()));
+                }
+                !mask_effects
+            });
+        }
         news.parts.extend(presets_sentence(&shown, profile_news));
         if v["imported"].as_array().is_some_and(|i| !i.is_empty()) {
             app.ui.presets = true;
