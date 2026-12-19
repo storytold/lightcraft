@@ -958,7 +958,7 @@ fn saved_warm_green_wb_preserves_legacy_bradford_while_v10_uses_checked_fallback
     }))
     .unwrap();
     let legacy_m = wb_matrix_for(&info, &saved).unwrap();
-    let mut v10 = DevelopSettings::default();
+    let mut v10 = DevelopSettings { process: Process::V10.version(), ..Default::default() };
     (v10.wb.mode, v10.wb.temp, v10.wb.tint) = (WbMode::Custom, 2000.0, 30.0);
     let v10_m = wb_matrix_for(&info, &v10).unwrap();
 
