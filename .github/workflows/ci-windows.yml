@@ -92,10 +92,11 @@ jobs:
       dev-debug: "0"
       # No workspace-crate cache here: a Windows rolling entry would not fit the 10 GB Actions cache beside
       # Linux's, and the Windows build is meant to move to a Linux cross-compile.
-      # A cold clippy build is the slow part of the lint leg; each shard builds and tests only these packages.
-      timeout-minutes: 90
-      gate-timeout-minutes: 80
-      shard-gate-timeout-minutes: 60
+      # Each shard compiles its packages on the Windows runner: 44-57 min measured, then ~10 min of tests. The
+      # shard limit leaves room for that until the Windows build moves to a Linux cross-compile.
+      timeout-minutes: 100
+      gate-timeout-minutes: 90
+      shard-gate-timeout-minutes: 90
       lint-command: |
         pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask)
         cargo clippy "${pkgs[@]}" --all-targets --keep-going -- -D warnings
