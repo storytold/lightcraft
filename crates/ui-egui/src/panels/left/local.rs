@@ -956,8 +956,9 @@ impl LocalListings {
     fn publish(self, app: &mut LightcraftApp, ctx: &egui::Context) {
         let notify = ctx.data_mut(|d| {
             let noticed = d.get_temp_mut_or_default::<std::collections::BTreeMap<String, String>>(Self::id().with("noticed"));
-            let notify = !self.pending && !self.errors.is_empty() && self.errors != *noticed;
-            if !self.pending {
+            // A listing that hangs keeps `pending` set, so the toast follows the errors alone: one for each new set.
+            let notify = !self.errors.is_empty() && self.errors != *noticed;
+            if notify || !self.pending {
                 noticed.clone_from(&self.errors);
             }
             d.insert_temp(Self::id(), self);
@@ -1216,6 +1217,24 @@ fn fs_cached_read<T: Clone + Send + 'static>(
 mod tests {
     use super::local_places;
     use crate::widgets::elide_head;
+
+    #[test]
+    fn a_listing_error_toasts_while_another_listing_is_still_pending() {
+        let ctx = egui::Context::default();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let failed = |paths: &[&str], pending| super::LocalListings {
+            pending,
+            errors: paths.iter().map(|p| ((*p).to_owned(), "denied".to_owned())).collect(),
+        };
+        failed(&["/a"], true).publish(&mut app, &ctx);
+        assert!(app.ui.toast.take().is_some(), "a hung sibling listing does not hold back the toast");
+        failed(&["/a"], true).publish(&mut app, &ctx);
+        assert!(app.ui.toast.is_none(), "the same errors do not toast again");
+        failed(&["/a", "/b"], true).publish(&mut app, &ctx);
+        assert!(app.ui.toast.take().is_some(), "a new set of errors toasts again");
+        failed(&["/a", "/b"], false).publish(&mut app, &ctx);
+        assert!(app.ui.toast.is_none(), "settling with the same errors does not toast again");
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
