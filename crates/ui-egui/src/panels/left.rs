@@ -265,7 +265,17 @@ fn untyped_folder_target(app: &mut LightcraftApp, ctx: &egui::Context, path: &st
     if let Some(node) = library
         && !(cfg!(unix) && path.starts_with('/') && path.contains('\\') && !local::same_folder(path, &node.path))
     {
-        return Ok(folders::focused_target(node));
+        let target = folders::focused_target(node);
+        // A Folders row only has children for subfolders with imported photos, so a childless one
+        // may still be a disk folder that Local can expand.
+        if matches!(target, FocusedFolder::Leaf) {
+            match local_target(app, ctx, path, None) {
+                Ok(local) => return Ok(local),
+                Err(e) if e.contains(local::LISTING_PENDING) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        return Ok(target);
     }
 
     match local_target(app, ctx, path, None) {
@@ -360,7 +370,8 @@ pub(crate) fn folder_branch_command(
     }
     let explicit_place = text_param(p, "place")?;
     let kind = text_param(p, "kind")?;
-    let target = if let Some(path) = text_param(p, "path")? {
+    let named = text_param(p, "path")?;
+    let target = if let Some(path) = named {
         match kind {
             Some("local") => local_target(app, ctx, path, explicit_place)?,
             Some("libraryFolder") => {
@@ -434,6 +445,9 @@ pub(crate) fn folder_branch_command(
             Ok(json!({"kind": kind, "path": key, "open": open}))
         }
         FocusedFolder::Pending(e) => Err(e),
-        FocusedFolder::Leaf | FocusedFolder::Header(_) => Err(crate::i18n::tr("focused item has no subfolders").to_string()),
+        FocusedFolder::Leaf | FocusedFolder::Header(_) => Err(match named {
+            Some(path) => format!("`{path}` has no subfolders"),
+            None => crate::i18n::tr("focused item has no subfolders").to_string(),
+        }),
     }
 }
