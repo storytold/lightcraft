@@ -101,6 +101,7 @@ Offline Fill view fills missing City, State and Country in the current folder/fi
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-13 | patch | Gap 1: a partial look (full JPEG fit failed) of a model with spectral matrices takes their colour instead of the generic one (EOS R50 LED night shot, measured before the rebase: ΔE00 7.1 → 4.9); ranked gaps and estimates unchanged |
 | 2026-12-10 | patch | Gap 16: the Map module's missing search is the online one (addresses, smaller places); typed coordinates and towns from the offline GeoNames list are found; the gap stays open |
 | 2026-12-05 | minor | Gap 13: a catalog import, the background preview build and the grid's thumbnails do not download online-only originals from a cloud folder, while the loupe's neighbour preparation still can (#4549); the gap stays open |
 | 2026-12-03 | minor | Gap 3: from process V18 Highlights acts relative to the frame's tonal range, fitted on photos ([hs-range.md](hs-range.md)); gap not closed |
