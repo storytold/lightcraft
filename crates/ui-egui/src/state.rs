@@ -2,774 +2,362 @@
 
 use serde::{Deserialize, Serialize};
 
+mod dialog;
+mod map;
+mod settings;
+mod view;
+
+pub(crate) use dialog::RegionTarget;
+pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
+pub use map::{MapUi, RECENT_TRACKS};
+pub use settings::{
+    AppSettings, AppearanceMode, DarkTheme, EditFile, EditFormat, EditSpace, GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, KeywordChips,
+    LOUPE_EDGE_CEILING, LOUPE_EDGE_STEP, LaunchLibrary, LightTheme, LightroomImport, MIN_TEXTURE_SIDE, PHOTOCRAFT, PREVIEW_LIMITS, RECENT_LIBRARIES,
+    STANDARD_PREVIEW_EDGE, StartupView, WINDOW_FRAME_CEILING,
+};
+pub use view::{
+    BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP, FOCUS_KEYWORDS_PASSES,
+    InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH,
+    RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+};
+
+/// Distribution shown in the Edit panel's histogram.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ViewMode {
-    /// Justified rows ("Photo Grid").
+#[serde(rename_all = "lowercase")]
+pub enum HistogramMode {
     #[default]
-    PhotoGrid,
-    SquareGrid,
-    Detail,
-    /// Two photos side by side (select | candidate), synced zoom.
-    Compare,
-    /// The selected photos tiled.
-    Survey,
-    /// A reference photo (left, fixed) beside the active photo (right, being edited).
-    Reference,
-    /// A card per person named on faces (close-up, name, photo count).
-    People,
+    Rgb,
+    Lab,
 }
 
-/// The right-hand tool/panel shown next to the tool strip.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RightPanel {
+/// Which photo to show on the second display. Photo ids only apply
+/// to the open library, so a lock lives for that session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SecondFollow {
     #[default]
-    None,
-    Edit,
-    Crop,
-    Remove,
-    Masking,
-    RedEye,
-    Versions,
-    Activity,
-    Keywords,
-    Info,
-    /// The profile browser (part of Edit).
-    Profiles,
+    Normal,
+    Live,
+    Locked(lightcraft_catalog::PhotoId),
 }
 
-impl RightPanel {
-    pub fn is_edit_tool(self) -> bool {
-        matches!(self, RightPanel::Edit | RightPanel::Profiles | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// A scope the Edit panel can show under its histogram ([`crate::panels::scopes`]). Several can be on at
+/// once ([`ScopeStack`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum Zoom {
-    #[default]
-    Fit,
-    Fill,
-    /// 100 % = one image pixel per physical screen pixel.
-    Percent(f32),
+pub enum Scope {
+    /// Chroma on the BT.709 Cb/Cr plane, with the skin tone range.
+    Vectorscope,
+    /// Luma against position across the photo.
+    Waveform,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum BeforeAfter {
-    #[default]
-    Off,
-    /// Hold `\`: show the original.
-    Original,
-    SideBySide,
-    Split,
-    /// Before above after.
-    TopBottom,
-    /// One image split horizontally: before above the line.
-    SplitTopBottom,
+/// Which scopes are on under the histogram, in the order they were turned on, and which of them is in front
+/// (drawn under the tab strip, and the only one measured). This is where scopes live, apart from how they
+/// draw ([`VectorscopeSettings`], [`WaveformSettings`]), so a later placement (a floating or docked scope)
+/// can be added here without a new save format. Never holds a scope twice, and `front` is always one of `on`
+/// (also after a hand-edited settings file is read).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawScopeStack", rename_all = "camelCase")]
+pub struct ScopeStack {
+    on: Vec<Scope>,
+    front: Option<Scope>,
 }
 
-impl BeforeAfter {
-    /// One of the Before / After layouts (two views or a split line), which the bottom bar's
-    /// Before/After (Y) button stands for. Show Original (`\`) is a view of its own, not a layout.
-    pub fn is_layout(self) -> bool {
-        !matches!(self, BeforeAfter::Off | BeforeAfter::Original)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CropOverlay {
-    #[default]
-    Thirds,
-    Grid,
-    Golden,
-    Diagonal,
-    Triangle,
-    Spiral,
-    None,
-}
-
-/// Tool Overlay: when the retouching tools' pins (Remove / Heal / Clone spots, mask pins) show on
-/// the photo. Shift+H steps through the modes in this order (`view.toolOverlay`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum ToolOverlay {
-    /// While the pointer is over the photo (hidden while a new spot or brush stroke is painted).
-    #[default]
-    Auto,
-    Always,
-    /// Only the selected spot's or mask's.
-    Selected,
-    /// None; the tool still works (a click still adds a spot).
-    Never,
-}
-
-impl ToolOverlay {
-    pub const ALL: [ToolOverlay; 4] = [ToolOverlay::Auto, ToolOverlay::Always, ToolOverlay::Selected, ToolOverlay::Never];
-
-    /// The id used by `view.toolOverlay {mode}` and the saved settings.
-    pub fn name(self) -> &'static str {
-        match self {
-            ToolOverlay::Auto => "auto",
-            ToolOverlay::Always => "always",
-            ToolOverlay::Selected => "selected",
-            ToolOverlay::Never => "never",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<ToolOverlay> {
-        ToolOverlay::ALL.into_iter().find(|m| m.name().eq_ignore_ascii_case(s.trim()))
-    }
-
-    /// Menu label.
-    pub fn label(self) -> &'static str {
-        match self {
-            ToolOverlay::Auto => "Auto",
-            ToolOverlay::Always => "Always",
-            ToolOverlay::Selected => "Selected",
-            ToolOverlay::Never => "Never",
-        }
-    }
-
-    /// The mode Shift+H steps to.
-    pub fn next(self) -> ToolOverlay {
-        match self {
-            ToolOverlay::Auto => ToolOverlay::Always,
-            ToolOverlay::Always => ToolOverlay::Selected,
-            ToolOverlay::Selected => ToolOverlay::Never,
-            ToolOverlay::Never => ToolOverlay::Auto,
-        }
-    }
-
-    /// Whether a pin shows: `selected` = its spot or mask is the selected one, `live` = the pointer
-    /// is over the photo (or a pin is being dragged), which is what Auto waits for.
-    pub fn shows(self, selected: bool, live: bool) -> bool {
-        match self {
-            ToolOverlay::Auto => live,
-            ToolOverlay::Always => true,
-            ToolOverlay::Selected => selected,
-            ToolOverlay::Never => false,
-        }
-    }
-}
-
-/// Which view the app opens in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum StartupView {
-    /// Whatever was showing at quit.
-    #[default]
-    Last,
-    Grid,
-    Detail,
-}
-
-/// What the desktop app opens at launch (Settings ▸ General ▸ At launch; issue #1290). `--library`
-/// and `LIGHTCRAFT_LIBRARY` come first either way.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LaunchLibrary {
-    /// The library open when the app last quit (holding Alt/Option as the window appears asks once).
-    #[default]
-    Last,
-    /// A window lists the recent libraries to choose from.
-    Ask,
-}
-
-/// When grid cells show their rating / flag / edited badges.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum GridBadges {
-    /// On hover, on the selection, and on rated or flagged photos.
-    #[default]
-    Auto,
-    Always,
-    Never,
-}
-
-/// The loupe's info overlay (Cmd+I cycles; I in the full-screen preview).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum InfoOverlay {
-    #[default]
-    Off,
-    /// File name, capture date and dimensions.
-    Basic,
-    /// File name, camera, lens and exposure (shutter, aperture, ISO, focal length).
-    Exposure,
-}
-
-impl InfoOverlay {
-    pub fn next(self) -> InfoOverlay {
-        match self {
-            InfoOverlay::Off => InfoOverlay::Basic,
-            InfoOverlay::Basic => InfoOverlay::Exposure,
-            InfoOverlay::Exposure => InfoOverlay::Off,
-        }
-    }
-}
-
-/// One line of the loupe's info overlay, chosen in View ▸ View Options (Lightroom Classic's Loupe
-/// Info 1 / Loupe Info 2). A line with nothing to show for a photo is left out.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LoupeInfoField {
-    #[default]
-    None,
-    FileName,
-    /// The capture date and time (the import date when the photo has none).
-    CaptureDate,
-    /// Width × height in pixels.
-    Dimensions,
-    /// Shutter speed, aperture, ISO and focal length.
-    Exposure,
-    Camera,
-    Lens,
-    /// Camera and lens on one line.
-    CameraAndLens,
-}
-
-impl LoupeInfoField {
-    /// Every field, in the order View Options lists them.
-    pub const ALL: &'static [LoupeInfoField] = &[
-        LoupeInfoField::None,
-        LoupeInfoField::FileName,
-        LoupeInfoField::CaptureDate,
-        LoupeInfoField::Dimensions,
-        LoupeInfoField::Exposure,
-        LoupeInfoField::Camera,
-        LoupeInfoField::Lens,
-        LoupeInfoField::CameraAndLens,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            LoupeInfoField::None => "None",
-            LoupeInfoField::FileName => "File Name",
-            LoupeInfoField::CaptureDate => "Capture Date",
-            LoupeInfoField::Dimensions => "Dimensions",
-            LoupeInfoField::Exposure => "Exposure",
-            LoupeInfoField::Camera => "Camera",
-            LoupeInfoField::Lens => "Lens",
-            LoupeInfoField::CameraAndLens => "Camera & Lens",
-        }
-    }
-}
-
-/// The three lines each mode of the info overlay shows: Info 1 ([`InfoOverlay::Basic`]) and
-/// Info 2 ([`InfoOverlay::Exposure`]), and which of them Show Briefly When Photo Changes shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// What a settings file says of a [`ScopeStack`], before it is made consistent.
+#[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct LoupeInfo {
-    pub info1: [LoupeInfoField; 3],
-    pub info2: [LoupeInfoField; 3],
-    /// Show Briefly When Photo Changes: while the info overlay is off, this Info shows for
-    /// [`BRIEF_INFO_SECS`] each time the loupe changes to another photo ([`InfoOverlay::Off`]:
-    /// neither).
-    pub briefly: InfoOverlay,
+struct RawScopeStack {
+    on: Vec<Scope>,
+    front: Option<Scope>,
 }
 
-/// Passes after Add Keywords within which the Add keyword box takes the cursor (the panel may
-/// need a pass to open first).
-pub const FOCUS_KEYWORDS_PASSES: u64 = 2;
+impl From<RawScopeStack> for ScopeStack {
+    fn from(raw: RawScopeStack) -> Self {
+        let mut on: Vec<Scope> = Vec::new();
+        for s in raw.on {
+            if !on.contains(&s) {
+                on.push(s);
+            }
+        }
+        // (a front that is not on, or none among scopes that are, falls to the last one turned on)
+        let front = raw.front.filter(|f| on.contains(f)).or_else(|| on.last().copied());
+        ScopeStack { on, front }
+    }
+}
 
-/// How long Show Briefly When Photo Changes shows the info overlay (seconds).
-pub const BRIEF_INFO_SECS: f64 = 3.0;
+impl ScopeStack {
+    /// The scopes that are on, in the order they were turned on.
+    pub fn on(&self) -> &[Scope] {
+        &self.on
+    }
 
-/// When the loupe last changed photo, for Show Briefly When Photo Changes
-/// ([`LoupeInfo::briefly`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct BriefInfo {
-    /// The photo the loupe showed last.
+    /// The scope in front, if any is on.
+    pub fn front(&self) -> Option<Scope> {
+        self.front
+    }
+
+    pub fn is_on(&self, scope: Scope) -> bool {
+        self.on.contains(&scope)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.on.is_empty()
+    }
+
+    /// Turn `scope` on (after the others, if it was off) and bring it to the front.
+    pub fn show(&mut self, scope: Scope) {
+        if !self.is_on(scope) {
+            self.on.push(scope);
+        }
+        self.front = Some(scope);
+    }
+
+    /// Turn `scope` off. When it was in front, the next one in order comes forward, else the previous one.
+    pub fn hide(&mut self, scope: Scope) {
+        let Some(at) = self.on.iter().position(|s| *s == scope) else { return };
+        self.on.remove(at);
+        if self.front == Some(scope) {
+            self.front = self.on.get(at).or_else(|| at.checked_sub(1).and_then(|p| self.on.get(p))).copied();
+        }
+    }
+
+    /// Bring `scope` to the front; false, and no change, when it is off.
+    pub fn bring_to_front(&mut self, scope: Scope) -> bool {
+        let on = self.is_on(scope);
+        if on {
+            self.front = Some(scope);
+        }
+        on
+    }
+}
+
+/// The colour spaces the scopes can measure in, in the order the settings menus list them
+/// ([`UiState::scope_space`]): the one table the menus and the commands read.
+pub const SCOPE_SPACES: [lightcraft_engine::pipeline::OutputSpace; 4] = {
+    use lightcraft_engine::pipeline::OutputSpace;
+    [OutputSpace::Srgb, OutputSpace::DisplayP3, OutputSpace::AdobeRgb, OutputSpace::Rec2020]
+};
+
+/// The scopes share a rectangle on one photo. Never carry it to another photo or save it in preferences.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScopeRegion {
+    /// Two libraries can assign the same photo id.
+    pub library: u64,
     pub photo: Option<lightcraft_catalog::PhotoId>,
-    /// When the loupe changed to it (seconds on egui's clock).
-    pub since: f64,
-    /// The brief info overlay shows this frame.
-    pub shown: bool,
+    pub area: Option<lightcraft_engine::scope::ScopeArea>,
+    pub selecting: bool,
+    /// A key of the photo's frame (crop, rotation, flips, orientation) the area is measured in; 0 until seen.
+    pub frame: u64,
 }
 
-impl LoupeInfo {
-    /// Info 1's lines before they are changed (and after Use Defaults).
-    pub const INFO1: [LoupeInfoField; 3] = [LoupeInfoField::FileName, LoupeInfoField::CaptureDate, LoupeInfoField::Dimensions];
-    /// Info 2's lines before they are changed (and after Use Defaults).
-    pub const INFO2: [LoupeInfoField; 3] = [LoupeInfoField::FileName, LoupeInfoField::Exposure, LoupeInfoField::CameraAndLens];
-}
-
-impl Default for LoupeInfo {
-    fn default() -> Self {
-        LoupeInfo { info1: LoupeInfo::INFO1, info2: LoupeInfo::INFO2, briefly: InfoOverlay::Off }
-    }
-}
-
-/// View ▸ Loupe Overlay ▸ Layout Image (Lightroom Classic's loupe overlay): a graphic with
-/// transparency, such as a magazine cover's masthead and cover lines, drawn over the photo in the
-/// loupe (`panels::layout_overlay`). Saved with the UI state, so the layout stays chosen across
-/// launches.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct LayoutImage {
-    /// The graphic's file; empty until one is chosen.
-    pub path: String,
-    /// Drawn over the loupe (⌥⌘O).
-    pub show: bool,
-    /// The graphic's opacity, 0..=1.
-    pub opacity: f32,
-    /// How dark the photo is outside the graphic's box, 0..=1 (0: not darkened).
-    pub matte: f32,
-    /// Bumped by each Choose Layout Image…, so choosing the same file again reads it again (after
-    /// it was edited elsewhere).
-    #[serde(skip)]
-    pub revision: u32,
-}
-
-impl Default for LayoutImage {
-    fn default() -> Self {
-        LayoutImage { path: String::new(), show: false, opacity: 1.0, matte: 0.0, revision: 0 }
-    }
-}
-
-impl LayoutImage {
-    /// The opacity and matte steps View ▸ Loupe Overlay offers.
-    pub const OPACITY_STEPS: [f32; 4] = [0.25, 0.5, 0.75, 1.0];
-    pub const MATTE_STEPS: [f32; 4] = [0.0, 0.25, 0.5, 0.75];
-}
-
-/// Lights Out (View ▸ Lights Out, Shift+L cycles On → Dim → Off → On; Esc turns the lights back
-/// on): everything but the photo is veiled in black, the panels stay where they are.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LightsOut {
-    #[default]
-    On,
-    /// The interface at 20 % brightness.
-    Dim,
-    /// The interface black.
-    Off,
-}
-
-impl LightsOut {
-    pub fn next(self) -> LightsOut {
-        match self {
-            LightsOut::On => LightsOut::Dim,
-            LightsOut::Dim => LightsOut::Off,
-            LightsOut::Off => LightsOut::On,
+impl ScopeRegion {
+    /// Validate the selection between commands as well as between frames. Ordinary
+    /// adjustments keep the same bounds, but a change of crop or perspective does not.
+    pub(crate) fn for_session(self, session: &lightcraft_engine::Session) -> Self {
+        if self.library != session.library_generation() || self.photo != session.active() {
+            return Self::default();
         }
-    }
-
-    /// Opacity of the black veil over everything but the photo.
-    pub fn veil(self) -> f32 {
-        match self {
-            LightsOut::On => 0.0,
-            LightsOut::Dim => 0.8,
-            LightsOut::Off => 1.0,
+        if self.area.is_some()
+            && let Some(settings) = self.photo.and_then(|id| session.develop_of(id))
+        {
+            return self.in_frame(Self::frame_key(&settings));
         }
+        self
     }
-}
-/// How many libraries File ▸ Open Recent Library remembers.
-pub const RECENT_LIBRARIES: usize = 8;
 
-/// Whether the interface uses the dark or the light theme (Settings ▸ Interface ▸ Appearance).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AppearanceMode {
-    /// Follow the operating system's dark/light setting (dark when it gives no answer).
-    Auto,
-    /// The dark theme, whatever the system says (the default: LightCraft's look so far).
-    #[default]
-    Dark,
-    Light,
-}
+    pub fn for_photo(self, photo: Option<lightcraft_catalog::PhotoId>) -> Self {
+        if self.photo == photo { self } else { Self::default() }
+    }
 
-impl AppearanceMode {
-    /// The header button's order: Auto, Light, Dark, then Auto again.
-    pub fn next(self) -> AppearanceMode {
-        match self {
-            AppearanceMode::Auto => AppearanceMode::Light,
-            AppearanceMode::Light => AppearanceMode::Dark,
-            AppearanceMode::Dark => AppearanceMode::Auto,
+    /// A key of what shapes the frame of the photo with these settings (never 0).
+    pub fn frame_key(settings: &lightcraft_develop::DevelopSettings) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        // Disabled geometry renders as the identity regardless of its stored sliders.
+        let neutral = Default::default();
+        let geometry = if settings.section_enabled("geometry") { &settings.geometry } else { &neutral };
+        // The aspect lock constrains the next crop edit. Only the resulting
+        // rectangle, rotation and flips change the pixels under the selection.
+        let crop = &settings.crop;
+        let shape = serde_json::to_string(&(geometry, &crop.geometry, crop.flip_h, crop.flip_v, &settings.orientation)).unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        shape.hash(&mut hasher);
+        hasher.finish() | 1
+    }
+
+    /// The area is fractions of the cropped, rotated frame: when that frame (`key`) changes it covers other
+    /// pixels, so it is cleared (the controls stay as they are).
+    pub fn in_frame(mut self, key: u64) -> Self {
+        if self.frame != 0 && self.frame != key {
+            self.area = None;
         }
+        self.frame = key;
+        self
     }
 }
 
-/// The theme the dark appearance uses.
+/// The orientation of the vectorscope's chroma axes. The underlying measurement stays the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum DarkTheme {
+pub enum VectorscopeOrientation {
     #[default]
-    Charcoal,
-    Midnight,
+    Standard,
+    RedRight,
 }
 
-/// The theme the light appearance uses.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LightTheme {
-    #[default]
-    Silver,
-    Paper,
-}
-
-impl DarkTheme {
-    pub const ALL: [DarkTheme; 2] = [DarkTheme::Charcoal, DarkTheme::Midnight];
-    pub fn kind(self) -> crate::theme::ThemeKind {
-        match self {
-            DarkTheme::Charcoal => crate::theme::ThemeKind::Charcoal,
-            DarkTheme::Midnight => crate::theme::ThemeKind::Midnight,
-        }
-    }
-}
-
-impl LightTheme {
-    pub const ALL: [LightTheme; 2] = [LightTheme::Silver, LightTheme::Paper];
-    pub fn kind(self) -> crate::theme::ThemeKind {
-        match self {
-            LightTheme::Silver => crate::theme::ThemeKind::Silver,
-            LightTheme::Paper => crate::theme::ThemeKind::Paper,
-        }
-    }
-}
-
-/// App-level preferences (Settings dialog). They belong to the app, not a library, and are
-/// saved with the UI state in the app's config folder (`ui.json`, key `settings`); library
-/// preferences (import defaults, XMP, cache size) live in the library's `prefs.json`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct AppSettings {
-    /// Library opened at launch when no `--library` is given (empty = the default location).
-    pub library_path: String,
-    /// Libraries opened recently, newest first (File ▸ Open Recent Library; at most
-    /// [`RECENT_LIBRARIES`]).
-    pub recent_libraries: Vec<String>,
-    /// When each recent library was last opened (path → the session clock's ISO 8601 time), for
-    /// the launch window. A separate key so files from earlier versions, and earlier versions
-    /// reading this one, keep their list (issue #1290).
-    #[serde(rename = "recentLibrariesOpened", deserialize_with = "lenient")]
-    pub recent_opened: std::collections::BTreeMap<String, String>,
-    /// Open the last library at launch, or ask (a value this version doesn't know reads as the
-    /// default).
-    #[serde(deserialize_with = "lenient")]
-    pub at_launch: LaunchLibrary,
-    pub startup_view: StartupView,
-    /// Ask before moving photos to Recently Deleted. Saved under a new key: earlier versions saved
-    /// `confirmDelete: false` by default (#1239).
-    #[serde(rename = "askBeforeDelete")]
-    pub confirm_delete: bool,
-    /// Ask before photos dropped on a Folders row move there on disk (the dialog's "Don't ask
-    /// again" turns it off).
-    pub ask_before_move: bool,
-    /// A click on the dimmed backdrop around a dialog closes it, like Esc (off: a stray click
-    /// never throws away a dialog's choices).
-    pub close_dialogs_outside: bool,
-    /// Photos and folders dropped on the window import at once, without the import review.
-    pub import_dropped_directly: bool,
-    /// GPU rendering allowed (`app.gpu`).
-    pub gpu: bool,
-    /// Largest long edge (pixels) the user lets the loupe render at; 0 = Automatic (the size it is
-    /// drawn at, up to the photo's own pixels and [`LOUPE_EDGE_CEILING`]). Not the old
-    /// `previewEdge` key: its 2560 px default was the soft-image bug (issue #323).
-    pub preview_limit: u32,
-    /// Edit in Other Editor: the application ("" = the system's default for the file type).
-    pub external_editor: String,
-    /// The file Edit in Other Editor hands over.
-    pub external_file: EditFile,
-    /// Edit in PhotoCraft: where PhotoCraft is ("" = found where its installer put it; a portable
-    /// copy needs its path).
-    pub photocraft_path: String,
-    /// The file Edit in PhotoCraft hands over.
-    pub photocraft_file: EditFile,
-    /// Memory the caches may hold together, in MB (0 = automatic; `app.memoryBudget`).
-    pub memory_mb: u32,
-    /// The Info panel's metadata fields with several photos selected: true (the default) shows the
-    /// values the selected photos share and marks each field where they differ (Selected Photos),
-    /// false shows the active photo's values (Target Photo) (`view.infoSelectedPhotos`).
-    pub info_selected_photos: bool,
-    /// Filmstrip: file names above the thumbnails.
-    pub film_names: bool,
-    /// Filmstrip: rating / flag / edited badges on the thumbnails.
-    pub film_badges: bool,
-    /// Grid: when to show the rating / flag / edited badges.
-    pub grid_badges: GridBadges,
-    /// View ▸ View Options ▸ Show message when loading or rendering photos: the loupe says
-    /// "Rendering…" while the photo it shows is not the finished render.
-    pub loupe_messages: bool,
-    /// Shortcuts the user changed (Help ▸ Keyboard Shortcuts): command id → shortcut, `""` = none.
-    pub keymap: crate::shortcuts::Keymap,
-    /// Auto (follow the system), Dark or Light.
-    pub appearance_mode: AppearanceMode,
-    /// The theme of the dark appearance.
-    pub dark_theme: DarkTheme,
-    /// The theme of the light appearance.
-    pub light_theme: LightTheme,
-    /// Theme shortcuts in the appearance context menu.
-    #[serde(deserialize_with = "deserialize_favorite_themes")]
-    pub favorite_themes: Vec<String>,
-    /// The monitor's ICC profile previews are shown through (`app.displayProfile`; "" = none:
-    /// the display is treated as sRGB).
-    pub display_profile: String,
-    /// The Keywording box: whole keyword paths, or grouped by the keyword they are inside.
-    #[serde(deserialize_with = "lenient")]
-    pub keyword_chips: KeywordChips,
-    /// View ▸ Focus Point: draw the box the camera focused on (`view.focusPoint`).
-    pub focus_point: bool,
-    /// View ▸ Zoom to Focus Point: Toggle Zoom (Z) centres the zoomed view on the camera's focus point
-    /// when the photo has one (`view.zoomToFocus`).
-    pub zoom_to_focus: bool,
-    /// View ▸ View Options: the lines the loupe's info overlay shows in Info 1 and Info 2.
-    #[serde(deserialize_with = "lenient")]
-    pub loupe_info: LoupeInfo,
-    /// File ▸ Import Lightroom Catalog…: ask whether the catalog merges into the open library or
-    /// gets a new one, or always merge (issue #2672; the window's "Don't ask again" picks that).
-    #[serde(deserialize_with = "lenient")]
-    pub lightroom_import: LightroomImport,
-}
-
-/// Where File ▸ Import Lightroom Catalog… puts a catalog (Settings ▸ General ▸ Library). Saved as
-/// `"ask"` / `"alwaysMerge"`; anything else in a hand-edited `ui.json` reads as [`Self::Ask`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum LightroomImport {
-    /// A window asks each time: merge into the open library, or create a new library for it.
-    #[default]
-    Ask,
-    /// Merge into the open library without asking (how imports worked before the window).
-    AlwaysMerge,
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        AppSettings {
-            library_path: String::new(),
-            recent_libraries: Vec::new(),
-            recent_opened: Default::default(),
-            at_launch: LaunchLibrary::Last,
-            startup_view: StartupView::Last,
-            confirm_delete: true,
-            ask_before_move: true,
-            close_dialogs_outside: false,
-            import_dropped_directly: false,
-            gpu: true,
-            preview_limit: 0,
-            external_editor: String::new(),
-            external_file: EditFile::default(),
-            photocraft_path: String::new(),
-            photocraft_file: EditFile { format: EditFormat::Psd, ..EditFile::default() },
-            memory_mb: 0,
-            info_selected_photos: true,
-            film_names: true,
-            film_badges: true,
-            grid_badges: GridBadges::Auto,
-            loupe_messages: true,
-            keymap: Default::default(),
-            appearance_mode: AppearanceMode::Dark,
-            dark_theme: DarkTheme::Charcoal,
-            light_theme: LightTheme::Silver,
-            favorite_themes: Vec::new(),
-            display_profile: String::new(),
-            keyword_chips: KeywordChips::default(),
-            focus_point: false,
-            zoom_to_focus: true,
-            loupe_info: LoupeInfo::default(),
-            lightroom_import: LightroomImport::Ask,
-        }
-    }
-}
-
-/// The editor name that means PhotoCraft (Photo ▸ Edit In ▸ Edit in PhotoCraft): the host finds
-/// where it is installed.
-pub const PHOTOCRAFT: &str = "PhotoCraft";
-
-/// The file format Edit In renders the copy as.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EditFormat {
-    #[default]
-    Tiff,
-    /// A flat PSD: PhotoCraft saves back to it in place (a TIFF it saves only through Save As).
-    Psd,
-}
-
-/// The colour space of the Edit In copy.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EditSpace {
-    #[default]
-    AdobeRgb,
-    ProPhoto,
-    DisplayP3,
-    Srgb,
-}
-
-/// The file Photo ▸ Edit In renders for an editor (Settings ▸ External Editing).
+/// How the vectorscope draws (its settings menu, `view.vectorscope`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-pub struct EditFile {
-    pub format: EditFormat,
-    pub color_space: EditSpace,
-    /// 16 or 8.
-    pub bit_depth: u8,
+pub struct VectorscopeSettings {
+    pub orientation: VectorscopeOrientation,
+    /// The skin tone line and its band.
+    pub skin_tones: bool,
+    /// The dashed rings at fixed saturations (off unless asked for).
+    pub rings: bool,
+    /// The spoke to each colour's dot on the rim, with the box where 75 % of it lands.
+    pub targets: bool,
+    /// How many times the plot is magnified ([`VectorscopeSettings::ZOOMS`]), to spread out the
+    /// colours near grey; more saturated ones sit on the rim.
+    pub zoom: u8,
+    /// The points in the colours of their pixels; off, in one neutral tone.
+    pub color: bool,
+    /// An outline round the furthest each hue reaches.
+    pub extents: bool,
+    /// How strongly the points are drawn.
+    pub brightness: TraceBrightness,
 }
 
-impl Default for EditFile {
+impl VectorscopeSettings {
+    pub const ZOOMS: [u8; 3] = [1, 2, 4];
+
+    /// The magnification, 1 for a value that is none of [`Self::ZOOMS`] (a hand-edited settings file).
+    pub fn zoom_factor(&self) -> f32 {
+        if Self::ZOOMS.contains(&self.zoom) { f32::from(self.zoom) } else { 1.0 }
+    }
+}
+
+impl Default for VectorscopeSettings {
     fn default() -> Self {
-        EditFile { format: EditFormat::Tiff, color_space: EditSpace::AdobeRgb, bit_depth: 16 }
-    }
-}
-
-impl EditFile {
-    /// The `photo.editExternal` params for this file.
-    pub fn params(&self) -> serde_json::Value {
-        let format = match self.format {
-            EditFormat::Tiff => "tiff",
-            EditFormat::Psd => "psd",
-        };
-        let space = match self.color_space {
-            EditSpace::AdobeRgb => "adobeRgb",
-            EditSpace::ProPhoto => "proPhoto",
-            EditSpace::DisplayP3 => "displayP3",
-            EditSpace::Srgb => "srgb",
-        };
-        serde_json::json!({"format": format, "colorSpace": space, "bitDepth": if self.bit_depth == 8 { 8 } else { 16 }})
-    }
-}
-
-/// Preview size limits offered in Settings → Performance (0 = Automatic).
-pub const PREVIEW_LIMITS: [u32; 5] = [0, 1600, 2560, 3840, 5120];
-
-/// The most the loupe ever renders in one go (memory and GPU texture size), whatever the setting.
-pub const LOUPE_EDGE_CEILING: u32 = 8192;
-
-/// The most a zoomed frame (the one a window is cut from) may be along its long edge: far more
-/// than the photos there are (a window holds only what is on screen, so the frame costs nothing).
-pub const WINDOW_FRAME_CEILING: usize = 65536;
-
-/// The smallest GPU texture side the loupe plans for, whatever the host reports.
-pub const MIN_TEXTURE_SIDE: usize = 512;
-
-/// Loupe render sizes move in steps of this many pixels.
-pub const LOUPE_EDGE_STEP: usize = 64;
-
-/// Long edge of Build Standard-Sized Previews when the limit is Automatic.
-pub const STANDARD_PREVIEW_EDGE: u32 = 2560;
-
-impl AppSettings {
-    /// The theme to show: the light theme in Light mode, or in Auto when `system` is light; the
-    /// dark theme otherwise (Auto with no answer from the system included).
-    pub fn theme(&self, system: Option<egui::Theme>) -> crate::theme::ThemeKind {
-        let light = match self.appearance_mode {
-            AppearanceMode::Light => true,
-            AppearanceMode::Dark => false,
-            AppearanceMode::Auto => system == Some(egui::Theme::Light),
-        };
-        if light { self.light_theme.kind() } else { self.dark_theme.kind() }
-    }
-
-    /// Pick `kind` and fix the mode to its family (the View ▸ Theme items).
-    pub fn select_theme(&mut self, kind: crate::theme::ThemeKind) {
-        use crate::theme::ThemeKind;
-        match kind {
-            ThemeKind::Charcoal => self.dark_theme = DarkTheme::Charcoal,
-            ThemeKind::Midnight => self.dark_theme = DarkTheme::Midnight,
-            ThemeKind::Silver => self.light_theme = LightTheme::Silver,
-            ThemeKind::Paper => self.light_theme = LightTheme::Paper,
+        VectorscopeSettings {
+            orientation: VectorscopeOrientation::Standard,
+            skin_tones: true,
+            rings: false,
+            targets: true,
+            zoom: 1,
+            color: true,
+            extents: false,
+            brightness: TraceBrightness::Normal,
         }
-        self.appearance_mode = if kind.is_dark() { AppearanceMode::Dark } else { AppearanceMode::Light };
-    }
-
-    /// Long edge (pixels) to render the loupe at when it is drawn `wanted_px` wide on screen:
-    /// that size (rounded up to [`LOUPE_EDGE_STEP`], so resizing a window doesn't re-render at
-    /// every pixel), never above the photo's own `native_long_edge`, the user's limit, the ceiling
-    /// or `texture_side`, the largest texture the GPU allows (egui_glow, i.e. the browser build,
-    /// panics on a bigger one, and many WebGL devices allow only 2048 or 4096).
-    pub fn loupe_edge(&self, wanted_px: f32, native_long_edge: usize, texture_side: usize) -> usize {
-        let limit = if self.preview_limit == 0 { LOUPE_EDGE_CEILING } else { self.preview_limit.clamp(512, LOUPE_EDGE_CEILING) } as usize;
-        let ceiling = limit.min(texture_side.max(MIN_TEXTURE_SIDE));
-        let wanted = if wanted_px.is_nan() { 8.0 } else { wanted_px.clamp(8.0, ceiling as f32) } as usize;
-        let stepped = wanted.div_ceil(LOUPE_EDGE_STEP) * LOUPE_EDGE_STEP;
-        stepped.min(native_long_edge.max(8)).min(ceiling)
-    }
-
-    /// Long edge for warming a neighbouring photo: its loupe size but never above the preview
-    /// source level. A full-size decode would replace the open photo's single full-resolution
-    /// source in the cache, and nothing is gained by it.
-    pub fn prefetch_edge(&self, wanted_px: f32, native_long_edge: usize, texture_side: usize) -> usize {
-        self.loupe_edge(wanted_px, native_long_edge, texture_side).min(lightcraft_engine::SourceLevel::Preview.max_edge())
-    }
-
-    /// Long edge for the hover (preset / profile) and Before renders, which are stand-ins drawn
-    /// over the loupe: capped at the preview source level like the old default.
-    pub fn stand_in_edge(&self, loupe_edge: usize, texture_side: usize) -> usize {
-        loupe_edge.min(lightcraft_engine::SourceLevel::Preview.max_edge()).min(texture_side.max(MIN_TEXTURE_SIDE))
-    }
-
-    /// Long edge of the zoomed frame a window render is cut from, for a photo drawn `drawn_long`
-    /// px along its long edge: as drawn, but never above the photo's own pixels (beyond 100 % the
-    /// GPU magnifies the window) or the ceiling. The preview size limit is not applied: it is about
-    /// the whole-frame render (see [`crate::region::plan`]).
-    pub fn window_frame_edge(&self, drawn_long: f32, native_long_edge: usize) -> usize {
-        let wanted = if drawn_long.is_nan() { 8.0 } else { drawn_long.clamp(8.0, WINDOW_FRAME_CEILING as f32) } as usize;
-        wanted.min(native_long_edge.max(8)).min(WINDOW_FRAME_CEILING)
-    }
-
-    /// The edge Build Standard-Sized Previews uses.
-    pub fn standard_preview_edge(&self) -> u32 {
-        if self.preview_limit == 0 { STANDARD_PREVIEW_EDGE } else { self.preview_limit }
     }
 }
 
-/// Click-zoom ratios offered (percent): 1:1, 2:1, 3:1, 4:1, 8:1.
-pub const CLICK_ZOOMS: [u32; 5] = [100, 200, 300, 400, 800];
-
-/// Grid thumbnail size (points): the bottom-bar slider's range, and the `=` / `-` keys' step
-/// (`view.thumbSizeUp` / `view.thumbSizeDown`), about a thirteenth of the range.
-pub const THUMB_SIZE_MIN: f32 = 90.0;
-pub const THUMB_SIZE_MAX: f32 = 480.0;
-pub const THUMB_SIZE_STEP: f32 = 30.0;
-
-/// Width limits of a side panel the user resizes (points).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PanelWidth {
-    pub min: f32,
-    pub default: f32,
-    pub max: f32,
-}
-
-impl PanelWidth {
-    /// `w` within the limits (the default when it isn't a number).
-    pub fn clamp(&self, w: f32) -> f32 {
-        if w.is_finite() { w.clamp(self.min, self.max) } else { self.default }
-    }
-}
-
-/// The left sidebar (sources, albums, folders).
-pub const LEFT_WIDTH: PanelWidth = PanelWidth { min: 200.0, default: 268.0, max: 480.0 };
-/// The right panel (Edit, Masking, Info, …).
-pub const RIGHT_WIDTH: PanelWidth = PanelWidth { min: 250.0, default: 270.0, max: 520.0 };
-/// The photo area the side panels always leave free (as far as their minimum widths allow).
-pub const MIN_PHOTO_WIDTH: f32 = 360.0;
-
-/// What the Keywording box shows: the keywords (chips to edit), them with the keywords containing
-/// them, or what exported files will carry (read only).
+/// Which values the waveform plots ([`WaveformSettings::channels`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum KeywordingView {
+pub enum WaveformChannels {
+    /// The photo's brightness.
     #[default]
-    Keywords,
-    Containing,
-    WillExport,
+    Luma,
+    /// The red, green and blue values, drawn together on one plot.
+    Rgb,
+    Red,
+    Green,
+    Blue,
 }
 
-/// How the Keywording box lays out the selection's keywords.
+/// How the waveform draws (its settings menu, `view.waveform`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WaveformSettings {
+    /// Which values are plotted: the brightness, the three channels together, or one channel alone.
+    pub channels: WaveformChannels,
+    /// The points in the colours of their pixels; off, in the theme's text colour.
+    pub color: bool,
+    /// Lines at 0, 25, 50, 75 and 100 %, labelled 0, 50 and 100.
+    pub graticule: bool,
+    /// Marks above the columns that hold pure white and below those that hold pure black.
+    pub clipping: bool,
+    /// How brightly the points are drawn ([`WaveformSettings::GAINS`]); the photo is unchanged.
+    pub gain: f32,
+}
+
+impl WaveformSettings {
+    /// The gains on offer: a quarter, half, 1, 2 and 4 times.
+    pub const GAINS: [f32; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+
+    /// The gain, 1 for a value that is none of [`Self::GAINS`] (a hand-edited settings file).
+    pub fn gain_factor(&self) -> f32 {
+        if Self::GAINS.contains(&self.gain) { self.gain } else { 1.0 }
+    }
+}
+
+impl Default for WaveformSettings {
+    fn default() -> Self {
+        WaveformSettings { channels: WaveformChannels::Luma, color: true, graticule: true, clipping: true, gain: 1.0 }
+    }
+}
+
+/// How strongly the vectorscope draws its points: lower to see where most of the photo is, higher
+/// to see the few pixels of a colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum KeywordChips {
-    /// One chip per keyword, each with its whole path ("Places › Portugal › Lisbon").
+pub enum TraceBrightness {
+    Low,
     #[default]
-    Paths,
-    /// Keywords inside the same keyword share a line naming it, and their chips say only what is
-    /// below it; long lists and the suggestions are shortened.
-    Grouped,
+    Normal,
+    High,
+}
+
+impl TraceBrightness {
+    pub const ALL: [TraceBrightness; 3] = [TraceBrightness::Low, TraceBrightness::Normal, TraceBrightness::High];
+
+    /// The name its menu row shows (English; translated where shown).
+    pub fn label(self) -> &'static str {
+        match self {
+            TraceBrightness::Low => "Dim",
+            TraceBrightness::Normal => "Normal",
+            TraceBrightness::High => "Bright",
+        }
+    }
+}
+
+/// How the pixel readout under the histogram writes a colour ([`crate::panels::pixel_values`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PixelFormat {
+    /// 0..255 per channel.
+    #[default]
+    Rgb,
+    /// 0..100 % per channel.
+    RgbPercent,
+    /// Hue, saturation, lightness.
+    Hsl,
+    /// Hue, saturation, brightness.
+    Hsb,
+    /// CIE L*a*b* (D65).
+    Lab,
+}
+
+impl PixelFormat {
+    pub const ALL: [PixelFormat; 5] = [PixelFormat::Rgb, PixelFormat::RgbPercent, PixelFormat::Hsl, PixelFormat::Hsb, PixelFormat::Lab];
+
+    /// The name the format's menu shows (English; translated where shown).
+    pub fn label(self) -> &'static str {
+        match self {
+            PixelFormat::Rgb => "RGB",
+            PixelFormat::RgbPercent => "RGB %",
+            PixelFormat::Hsl => "HSL",
+            PixelFormat::Hsb => "HSB",
+            PixelFormat::Lab => "Lab",
+        }
+    }
+}
+
+/// The aspect ratio picked from the crop menu, by what the user picked: a saved ratio by its name, or a built-in by its
+/// key (`4x5`). Two of them can be the same shape, and the menu shows and ticks the one picked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickedAspect {
+    Saved(String),
+    Builtin(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -781,15 +369,12 @@ pub struct UiState {
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::window_place::WindowPlace::lenient")]
     pub window: Option<crate::window_place::WindowPlace>,
     /// Shared panel arrangement; absent in legacy settings until their first layout.
-    pub docking: Option<crate::docking::Workspace>,
+    pub docking: Option<crate::docking::Docked>,
     /// The arrangement generation `docking` was saved in ([`crate::docking::DOCKING_VERSION`]);
     /// settings files are read through [`crate::docking::drop_outdated`].
     pub docking_version: u32,
     #[serde(default = "crate::i18n::default_language")]
     pub language: crate::i18n::Locale,
-    /// The Build Previews run last announced (its identity, finished?).
-    #[serde(skip)]
-    pub preview_build_seen: Option<(usize, bool)>,
     /// Saving the library is failing (announced with a toast; the top bar shows a warning until
     /// a later save succeeds).
     #[serde(skip)]
@@ -798,12 +383,54 @@ pub struct UiState {
     /// (`crate::frame_rate`). A debugging aid, never saved; `LIGHTCRAFT_FPS=1` starts with it on.
     #[serde(skip)]
     pub frame_rate: bool,
+    /// The Lightroom-style crop display offset (screen points), derived each frame from
+    /// `crop_pan_norm` through the photo's current display, so it follows zoom and flips.
+    #[serde(skip)]
+    pub crop_pan: egui::Vec2,
+    /// The pan in normalized photo coordinates: the applied rect's movement since the pan began.
+    /// It survives the release so the photo keeps sitting where the pan left it while the tool
+    /// stays open; the tool closing, another photo, or the rect changing outside a crop gesture
+    /// (undo, Reset, a command) clears it.
+    #[serde(skip)]
+    pub crop_pan_norm: [f64; 2],
+    /// The crop rect the surviving pan was last valid for.
+    #[serde(skip)]
+    pub crop_pan_rect: Option<lightcraft_geom::Rect>,
+    /// Which photo the surviving pan (see `crop_pan`) belongs to, as the library's generation and
+    /// the photo's id (ids are per catalog): it is cleared when either changes, so the next photo
+    /// is not drawn with the previous one's offset.
+    #[serde(skip)]
+    pub crop_pan_photo: Option<(u64, u64)>,
     pub view: ViewMode,
     pub left_panel: bool,
     pub right: RightPanel,
     /// The right panel F8 (`view.rightPanel`) hid, which the next F8 shows again.
     #[serde(skip)]
     pub right_hidden: RightPanel,
+    /// Set while Window ▸ Hide All Panels (Shift+Tab, `view.allPanels`) is in effect: what to bring
+    /// back. Showing any panel by hand makes it stale (see [`UiState::all_panels_hidden`]).
+    #[serde(skip)]
+    pub hidden_panels: Option<HiddenPanels>,
+    /// The panel F8 just showed again, until [`UiState::note_right`] sees it: a tool coming back this way still closes
+    /// to the panel before it, while a tool opened any other way on a hidden column closes to the hidden column.
+    #[serde(skip)]
+    pub right_shown_by_f8: Option<RightPanel>,
+    /// The panel on show before a tool panel ([`RightPanel::is_tool`]) took its place, put back
+    /// when the tool closes ([`RightPanel::None`]: the panel was hidden, and stays hidden).
+    #[serde(skip)]
+    pub tool_return: Option<RightPanel>,
+    /// The panels toggles (a panel key or button: I, M, R, Q…) opened, each with what the right column showed before
+    /// it and that one's [`UiState::tool_return`], the latest last: toggling the panel on show off puts back exactly
+    /// that, closed included (test notes 2026-10-24 note 21), and the one below it is then on show with its own
+    /// record (Edit → I → K → K → I = Edit). Forgotten once another panel is shown (not when F8 hides the panel and
+    /// shows it again). At most [`TOGGLE_HISTORY`] deep.
+    #[serde(skip)]
+    /// Each record also holds the on-canvas tool of the panel it replaced (Masking's Brush, Remove's Heal or Clone),
+    /// put back with that panel (`None`: a tool opened by a command, which leaves the tool as it is).
+    pub toggle_return: Vec<(RightPanel, RightPanel, Option<RightPanel>, Option<String>)>,
+    /// The panel [`UiState::note_right`] last saw.
+    #[serde(skip)]
+    pub right_seen: RightPanel,
     /// Widths of the left sidebar and of the right panel in points (dragging their inner edge
     /// resizes them; within [`LEFT_WIDTH`] / [`RIGHT_WIDTH`]).
     pub left_width: f32,
@@ -813,6 +440,10 @@ pub struct UiState {
     /// Presets column: show a live thumbnail of the photo with each preset.
     pub preset_thumbs: bool,
     pub filmstrip: bool,
+    /// The filmstrip's height in points, set by dragging its top edge ([`film_height`]; issue #4110). Read
+    /// leniently: a stored value that is not a number is the usual height, never the other settings lost.
+    #[serde(deserialize_with = "lenient_film_height")]
+    pub film_height: f32,
     pub zoom: Zoom,
     /// Pan offset of the loupe when zoomed (image-normalized centre).
     pub pan: (f32, f32),
@@ -824,14 +455,43 @@ pub struct UiState {
     pub zoom_anim: bool,
     pub before_after: BeforeAfter,
     pub thumb_size: f32,
+    /// Import review thumbnail size in points, independent of the library grid.
+    pub import_thumb_size: f32,
     /// Open Edit sections by id.
     pub open_sections: Vec<String>,
     /// Open flyouts (curve, mixer, grading…).
     pub open_flyouts: Vec<String>,
     /// Solo Mode (`view.soloSections`): opening one Edit section closes the others.
     pub single_panel: bool,
+    /// Clipping warnings (J, the histogram's corner buttons): clipped pixels painted over the
+    /// photo. For this session only: [`UiState::sanitized`] turns them off when settings load, as
+    /// a settings file from before #3638 kept them on when they only drew a frame, and every photo
+    /// opened painted after the update (#3888). The control channel still reads and sets them.
     pub show_clipping: bool,
+    /// Session-only thirds over the loupe and Survey photos, independent of Crop's guides.
+    pub composition_grid: bool,
     pub histogram: bool,
+    pub histogram_mode: HistogramMode,
+    /// L*, a*, b*, in display order. At least one stays visible.
+    pub lab_channels: [bool; 3],
+    /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
+    /// Waveform); with two or more on they are tabs.
+    pub scopes: ScopeStack,
+    #[serde(skip)]
+    pub scope_region: ScopeRegion,
+    /// Legacy: the one scope an older settings file saved. Only read: [`UiState::sanitized`] turns it on and in
+    /// front in `scopes` when it loads, and it is never written.
+    #[serde(rename = "scope", skip_serializing)]
+    pub legacy_scope: Option<Scope>,
+    pub vectorscope: VectorscopeSettings,
+    pub waveform: WaveformSettings,
+    /// The colour space both scopes and the pixel readout measure in ([`SCOPE_SPACES`]); sRGB unless
+    /// chosen (either scope's settings menu, `view.vectorscope` / `view.waveform` `space`).
+    pub scope_space: lightcraft_engine::pipeline::OutputSpace,
+    /// The strip under the histogram with the values of the pixel under the pointer (Window ▸
+    /// Pixel Values), and how it writes them.
+    pub pixel_values: bool,
+    pub pixel_format: PixelFormat,
     /// Soft proofing (S in the loupe): render as `proof` would hold the photo.
     pub soft_proof: bool,
     pub proof: lightcraft_engine::pipeline::Proof,
@@ -842,9 +502,26 @@ pub struct UiState {
     #[serde(skip)]
     pub proof_intent: lightcraft_engine::proof::ProofIntent,
     pub proof_paper_ink: bool,
-    /// Masking: show the selected mask as a rendered overlay (O), how (`MaskView` name, ⇧O cycles),
-    /// in which colour and opacity (0..100, colour views), and whether pins are drawn.
+    /// Masking: the selected mask's overlay switched on to stay (O, the panel's eye: "Always"),
+    /// how it is drawn (`MaskView` name, ⇧O cycles), in which colour and opacity (0..100, colour
+    /// views), and whether pins are drawn. Without it the overlay shows only by the one rule of
+    /// [`crate::panels::detail::overlay_mask`]: a mask without settings yet, or the mask whose pin
+    /// or component row the pointer is on. Not kept between sessions: the photo opens without it.
+    #[serde(skip)]
     pub mask_overlay: bool,
+    /// A preview of one revision only. Leaving Masking or editing the photo restores its masks.
+    #[serde(skip)]
+    pub masks_hidden: Option<(lightcraft_catalog::PhotoId, std::sync::Arc<lightcraft_develop::DevelopSettings>)>,
+    /// The mask whose pin or component row the pointer is on, this frame and the last (the overlay
+    /// shows it), with the photo it is on: a mask of the same id on another photo is another mask.
+    /// Not the mask's own row: there its effect is judged.
+    #[serde(skip)]
+    pub mask_hover: Option<(lightcraft_engine::catalog::PhotoId, u32)>,
+    #[serde(skip)]
+    pub mask_hover_prev: Option<(lightcraft_engine::catalog::PhotoId, u32)>,
+    /// The masks (of their photos) whose automatic overlay O hid, each until O shows it again.
+    #[serde(skip)]
+    pub mask_overlay_hidden: Vec<(lightcraft_engine::catalog::PhotoId, u32)>,
     pub mask_overlay_mode: String,
     pub mask_overlay_color: [u8; 3],
     pub mask_overlay_opacity: f32,
@@ -864,6 +541,16 @@ pub struct UiState {
     /// Last explicitly chosen aspect, retained across photos and app launches; `None` (nothing
     /// chosen yet) crops locked to the photo's own shape, as Lightroom starts (#991).
     pub crop_default_aspect: Option<serde_json::Value>,
+    /// The saved or built-in aspect ratio picked in the aspect menu, for each photo it was picked on: a saved ratio and
+    /// another saved one or a built-in can be the same shape (or the photo's own), and the menu shows the one picked
+    /// while that photo's crop is locked to its shape (review of #3762). Another photo's crop of the same shape is not
+    /// named by it.
+    #[serde(skip)]
+    pub crop_aspect_picked: std::collections::HashMap<lightcraft_catalog::PhotoId, PickedAspect>,
+    /// The ratio picked with the remembered ratio ([`Self::crop_default_aspect`]): an untouched photo, which shows that
+    /// ratio, shows this one, and a photo cropped to the remembered ratio is named by it.
+    #[serde(skip)]
+    pub crop_aspect_picked_last: Option<PickedAspect>,
     pub show_filenames: bool,
     /// What the square grid's caption shows: `filename`, `exposure` (shutter · aperture · ISO ·
     /// focal length) or `date`.
@@ -878,6 +565,12 @@ pub struct UiState {
     /// so they stay folded ([`UiState::sanitized`] moves them over), never written.
     #[serde(skip_serializing)]
     pub collapsed_sidebar: Vec<String>,
+    /// The order generation `sidebar` was saved in ([`crate::sidebar::ORDER_VERSION`]). Settings
+    /// without it hold generation 0; [`UiState::sanitized`] moves Folders above Local once in a
+    /// layout still in generation 0's usual order, then records the current one, so a person who
+    /// later drags Folders back keeps that order.
+    #[serde(default, deserialize_with = "lenient_generation")]
+    pub sidebar_order_version: u32,
     /// A face's name being typed in the loupe.
     #[serde(skip)]
     pub name_edit: Option<NameEdit>,
@@ -885,7 +578,7 @@ pub struct UiState {
     #[serde(skip)]
     pub person_page: Option<String>,
     /// The person page a photo in the loupe was opened from (`None`: the People view's unnamed faces), and that photo:
-    /// Escape goes back there (not to the grid).
+    /// Escape goes back there (not to the grid), also after stepping to other photos, until the loupe is left.
     #[serde(skip)]
     pub person_from: Option<(Option<String>, u64)>,
     /// The last person page left: the People view offers a way back to it next to its title.
@@ -895,6 +588,9 @@ pub struct UiState {
     /// session; `None` until the dialog is first confirmed (then 10 s, 0.93).
     #[serde(skip)]
     pub cull_burst: Option<(f32, f32)>,
+    /// Whether Assisted Culling stacked its bursts the last time it was confirmed (this session).
+    #[serde(skip)]
+    pub cull_stack: bool,
     /// "More" faces the user hid with ×, for this session: (photo, region index).
     #[serde(skip)]
     pub dismissed_faces: std::collections::HashSet<(u64, usize)>,
@@ -911,21 +607,30 @@ pub struct UiState {
     /// Local sidebar locations hidden with “Remove from Local” (folders on disk are untouched).
     pub hidden_locations: Vec<String>,
     /// Copies opened in an external editor this session (reloaded when the window is focused
-    /// again), and whether the window had focus last frame.
+    /// again).
     #[serde(skip)]
     pub external_edits: Vec<u64>,
+    /// Those whose read failure has been reported, so each focus doesn't report it again.
+    #[serde(skip)]
+    pub external_failed: Vec<u64>,
+    /// Whether the window had focus last frame.
     #[serde(skip)]
     pub was_focused: bool,
     /// When the watched folder was last scanned (monotonic app time, so a hidden window keeps
     /// scanning).
     #[serde(skip)]
     pub auto_import_at: f64,
-    /// When the automatic XMP writes that failed were last tried again (monotonic app time), and how
-    /// many were waiting then.
+    /// The watched folder that couldn't be listed and why, as the last listing found it: logged once when it
+    /// starts and once when the folder can be read again, and shown in Settings ▸ Import.
+    #[serde(skip)]
+    pub auto_import_error: Option<(String, String)>,
+    /// When the automatic XMP writes that failed were last tried again (monotonic app time).
     #[serde(skip)]
     pub sidecar_retry_at: f64,
+    /// The library generation for which the UI reported waiting writes. A new
+    /// library's empty queue says nothing about whether those writes succeeded.
     #[serde(skip)]
-    pub sidecars_waiting: usize,
+    pub sidecars_waiting_in: Option<u64>,
     /// The cards and cameras already seen (volume roots) while Settings → Import → "Show the
     /// import review when a camera or card is connected" is on; `None` = not looked yet.
     #[serde(skip)]
@@ -933,6 +638,19 @@ pub struct UiState {
     /// The develop control whose slider is being dragged (geometry sliders show a grid).
     #[serde(skip)]
     pub dragging_control: Option<String>,
+    /// The engine interaction the dragged control's slider began (`panels::edit::apply_slider_out`), so its
+    /// cancel reaches that interaction and not one another client began in its place.
+    #[serde(skip)]
+    pub dragging_interaction: Option<InteractionOwner>,
+    /// Alt (Option on macOS) is held this frame: a dragged Edit slider shows its temporary
+    /// preview ([`lightcraft_pipeline::Overlay::for_control`]).
+    #[serde(skip)]
+    pub alt_held: bool,
+    /// The crop as it stood when a Straighten slider or Angle field drag began, so every step of
+    /// that drag is measured against the drawn crop rather than the previous step's shrunken one
+    /// (issue #1794).
+    #[serde(skip)]
+    pub crop_angle_from: Option<lightcraft_geom::CropGeometry>,
     pub search: String,
     /// Focus the search field on the next frame (Edit → Find…).
     #[serde(skip)]
@@ -982,15 +700,25 @@ pub struct UiState {
     pub dragging_section: Option<crate::sidebar::SidebarSection>,
     /// Selected curve channel in the Curve flyout.
     pub curve_channel: String,
-    /// Selected mixer mode: "hue" | "saturation" | "luminance" | "all".
+    /// The colour band shown in the Color Mixer's Color mode (one of `MIXER_BANDS`).
     pub mixer_mode: String,
+    /// The Color Mixer's tab: "mixer" | "point" (Point Color). Remembered.
+    pub mixer_tab: String,
+    /// What the Mixer adjusts by: "hsl" (eight sliders per Hue / Saturation / Luminance) |
+    /// "color" (one colour at a time). Remembered; HSL by default.
+    pub mixer_adjust: String,
+    /// The HSL group shown: "hue" | "sat" | "lum" | "all". Remembered.
+    pub mixer_group: String,
     /// Selected colour grading tab: "3way" | "shadows" | "midtones" | "highlights".
     pub grading_mode: String,
     /// Colour grading wheels (shadows, midtones, highlights) hidden for viewing by their eye, and
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
     pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "straighten", "remove".
+    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
+    /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
+    /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
+    /// …: as a component of the selected mask).
     pub tool: String,
     /// Guided Upright: the selected guide (photo id + index) while the tool is open. A Delete /
     /// Backspace on it removes that guide alone; a click away or leaving the tool clears it.
@@ -999,11 +727,16 @@ pub struct UiState {
     pub brush_size: f32,
     pub brush_feather: f32,
     pub brush_flow: f32,
+    /// Brush Density (1..100): the most a stroke covers, however much flow builds up.
+    pub brush_density: f32,
     pub brush_erase: bool,
     /// Brush Auto Mask: dabs stick to areas like the one under the brush centre.
     pub brush_auto_mask: bool,
     /// Brush Pen Pressure: a pen's pressure scales each dab's size and flow (a mouse paints at full pressure).
     pub brush_pressure: bool,
+    /// Lens Blur Brush Refinement: how far a stroke refines the focus, 1..100 (size, feather,
+    /// flow, Auto Mask and pressure are the brush's above).
+    pub lens_blur_brush_amount: f32,
     /// Remove tool brush: size (fraction of the long edge), feather and opacity (0..100).
     pub remove_size: f32,
     pub remove_feather: f32,
@@ -1022,6 +755,8 @@ pub struct UiState {
     pub spots_threshold: f32,
     /// The library filter bar above the grid.
     pub filter_bar: bool,
+    /// The optional capture-date chart. Auto drills down as the date filter narrows.
+    pub timeline: Option<lightcraft_catalog::GroupBy>,
     /// Folders kept in Local (Browse Folder…, Keep in Local / Add to Local; `local.addRoot`):
     /// listed after the built-in locations, across restarts, whatever is browsed.
     pub local_roots: Vec<String>,
@@ -1038,12 +773,24 @@ pub struct UiState {
     pub lights_out: LightsOut,
     /// Window ▸ Second Window.
     pub second_window: bool,
+    pub second_view: SecondView,
+    #[serde(skip)]
+    pub second_follow: SecondFollow,
+    /// The second window keeps its own left and right photos as focus moves between them.
+    #[serde(skip)]
+    pub second_compare: Option<(lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId)>,
+    /// Grid or filmstrip thumbnail under the pointer or keyboard focus this frame.
+    #[serde(skip)]
+    pub second_hover: Option<lightcraft_catalog::PhotoId>,
     /// The keyword painter: clicking a photo in the grid toggles this keyword on it.
     #[serde(skip)]
     pub keyword_painter: Option<String>,
+    /// The text of the Keywords panel's painter box: the keyword Enable Painting paints.
+    #[serde(skip)]
+    pub keyword_painter_text: String,
     /// What the Keywording box shows (Lightroom Classic's Keyword Tags views).
     pub keywording_view: KeywordingView,
-    /// The Keywording box, grouped: every keyword of this selection (its hash) is shown, however
+    /// The Keywording box: every keyword of this selection (its hash) is shown, however
     /// many lines that takes ("+N more" was clicked). Another selection's list is short again.
     #[serde(skip)]
     pub keyword_chips_all: Option<u64>,
@@ -1051,11 +798,22 @@ pub struct UiState {
     /// `keywordList`); the others are open.
     #[serde(deserialize_with = "lenient_ids")]
     pub folded_sections: Vec<String>,
+    /// The photo the Masking panel's New Mask tiles were opened for (the New Mask button): they show although the
+    /// photo has masks, and only for that photo. Choosing a tile closes them. Not kept between sessions.
+    #[serde(skip)]
+    pub mask_create_open: Option<lightcraft_catalog::PhotoId>,
+    /// The groups of a mask's sliders that are open in the Masking panel (`maskLight`, `maskColor`,
+    /// `maskEffectsGroup`, `maskDetail`); the others are folded. Only Light is open at first.
+    #[serde(deserialize_with = "lenient_ids")]
+    pub mask_open_groups: Vec<String>,
     /// The Keyword List's open levels (lower-case paths).
     pub keyword_list_open: Vec<String>,
     /// The keyword picked in the Keyword List (− deletes it, Edit edits it).
     #[serde(skip)]
     pub keyword_list_selected: Option<String>,
+    /// A keyword the Keyword List scrolls to next frame (`ui.revealWidget`), once.
+    #[serde(skip)]
+    pub keyword_list_reveal: Option<String>,
     /// A keyword being dragged in the Keyword List (onto another to nest it).
     #[serde(skip)]
     pub dragging_keyword: Option<String>,
@@ -1073,18 +831,28 @@ pub struct UiState {
     pub navigator: bool,
     /// App preferences (Settings dialog).
     pub settings: AppSettings,
-    /// Window full screen requested (⇧⌘F); the host applies it (`None` = no change pending).
+    /// Window full screen requested (⇧⌘F, ⌃⌘F on macOS); the host applies it (`None` = no change pending).
     #[serde(skip)]
     pub window_fullscreen: Option<bool>,
     /// Compare view: (select, candidate) photo ids.
     #[serde(skip)]
     pub compare: Option<(u64, u64)>,
+    /// Keep the Select above the Candidate across Compare sessions.
+    pub compare_top_bottom: bool,
     /// Reference view: the reference photo.
     #[serde(skip)]
     pub reference: Option<u64>,
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// The "Auto white balance kept" warning a command left, with its expiry. It is drawn (and announced) under the
+    /// toast, each while it has not expired: a toast set meanwhile does not replace it or shorten it.
+    #[serde(skip)]
+    pub kept_wb_toast: Option<(String, f64)>,
+    /// The error a Read Metadata from File left for photos it couldn't read, with its expiry. Drawn (and announced) on
+    /// its own line under the toast, so the same read's kept-profile notice in the toast stays beside it.
+    #[serde(skip)]
+    pub metadata_failed_toast: Option<(String, f64)>,
     /// The result of the last Find Missing Photos (it searches in the background).
     #[serde(skip)]
     pub last_find_missing: Option<serde_json::Value>,
@@ -1099,399 +867,172 @@ pub struct UiState {
     /// (`crate::recheck`).
     #[serde(skip)]
     pub rechecked_library: Option<u64>,
+    /// The first-run lens database download was considered this run (`crate::lens_db`).
+    #[serde(skip)]
+    pub lens_download_checked: bool,
+    /// The library, lens database generation and database replacement count whose raws were last looked up for a
+    /// lens profile (`crate::lens_db::lookup_key`).
+    #[serde(skip)]
+    pub lens_refreshed: Option<(u64, u64, u64)>,
+    /// Photos to look up for a lens profile on the next frame (Enable Lens Corrections ticked without one).
+    #[serde(skip)]
+    pub lens_lookup_ids: Vec<lightcraft_catalog::PhotoId>,
     #[serde(skip)]
     pub status: String,
     #[serde(skip)]
     pub dialog: Option<Dialog>,
+    /// The last app version whose startup dialog was shown; `None` = the dialog was never
+    /// presented (never run, pre-feature settings, or a file saved before it was shown — that is
+    /// why `None` serializes, as `null`, instead of being omitted: a settings file from this
+    /// version without a seen version must not read as a pre-feature file).
+    #[serde(default)]
+    pub seen_version: Option<String>,
     /// The Print dialog's page, selection and drag.
     #[serde(skip)]
     pub print: crate::print_view::PrintUi,
+    /// The Map module's state (viewport center, zoom, provider, locked, filters).
+    #[serde(default)]
+    pub map: MapUi,
 }
 
-/// Settings group ids (`SettingsGroup` serde names) a new preset includes by default: everything
-/// but crop, masks, spots and red eye.
-pub fn default_preset_groups() -> Vec<String> {
-    lightcraft_develop::SettingsGroup::default_copy().iter().filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string)).collect()
-}
+/// How many panel toggles [`UiState::toggle_return`] remembers (pressing I and K in turn would grow it without end).
+pub const TOGGLE_HISTORY: usize = 16;
 
-impl Dialog {
-    /// A fresh Create Preset dialog.
-    pub fn create_preset() -> Dialog {
-        Dialog::CreatePreset { name: String::new(), group: "User Presets".into(), groups: default_preset_groups() }
+impl UiState {
+    /// Notes the panel on show: a tool panel opened from another panel (or from none) remembers
+    /// that one, to put it back when the tool closes; any other panel forgets it.
+    pub fn note_right(&mut self) {
+        self.note_right_from(None);
     }
-}
 
-/// A face's name being typed in the loupe: which face, and what has been typed so far.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct NameEdit {
-    pub photo: u64,
-    pub index: usize,
-    pub text: String,
-    /// Just opened: the text box takes the keyboard focus once.
-    pub fresh: bool,
-}
+    /// [`UiState::note_right`], told which panel a toggle ([`UiState::toggle_panel`]) just opened (its record is
+    /// on the history already).
+    fn note_right_from(&mut self, toggled: Option<RightPanel>) {
+        let shown_by_f8 = self.right_shown_by_f8.take();
+        if self.right == self.right_seen {
+            return;
+        }
+        // F8 showing a tool it hid: the panel before that tool still holds (`None` is F8's hidden column, not
+        // what the tool came from). A tool opened another way on the hidden column came from the hidden column.
+        let back_from_f8 = self.right_seen == RightPanel::None && shown_by_f8 == Some(self.right);
+        // A tool opened by a command, not a toggle (B, a mask tool from Crop…), is recorded like a toggle: closing
+        // it shows exactly what the column showed before (Info → Crop → B → Done = Crop), and the records below it
+        // stay (Crop closed = Info, I = Edit). That holds when the history already ends with this tool: F8 hiding it
+        // kept its record, and opening it again by a command on the hidden column (Info → Remove → F8 → Visualize
+        // Spots) closes it back to the hidden column, not to Info.
+        let opened_directly = self.right.is_tool() && !back_from_f8 && toggled != Some(self.right);
+        if opened_directly {
+            if self.toggle_return.len() >= TOGGLE_HISTORY {
+                self.toggle_return.remove(0);
+            }
+            self.toggle_return.push((self.right, self.right_seen, self.tool_return, None));
+        }
+        // F8 hiding the panel a toggle opened keeps its record, for F8 showing it again
+        let f8_hid = |opened: RightPanel| self.right == RightPanel::None && self.right_hidden == opened;
+        if !opened_directly && self.toggle_return.last().is_some_and(|&(opened, ..)| opened != self.right && !f8_hid(opened)) {
+            self.toggle_return.clear();
+        }
+        if self.right.is_tool() {
+            if !self.right_seen.is_tool() && !back_from_f8 {
+                self.tool_return = Some(self.right_seen);
+            }
+        } else if !(self.right == RightPanel::None && self.right_seen.is_tool() && self.right_hidden == self.right_seen) {
+            // any panel but F8 hiding the tool on show forgets it
+            self.tool_return = None;
+        }
+        self.right_seen = self.right;
+    }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum Dialog {
-    /// A Lightroom import result stays readable after its activity row disappears.
-    LightroomResult {
-        summary: String,
-        library: Option<String>,
-        details: Vec<String>,
-        first: Option<u64>,
-    },
-    /// File ▸ Print…: the Print module. Its state is the session's (`print.*`); the page on show
-    /// and the selected cell are [`UiState::print`].
-    Print,
-    ContactSheet {
-        options: lightcraft_engine::contact_sheet::Options,
-    },
-    /// View ▸ Export Slideshow…: format, size, quality, frame rate, container.
-    SlideshowExport {
-        settings: lightcraft_engine::slideshow_export::ExportSettings,
-    },
-    /// `parent`: the folder to create it in (none: the top level). `include_selected`: the new album
-    /// holds the selected photos (Lightroom's "Include selected photos"; folders hold none).
-    NewAlbum {
-        name: String,
-        folder: bool,
-        #[serde(default)]
-        parent: Option<u64>,
-        #[serde(default = "yes")]
-        include_selected: bool,
-    },
-    RenameAlbum {
-        id: u64,
-        name: String,
-    },
-    /// One text field; OK runs `command` with `params` plus `{key: value}` (rename a preset or a
-    /// version, move a preset to a new group…).
-    TextPrompt {
-        title: String,
-        hint: String,
-        value: String,
-        command: String,
-        params: serde_json::Value,
-        key: String,
-    },
-    /// Edit Capture Time: `mode` "set" (`time`; the others shift along), "shift" (by `days`,
-    /// `hours`, `minutes`) or "zone" (time-zone shift by `zone` hours).
-    CaptureTime {
-        mode: String,
-        time: String,
-        days: i32,
-        hours: i32,
-        minutes: i32,
-        zone: f32,
-    },
-    /// The import review (File → Import Photos…).
-    Import {
-        opts: Box<crate::import::ImportDialog>,
-    },
-    /// Edit the colour label names (red, yellow, green, blue, purple; empty = the colour's name).
-    LabelNames {
-        names: Vec<String>,
-        /// Also save the names as a label set of this name (empty = don't).
-        save_as: String,
-    },
-    /// Batch rename the selected photos with a file-name template.
-    Rename {
-        template: String,
-        start: u32,
-    },
-    /// Rename a keyword on every photo (children included).
-    RenameKeyword {
-        from: String,
-        to: String,
-    },
-    /// Rename every face of `from` to `to`. `merge` is the user's yes to combining with the person
-    /// `to` already names.
-    RenamePerson {
-        from: String,
-        to: String,
-        merge: bool,
-    },
-    /// Create a keyword, or edit one (`editing`): Lightroom Classic's Create / Edit Keyword Tag.
-    KeywordTag {
-        /// The keyword being edited; `None`: a new one.
-        editing: Option<String>,
-        name: String,
-        /// A new keyword goes inside this one when `inside` is on (the keyword picked in the
-        /// list, or the default parent).
-        parent: Option<String>,
-        inside: bool,
-        /// Comma-separated.
-        synonyms: String,
-        include_on_export: bool,
-        export_containing: bool,
-        export_synonyms: bool,
-        person: bool,
-        /// A new keyword is given to the selected photos.
-        add_to_selected: bool,
-        /// Opened from the sidebar's Keywords header: the new keyword is shown there once made.
-        #[serde(default)]
-        reveal: bool,
-    },
-    /// Edit Keyword Set: a set's name and its nine slots (an empty one is an empty slot). `replaces`:
-    /// the set being edited (renamed when the name changes); `None` saves a new set (from Recent
-    /// Keywords).
-    KeywordSet {
-        replaces: Option<String>,
-        name: String,
-        slots: Vec<String>,
-        /// Save as a new set, leaving the edited one (Lightroom Classic's Save as New Preset).
-        #[serde(default)]
-        as_new: bool,
-    },
-    /// Move a keyword inside `parent` (`None`: the top level) where one of its name is already:
-    /// asks before merging the two.
-    MoveKeyword {
-        keyword: String,
-        parent: Option<String>,
-    },
-    /// Delete a keyword from every photo and the keyword list, after asking.
-    DeleteKeyword {
-        keyword: String,
-        /// Photos that have it (or one below it).
-        count: usize,
-    },
-    /// Merge keywords into another one on every photo.
-    MergeKeywords {
-        from: Vec<String>,
-        into: String,
-    },
-    /// Auto-stack by capture time: the largest gap between consecutive shots, in seconds.
-    AutoStack {
-        gap: f32,
-    },
-    /// Save the current view (source + filter) as a smart album.
-    NewSmartAlbum {
-        name: String,
-        #[serde(default)]
-        parent: Option<u64>,
-    },
-    /// Help ▸ What's New.
-    WhatsNew,
-    /// Photo ▸ Assisted Culling: reject photos below this focus score (0 = none), pick the best
-    /// of each burst; shots at most `burst_gap` seconds apart and at least `similarity` alike are
-    /// a burst.
-    Cull {
-        reject_below: f32,
-        pick_best: bool,
-        burst_gap: f32,
-        similarity: f32,
-    },
-    /// Help ▸ System Info: (label, value) rows.
-    DenoiseModel {
-        info: serde_json::Value,
-        accepted: bool,
-    },
-    /// A face model file the user chose: what it is, its licence terms, and the "I accept" box.
-    FaceModel {
-        path: String,
-        /// The engine's `faces.models.inspect` answer.
-        info: serde_json::Value,
-        accepted: bool,
-    },
-    SystemInfo {
-        rows: Vec<(String, String)>,
-    },
-    /// Every metadata field of a photo's file (`photo.allMetadata`), filtered by `search`.
-    AllMetadata {
-        title: String,
-        rows: serde_json::Value,
-        search: String,
-    },
-    /// Create (`id` None) or edit a smart album's rules.
-    SmartRules {
-        id: Option<u64>,
-        name: String,
-        rules: lightcraft_catalog::RuleSet,
-        /// The folder a new smart album is created in (ignored when editing).
-        #[serde(default)]
-        parent: Option<u64>,
-    },
-    /// `groups`: the settings groups the preset includes (`SettingsGroup` ids).
-    CreatePreset {
-        name: String,
-        group: String,
-        #[serde(default = "default_preset_groups")]
-        groups: Vec<String>,
-    },
-    CopySettings {
-        groups: Vec<String>,
-    },
-    /// Paste Selected Settings: which of the copied groups to paste.
-    PasteSettings {
-        groups: Vec<String>,
-    },
-    /// `resize` is used unless `full_size`; `limit_kb` 0 = no limit; `dir` empty = default export folder.
-    Export {
-        opts: lightcraft_engine::export::ExportOptions,
-        full_size: bool,
-        resize: lightcraft_engine::export::Resize,
-        /// Name typed for "Save as Preset".
-        #[serde(default)]
-        preset_name: String,
-        limit_kb: u32,
-        dir: String,
-    },
-    /// Photo Merge (HDR / Panorama / HDR Panorama) options; the preview lives in the app.
-    Merge {
-        opts: crate::merge::MergeDialog,
-    },
-    /// Settings (preferences): `tab` = general | import | performance | interface.
-    Settings {
-        tab: String,
-    },
-    /// Object and Describe masks need the SAM 3 model, which isn't installed: offer to download
-    /// it (size, licence, progress). `then`: the AI mask to start once it is there (`kind`
-    /// object|prompt, `op` new|add|subtract|intersect).
-    SamModel {
-        then: Option<(String, String)>,
-        /// Why the download couldn't start (shown in the dialog).
-        #[serde(default)]
-        error: Option<String>,
-    },
-    /// Open Library was given a Lightroom Classic catalog (issue #891): offer File ▸ Import
-    /// Lightroom Catalog… with `catalog` (the `.lrcat` found; `None`: ask for it) instead.
-    /// `folder`: what was chosen.
-    LightroomCatalog {
-        folder: String,
-        catalog: Option<String>,
-    },
-    /// File ▸ Import Lightroom Catalog…: where the catalog at `catalog` goes (issue #2672, see
-    /// [`crate::lightroom_destination`]). Merge into the open library `library` (`photos` in it), or
-    /// (`new_library`) create the library `name` in the folder `location`, switch to it and import
-    /// there. `dont_ask`: merge from now on without asking. `generation`: the library the window
-    /// was opened for (`Session::library_generation`): another one opened meanwhile isn't merged into.
-    LightroomDestination {
-        /// The `.lrcat` file.
-        catalog: String,
-        /// The open library's name (its folder's name).
-        library: String,
-        /// The photos in the open library.
-        photos: usize,
-        /// "Create a new library" is chosen (else "Merge into the open library").
-        new_library: bool,
-        /// The new library's name (prefilled from the catalog's file name).
-        name: String,
-        /// The folder the new library goes in (prefilled with the open library's parent folder).
-        location: String,
-        /// "Don't ask again (always merge into the open library)".
-        dont_ask: bool,
-        /// `Session::library_generation` when the window opened.
-        generation: u64,
-    },
-    /// Save the selected mask's sliders as a mask effect preset: which sliders (`FIELDS` names,
-    /// the colour as `color_sat`), whether it carries Amount and the brush settings.
-    SaveEffect {
-        name: String,
-        group: String,
-        fields: Vec<String>,
-        amount: bool,
-        brush: bool,
-    },
-    /// Manage Effect Presets: search, the selected effects, an inline rename (old, new),
-    /// a delete waiting for confirmation, a new group's name being typed.
-    ManageEffects {
-        search: String,
-        selected: Vec<String>,
-        rename: Option<(String, String)>,
-        confirm_delete: bool,
-        new_group: String,
-    },
-    /// Confirm deleting mask effect presets.
-    DeleteEffects {
-        names: Vec<String>,
-    },
-    /// Confirm moving photos to Recently Deleted.
-    ConfirmDelete {
-        count: usize,
-    },
-    /// Confirm moving photos dropped on a Folders row into that folder on disk
-    /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
-    MovePhotos {
-        ids: Vec<u64>,
-        folder: String,
-        name: String,
-        dont_ask: bool,
-        /// The library the photos were dropped in (`Session::library_generation`): ids are
-        /// numbered per library, so in another one they name other photos.
-        library: u64,
-    },
-    /// Confirm taking a folder's photos out of the library (`library.removeFolder`).
-    RemoveFolder {
-        path: String,
-        /// What the question calls it (a folder's last two names, a disk's name).
-        name: String,
-        count: usize,
-        /// A whole disk or share (`library.removeFolder` takes it only on request).
-        disk: bool,
-    },
-    /// Synchronize Folder: what changed in a library folder on disk, and what to do about it
-    /// (`folder.synchronize`; the scan runs in [`crate::sync`]).
-    SynchronizeFolder {
-        path: String,
-        /// What the dialog calls it (a folder's last two names).
-        name: String,
-        /// A whole disk, or a folder holding disks (`folder.synchronize` `disk`).
-        #[serde(default)]
-        disk: bool,
-        /// What the scan found (`None` while it runs).
-        counts: Option<SyncCounts>,
-        import_new: bool,
-        #[serde(default = "yes")]
-        relink_moved: bool,
-        remove_missing: bool,
-        read_metadata: bool,
-    },
-    About,
-    Shortcuts,
-    /// View ▸ View Options (⌘J): the info overlay and the lines of Info 1 and Info 2. Changes apply
-    /// as they are made.
-    ViewOptions,
-}
+    /// The panel to show when the tool panel on show closes: the one shown before it, or none
+    /// when the panel was hidden (Edit when nothing is known).
+    pub fn leave_tool(&mut self) -> RightPanel {
+        self.note_right();
+        if let Some(back) = self.untoggle() {
+            return back;
+        }
+        let back = self.tool_fallback();
+        self.tool_return = None;
+        back
+    }
 
-fn yes() -> bool {
-    true
-}
+    fn tool_fallback(&self) -> RightPanel {
+        let back = self.tool_return.unwrap_or(RightPanel::Edit);
+        if back.is_tool() { RightPanel::Edit } else { back }
+    }
 
-/// How many changes a Synchronize Folder scan found, by kind.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct SyncCounts {
-    /// The folder isn't there (moved, renamed, or on a disk that isn't connected).
-    #[serde(default)]
-    pub offline: bool,
-    pub new: usize,
-    pub duplicates: usize,
-    pub unreadable: usize,
-    pub missing: usize,
-    pub metadata: usize,
-    #[serde(default)]
-    pub moved: usize,
-}
+    fn recorded_panel(&self) -> Option<RightPanel> {
+        self.toggle_return.last().filter(|&&(opened, ..)| opened == self.right).map(|&(_, before, ..)| before)
+    }
 
-impl SyncCounts {
-    /// The folder is there and the scan found nothing to bring in, relink, remove or read: the
-    /// dialog only says so (files it skipped are not changes).
-    pub fn up_to_date(&self) -> bool {
-        !self.offline && self.new + self.moved + self.missing + self.metadata == 0
+    /// A locked workspace may switch back to the previous tool. Refuse only a toggle that
+    /// would remove the Tools column, before consuming its return history or editing visibility.
+    pub(crate) fn refuses_panel_toggle(&mut self, p: RightPanel, exposed: bool) -> bool {
+        if self.docking.as_ref().is_none_or(|w| !w.locked) || self.right != p || !exposed {
+            return false;
+        }
+        self.note_right();
+        self.recorded_panel().unwrap_or_else(|| if p.is_tool() { self.tool_fallback() } else { RightPanel::None }) == RightPanel::None
+    }
+
+    /// A panel toggle (`panel.info`, `panel.masking`…) for `p`: when `p` is on show (`exposed`: not hidden behind
+    /// another dock tab) it goes and the right column shows exactly what it showed before the toggle opened it, or
+    /// stays closed when it was (note 21); otherwise `p` comes up and what was there is remembered. Returns whether
+    /// `p` is now on.
+    pub fn toggle_panel(&mut self, p: RightPanel, exposed: bool) -> bool {
+        self.note_right();
+        if self.right == p && exposed {
+            self.right = match self.untoggle() {
+                Some(back) => back,
+                None if p.is_tool() => self.leave_tool(),
+                None => RightPanel::None,
+            };
+            self.note_right();
+            false
+        } else {
+            // (a column hidden behind another dock tab comes back hidden, with no on-canvas tool: what it held
+            // wasn't on show)
+            let saved =
+                if exposed { (p, self.right, self.tool_return, Some(self.tool.clone())) } else { (p, RightPanel::None, self.tool_return, None) };
+            if self.toggle_return.len() >= TOGGLE_HISTORY {
+                self.toggle_return.remove(0);
+            }
+            // (on the history before `note_right` sees `p`: the panel it replaced keeps its own record below it)
+            self.toggle_return.push(saved);
+            self.right = p;
+            self.note_right_from(Some(p));
+            true
+        }
+    }
+
+    /// What the toggle that opened the panel on show replaced (see [`UiState::toggle_panel`]), with its own tool
+    /// memory and on-canvas tool put back, or `None` when that panel wasn't opened by a toggle.
+    fn untoggle(&mut self) -> Option<RightPanel> {
+        let before = self.recorded_panel()?;
+        let (_, _, tool_return, tool) = self.toggle_return.pop()?;
+        if let Some(tool) = tool {
+            self.tool = tool;
+        }
+        self.tool_return = tool_return;
+        // seen already: `note_right` must not take the panel being left for the one this came back from
+        self.right_seen = before;
+        Some(before)
     }
 }
 
 impl Default for UiState {
+    /// Initialize the library and import review sizes as independent app preferences.
     fn default() -> Self {
         UiState {
             window: None,
             docking: None,
             docking_version: crate::docking::DOCKING_VERSION,
             language: crate::i18n::default_language(),
-            preview_build_seen: None,
             unsaved_seen: false,
             frame_rate: std::env::var("LIGHTCRAFT_FPS").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
+            crop_pan: egui::Vec2::ZERO,
+            crop_pan_norm: [0.0; 2],
+            crop_pan_rect: None,
+            crop_pan_photo: None,
             luminance_map_restore: None,
             view: ViewMode::Detail,
             left_panel: false,
@@ -1499,26 +1040,48 @@ impl Default for UiState {
             right_width: RIGHT_WIDTH.default,
             right: RightPanel::Edit,
             right_hidden: RightPanel::None,
+            hidden_panels: None,
+            tool_return: None,
+            toggle_return: Vec::new(),
+            right_shown_by_f8: None,
+            right_seen: RightPanel::Edit,
             presets: false,
             preset_thumbs: false,
             filmstrip: true,
+            film_height: FILM_HEIGHT_MIN,
             zoom: Zoom::Fit,
             pan: (0.5, 0.5),
             click_zoom: 100,
             zoom_anim: false,
             before_after: BeforeAfter::Off,
             thumb_size: 220.0,
+            import_thumb_size: crate::import::THUMB_SIZE_DEFAULT,
             open_sections: vec!["light".into()],
             open_flyouts: vec![],
             single_panel: false,
             show_clipping: false,
+            composition_grid: false,
             histogram: true,
+            histogram_mode: HistogramMode::Rgb,
+            lab_channels: [true; 3],
+            scopes: ScopeStack::default(),
+            legacy_scope: None,
+            vectorscope: VectorscopeSettings::default(),
+            waveform: WaveformSettings::default(),
+            scope_space: lightcraft_engine::pipeline::OutputSpace::Srgb,
+            scope_region: ScopeRegion::default(),
+            pixel_values: true,
+            pixel_format: PixelFormat::default(),
             soft_proof: false,
             proof: lightcraft_engine::pipeline::Proof { dest_warning: false, ..Default::default() },
             proof_profile: None,
             proof_intent: lightcraft_engine::proof::ProofIntent::Perceptual,
             proof_paper_ink: false,
-            mask_overlay: true,
+            mask_overlay: false,
+            masks_hidden: None,
+            mask_hover: None,
+            mask_hover_prev: None,
+            mask_overlay_hidden: Vec::new(),
             mask_overlay_mode: "color".into(),
             mask_overlay_color: [230, 30, 40],
             mask_overlay_opacity: 50.0,
@@ -1527,6 +1090,8 @@ impl Default for UiState {
             mask_overlay_all: false,
             crop_overlay: CropOverlay::Thirds,
             crop_default_aspect: None,
+            crop_aspect_picked: Default::default(),
+            crop_aspect_picked_last: None,
             crop_overlay_orient: 0,
             show_filenames: true,
             grid_info: "filename".into(),
@@ -1534,11 +1099,13 @@ impl Default for UiState {
             face_boxes: true,
             sidebar: Default::default(),
             collapsed_sidebar: Vec::new(),
+            sidebar_order_version: crate::sidebar::ORDER_VERSION,
             name_edit: None,
             person_page: None,
             person_from: None,
             last_person: None,
             cull_burst: None,
+            cull_stack: false,
             dismissed_faces: Default::default(),
             unnamed_selected: Default::default(),
             unnamed_name: String::new(),
@@ -1546,11 +1113,16 @@ impl Default for UiState {
             unnamed_focus: false,
             hidden_locations: Vec::new(),
             dragging_control: None,
+            dragging_interaction: None,
+            alt_held: false,
+            crop_angle_from: None,
             external_edits: Vec::new(),
+            external_failed: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,
+            auto_import_error: None,
             sidecar_retry_at: 0.0,
-            sidecars_waiting: 0,
+            sidecars_waiting_in: None,
             known_cards: None,
             search: String::new(),
             focus_search: false,
@@ -1568,7 +1140,10 @@ impl Default for UiState {
             dragging_album: None,
             dragging_section: None,
             curve_channel: "parametric".into(),
-            mixer_mode: "hue".into(),
+            mixer_mode: "red".into(),
+            mixer_tab: "mixer".into(),
+            mixer_adjust: "hsl".into(),
+            mixer_group: "hue".into(),
             grading_mode: "3way".into(),
             grading_hidden: None,
             tool: String::new(),
@@ -1576,9 +1151,11 @@ impl Default for UiState {
             brush_size: 0.04,
             brush_feather: 50.0,
             brush_flow: 60.0,
+            brush_density: 100.0,
             brush_erase: false,
             brush_auto_mask: false,
             brush_pressure: true,
+            lens_blur_brush_amount: 100.0,
             remove_size: 0.02,
             remove_feather: 50.0,
             remove_opacity: 100.0,
@@ -1594,12 +1171,20 @@ impl Default for UiState {
             lights_out: LightsOut::On,
             slideshow: None,
             second_window: false,
+            second_view: SecondView::Loupe,
+            second_follow: SecondFollow::Normal,
+            second_compare: None,
+            second_hover: None,
             keyword_painter: None,
+            keyword_painter_text: String::new(),
             keywording_view: KeywordingView::default(),
             keyword_chips_all: None,
             folded_sections: Vec::new(),
+            mask_create_open: None,
+            mask_open_groups: vec!["maskLight".into()],
             keyword_list_open: Vec::new(),
             keyword_list_selected: None,
+            keyword_list_reveal: None,
             dragging_keyword: None,
             info_overlay: InfoOverlay::Off,
             brief_info: BriefInfo::default(),
@@ -1608,24 +1193,75 @@ impl Default for UiState {
             settings: AppSettings::default(),
             window_fullscreen: None,
             filter_bar: false,
+            timeline: None,
             local_roots: Vec::new(),
             local_browse_root: None,
             compare: None,
+            compare_top_bottom: false,
             reference: None,
             toast: None,
+            kept_wb_toast: None,
+            metadata_failed_toast: None,
             last_find_missing: None,
             last_find_missing_result: None,
             #[cfg(test)]
             find_missing_test_delay: None,
             rechecked_library: None,
+            seen_version: None,
+            lens_download_checked: false,
+            lens_refreshed: None,
+            lens_lookup_ids: Vec::new(),
             status: String::new(),
             dialog: None,
             print: Default::default(),
+            map: MapUi::default(),
         }
     }
 }
 
+/// The panels Hide All Panels (Shift+Tab) hid, to bring back exactly those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HiddenPanels {
+    pub left_panel: bool,
+    pub right: RightPanel,
+    pub presets: bool,
+    pub filmstrip: bool,
+}
+
 impl UiState {
+    /// The side panels, the Presets column and the filmstrip are all hidden.
+    pub fn no_panel_shown(&self) -> bool {
+        !self.left_panel && self.right == RightPanel::None && !self.presets && !self.filmstrip
+    }
+
+    /// Hide All Panels is in effect: its snapshot is kept and nothing has been shown since. (Showing
+    /// a panel by hand drops it out of this state, so the next Shift+Tab hides again instead of
+    /// bringing back panels the user had put away.)
+    pub fn all_panels_hidden(&self) -> bool {
+        self.hidden_panels.is_some() && self.no_panel_shown()
+    }
+
+    /// Drop Hide All Panels' snapshot once a panel is shown, so closing that panel again and
+    /// pressing Shift+Tab shows the usual panels instead of the old arrangement. Run after each
+    /// UI command and once a frame (for panels shown by a click).
+    pub fn forget_hidden_panels_once_shown(&mut self) {
+        if self.hidden_panels.is_some() && !self.no_panel_shown() {
+            self.hidden_panels = None;
+        }
+    }
+
+    /// Keep the second window's pane order across `ui.set` even when the right photo is active.
+    pub(crate) fn keep_second_compare(&mut self, current: &Self) {
+        if self.second_window && self.second_view == SecondView::Compare {
+            self.second_compare = current.second_compare;
+        }
+    }
+
+    /// Whether photos, an album, a sidebar section or a keyword are being dragged.
+    pub fn drag_active(&self) -> bool {
+        self.dragging_photos.is_some() || self.dragging_album.is_some() || self.dragging_section.is_some() || self.dragging_keyword.is_some()
+    }
+
     /// Which colour grading wheels (shadows, midtones, highlights) are hidden for viewing `photo`.
     pub fn grading_hidden_for(&self, photo: lightcraft_catalog::PhotoId) -> [bool; 3] {
         match self.grading_hidden {
@@ -1652,6 +1288,18 @@ impl UiState {
             self.folded_sections.retain(|s| s != id);
         } else {
             self.folded_sections.push(id.to_string());
+        }
+    }
+
+    /// Whether a group of the Masking panel's sliders is open.
+    pub fn mask_group_open(&self, id: &str) -> bool {
+        self.mask_open_groups.iter().any(|s| s == id)
+    }
+    pub fn toggle_mask_group(&mut self, id: &str) {
+        if self.mask_group_open(id) {
+            self.mask_open_groups.retain(|s| s != id);
+        } else {
+            self.mask_open_groups.push(id.to_string());
         }
     }
 
@@ -1694,15 +1342,71 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+    /// Carry over from `now`, the state a `ui.set` replaces, the saved or built-in ratio picked by name in the aspect
+    /// menu (runtime only): two ratios of one shape are told apart only by it. The one picked with the remembered
+    /// ratio goes with that ratio, so it stays only while the call leaves the remembered ratio as it is.
+    pub(crate) fn keep_picked_aspect(&mut self, now: &Self) {
+        self.crop_aspect_picked = now.crop_aspect_picked.clone();
+        if self.crop_default_aspect == now.crop_default_aspect {
+            self.crop_aspect_picked_last = now.crop_aspect_picked_last.clone();
+        }
+    }
+
+    /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
+    /// names is the only one on and in front, `null` turns every scope off. Giving it with `scopes` is an error.
+    pub(crate) fn fold_legacy_scope_key(&mut self, p: &serde_json::Value) -> Result<(), String> {
+        let legacy = self.legacy_scope.take();
+        if p.get("scope").is_none() {
+            return Ok(());
+        }
+        if p.get("scopes").is_some() {
+            return Err("ui.set: give `scopes` or the older `scope`, not both".to_string());
+        }
+        self.scopes = ScopeStack::default();
+        if let Some(scope) = legacy {
+            self.scopes.show(scope);
+        }
+        Ok(())
+    }
+
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
+        if !self.lab_channels.contains(&true) {
+            self.lab_channels = [true; 3];
+        }
         self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
+        self.film_height = film_height(self.film_height, f32::INFINITY);
+        self.import_thumb_size = crate::import::thumb_size(self.import_thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
         self.brush_size = self.brush_size.clamp(0.002, 0.5);
+        // (a settings file from before Density has none: the default fills it in)
+        self.brush_density = if self.brush_density.is_finite() { self.brush_density.clamp(1.0, 100.0) } else { 100.0 };
+        // (a hand-edited settings file may name a group the Masking panel doesn't have, or one twice)
+        let mut groups: Vec<String> = Vec::new();
+        for id in std::mem::take(&mut self.mask_open_groups) {
+            if crate::panels::masking::is_mask_group(&id) && !groups.contains(&id) {
+                groups.push(id);
+            }
+        }
+        self.mask_open_groups = groups;
         self.sidebar.adopt_collapsed(&std::mem::take(&mut self.collapsed_sidebar));
+        self.sidebar.adopt_order_version(self.sidebar_order_version);
+        self.sidebar_order_version = self.sidebar_order_version.max(crate::sidebar::ORDER_VERSION);
         self.dialog = None;
         self.fullscreen = false;
+        self.show_clipping = false;
+        self.composition_grid = false;
+        // (a hand-edited settings file may name a space the scopes don't offer)
+        if !SCOPE_SPACES.contains(&self.scope_space) {
+            self.scope_space = lightcraft_engine::pipeline::OutputSpace::Srgb;
+        }
+        // (a settings file from before several scopes could be on: its one scope is on, and in front)
+        if let Some(legacy) = self.legacy_scope.take()
+            && self.scopes.is_empty()
+        {
+            self.scopes.show(legacy);
+        }
         if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {
             self.settings.preview_limit = AppSettings::default().preview_limit;
         }
@@ -1713,13 +1417,30 @@ impl UiState {
         }
         self
     }
+
+    /// Record that the startup dialog for the running version has been presented.
+    ///
+    /// Record-on-show semantics: `seen_version` is set when the dialog is laid out in a UI pass
+    /// (`dialogs::show`), not when the logic tick picks it — a host that quits before a visible
+    /// frame does not burn the tour — and a crash while the dialog is up does not re-trigger it
+    /// on every subsequent launch.
+    pub fn record_startup_dialog_seen(&mut self) {
+        self.seen_version = Some(env!("CARGO_PKG_VERSION").to_string());
+    }
 }
 
-/// A setting read leniently: a value that isn't one of its own (a hand-edited file, a newer
-/// build's choice) is the default, and the rest of the settings file is still read.
-fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
+/// The filmstrip height read leniently: anything but a number is [`FILM_HEIGHT_MIN`] (the range is
+/// [`UiState::sanitized`]'s).
+fn lenient_film_height<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
-    Ok(serde_json::from_value(value).unwrap_or_default())
+    Ok(value.as_f64().map_or(FILM_HEIGHT_MIN, |v| v as f32))
+}
+
+/// A generation number read leniently: what isn't a whole number that fits reads as 0, the
+/// generation of settings from before the number was written.
+fn lenient_generation<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_u64().and_then(|n| u32::try_from(n).ok()).unwrap_or(0))
 }
 
 /// A list of ids read leniently: what isn't a list is none, and what isn't text in it is left out.
@@ -1728,58 +1449,174 @@ fn lenient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D:
     Ok(value.as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect())
 }
 
-fn deserialize_favorite_themes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    let values = Vec::<String>::deserialize(d)?;
-    let mut seen = std::collections::BTreeSet::new();
-    for id in &values {
-        if !crate::theme::ThemeKind::ALL.iter().any(|k| k.id() == id) || !seen.insert(id) {
-            return Err(serde::de::Error::custom("unknown or duplicate favorite theme"));
-        }
+/// The engine interaction a UI gesture began, so the gesture cancels only that one. An automation client can
+/// begin its own interaction in the middle of a drag (`develop.beginInteraction` ends the drag's); cancelling by
+/// the control's id alone would then restore the client's settings instead of the drag's, and close its edit.
+#[derive(Clone, Debug)]
+pub struct InteractionOwner {
+    photo: lightcraft_catalog::PhotoId,
+    label: String,
+    /// The settings the interaction began from. The interaction never replaces them, and holding a clone keeps
+    /// their address from being reused, so two interactions are told apart by where they hold them.
+    original: std::sync::Arc<lightcraft_develop::DevelopSettings>,
+}
+
+impl InteractionOwner {
+    /// The owner of `interaction`, for the gesture that began it.
+    pub fn of(interaction: &lightcraft_engine::Interaction) -> Self {
+        Self { photo: interaction.photo, label: interaction.label.clone(), original: interaction.original.clone() }
     }
-    Ok(values)
+
+    /// Whether `interaction` is the one this owner began.
+    pub fn owns(&self, interaction: &lightcraft_engine::Interaction) -> bool {
+        interaction.photo == self.photo && interaction.label == self.label && std::sync::Arc::ptr_eq(&interaction.original, &self.original)
+    }
+
+    /// Whether the session's live interaction is this one. `false` once another client replaced it, so the
+    /// gesture that began it has nothing left to cancel.
+    pub fn is_live(&self, session: &lightcraft_engine::Session) -> bool {
+        session.interaction.as_ref().is_some_and(|interaction| self.owns(interaction))
+    }
+}
+
+/// The navigation/document/modal/panel state a gesture was admitted under. The same automation
+/// id can mean a different control after any of these changes; the request is canceled rather
+/// than retargeted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GestureFrame {
+    pub(crate) view: crate::state::ViewMode,
+    pub(crate) active: Option<lightcraft_catalog::PhotoId>,
+    pub(crate) library: u64,
+    pub(crate) dialog: Option<std::mem::Discriminant<crate::state::Dialog>>,
+    pub(crate) left_panel: bool,
+    pub(crate) right: crate::state::RightPanel,
+    pub(crate) presets: bool,
+    pub(crate) filmstrip: bool,
+}
+
+/// A pointer press delivered to the UI, kept so a canceled gesture knows that a button is down.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InjectedPress {
+    pub(crate) button: egui::PointerButton,
+}
+
+/// A file `ui.dropFiles` delivers as dropped, as a real OS drop arrives in `raw.dropped_files`.
+#[derive(Debug)]
+pub(crate) struct InjectedDrop(pub(crate) std::path::PathBuf);
+
+impl egui::DroppedFile for InjectedDrop {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn bytes_async(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + '_>> {
+        Box::pin(async { Err("the web build has no files to read".to_string()) })
+    }
 }
 
 #[cfg(test)]
-mod loupe_info_tests {
-    use super::*;
+mod tests {
+    use std::time::Duration;
 
-    /// The lines chosen in View Options are saved with the app's settings; a settings file from
-    /// before they existed, or with a line this build doesn't know, gets the default lines and
-    /// keeps the rest of its settings.
+    use serde_json::json;
+
+    use super::UiState;
+
+    /// Issue #3888: a settings file saved with the clipping warnings on (as one from before #3638,
+    /// when J only drew a frame) opens with them off; the other saved view settings still load.
     #[test]
-    fn view_options_lines_are_saved_with_the_settings() {
-        let mut settings = AppSettings::default();
-        settings.loupe_info.info2 = [LoupeInfoField::Lens, LoupeInfoField::None, LoupeInfoField::FileName];
-        settings.loupe_info.briefly = InfoOverlay::Exposure;
-        let saved = serde_json::to_value(&settings).unwrap();
-        assert_eq!(saved["loupeInfo"]["info2"], serde_json::json!(["lens", "none", "fileName"]));
-        assert_eq!(saved["loupeInfo"]["briefly"], "exposure");
-        let read: AppSettings = serde_json::from_value(saved).unwrap();
-        assert_eq!(read.loupe_info, settings.loupe_info);
-
-        let old: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false})).unwrap();
-        assert_eq!(old.loupe_info, LoupeInfo::default());
-        // lines saved before Show Briefly When Photo Changes existed are kept, with it off
-        let lines: AppSettings = serde_json::from_value(serde_json::json!({"loupeInfo": {"info2": ["lens", "none", "fileName"]}})).unwrap();
-        assert_eq!(lines.loupe_info.info2, settings.loupe_info.info2);
-        assert_eq!(lines.loupe_info.briefly, InfoOverlay::Off);
-        let newer: AppSettings =
-            serde_json::from_value(serde_json::json!({"filmNames": false, "loupeInfo": {"info1": ["rating", "fileName", "none"]}})).unwrap();
-        assert_eq!(newer.loupe_info, LoupeInfo::default());
-        assert!(!newer.film_names, "the rest of the settings are still read");
+    fn clipping_warnings_are_not_restored_from_settings() {
+        // both values: one of them is the default, which would pass without reading the setting
+        for histogram in [true, false] {
+            let saved = json!({"showClipping": true, "histogram": histogram});
+            let ui = serde_json::from_value::<UiState>(saved).expect("deserialize").sanitized();
+            assert!(!ui.show_clipping, "a saved showClipping must not turn the warnings on");
+            assert_eq!(ui.histogram, histogram, "the other saved view settings still load");
+        }
     }
 
-    /// Show message when loading or rendering photos is on until it is turned off, and is saved
-    /// with the app's settings.
+    /// The control channel goes through the same serde as the settings file: `ui.inspect` shows
+    /// the clipping warnings, `ui.set` turns them on and off, and another `ui.set` keeps them.
     #[test]
-    fn the_loading_message_choice_is_saved_with_the_settings() {
-        assert!(AppSettings::default().loupe_messages);
-        let old: AppSettings = serde_json::from_value(serde_json::json!({"filmNames": false})).unwrap();
-        assert!(old.loupe_messages, "a settings file from before the choice existed keeps the message");
-        let settings = AppSettings { loupe_messages: false, ..AppSettings::default() };
-        let saved = serde_json::to_value(&settings).unwrap();
-        assert_eq!(saved["loupeMessages"], false);
-        let read: AppSettings = serde_json::from_value(saved).unwrap();
-        assert!(!read.loupe_messages);
+    fn control_channel_reads_and_sets_clipping_warnings() {
+        let app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let mut h = crate::headless::Headless::new(app, [480.0, 320.0], 1.0);
+        let t = Duration::from_secs(10);
+        let shown = |h: &mut crate::headless::Headless| h.request("ui.inspect", json!({}), t)["result"]["ui"]["showClipping"].clone();
+        assert_eq!(shown(&mut h), json!(false));
+        let r = h.request("ui.set", json!({"showClipping": true}), t);
+        assert_eq!(r["result"]["showClipping"], json!(true), "{r}");
+        assert!(h.app.ui.show_clipping);
+        assert_eq!(shown(&mut h), json!(true));
+        h.request("ui.set", json!({"histogram": true}), t);
+        assert!(h.app.ui.show_clipping, "a ui.set of another field keeps the warnings on");
+        h.request("ui.set", json!({"showClipping": false}), t);
+        assert!(!h.app.ui.show_clipping);
+    }
+}
+
+#[cfg(test)]
+mod scope_stack_tests {
+    use super::{Scope, ScopeStack};
+
+    #[test]
+    fn unlocking_the_crop_keeps_the_scope_area_until_the_frame_changes() {
+        use super::ScopeRegion;
+        use serde_json::json;
+
+        let mut session = lightcraft_engine::Session::with_demo();
+        let photo = session.active().unwrap();
+        session.execute("crop.aspect", &json!({"aspect": [1, 1]})).unwrap();
+        let settings = session.develop_of(photo).unwrap();
+        let region = ScopeRegion {
+            library: session.library_generation(),
+            photo: Some(photo),
+            area: lightcraft_engine::scope::ScopeArea::new([0.1, 0.2, 0.5, 0.9]),
+            frame: ScopeRegion::frame_key(&settings),
+            selecting: false,
+        };
+        session.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+        let unlocked = session.develop_of(photo).unwrap();
+        assert!(unlocked.crop.aspect.is_none());
+        assert_eq!(unlocked.crop.geometry, settings.crop.geometry);
+        assert!(region.for_session(&session).area.is_some());
+        session.execute("crop.aspect", &json!({"aspect": [3, 2]})).unwrap();
+        assert!(region.for_session(&session).area.is_none());
+    }
+
+    /// Hiding the front scope brings the next one in order forward, else the previous; hiding another leaves it.
+    #[test]
+    fn hiding_the_front_picks_the_next_then_the_previous() {
+        let mut s = ScopeStack::default();
+        s.show(Scope::Vectorscope);
+        s.show(Scope::Waveform);
+        assert_eq!(s.front(), Some(Scope::Waveform), "the one shown last is in front");
+        s.hide(Scope::Waveform);
+        assert_eq!((s.front(), s.on()), (Some(Scope::Vectorscope), &[Scope::Vectorscope][..]), "no next: the previous");
+        s.show(Scope::Waveform);
+        assert!(s.bring_to_front(Scope::Vectorscope));
+        s.hide(Scope::Waveform);
+        assert_eq!(s.front(), Some(Scope::Vectorscope), "hiding another leaves the front");
+        s.hide(Scope::Vectorscope);
+        assert!(s.is_empty() && s.front().is_none());
+        assert!(!s.bring_to_front(Scope::Waveform), "off: refused");
+        assert!(s.front().is_none());
+    }
+
+    /// A hand-edited file cannot break the invariants.
+    #[test]
+    fn a_hand_edited_stack_is_made_consistent() {
+        let s: ScopeStack = serde_json::from_str(r#"{"on":["waveform","waveform","vectorscope"],"front":"waveform"}"#).unwrap();
+        assert_eq!(s.on(), &[Scope::Waveform, Scope::Vectorscope]);
+        let s: ScopeStack = serde_json::from_str(r#"{"on":[],"front":"waveform"}"#).unwrap();
+        assert!(s.is_empty() && s.front().is_none(), "a front that is not on");
+        let s: ScopeStack = serde_json::from_str(r#"{"on":["vectorscope"]}"#).unwrap();
+        assert_eq!(s.front(), Some(Scope::Vectorscope), "some scope is in front when any is on");
     }
 }

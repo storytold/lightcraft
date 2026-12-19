@@ -10,7 +10,7 @@
 use lightcraft_develop::LocalAdjustments;
 use serde_json::{Map, Value, json};
 
-use super::mask_effects::{MaskEffect, upsert};
+use super::mask_effects::MaskEffect;
 use super::{bad, str_param};
 use crate::preset_import::{Lua, group_from_dir, parse_lua, read_zip};
 use crate::{Result, Session};
@@ -136,7 +136,15 @@ fn build(name: String, values: Map<String, Value>, extra: Map<String, Value>) ->
 
 /// The local slider fields of a Camera Raw local correction preset: its top-level `crs:Local*`
 /// properties, or (a preset typed `Local` without them) its first correction's.
+///
+/// The file's declared type wins: a file typed anything but `Local` (a develop preset, a profile
+/// written as XMP, `crs:PresetType="Look"`) is never a local preset, whatever `crs:Local*` fields
+/// it also carries. Only a file that declares no type is judged by its fields.
 fn xmp_local_fields(d: &lightcraft_meta::XmpData) -> Option<Map<String, Value>> {
+    let declared = d.properties.get("crs:PresetType").and_then(|v| v.first()).map(|t| t.trim()).filter(|t| !t.is_empty());
+    if declared.is_some_and(|t| !t.eq_ignore_ascii_case("local")) {
+        return None;
+    }
     let mut out = Map::new();
     for (k, v) in &d.properties {
         if let Some(name) = k.strip_prefix("crs:").filter(|n| n.starts_with("Local") && !n.contains('/'))
@@ -148,10 +156,8 @@ fn xmp_local_fields(d: &lightcraft_meta::XmpData) -> Option<Map<String, Value>> 
     if !out.is_empty() {
         return Some(out);
     }
-    let typed_local = d.properties.get("crs:PresetType").and_then(|v| v.first()).is_some_and(|t| t.trim().eq_ignore_ascii_case("local"));
-    if !typed_local {
-        return None;
-    }
+    // (a preset typed `Local` without them: its first correction's)
+    declared?;
     let correction = crate::crs_masks::CONTAINERS.iter().find_map(|c| d.values.get(*c).and_then(|l| l.items().first()))?;
     let lightcraft_meta::XmpValue::Struct(m) = correction else { return None };
     for (k, v) in m {
@@ -270,29 +276,39 @@ fn effect_group_from_dir(dir: &str) -> Option<String> {
     group_from_dir(&kept.join("/"))
 }
 
+/// Take local presets from a ZIP, leaving the other entries for the develop preset reader.
+pub(super) fn zip_effects(
+    file: &str,
+    dir_group: Option<String>,
+    out: &mut Vec<Found>,
+    failed: &mut Vec<(String, String)>,
+) -> impl FnMut(&str, &[u8]) -> bool {
+    let zip_group = effect_group_from_dir(&stem_of(file)).or(dir_group);
+    move |inner, data| {
+        let Some(parsed) = parse_bytes(inner, data) else { return false };
+        let label = format!("{file}/{inner}");
+        match parsed {
+            Ok(list) => {
+                let inner_dir = inner.rsplit_once('/').map(|(d, _)| d).unwrap_or_default();
+                let group = effect_group_from_dir(inner_dir).or_else(|| zip_group.clone());
+                push(out, list, &label, format!("{file}/{inner_dir}"), group, inner);
+            }
+            Err(e) => failed.push((label, e)),
+        }
+        true
+    }
+}
+
 /// Effects found in `bytes` of file `file` (a `.zip` is opened: the local presets inside).
 /// `dir_group`: the group the file's folder gives. Errors are `(file, message)`.
 pub fn found_in(file: &str, bytes: &[u8], dir_group: Option<String>, out: &mut Vec<Found>, failed: &mut Vec<(String, String)>) -> bool {
     let dir = std::path::Path::new(file).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
     if ext_of(file) == "zip" {
         let Ok(entries) = read_zip(bytes) else { return false };
-        let zip_group = effect_group_from_dir(&stem_of(file)).or(dir_group);
+        let mut take_effect = zip_effects(file, dir_group, out, failed);
         let mut any = false;
         for (inner, data) in entries {
-            let inner_dir = inner.rsplit_once('/').map(|(d, _)| d.to_string()).unwrap_or_default();
-            let group = effect_group_from_dir(&inner_dir).or_else(|| zip_group.clone());
-            let label = format!("{file}/{inner}");
-            match parse_bytes(&inner, &data) {
-                Some(Ok(list)) => {
-                    any = true;
-                    push(out, list, &label, format!("{file}/{inner_dir}"), group, &inner);
-                }
-                Some(Err(e)) => {
-                    any = true;
-                    failed.push((label, e));
-                }
-                None => {}
-            }
+            any |= take_effect(&inner, &data);
         }
         return any;
     }
@@ -397,8 +413,25 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, group: Option<&str>, dry: b
         return Ok((rows, div_rows));
     }
     s.mask_effects.retain(|e| !(e.is_empty() && dividers.iter().any(|(d, _)| d.effect.name.eq_ignore_ascii_case(&e.name))));
+    // as `upsert`, with the names indexed once: a file of many effects doesn't scan the list per effect
+    // (the first of two same-named effects, as `upsert` and readers find it)
+    let mut by_name: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, x) in s.mask_effects.iter().enumerate() {
+        by_name.entry(x.name.trim().to_ascii_lowercase()).or_insert(i);
+    }
     for f in effects {
-        upsert(s, f.effect);
+        let e = f.effect;
+        let key = e.name.trim().to_ascii_lowercase();
+        match by_name.get(&key).and_then(|&i| s.mask_effects.get_mut(i)) {
+            Some(x) => {
+                let favorite = x.favorite || e.favorite;
+                *x = MaskEffect { favorite, ..e };
+            }
+            None => {
+                by_name.insert(key, s.mask_effects.len());
+                s.mask_effects.push(e);
+            }
+        }
     }
     s.save_prefs()?;
     Ok((rows, div_rows))
@@ -436,11 +469,10 @@ fn effect_files(paths: &[String]) -> Vec<(String, Option<String>, bool)> {
 
 /// Read a file of at most [`MAX_FILE`] bytes.
 pub fn read_capped(path: &str) -> std::result::Result<Vec<u8>, String> {
-    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if len > MAX_FILE {
-        return Err(format!("too large for a preset file ({} MB)", len >> 20));
-    }
-    std::fs::read(path).map_err(|e| e.to_string())
+    lightcraft_catalog::safe_file::read_regular(path, MAX_FILE).map_err(|e| match e.kind() {
+        std::io::ErrorKind::InvalidData => format!("too large for a preset file (more than {} MB)", MAX_FILE >> 20),
+        _ => e.to_string(),
+    })
 }
 
 pub fn import_effects(s: &mut Session, p: &Value) -> Result<Value> {
@@ -489,12 +521,11 @@ pub fn export_effects(s: &mut Session, p: &Value) -> Result<Value> {
     if chosen.is_empty() {
         return Err(bad(C, "no effect presets to export"));
     }
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| crate::EngineError::Other(format!("{}: {e}", dir.display())))?;
-    }
+    let target = path.to_string_lossy();
+    s.check_write_target(&target).map_err(|e| bad(C, e))?;
     let text = serde_json::to_string_pretty(&json!({"format": FILE_FORMAT, "version": 2, "effects": chosen}))
         .map_err(|e| crate::EngineError::Other(e.to_string()))?;
-    std::fs::write(&path, text).map_err(|e| crate::EngineError::Other(format!("{}: {e}", path.display())))?;
+    crate::export::write_file_durable(&target, text.as_bytes()).map_err(crate::EngineError::Other)?;
     Ok(json!({"path": path.display().to_string(), "count": chosen.len()}))
 }
 

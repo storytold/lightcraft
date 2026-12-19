@@ -52,7 +52,14 @@ impl Target {
     }
     /// The target for a photo in the catalog.
     pub fn for_photo(p: &lightcraft_catalog::Photo) -> Target {
-        Target::for_file(p.kind, &p.format, p.preview_only.is_some(), &p.meta.camera)
+        // (the photo's own scale: a stored override of what its camera implies counts)
+        if !p.develops_raw() {
+            Target::Rendered
+        } else if p.relative_wb() {
+            Target::RawRelative
+        } else {
+            Target::RawAbsolute
+        }
     }
 }
 
@@ -104,6 +111,35 @@ const NON_ADJUSTMENT: &[&str] = &[
     "crs:LensProfileSetup",
     // a crop tool option (keep the crop inside the photo), not the crop itself
     "crs:CropConstrainToUnitSquare",
+    // how the file was written, which auto-defaults apply, and where the preview cache goes:
+    // none of it changes this photo's rendering
+    "crs:ClipboardAspectRatio",
+    "crs:ClipboardOrientation",
+    "crs:Converter",
+    "crs:DNGIgnoreSidecars",
+    "crs:JPEGHandling",
+    "crs:TIFFHandling",
+    "crs:DefaultAutoGray",
+    "crs:DefaultAutoTone",
+    "crs:DefaultsSpecificToISO",
+    "crs:DefaultsSpecificToSerial",
+    "crs:AutoWhiteVersion",
+    "crs:What",
+    "crs:NegativeCacheLargePreviewSize",
+    "crs:NegativeCacheMaximumSize",
+    "crs:NegativeCachePath",
+    // how Lightroom matched the profile it names; only `LensProfileEnable` carries over
+    "crs:LensProfileMatchKeyCameraModelName",
+    "crs:LensProfileMatchKeyExifMake",
+    "crs:LensProfileMatchKeyExifModel",
+    "crs:LensProfileMatchKeyIsRaw",
+    "crs:LensProfileMatchKeyLensID",
+    "crs:LensProfileMatchKeyLensInfo",
+    "crs:LensProfileMatchKeyLensName",
+    "crs:LensProfileMatchKeySensorFormatFactor",
+    // the crop's unit labels; its edges are normalized, so the units change nothing
+    "crs:CropUnit",
+    "crs:CropUnits",
 ];
 
 /// True if the packet carries any `crs:` adjustment (not just bookkeeping fields).
@@ -113,6 +149,16 @@ pub fn has_adjustments(props: &Props) -> bool {
         return false;
     }
     props.keys().any(|k| k.starts_with("crs:") && !NON_ADJUSTMENT.contains(&k.split('/').next().unwrap_or(k)))
+}
+
+/// An unmapped `crs:` field that cannot change how the photo renders: a digest of state
+/// LightCraft does not reuse rather than an adjustment (#3050). Lightroom writes several
+/// variants beside each other (`AutoToneDigestNoSat`, `InputDigestVersion`), so any field named
+/// around a digest counts: a checksum carries no rendering data. Warnings split these out, so
+/// skipped bookkeeping never reads like an adjustment that may make the photo differ. A dropped
+/// mask or spot changes the render whatever its component is called, so its label never counts.
+pub fn non_rendering(name: &str) -> bool {
+    !name.starts_with("Mask:") && !name.starts_with("Spot:") && name.contains("Digest")
 }
 
 thread_local! {
@@ -144,13 +190,22 @@ fn first<'a>(props: &'a Props, k: &str) -> Option<&'a str> {
 }
 
 fn num(props: &Props, k: &str) -> Option<f64> {
-    let s = first(props, k)?;
+    let value = parse_num(props.get(k)?.first()?)?;
+    note(k);
+    Some(value)
+}
+
+/// A CRS number, excluding Lightroom's deferred/unset sentinel before any mapping or clamping.
+pub(crate) fn parse_num(s: &str) -> Option<f64> {
+    let s = s.trim();
     let s = s.strip_prefix('+').unwrap_or(s);
-    if let Some((n, d)) = s.split_once('/') {
+    let value = if let Some((n, d)) = s.split_once('/') {
         let (n, d) = (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?);
-        return (d != 0.0).then_some(n / d).filter(|v| v.is_finite());
-    }
-    s.parse::<f64>().ok().filter(|v| v.is_finite())
+        (d != 0.0).then_some(n / d)?
+    } else {
+        s.parse::<f64>().ok()?
+    };
+    (value.is_finite() && value != -999999.0).then_some(value)
 }
 
 fn boolean(props: &Props, k: &str) -> Option<bool> {
@@ -171,26 +226,32 @@ fn put(out: &mut Value, path: &str, v: Value) {
     }
 }
 
-/// Relative temperature (−100..100, used for rendered files) → Kelvin, matching the UI's scale
-/// (a mired shift around 6500 K).
+/// Relative temperature (used for rendered files) → Kelvin. Lightroom's incremental unit is
+/// 100 K per step around 6500 K, not a mired shift, so -15 lands on 5000 K.
 pub fn rel_to_kelvin(r: f64) -> f64 {
+    (6500.0 + r.clamp(-100.0, 100.0) * 100.0).max(2000.0)
+}
+
+/// The relative scale's mired shift (our UI scale) → Kelvin, for carrying a mired difference
+/// measured between two whites onto 6500 K.
+pub(crate) fn mired_to_kelvin(r: f64) -> f64 {
     1e6 / (1e6 / 6500.0 - r.clamp(-100.0, 100.0) * 0.8)
 }
 
 /// Parse a point curve stored as an `rdf:Seq` of `"x, y"` strings in 0..255.
 fn curve(props: &Props, k: &str) -> Option<Value> {
-    note(k);
     let items = props.get(k)?;
     let mut pts = Vec::new();
     for it in items {
         let (x, y) = it.split_once(',')?;
         // (`parse` reads "NaN" and "inf" too: a curve with such a point is not a curve)
-        let (x, y) = (x.trim().parse::<f64>().ok().filter(|v| v.is_finite())?, y.trim().parse::<f64>().ok().filter(|v| v.is_finite())?);
+        let (x, y) = (parse_num(x)?, parse_num(y)?);
         pts.push(json!({"x": (x / 255.0).clamp(0.0, 1.0), "y": (y / 255.0).clamp(0.0, 1.0)}));
     }
     if pts.len() < 2 {
         return None;
     }
+    note(k);
     // A straight 0,0 → 255,255 line is the identity: store it as "no curve".
     let identity = pts.len() == 2 && items.iter().all(|it| it.split(',').map(|v| v.trim()).collect::<Vec<_>>().windows(2).all(|w| w[0] == w[1]));
     Some(if identity { json!([]) } else { Value::Array(pts) })
@@ -207,27 +268,37 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
             put(o, path, json!(v));
         }
     };
+    // Lightroom renders with the Light sliders of the photo's process version and ignores the other
+    // set, which newer versions store too (the `…2012` ones at 0 on an older-process photo, the
+    // older ones a photo had before it moved to 2012). An explicit process version decides (2012
+    // is 6.6 and later); a packet without one, such as a preset, is older when it has no `…2012`
+    // fields.
+    let pv2012 = props.keys().any(|k| k.ends_with("2012"));
+    let older = num(props, "crs:ProcessVersion").map_or(!pv2012, |v| v < 6.6);
+    // the set Lightroom ignores is still read, so it isn't reported as unmapped
+    let current = |o: &mut Value, crs: &str, path: &str| {
+        if let Some(v) = num(props, &format!("crs:{crs}"))
+            && !older
+        {
+            put(o, path, json!(v));
+        }
+    };
     // ---- Light (process version 2012+ names)
-    n(o, "Exposure2012", "light.exposure");
-    n(o, "Contrast2012", "light.contrast");
-    n(o, "Highlights2012", "light.highlights");
-    n(o, "Shadows2012", "light.shadows");
-    n(o, "Whites2012", "light.whites");
-    n(o, "Blacks2012", "light.blacks");
+    current(o, "Exposure2012", "light.exposure");
+    current(o, "Contrast2012", "light.contrast");
+    current(o, "Highlights2012", "light.highlights");
+    current(o, "Shadows2012", "light.shadows");
+    current(o, "Whites2012", "light.whites");
+    current(o, "Blacks2012", "light.blacks");
     // Lightroom's Light panel "HDR" button
     if let Some(on) = boolean(props, "crs:HDREditMode") {
         put(o, "hdr.enabled", json!(on));
     }
     // older process versions (most `.lrtemplate` presets): approximate the 2012 sliders from the
     // earlier ones, relative to their defaults (contrast 25, blacks 5, brightness 50)
-    let has = |o: &Value, path: &str| path.split('.').try_fold(o, |v, k| v.get(k)).is_some();
-    // presets written by newer versions keep the old fields at their defaults: ignore them there
-    let pv2012 = props.keys().any(|k| k.ends_with("2012"));
     let old = |o: &mut Value, crs: &str, path: &str, f: &dyn Fn(f64) -> f64| {
-        let v = num(props, &format!("crs:{crs}"));
-        if !pv2012
-            && !has(o, path)
-            && let Some(v) = v
+        if let Some(v) = num(props, &format!("crs:{crs}"))
+            && older
         {
             put(o, path, json!(f(v).clamp(-100.0, 100.0)));
         }
@@ -240,7 +311,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     old(o, "Brightness", "light.whites", &|v| (v - 50.0) * 0.6);
     // ---- Presence
     n(o, "Texture", "effects.texture");
-    n(o, "Clarity2012", "effects.clarity");
+    current(o, "Clarity2012", "effects.clarity");
     old(o, "Clarity", "effects.clarity", &|v| v);
     n(o, "Dehaze", "effects.dehaze");
     n(o, "Vibrance", "color.vibrance");
@@ -273,7 +344,7 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         }
         let r = (1e6 / as_shot - 1e6 / t) / 0.8;
         let tint = tint.map(|v| v - num(props, "crs:AsShotTint").unwrap_or(0.0));
-        Some((rel_to_kelvin(r), tint))
+        Some((mired_to_kelvin(r), tint))
     };
     let wb = match target {
         Target::RawAbsolute => abs,
@@ -326,9 +397,16 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "ParametricMidtoneSplit", "curve.split_mid");
     n(o, "ParametricHighlightSplit", "curve.split_highlights");
     n(o, "CurveRefineSaturation", "curve.refine_saturation");
+    // Under the older process versions an untouched raw's curve is the one named "Medium
+    // Contrast", as Contrast 25, Blacks 5 and Brightness 50 are its sliders' defaults (read
+    // relative to them above): it is no edit, and our rendering has its own base contrast, so it
+    // is not applied. A changed curve is named otherwise ("Custom", "Strong Contrast"). A rendered
+    // file's default was "Linear", so there, as in a preset, "Medium Contrast" is a choice.
+    let raw = matches!(target, Target::RawAbsolute | Target::RawRelative);
+    let old_default_curve = raw && first(props, "crs:ToneCurveName").is_some_and(|n| n.eq_ignore_ascii_case("Medium Contrast"));
     if let Some(c) = curve(props, "crs:ToneCurve").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())) {
         // the older single curve, used when no 2012 curve is present
-        if !props.contains_key("crs:ToneCurvePV2012") {
+        if !props.contains_key("crs:ToneCurvePV2012") && !old_default_curve {
             put(o, "curve.master", c);
         }
     }
@@ -366,7 +444,13 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
     n(o, "SplitToningBalance", "grading.balance");
 
     // ---- Detail
-    n(o, "Sharpness", "detail.sharpen_amount");
+    // An older process version's raw sharpening default (25) is an untouched photo's, like its
+    // tone sliders' defaults above: the photo keeps our own raw default. (Rendered files defaulted
+    // to 0 there, and 25 under the 2012 process is a choice: both are read as written.)
+    // The process version decides as for the Light sliders above.
+    if !(raw && older && num(props, "crs:Sharpness") == Some(25.0)) {
+        n(o, "Sharpness", "detail.sharpen_amount");
+    }
     n(o, "SharpenRadius", "detail.sharpen_radius");
     n(o, "SharpenDetail", "detail.sharpen_detail");
     n(o, "SharpenEdgeMasking", "detail.sharpen_masking");
@@ -444,23 +528,48 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
         put(o, "geometry.upright", json!(mode));
     }
 
-    // ---- Crop (normalized edges of the unrotated image + straighten angle)
-    match boolean(props, "crs:HasCrop") {
-        Some(true) => {
-            let e = |k: &str, d: f64| num(props, &format!("crs:Crop{k}")).unwrap_or(d).clamp(0.0, 1.0);
-            let (l, t, r, b) = (e("Left", 0.0), e("Top", 0.0), e("Right", 1.0), e("Bottom", 1.0));
+    crop(props, o);
+    out
+}
+
+/// The crop fields of `to_partial`: normalized edges of the unrotated image plus the straighten angle.
+fn crop(props: &Props, o: &mut Value) {
+    // Catalogs and some sidecars omit HasCrop: a valid crop edge or angle still supplies a crop, and a
+    // missing edge is the frame's own edge (the rule catalog import has always used).
+    // The full-frame rectangle with angle zero is already our identity (no crop).
+    const CROP: [&str; 5] = ["crs:CropLeft", "crs:CropTop", "crs:CropRight", "crs:CropBottom", "crs:CropAngle"];
+    // Validate before marking fields read or applying defaults. A supplied invalid value (including
+    // Lightroom's deferred sentinel) must not replace an existing crop, even with HasCrop=True.
+    let crop = CROP.map(|k| props.get(k).and_then(|v| v.first()).and_then(|s| parse_num(s)));
+    let valid_crop = CROP.iter().zip(crop).all(|(k, v)| !props.contains_key(*k) || v.is_some());
+    let stated = boolean(props, "crs:HasCrop");
+    match stated.or_else(|| crop.iter().any(Option::is_some).then_some(true)) {
+        Some(true) if valid_crop => {
+            let [l, t, r, b, angle] = crop;
+            let (l, t, r, b) = (
+                l.unwrap_or(0.0).clamp(0.0, 1.0),
+                t.unwrap_or(0.0).clamp(0.0, 1.0),
+                r.unwrap_or(1.0).clamp(0.0, 1.0),
+                b.unwrap_or(1.0).clamp(0.0, 1.0),
+            );
+            // other tools write the cropped result's output dimensions beside the crop; the
+            // edges carry the rect, so these are consumed with it and their values ignored
+            note("crs:CropHeight");
+            note("crs:CropWidth");
             if r > l && b > t {
-                put(
-                    o,
-                    "crop.geometry",
-                    json!({"rect": {"x0": l, "y0": t, "x1": r, "y1": b}, "angle": num(props, "crs:CropAngle").unwrap_or(0.0).clamp(-45.0, 45.0)}),
-                );
+                for k in CROP {
+                    note(k);
+                }
+                let angle = angle.unwrap_or(0.0).clamp(-45.0, 45.0);
+                // without HasCrop, the full frame at angle zero states no crop: merged into a photo, it keeps that photo's crop
+                if stated.is_some() || (l, t, r, b, angle) != (0.0, 0.0, 1.0, 1.0, 0.0) {
+                    put(o, "crop.geometry", json!({"rect": {"x0": l, "y0": t, "x1": r, "y1": b}, "angle": angle}));
+                }
             }
         }
         Some(false) => put(o, "crop.geometry", json!({"rect": {"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0}, "angle": 0.0})),
-        None => {}
+        _ => {}
     }
-    out
 }
 
 /// [`to_partial`], plus the adjustments in the packet it could not carry over (field names
@@ -502,9 +611,14 @@ pub fn to_partial_report(props: &Props, values: Option<&crate::crs_masks::Values
             || k.starts_with("ToneCurveName")
             || k == "AutoTone"
             || k == "AutoGrayscaleMix"
+            // the auto adjustments' result already lives in the tonal fields beside them
+            || matches!(k, "AutoBrightness" | "AutoContrast" | "AutoExposure" | "AutoShadows")
             || (k == "PointColors" && value_is(k, &empty_points))
-            // the lens profile's strength, written at its default (100 %) next to every profile
-            || (matches!(k, "LensProfileDistortionScale" | "LensProfileVignettingScale") && value_is(k, &|v| v.iter().all(|s| s.trim() == "100")))
+            // the lens profile's strengths, written at their default (100 %) next to every
+            // profile; Lightroom writes no CA scale at all in a real sidecar set, so its
+            // default comes from the same strength family
+            || (matches!(k, "LensProfileDistortionScale" | "LensProfileVignettingScale" | "LensProfileChromaticAberrationScale")
+                && value_is(k, &|v| v.iter().all(|s| s.trim() == "100")))
     };
     let mut unmapped: Vec<String> = props
         .keys()
@@ -551,361 +665,8 @@ pub fn preset_from_xmp(xmp: &str, fallback_name: &str) -> Option<Preset> {
     Some(Preset { id, name, group, settings, favorite: false, builtin: false })
 }
 
+/// Adobe's `crs:` namespace and our import decision for every field of it.
+pub mod registry;
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use lightcraft_develop::{DevelopSettings, Upright, VignetteStyle, WbMode, apply_partial};
-
-    /// A hand-written sidecar in attribute form (as many tools write it).
-    const SIDECAR: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
- <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-  <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-    crs:Version="99.0" crs:ProcessVersion="11.0" crs:WhiteBalance="Custom" crs:Temperature="5150" crs:Tint="+12"
-    crs:Exposure2012="+0.65" crs:Contrast2012="-14" crs:Highlights2012="-58" crs:Shadows2012="+41"
-    crs:Whites2012="+9" crs:Blacks2012="-17" crs:Texture="+6" crs:Clarity2012="+11" crs:Dehaze="+4"
-    crs:Vibrance="+19" crs:Saturation="-3" crs:HueAdjustmentOrange="-7" crs:SaturationAdjustmentBlue="-22"
-    crs:LuminanceAdjustmentAqua="+13" crs:ParametricShadows="+5" crs:ParametricHighlights="-8"
-    crs:ParametricMidtoneSplit="55" crs:CurveRefineSaturation="40" crs:SplitToningShadowHue="210" crs:SplitToningShadowSaturation="14"
-    crs:SplitToningHighlightHue="40" crs:SplitToningHighlightSaturation="9" crs:SplitToningBalance="+20"
-    crs:ColorGradeMidtoneHue="120" crs:ColorGradeMidtoneSat="6" crs:ColorGradeBlending="70"
-    crs:Sharpness="55" crs:SharpenRadius="+1.2" crs:SharpenDetail="30" crs:SharpenEdgeMasking="12"
-    crs:LuminanceSmoothing="18" crs:ColorNoiseReduction="25" crs:PostCropVignetteAmount="-21"
-    crs:PostCropVignetteStyle="2" crs:GrainAmount="15" crs:GrainSize="30" crs:GrainFrequency="60"
-    crs:PerspectiveUpright="2" crs:PerspectiveVertical="-10" crs:AutoLateralCA="1" crs:ConvertToGrayscale="False"
-    crs:ShadowTint="-7" crs:RedHue="+12" crs:RedSaturation="+20" crs:GreenHue="-5" crs:GreenSaturation="+3"
-    crs:BlueHue="-15" crs:BlueSaturation="+25"
-    crs:HasCrop="True" crs:CropTop="0.1" crs:CropLeft="0.05" crs:CropBottom="0.9" crs:CropRight="0.8" crs:CropAngle="1.5">
-   <crs:ToneCurvePV2012>
-    <rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>64, 52</rdf:li><rdf:li>192, 205</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq>
-   </crs:ToneCurvePV2012>
-   <crs:ToneCurvePV2012Red>
-    <rdf:Seq><rdf:li>0, 0</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq>
-   </crs:ToneCurvePV2012Red>
-  </rdf:Description>
- </rdf:RDF>
-</x:xmpmeta>"#;
-
-    fn props(x: &str) -> Props {
-        lightcraft_meta::parse_xmp(x).unwrap().properties
-    }
-
-    #[test]
-    fn maps_common_fields() {
-        let p = props(SIDECAR);
-        assert!(has_adjustments(&p));
-        let partial = to_partial(&p, Target::RawAbsolute);
-        let s = apply_partial(&DevelopSettings::for_raw(5000.0, 0.0), &partial, 1.0);
-        assert_eq!(s.wb.mode, WbMode::Custom);
-        assert_eq!((s.wb.temp, s.wb.tint), (5150.0, 12.0));
-        assert_eq!(s.light.exposure, 0.65);
-        assert_eq!((s.light.contrast, s.light.highlights, s.light.shadows, s.light.whites, s.light.blacks), (-14.0, -58.0, 41.0, 9.0, -17.0));
-        assert_eq!((s.effects.texture, s.effects.clarity, s.effects.dehaze), (6.0, 11.0, 4.0));
-        assert_eq!((s.color.vibrance, s.color.saturation), (19.0, -3.0));
-        assert_eq!(s.mixer.orange.hue, -7.0);
-        assert_eq!(s.mixer.blue.sat, -22.0);
-        assert_eq!(s.mixer.aqua.lum, 13.0);
-        assert_eq!((s.curve.shadows, s.curve.highlights, s.curve.split_mid), (5.0, -8.0, 55.0));
-        assert_eq!(s.curve.master.len(), 4);
-        assert_eq!(s.curve.refine_saturation, 40.0);
-        assert!((s.curve.master[1].x - 64.0 / 255.0).abs() < 1e-9 && (s.curve.master[1].y - 52.0 / 255.0).abs() < 1e-9);
-        assert!(s.curve.red.is_empty(), "identity channel curve maps to no curve");
-        assert_eq!((s.grading.shadows.hue, s.grading.shadows.sat), (210.0, 14.0));
-        assert_eq!((s.grading.highlights.hue, s.grading.highlights.sat), (40.0, 9.0));
-        assert_eq!((s.grading.midtones.hue, s.grading.midtones.sat), (120.0, 6.0));
-        assert_eq!((s.grading.balance, s.grading.blending), (20.0, 70.0));
-        assert_eq!((s.detail.sharpen_amount, s.detail.sharpen_radius, s.detail.sharpen_detail, s.detail.sharpen_masking), (55.0, 1.2, 30.0, 12.0));
-        assert_eq!((s.detail.nr_luminance, s.detail.nr_color), (18.0, 25.0));
-        assert_eq!(s.vignette.amount, -21.0);
-        assert_eq!(s.vignette.style, VignetteStyle::ColorPriority);
-        assert_eq!((s.grain.amount, s.grain.size, s.grain.roughness), (15.0, 30.0, 60.0));
-        assert_eq!(s.geometry.upright, Upright::Level);
-        assert_eq!(s.geometry.vertical, -10.0);
-        assert!(s.optics.remove_ca);
-        assert_eq!(s.treatment, lightcraft_develop::Treatment::Color);
-        let cal = s.calibration;
-        assert_eq!(
-            (cal.shadows_tint, cal.red_hue, cal.red_sat, cal.green_hue, cal.green_sat, cal.blue_hue, cal.blue_sat),
-            (-7.0, 12.0, 20.0, -5.0, 3.0, -15.0, 25.0)
-        );
-        let c = s.crop.geometry;
-        assert_eq!((c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1, c.angle), (0.05, 0.1, 0.8, 0.9, 1.5));
-    }
-
-    /// A sidecar curve with a `NaN` or `inf` point (Rust's `parse` reads both) is not a curve:
-    /// it is left out, rather than stored with a point the curve editor can't place.
-    #[test]
-    fn curves_with_non_finite_points_are_left_out() {
-        for bad in ["NaN, 0", "64, inf", "-inf, 3"] {
-            let x = SIDECAR.replace("<rdf:li>64, 52</rdf:li>", &format!("<rdf:li>{bad}</rdf:li>"));
-            let partial = to_partial(&props(&x), Target::RawAbsolute);
-            let s = apply_partial(&DevelopSettings::for_raw(5000.0, 0.0), &partial, 1.0);
-            assert!(s.curve.master.is_empty(), "{bad}: {:?}", s.curve.master);
-            assert!(s.curve.master.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
-        }
-    }
-
-    #[test]
-    fn only_present_fields_are_in_the_partial() {
-        let x = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
-            xmlns:c="http://ns.adobe.com/camera-raw-settings/1.0/" c:Vibrance="+30" c:GrainAmount="10"/></rdf:RDF>"#;
-        let partial = to_partial(&props(x), Target::Any);
-        assert_eq!(partial, json!({"color": {"vibrance": 30.0}, "grain": {"amount": 10.0}}));
-    }
-
-    #[test]
-    fn hdr_edit_mode_turns_hdr_editing_on_or_off() {
-        let x = |v: &str| {
-            format!(
-                r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
-                xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:HDREditMode="{v}" crs:Exposure2012="+1.5"/></rdf:RDF>"#
-            )
-        };
-        let on = apply_partial(&DevelopSettings::default(), &to_partial(&props(&x("1")), Target::RawAbsolute), 1.0);
-        assert!(on.hdr.enabled);
-        assert_eq!(on.light.exposure, 1.5);
-        assert_eq!(on.hdr.max_ev, lightcraft_develop::Hdr::DEFAULT_MAX_EV, "the rest of the HDR settings keep their defaults");
-        let true_form = apply_partial(&DevelopSettings::default(), &to_partial(&props(&x("True")), Target::RawAbsolute), 1.0);
-        assert!(true_form.hdr.enabled);
-        let mut hdr = DevelopSettings::default();
-        hdr.hdr.enabled = true;
-        assert!(!apply_partial(&hdr, &to_partial(&props(&x("0")), Target::RawAbsolute), 1.0).hdr.enabled, "0 turns it off");
-        // without the field nothing about HDR changes
-        let plain = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description
-            xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.5"/></rdf:RDF>"#;
-        assert!(to_partial(&props(plain), Target::RawAbsolute).get("hdr").is_none());
-    }
-
-    #[test]
-    fn element_form_bw_and_incremental_wb() {
-        let x = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/">
-            <crs:ConvertToGrayscale>True</crs:ConvertToGrayscale>
-            <crs:GrayMixerBlue>-35</crs:GrayMixerBlue>
-            <crs:IncrementalTemperature>25</crs:IncrementalTemperature>
-            <crs:IncrementalTint>-6</crs:IncrementalTint>
-            <crs:Temperature>4800</crs:Temperature>
-          </rdf:Description></rdf:RDF></x:xmpmeta>"#;
-        let p = props(x);
-        let rendered = apply_partial(&DevelopSettings::default(), &to_partial(&p, Target::Rendered), 1.0);
-        assert_eq!(rendered.treatment, lightcraft_develop::Treatment::Bw);
-        assert_eq!(rendered.bw_mix.blue, -35.0);
-        assert!((rendered.wb.temp - rel_to_kelvin(25.0)).abs() < 1e-6 && rendered.wb.temp > 6500.0);
-        assert_eq!(rendered.wb.tint, -6.0);
-        let raw = apply_partial(&DevelopSettings::default(), &to_partial(&p, Target::RawAbsolute), 1.0);
-        assert_eq!(raw.wb.temp, 4800.0);
-    }
-
-    #[test]
-    fn named_wb_and_already_applied() {
-        let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-             crs:WhiteBalance="Daylight" crs:Temperature="5500" crs:Tint="10" crs:AlreadyApplied="True"/>"#;
-        let p = props(x);
-        assert_eq!(to_partial(&p, Target::RawAbsolute), json!({"wb": {"mode": "daylight"}}));
-        assert!(!has_adjustments(&p));
-        let bookkeeping = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
-             xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Version="1" crs:HasSettings="True"/>"#;
-        assert!(!has_adjustments(&props(bookkeeping)));
-    }
-
-    #[test]
-    fn custom_kelvin_on_relative_wb_raws_shifts_from_the_as_shot_white() {
-        // Issue #510: a Sony ARW edited in Lightroom to Custom 3578 K / −5 next to an as-shot white
-        // of 3650 K / −2 (written for this test from the numbers in the issue).
-        let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-             crs:WhiteBalance="Custom" crs:Temperature="3578" crs:Tint="-5" crs:AsShotTemperature="3650" crs:AsShotTint="-2"/>"#;
-        let p = props(x);
-        let rel = to_partial(&p, Target::RawRelative);
-        // 3650 → 3578 K is +5.5 mired: the same shift from 6500 K lands near 6275 K on our scale
-        let t = rel["wb"]["temp"].as_f64().unwrap();
-        assert!((t - 6275.0).abs() < 5.0, "{t}");
-        assert_eq!(rel["wb"]["tint"], -3.0);
-        assert_eq!(rel["wb"]["mode"], "custom");
-        // a rendered file without `Incremental*` fields shifts the same way; a raw with a measured
-        // illuminant (and a preset) keeps the Kelvin value
-        assert_eq!(to_partial(&p, Target::Rendered)["wb"]["temp"], rel["wb"]["temp"]);
-        assert_eq!(to_partial(&p, Target::RawAbsolute)["wb"]["temp"], 3578.0);
-        assert_eq!(to_partial(&p, Target::Any)["wb"]["temp"], 3578.0);
-        // Kelvin read as Kelvin says so, so it stays Kelvin on a raw with that scale; a shift does not
-        assert_eq!(to_partial(&p, Target::RawAbsolute)["wb"]["scale"], "kelvin");
-        assert_eq!(to_partial(&p, Target::Any)["wb"]["scale"], "kelvin");
-        assert!(rel["wb"].get("scale").is_none() && to_partial(&p, Target::Rendered)["wb"].get("scale").is_none());
-        // the as-shot fields are a reference, not an adjustment: nothing to report
-        assert!(to_partial_report(&p, None, Target::RawRelative, 1.5).1.is_empty());
-        // no tint next to the as-shot tint: the custom tint is taken as the shift itself
-        let no_tint = props(&x.replace(r#" crs:AsShotTint="-2""#, ""));
-        assert_eq!(to_partial(&no_tint, Target::RawRelative)["wb"]["tint"], -5.0);
-    }
-
-    #[test]
-    fn custom_kelvin_without_an_as_shot_reference_stays_as_shot_and_is_reported() {
-        // The same edit from a Lightroom catalog, which keeps no as-shot white for Custom photos:
-        // 3578 K read on the relative scale would be a large blue shift (issue #510)
-        let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-             crs:WhiteBalance="Custom" crs:Temperature="3578" crs:Tint="-5" crs:Exposure2012="+0.3"/>"#;
-        let p = props(x);
-        let (partial, unmapped) = to_partial_report(&p, None, Target::RawRelative, 1.5);
-        assert_eq!(partial["wb"], json!({"mode": "asShot"}));
-        assert_eq!(partial["light"]["exposure"], 0.3);
-        assert_eq!(unmapped.len(), 1, "{unmapped:?}");
-        assert!(unmapped[0].starts_with("Temperature, Tint"), "{unmapped:?}");
-        // a raw with a measured illuminant and a rendered file read it as before, and report nothing
-        assert_eq!(to_partial(&p, Target::RawAbsolute)["wb"]["temp"], 3578.0);
-        assert_eq!(to_partial(&p, Target::Rendered)["wb"]["temp"], 3578.0);
-        assert!(to_partial_report(&p, None, Target::RawAbsolute, 1.5).1.is_empty());
-        // an unusable reference (zero) counts as none
-        let zero = props(&x.replace(r#" crs:Tint="-5""#, r#" crs:Tint="-5" crs:AsShotTemperature="0""#));
-        assert_eq!(to_partial(&zero, Target::RawRelative)["wb"], json!({"mode": "asShot"}));
-    }
-
-    #[test]
-    fn target_follows_the_file() {
-        use lightcraft_catalog::MediaKind;
-        assert_eq!(Target::for_file(MediaKind::Raw, "ARW", false, ""), Target::RawRelative);
-        assert_eq!(Target::for_file(MediaKind::Raw, "nef", false, "NIKON CORPORATION NIKON D7500"), Target::RawRelative);
-        // Lightroom's `fileFormat` name for proprietary raws
-        assert_eq!(Target::for_file(MediaKind::Raw, "RAW", false, "SONY ILCE-7M2"), Target::RawRelative);
-        assert_eq!(Target::for_file(MediaKind::Raw, "DNG", false, ""), Target::RawAbsolute);
-        // a raw shown from its embedded preview develops like a rendered file
-        assert_eq!(Target::for_file(MediaKind::Raw, "ARW", true, "SONY ILCE-7M3"), Target::Rendered);
-        assert_eq!(Target::for_file(MediaKind::Image, "JPG", false, "SONY ILCE-7M3"), Target::Rendered);
-        // a camera with measured matrices edits in Kelvin (issue #730), under any of its names
-        assert_eq!(Target::for_file(MediaKind::Raw, "ARW", false, "SONY ILCE-7M3"), Target::RawAbsolute);
-        assert_eq!(Target::for_file(MediaKind::Raw, "RAW", false, "ILCE-7M3"), Target::RawAbsolute);
-        assert_eq!(Target::for_file(MediaKind::Raw, "NEF", false, "NIKON CORPORATION NIKON D850"), Target::RawAbsolute);
-        assert_eq!(Target::for_file(MediaKind::Raw, "CR2", false, "Canon Canon EOS 5D Mark III"), Target::RawAbsolute);
-        let mut p =
-            lightcraft_catalog::Photo::new(lightcraft_catalog::PhotoId(1), lightcraft_catalog::Source::Demo { scene: 0 }, "a.arw", "ARW", 1, 1, "");
-        p.kind = MediaKind::Raw;
-        assert_eq!(Target::for_photo(&p), Target::RawRelative);
-        p.meta.camera = "SONY ILCE-7M3".into();
-        assert_eq!(Target::for_photo(&p), Target::RawAbsolute);
-    }
-
-    /// Lightroom writes `crs:Temperature` as Kelvin for a raw whose camera LightCraft has matrices for: the value
-    /// is read as written, marked Kelvin, and the as-shot reference is not needed (issue #730); the same packet on
-    /// a raw without matrices still takes the #510 shift.
-    #[test]
-    fn kelvin_is_direct_on_raws_whose_camera_has_matrices() {
-        use lightcraft_catalog::MediaKind;
-        let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-             crs:WhiteBalance="Custom" crs:Temperature="4650" crs:Tint="+3" crs:AsShotTemperature="5400" crs:AsShotTint="-1"/>"#;
-        let p = props(x);
-        let a7m3 = Target::for_file(MediaKind::Raw, "ARW", false, "SONY ILCE-7M3");
-        assert_eq!(to_partial(&p, a7m3)["wb"], json!({"mode": "custom", "temp": 4650.0, "tint": 3.0, "scale": "kelvin"}));
-        let a7m2 = Target::for_file(MediaKind::Raw, "ARW", false, "SONY ILCE-7M2");
-        let shifted = to_partial(&p, a7m2);
-        assert!(shifted["wb"]["temp"].as_f64().is_some_and(|t| t > 5000.0 && t < 6500.0), "{shifted}");
-        assert_eq!(shifted["wb"]["tint"], 4.0);
-        assert!(shifted["wb"].get("scale").is_none());
-        // without the reference the Kelvin camera still reads it, the other stays As Shot
-        let bare = props(&x.replace(r#" crs:AsShotTemperature="5400" crs:AsShotTint="-1""#, ""));
-        assert_eq!(to_partial(&bare, a7m3)["wb"]["temp"], 4650.0);
-        assert_eq!(to_partial(&bare, a7m2)["wb"], json!({"mode": "asShot"}));
-        // a named preset carries no numbers either way
-        let daylight = props(&x.replace(r#"crs:WhiteBalance="Custom""#, r#"crs:WhiteBalance="Daylight""#));
-        assert_eq!(to_partial(&daylight, a7m3)["wb"], json!({"mode": "daylight"}));
-    }
-
-    #[test]
-    fn xmp_preset_with_name_and_group() {
-        // Written for this test: a minimal preset-shaped packet with localized name/group.
-        let x = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-             crs:PresetType="Normal" crs:UUID="0123ABCD" crs:Contrast2012="+25" crs:SupportsAmount="True">
-            <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Punchy Test</rdf:li></rdf:Alt></crs:Name>
-            <crs:Group><rdf:Alt><rdf:li xml:lang="x-default">My Looks</rdf:li></rdf:Alt></crs:Group>
-          </rdf:Description></rdf:RDF></x:xmpmeta>"#;
-        let p = preset_from_xmp(x, "file").unwrap();
-        assert_eq!((p.name.as_str(), p.group.as_str(), p.id.as_str()), ("Punchy Test", "My Looks", "user.xmp.0123abcd"));
-        assert_eq!(p.settings, json!({"light": {"contrast": 25.0}}));
-        assert!(!p.builtin);
-        assert!(preset_from_xmp("<x/>", "f").is_none());
-    }
-
-    /// A preset packet (written for this test) with the bookkeeping fields Lightroom presets carry.
-    fn preset_packet(extra_attrs: &str, extra_elems: &str) -> String {
-        format!(
-            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-             crs:PresetType="Normal" crs:Cluster="" crs:UUID="0123ABCD" crs:SupportsAmount2="True" crs:SupportsAmount="True"
-             crs:RequiresRGBTables="False" crs:Contrast2012="+25" crs:LensProfileEnable="0" crs:OverrideLookVignette="False"
-             crs:CropConstrainToWarp="0" crs:AsShotTemperature="5500" crs:AsShotTint="10" {extra_attrs}>
-            <crs:SortName><rdf:Alt><rdf:li xml:lang="x-default"/></rdf:Alt></crs:SortName>
-            <crs:Description><rdf:Alt><rdf:li xml:lang="x-default"/></rdf:Alt></crs:Description>
-            {extra_elems}
-          </rdf:Description></rdf:RDF></x:xmpmeta>"#
-        )
-    }
-
-    #[test]
-    fn channel_curves_need_the_master_and_all_channel_curves() {
-        // Lightroom applies red / green / blue curves only when the master and all three are present
-        let seq = |name: &str, pts: &str| format!("<crs:{name}><rdf:Seq>{pts}</rdf:Seq></crs:{name}>");
-        let identity = "<rdf:li>0, 0</rdf:li><rdf:li>255, 255</rdf:li>";
-        let bent = "<rdf:li>0, 0</rdf:li><rdf:li>64, 40</rdf:li><rdf:li>255, 255</rdf:li>";
-        let packet = |curves: &[String]| {
-            format!(
-                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
-          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:ToneCurveName2012="Custom">{}
-          </rdf:Description></rdf:RDF></x:xmpmeta>"#,
-                curves.concat()
-            )
-        };
-        let partial = |curves: &[String]| to_partial(&props(&packet(curves)), Target::RawAbsolute);
-        let (master, red, green, blue) = (
-            seq("ToneCurvePV2012", identity),
-            seq("ToneCurvePV2012Red", identity),
-            seq("ToneCurvePV2012Green", bent),
-            seq("ToneCurvePV2012Blue", identity),
-        );
-        // a channel curve alone, or with the master but without its two siblings: ignored
-        let alone = partial(std::slice::from_ref(&green));
-        assert!(alone.pointer("/curve/green").is_none(), "{alone}");
-        let master_and_green = partial(&[master.clone(), green.clone()]);
-        assert!(master_and_green.pointer("/curve/green").is_none() && master_and_green.pointer("/curve/master").is_some(), "{master_and_green}");
-        // all four: read
-        let all = partial(&[master, red, green, blue]);
-        assert!(["/curve/master", "/curve/red", "/curve/green", "/curve/blue"].iter().all(|p| all.pointer(p).is_some()), "{all}");
-    }
-
-    fn unmapped(x: &str) -> Vec<String> {
-        to_partial_report(&props(x), None, Target::Any, 1.5).1
-    }
-
-    #[test]
-    fn preset_bookkeeping_is_not_reported_but_real_gaps_are() {
-        let empty_points = "<crs:PointColors><rdf:Seq><rdf:li>-1.000000, -1.000000, -1.000000, -1.000000</rdf:li></rdf:Seq></crs:PointColors>";
-        assert_eq!(unmapped(&preset_packet(r#"crs:HDREditMode="0""#, empty_points)), Vec::<String>::new());
-        // a used Point Color slot and an unknown adjustment still are (an HDR edit is carried over)
-        let used_points = "<crs:PointColors><rdf:Seq><rdf:li>0.5, 0.2, 0.1, 10, 0, 0, 0, 0</rdf:li></rdf:Seq></crs:PointColors>";
-        let got = unmapped(&preset_packet(r#"crs:HDREditMode="1" crs:FutureSlider="12""#, used_points));
-        assert_eq!(got, ["FutureSlider", "PointColors"]);
-    }
-
-    #[test]
-    fn lightroom_profile_bookkeeping_is_not_reported() {
-        // what Lightroom Classic writes next to every raw's edit: none of it changes the rendering
-        let bookkeeping = r#"crs:CompatibleVersion="268435456" crs:CameraProfileDigest="0A1B" crs:LensProfileDigest="2C3D"
-            crs:LensProfileName="Sony FE 24-70mm" crs:LensProfileFilename="x.lcp" crs:LensProfileIsEmbedded="False"
-            crs:LensProfileSetup="LensDefaults" crs:LensProfileDistortionScale="100" crs:LensProfileVignettingScale="100"
-            crs:CropConstrainToUnitSquare="1""#;
-        let look = r#"<crs:Look rdf:parseType="Resource"><crs:Name>Vivid</crs:Name></crs:Look>"#;
-        assert_eq!(unmapped(&preset_packet(bookkeeping, "")), Vec::<String>::new());
-        assert_eq!(unmapped(&preset_packet(bookkeeping, look)), ["Look"], "the Look is a real gap");
-        // a lens profile's strength away from 100 % is an adjustment we don't carry over
-        let scaled = preset_packet(r#"crs:LensProfileDistortionScale="60""#, "");
-        assert_eq!(unmapped(&scaled), ["LensProfileDistortionScale"]);
-    }
-
-    #[test]
-    fn disabled_lens_profile_switch_keeps_embedded_corrections() {
-        // Lightroom applies a file's built-in lens corrections regardless of its profile switch,
-        // and ours are only those: a preset's `LensProfileEnable=0` must not turn them off
-        let p = props(&preset_packet("", ""));
-        let mut d = DevelopSettings::default();
-        d.optics.lens_profile = true;
-        assert!(apply_partial(&d, &to_partial(&p, Target::Any), 1.0).optics.lens_profile);
-        let on = props(&preset_packet("", "").replace(r#"crs:LensProfileEnable="0""#, r#"crs:LensProfileEnable="1""#));
-        assert!(apply_partial(&DevelopSettings::default(), &to_partial(&on, Target::Any), 1.0).optics.lens_profile);
-    }
-}
+mod tests;

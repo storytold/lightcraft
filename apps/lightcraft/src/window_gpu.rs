@@ -6,16 +6,22 @@
 //!   eframe's glow) is *probed* before the window opens: a device is created with an error handler
 //!   that logs instead of panicking, and egui's pipeline is built inside error scopes. The first
 //!   that builds cleanly is handed to eframe as an existing device (so its error handler stays).
-//! - **Everywhere:** a marker file names the renderer being started and is removed once the
+//! - **Everywhere:** a marker file names the renderer being started and is emptied once the
 //!   window's renderer is up. Left behind — the start died or panicked — the next launch tries that
-//!   renderer last; [`relaunch_after_failure`] starts that next launch right away.
+//!   renderer last; [`relaunch_after_failure`] starts that next launch right away. The copy that
+//!   starts holds an OS lock on the marker, so a second copy starting at the same time sees a live
+//!   start, not a dead one, and leaves the marker alone; a crash or kill releases the lock. A copy
+//!   whose start hangs without dying still holds it: end it to clear the way.
 //! - The renderer that worked is remembered (`<config>/window-renderer`, Windows only) and tried
 //!   first next time. `LIGHTCRAFT_GPU_BACKEND=dx12|vulkan|gl|glow` (or `WGPU_BACKEND`) forces one.
 
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupExisting};
 use eframe::wgpu;
 use lightcraft_engine::gpu::backend::{self, Backends, WindowRenderer};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Seek, Write};
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Environment variable counting automatic relaunches after a failed start (bounds the chain).
 const RETRY_VAR: &str = "LIGHTCRAFT_WINDOW_RETRY";
@@ -34,11 +40,16 @@ pub struct Chosen {
 /// Files under the settings folder (`None` dir: write nothing — `--memory`, `LIGHTCRAFT_NO_PREFS`).
 pub struct Files {
     dir: Option<PathBuf>,
+    /// The marker this copy armed, with its lock held: the lock says "a start is in flight here".
+    held: Mutex<Option<File>>,
 }
 
 impl Files {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self { dir }
+        Self { dir, held: Mutex::new(None) }
+    }
+    fn held(&self) -> MutexGuard<'_, Option<File>> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }
     fn marker(&self) -> Option<PathBuf> {
         self.dir.as_ref().map(|d| d.join("window-init.marker"))
@@ -47,45 +58,131 @@ impl Files {
         self.dir.as_ref().map(|d| d.join("window-renderer"))
     }
     fn read(p: Option<PathBuf>) -> Option<WindowRenderer> {
-        std::fs::read_to_string(p?).ok().as_deref().and_then(WindowRenderer::parse)
+        let p = p?;
+        match std::fs::read_to_string(&p) {
+            Ok(text) => WindowRenderer::parse(&text),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("window: could not read {}: {e}", p.display());
+                }
+                None
+            }
+        }
     }
     fn write(p: Option<PathBuf>, r: WindowRenderer) {
         let Some(p) = p else { return };
-        if let Some(d) = p.parent() {
-            let _ = std::fs::create_dir_all(d);
+        if let Some(d) = p.parent()
+            && let Err(e) = std::fs::create_dir_all(d)
+        {
+            log::warn!("window: could not create {}: {e}", d.display());
         }
-        if let Err(e) = std::fs::write(&p, format!("{}\n", r.name())) {
+        // on disk before the driver is touched: a driver fault can take the machine down with it
+        let written = std::fs::File::create(&p).and_then(|mut f| {
+            std::io::Write::write_all(&mut f, format!("{}\n", r.name()).as_bytes())?;
+            f.sync_all()
+        });
+        if let Err(e) = written {
             log::warn!("window: could not write {}: {e}", p.display());
         }
     }
-    /// The renderer the last start died in (marker left behind), removing the marker.
+    /// The renderer the last start died in (marker left behind), clearing the marker. A marker
+    /// whose lock another running copy holds is that copy's start in flight: not a failure, not
+    /// touched. A marker without a lock holder (a crash, an older version's) is a failed start.
     pub fn take_failed(&self) -> Option<WindowRenderer> {
         let m = self.marker()?;
-        let r = Self::read(Some(m.clone()));
-        let _ = std::fs::remove_file(m);
-        r
+        // a marker that can't be written is still read (and `clear` deletes it if it can't be emptied)
+        let mut f = match OpenOptions::new().read(true).write(true).open(&m).or_else(|_| File::open(&m)) {
+            Ok(f) => f,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!("window: could not read {}: {e}", m.display());
+                }
+                return None;
+            }
+        };
+        match f.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return None,
+            // a file system without locks: read it as before
+            Err(TryLockError::Error(e)) => log::warn!("window: can't lock {}: {e}", m.display()),
+        }
+        // through the locked handle: on Windows a lock refuses reads through any other
+        let mut text = String::new();
+        if let Err(e) = std::io::Read::read_to_string(&mut f, &mut text) {
+            log::warn!("window: could not read {}: {e}", m.display());
+        }
+        if !text.is_empty() {
+            Self::clear(&f, Some(m));
+        }
+        let _ = f.unlock();
+        WindowRenderer::parse(&text)
     }
-    /// Before the window opens: record what is being started.
+    /// Empty the marker through its locked handle; only if that fails, delete it.
+    fn clear(f: &File, path: Option<PathBuf>) {
+        if f.set_len(0).is_err()
+            && let Some(p) = path
+            && let Err(e) = std::fs::remove_file(&p)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("window: could not remove {}: {e}", p.display());
+        }
+    }
+    /// Before the window opens: record what is being started, holding the marker's lock until
+    /// the start finishes. Another copy's start in flight keeps its marker (this one writes none).
     pub fn arm(&self, r: WindowRenderer) {
-        Self::write(self.marker(), r);
+        let Some(p) = self.marker() else { return };
+        let mut held = self.held();
+        if held.is_none() {
+            if let Some(d) = p.parent()
+                && let Err(e) = std::fs::create_dir_all(d)
+            {
+                log::warn!("window: could not create {}: {e}", d.display());
+            }
+            let f = match OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&p) {
+                Ok(f) => f,
+                Err(e) => return log::warn!("window: could not write {}: {e}", p.display()),
+            };
+            match f.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return log::info!("window: another copy is starting its window; no marker written"),
+                Err(TryLockError::Error(e)) => log::warn!("window: can't lock {}: {e}", p.display()),
+            }
+            *held = Some(f);
+        }
+        let Some(f) = held.as_mut() else { return };
+        // on disk before the driver is touched: a driver fault can take the machine down with it
+        let written =
+            f.set_len(0).and_then(|()| f.rewind()).and_then(|()| f.write_all(format!("{}\n", r.name()).as_bytes())).and_then(|()| f.sync_all());
+        if let Err(e) = written {
+            log::warn!("window: could not write {}: {e}", p.display());
+        }
     }
-    /// The window's renderer is up: clear the marker and (Windows) remember it.
+    /// The window's renderer is up: empty the marker (it is never deleted, so every copy locks the
+    /// same file; an empty one names no failed start) and (Windows) remember the renderer.
     pub fn started(&self, r: WindowRenderer) {
-        if let Some(m) = self.marker() {
-            let _ = std::fs::remove_file(m);
+        if let Some(f) = self.held().take() {
+            Self::clear(&f, self.marker());
+            let _ = f.unlock();
         }
         if cfg!(windows) {
             Self::write(self.remembered(), r);
         }
     }
-    /// The marker is still there: the window never came up.
+    /// Whether this copy armed the marker and the start has not come up.
     pub fn armed(&self) -> bool {
-        self.marker().is_some_and(|m| m.exists())
+        self.held().is_some()
+    }
+    /// Hand the marker on: keep the file, drop the lock, so the copy started next reads it as the
+    /// failed start (this copy is still alive, and would otherwise look like a start in flight).
+    fn release_for_relaunch(&self) {
+        if let Some(f) = self.held().take() {
+            let _ = f.unlock();
+        }
     }
 }
 
 /// The renderer for this start: see the module docs.
-pub fn choose(files: &Files) -> Chosen {
+pub fn choose(files: &Files, compose_window: bool) -> Chosen {
     let forced =
         backend::forced_window_renderer(std::env::var("LIGHTCRAFT_GPU_BACKEND").ok().as_deref(), std::env::var("WGPU_BACKEND").ok().as_deref());
     let failed = files.take_failed();
@@ -95,7 +192,7 @@ pub fn choose(files: &Files) -> Chosen {
     let order = backend::window_renderer_order(forced, remembered, failed, os, compiled, true);
     let mut problems = Vec::new();
     let chosen = if cfg!(windows) {
-        pick_probed(&order, &mut problems)
+        pick_probed(files, &order, &mut problems, compose_window)
     } else if forced == Some(WindowRenderer::Glow) || (forced.is_none() && failed.is_some_and(|f| f != WindowRenderer::Glow)) {
         // elsewhere eframe's own wgpu set-up stays the default; glow after a failed start
         Some((WindowRenderer::Glow, None))
@@ -142,194 +239,47 @@ fn user_notice(failed: Option<WindowRenderer>, forced: Option<WindowRenderer>, p
 }
 
 /// eframe's defaults with the app's backends and DX12 shader compiler (issues #136, #471).
+///
+/// Taken from `NativeOptions::default()`, whose surface is egui-wgpu's `LOW_LATENCY` (one frame in
+/// flight; two drawables on Metal). `WgpuConfiguration::default()` is `HIGH_THROUGHPUT` instead (two
+/// frames queued, three drawables): every drag, slider and crop handle reached the screen a frame
+/// later than eframe's default. Live window resizing still gets three drawables from egui-wgpu.
 pub fn base_options() -> WgpuConfiguration {
-    let mut c = WgpuConfiguration::default();
+    let mut c = eframe::NativeOptions::default().wgpu_options;
     if let WgpuSetup::CreateNew(n) = &mut c.wgpu_setup {
         n.instance_descriptor.backends = backend::window_backends();
         n.instance_descriptor.backend_options = backend::backend_options();
         // no indirect-call validation pipeline: Intel Metal fails to compile it and the window never opens (#250)
         n.instance_descriptor.flags = backend::instance_flags_from_env(n.instance_descriptor.flags);
-        n.device_descriptor = std::sync::Arc::new(device_descriptor);
+        // the GPU renderer may run on this device (`adopt_window_device`): it needs the adapter's
+        // buffer limits (a 24 MP photo is a 275 MiB buffer), not wgpu's defaults
+        let default = n.device_descriptor.clone();
+        n.device_descriptor = std::sync::Arc::new(move |adapter| {
+            if adapter.get_info().backend == wgpu::Backend::Gl {
+                return default(adapter);
+            }
+            wgpu::DeviceDescriptor { label: Some("lightcraft window"), required_limits: adapter.limits(), ..Default::default() }
+        });
     }
     c
 }
 
-/// Whether renders may share the window's device and reach it as textures (issue #1228): opt-in,
-/// `LIGHTCRAFT_GPU_TEXTURES=1`.
-fn gpu_textures_on() -> bool {
-    std::env::var("LIGHTCRAFT_GPU_TEXTURES").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
-}
-
-/// The window's device: egui's own, unless renders may share it ([`gpu_textures_on`]); then the
-/// adapter's limits (never above them), so renders can run there and hand the window textures.
-fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
-    if !gpu_textures_on() {
-        return (eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle().device_descriptor)(adapter);
-    }
-    wgpu::DeviceDescriptor {
-        label: Some("egui wgpu device"),
-        required_limits: lightcraft_engine::gpu::window_device_limits(adapter),
-        ..Default::default()
-    }
-}
-
-/// Renders that stay on the GPU (issue #1228), drawn through the window's egui-wgpu renderer: they
-/// are made on its device ([`lend_device`]) and registered as its textures.
-pub struct WindowTextures(eframe::egui_wgpu::RenderState);
-
-impl lightcraft_ui_egui::render::NativeTextures for WindowTextures {
-    fn register(&self, texture: &lightcraft_engine::gpu::GpuTexture) -> Option<egui::TextureId> {
-        let view = texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
-        // linear filtering, clamped edges: what egui's own render textures use (`TextureOptions::LINEAR`)
-        Some(self.0.renderer.write().register_native_texture(&self.0.device, &view, wgpu::FilterMode::Linear))
-    }
-
-    fn free(&self, id: egui::TextureId) {
-        self.0.renderer.write().free_texture(&id);
-    }
-}
-
-/// Lend the window's device to the GPU renderer, before anything renders: renders then come back
-/// as textures on it, which [`WindowTextures`] (returned) draws. `None` with the glow renderer,
-/// or when the window's adapter can't run the kernels — renders then keep a device of their own.
-pub fn lend_device(render_state: Option<&eframe::egui_wgpu::RenderState>) -> Option<WindowTextures> {
-    // Opt-in (`LIGHTCRAFT_GPU_TEXTURES=1`): a window update is fresher, but one device has one
-    // queue, and frames wait behind renders there — a 1:1 slider drag on a 61 MP raw dropped 0–4 %
-    // of its frames, where renders on a device of their own dropped none (issue #1228).
-    if !gpu_textures_on() {
-        return None;
-    }
-    let rs = render_state?;
-    let info = rs.adapter.get_info();
-    // (a software adapter: the CPU pipeline is faster; the render device refuses it too)
-    if info.device_type == wgpu::DeviceType::Cpu {
-        return None;
-    }
-    lightcraft_engine::gpu::share_window_device(rs.device.clone(), rs.queue.clone(), info);
-    Some(WindowTextures(rs.clone()))
-}
-
-/// The answer to the lost-device dialog: `None` until it was shown, `Some(None)` while it is
-/// open, then `Some(Some(restart))`.
-static LOST_ANSWER: std::sync::Mutex<Option<Option<bool>>> = std::sync::Mutex::new(None);
-
-/// The window's device was lost (`lightcraft_engine::gpu::window_device_lost`; issue #1228): the
-/// window can't draw on it again. Asks once, in a native dialog on its own thread (no GPU needed),
-/// whether to restart or quit; `Some(restart)` once answered. Without a dialog to click away
-/// (`LIGHTCRAFT_NO_PREFS`: tests, scripts) the answer is quit.
-pub fn device_lost_answer(ctx: &egui::Context) -> Option<bool> {
-    let mut answer = LOST_ANSWER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(a) = *answer {
-        return a;
-    }
-    log::error!("window: the graphics device was lost; LightCraft can't draw its window any more");
-    if std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some() {
-        *answer = Some(Some(false));
-        return Some(false);
-    }
-    *answer = Some(None);
-    let ctx = ctx.clone();
-    let asked = ask_device_lost(move |(title, text, restart, quit)| {
-        let r = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Error)
-            .set_title(title)
-            .set_description(text)
-            .set_buttons(rfd::MessageButtons::OkCancelCustom(restart.clone(), quit))
-            .show();
-        let again = matches!(&r, rfd::MessageDialogResult::Custom(b) if *b == restart) || r == rfd::MessageDialogResult::Ok;
-        *LOST_ANSWER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Some(again));
-        ctx.request_repaint();
-    });
-    if asked.is_err() {
-        // no thread for the dialog: start again rather than leave a window that can't draw
-        *answer = Some(Some(true));
-        return Some(true);
-    }
-    None
-}
-
-/// Shows the lost-device dialog (`ask`) on a thread of its own. The message is put together
-/// here, on the calling (UI) thread: the UI language is per thread, and a new thread's is English.
-fn ask_device_lost(ask: impl FnOnce((String, String, String, String)) + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let message = lightcraft_ui_egui::i18n::device_lost_message();
-    std::thread::Builder::new().name("device-lost".into()).spawn(move || ask(message))
-}
-
-/// The answer to the dialog shown when saving failed after the device was lost: `None` when no
-/// dialog is up, `Some(None)` while it is open, then `Some(Some(quit_anyway))` until read.
-static UNSAVED_ANSWER: std::sync::Mutex<Option<Option<bool>>> = std::sync::Mutex::new(None);
-
-/// Saving failed after the window's device was lost: `changes` couldn't be written to disk, for
-/// `reason`. Asks in a native dialog on its own thread whether to try again or quit without them;
-/// `Some(true)` is Quit Anyway, `Some(false)` Try Again (each answer is read once, so a failed
-/// retry asks again). Without a dialog (`LIGHTCRAFT_NO_PREFS`, or no thread for one) nothing is
-/// answered: the changes are never dropped without someone choosing to.
-pub fn unsaved_answer(ctx: &egui::Context, changes: usize, reason: &str) -> Option<bool> {
-    let mut answer = UNSAVED_ANSWER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match *answer {
-        Some(Some(quit)) => {
-            *answer = None;
-            return Some(quit);
-        }
-        Some(None) => return None,
-        None => {}
-    }
-    if std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some() {
-        return None;
-    }
-    log::error!("window: {changes} change(s) couldn't be saved after the graphics device was lost: {reason}");
-    let ctx = ctx.clone();
-    let asked = ask_unsaved(changes, reason, move |(title, text, try_again, quit)| {
-        let r = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Error)
-            .set_title(title)
-            .set_description(text)
-            .set_buttons(rfd::MessageButtons::OkCancelCustom(try_again, quit.clone()))
-            .show();
-        // (as for the lost-device dialog: some platforms answer Ok / Cancel for the two buttons)
-        let quit = matches!(&r, rfd::MessageDialogResult::Custom(b) if *b == quit) || r == rfd::MessageDialogResult::Cancel;
-        *UNSAVED_ANSWER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Some(quit));
-        ctx.request_repaint();
-    });
-    match asked {
-        Ok(_) => *answer = Some(None),
-        Err(e) => log::error!("window: could not ask about the unsaved changes: {e}"),
-    }
-    None
-}
-
-/// Shows the saving-failed dialog (`ask`) on a thread of its own, its message put together on the
-/// calling (UI) thread, as [`ask_device_lost`] does.
-fn ask_unsaved(
-    changes: usize,
-    reason: &str,
-    ask: impl FnOnce((String, String, String, String)) + Send + 'static,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let message = lightcraft_ui_egui::i18n::device_lost_unsaved_message(changes, reason);
-    std::thread::Builder::new().name("device-lost".into()).spawn(move || ask(message))
-}
-
-/// Start LightCraft again after the window's device was lost, with the arguments it was started
-/// with and renders on a device of their own (`LIGHTCRAFT_GPU_TEXTURES` cleared, so the
-/// default): a driver that loses shared devices can't take the new window down with a render.
-pub fn relaunch_with_own_render_device() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    log::warn!("window: starting again, renders on a device of their own");
-    std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .env_remove("LIGHTCRAFT_GPU_TEXTURES")
-        .spawn()
-        .map_err(|e| log::error!("window: could not start again: {e}"))
-        .is_ok()
-}
-
 /// The first renderer of `order` that probes cleanly (glow is taken without a probe).
-fn pick_probed(order: &[WindowRenderer], problems: &mut Vec<String>) -> Option<(WindowRenderer, Option<WgpuSetupExisting>)> {
+fn pick_probed(
+    files: &Files,
+    order: &[WindowRenderer],
+    problems: &mut Vec<String>,
+    compose_window: bool,
+) -> Option<(WindowRenderer, Option<WgpuSetupExisting>)> {
     for &r in order {
         match r {
             WindowRenderer::Glow => return Some((r, None)),
             WindowRenderer::Wgpu(b) => {
-                let probed = std::panic::catch_unwind(|| probe(b)).unwrap_or_else(|_| Err("panicked".into()));
+                // name the renderer being probed before the crash-prone device
+                // creation and egui pipeline compile: if the driver kills the
+                // start, the marker survives so the next launch tries it last
+                files.arm(r);
+                let probed = std::panic::catch_unwind(|| probe(b, compose_window)).unwrap_or_else(|_| Err("panicked".into()));
                 match probed {
                     Ok(e) => return Some((r, Some(e))),
                     Err(e) => {
@@ -344,11 +294,11 @@ fn pick_probed(order: &[WindowRenderer], problems: &mut Vec<String>) -> Option<(
 }
 
 /// Create a device on `backends` and build egui's pipeline on it; any wgpu error is returned.
-fn probe(backends: Backends) -> Result<WgpuSetupExisting, String> {
+fn probe(backends: Backends, compose_window: bool) -> Result<WgpuSetupExisting, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
         flags: backend::instance_flags_from_env(wgpu::InstanceFlags::from_build_config().with_env()),
-        backend_options: backend::backend_options(),
+        backend_options: presentation_options(backends, compose_window),
         memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
         display: None,
     });
@@ -357,9 +307,15 @@ fn probe(backends: Backends) -> Result<WgpuSetupExisting, String> {
         ..Default::default()
     }))
     .map_err(|e| format!("no adapter: {e}"))?;
-    // (as `base_options` asks)
-    let (device, queue) = pollster::block_on(adapter.request_device(&device_descriptor(&adapter)))
-        .map_err(|e| format!("{}: no device: {e}", adapter.get_info().name))?;
+    // (not GL: the adapter's own limits, which the GPU renderer needs when it adopts this device)
+    let base = if adapter.get_info().backend == wgpu::Backend::Gl { wgpu::Limits::downlevel_webgl2_defaults() } else { adapter.limits() };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("egui wgpu device"),
+        // (GL takes the conservative defaults for everything else, whose 2048 is too small for a window)
+        required_limits: wgpu::Limits { max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d, ..base },
+        ..Default::default()
+    }))
+    .map_err(|e| format!("{}: no device: {e}", adapter.get_info().name))?;
     install_error_handler(&device);
     check_pipeline(&device, |d| {
         drop(eframe::egui_wgpu::Renderer::new(d, wgpu::TextureFormat::Bgra8Unorm, eframe::egui_wgpu::RendererOptions::default()));
@@ -389,23 +345,190 @@ pub fn check_pipeline(device: &wgpu::Device, build: impl FnOnce(&wgpu::Device)) 
 
 /// The start failed (error or panic) before the window's renderer came up: start the app again,
 /// which then tries the next renderer. `false`: not relaunched (it came up, nothing written to
-/// disk, or the retries are used up).
-pub fn relaunch_after_failure(files: &Files) -> bool {
+/// disk, or the retries are used up). `before_spawn` runs once the decision to retry is made and
+/// before the new process exists, so a resource the new process must own (the Nightly session
+/// lease) is released first. `cpu_only` keeps GPU compute off in the new process: this start
+/// turned it off for a crash or loss marker it removed, or a relaunch had set `LIGHTCRAFT_GPU=0`
+/// for it (which this process's children no longer inherit, so the retry sets it again). The new
+/// process gets `LIGHTCRAFT_GPU=0` unless the user's own off value is already in the environment,
+/// which is left as it is. If this start was itself a GPU-loss restart, the retry carries that
+/// marker forward so the window that comes up still shows the reset notice and keeps the
+/// repeat-loss guard.
+pub fn relaunch_after_failure(files: &Files, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
     if !files.armed() {
         return false;
     }
-    let tries = std::env::var(RETRY_VAR).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    // this start failed: the marker now belongs to the next one (relaunched, or started later while
+    // this copy shows its error), and a lock still held here would hide it from that one
+    files.release_for_relaunch();
+    log::warn!("window: the renderer failed to start; starting again with the next one");
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    respawn(&args, RespawnReason::RendererFailure, cpu_only, before_spawn)
+}
+
+/// The window stopped on a lost GPU device (issue #1337): start the app again with `args`, which
+/// renders on the CPU. Counts against the same bound as [`relaunch_after_failure`], so a device
+/// that keeps dying ends in the dialog, not a loop. `false`: not relaunched.
+/// `cpu_only` keeps GPU compute off in the new process (it gets `LIGHTCRAFT_GPU=0`, unless the
+/// user's own off value is already set and is left as it is), for when the loss could not be
+/// recorded in the settings folder.
+pub fn relaunch_after_gpu_lost(args: Vec<std::ffi::OsString>, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
+    log::warn!("window: the GPU device was lost; starting again");
+    respawn(&args, RespawnReason::GpuLost, cpu_only, before_spawn)
+}
+
+/// Set on the process [`relaunch_after_gpu_lost`] starts (and on a renderer retry of it), so it can
+/// say why it restarted.
+const GPU_LOST_VAR: &str = "LIGHTCRAFT_GPU_LOST_RESTART";
+/// Set alongside `LIGHTCRAFT_GPU=0` when a relaunch turned GPU compute off itself, so child
+/// processes drop the relaunch's `LIGHTCRAFT_GPU` while a user's own `LIGHTCRAFT_GPU=0` stays.
+const RELAUNCH_CPU_ONLY_VAR: &str = "LIGHTCRAFT_GPU_RELAUNCH_CPU_ONLY";
+/// Environment variable that disables GPU compute for the process (`lightcraft-gpu`).
+const GPU_VAR: &str = "LIGHTCRAFT_GPU";
+
+/// One-shot environment markers carried across an automatic relaunch, read once at start-up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelaunchEnv {
+    /// This start is part of a GPU-loss restart chain: made by [`relaunch_after_gpu_lost`], or by a
+    /// renderer retry of such a start.
+    pub after_gpu_lost: bool,
+    /// The relaunch itself set `LIGHTCRAFT_GPU=0`, so children must not inherit it.
+    pub relaunch_set_gpu_off: bool,
+}
+
+impl RelaunchEnv {
+    /// Decide this start's relaunch state from the raw environment values.
+    ///
+    /// `LIGHTCRAFT_GPU` is marked for stripping only when [`RELAUNCH_CPU_ONLY_VAR`] says the
+    /// relaunch set it, never when a user set `LIGHTCRAFT_GPU=0` themselves.
+    pub fn from_env(gpu_lost: Option<&str>, relaunch_cpu_only: Option<&str>) -> Self {
+        Self { after_gpu_lost: gpu_lost == Some("1"), relaunch_set_gpu_off: relaunch_cpu_only == Some("1") }
+    }
+
+    /// Environment variables this process must strip from child processes it spawns.
+    pub fn vars_to_strip(self) -> &'static [&'static str] {
+        if self.relaunch_set_gpu_off {
+            &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR, RETRY_VAR, GPU_VAR]
+        } else {
+            &[GPU_LOST_VAR, RELAUNCH_CPU_ONLY_VAR, RETRY_VAR]
+        }
+    }
+
+    /// Strip one-shot relaunch variables from `cmd` before spawning a child process.
+    pub fn strip_from(self, cmd: &mut std::process::Command) {
+        for var in self.vars_to_strip() {
+            cmd.env_remove(var);
+        }
+    }
+}
+
+static RELAUNCH_ENV: std::sync::OnceLock<RelaunchEnv> = std::sync::OnceLock::new();
+
+/// Read the one-shot relaunch environment markers once at start-up and store them for the rest of
+/// the process. Later queries and child-process sanitizers use this cached decision.
+pub fn init_relaunch_env() -> RelaunchEnv {
+    *RELAUNCH_ENV.get_or_init(|| {
+        let gpu_lost = std::env::var(GPU_LOST_VAR).ok();
+        let cpu_only = std::env::var(RELAUNCH_CPU_ONLY_VAR).ok();
+        RelaunchEnv::from_env(gpu_lost.as_deref(), cpu_only.as_deref())
+    })
+}
+
+/// The cached relaunch markers from start-up (initialising them on first use if
+/// [`init_relaunch_env`] has not run yet, e.g. in tests).
+pub fn relaunch_env() -> RelaunchEnv {
+    init_relaunch_env()
+}
+
+/// This start is part of a GPU-loss restart chain (see [`RelaunchEnv::after_gpu_lost`]).
+pub fn relaunched_after_gpu_lost() -> bool {
+    relaunch_env().after_gpu_lost
+}
+
+/// Strip one-shot relaunch variables from `cmd` so spawned children do not inherit them.
+pub fn strip_relaunch_env(cmd: &mut std::process::Command) {
+    relaunch_env().strip_from(cmd);
+}
+
+/// Matches `lightcraft_gpu::env_disabled`'s accepted off values for `LIGHTCRAFT_GPU`.
+fn is_gpu_disabled_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+}
+
+/// Why LightCraft is relaunching itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RespawnReason {
+    /// Pre-app renderer startup failed: try the next renderer, carrying [`GPU_LOST_VAR`] forward
+    /// when this start was itself a GPU-loss restart.
+    RendererFailure,
+    /// The running window lost its GPU device: mark the restart with [`GPU_LOST_VAR`].
+    GpuLost,
+}
+
+/// Build the relaunch command: strip inherited one-shot markers first, then set the retry counter
+/// and any markers needed for the new launch. A pre-app renderer retry after a GPU-loss restart
+/// keeps [`GPU_LOST_VAR`] so the window that opens still shows the reset notice and keeps the
+/// repeat-loss guard; an ordinary renderer retry does not. When the user already disabled GPU
+/// compute via `LIGHTCRAFT_GPU`, leave that variable alone without setting
+/// [`RELAUNCH_CPU_ONLY_VAR`] so later children keep the user's setting.
+fn build_respawn_command(
+    exe: &std::path::Path,
+    args: &[std::ffi::OsString],
+    tries: u32,
+    current: RelaunchEnv,
+    current_gpu_var: Option<&str>,
+    reason: RespawnReason,
+    cpu_only: bool,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(exe);
+    current.strip_from(&mut command);
+    command.args(args).env(RETRY_VAR, (tries + 1).to_string());
+    if reason == RespawnReason::GpuLost || current.after_gpu_lost {
+        command.env(GPU_LOST_VAR, "1");
+    }
+    if cpu_only {
+        let user_disabled_gpu = !current.relaunch_set_gpu_off && is_gpu_disabled_value(current_gpu_var);
+        if !user_disabled_gpu {
+            command.env(GPU_VAR, "0").env(RELAUNCH_CPU_ONLY_VAR, "1");
+        }
+    }
+    command
+}
+
+fn retries() -> u32 {
+    std::env::var(RETRY_VAR).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0)
+}
+
+/// Start this program again with `args`, counting the relaunch. `before_spawn` runs once the
+/// decision is made and before the new process exists, so a resource the new process must own (the
+/// Nightly session lease) is released first.
+fn respawn(args: &[std::ffi::OsString], reason: RespawnReason, cpu_only: bool, before_spawn: impl FnOnce()) -> bool {
+    let tries = retries();
     if tries >= MAX_RETRIES {
+        log::error!("window: relaunched {tries} times already; not again");
         return false;
     }
     let Ok(exe) = std::env::current_exe() else { return false };
-    log::warn!("window: the renderer failed to start; starting again with the next one");
-    std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
-        .env(RETRY_VAR, (tries + 1).to_string())
-        .spawn()
-        .map_err(|e| log::error!("window: could not start again: {e}"))
-        .is_ok()
+    before_spawn();
+    let current_gpu_var = std::env::var(GPU_VAR).ok();
+    let mut command = build_respawn_command(&exe, args, tries, relaunch_env(), current_gpu_var.as_deref(), reason, cpu_only);
+    command.spawn().map_err(|e| log::error!("window: could not start again: {e}")).is_ok()
+}
+
+/// Only DX12 windows use the compositor; fallback renderers retain their normal presentation.
+/// Adapted from kmnkv1's PhotoCraft PR: https://github.com/storytold/photocraft/pull/7035.
+pub fn composes_window(enabled: bool, renderer: WindowRenderer) -> bool {
+    cfg!(target_os = "windows") && enabled && renderer == WindowRenderer::Wgpu(Backends::DX12)
+}
+
+/// Select DirectComposition for opted-in Windows DX12 windows, preserving
+/// the default presentation options for other renderers.
+fn presentation_options(backends: Backends, enabled: bool) -> wgpu::BackendOptions {
+    let mut options = backend::backend_options();
+    if composes_window(enabled, WindowRenderer::Wgpu(backends)) {
+        options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+    }
+    options
 }
 
 #[cfg(test)]
@@ -413,56 +536,105 @@ pub fn relaunch_after_failure(files: &Files) -> bool {
 mod tests {
     use super::*;
 
-    /// The lost-device dialog runs on a thread of its own, whose UI language would be English:
-    /// its text must be in the language the UI thread has.
-    #[test]
-    fn the_lost_device_dialog_speaks_the_ui_language() {
-        use lightcraft_ui_egui::i18n;
-        let other = *i18n::Locale::ALL.iter().find(|&&l| l != i18n::Locale::En).unwrap();
-        i18n::set_language(other);
-        let expected = i18n::device_lost_message();
-        let (tx, rx) = std::sync::mpsc::channel();
-        ask_device_lost(move |message| tx.send(message).unwrap()).unwrap().join().unwrap();
-        i18n::set_language(i18n::Locale::En);
-        assert_eq!(rx.recv().unwrap(), expected, "dialog shown in {other:?}");
-    }
-
-    /// Held by every test here that opens a wgpu instance, for its whole run. wgpu's GL backend
-    /// shares one EGL display between instances and terminates it when one is dropped, so a GL
-    /// instance opened and dropped by one test segfaults another drawing on Mesa GL meanwhile
-    /// (the FreeBSD CI runner, which has no Vulkan driver).
-    static GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn one_gpu_test_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-        GPU_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     fn dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("app-window-gpu-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
     }
 
-    /// The marker names the renderer being started; left behind, the next start reads it as the
-    /// failed one (and removes it); a good start removes it and remembers the renderer (Windows).
+    /// Bytes in the marker, `None` when the file is gone (metadata, not a read: on Windows a held
+    /// lock refuses reads).
+    fn marker_len(f: &Files) -> Option<u64> {
+        std::fs::metadata(f.marker().unwrap()).ok().map(|m| m.len())
+    }
+
+    /// The marker names the renderer being started; left behind by a copy that is gone, the next
+    /// start reads it as the failed one (and clears it); a good start clears it and remembers
+    /// the renderer (Windows).
     #[test]
     fn marker_records_the_failed_renderer() {
         let d = dir("marker");
         let f = Files::new(Some(d.clone()));
         let dx = WindowRenderer::Wgpu(Backends::DX12);
         f.arm(dx);
-        assert!(f.armed());
-        assert_eq!(f.take_failed(), Some(dx));
-        assert!(!f.armed());
-        assert_eq!(f.take_failed(), None);
-        f.arm(WindowRenderer::Glow);
-        f.started(WindowRenderer::Glow);
-        assert!(!f.armed());
-        assert_eq!(Files::read(f.remembered()), cfg!(windows).then_some(WindowRenderer::Glow));
+        assert!(f.armed() && marker_len(&f) > Some(0));
+        // the start died: the OS releases its lock, the marker stays (unlocked by hand: a sibling
+        // test spawning a process can hold a copy of our descriptor, and a flock lasts while one is open)
+        f.release_for_relaunch();
+        drop(f);
+        let next = Files::new(Some(d.clone()));
+        assert_eq!(next.take_failed(), Some(dx));
+        assert_eq!(marker_len(&next), Some(0), "taken: the marker is emptied, not deleted");
+        assert_eq!(next.take_failed(), None);
+        next.arm(WindowRenderer::Glow);
+        next.started(WindowRenderer::Glow);
+        assert!(!next.armed() && marker_len(&next) == Some(0));
+        assert_eq!(Files::read(next.remembered()), cfg!(windows).then_some(WindowRenderer::Glow));
         // nothing written without a settings folder
         let none = Files::new(None);
         none.arm(dx);
-        assert!(!none.armed() && !relaunch_after_failure(&none));
+        assert!(!none.armed() && !relaunch_after_failure(&none, false, || {}));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A second copy started on the same settings folder while the first is still starting finds
+    /// the first's marker: that is a start in flight, not a failure. It leaves the marker (and
+    /// the first's later clean start) alone, and writes none of its own.
+    #[test]
+    fn a_marker_of_a_live_copy_is_not_a_failure() {
+        let d = dir("live-marker");
+        let first = Files::new(Some(d.clone()));
+        let dx = WindowRenderer::Wgpu(Backends::DX12);
+        first.arm(dx);
+        let second = Files::new(Some(d.clone()));
+        assert_eq!(second.take_failed(), None, "the first copy is still starting");
+        assert!(marker_len(&second) > Some(0), "its marker is not cleared");
+        second.arm(WindowRenderer::Glow);
+        assert!(!second.armed(), "the second copy does not take over the first's marker");
+        second.started(WindowRenderer::Glow);
+        assert!(marker_len(&second) > Some(0), "nor does its start clear it");
+        first.started(dx);
+        assert_eq!(marker_len(&first), Some(0));
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The relaunch after a failed start hands the marker on while the failed copy is still alive:
+    /// the copy it starts reads the failed renderer from it.
+    #[test]
+    fn the_relaunched_copy_reads_the_marker_of_its_failed_parent() {
+        let d = dir("relaunch-marker");
+        let parent = Files::new(Some(d.clone()));
+        let dx = WindowRenderer::Wgpu(Backends::DX12);
+        parent.arm(dx);
+        parent.release_for_relaunch();
+        assert!(!parent.armed());
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), Some(dx));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A marker that can be read but not written (its permissions changed, a settings folder
+    /// copied from another account) still names the failed start: the next start does not retry
+    /// the renderer that died.
+    #[test]
+    fn a_read_only_marker_still_names_the_failed_start() {
+        let d = dir("read-only-marker");
+        let first = Files::new(Some(d.clone()));
+        let metal = WindowRenderer::Wgpu(Backends::METAL);
+        first.arm(metal);
+        first.release_for_relaunch();
+        drop(first);
+        let path = d.join("window-init.marker");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        assert_eq!(Files::new(Some(d.clone())).take_failed(), Some(metal));
+        if let Ok(m) = std::fs::metadata(&path) {
+            let mut perms = m.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = std::fs::set_permissions(&path, perms);
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -480,11 +652,27 @@ mod tests {
         assert!(died.contains("last time") && !died.contains("Validation Error"), "{died}");
     }
 
+    /// The window keeps eframe's low-latency surface: one frame queued (two Metal drawables), not
+    /// the high-throughput `WgpuConfiguration::default()`, which held input a frame longer. The
+    /// probed (Windows) and forced-backend configurations are built on the same options.
+    #[test]
+    fn window_surface_keeps_one_frame_in_flight() {
+        let surface = base_options().surface;
+        assert_eq!(surface, eframe::NativeOptions::default().wgpu_options.surface);
+        assert_eq!(surface, eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY);
+        assert_eq!(surface.desired_maximum_frame_latency, Some(1));
+        assert_eq!(surface.present_mode, wgpu::PresentMode::AutoVsync);
+        assert_ne!(surface, WgpuConfiguration::default().surface, "egui-wgpu's own default is the high-throughput one");
+        // what `main` hands eframe (on Windows `choose` probes the adapters first; not here)
+        if !cfg!(windows) {
+            assert_eq!(choose(&Files::new(None), false).wgpu_options.surface, surface);
+        }
+    }
+
     /// The crash report: a pipeline that fails validation must come back as an error, never as
     /// wgpu's default panic. Needs an adapter; skipped where there is none (CI without a GPU).
     #[test]
     fn pipeline_errors_are_captured_not_panics() {
-        let _gpu = one_gpu_test_at_a_time();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: backend::window_backends(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -526,107 +714,153 @@ mod tests {
         let _ = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl("not wgsl".into()) });
     }
 
-    /// Issue #1228: renders share the window's device, so a lost device (driver reset, GPU hang)
-    /// is lost to the window too. egui-wgpu panics drawing a frame with anything in it there (its
-    /// staging buffers can't be made), so the app draws empty frames once the device is lost and
-    /// offers a restart (`main.rs`). An empty frame — a render's native texture registered on the
-    /// lost device, textures uploaded, the frame recorded and submitted, textures freed — must
-    /// not panic.
+    /// The probed device keeps the adapter's own `max_texture_dimension_2d`, so a window
+    /// ballooned past 8192 px can still configure its surface. Needs an adapter; skipped
+    /// where there is none (CI without a GPU).
     #[test]
-    fn a_lost_window_device_draws_empty_frames_without_a_panic() {
-        use eframe::egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
-        let _gpu = one_gpu_test_at_a_time();
-        // Software adapters and wgpu's GL backend (Mesa GL on the FreeBSD CI runner, which has no
-        // Vulkan driver) segfault when a destroyed device is used, where Metal, DX12 and hardware
-        // Vulkan report the loss: nothing to learn there. GL isn't even opened (see `GPU_TESTS`).
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: backend::window_backends() - Backends::GL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
-            lightcraft_testkit::skip!(Gpu, "no GPU adapter but GL's");
+    fn probed_device_uses_adapter_max_texture_size() {
+        let Ok(setup) = probe(backend::window_backends(), false) else {
+            lightcraft_testkit::skip!(Gpu, "no GPU adapter");
             return;
         };
-        let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu || info.backend == wgpu::Backend::Gl {
-            lightcraft_testkit::skip!(Gpu, "{} adapter {} crashes on a destroyed device", info.backend, info.name);
+        assert_eq!(
+            setup.device.limits().max_texture_dimension_2d,
+            setup.adapter.limits().max_texture_dimension_2d,
+            "the probed device must use the adapter's own max_texture_dimension_2d, not a fixed 8192 cap",
+        );
+    }
+
+    /// The workaround is opt-in and changes presentation only for Windows DX12.
+    #[test]
+    fn composition_only_changes_windows_dx12_presentation() {
+        let legacy: lightcraft_ui_egui::state::AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.compose_window, "existing settings keep the workaround off until opted in");
+        assert!(!lightcraft_ui_egui::state::AppSettings::default().compose_window);
+        let enabled: lightcraft_ui_egui::state::AppSettings = serde_json::from_str(r#"{"composeWindow":true}"#).unwrap();
+        let saved = serde_json::to_value(&enabled).unwrap();
+        assert_eq!(saved["composeWindow"], true);
+        for backend in [Backends::DX12, Backends::VULKAN, Backends::GL] {
+            let wanted = cfg!(target_os = "windows") && backend == Backends::DX12;
+            assert_eq!(composes_window(true, WindowRenderer::Wgpu(backend)), wanted);
+            assert_eq!(presentation_options(backend, true).dx12.presentation_system == wgpu::Dx12SwapchainKind::DxgiFromVisual, wanted);
+            assert!(!composes_window(false, WindowRenderer::Wgpu(backend)));
+        }
+        assert!(!composes_window(true, WindowRenderer::Glow));
+    }
+
+    /// The probe builds egui's pipeline on a live device before the window opens; a driver crash
+    /// there must leave the window-init marker on disk so the next launch tries another renderer.
+    #[cfg(windows)]
+    #[test]
+    fn the_window_marker_is_written_while_the_renderer_is_probed() {
+        // glow is taken without a probe, so a forced glow arms nothing here
+        let forced =
+            backend::forced_window_renderer(std::env::var("LIGHTCRAFT_GPU_BACKEND").ok().as_deref(), std::env::var("WGPU_BACKEND").ok().as_deref());
+        if forced == Some(WindowRenderer::Glow) {
             return;
         }
-        let desc = wgpu::DeviceDescriptor { required_limits: lightcraft_engine::gpu::window_device_limits(&adapter), ..Default::default() };
-        let Ok((device, queue)) = pollster::block_on(adapter.request_device(&desc)) else {
-            lightcraft_testkit::skip!(Gpu, "no GPU device");
-            return;
-        };
-        install_error_handler(&device);
-        let format = wgpu::TextureFormat::Bgra8Unorm;
-        let mut renderer = Renderer::new(&device, format, RendererOptions::default());
-        let render = |size: u32| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            })
-        };
-        let shown = renderer.register_native_texture(&device, &render(64).create_view(&Default::default()), wgpu::FilterMode::Linear);
-        device.destroy();
-        let _ = device.poll(wgpu::PollType::wait_indefinitely());
-        // the next render arrives after the loss: registered on the lost device
-        let next = renderer.register_native_texture(&device, &render(64).create_view(&Default::default()), wgpu::FilterMode::Linear);
-        let managed = egui::TextureId::Managed(7);
-        let delta = egui::epaint::ImageDelta::full(egui::ColorImage::new([8, 8], vec![egui::Color32::GRAY; 64]), egui::TextureOptions::LINEAR);
-        renderer.update_texture(&device, &queue, managed, &delta);
-        let mut mesh = egui::Mesh::with_texture(next);
-        let r = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(64.0, 64.0));
-        mesh.add_rect_with_uv(r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-        let shapes = [egui::epaint::ClippedPrimitive { clip_rect: r, primitive: egui::epaint::Primitive::Mesh(mesh) }];
-        let screen = ScreenDescriptor { size_in_pixels: [64, 64], pixels_per_point: 1.0 };
-        // what the app must not draw on a lost device. This pins an egui-wgpu bug: the day an
-        // egui-wgpu update stops panicking here, this assertion fails. Then delete it and this
-        // half of the test, and draw frames on a lost device as usual (the empty frames in
-        // `main.rs` can go); the empty frame below must still not panic.
-        let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut enc = device.create_command_encoder(&Default::default());
-            renderer.update_buffers(&device, &queue, &mut enc, &shapes, &screen)
-        }));
-        assert!(drawn.is_err(), "egui-wgpu draws on a lost device now");
-        let jobs: [egui::epaint::ClippedPrimitive; 0] = [];
-        let mut enc = device.create_command_encoder(&Default::default());
-        let user = renderer.update_buffers(&device, &queue, &mut enc, &jobs, &screen);
-        let target = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let view = target.create_view(&Default::default());
-        {
-            let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
+        let d = dir("probe-marker");
+        let f = Files::new(Some(d.clone()));
+        choose(&f, false);
+        assert!(f.armed(), "the window-init marker must be written while the renderer is probed");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn cmd_env<'a>(cmd: &'a std::process::Command, key: &str) -> Option<Option<&'a std::ffi::OsStr>> {
+        cmd.get_envs().find(|(k, _)| *k == std::ffi::OsStr::new(key)).map(|(_, v)| v)
+    }
+
+    /// Issue #5513: one-shot relaunch markers are stripped from spawned children, while a user's
+    /// own `LIGHTCRAFT_GPU=0` is never dropped.
+    #[test]
+    fn relaunch_env_strips_relaunch_markers_and_keeps_user_gpu_setting() {
+        let plain = RelaunchEnv::from_env(None, None);
+        assert!(!plain.after_gpu_lost && !plain.relaunch_set_gpu_off);
+        assert!(!plain.vars_to_strip().contains(&GPU_VAR));
+
+        let gpu_lost_only = RelaunchEnv::from_env(Some("1"), None);
+        assert!(gpu_lost_only.after_gpu_lost && !gpu_lost_only.relaunch_set_gpu_off);
+        let mut child = std::process::Command::new("child");
+        gpu_lost_only.strip_from(&mut child);
+        assert_eq!(cmd_env(&child, GPU_LOST_VAR), Some(None), "restart marker stripped");
+        assert_eq!(cmd_env(&child, RELAUNCH_CPU_ONLY_VAR), Some(None), "cpu-only marker stripped");
+        assert_eq!(cmd_env(&child, RETRY_VAR), Some(None), "retry counter stripped");
+        assert_eq!(cmd_env(&child, GPU_VAR), None, "user's LIGHTCRAFT_GPU left untouched");
+
+        let gpu_lost_cpu_only = RelaunchEnv::from_env(Some("1"), Some("1"));
+        assert!(gpu_lost_cpu_only.after_gpu_lost && gpu_lost_cpu_only.relaunch_set_gpu_off);
+        let mut child = std::process::Command::new("child");
+        gpu_lost_cpu_only.strip_from(&mut child);
+        assert_eq!(cmd_env(&child, GPU_LOST_VAR), Some(None));
+        assert_eq!(cmd_env(&child, RELAUNCH_CPU_ONLY_VAR), Some(None));
+        assert_eq!(cmd_env(&child, GPU_VAR), Some(None), "relaunch-set LIGHTCRAFT_GPU=0 stripped");
+
+        let ignored = RelaunchEnv::from_env(Some("0"), Some(""));
+        assert!(!ignored.after_gpu_lost && !ignored.relaunch_set_gpu_off);
+    }
+
+    /// Issue #5513: respawning strips stale markers first, sets the cpu-only marker only when the
+    /// relaunch itself turned the GPU off, and never overwrites or marks a user's `LIGHTCRAFT_GPU=0`.
+    #[test]
+    fn respawn_command_strips_stale_markers_and_preserves_user_gpu_setting() {
+        let exe = std::path::Path::new("lightcraft");
+        let args = [std::ffi::OsString::from("--no-demo")];
+
+        // GPU-loss relaunch when the loss could not be recorded and the user did not set LIGHTCRAFT_GPU.
+        let cmd = build_respawn_command(exe, &args, 0, RelaunchEnv::from_env(None, None), None, RespawnReason::GpuLost, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(cmd_env(&cmd, GPU_VAR), Some(Some(std::ffi::OsStr::new("0"))));
+        assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(cmd_env(&cmd, RETRY_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+
+        // GPU-loss relaunch when the user already set LIGHTCRAFT_GPU=0: preserve the user's setting.
+        let cmd = build_respawn_command(exe, &args, 0, RelaunchEnv::from_env(None, None), Some("0"), RespawnReason::GpuLost, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(None), "do not claim ownership of user's LIGHTCRAFT_GPU");
+        assert_eq!(cmd_env(&cmd, GPU_VAR), None, "user's LIGHTCRAFT_GPU is inherited untouched");
+
+        // Renderer-failure relaunch after a cpu_only GPU-loss restart with cpu_only=false strips
+        // the cpu-only markers while preserving the GPU-loss restart marker.
+        let inherited = RelaunchEnv::from_env(Some("1"), Some("1"));
+        let cmd = build_respawn_command(exe, &args, 1, inherited, Some("0"), RespawnReason::RendererFailure, false);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(None));
+        assert_eq!(cmd_env(&cmd, GPU_VAR), Some(None));
+
+        // Renderer-failure relaunch with cpu_only=true keeps GPU off, keeps the cpu-only marker,
+        // and preserves the GPU-loss restart marker.
+        let cmd = build_respawn_command(exe, &args, 1, inherited, Some("0"), RespawnReason::RendererFailure, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+        assert_eq!(cmd_env(&cmd, GPU_VAR), Some(Some(std::ffi::OsStr::new("0"))));
+        assert_eq!(cmd_env(&cmd, RELAUNCH_CPU_ONLY_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+    }
+
+    /// A pre-app renderer retry after a GPU-loss restart preserves `LIGHTCRAFT_GPU_LOST_RESTART`
+    /// so the window that comes up still shows the reset notice and keeps the repeat-loss guard;
+    /// an ordinary renderer retry or a spawned child process strips it.
+    #[test]
+    fn renderer_retry_keeps_gpu_loss_marker_only_after_loss_restart() {
+        let exe = std::path::Path::new("lightcraft");
+        let args = [std::ffi::OsString::from("--no-demo")];
+
+        // Retry after a GPU-loss restart keeps the loss marker (both with and without cpu-only).
+        let after_loss = RelaunchEnv::from_env(Some("1"), None);
+        let cmd = build_respawn_command(exe, &args, 1, after_loss, None, RespawnReason::RendererFailure, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+
+        let after_loss_cpu_only = RelaunchEnv::from_env(Some("1"), Some("1"));
+        let cmd = build_respawn_command(exe, &args, 1, after_loss_cpu_only, Some("0"), RespawnReason::RendererFailure, true);
+        assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(Some(std::ffi::OsStr::new("1"))));
+
+        // An ordinary renderer retry does not set the loss marker (and strips any stale value).
+        for ordinary in [RelaunchEnv::from_env(None, None), RelaunchEnv::from_env(Some("0"), None)] {
+            let cmd = build_respawn_command(exe, &args, 0, ordinary, None, RespawnReason::RendererFailure, false);
+            assert_eq!(cmd_env(&cmd, GPU_LOST_VAR), Some(None));
         }
-        queue.submit(user.into_iter().chain([enc.finish()]));
-        renderer.free_texture(&shown);
-        renderer.free_texture(&next);
-        renderer.free_texture(&managed);
+
+        // Ordinary children spawned by a GPU-loss restart still strip the loss marker.
+        let mut child = std::process::Command::new("editor");
+        after_loss.strip_from(&mut child);
+        assert_eq!(cmd_env(&child, GPU_LOST_VAR), Some(None));
     }
 }
