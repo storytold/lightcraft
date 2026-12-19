@@ -529,6 +529,39 @@ fn unresolved_id(look: &serde_json::Value) -> String {
 }
 
 impl SidecarData {
+    /// Whether the develop settings it carries state a white balance of their own: complete settings, or a partial that
+    /// names numbers or a mode other than Auto. These are this photo's, whatever a preset brought before. A partial
+    /// that names Auto alone (what a `crs:` Auto becomes) carries no numbers: Auto is then to be worked out.
+    pub(crate) fn names_wb(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(_)) => true,
+            Some(DevelopPatch::Partial(v)) => v
+                .get("wb")
+                .and_then(Value::as_object)
+                .is_some_and(|w| ["temp", "tint", "scale"].iter().any(|k| w.contains_key(*k)) || w.get("mode").is_some_and(|m| m != "auto")),
+            None => false,
+        }
+    }
+
+    /// Whether the develop settings it carries select Auto white balance without numbers (a partial that names the mode
+    /// `auto` alone): the Auto is this photo's own only once worked out on its pixels.
+    pub(crate) fn selects_auto_alone(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Partial(v)) => !self.names_wb() && v.get("wb").and_then(|w| w.get("mode")).is_some_and(|m| m == "auto"),
+            _ => false,
+        }
+    }
+
+    /// Whether the develop settings it carries may convert a negative (a complete settings with the conversion on, or a
+    /// partial that names a `negative` object).
+    pub(crate) fn converts_negative(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(d)) => lightcraft_pipeline::negative::enabled(d),
+            Some(DevelopPatch::Partial(v)) => v.get("negative").is_some(),
+            None => false,
+        }
+    }
+
     /// Read the label through the catalog's label names: other editors write the label's name
     /// (a custom set's "To Do" as well as "Red"); unknown names clear the label.
     pub fn resolve_label(mut self, cat: &lightcraft_catalog::Catalog) -> Self {

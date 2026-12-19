@@ -475,6 +475,12 @@ pub struct ProbeInfo {
 }
 
 impl ProbeInfo {
+    /// The file develops as a raw: not one shown from its embedded preview, which is a rendered file
+    /// ([`lightcraft_catalog::Photo::develops_raw`] once the photo is made from this).
+    pub fn develops_raw(&self) -> bool {
+        self.kind == lightcraft_catalog::MediaKind::Raw && self.preview_only.is_none()
+    }
+
     /// Read the face regions again in the frame `frame` says ([`crate::sidecar::XmpPrefs::region_frame`]). A probe
     /// reads them as [`lightcraft_meta::RegionFrame::Detect`] does, from the file alone; the library's setting is the session's, so
     /// it is applied to what the probe found: the packet's boxes as written are turned once, by the file's
