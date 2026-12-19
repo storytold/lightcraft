@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Sorting a big library by file name is faster
+- Every comparison of two file names went through the Unicode lower-casing tables, even for a plain camera name such
+  as `IMG_1234.CR3`. The start that two names share in plain ASCII characters is now skipped byte by byte, and the
+  rest is compared in ASCII lower case too; only a rest with a non-ASCII character goes through the tables. Numbers in
+  names still sort by value, and the order is the same for every name. In a library of 1.66 million photos, measured
+  before numbers sorted by value, sorting every photo by file name took about 3.8 s and then about 0.9 s (a view's sort
+  of its own photos: 3.9 s and 1.6 s); a sort by capture date, which reaches the names only for photos that tie, went
+  from 0.83 s to 0.76 s.
+
 ### Auto Fix: light and colour in one click
 - Photo ▸ Auto Fix (Alt+Shift+A, also in the grid's right-click menu) does what Auto Settings does and also removes a
   clear colour cast with the automatic white balance, in one undo step, on every selected photo it can read: a photo
