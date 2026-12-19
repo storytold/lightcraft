@@ -29,6 +29,16 @@ pub struct Look {
     supports_amount: bool,
 }
 
+/// A [`Look`]'s content as plain data ([`Look::parts`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LookParts {
+    deltas: Vec<(String, f64)>,
+    bw: bool,
+    curves: [Option<Vec<Point>>; 4],
+    vignette_style: Option<VignetteStyle>,
+    supports_amount: bool,
+}
+
 /// The sections whose sliders a profile's look may move: not white balance, the photo's framing,
 /// lens corrections, the profile itself or per-photo retouching.
 fn look_section(c: &controls::ControlSpec) -> bool {
@@ -73,27 +83,50 @@ impl Look {
         }
     }
 
+    /// Its content as plain data ([`LookParts`]): what crosses to a render worker, which has no session to build it
+    /// from. [`Look::from_parts`] gives the same look back.
+    pub fn parts(&self) -> LookParts {
+        LookParts {
+            deltas: self.deltas.iter().map(|(id, d)| ((*id).to_string(), *d)).collect(),
+            bw: self.bw,
+            curves: self.curves.clone(),
+            vignette_style: self.vignette_style,
+            supports_amount: self.supports_amount,
+        }
+    }
+
+    /// The look [`Look::parts`] was taken from (a control id this build doesn't know is left out).
+    pub fn from_parts(p: LookParts) -> Look {
+        let deltas = p
+            .deltas
+            .iter()
+            .filter_map(|(id, d)| controls::CONTROLS.iter().find(|c| c.id == id.as_str() && look_section(c)).map(|c| (c.id, *d)))
+            .collect();
+        Look { deltas, bw: p.bw, curves: p.curves, vignette_style: p.vignette_style, supports_amount: p.supports_amount }
+    }
+
     /// Whether the look changes a render at profile Amount `amount` (0–200 %): it has something to apply, and the
     /// Amount applies it ([`effective`]: a look without an Amount applies fully at any).
     pub fn applies_at(&self, amount: f64) -> bool {
         !self.is_empty() && (!self.supports_amount || (amount / 100.0).clamp(0.0, 2.0) > 0.0)
     }
 
-    /// Whether the look changed `effective` (the settings [`effective`] gave, the look applied) at profile Amount
-    /// `amount`: it [`applies_at`](Self::applies_at) that Amount and something of it is in them. A look whose only
-    /// part is a point curve the photo has one of its own of (which stays: [`Self::apply`]) applied nothing. That is
-    /// what the resolution step recorded ([`DevelopSettings::profile_look_applied`]), not what the resolved curve
-    /// looks like: the photo's own curve can equal the look's, and the look then still changed nothing.
-    pub fn applied_to(&self, effective: &DevelopSettings, amount: f64) -> bool {
-        if !self.applies_at(amount) {
+    /// Whether the Amount scales the look (a profile that doesn't support it always applies fully).
+    pub fn supports_amount(&self) -> bool {
+        self.supports_amount
+    }
+
+    /// Whether the look changed `effective` (the settings [`effective`] gave, the look applied) at strength `k` (the
+    /// fraction its profile applies it at: [`crate::imported::ImportedProfile::look_strength`]): `k` is above 0 and
+    /// something of it is in them. A look whose only part is a point curve the photo has one of its own of (which
+    /// stays: [`Self::apply`]) applied nothing. That is what the resolution step recorded
+    /// ([`DevelopSettings::profile_look_applied`]), not what the resolved curve looks like: the photo's own curve can
+    /// equal the look's, and the look then still changed nothing.
+    pub fn applied_to(&self, effective: &DevelopSettings, k: f64) -> bool {
+        if self.is_empty() || k.is_nan() || k <= 0.0 {
             return false;
         }
         !self.deltas.is_empty() || self.bw || self.vignette_style.is_some() || effective.profile_look_applied
-    }
-
-    /// The Amount `amount` (0–200 %) as the fraction the look applies at: 1 for a look without an Amount.
-    fn strength(&self, amount: f64) -> f64 {
-        if self.supports_amount { (amount / 100.0).clamp(0.0, 2.0) } else { 1.0 }
     }
 
     /// Whether the look changes anything.
@@ -186,13 +219,14 @@ pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a
     if out.profile_look_applied {
         out.to_mut().profile_look_applied = false;
     }
-    let Some(look) = info.profiles.look(&s.profile.id).filter(|l| !l.is_empty()) else {
+    let Some(p) = info.profiles.get(&s.profile.id) else {
         return out;
     };
-    let k = look.strength(s.profile.amount);
-    if k.is_nan() || k <= 0.0 {
+    // (the strength whether the profile changes a render is judged by too: [`crate::imported::ImportedProfile::applies_at`])
+    let k = p.look_strength(s.profile.amount);
+    let Some(look) = p.look.as_ref().filter(|_| k > 0.0) else {
         return out;
-    }
+    };
     let mut out = out.into_owned();
     // (what the look put in, recorded where it is applied: see `Look::applied_to`)
     out.profile_look_applied = look.apply(&mut out, k);

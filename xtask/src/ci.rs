@@ -447,14 +447,21 @@ mod ci_jobs_tests {
     #[test]
     fn caps_cover_build_and_test_threads_and_yield_to_explicit_settings() {
         let caps = crate::ci_caps();
-        let keys: Vec<&str> = caps.iter().map(|(k, _)| *k).collect();
-        assert_eq!(keys, ["CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"]);
-        for (key, value) in caps.iter().filter(|(k, _)| k.ends_with("TEST_THREADS")) {
-            let n: usize = value.parse().unwrap();
-            assert!((1..=4).contains(&n), "{key}={value}");
+        let value = |key: &str| caps.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+        // the variables cargo, libtest and nextest read (their names, not ours) are each capped
+        assert!(value("CARGO_BUILD_JOBS").is_some(), "build jobs not capped");
+        for key in ["RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"] {
+            let n: usize = value(key).unwrap_or_else(|| panic!("{key} not capped")).parse().unwrap();
+            assert!((1..=4).contains(&n), "{key}={n}");
         }
-        let set = crate::caps_to_set(caps, |key| key == "RUST_TEST_THREADS");
-        assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS"]);
+        // a setting the caller made wins over its cap, and only that cap is left out
+        let all = crate::caps_to_set(caps, |_| false);
+        assert!(caps.iter().all(|(k, v)| all.contains(&(*k, v.as_str()))), "with nothing set, a cap is left out");
+        for (key, _) in caps {
+            let set = crate::caps_to_set(caps, |k| k == *key);
+            assert!(set.iter().all(|(k, _)| k != key), "{key} set by the caller is still capped");
+            assert!(all.iter().filter(|(k, _)| k != key).all(|cap| set.contains(cap)), "setting {key} dropped another cap");
+        }
         assert!(crate::caps_to_set(caps, |_| true).is_empty());
     }
 

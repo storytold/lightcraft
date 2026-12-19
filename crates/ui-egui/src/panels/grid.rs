@@ -1530,29 +1530,20 @@ fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
 }
 
+/// Show shared album destinations for library photos, then the actions specific to the open
+/// album. Local-only selections keep their disabled Add to Album hint.
 fn context_menu_albums(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    if local_only(app, &app.session.selected()) {
+    if local_only(app, &app.session.selected_with_stacks()) {
         // albums hold library photos (issue #684): nothing here to add until they join My Photos
         Row::new(crate::i18n::tr("Add to Album")).enabled(false).tooltip(albums_hint()).named("button:contextAddToAlbum").show(ui);
     } else {
         let add = Menu::submenu_row(ui, crate::i18n::tr("Add to Album"), |ui, _| {
-            let albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.id.0, a.name.clone())).collect();
-            let any = !albums.is_empty();
-            for (aid, name) in albums {
-                if Row::new(name).named(format!("button:contextAlbum:{aid}")).show(ui) {
-                    match app.run("album.addPhotos", json!({"id": aid})) {
-                        Ok(r) => toast_skipped(app, ui.ctx(), &r),
-                        Err(e) => app.toast(ui.ctx(), e),
-                    }
+            if let Some((command, params)) = crate::menubar::album_destinations_menu(app, ui) {
+                match app.run(&command, params) {
+                    Ok(r) if command == "album.addPhotos" => toast_skipped(app, ui.ctx(), &r),
+                    Ok(_) => {}
+                    Err(e) => app.toast(ui.ctx(), e),
                 }
-            }
-            if any {
-                divider(ui);
-            }
-            // as in the Photo menu: a new album holding the selection, also when there is none yet
-            // to pick (issue #676: the submenu came up empty)
-            if Row::new(crate::i18n::tr("New Album…")).named("button:contextNewAlbum").show(ui) {
-                let _ = app.run("dialog.newAlbum", json!({}));
             }
         });
         publish(ui, "button:contextAddToAlbum", &add.response);

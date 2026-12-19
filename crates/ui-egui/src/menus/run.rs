@@ -1619,9 +1619,12 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             let todo: Vec<u64> = selected.iter().filter(|photo| !ready(**photo)).map(|photo| photo.0).collect();
             // (a scan that can't be measured is converted without a measurement: the reason goes on to the result)
             let mut not_measured = None;
+            // (several photos are read in the background: the reply says so, and the conversion is not done yet)
+            let mut pending = None;
             // (the photos named are the ones converted: the selection can leave out the active photo)
             if !todo.is_empty() {
                 match app.run("develop.negative", json!({"photos": todo})) {
+                    Ok(v) if v.get("pending").and_then(Value::as_bool) == Some(true) => pending = Some(v),
                     Ok(v) => not_measured = v.get("notMeasured").cloned(),
                     Err(e) => return Some(Err(e)),
                 }
@@ -1635,6 +1638,16 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.fullscreen = false;
             if !app.ui.tool.starts_with("neg") {
                 app.ui.tool.clear();
+            }
+            if let Some(job) = pending {
+                // (what is not measured is toasted when the job ends; `activity.list` shows the job)
+                let mut out = json!({"converted": false, "pending": true});
+                for key in ["photos", "frames"] {
+                    if let Some(v) = job.get(key) {
+                        out[key] = v.clone();
+                    }
+                }
+                return Some(Ok(out));
             }
             let mut out = json!({"converted": true});
             if let Some(why) = not_measured {
@@ -2939,10 +2952,10 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
     v["failed"].as_array().into_iter().flatten().map(failed_line)
 }
 
-/// What an import says about the profiles it imported (`rows`: `{existing?, updated?, colorTable?, cameraModel?,
-/// unmapped?}` each, see [`profile_row_note`]): how many are new, how many were updated by a new version of their file,
-/// how many were there already (the same file again), and for
-/// each what of them can't be used — their colour table (missing from its file, or not supported), the
+/// What an import says about the profiles it imported (`rows`: `{existing?, updated?, colorTable?, tableError?,
+/// curveAssumed?, cameraModel?, unmapped?}` each, see [`profile_row_note`]): how many are new, how many were updated by
+/// a new version of their file, how many were there already (the same file again), and for
+/// each what of them can't be used — their colour table (and why), the
 /// camera they are made for — and the settings they don't carry over. Each clause speaks of its own profiles only.
 fn profile_news(rows: &[Value], news: &mut ImportNews) {
     let (old, new): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|i| i["existing"] == true);
@@ -2994,14 +3007,21 @@ fn profile_notes(rows: &[&Value]) -> String {
     out
 }
 
-/// What the toast says about one imported profile's row (`{colorTable?, cameraModel?}`): fixed messages with the
-/// camera as a parameter, so each is one translatable message (the row's English `note` is for the control channel,
-/// never looked up). `None`: nothing to say.
+/// What the toast says about one imported profile's row (`{colorTable?, tableError?, curveAssumed?, cameraModel?}`):
+/// fixed messages with the reason and the camera as parameters, so each is one translatable message (the row's
+/// English `note` is for the control channel, not looked up). `None`: nothing to say.
 pub(crate) fn profile_row_note(r: &Value) -> Option<String> {
+    let reason = r["tableError"].as_str().map(str::trim).filter(|e| !e.is_empty());
     let mut said: Vec<String> = Vec::new();
-    match r["colorTable"].as_str() {
-        Some("notSupported") => said.push(crate::i18n::tr("its colour table isn't supported yet").to_string()),
-        Some("missing") => said.push(crate::i18n::tr("its colour table is missing from its file").to_string()),
+    match (r["colorTable"].as_str(), reason) {
+        (Some("notSupported"), Some(reason)) => said.push(crate::i18n::tr_format!("its colour table can't be used: {reason}", reason = reason)),
+        (Some("notSupported"), None) => said.push(crate::i18n::tr("its colour table can't be used").to_string()),
+        (Some("unreadable"), Some(reason)) => said.push(crate::i18n::tr_format!("its colour table can't be read now: {reason}", reason = reason)),
+        (Some("unreadable"), None) => said.push(crate::i18n::tr("its colour table can't be read now").to_string()),
+        (Some("missing"), _) => said.push(crate::i18n::tr("its colour table is missing from its file").to_string()),
+        (Some("supported"), _) if r["curveAssumed"] == true => {
+            said.push(crate::i18n::tr("its colour table applies with an assumed tone curve (Rec. 2020's)").to_string());
+        }
         _ => {}
     }
     if let Some(camera) = r["cameraModel"].as_str().filter(|c| !c.trim().is_empty()) {
