@@ -555,6 +555,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.faceBoxes" => Some(u.face_boxes),
         "view.focusPoint" => Some(u.settings.focus_point),
         "view.zoomToFocus" => Some(u.settings.zoom_to_focus),
+        "view.appLogo" => Some(u.settings.show_app_logo),
         "view.filmstrip" => Some(u.filmstrip),
         "view.frameRate" => Some(u.frame_rate),
         "view.histogram" => Some(u.histogram),
@@ -786,6 +787,10 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                     let on = if k.is_dark() { s.dark_theme.kind() == k } else { s.light_theme.kind() == k };
                     v.push(item("view.theme", json!({"theme": k.id()}), k.label(), None, true, Some(on)));
                 }
+            }
+            if app.title_bar_icon_hideable {
+                v.push(MenuNode::Separator);
+                v.push(item("view.appLogo", Value::Null, "Show Application Logo", None, true, Some(s.show_app_logo)));
             }
             v
         }

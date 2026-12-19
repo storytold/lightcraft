@@ -91,6 +91,8 @@ impl LightcraftApp {
             perf: Perf::default(),
             caches: Caches::default(),
             integrated_titlebar: false,
+            title_bar_icon_hideable: false,
+            caption_icon_visible: true,
             window_movable: None,
             native_menu: false,
             native_shortcuts: Default::default(),

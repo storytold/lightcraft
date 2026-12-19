@@ -168,6 +168,10 @@ pub struct LightcraftApp {
     pub perf: Perf,
     /// macOS: the host draws the traffic lights over our top bar.
     pub integrated_titlebar: bool,
+    /// Windows: the host can hide the application icon in the native title bar (`view.appLogo`).
+    pub title_bar_icon_hideable: bool,
+    /// The caption-icon visibility last applied to the native window (`true` at window creation).
+    pub caption_icon_visible: bool,
     /// The `movable` flag last given to the window (macOS, `crate::title_bar::sync_movable`).
     pub window_movable: Option<bool>,
     /// The host installed a native menu bar (no in-window menus then).
