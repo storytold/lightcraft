@@ -97,7 +97,7 @@ fn catalogs_load() {
 
 /// `locales/*.json`, sorted.
 fn catalog_files() -> Vec<std::path::PathBuf> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let dir = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("locales");
     let mut files: Vec<std::path::PathBuf> =
         std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.extension().is_some_and(|ext| ext == "json")).collect();
     files.sort();
@@ -365,7 +365,7 @@ const UNPAINTABLE: [char; 3] = ['▸', '▾', '✕'];
 
 #[test]
 fn translated_catalogs_do_not_use_missing_menu_triangles() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let dir = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("locales");
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|ext| ext != "json") {
@@ -633,7 +633,7 @@ fn source_strings_use_paintable_symbols() {
     // noncharacters are sentinels (an IndexedDB key range's end), never shown
     let text = |ch: char| u32::from(ch) & 0xfffe != 0xfffe && !matches!(ch, '\u{fdd0}'..='\u{fdef}') && !ch.is_control();
     let checked = |ch: &char| !ch.is_ascii() && !ch.is_whitespace() && !ch.is_alphanumeric() && !cjk_only(*ch) && text(*ch);
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
     for group in ["crates", "apps"] {
         for krate in std::fs::read_dir(root.join(group)).unwrap() {
@@ -1486,7 +1486,7 @@ fn whats_new_lines() -> Vec<&'static str> {
 /// `locales/<code>-formats.json` (the catalog `build.rs` compiles into `tr_format!`), without
 /// empty translations.
 fn formats_catalog(code: &str) -> BTreeMap<String, String> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("locales/{code}-formats.json"));
+    let path = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join(format!("locales/{code}-formats.json"));
     let mut messages: BTreeMap<String, String> =
         std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     messages.retain(|_, text| !text.is_empty());
@@ -1498,7 +1498,7 @@ fn formats_catalog(code: &str) -> BTreeMap<String, String> {
 fn format_messages() -> std::collections::BTreeSet<String> {
     let mut all: std::collections::BTreeSet<String> =
         Locale::ALL.iter().filter(|language| **language != Locale::En).flat_map(|language| formats_catalog(language.code()).into_keys()).collect();
-    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut dirs = vec![lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("src")];
     while let Some(dir) = dirs.pop() {
         for path in std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()) {
             if path.is_dir() {
