@@ -41,6 +41,19 @@
 //!   `<= N` are skipped as stale;
 //! - after the log rewrite: the new snapshot + exactly the records `> N`.
 //!
+//! **When to compact** ([`SnapshotPolicy`]): a snapshot rewrites the whole catalog, so it is due
+//! when the log has grown to a share of the snapshot's size, not after a fixed number of changes.
+//! Writing then stays proportional to what changed: an import rewrites a few times the final
+//! snapshot in all, where compacting every 2000 records rewrote it once per 2000 photos. (That
+//! holds up to a snapshot of four times [`SnapshotPolicy::log_cap_bytes`], 1 GB; beyond it the log
+//! reaches the cap first, and the snapshot is rewritten once per 256 MB of log.)
+//! Over a store whose append rewrites the whole file ([`Store::appends_in_place`] false: the
+//! browser's) the journal compacts by the log's length alone ([`SnapshotPolicy::whole_file_appends`]).
+//!
+//! Closing a library compacts its log too, unless the snapshot is large and the log still short
+//! ([`Journal::wants_snapshot_on_close`]): quitting after a few changes doesn't rewrite a large
+//! catalog, and after a quit a log is never left long.
+//!
 //! At most one snapshot is in flight; a synchronous [`Journal::snapshot`] and dropping the journal
 //! first wait for it, so an older snapshot can never replace a newer one.
 //!
@@ -152,15 +165,58 @@ const FILM_FORMAT_VERSION: u32 = 25;
 pub const VERSION: u32 = 25;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
+///
+/// The log is worth compacting once it is long (`max_records` or `max_bytes`) **and** has grown
+/// to `1 / snapshot_share` of the snapshot it would replace; or, whatever the snapshot's size,
+/// once it reaches `log_cap_bytes` (what opening the library has to replay stays bounded).
 #[derive(Clone, Copy, Debug)]
 pub struct SnapshotPolicy {
     pub max_records: u64,
     pub max_bytes: u64,
+    /// The log must also have reached this share of the snapshot's size: 4 = a quarter of it.
+    /// 0: no such condition (a long log is compacted whatever the snapshot's size).
+    pub snapshot_share: u64,
+    /// A log this large is compacted in any case, with one exception: after a compaction fails, the next
+    /// attempt waits for another `max_records` records, so the log can pass this size while writes keep failing.
+    pub log_cap_bytes: u64,
+    /// Closing the library compacts whatever log there is while the snapshot is at most this
+    /// large (rewriting it is quick, and the next open has nothing to replay). A larger snapshot
+    /// is rewritten on close only once the log is long (`max_records` or `max_bytes`): after a
+    /// quit, a log is never longer than that, so what a damaged record in it can cost stays what
+    /// it was. (A session that ends without a quit leaves the log as long as it had grown.)
+    pub close_bytes: u64,
 }
 
 impl Default for SnapshotPolicy {
     fn default() -> Self {
-        SnapshotPolicy { max_records: 2000, max_bytes: 16 << 20 }
+        SnapshotPolicy { max_records: 2000, max_bytes: 16 << 20, snapshot_share: 4, log_cap_bytes: 256 << 20, close_bytes: 64 << 20 }
+    }
+}
+
+impl SnapshotPolicy {
+    /// The policy for a store whose append rewrites the whole log ([`Store::appends_in_place`] is `false`: the
+    /// browser's): compacted by the log's length alone, the rule before the share (`snapshot_share` 0), so a save
+    /// never rewrites more than a log of 2000 records or 16 MB, however large the snapshot is.
+    pub fn whole_file_appends() -> Self {
+        SnapshotPolicy { snapshot_share: 0, ..SnapshotPolicy::default() }
+    }
+
+    /// Whether a log of `records` records and `bytes` bytes is due for compaction into a snapshot
+    /// that is now `snapshot_bytes` long.
+    pub fn due(&self, records: u64, bytes: u64, snapshot_bytes: u64) -> bool {
+        if bytes >= self.log_cap_bytes {
+            return true;
+        }
+        let share = match self.snapshot_share {
+            0 => true,
+            n => bytes >= snapshot_bytes / n,
+        };
+        self.long(records, bytes) && share
+    }
+
+    /// A log of this length is long (`max_records` or `max_bytes`), whatever the snapshot's size.
+    pub fn long(&self, records: u64, bytes: u64) -> bool {
+        records >= self.max_records || bytes >= self.max_bytes
     }
 }
 
@@ -285,6 +341,8 @@ pub struct Journal {
     /// `seq` of the last durable op.
     seq: u64,
     snapshot_seq: u64,
+    /// Size of `catalog.snap` (0: none yet).
+    snapshot_bytes: u64,
     /// The snapshot in the store is still in an older format (`Some(format)`): the library was
     /// not upgraded at open, because its files could not be kept or the upgrade could not be
     /// written. A later snapshot (a compaction, or closing) writes the upgrade then,
@@ -748,6 +806,7 @@ impl Journal {
         let snap = store.read(SNAPSHOT).map_err(io)?;
         let log = store.read(LOG).map_err(io)?;
         report.created = snap.is_none() && log.is_none();
+        let snapshot_bytes = snap.as_ref().map_or(0, |b| b.len() as u64);
         report.kept_files = store.keeps_replaced_formats();
         let (mut catalog, snapshot_seq, snapshot_version) = match &snap {
             Some(bytes) => {
@@ -771,22 +830,25 @@ impl Journal {
             }
         };
         report.snapshot_seq = snapshot_seq;
+        let policy = if store.appends_in_place() { SnapshotPolicy::default() } else { SnapshotPolicy::whole_file_appends() };
         let mut j = Journal {
             store,
             seq: snapshot_seq,
             snapshot_seq,
+            snapshot_bytes,
             behind: None,
             behind_at: (0, 0),
             kept_pending: None,
             kept_written: Vec::new(),
             log_records: 0,
             log_bytes: 0,
-            policy: SnapshotPolicy::default(),
+            policy,
             stats: PersistStats::default(),
             pending: None,
             retry_at_records: 0,
             tail_dirty: false,
-            snapshot_due: false,
+            // a repaired snapshot is only repaired in memory: the next compaction or the quit writes it
+            snapshot_due: !report.repaired.is_empty(),
         };
         let log = log.unwrap_or_default();
 
@@ -899,10 +961,13 @@ impl Journal {
         if report.created {
             // tiny: written directly, not counted as a compaction
             let empty = format!("{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"seq\":0,\"catalog\":{}}}\n", catalog.to_snapshot());
-            if let Err(e) = j.store.write_atomic(SNAPSHOT, empty.as_bytes()) {
-                log::warn!("catalog: can't write the new library's snapshot: {e}");
-                // Until its first snapshot is durable, even a new library is log-only.
-                j.behind = Some(0);
+            match j.store.write_atomic(SNAPSHOT, empty.as_bytes()) {
+                Ok(()) => j.snapshot_bytes = empty.len() as u64,
+                Err(e) => {
+                    log::warn!("catalog: can't write the new library's snapshot: {e}");
+                    // Until its first snapshot is durable, even a new library is log-only.
+                    j.behind = Some(0);
+                }
             }
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
@@ -1236,6 +1301,7 @@ impl Journal {
         // the snapshot is durable: it holds every op up to `seq`
         self.seq = seq;
         self.snapshot_seq = seq;
+        self.snapshot_bytes = timing.bytes;
         self.upgraded_later();
         let t2 = web_time::Instant::now();
         // A crash here leaves old records in the log; they are skipped by seq on load.
@@ -1330,6 +1396,7 @@ impl Journal {
         // Keep exactly the ones appended since (a crash before this rewrite skips the stale ones).
         let t1 = web_time::Instant::now();
         self.snapshot_seq = p.seq;
+        self.snapshot_bytes = timing.bytes;
         self.upgraded_later();
         if let Err(e) = self.store.write_atomic(LOG, &p.tail) {
             // the log stays whole (stale records are skipped on load); compact again later
@@ -1352,6 +1419,7 @@ impl Journal {
 
     fn record_snapshot(&mut self, t: SnapshotTiming) {
         self.snapshot_due = false;
+        self.snapshot_bytes = t.bytes;
         self.stats.snapshots += 1;
         self.stats.last_snapshot = t;
         self.stats.max_snapshot_ms = self.stats.max_snapshot_ms.max(t.total_ms);
@@ -1397,10 +1465,27 @@ impl Journal {
     pub fn wants_snapshot(&self) -> bool {
         self.pending.is_none()
             && self.log_records >= self.retry_at_records
-            && (self.snapshot_due
-                || self.unwritten().is_some()
-                || self.log_records >= self.policy.max_records
-                || self.log_bytes >= self.policy.max_bytes)
+            && (self.snapshot_due || self.unwritten().is_some() || self.policy.due(self.log_records, self.log_bytes, self.snapshot_bytes))
+    }
+
+    /// Whether closing the library should compact the log: the snapshot is in an older format
+    /// than this build's (an upgrade at open could not write it), or records are held back or an
+    /// append failed (a snapshot is a fresh file holding everything, so it saves what the log's
+    /// thread couldn't write), or there is a log and the snapshot is small enough to rewrite in
+    /// passing ([`SnapshotPolicy::close_bytes`]) or the log is long ([`SnapshotPolicy::long`];
+    /// during a session it may grow further, to its share of the snapshot, but after a quit it
+    /// isn't left that long). Nothing is lost either way: what isn't compacted stays in the log
+    /// and is replayed on open.
+    pub fn wants_snapshot_on_close(&self) -> bool {
+        self.behind.is_some()
+            || self.snapshot_due
+            || self.unwritten().is_some()
+            || (self.log_records > 0 && (self.snapshot_bytes <= self.policy.close_bytes || self.policy.long(self.log_records, self.log_bytes)))
+    }
+
+    /// Size of `catalog.snap` as last written or loaded (0: none yet).
+    pub fn snapshot_bytes(&self) -> u64 {
+        self.snapshot_bytes
     }
 
     pub fn seq(&self) -> u64 {
