@@ -356,3 +356,17 @@ fn creates_an_album_around_an_uploaded_photo() {
     assert_eq!((reply::field(&r.params, "title"), reply::field(&r.params, "primary_photo_id")), (Some("Wyoming & Montana 2026"), Some("987654")));
     assert!(signed_ok(&f.base, r, "access-secret"));
 }
+
+/// A secure connection that breaks while Flickr's status and headers are awaited, after the whole
+/// photo went, leaves the photo unconfirmed (CodeRabbit on #1120); one that breaks before the
+/// photo was out (the handshake, a certificate) is a plain failure.
+#[test]
+fn tls_breaking_after_the_whole_photo_went_leaves_it_unconfirmed() {
+    let after =
+        upload_send_error(http::PostError { error: HttpError::Tls("peer closed connection without sending TLS close_notify".into()), sent: true });
+    assert!(matches!(after, Error::Unconfirmed(_)) && after.outcome_unknown(), "{after:?}");
+    let before = upload_send_error(http::PostError { error: HttpError::Tls("invalid peer certificate".into()), sent: false });
+    assert!(matches!(before, Error::Http(HttpError::Tls(_))) && !before.outcome_unknown(), "{before:?}");
+    let stalled = upload_send_error(http::PostError { error: HttpError::Stalled, sent: true });
+    assert!(stalled.outcome_unknown(), "a stall after the send stays unknown: {stalled:?}");
+}
