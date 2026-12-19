@@ -39,6 +39,8 @@ struct DateItem {
 struct DateItems {
     shown: Vec<DateItem>,
     index: std::collections::HashMap<String, usize>,
+    /// The keys of every row of the tree, when `shown` is only the window in view.
+    all_keys: Option<std::collections::HashSet<String>>,
     stamp: u64,
 }
 impl craft::behavior::DisplayOrder<String> for DateItems {
@@ -80,14 +82,20 @@ impl DateItems {
         let index = shown.iter().enumerate().map(|(at, row)| (row.key.clone(), at)).collect();
         let mut hasher = std::hash::DefaultHasher::new();
         shown.hash(&mut hasher);
-        Self { shown, index, stamp: hasher.finish() }
+        Self { shown, index, all_keys: None, stamp: hasher.finish() }
     }
 
     /// The rows `built` of the tree, as the list's own source: it builds only these, the rows left
     /// out standing as the space above and below them (see `rows::rows_in_view`).
     fn windowed(mut self, built: std::ops::Range<usize>) -> Self {
+        let all_keys = self.shown.iter().map(|row| row.key.clone()).collect();
         let shown = self.shown.drain(built).collect();
-        Self::of(shown)
+        Self { all_keys: Some(all_keys), ..Self::of(shown) }
+    }
+
+    /// Whether the tree has a row `key`, built in this frame or left out of the window.
+    fn has_row(&self, key: &str) -> bool {
+        self.all_keys.as_ref().map_or_else(|| self.index.contains_key(key), |all| all.contains(key))
     }
 
     fn from_groups(ui: &egui::Ui, groups: &[lightcraft_catalog::DateGroup]) -> Self {
@@ -243,7 +251,7 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     if out.response.has_focus()
         && let Some(key) =
-            current_lead.or_else(|| ui.data(|d| d.get_temp::<String>(lead_id)).filter(|k| source.index.contains_key(k))).or_else(|| picked.cloned())
+            current_lead.or_else(|| ui.data(|d| d.get_temp::<String>(lead_id)).filter(|k| source.has_row(k))).or_else(|| picked.cloned())
     {
         let target = if key.len() < 10 {
             super::FocusedFolder::Branch { kind: "date", open_id: date_open_id(&key), key }

@@ -619,15 +619,22 @@ impl Pinned {
 struct SideRows {
     rows: Vec<SideRow>,
     index: HashMap<String, usize>,
+    /// The keys of every row the caller passed, when a long list builds only the rows in view.
+    all_keys: Option<std::collections::HashSet<String>>,
     stamp: u64,
 }
 
 impl SideRows {
-    fn new(rows: Vec<SideRow>) -> Self {
+    fn new(rows: Vec<SideRow>, all_keys: Option<std::collections::HashSet<String>>) -> Self {
         let index = rows.iter().enumerate().map(|(at, row)| (row.key.clone(), at)).collect();
         let mut hasher = std::hash::DefaultHasher::new();
         rows.hash(&mut hasher);
-        SideRows { rows, index, stamp: hasher.finish() }
+        SideRows { rows, index, all_keys, stamp: hasher.finish() }
+    }
+
+    /// Whether the list has a row `key`, built in this frame or left out of the window.
+    fn has_row(&self, key: &str) -> bool {
+        self.all_keys.as_ref().map_or_else(|| self.index.contains_key(key), |all| all.contains(key))
     }
 }
 
@@ -915,7 +922,9 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     }
     let SideSpec { salt, build_all, tree, .. } = spec;
     let want = scroll_target(ui);
-    let (mut rows, above, below) = if !build_all && rows.len() > WINDOW_FROM { built_rows(ui, rows, salt, want.as_ref()) } else { (rows, 0.0, 0.0) };
+    let windowed = !build_all && rows.len() > WINDOW_FROM;
+    let all_keys = windowed.then(|| rows.iter().map(|row| row.key.clone()).collect());
+    let (mut rows, above, below) = if windowed { built_rows(ui, rows, salt, want.as_ref()) } else { (rows, 0.0, 0.0) };
     // Distinguish the selected source without a new paint or hit owner. Change its text
     // role before constructing SideRows so both the count pin and the real row agree.
     if let Some(selected) = spec.selected
@@ -926,7 +935,7 @@ fn side_list_rows(ui: &mut egui::Ui, spec: SideSpec<'_>, rows: Vec<SideRow>) -> 
     if tree && let Some(deepest) = rows.iter().map(SideRow::steps).max() {
         note_steps(ui, deepest);
     }
-    let source = SideRows::new(rows);
+    let source = SideRows::new(rows, all_keys);
     // Keep virtual rows outside the framework container. Including their spacers in its
     // measured height can pass the size guard even though the visible rows themselves fit.
     if above > 0.0 {
@@ -1087,7 +1096,7 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
         .has_focus()
         .then(|| {
             current_lead
-                .or_else(|| ui.data(|d| d.get_temp::<String>(lead_id)).filter(|k| source.index.contains_key(k)))
+                .or_else(|| ui.data(|d| d.get_temp::<String>(lead_id)).filter(|k| source.has_row(k)))
                 .or_else(|| chosen.lead.clone())
                 .or_else(|| selected.map(str::to_owned))
         })
