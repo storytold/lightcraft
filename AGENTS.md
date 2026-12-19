@@ -68,14 +68,6 @@ LightCraft is a clean-room, open-source, pure-Rust photo library and non-destruc
 ### Layout
 L0 `geom`, `color`, `raster`, `fetch`, `sysmem`, `wincolor` -> L1 `raw`, `codecs`, `meta`, `develop`, `denoise-core`, `denoise`, `film`, `inpaint`, `faces`, `geocode`, `slideshow`, `scenes` (demo photos) -> L2 `pipeline`, `lensdb` -> L3 `catalog`, `gpu`, `preview`, `merge`, `segment` -> L4 `engine` -> L5 `ui-egui`, `mcp` -> apps `lightcraft` (desktop), `lightcraft-cli` (render, commands, MCP) and `lightcraft-web`. `testkit` holds test helpers, `xtask` holds the tooling. Nothing below L5 depends on egui, eframe, winit or rfd. Commands live in `crates/engine`; UI-only commands in `crates/ui-egui/src/menus.rs`. Export goes through `lightcraft_engine::export`. Text boxes use `TextField` (`crates/ui-egui/src/widgets/text_field.rs`).
 
-- **A refused command says why.** In the interface, run a command for the person (a click, a drop, a slider, a key)
-  with `app.act(id, params)`: a refusal shows its reason in a toast. It returns `None` then: say a success of your own
-  only on `Some`, or it writes over the reason. `app.quiet(…)` is for the few calls where a refusal is expected (say
-  why at the call); `app.run(…)` hands the `Result` back for code that deals with it (and for agents). Never
-  `let _ = app.run(…)`, nor `let _ = app.session.execute(…)` round it. A dropped `session.execute` that is meant
-  (not a person's action, or already inside `run`) says so on its line or the one above:
-  `// refusal expected: <reason>`. Better still, don't offer what would be refused.
-
 ### Checks
 - `cargo xtask ci --quick` runs fmt, clippy and the tests of the packages your branch changed, plus layers, assets, parity and the wasm check when they apply. `cargo xtask ci` is the full run; `cargo xtask layers`, `assets`, `parity`, `roots` and `wasm` run one check.
 - CI has a Windows leg (`.github/workflows/ci-windows.yml`): it runs when a pull request touches Windows-only code, and on pull requests labelled `full-ci`.

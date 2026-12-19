@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Refused commands say why
+- When something you click, drop, drag a slider for, choose from a menu or press a key for can't be done, a message
+  at the bottom of the photo says why ("No photos selected", "Nothing copied: use Copy Metadata first") and stays long enough to read. Before, most such clicks did nothing and said nothing; only a few places,
+  such as an export that couldn't start, explained themselves.
+- Nothing claims a success that didn't happen: pressing 3 with no photo selected no longer says "Rated ★★★", ⌘Z with
+  nothing to undo no longer says "Undo", and Auto, a preset or Paste Settings that couldn't be applied say why
+  instead of "applied".
+
 ### Automatic sources for spots near a photo's edge
 - A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
   that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
@@ -1797,15 +1805,6 @@
   Choose and Layout Image twice, and every command has a fixed place instead of sitting in a pile at the end of
   its menu.
 - Keyboard shortcuts are unchanged.
-
-### Refused commands say why
-- When something you click, drop, drag a slider for, choose from a menu or press a key for can't be done, a message
-  at the bottom of the photo says why ("No photos selected", "Nothing copied: use Copy Metadata first") and stays long enough to read. Before, most such clicks did nothing and said nothing; only a few places,
-  such as an export that couldn't start, explained themselves.
-- Nothing claims a success that didn't happen: pressing 3 with no photo selected no longer says "Rated ★★★", ⌘Z with
-  nothing to undo no longer says "Undo", and Auto, a preset or Paste Settings that couldn't be applied say why
-  instead of "applied".
-
 ### Sharper resampling in HDR and panorama merges
 - Merged photos (HDR and panorama) are resampled with a sharper filter (Lanczos-3 instead of bilinear). Moving a
   photo by half a pixel used to lose a third of its finest detail; now it keeps most of it, without halos around

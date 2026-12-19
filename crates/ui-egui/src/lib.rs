@@ -144,9 +144,10 @@ impl Refusal {
 /// itself (a partial import report) when there is one. A toast that is the raw error, or holds
 /// the reason already, is not repeated.
 fn refusal_toast(made: Option<String>, refusal: &Refusal) -> String {
-    let Some(made) = made else { return refusal.why.clone() };
-    let made = if refusal.error.is_empty() { made } else { made.replace(&refusal.error, &refusal.why) };
-    if made.to_lowercase().contains(&refusal.why.to_lowercase()) { made } else { format!("{made} · {}", refusal.why) }
+    let why = crate::i18n::tr(&refusal.why);
+    let Some(made) = made else { return why.to_string() };
+    let made = if refusal.error.is_empty() { made } else { made.replace(&refusal.error, why) };
+    if made.to_lowercase().contains(&why.to_lowercase()) { made } else { format!("{made} · {why}") }
 }
 
 /// A sentence starts with a capital, whatever the command wrote. Only when it starts with a word:

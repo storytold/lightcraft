@@ -83,19 +83,35 @@ impl LightcraftApp {
                 self.toast(ctx, e);
             }
         }
+        // a refused preset import keeps its reason: the photos below may toast too, and would write over it
+        let mut refusal = None;
         if !drop.presets.is_empty() {
             // presets live in a library: with none open they would go with the session it replaces
             if panels::library_problem::holds_drops(self) {
                 self.toast(ctx, crate::i18n::tr("Open a library first, then drop the presets again"));
-            } else {
-                self.act("file.importPresets", serde_json::json!({"paths": drop.presets}));
+            } else if self.act("file.importPresets", serde_json::json!({"paths": drop.presets})).is_none() {
+                refusal = self.ui.toast.take().map(|t| t.0);
             }
         }
-        if drop.photos.is_empty() {
+        self.import_dropped_photos(ctx, drop.photos);
+        if let Some(said) = refusal {
+            let text = match self.ui.toast.take() {
+                Some((photos, ..)) => format!("{said} · {photos}"),
+                None => said,
+            };
+            self.toast_for(ctx, text, crate::REFUSAL_SECONDS);
+        }
+    }
+
+    /// The photos and folders of a drop: held for a library not yet open, else to the import review
+    /// (or straight in, Settings ▸ Import).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn import_dropped_photos(&mut self, ctx: &egui::Context, photos: Vec<String>) {
+        if photos.is_empty() {
             return;
         }
         // no library open yet (the launch list, a library that failed to open): they wait for one
-        let Some(photos) = panels::library_problem::hold_dropped(self, ctx, drop.photos) else { return };
+        let Some(photos) = panels::library_problem::hold_dropped(self, ctx, photos) else { return };
         if self.lightroom.is_some() {
             self.toast(ctx, crate::i18n::tr("Finish Lightroom catalog import before adding photos"));
             return;

@@ -152,6 +152,17 @@ fn an_interface_command_that_wraps_an_engine_command_says_the_reason_only() {
     }
 }
 
+/// A refused interface command ends before the follow-up that sets the status for agents: the
+/// status still has to be its error, not whatever an earlier command left.
+#[test]
+fn a_refused_interface_command_sets_the_status() {
+    let mut app = app();
+    app.session.selection = Default::default();
+    app.ui.status = "an earlier error".into();
+    assert_eq!(app.act("dialog.allMetadata", json!({})), None);
+    assert!(app.ui.status.contains("photo.allMetadata"), "the status is this command's error: {}", app.ui.status);
+}
+
 /// A reason that starts with a file's name or a path keeps its spelling; one that starts with a
 /// word gets its capital.
 #[test]

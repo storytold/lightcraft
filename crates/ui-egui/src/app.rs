@@ -511,10 +511,18 @@ impl LightcraftApp {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
             // shows and closes a panel within one frame doesn't leave it stale
             self.ui.forget_hidden_panels_once_shown();
-            if r.is_ok() {
-                docking::reveal_command(self, id).map_err(Refusal::plain)?;
+            if r.is_ok()
+                && let Err(error) = docking::reveal_command(self, id)
+            {
+                let refusal = Refusal::plain(error);
+                self.ui.status = refusal.error.clone();
+                return Err(refusal);
             }
-            return r.map_err(Refusal::plain);
+            return r.map_err(|error| {
+                let refusal = Refusal::plain(error);
+                self.ui.status = refusal.error.clone();
+                refusal
+            });
         }
         let params = if id == "crop.aspect"
             && params.get("aspect").and_then(Value::as_str) == Some("toggle")

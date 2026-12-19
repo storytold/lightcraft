@@ -696,8 +696,10 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if let Some(mode) = crate::widgets::labeled_dropdown(ui, "upright", "Perspective Correction", "", &modes, d.geometry.upright) {
             let r = app.act("geometry.upright", json!({"mode": mode}));
             upright_note(app, ui.ctx(), r.as_ref());
-            // Guided starts drawing guides on the photo; any other mode stops it
-            app.ui.tool = if mode == Upright::Guided { "guidedUpright".into() } else { String::new() };
+            // Guided starts drawing guides on the photo; any other mode stops it. A refused change leaves the tool as it is.
+            if r.is_some() {
+                app.ui.tool = if mode == Upright::Guided { "guidedUpright".into() } else { String::new() };
+            }
         }
         let guided = d.geometry.upright == lightcraft_develop::Upright::Guided;
         ui.horizontal_wrapped(|ui| {
