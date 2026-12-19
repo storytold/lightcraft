@@ -1587,6 +1587,48 @@ fn auto_sync_refits_a_crop_when_only_the_lock_changes() {
     }
 }
 
+#[test]
+fn auto_sync_lock_only_fits_the_straightened_target() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [tall.0]})).unwrap();
+    s.execute("crop.straighten", &json!({"angle": 10.0})).unwrap();
+    let before = s.develop_of(tall).unwrap().crop.geometry;
+    s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+    let active = active_dev(&s).crop.geometry;
+    assert_ne!(before.angle, active.angle);
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("crop.aspect", &json!({"aspect": "3x2"})).unwrap();
+    assert_eq!(active_dev(&s).crop.geometry, active);
+    let target = s.develop_of(tall).unwrap();
+    let (w, h) = s.oriented_dims(tall, target.orientation).unwrap();
+    let g = target.crop.geometry;
+    assert_eq!(target.crop.aspect, active_dev(&s).crop.aspect);
+    assert_eq!(g.angle, before.angle);
+    assert!(g.is_within_image(w, h), "{g:?}");
+    assert!((g.rect_px(w, h).aspect() - 3.0 / 2.0).abs() < 1e-6);
+}
+
+#[test]
+fn auto_sync_toggle_centres_the_target_then_preserves_its_geometry_on_unlock() {
+    let mut s = demo();
+    let (a, _, tall) = photos_by_shape(&mut s);
+    s.execute("library.select", &json!({"ids": [a.0, tall.0], "active": a.0})).unwrap();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.2, 0.5, 0.8]})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+    let locked = s.develop_of(tall).unwrap().crop;
+    assert!(locked.aspect.is_some());
+    assert!((crop_px(&s, tall).aspect() - crop_px(&s, a).aspect()).abs() < 1e-6);
+    s.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+    let unlocked = s.develop_of(tall).unwrap().crop;
+    assert!(unlocked.aspect.is_none());
+    assert_eq!(unlocked.geometry, locked.geometry);
+    let c = locked.geometry.rect.center();
+    let centre = lightcraft_geom::Rect::UNIT.center();
+    assert!((c.x - centre.x).abs() < 1e-6 && (c.y - centre.y).abs() < 1e-6, "{c:?}");
+}
+
 /// A new crop rect on the active photo goes over with its angle (issue #5909) and is refitted to a
 /// photo of another shape, staying inside it.
 #[test]
