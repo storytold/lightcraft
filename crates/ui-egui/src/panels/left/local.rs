@@ -128,6 +128,8 @@ const RESTORE: &str = "local:restoreHidden";
 /// Maximum descendant folders opened automatically by a recursive expand in Local so expanding
 /// a huge OS root like Home cannot spawn unbounded directory-listing threads (#3629).
 pub(super) const MAX_LOCAL_EXPAND_DIRS: usize = 256;
+/// Bound concurrent filesystem work even when several recursive expansions overlap.
+const MAX_LOCAL_FS_WORKERS: usize = 32;
 
 /// How many levels below its place a Local folder still gets a row.
 const MAX_ROW_DEPTH: usize = if MAX_DEPTH < 8 { MAX_DEPTH } else { 8 };
@@ -687,6 +689,7 @@ pub(crate) fn fs_cached<T: Clone + Send + 'static>(ui: &egui::Ui, kind: &'static
 /// [`fs_cached`] without a `Ui`: the same answers, kept and refreshed the same way, for code that
 /// runs between frames (a command) and must not read the disk itself.
 fn fs_cached_ctx<T: Clone + Send + 'static>(ctx: &egui::Context, kind: &'static str, path: &str, every: f64, f: fn(&str) -> T) -> Option<T> {
+    use std::sync::atomic::Ordering;
     struct Entry<T> {
         value: Option<T>,
         at: Option<f64>,
@@ -704,19 +707,20 @@ fn fs_cached_ctx<T: Clone + Send + 'static>(ctx: &egui::Context, kind: &'static 
         }
     };
     let lock = |c: &Cell<T>| c.lock().unwrap_or_else(std::sync::PoisonError::into_inner).value.clone();
+    let running = fs_running_counter(ctx);
     let start = {
         let mut e = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let due = !e.running && e.at.is_none_or(|at| now - at >= every || now < at);
-        if due {
+        // When all slots are busy, keep the entry due. A completing worker requests a repaint.
+        let start = !e.running
+            && e.at.is_none_or(|at| now - at >= every || now < at)
+            && running.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_LOCAL_FS_WORKERS).then(|| n + 1)).is_ok();
+        if start {
             e.running = true;
             e.at = Some(now);
         }
-        due
+        start
     };
     if start {
-        use std::sync::atomic::Ordering;
-        let running = fs_running_counter(ctx);
-        running.fetch_add(1, Ordering::AcqRel);
         // (settled when the work ends however it ends: a listing that panics must not stay running, nor keep
         // the count up, which `Headless::busy` waits on)
         struct Settle<T> {
@@ -732,7 +736,7 @@ fn fs_cached_ctx<T: Clone + Send + 'static>(ctx: &egui::Context, kind: &'static 
                 self.repaint.request_repaint();
             }
         }
-        let (path, settle) = (path.to_string(), Settle { cell: cell.clone(), count: running.clone(), repaint: ctx.clone() });
+        let (path, settle) = (path.to_string(), Settle { cell: cell.clone(), count: running, repaint: ctx.clone() });
         let work = move || {
             let v = f(&path);
             settle.cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).value = Some(v);
@@ -752,6 +756,22 @@ mod tests {
     use super::local_places;
     use crate::widgets::elide_head;
 
+    #[test]
+    fn a_busy_filesystem_cache_retries_once_a_worker_slot_is_free() {
+        use std::sync::atomic::Ordering;
+        let ctx = egui::Context::default();
+        let running = super::fs_running_counter(&ctx);
+        running.store(super::MAX_LOCAL_FS_WORKERS, Ordering::Release);
+        assert_eq!(super::fs_cached_ctx(&ctx, "worker-limit-test", "folder", 60.0, |_| true), None);
+        assert_eq!(running.load(Ordering::Acquire), super::MAX_LOCAL_FS_WORKERS);
+
+        running.fetch_sub(1, Ordering::AcqRel);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while super::fs_cached_ctx(&ctx, "worker-limit-test", "folder", 60.0, |_| true).is_none() {
+            assert!(std::time::Instant::now() < deadline, "the skipped read should be immediately eligible to retry");
+            std::thread::yield_now();
+        }
+    }
     #[test]
     fn the_standard_places_under_a_home_are_built_in_and_nothing_else_is() {
         let home = "/home/example";

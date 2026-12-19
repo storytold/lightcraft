@@ -744,11 +744,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     {
         return;
     }
-    if !claimed_branch.is_empty() {
-        for (id, _, _) in claimed_branch {
-            fire_command(app, ctx, id, false);
-        }
-        return;
+    // The runtime already removed the captured chords from input. Keep processing the other
+    // keys in this frame through the normal focus and shortcut checks.
+    for (id, _, _) in claimed_branch {
+        fire_command(app, ctx, id, false);
     }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
         return;
