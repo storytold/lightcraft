@@ -1,7 +1,10 @@
 //! Imported profiles: `.cube` 3D LUTs used as creative profiles (Amount 0–200 % like the
-//! built-in ones). A library on disk keeps a copy of each file in its `Profiles/` folder; the
-//! list lives in the library's prefs and the LUTs are registered with the pipeline when the
-//! library opens.
+//! built-in ones), and profiles written as XMP files (`crs:PresetType="Look"`, see
+//! [`crate::look_profiles`]), which carry develop settings of their own and may carry a colour
+//! table. A library on disk keeps a copy of each file in its `Profiles/` folder; the list lives in
+//! the library's prefs, and the session's catalogue of what they render with
+//! ([`lightcraft_pipeline::imported::ImportedProfiles`], `Session::media.imported_profiles`) is
+//! rebuilt from them when the library opens. Render jobs take a snapshot of that catalogue.
 
 use std::path::{Path, PathBuf};
 
@@ -17,11 +20,245 @@ pub struct LutProfile {
     pub id: String,
     pub name: String,
     pub group: String,
-    /// The library's copy of the `.cube` file (empty without a library on disk).
+    /// The library's copy of the `.cube` (or `.xmp`) file (empty without a library on disk).
     pub file: String,
+    /// What a profile read from an XMP file brings besides its name (`None`: a `.cube` LUT).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<LookInfo>,
 }
 
-fn profiles_dir(s: &Session) -> Option<PathBuf> {
+/// A profile read from an XMP file (`crs:PresetType="Look"`).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LookInfo {
+    /// `crs:UUID`, lower case (empty when the file has none): what presets name it by first.
+    #[serde(default)]
+    pub uuid: String,
+    /// Whether its Amount slider means anything (`crs:SupportsAmount`); without, it applies fully.
+    #[serde(default = "yes")]
+    pub supports_amount: bool,
+    /// Its own develop settings (partial, like a preset's), applied at the profile's Amount.
+    #[serde(default)]
+    pub settings: Value,
+    /// Its colour table.
+    #[serde(default)]
+    pub color_table: ColorTable,
+    /// The camera it is made for (`crs:CameraModelRestriction`; empty: any). It is offered, and
+    /// renders, only for photos from that camera; `develop.profile` refuses it for another one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub camera_model: String,
+    /// It says it is made for standard dynamic range only (`crs:SupportsHighDynamicRange="False"`):
+    /// in an HDR render it shapes the range up to SDR white and leaves the headroom as it is.
+    /// (`crs:SupportsNormalDynamicRange`, `crs:SupportsColor` and `crs:SupportsMonochrome` are
+    /// informational: a profile applies the same way to colour and black-and-white photos and to
+    /// SDR renders, so they change nothing here.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sdr_only: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// The colour table of a profile read from XMP.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ColorTable {
+    /// It has none: its settings are the whole look.
+    #[default]
+    None,
+    /// It has one in a form LightCraft can't read yet: the profile renders without it.
+    NotSupported,
+    /// The file names one but doesn't hold it: the profile renders without it.
+    Missing,
+}
+
+impl ColorTable {
+    /// What an import or the profile list says about it (`None`: nothing to say).
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            ColorTable::None => None,
+            ColorTable::NotSupported => Some("its colour table isn't supported yet"),
+            ColorTable::Missing => Some("its colour table is missing from its file"),
+        }
+    }
+}
+
+impl LookInfo {
+    /// Whether a photo from camera `camera` (maker and model, as the catalog has it) may use it.
+    pub fn fits_camera<'a>(&self, camera: impl Into<lightcraft_pipeline::imported::PhotoCamera<'a>>) -> bool {
+        lightcraft_pipeline::imported::camera_matches(&self.camera_model, camera)
+    }
+}
+
+impl LutProfile {
+    /// The camera it is made for, when it is a profile read from XMP restricted to one.
+    pub fn camera_model(&self) -> Option<&str> {
+        self.look.as_ref().map(|l| l.camera_model.as_str()).filter(|m| !m.is_empty())
+    }
+
+    /// Whether a photo from camera `camera` may use it (any photo, unless it is made for one camera).
+    pub fn fits_camera<'a>(&self, camera: impl Into<lightcraft_pipeline::imported::PhotoCamera<'a>>) -> bool {
+        let camera = camera.into();
+        self.look.as_ref().is_none_or(|l| l.fits_camera(camera))
+    }
+
+    /// Its colour table, when it is a profile read from XMP that has (or names) one.
+    pub fn missing_table(&self) -> Option<ColorTable> {
+        self.look.as_ref().map(|l| l.color_table).filter(|t| *t != ColorTable::None)
+    }
+
+    /// Its look's settings as the pipeline applies them (`None`: a `.cube` LUT).
+    pub fn look_settings(&self) -> Option<lightcraft_pipeline::profiles::Look> {
+        let look = self.look.as_ref()?;
+        let d = if look.settings.is_object() {
+            // (settings saved by a build that read more of them than this one does fall back to none)
+            lightcraft_develop::DevelopSettings::default().merged(&look.settings).unwrap_or_default()
+        } else {
+            lightcraft_develop::DevelopSettings::default()
+        };
+        // (a style the file states is the look's even when it is the default one)
+        let style_stated = look.settings.pointer("/vignette/style").is_some();
+        Some(lightcraft_pipeline::profiles::Look::with_style_stated(&d, look.supports_amount, style_stated))
+    }
+
+    /// Make everything it renders with its entry in `catalogue` (a session's imported profiles),
+    /// replacing whatever was there under its id: `lut` is its `.cube` table (`None` for a profile
+    /// read from XMP, or a `.cube` file that can't be read).
+    pub fn publish(&self, catalogue: &mut lightcraft_pipeline::imported::ImportedProfiles, lut: Option<lightcraft_pipeline::lut::Lut3d>) {
+        let look = self.look_settings();
+        let lut = if look.is_some() { None } else { lut };
+        let camera = self.camera_model().map(str::to_string);
+        let sdr_only = self.look.as_ref().is_some_and(|l| l.sdr_only);
+        catalogue.set(&self.id, lightcraft_pipeline::imported::Registration { lut, look, camera, sdr_only });
+    }
+
+    /// Whether `develop.profile` can put it on a photo: a LUT that is loaded in `catalogue`, or a
+    /// profile read from XMP (its settings are always there; a colour table it can't use is
+    /// reported, not refused).
+    pub fn usable(&self, catalogue: &lightcraft_pipeline::imported::ImportedProfiles) -> bool {
+        self.look.is_some() || catalogue.lut(&self.id).is_some()
+    }
+}
+
+/// Longest slug an imported profile's id is minted with, in bytes (slugs are ASCII). With its `-n`
+/// uniqueness suffix a minted id stays within [`MAX_COPY_STEM`], so it names its copy as it is.
+const MAX_ID_SLUG: usize = 96;
+
+/// Longest file stem of a profile's copy in `Profiles/` (file systems take 255 bytes per name).
+const MAX_COPY_STEM: usize = 128;
+
+/// Whether `id` has the shape every version of the app has minted imported profile ids in: `prefix`
+/// and a non-empty slug of lower-case ASCII letters, digits and `-` ([`crate::presets::slug`], then
+/// a `-n` suffix). Earlier versions didn't cap its length, so a long one is still well formed. This
+/// one check is what [`mint_id`] holds its ids to and what a library's prefs (anyone's to edit) are
+/// held to when the library opens ([`trusted`]): an id of another shape (a path, characters a file
+/// system refuses) was never minted.
+pub(crate) fn well_formed(id: &str, prefix: &str) -> bool {
+    id.strip_prefix(prefix).is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+}
+
+/// A new id for an imported profile named `text` (`group-name`): `prefix` and its slug capped at
+/// [`MAX_ID_SLUG`] bytes, with `-2`, `-3`… when `taken` holds it (`next`: the next suffix per slug,
+/// so a bundle of same-named profiles doesn't probe from 2 for each one). It is added to `taken`.
+/// `None` only when no well-formed id is left (never, in practice): the caller reports the file.
+pub(crate) fn mint_id(
+    prefix: &str,
+    text: &str,
+    taken: &mut std::collections::HashSet<String>,
+    next: &mut std::collections::HashMap<String, u32>,
+) -> Option<String> {
+    let full = crate::presets::slug(text);
+    // (a slug is ASCII: any byte length is a char boundary)
+    let slug = full.get(..MAX_ID_SLUG).unwrap_or(&full).trim_end_matches('-');
+    let slug = if slug.is_empty() { "profile" } else { slug };
+    let n = next.entry(slug.to_string()).or_insert(2);
+    let mut id = format!("{prefix}{slug}");
+    while taken.contains(&id) {
+        id = format!("{prefix}{slug}-{n}");
+        *n = n.checked_add(1)?;
+    }
+    if !well_formed(&id, prefix) {
+        return None;
+    }
+    taken.insert(id.clone());
+    Some(id)
+}
+
+/// The file stem of imported profile `id`'s copy in `Profiles/`: its slug, or for a long id (an
+/// earlier version minted them without a cap) the start of its slug and a hash of the whole id, so
+/// every well-formed id names one file there and two ids never name the same one. `None` when `id`
+/// isn't well formed ([`well_formed`]): it never names a file. The copy's path is checked against
+/// this wherever a copy is written, whatever the id came from, for every kind of imported profile
+/// (`.cube`, XMP and `.dcp`).
+///
+/// A stem Windows reserves for a device ([`windows_device_name`]: `con`, `nul`, `com1`…, also before
+/// an extension-like tail) gets a `_`: `nul.dcp` would write to the null device, and the profile
+/// would be missing or damaged the next time the library opens. No slug holds a `_`, so the name
+/// stays one id's.
+pub(crate) fn copy_stem(id: &str, prefix: &str) -> Option<String> {
+    if !well_formed(id, prefix) {
+        return None;
+    }
+    let stem = id.get(prefix.len()..)?;
+    if stem.len() > MAX_COPY_STEM {
+        let hash = lightcraft_denoise_core::hash::sha256_hex(id.as_bytes());
+        return Some(format!("{}-{}", stem.get(..MAX_COPY_STEM - 17)?.trim_end_matches('-'), hash.get(..16)?));
+    }
+    Some(if windows_device_name(stem) { format!("{stem}_") } else { stem.to_string() })
+}
+
+/// Make the library's Profiles folder `dir` ready for a batch's copies: why it can't be made, if it
+/// can't. That fails each file's copy, reported with the file ([`write_profile_copy`]), never the
+/// whole batch: the files a batch can't copy are `failed` rows whatever the reason, for every kind of
+/// profile.
+pub(crate) fn ready_profiles_dir(dir: Option<&Path>) -> Option<String> {
+    let d = dir?;
+    std::fs::create_dir_all(d).err().map(|e| format!("{}: {e}", d.display()))
+}
+
+/// Write `bytes` as a profile's copy `f` in the Profiles folder: a new file renamed into place, so an
+/// entry already under the name (a link planted in the folder) is replaced, never written through, and
+/// nothing half-written is left. `dir_error`: the folder couldn't be made ([`ready_profiles_dir`]).
+/// The error is the file's `failed` row; the batch goes on. The one writer of `.cube`, XMP and `.dcp`
+/// copies.
+pub(crate) fn write_profile_copy(f: &Path, bytes: &[u8], dir_error: Option<&str>) -> std::result::Result<(), String> {
+    if let Some(e) = dir_error {
+        return Err(e.to_string());
+    }
+    lightcraft_catalog::safe_file::write_atomic(f, bytes).map_err(|e| format!("{}: {e}", f.display()))
+}
+
+/// Whether Windows takes file name `stem` for a device, whatever follows its first `.`: `con`, `prn`,
+/// `aux`, `nul`, `com0`–`com9` and `lpt0`–`lpt9`, in any case.
+fn windows_device_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem).trim_end_matches(' ').to_ascii_lowercase();
+    match base.as_bytes() {
+        b"con" | b"prn" | b"aux" | b"nul" => true,
+        [b'c', b'o', b'm', d] | [b'l', b'p', b't', d] => d.is_ascii_digit(),
+        _ => false,
+    }
+}
+
+/// The imported profiles of a library's prefs (`list`) a session can use, and a note for each it
+/// can't: one whose id isn't well formed ([`well_formed`]), so it was never minted and can't name its
+/// copy in `Profiles/`. The prefs file is anyone's to edit, so this is where its ids become the
+/// session's. A long id an earlier version minted is kept (its copy name is [`copy_stem`]'s).
+pub fn trusted(list: Vec<LutProfile>) -> (Vec<LutProfile>, Vec<String>) {
+    let (out, refused): (Vec<_>, Vec<_>) = list.into_iter().partition(|p| well_formed(&p.id, LUT_PREFIX));
+    let notes = refused
+        .iter()
+        .map(|p| {
+            format!("imported profile “{}” was left out: its id `{}` can't name a file in the library's Profiles folder", p.name, p.id.escape_debug())
+        })
+        .collect();
+    (out, notes)
+}
+
+/// The prefix of an imported (`.cube` or XMP) profile's id.
+pub(crate) const LUT_PREFIX: &str = "lut:";
+
+pub(crate) fn profiles_dir(s: &Session) -> Option<PathBuf> {
     s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Profiles"))
 }
 
@@ -50,26 +287,35 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) {
             }
         }
     }
+    // Ids are only unique within a library: the session's catalogue is built anew from this
+    // library's list (nothing of the library open before stays under an id), and replaces the old
+    // one whole. Render jobs built before keep the snapshot they took.
+    let mut catalogue = lightcraft_pipeline::imported::ImportedProfiles::default();
     for p in &s.lut_profiles {
+        if p.look.is_some() {
+            // its settings are in the list; its file is kept for its colour table
+            p.publish(&mut catalogue, None);
+            continue;
+        }
         // an entry without a file (imported with no library on disk) has only its registration
         if p.file.is_empty() {
             continue;
         }
-        // the registry outlives a library: a LUT loaded under this id before (this library opened earlier in the
-        // session, or another one) goes first, so a file that can't be read leaves the profile unloaded
-        lightcraft_pipeline::lut::unregister(&p.id);
-        if let Some(l) = read_cube(Path::new(&p.file)).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok()) {
-            lightcraft_pipeline::lut::register(&p.id, l);
-        }
+        // a file that can't be read leaves the profile unloaded (nothing under its id)
+        let lut = read_cube(Path::new(&p.file)).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
+        p.publish(&mut catalogue, lut);
     }
+    s.media.imported_profiles = catalogue;
 }
 
-/// `.cube` files in `paths` (folders searched, zip bundles opened), and the files that couldn't
-/// be read with the reason (`[name, reason]`).
-fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<Value>) {
+/// `.cube` files in `paths` (folders searched, zip bundles opened), the files that couldn't be read with the reason
+/// (`[name, reason]`), and the zips among `paths` that couldn't be read or unpacked (reported here, so the profile XMP
+/// half doesn't read them again).
+fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<Value>, std::collections::HashSet<String>) {
     // (name, text, group)
     let mut out = Vec::new();
     let mut failed = Vec::new();
+    let mut failed_zips = std::collections::HashSet::new();
     let stem = |f: &Path| f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     for p in paths {
         let path = Path::new(p);
@@ -89,6 +335,7 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                 Ok(b) => b,
                 Err(e) => {
                     failed.push(json!([stem(path), e.to_string()]));
+                    failed_zips.insert(p.clone());
                     continue;
                 }
             };
@@ -97,6 +344,7 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                 Ok(e) => e,
                 Err(e) => {
                     failed.push(json!([stem(path), e]));
+                    failed_zips.insert(p.clone());
                     continue;
                 }
             };
@@ -124,12 +372,13 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                 Ok(t) => out.push((stem(path), t, None)),
                 Err(e) => failed.push(json!([stem(path), e.to_string()])),
             }
-        } else if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp")) {
-            // (a .dcp is a camera profile: `dcp_profiles::import_files` takes it)
-            failed.push(json!([stem(path), "not a .cube, .dcp or .zip file"]));
+        } else if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp") || x.eq_ignore_ascii_case("xmp")) {
+            // (a .dcp is a camera profile: `dcp_profiles::import_files` takes it; an .xmp
+            // profile is read by `look_profiles::files`)
+            failed.push(json!([stem(path), "not a .cube, .dcp, .xmp or .zip file"]));
         }
     }
-    (out, failed)
+    (out, failed, failed_zips)
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
@@ -140,10 +389,9 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "no paths"));
     }
     let dir = profiles_dir(s);
-    if let Some(d) = &dir {
-        std::fs::create_dir_all(d).map_err(|e| bad(C, format!("{}: {e}", d.display())))?;
-    }
-    let (files, mut failed) = cube_files(&paths);
+    // (a folder that can't be made fails each file's copy, reported with them)
+    let dir_error = ready_profiles_dir(dir.as_deref());
+    let (files, mut failed, failed_zips) = cube_files(&paths);
     let mut imported: Vec<Value> = Vec::new();
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
     // whole list from 2 for each one
@@ -161,7 +409,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
         // the same LUT imported again (name, group and table): keep the one there is. The name already
         // stands for the title, so a file without a TITLE line, named like it, is the same LUT. With a
-        // library on disk the copy in Profiles/ counts (a deleted one is imported again), else the registry
+        // library on disk the copy in Profiles/ counts (a deleted one is imported again), else the catalogue
         let same_table = |l: &lightcraft_pipeline::lut::Lut3d| {
             l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max
         };
@@ -172,10 +420,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                     .and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok())
                     .is_some_and(|l| same_table(&l))
             } else {
-                lightcraft_pipeline::lut::get(&p.id).is_some_and(|l| same_table(&l))
+                s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l))
             }
         };
-        let same = s.lut_profiles.iter().find(|p| p.name == display && p.group == group && same_copy(p));
+        let same = s.lut_profiles.iter().find(|p| p.look.is_none() && p.name == display && p.group == group && same_copy(p));
         if let Some(p) = same {
             // twice in one batch (a folder and its zip): one entry
             if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
@@ -183,38 +431,54 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             }
             continue;
         }
-        let slug = crate::presets::slug(&format!("{group}-{display}"));
-        let mut id = format!("lut:{slug}");
-        let n = next_suffix.entry(slug.clone()).or_insert(2);
-        while taken.contains(&id) {
-            id = format!("lut:{slug}-{n}");
-            *n += 1;
-        }
-        taken.insert(id.clone());
+        let Some(id) = mint_id(LUT_PREFIX, &format!("{group}-{display}"), &mut taken, &mut next_suffix) else {
+            failed.push(json!([name, "no free profile id is left for it"]));
+            continue;
+        };
         let file = match &dir {
             Some(d) => {
-                let f = d.join(format!("{}.cube", id.trim_start_matches("lut:")));
-                // a new file renamed into place: an entry already under the name (a link planted
-                // in the Profiles folder) is replaced, never written through
-                lightcraft_catalog::safe_file::write_atomic(&f, text.as_bytes()).map_err(|e| bad(C, format!("{}: {e}", f.display())))?;
+                let Some(stem) = copy_stem(&id, LUT_PREFIX) else {
+                    taken.remove(&id);
+                    failed.push(json!([name, format!("profile id `{}` can't name a file", id.escape_debug())]));
+                    continue;
+                };
+                let f = d.join(format!("{stem}.cube"));
+                // a copy that can't be written (disk full, no access, no folder) fails this file only
+                if let Err(e) = write_profile_copy(&f, text.as_bytes(), dir_error.as_deref()) {
+                    taken.remove(&id);
+                    failed.push(json!([name, e]));
+                    continue;
+                }
                 f.to_string_lossy().to_string()
             }
             // no library on disk: the registered LUT is all this session needs (a copy would only
             // be read back when a library opens, and that takes its own list from its prefs)
             None => String::new(),
         };
-        lightcraft_pipeline::lut::register(&id, lut);
-        s.lut_profiles.push(LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file });
+        let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None };
+        p.publish(&mut s.media.imported_profiles, Some(lut));
+        s.lut_profiles.push(p);
         imported.push(json!({"id": id, "name": display, "group": group}));
     }
+    // profiles written as XMP (`crs:PresetType="Look"`) among them. A zip the `.cube` half couldn't read or unpack
+    // is reported once, by it: it isn't read again. (Not by comparing rows: two files with the same name failing the
+    // same way are two rows.)
+    let look_paths: Vec<String> = paths.iter().filter(|p| !failed_zips.contains(*p)).cloned().collect();
+    let (looks, look_failed) = crate::look_profiles::files(&look_paths);
+    failed.extend(look_failed);
+    let looks = crate::look_profiles::add(s, looks, false)?;
+    imported.extend(looks.rows);
+    failed.extend(looks.failed);
+    let skipped = looks.skipped;
     // camera profiles (.dcp) among them
     let (cameras, camera_failed) = super::dcp_profiles::import_files(s, &paths)?;
     imported.extend(cameras);
     failed.extend(camera_failed);
-    s.save_prefs()?;
-    // presets that name these profiles use them now
+    // presets that name these profiles use them now, also when the list can't be saved (the profiles are this
+    // session's either way; the failed save is the command's error)
     crate::profile_refs::refresh(s);
-    Ok(json!({"imported": imported, "failed": failed}))
+    s.save_prefs()?;
+    Ok(json!({"imported": imported, "failed": failed, "skipped": skipped}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -224,7 +488,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Profiles",
             [],
             None,
-            "{paths: [.cube / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?}], failed} (existing: true when that profile was already imported and nothing was added)",
+            "{paths: [.cube / .xmp / .dcp file, folder or .zip]} — 3D LUTs become creative profiles (Amount 0–200 %; rendered on the CPU) in the profile browser's groups (folder / zip name, else Imported); profiles written as XMP (crs:PresetType=\"Look\") become creative profiles in their own group whose develop settings apply at the Amount (their colour tables aren't read yet: such a row has colorTable + note); DNG camera profiles (.dcp, the user's own) become camera profiles (dcp: ids, group Camera Profiles) that replace a raw file's colour model when it is decoded → {imported: [{id, name, group | cameraModel, existing?, colorTable?, note?}], failed, skipped: [[file, \"replaced by <file>\" | \"not imported: …\"]]} (existing: true when that profile was already imported and nothing was added; updated: true beside it when the file is a new version of a profile read from XMP that changes what it is or renders with; skipped: profile XMP files a later file of the batch stands in for, the same profile, the last one read wins; or one without a UUID that two profiles with different UUIDs share a name and group with; or one whose profile's versions replace different profiles of the library, none with its UUID)",
             always,
             import
         ),
@@ -240,10 +504,33 @@ pub fn specs() -> Vec<CommandSpec> {
             if profiles_dir(s).is_some_and(|d| Path::new(&gone.file).starts_with(d)) {
                 let _ = std::fs::remove_file(&gone.file);
             }
-            lightcraft_pipeline::lut::unregister(&id);
-            s.save_prefs()?;
+            s.media.imported_profiles.remove(&id);
+            // (presets stop naming it before the save, which may fail: it is gone from the session either way)
             crate::profile_refs::refresh(s);
+            s.save_prefs()?;
             Ok(json!({"deleted": id}))
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    /// Windows takes these stems for devices, also before an extension-like tail: a copy never gets one, and the name
+    /// it gets instead is no other id's.
+    #[test]
+    fn a_copy_stem_is_never_a_windows_device_name() {
+        for stem in ["con", "prn", "aux", "nul", "com1", "com9", "lpt1", "lpt9"] {
+            for prefix in [super::LUT_PREFIX, super::super::dcp_profiles::DCP_PREFIX] {
+                let id = format!("{prefix}{stem}");
+                let copy = super::copy_stem(&id, prefix).unwrap();
+                assert!(!super::windows_device_name(&copy), "{id} → {copy}");
+                assert!(!super::well_formed(&format!("{prefix}{copy}"), prefix), "no id has its name: {copy}");
+            }
+        }
+        assert!(super::windows_device_name("CON.something") && super::windows_device_name("nul.tar.gz"));
+        for fine in ["console", "com10", "lpt", "nul-2", "aux1"] {
+            assert!(!super::windows_device_name(fine), "{fine}");
+            assert_eq!(super::copy_stem(&format!("lut:{fine}"), super::LUT_PREFIX).as_deref(), Some(fine));
+        }
+    }
 }

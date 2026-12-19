@@ -60,6 +60,42 @@ fn ids_json(ids: &[PhotoId]) -> Vec<u64> {
     ids.iter().map(|i| i.0).collect()
 }
 
+/// #5904: even the parallel work *inside* a decode must leave the interactive pool free.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn background_preview_decodes_leave_the_interactive_pool_free() {
+    let (mut s, root, ids) = library("prep-pool", 3);
+    let interactive = rayon::broadcast(|_| std::thread::current().id());
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.prep.set_light(true);
+    let light = s.prep.light.clone();
+    let load = s.media.file_loader.take().unwrap();
+    s.media.reduced_loader = None;
+    s.media.file_loader = Some(std::sync::Arc::new(move |path, edge, with| {
+        let worker = || std::thread::current().id();
+        tx.send((rayon::join(worker, worker), crate::memory::is_background(), rayon::current_num_threads())).unwrap();
+        // The user goes idle during the first decode. At least one photo is still in the queue.
+        light.store(false, Ordering::Relaxed);
+        load(path, edge, with)
+    }));
+    let r = s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids), "background": true, "wait": true})).unwrap();
+    assert_eq!(r["failed"], 0, "{r}");
+    let decodes: Vec<_> = rx.try_iter().collect();
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(decodes.len(), ids.len());
+    let cores = std::thread::available_parallelism().map_or(0, |n| n.get());
+    if cores >= 4 {
+        assert!(decodes.iter().any(|d| d.2 > decodes[0].2), "the same build should speed up at idle");
+    } else {
+        lightcraft_testkit::skip!(System, "the idle speed-up needs 4 or more cores, this machine has {cores}");
+    }
+    for ((a, b), waits, _) in decodes {
+        assert!(!interactive.contains(&a) && !interactive.contains(&b), "a preview occupied the interactive pool");
+        assert!(!waits, "a nested decode on a pool worker must never wait for memory");
+    }
+}
+
 /// FredApps on #3077: building previews (asked for, and the background preparation while culling)
 /// writes only into the library's own cache, never next to the photos: the shoot folder holds the
 /// same files afterwards, byte for byte.
@@ -852,6 +888,31 @@ fn a_build_that_cant_start_waits_before_trying_again() {
     assert!(b.background && s.prep.retry_at.is_none());
     b.cancel.store(true, Ordering::Relaxed);
     let _ = wait_finished(&b);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A background build that started but whose render workers could not (it ends with an error) is tried
+/// again for its view after [`crate::prep::RETRY_AFTER`], not left alone until the view changes.
+#[test]
+fn a_build_whose_workers_could_not_start_is_tried_again() {
+    let (mut s, root, ids) = library("prep-retry-pool", 3);
+    let mode = crate::prep::Mode::Library;
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let b = s.preview_build.clone().expect("started");
+    assert!(wait_finished(&b), "the build ends");
+    *b.error.lock().unwrap() = Some("could not start background preview workers (test)".into());
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(s.prep.retry_at.is_some(), "the view is tried again later");
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(s.preview_build.as_ref().is_some_and(|now| std::sync::Arc::ptr_eq(now, &b)), "not at once");
+    s.prep.retry_at = s.prep.retry_at.map(|(view, _)| (view, web_time::Instant::now()));
+    s.prep_tick(mode, Some(ids[2]), false);
+    let next = s.preview_build.clone().expect("tried again");
+    assert!(!std::sync::Arc::ptr_eq(&next, &b) && s.prep.retry_at.is_none());
+    next.cancel.store(true, Ordering::Relaxed);
+    let _ = wait_finished(&next);
     let _ = std::fs::remove_dir_all(&root);
 }
 

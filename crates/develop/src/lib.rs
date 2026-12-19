@@ -85,6 +85,23 @@ impl DevelopSettings {
                 }
                 n.entry("measure_neutral").or_insert(Value::Bool(self.negative.measure_neutral));
                 n.entry("measure_border").or_insert(serde_json::json!(self.negative.measure_border));
+                // (the Advanced toning controls are left out at their defaults too: state them, so a copy resets them)
+                let d = &self.negative;
+                for (k, v) in [
+                    ("separation", d.separation),
+                    ("highlight_hue", d.highlight_hue),
+                    ("highlight_amount", d.highlight_amount),
+                    ("highlight_reach", d.highlight_reach),
+                    ("shadow_hue", d.shadow_hue),
+                    ("shadow_amount", d.shadow_amount),
+                    ("shadow_reach", d.shadow_reach),
+                    ("mid_hue", d.mid_hue),
+                    ("mid_amount", d.mid_amount),
+                    ("highlight_rolloff", d.highlight_rolloff),
+                    ("shadow_rolloff", d.shadow_rolloff),
+                ] {
+                    n.entry(k).or_insert(serde_json::json!(v));
+                }
             }
             o.insert("negative".into(), n);
         }

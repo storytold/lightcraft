@@ -398,6 +398,17 @@ fn a_spot_overlapping_the_window_edge_matches_the_whole_render() {
     check_whole("edge", &s, PixelWindow { x: 300, y: 200, w: 240, h: 240 }, 1, 0.1);
 }
 
+// Given a saved spot without a source at the photo's edge, a window reaching that edge shows what the whole render
+// does: such spots keep the source they always had (new sources are picked differently, near edges)
+#[test]
+fn an_auto_source_spot_at_the_edge_matches_the_whole_render() {
+    use lightcraft_develop::SpotMode;
+    for mode in [SpotMode::Remove, SpotMode::Heal] {
+        let s = with_spot(mode, (0.99, 0.5), None);
+        check_whole(&format!("{mode:?}"), &s, PixelWindow { x: 700, y: 200, w: 260, h: 240 }, 1, 0.1);
+    }
+}
+
 /// Given a spot whose reads span exactly the 8192 px a window may grow to, a window over it is grown
 /// to hold them, not refused and read at its own edge, on the processes before V14 and V14's whole
 /// pixels alike (a 2×2 window then read the dark half for the bright source: 89 instead of 243).

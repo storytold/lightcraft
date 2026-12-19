@@ -46,6 +46,7 @@ pub mod grading_stage;
 #[rustfmt::skip]
 mod grading_stage_model;
 pub mod hs_range;
+pub mod imported;
 pub mod lens_blur;
 pub mod light_v3;
 // generated (`light_v3_params.rs`), kept in its own compact layout
@@ -162,6 +163,11 @@ pub struct SourceInfo {
     /// Exact `(w, h)` (px) of the original photo when the source is a smaller copy (so mask
     /// limits match the original export without aspect-ratio rounding, #5527).
     pub native_size: Option<(usize, usize)>,
+    /// The imported creative profiles a render can resolve a profile id to: the session's
+    /// catalogue as it was when the render job was built ([`imported`]). The render reads an
+    /// imported profile's LUT and look only from here, so what the session holds later (another
+    /// library, the profile imported again) changes neither the job's pixels nor its cache keys.
+    pub profiles: imported::ImportedProfiles,
 }
 
 impl Default for SourceInfo {
@@ -182,6 +188,7 @@ impl Default for SourceInfo {
             proraw: None,
             native_long: None,
             native_size: None,
+            profiles: Default::default(),
         }
     }
 }
@@ -604,7 +611,7 @@ const CONTEXT_PROXY_EDGE: usize = 512;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
-    let mut settings: Cow<'a, DevelopSettings> = match profiles::effective(s) {
+    let mut settings: Cow<'a, DevelopSettings> = match profiles::effective(s, info) {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
         Cow::Owned(o) => Cow::Owned(upright::resolve(src, info, &o).into_owned()),
     };
@@ -761,37 +768,38 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
     let t = profiling().then(std::time::Instant::now);
     let (lum, _) = local::nr_params(s, p.detail_scale);
     // the source oriented and prefiltered once for all tiles
-    let sampled = full.sample_windows(src, *fw, *fh, &windows);
-    let tiles: Vec<Rgb32f> = windows
-        .into_iter()
-        .zip(sampled)
-        .map(|(t, mut img)| {
-            let frame = if (t.w, t.h) == (*fw, *fh) { full.clone() } else { full.window(*fw, *fh, t) };
-            let tile = Plan {
-                settings: Cow::Borrowed(s),
-                frame,
-                w: t.w,
-                h: t.h,
-                eyes: Vec::new(),
-                fixed_air: None,
-                hs_range: None,
-                keep: None,
-                mattes: None,
-                lens_subject: None,
-                full: p.full.clone(),
-                frame_context: None,
-                ..*p
-            };
-            negative::apply_in(&mut img, s, Some(&tile.frame));
-            local_tone::apply(&mut img, info, &tile);
-            local::white_balance_for_nr(&mut img, info, s, p.signed_nr);
-            local::apply_luminance_nr(&mut img, lum, local::nr_contrast_weight(s));
-            img
+    let mut tiles = timed("noise tile sampling", || full.sample_windows(src, *fw, *fh, &windows));
+    // Each batch writes disjoint tiles in place. The fit still sees frame order.
+    const BATCH: usize = 4;
+    timed("noise tile preparation", || {
+        for_rows(&mut tiles, BATCH, |batch, chunk| {
+            for (img, t) in chunk.iter_mut().zip(&windows[batch * BATCH..]) {
+                let frame = if (t.w, t.h) == (*fw, *fh) { full.clone() } else { full.window(*fw, *fh, *t) };
+                let tile = Plan {
+                    settings: Cow::Borrowed(s),
+                    frame,
+                    w: t.w,
+                    h: t.h,
+                    eyes: Vec::new(),
+                    fixed_air: None,
+                    hs_range: None,
+                    keep: None,
+                    mattes: None,
+                    lens_subject: None,
+                    full: p.full.clone(),
+                    frame_context: None,
+                    ..*p
+                };
+                negative::apply_in(img, s, Some(&tile.frame));
+                local_tone::apply(img, info, &tile);
+                local::white_balance_for_nr(img, info, s, p.signed_nr);
+                local::apply_luminance_nr(img, lum, local::nr_contrast_weight(s));
+            }
         })
-        .collect();
-    let noise = nrc_joint::noise_of_tiles(&tiles);
+    });
+    let noise = timed("noise tile fit", || nrc_joint::noise_of_owned_tiles(tiles));
     if let Some(t) = t {
-        eprintln!("    nr colour noise model ({} tiles): {:.0} ms", tiles.len(), t.elapsed().as_secs_f64() * 1e3);
+        eprintln!("    nr colour noise model ({} tiles): {:.0} ms", windows.len(), t.elapsed().as_secs_f64() * 1e3);
     }
     Some(noise)
 }
