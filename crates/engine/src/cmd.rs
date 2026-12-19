@@ -10,6 +10,7 @@ mod before;
 pub(crate) mod browse;
 mod color;
 pub(crate) mod convert;
+pub mod crop_aspects;
 mod cull;
 pub mod curves;
 pub mod dcp_profiles;
@@ -134,10 +135,11 @@ pub fn has_selection(s: &Session) -> std::result::Result<(), String> {
     if s.selection.ids.is_empty() && s.selection.active.is_none() { Err("no photos selected".into()) } else { Ok(()) }
 }
 /// Albums hold library photos: a selection of only browsed (Local) photos has nothing an album
-/// can take (issue #684; Add to My Photos first).
+/// can take (issue #684; Add to My Photos first). A collapsed stack counts with all its photos, as
+/// the commands add it.
 pub fn has_library_selection(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
-    if s.selected().iter().any(|id| s.catalog.photo(*id).is_none_or(|p| !p.local)) { Ok(()) } else { Err(LOCAL_ONLY.into()) }
+    if s.selected_with_stacks().iter().any(|id| s.catalog.photo(*id).is_none_or(|p| !p.local)) { Ok(()) } else { Err(LOCAL_ONLY.into()) }
 }
 /// Why an album command refused a Local-only selection.
 pub const LOCAL_ONLY: &str = "only Local photos: albums hold library photos (Add to My Photos first)";
@@ -175,6 +177,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(negative::specs());
         v.extend(color::specs());
         v.extend(curves::specs());
+        v.extend(crop_aspects::specs());
         v.extend(masks::specs());
         v.extend(film_defects::specs());
         v.extend(organize::specs());

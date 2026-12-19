@@ -73,6 +73,9 @@ pub fn write_xmp(meta: &Metadata, lc_settings: Option<&str>) -> String {
     write_xmp_lc(meta, settings.as_ref().map_or(&[], |a| a.as_slice()))
 }
 
+/// [`write_xmp`] with more `lc:` properties. The film notes of `meta` are written too, unless `lc` names one itself.
 pub fn write_xmp_lc(meta: &Metadata, lc: &[(&str, &str)]) -> String {
-    write_xmp_with(&to_craft(meta), &XmpWrite { toolkit: "LightCraft", namespace: Some(XmpNamespace { prefix: "lc", uri: LC_NS }), properties: lc })
+    let film = meta.film.properties();
+    let all: Vec<(&str, &str)> = lc.iter().copied().chain(film.into_iter().filter(|(name, _)| !lc.iter().any(|(k, _)| k == name))).collect();
+    write_xmp_with(&to_craft(meta), &XmpWrite { toolkit: "LightCraft", namespace: Some(XmpNamespace { prefix: "lc", uri: LC_NS }), properties: &all })
 }

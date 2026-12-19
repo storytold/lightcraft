@@ -84,7 +84,11 @@ fn corrections_become_masks() {
     assert_eq!(brush.adjust.clarity, 40.0);
     assert_eq!(brush.components.len(), 1, "the brush's dab runs are one component");
     let MaskShape::Brush { strokes } = &brush.components[0].shape else { panic!() };
-    assert_eq!((strokes.len(), strokes[0].points.len(), strokes[0].flow, strokes[0].feather), (2, 2, 80.0, 30.0));
+    assert_eq!(
+        (strokes.len(), strokes[0].points.len(), strokes[0].flow, strokes[0].feather),
+        (2, 2, 80.0, 70.0),
+        "CenterWeight is hardness: 0.3 is a 70 feather"
+    );
     assert_eq!(unmapped, vec!["Mask: AI mask (9)".to_string()]);
 }
 

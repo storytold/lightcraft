@@ -232,3 +232,28 @@ fn the_edit_panel_has_no_widget_id_clashes() {
     }
     check(&h, "after the menu closed");
 }
+
+#[test]
+fn arrows_routed_over_a_value_wake_background_pacing_after_idle() {
+    use egui::{Event, Key, Modifiers};
+
+    for key in [Key::ArrowRight, Key::ArrowUp, Key::ArrowDown] {
+        let mut h = edit_panel();
+        ask(&mut h, "ui.hoverWidget", json!({"id": "sliderValue:light.exposure"}));
+        h.time += 60.0;
+        h.step();
+        let pace = |h: &Headless| crate::panels::faces::background_pace(&h.app, &h.view.ctx, h.app.tick_now());
+        assert_eq!(pace(&h), "normal");
+        let active = h.app.session.active();
+        let before = value(&h, "light.exposure");
+        // A held arrow has no release event in this frame to give away the key press.
+        h.events.push(Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.step();
+        if key == Key::ArrowRight {
+            assert_ne!(h.app.session.active(), active);
+        } else {
+            assert_ne!(value(&h, "light.exposure"), before);
+        }
+        assert_ne!(pace(&h), "normal", "{key:?}");
+    }
+}
