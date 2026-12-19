@@ -3042,6 +3042,25 @@ fn kept_profile_photos_are_dropped_after_the_outermost_command() {
     assert!(s.take_kept_own_profile().is_empty());
 }
 
+/// A carry is a no-op only when this carry kept the photo's own profile, not when an earlier step of the same command
+/// did (issue #6075): the command-wide set of kept photos is for the report. Before, a repeat carry of a photo's own
+/// settings, recorded as asked, became a no-op once any earlier step had kept that photo's profile.
+#[test]
+fn a_carry_is_a_noop_only_when_it_kept_the_profile_itself() {
+    let mut s = Session::with_demo();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute_fn("outer", |s| {
+        // an earlier step of the command kept this photo's profile
+        s.note_kept_own_profile(id);
+        let own = (*s.develop_of(id).unwrap()).clone();
+        let keep = crate::LensBlurKeep::default();
+        assert!(s.develop_op_carried(id, own.clone(), "Paste Settings", keep, false).is_some(), "a carry that kept nothing is recorded");
+        assert!(s.develop_op_carried(id, own, "Paste Settings", keep, true).is_none(), "a carry that kept the profile is a no-op");
+        Ok(json!({}))
+    })
+    .unwrap();
+}
+
 /// A profile without a UUID, group or cluster at the root of a zip with a generic name (`Film Pack/presets.zip`) goes to
 /// the same group whichever way the zip is found: chosen itself (either import command) or in its folder (Import
 /// Presets). A profile without a UUID is found again by its name and group, so it is one profile, not two. Before, the

@@ -75,12 +75,22 @@ fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
 fn paste_ops(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
     // (a profile made for another camera than a photo's stays off it: `source` is the profile of the photo the
     // settings come from, when known, [`Session::carried_onto`])
-    let mut items: Vec<(PhotoId, DevelopSettings)> =
-        ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, s.carried_onto(*id, source, &d, partial)))).collect();
+    let mut kept = std::collections::HashSet::new();
+    let mut items: Vec<(PhotoId, DevelopSettings)> = ids
+        .iter()
+        .filter_map(|id| {
+            let current = s.develop_of(*id)?;
+            let (d, kept_own) = s.carried_onto(*id, source, &current, partial);
+            if kept_own {
+                kept.insert(*id);
+            }
+            Some((*id, d))
+        })
+        .collect();
     let failed = super::negative::measure_unmeasured(s, &mut items, partial);
     let keep = crate::LensBlurKeep::of_partial(partial);
-    // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
-    let ops = items.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, keep)).collect();
+    // (a photo the camera rule leaves as it was, its own profile kept by this carry, gets no History entry)
+    let ops = items.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, keep, kept.contains(&id))).collect();
     (ops, failed)
 }
 
@@ -1731,7 +1741,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     }
                     // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
                     let keep = crate::LensBlurKeep::of_partial(&preset.settings);
-                    match s.develop_op_carried(id, next, &format!("Preset: {}", preset.name), keep) {
+                    match s.develop_op_carried(id, next, &format!("Preset: {}", preset.name), keep, kept_own) {
                         Some(op) => ops.push(op),
                         None => kept_noop = true,
                     }
