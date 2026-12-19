@@ -18,13 +18,15 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
+# A newer push to a PR branch cancels its older run; every push to main runs to the end. A label other
+# than `full-ci` gets a group of its own, so it cancels nothing.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('-label-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gate:
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     # cache-replace deletes the rolling cache entries the new one replaces, which needs actions: write.
     # A job-level block replaces the defaults, so contents: read is repeated.
     permissions:
@@ -47,7 +49,12 @@ jobs:
       # `cargo xtask shard-map` when one shard's tests take over 1.5x the others' (allow for shard 1's extra work).
       test-shards: 4
       # Keep memory headroom: locally the full UI suite peaked at 14.61 GiB with four threads and 12.10 GiB with two.
-      shard-command: RUST_TEST_THREADS=2 cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS"
+      # Pull requests (not `full-ci`, not `integration-*`) run `--affected`, against the merge commit's first
+      # parent, which the shallow checkout lacks until fetched. The strings keep $GATE_* for bash.
+      shard-command: >-
+        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-')) &&
+        'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && RUST_TEST_THREADS=2 cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS" --affected --base HEAD^1' ||
+        'RUST_TEST_THREADS=2 cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS"' }}
       # A cold build (no rolling entry to restore: the nightly run, a Cargo.lock or toolchain change) compiled for
       # 26-33 min a shard on the fork, then ~17 min of tests; a hung test is still stopped well before the
       # unsharded gate's 140.

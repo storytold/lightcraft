@@ -2,7 +2,8 @@ name: CI (Windows)
 
 # The Windows leg of the gate: clippy and the tests of the crates with Windows-only code, on pull
 # requests and pushes to main that touch that code, and on pull requests labelled `full-ci`.
-# The Linux gate (ci.yml) still runs everything else on every pull request.
+# The Linux gate (ci.yml) still runs everything else on every pull request. Like it, a pull request
+# without `full-ci` (and not `integration-*`) tests only the packages its change affects.
 #
 # Not the full `cargo xtask ci`: its wasm, layers, assets and parity steps don't differ by
 # platform. What does is the `cfg(windows)` code (title bar theme, monitor profiles, file
@@ -101,6 +102,9 @@ jobs:
         pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask)
         cargo clippy "${pkgs[@]}" --all-targets --keep-going -- -D warnings
       test-shards: 4
-      shard-command: |
-        pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask)
-        cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS" "${pkgs[@]}"
+      # Pull requests (not `full-ci`, not `integration-*`) test only the affected packages among these (see
+      # ci.yml); the strings keep $GATE_* and the array for bash.
+      shard-command: >-
+        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-')) &&
+        'pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask) && git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS" --affected --base HEAD^1 "${pkgs[@]}"' ||
+        'pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask) && cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS" "${pkgs[@]}"' }}

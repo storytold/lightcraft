@@ -1,7 +1,9 @@
 use super::layers::cmd_layers;
 use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_wasm, cmd_wasm_for};
-use super::{Command, PathBuf, USAGE, assets, cargo, ci_lock, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test, use_ci_caps};
+use super::{
+    Command, PathBuf, USAGE, assets, cargo, ci_affected, ci_lock, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test, use_ci_caps,
+};
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
 /// is unknown. With line-table debuginfo, 4 jobs measured about 3 GB of RAM in use and 2 jobs
@@ -167,9 +169,10 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let shard_at = args.iter().position(|a| *a == "--shard");
     let shard =
         shard_at.map(|i| args.get(i + 1).copied().ok_or_else(|| "ci: --shard needs k/N".to_owned()).and_then(shard::parse_shard)).transpose()?;
+    let affected = args.contains(&"--affected");
     let (packages, package_values) = package_args(args)?;
     let unknown = args.iter().enumerate().find(|(i, a)| {
-        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard" | "-p" | "--package")
+        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard" | "--affected" | "-p" | "--package")
             && base_at.is_none_or(|b| *i != b + 1)
             && shard_at.is_none_or(|s| *i != s + 1)
             && !package_values.contains(i)
@@ -177,8 +180,11 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     if let Some((_, other)) = unknown {
         return Err(format!("ci: unknown option `{other}`\n\n{USAGE}"));
     }
-    if base.is_some() && !quick {
-        return Err("ci: --base only applies to --quick".into());
+    if base.is_some() && !quick && !affected {
+        return Err("ci: --base only applies to --quick and --affected".into());
+    }
+    if affected && shard.is_none() {
+        return Err("ci: --affected only applies to --shard".into());
     }
     if !packages.is_empty() && shard.is_none() {
         return Err("ci: -p only applies to --shard".into());
@@ -202,6 +208,9 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     // held until ci returns: one run at a time per machine (ci_lock.rs)
     let slot = ci_lock::acquire(&root, &command)?;
     use_ci_caps(&slot);
+    // `--affected`: the packages to test (`None`: the full shard); empty: nothing to run
+    let scope = if affected { ci_affected::scope(&root, base, &packages)? } else { None };
+    let none_affected = scope.as_ref().is_some_and(std::collections::BTreeSet::is_empty);
     let plan = if quick {
         let (base, files) = ci_quick::changed_files(&root, base)?;
         let plan = ci_quick::plan(&files, &ci_quick::packages(&root, &metadata()?), base);
@@ -289,8 +298,14 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                 // shard 1 also runs the doctests, as the probe and the translation gaps below; -p
                 // limits the shard to the named packages, so the workspace-wide extras don't run
                 _ => match shard {
-                    Some(s) => shard::run_shard(&root, s, &packages, &ci_report::skip_log(&root, "test"))
-                        .and_then(|()| if s.k == 1 && packages.is_empty() { test(doctests(), "test") } else { Ok(()) }),
+                    Some(s) if none_affected => {
+                        eprintln!("{}", ci_affected::nothing_to_run(s.k, s.n));
+                        Ok(())
+                    }
+                    Some(s) => {
+                        shard::run_shard(&root, s, scope.as_ref().unwrap_or(&packages), !packages.is_empty(), &ci_report::skip_log(&root, "test"))
+                            .and_then(|()| if s.k == 1 && packages.is_empty() { test(doctests(), "test") } else { Ok(()) })
+                    }
                     None => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
                 },
             }),
@@ -355,7 +370,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         let r = f();
         let status = if r.is_ok() { "ok" } else { "fail" };
         results.push(serde_json::json!({"name": name, "status": status, "seconds": t.elapsed().as_secs_f64()}));
-        if *name == "test" && plan.is_none() && packages.is_empty() && shard.is_none_or(|s| s.k == 1) {
+        if *name == "test" && plan.is_none() && packages.is_empty() && !none_affected && shard.is_none_or(|s| s.k == 1) {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
             translation_gaps();
@@ -368,6 +383,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     if gpu.borrow().is_null() {
         let why = match shard {
             _ if plan.is_some() => "not probed: --quick",
+            Some(_) if none_affected => "not probed: --affected, nothing to test",
             Some(_) if !packages.is_empty() => "not probed: ci --shard -p",
             Some(_) => "not probed: shard 1 probes",
             None => "not probed: the test step did not run",
