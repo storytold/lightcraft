@@ -16,6 +16,7 @@ impl LightcraftApp {
         self.end_agents_page_refusal();
         let rx = self.control_rx.take();
         let queued = rx.iter().flat_map(|rx| rx.try_iter()).collect::<Vec<_>>();
+        crate::panels::left::observe_browse(self, ctx);
         for req in from_agents.into_iter().chain(queued) {
             // a request its sender gave up on (the window drew nothing for a while) is not run
             // late: it would happen twice once the sender retries (issue #718)
@@ -39,6 +40,9 @@ impl LightcraftApp {
                     }
                 }
             }
+            // A later request in this batch may return to the same folder. Observe the
+            // intermediate source so that it gets a fresh reveal visit.
+            crate::panels::left::observe_browse(self, ctx);
         }
         self.control_rx = rx;
     }

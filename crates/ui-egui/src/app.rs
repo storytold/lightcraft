@@ -1059,6 +1059,8 @@ impl LightcraftApp {
         // (also here, for a view changed without a command)
         self.forget_person_from_outside_loupe();
         self.logic_background(ctx);
+        // A Local browse visit can change even while the Library panel is hidden.
+        crate::panels::left::observe_browse(self, ctx);
         self.perf.logic_ms = monotonic_ms() - t0;
     }
 
@@ -1161,6 +1163,7 @@ impl LightcraftApp {
         }
         self.sync_theme(&ctx);
         crate::shortcuts::hold_alt_digits(self, &ctx);
+        crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
         crate::shortcuts::finish_deferred(self, &ctx);
