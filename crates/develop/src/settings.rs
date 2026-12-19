@@ -150,12 +150,17 @@ pub enum Process {
     /// (`lightcraft_pipeline::finish::PAINT_LEVEL`) instead of rendering as Color (issue #905); V1 to V23
     /// render Paint like Color.
     V24,
+    /// V24, with global Blacks on a raw (outside the ProRAW chain, with its own camera curve, the fitted
+    /// default curve or the generic curve) moving the shadows in even steps: one operator after the tone map and
+    /// Contrast that scales the fitted Blacks displacements in proportion to the slider
+    /// (`lightcraft_pipeline::light_v3`, issue #1371); V1 to V24 keep their Blacks.
+    V25,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19).
-    pub const ALL: [Process; 19] = [
+    pub const ALL: [Process; 20] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -175,8 +180,9 @@ impl Process {
         Process::V22,
         Process::V23,
         Process::V24,
+        Process::V25,
     ];
-    pub const LATEST: Process = Process::V24;
+    pub const LATEST: Process = Process::V25;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -199,6 +205,7 @@ impl Process {
             Process::V22 => ProcessVersion(22),
             Process::V23 => ProcessVersion(23),
             Process::V24 => ProcessVersion(24),
+            Process::V25 => ProcessVersion(25),
         }
     }
 }

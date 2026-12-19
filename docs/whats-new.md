@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Blacks moves raw shadows in even steps (process 25)
+- Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
+  imported camera profile, and the black point moves from the first small step (#1371). ProRAW photos keep their own
+  tone controls. This is rendering process 25: photos you already edited keep their look until you choose Photo ▸
+  Update to Current Process.
+
 ### Stacks added to albums keep all their photos
 - A collapsed stack added to an album now brings every photo in the stack: dragged onto an album, with Add to Album,
   with B (Add to Target Album, the Quick Collection unless another album is the target) and with New Album's Include
