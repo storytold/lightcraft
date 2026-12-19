@@ -8,14 +8,15 @@ use super::{CommandSpec, always, bad, bool_or, cmd, has_active, has_library_sele
 use crate::{LibrarySource, Result, Selection, Session};
 
 mod filters;
-mod gps;
+pub(super) mod gps;
 mod import;
 mod selection;
 mod specs;
 
 pub(crate) use filters::covers_other_disks;
 pub use import::{ImportRequest, import_batch_done, import_params, list_auto_import_folder};
-pub use specs::specs;
+pub(crate) use selection::select_after_deletion;
+pub use specs::{recently_deleted_files, specs};
 
 #[cfg(test)]
 #[path = "library/tests_relative_ratings.rs"]
@@ -28,6 +29,10 @@ mod flag_cycle_tests;
 #[cfg(test)]
 #[path = "library/tests_rated_out.rs"]
 mod rated_out_tests;
+
+#[cfg(test)]
+#[path = "library/tests_clear_label.rs"]
+mod clear_label_tests;
 
 #[cfg(test)]
 #[path = "library/tests_enable_filters.rs"]

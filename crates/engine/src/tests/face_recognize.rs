@@ -18,16 +18,71 @@ pub(crate) fn temp(name: &str) -> PathBuf {
     d
 }
 
+/// Seed CPU-only settings before installing models in a fresh test folder. These tests cover catalog and
+/// model logic; GPU kernels have separate tests. Calling the settings mutation command here would also
+/// detach the process-wide detector accelerator, interfering with other tests in the same process.
+fn keep_on_cpu(s: &mut Session) {
+    let dir = s.face_models_dir.as_ref().unwrap();
+    let settings = dir.join("settings.json");
+    assert!(!settings.exists(), "only seed a fresh fixture's settings");
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(settings, br#"{"cpuOnly":true}"#).unwrap();
+    let r = s.execute("faces.gpu", &json!({})).unwrap();
+    assert_eq!(r["cpuOnly"], true, "the test session must run face models on the CPU: {r}");
+}
+
 /// A demo session with a tiny model installed and chosen.
 pub(crate) fn setup(d: &std::path::Path, dim: u64) -> (Session, String) {
     let mut s = Session::with_demo();
     s.face_models_dir = Some(d.join("models"));
+    keep_on_cpu(&mut s);
     let model = d.join(format!("tiny{dim}.onnx"));
     std::fs::write(&model, lightcraft_faces::synthetic::tiny_embedder_model(dim)).unwrap();
     let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
     let id = r["installed"]["id"].as_str().unwrap().to_string();
     s.execute("faces.models.select", &json!({"id": id})).unwrap();
     (s, id)
+}
+
+/// A fresh empty library with the tiny model installed and chosen. The tests below only need a decodable
+/// picture (and enough pixels for an optional real detector), not the demo's 12 procedural 24 MP scenes:
+/// each demo photo costs a full develop render before the 112 px model input.
+fn fresh_library(d: &std::path::Path, dim: u64) -> (Session, PathBuf) {
+    let lib = d.join("lib");
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(d.join("models"));
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, false).unwrap();
+    let model = d.join(format!("tiny{dim}.onnx"));
+    std::fs::write(&model, lightcraft_faces::synthetic::tiny_embedder_model(dim)).unwrap();
+    s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+    (s, lib)
+}
+
+/// A real, distinct 1024×768 PNG (seed picks its colours).
+fn write_photo(path: &std::path::Path, seed: u8) {
+    let (w, h) = (1024usize, 768usize);
+    let data: Vec<[u8; 4]> = (0..w * h)
+        .map(|i| [((i % w * 3 + seed as usize * 17) % 256) as u8, ((i / w * 5 + seed as usize * 29) % 256) as u8, seed.wrapping_mul(41), 255])
+        .collect();
+    let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+    let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Import three distinct real file-backed photos: two for faces and one with none for the optional detector.
+fn import_three_photos(s: &mut Session, d: &std::path::Path) -> (PhotoId, PhotoId, PhotoId) {
+    let mut paths = Vec::new();
+    for (i, name) in ["ann.png", "bea.png", "empty.png"].iter().enumerate() {
+        let path = d.join("photos").join(name);
+        write_photo(&path, i as u8 + 1);
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+    assert_eq!(ids.len(), 3, "three real photos imported: {r}");
+    (ids[0], ids[1], ids[2])
 }
 
 /// Installs the real YuNet from `LC_YUNET_MODEL=<the .onnx file>` (what Settings > Faces downloads; nothing is
@@ -61,35 +116,98 @@ pub(crate) fn two_photos(s: &Session) -> (PhotoId, PhotoId) {
 #[test]
 fn indexing_embeds_each_face_once_and_reports_progress() {
     let d = temp("index");
-    let (mut s, _) = setup(&d, 64);
-    let (a, b) = two_photos(&s);
+    let (mut s, _) = fresh_library(&d, 64);
+    let (a, b, c) = import_three_photos(&mut s, &d);
     set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
     set_regions(&mut s, b, vec![region(0.3, None)]);
     // only a report
     let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
     assert_eq!((r["embedded"].clone(), r["photosDone"].clone(), r["pendingPhotos"].clone()), (json!(0), json!(0), json!(2)), "{r}");
-    // a generous budget does it all, the named photo first
-    let r = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
-    assert_eq!((r["embedded"].clone(), r["pendingPhotos"].clone(), r["indexedFaces"].clone()), (json!(3), json!(0), json!(3)), "{r}");
+    // `faces.index` stops between whole photos once the budget is spent, so follow its documented contract:
+    // call again until `pendingPhotos` is 0. Two photos need at most two productive calls; the named photo is
+    // first in the queue, and every face is embedded exactly once.
+    let mut embedded = 0u64;
+    for call in 0..2 {
+        let r = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+        embedded += r["embedded"].as_u64().unwrap();
+        if call == 0 {
+            assert!(s.faces.index.contains(a.0, &region(0.1, Some("Ann")).rect), "the named photo is done first: {r}");
+            assert!(s.faces.index.contains(a.0, &region(0.5, None).rect), "both of its faces are embedded: {r}");
+        }
+        if r["pendingPhotos"] == 0 {
+            break;
+        }
+    }
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!((r["pendingPhotos"].clone(), r["indexedFaces"].clone()), (json!(0), json!(3)), "{r}");
+    assert_eq!(embedded, 3, "each of the three faces was embedded exactly once across calls");
     // nothing is embedded twice
     let r = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
     assert_eq!((r["embedded"].clone(), r["photosDone"].clone()), (json!(0), json!(0)));
     // a small budget still makes progress (at least one photo per call), and `ids` go first
-    let c = s.catalog.photos().map(|p| p.id).find(|id| *id != a && *id != b).unwrap();
     set_regions(&mut s, c, vec![region(0.2, None)]);
     set_regions(&mut s, b, vec![region(0.3, None), region(0.6, None)]);
     let r = s.execute("faces.index", &json!({"budgetMs": 1, "ids": [c.0]})).unwrap();
     assert_eq!(r["photosDone"], 1, "{r}");
     assert_eq!(r["pendingPhotos"], 1, "{r}");
     assert!(s.faces.index.contains(c.0, &region(0.2, None).rect), "the photo asked for first was done first");
+    // keep the imported files until the session that references them is gone
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A photo with a face region, and the same photo mirrored left to right with the region mirrored too: one face
+/// seen both ways round.
+#[test]
+fn a_face_seen_in_a_mirrored_photo_is_stored_as_the_same_face() {
+    let d = temp("mirror");
+    let lib = d.join("lib");
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(d.join("models"));
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, false).unwrap();
+    // a network that, like real ones, gives a face and its mirror image different vectors
+    let model = d.join("positional.onnx");
+    std::fs::write(&model, lightcraft_faces::synthetic::positional_embedder_model(8)).unwrap();
+    let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+    s.execute("faces.models.select", &json!({"id": r["installed"]["id"]})).unwrap();
+    let (w, h) = (1024usize, 768usize);
+    // brighter towards the left, with a stripe pattern that differs across the picture
+    let px = |x: usize, y: usize| [(255 - x * 255 / w) as u8, ((x * 7 + y * 3) % 256) as u8, ((x / 16 + y / 32) % 2 * 200) as u8, 255];
+    let mut paths = Vec::new();
+    for (name, flip) in [("face.png", false), ("mirrored.png", true)] {
+        let data: Vec<[u8; 4]> = (0..w * h).map(|i| px(if flip { w - 1 - i % w } else { i % w }, i / w)).collect();
+        let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
+        let bytes = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+        let path = d.join("photos").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        paths.push(path.to_string_lossy().into_owned());
+    }
+    let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<PhotoId> = r["imported"].as_array().unwrap().iter().map(|v| PhotoId(v.as_u64().unwrap())).collect();
+    let (a, b) = (ids[0], ids[1]);
+    let (left, right) = (region(0.15, None), region(0.6, None)); // 0.15–0.40 and its mirror, 0.60–0.85
+    set_regions(&mut s, a, vec![left.clone()]);
+    set_regions(&mut s, b, vec![right.clone()]);
+    for _ in 0..2 {
+        if s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap()["pendingPhotos"] == 0 {
+            break;
+        }
+    }
+    let (ea, eb) = (s.faces.index.get(a.0, &left.rect).unwrap().clone(), s.faces.index.get(b.0, &right.rect).unwrap().clone());
+    let cos: f32 = ea.iter().zip(eb.iter()).map(|(x, y)| x * y).sum();
+    assert!(cos > 0.9999, "one face, whichever way round the photo shows it: {cos}");
+    drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
 fn suggestions_come_from_the_named_faces_and_are_never_applied() {
     let d = temp("suggest");
-    let (mut s, _) = setup(&d, 64);
-    let (a, b) = two_photos(&s);
+    // Gallery and candidate semantics need real embeddings, not full 24 MP demo renders.
+    let (mut s, _) = fresh_library(&d, 64);
+    let (a, b, _) = import_three_photos(&mut s, &d);
     set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
     set_regions(&mut s, b, vec![region(0.1, None), region(0.5, Some("Pet?")), region(0.7, None)]);
     // thresholds that accept anything: Ann is the only person with a named face except "Pet?"
@@ -173,6 +291,7 @@ fn embeddings_are_cached_beside_the_library_and_reset_for_another_model() {
     };
     let mut s = Session::new().with_fs();
     s.face_models_dir = Some(models.clone());
+    keep_on_cpu(&mut s);
     s.open_library(&lib, true).unwrap();
     let (a, _) = two_photos(&s);
     set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
@@ -198,6 +317,49 @@ fn embeddings_are_cached_beside_the_library_and_reset_for_another_model() {
 }
 
 #[test]
+fn a_cache_that_cannot_be_loaded_reports_its_save_error_until_the_model_changes() {
+    let d = temp("saveerr");
+    let (lib, models) = (d.join("lib"), d.join("models"));
+    let install = |s: &mut Session, dim: u64| -> String {
+        let model = d.join(format!("tiny{dim}.onnx"));
+        std::fs::write(&model, lightcraft_faces::synthetic::tiny_embedder_model(dim)).unwrap();
+        let r = s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+        let id = r["installed"]["id"].as_str().unwrap().to_string();
+        s.execute("faces.models.select", &json!({"id": id})).unwrap();
+        id
+    };
+    let mut s = Session::new().with_fs();
+    s.face_models_dir = Some(models);
+    keep_on_cpu(&mut s);
+    s.open_library(&lib, true).unwrap();
+    let (a, _) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
+    let id = install(&mut s, 64);
+    // a directory where the cache file belongs: it cannot be loaded, so it is not written over
+    let blocked = lib.join(format!("face-embeddings-{id}.bin"));
+    std::fs::create_dir_all(&blocked).unwrap();
+    // the failed load is reported before anything is embedded or a save is attempted
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["embedded"], json!(0), "{r}");
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
+    let r = s.execute("faces.pump", &json!({"pace": "pause"})).unwrap();
+    assert!(r["saveError"].as_str().is_some_and(|e| e.contains("refusing to overwrite")), "{r}");
+    let r = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    let error = r["saveError"].as_str().unwrap_or_default().to_string();
+    assert!(error.contains("refusing to overwrite"), "{r}");
+    assert!(blocked.is_dir());
+    let pump = s.execute("faces.pump", &json!({})).unwrap();
+    assert_eq!(pump["saveError"], error.as_str(), "{pump}");
+    // another model has its own cache file, and the old model's error does not follow it
+    install(&mut s, 32);
+    let r = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["saveError"], json!(null), "{r}");
+    assert!(s.faces.last_save_error.is_none());
+    assert!(blocked.is_dir());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn without_a_chosen_model_recognition_says_so() {
     let d = temp("nomodel");
     let mut s = Session::with_demo();
@@ -211,11 +373,202 @@ fn without_a_chosen_model_recognition_says_so() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A scan with jobs handed to the workers but no results collected yet.
+fn scan_in_progress(d: &std::path::Path) -> (Session, String) {
+    let (mut s, _) = fresh_library(d, 64);
+    let (a, b, c) = import_three_photos(&mut s, d);
+    for photo in [a, b, c] {
+        set_regions(&mut s, photo, vec![region(0.1, None)]);
+    }
+    let id = s.execute("faces.models.list", &json!({})).unwrap()["embedder"].as_str().unwrap().to_string();
+    let scan = s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    assert!(scan["inFlight"].as_u64().unwrap() > scan["workers"].as_u64().unwrap(), "{scan}");
+    (s, id)
+}
+
+#[test]
+fn clearing_the_recogniser_stops_the_reserve_and_reselecting_it_restarts_immediately() {
+    let d = temp("clear-recogniser");
+    let (mut s, id) = scan_in_progress(&d);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    assert!(!s.activity.any_of(&["faces"]), "the old scan should stop at the selection change");
+    let paused = json!({"pace": "pause"});
+    assert_eq!(s.execute("faces.pump", &paused).unwrap()["active"], false);
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    let again = s.execute("faces.pump", &paused).unwrap();
+    assert_eq!(again["pendingPhotos"], s.catalog.len(), "no old results and no delay after choosing a model: {again}");
+    assert_eq!(again["inFlight"], 0, "the fresh scan is paused");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn choosing_the_same_recogniser_again_keeps_faces_without_a_disk_cache() {
+    let d = temp("return-to-recogniser");
+    let (mut s, id) = setup(&d, 64);
+    let (photo, _) = two_photos(&s);
+    set_regions(&mut s, photo, vec![region(0.1, None)]);
+    let before = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    assert!(before["indexedFaces"].as_u64().unwrap() > 0);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    let after = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(after["indexedFaces"], before["indexedFaces"]);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn losing_the_model_on_disk_stops_the_reserve_when_the_scan_goes_inactive() {
+    let d = temp("lost-recogniser");
+    let (mut s, id) = scan_in_progress(&d);
+    std::fs::rename(d.join("models").join(id), d.join("moved")).unwrap();
+    s.faces.checked = None; // force the next periodic check without sleeping
+    let r = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    assert_eq!(r["active"], false);
+    assert!(s.faces.in_flight.is_empty(), "inactive must also release the queued work");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn a_reserved_scan_follows_renames_and_leaves_deleted_photos_alone() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    let d = temp("scan-moves");
+    let (mut s, _) = fresh_library(&d, 64);
+    let (renamed, deleted, unchanged) = import_three_photos(&mut s, &d);
+    let face = region(0.1, None);
+    for id in [renamed, deleted, unchanged] {
+        set_regions(&mut s, id, vec![face.clone()]);
+    }
+    // Let the scan take the old paths, but hold the first read until both edits are committed.
+    let load = s.media.file_loader.clone().unwrap();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(Some(wait));
+    s.media.file_loader = Some(Arc::new(move |path, edge, spec| {
+        if let Some(wait) = gate.lock().unwrap().take() {
+            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        load(path, edge, spec)
+    }));
+    let options = json!({"pace": "light", "refillMs": 250});
+    let started = s.execute("faces.pump", &options).unwrap();
+    assert_eq!(started["inFlight"], s.catalog.len());
+    s.execute("photo.rename", &json!({"ids": [renamed.0], "template": "moved"})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [deleted.0]})).unwrap();
+    release.send(()).unwrap();
+    let finish = |s: &mut Session| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s.execute("faces.pump", &options).unwrap()["pendingPhotos"] != 0 {
+            assert!(Instant::now() < deadline, "the scan did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    finish(&mut s);
+    assert!(s.faces.index.contains(renamed.0, &face.rect), "retry the new path");
+    assert!(s.faces.index.contains(unchanged.0, &face.rect));
+    assert!(!s.faces.index.contains(deleted.0, &face.rect), "skip Recently Deleted");
+    s.execute("edit.undo", &json!({})).unwrap();
+    finish(&mut s);
+    assert!(s.faces.index.contains(deleted.0, &face.rect), "restoring it makes it eligible again");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn scan_file_checks_wake_only_for_answers_the_window_needs() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let d = temp("scan-wake");
+    let (mut s, _) = fresh_library(&d, 64);
+    let (a, b, c) = import_three_photos(&mut s, &d);
+    for id in [a, b, c] {
+        set_regions(&mut s, id, vec![region(0.1, None)]);
+    }
+    let (events, next) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(Some(wait));
+    let wake = events.clone();
+    s.media.availability.run_in_background(Arc::new(move || wake.send("wake".to_owned()).unwrap()));
+    s.media.availability.set_probe(Arc::new(move |path| {
+        if let Some(wait) = gate.lock().unwrap().take() {
+            events.send(path.to_owned()).unwrap();
+            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        if path == "grid" {
+            events.send(path.to_owned()).unwrap();
+        }
+        false
+    }));
+    s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    let event = || next.recv_timeout(Duration::from_secs(60)).unwrap();
+    let first = event();
+    assert!(s.media.availability.pending() > 0);
+    // The grid asks about one file already being checked and another behind the scan.
+    assert_eq!(s.media.availability.exists(&first), None);
+    assert_eq!(s.media.availability.exists("grid"), None);
+    release.send(()).unwrap();
+    assert_eq!(event(), "wake", "promote the check shared with the grid");
+    assert_eq!(event(), "grid", "answers used only for the scan should stay quiet");
+    assert_eq!(event(), "wake", "a separate visible request wakes immediately");
+    drop(s);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn an_omitted_or_null_refill_uses_the_same_scan_limit() {
+    let d = temp("null-refill");
+    let (mut s, _) = fresh_library(&d, 64);
+    let omitted = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    let explicit = s.execute("faces.pump", &json!({"pace": "light", "refillMs": null})).unwrap();
+    assert_eq!(explicit, omitted);
+    assert!(s.execute("faces.pump", &json!({"refillMs": -1})).is_err());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
+    let d = temp("refill");
+    let (mut s, _) = fresh_library(&d, 64);
+    for seed in 1..=8 {
+        let path = d.join(format!("photo-{seed}.png"));
+        write_photo(&path, seed);
+        let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+        let id = PhotoId(r["imported"][0].as_u64().unwrap());
+        set_regions(&mut s, id, vec![region(0.1, None)]);
+    }
+    let paused = s.execute("faces.pump", &json!({"pace": "pause", "refillMs": 250})).unwrap();
+    assert_eq!(paused["inFlight"], 0, "a paused scan must not start work");
+    let short = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    let long = s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    assert_eq!(long["workers"], short["workers"]);
+    assert!(long["inFlight"].as_u64().unwrap() > short["inFlight"].as_u64().unwrap(), "{short} then {long}");
+    // Turn recognition off while the reserve is full. A new scan of the same photo ids
+    // must not lose work to late results from the old scan.
+    s.execute("faces.enable", &json!({"enabled": false})).unwrap();
+    assert!(s.faces.in_flight.is_empty() && !s.activity.any_of(&["faces"]));
+    s.execute("faces.enable", &json!({"enabled": true})).unwrap();
+    let (wake, requests) = std::sync::mpsc::channel();
+    s.activity.set_wake(move || {
+        let _ = wake.send(());
+    });
+    let options = json!({"pace": "light", "refillMs": 250});
+    let restarted = s.execute("faces.pump", &options).unwrap();
+    assert_eq!(restarted["inFlight"], restarted["pendingPhotos"]);
+    requests.try_recv().expect("start");
+    requests.recv_timeout(std::time::Duration::from_secs(60)).expect("the last result wakes the host");
+    assert!(s.face_scan_drained(), "the final wake should bypass the ordinary refill interval");
+    assert_eq!(s.execute("faces.pump", &options).unwrap()["pendingPhotos"], 0);
+    assert!(!s.face_scan_drained(), "only until the results have been collected");
+    assert_eq!(s.faces.index.len(), s.catalog.photos().count(), "each face indexed once");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn the_background_pump_indexes_by_itself_once_recognition_is_on() {
     let d = temp("pump");
-    let (mut s, _) = setup(&d, 64);
-    let (a, b) = two_photos(&s);
+    // Exercise real background embedding without unrelated full 24 MP demo renders.
+    let (mut s, _) = fresh_library(&d, 64);
+    let (a, b, _) = import_three_photos(&mut s, &d);
     set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
     set_regions(&mut s, b, vec![region(0.3, None)]);
     // installing the model switched recognition on; switched off, the pump does nothing, and says so
@@ -251,31 +604,33 @@ fn the_background_pump_indexes_by_itself_once_recognition_is_on() {
 #[test]
 fn the_background_pump_saves_what_it_embeds_for_the_next_launch() {
     let d = temp("pumpsave");
-    let (lib, models) = (d.join("lib"), d.join("models"));
-    let mut s = Session::new().with_fs();
-    s.face_models_dir = Some(models);
-    s.open_library(&lib, true).unwrap();
-    let model = d.join("tiny64.onnx");
-    std::fs::write(&model, lightcraft_faces::synthetic::tiny_embedder_model(64)).unwrap();
-    // installing switches recognition on: nothing else is asked for
-    s.execute("faces.models.install", &json!({"path": model.to_string_lossy(), "acknowledged": true})).unwrap();
+    // Installing the tiny model switches recognition on: nothing else is asked for.
+    let (mut s, lib) = fresh_library(&d, 64);
     // without the detector (not bundled) photos without faces are left unsearched
     let searching = install_yunet(&mut s);
-    let (a, b) = two_photos(&s);
+    let (a, b, c) = import_three_photos(&mut s, &d);
     set_regions(&mut s, a, vec![region(0.1, Some("Ann")), region(0.5, None)]);
     set_regions(&mut s, b, vec![region(0.3, None)]);
+    assert!(s.catalog.photo(c).unwrap().meta.regions.is_empty(), "the third photo has no face to find");
     let photos = s.catalog.photos().count();
-    let searched_photos = if searching { photos - 2 } else { 0 };
+    assert_eq!(photos, 3, "a fresh library holds only the three imported photos");
+    // only the one photo without a face region is searched when the optional detector is installed
+    let searched_photos = usize::from(searching);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    let mut last = json!(null);
+    let (mut last, mut embedded) = (json!(null), 0u64);
     while std::time::Instant::now() < deadline {
         last = s.execute("faces.pump", &json!({})).unwrap();
+        embedded += last["embedded"].as_u64().unwrap_or(0);
         if last["pendingPhotos"] == 0 && s.faces.index.len() == 3 && s.faces.scanned.len() == searched_photos {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert_eq!((s.faces.index.len(), s.faces.scanned.len()), (3, searched_photos), "{last}");
+    assert_eq!(embedded, 3, "the background worker embedded each face exactly once: {last}");
+    // once everything is done another pump starts no work and reports no new embedding
+    let idle = s.execute("faces.pump", &json!({})).unwrap();
+    assert_eq!((idle["embedded"].clone(), idle["inFlight"].clone(), idle["pendingPhotos"].clone()), (json!(0), json!(0), json!(0)), "{idle}");
     let (tag, path) = (s.faces.index.tag.clone(), s.faces.index.path.clone().unwrap());
     assert!(path.file_name().unwrap().to_string_lossy().starts_with("face-embeddings-custom-"), "one cache file per model: {}", path.display());
     // the first batch is written at once; whatever is left is written when the session ends, so a launch never redoes
@@ -325,6 +680,11 @@ fn faces_person_lists_a_persons_faces_and_looks_for_more_only_while_recognition_
     let more = r["more"].as_array().unwrap();
     assert_eq!((more.len(), more[0]["photo"].clone(), more[0]["index"].clone()), (1, json!(b.0), json!(0)), "{r}");
     assert!(more[0]["score"].as_f64().unwrap() > 0.9);
+    let partial = s.execute("faces.person", &json!({"name": "Ann", "budgetMs": 4, "moreOnly": true})).unwrap();
+    assert_eq!(partial["more"], r["more"]);
+    assert_eq!(partial["complete"], true);
+    assert_eq!(partial["matching"]["done"], partial["matching"]["total"]);
+    assert!(partial.get("confirmed").is_none());
     // confirming it moves it from one list to the other (and is one undo step)
     s.execute("faces.setName", &json!({"id": b.0, "index": 0, "name": "Ann"})).unwrap();
     let r = s.execute("faces.person", &json!({"name": "Ann"})).unwrap();
@@ -450,6 +810,83 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `scope: "view"` lists the unnamed faces of the photos the view shows (here an album, the person filter aside), as
+/// the People view does (#2516); without it every unnamed face in the library. Recently Deleted shows photos out of
+/// the library, so there it is the library's faces. An unknown scope is an error.
+#[test]
+fn unnamed_faces_can_be_those_of_the_photos_the_view_shows() {
+    let mut s = Session::with_demo();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, None)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.4, None), region(0.7, Some("Ann"))]);
+    let album = s.execute("album.create", &json!({"name": "Shoot"})).unwrap()["id"].clone();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": [a.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    s.execute("library.filter", &json!({"person": "Ann"})).unwrap();
+    let unnamed = |s: &mut Session, p: Value| {
+        let r = s.execute("faces.unnamed", &p).unwrap();
+        let faces: Vec<u64> = r["faces"].as_array().unwrap().iter().map(|f| f["photo"].as_u64().unwrap()).collect();
+        (r["total"].as_u64().unwrap(), faces)
+    };
+    assert_eq!(unnamed(&mut s, json!({"scope": "view"})), (1, vec![a.0]), "the album's unnamed face");
+    assert_eq!(unnamed(&mut s, json!({})).0, 3, "every unnamed face in the library");
+    assert_eq!(unnamed(&mut s, json!({"scope": null})).0, 3);
+    s.execute("library.source", &json!({"kind": "recentlyDeleted"})).unwrap();
+    assert_eq!(unnamed(&mut s, json!({"scope": "view"})).0, 3, "Recently Deleted: the library's faces");
+    for odd in [json!({"scope": "nope"}), json!({"scope": "visible"}), json!({"scope": 5})] {
+        assert!(s.execute("faces.unnamed", &odd).is_err(), "{odd}");
+    }
+}
+
+/// The People view's photos follow the session clock when they are chosen by "the last N days" (the filter bar, a smart
+/// album shown, or one inside it), as the grid's do: once a photo falls out of that span its unnamed faces leave the
+/// scoped list and its people the cards, even when the clock "in the last…" rules read was last set earlier on this
+/// thread. Cards or unnamed faces asked first, each binds the clock itself.
+#[test]
+fn the_people_view_follows_the_clock_of_an_in_the_last_rule() {
+    let recent = json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}});
+    for by in ["filter", "album", "nested"] {
+        for cards_first in [false, true] {
+            let mut s = Session::with_demo();
+            let (a, _) = two_photos(&s);
+            set_regions(&mut s, a, vec![region(0.1, None), region(0.4, Some("Ann"))]);
+            let captured = s.catalog.photo(a).unwrap().captured.clone().unwrap();
+            let at = |hours: i64| lightcraft_catalog::dates::shift_iso(&captured, hours * 3600).unwrap();
+            let now = std::sync::Arc::new(std::sync::Mutex::new(at(23)));
+            let clock = now.clone();
+            s.clock = Box::new(move || clock.lock().unwrap().clone());
+            assert!(!s.people_depends_on_clock(), "no rule asks about the clock");
+            if by == "filter" {
+                s.execute("library.filter", &recent).unwrap();
+            } else {
+                let mut album = s.execute("album.createSmart", &json!({"name": "Recent", "rules": recent})).unwrap()["id"].clone();
+                if by == "nested" {
+                    let rules = json!({"ruleSet": {"rules": [{"field": "album", "op": "is", "value": album}]}});
+                    album = s.execute("album.createSmart", &json!({"name": "In Recent", "rules": rules})).unwrap()["id"].clone();
+                }
+                s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+            }
+            assert!(s.people_depends_on_clock(), "{by}: the People view's photos change with the clock");
+            let unnamed = |s: &mut Session| s.execute("faces.unnamed", &json!({"scope": "view"})).unwrap()["total"].as_u64().unwrap();
+            let names = |s: &Session| s.people_in_view().into_iter().map(|p| p.name).collect::<Vec<_>>();
+            // within the day: the photo is shown, and its faces are the People view's
+            assert!(s.visible_cloned().contains(&a), "{by}");
+            assert_eq!(unnamed(&mut s), 1, "{by}");
+            assert_eq!(names(&s), ["Ann"], "{by}");
+            // a day and more later, with nothing asked since the clock those rules read was last set
+            *now.lock().unwrap() = at(25);
+            if cards_first {
+                assert!(names(&s).is_empty(), "{by}: the person on the photo left with it");
+                assert_eq!(unnamed(&mut s), 0, "{by}: and so did its unnamed face");
+            } else {
+                assert_eq!(unnamed(&mut s), 0, "{by}: the photo's unnamed face left with it");
+                assert!(names(&s).is_empty(), "{by}: and so did the person on it");
+            }
+            assert!(!s.visible_cloned().contains(&a), "{by}: as it left the grid");
+        }
+    }
+}
+
 #[test]
 fn every_scanned_face_is_shown_by_the_same_kind_of_box() {
     let d = temp("view");
@@ -491,12 +928,9 @@ fn every_scanned_face_is_shown_by_the_same_kind_of_box() {
 #[test]
 fn face_scan_row_follows_pending_photos() {
     let d = temp("activity");
-    let (mut s, _) = setup(&d, 64);
-    // the last two demo photos, not the first two the other scan tests use: two sessions scanning the same demo scene
-    // at once can deadlock (issue #630), and this test is about the row, not that
-    let mut ids = s.catalog.photos().map(|p| p.id).collect::<Vec<_>>();
-    ids.sort();
-    let (a, b) = (ids[ids.len() - 2], ids[ids.len() - 1]);
+    // The activity row needs real background embedding, not full 24 MP demo renders.
+    let (mut s, _) = fresh_library(&d, 64);
+    let (a, b, _) = import_three_photos(&mut s, &d);
     set_regions(&mut s, a, vec![region(0.1, None), region(0.5, None)]);
     set_regions(&mut s, b, vec![region(0.3, None)]);
     let faces_rows = |s: &Session| s.activity.list().into_iter().filter(|t| t.kind == "faces").collect::<Vec<_>>();
@@ -617,4 +1051,54 @@ fn rename_person_covers_more_than_the_person_query_and_rejects_bad_input() {
     assert_eq!(r["photos"], 1, "the browsed photo is not another person and is not renamed");
     assert_eq!(s.catalog.photo(a).unwrap().meta.regions[0].name.as_deref(), Some("Bea"));
     assert_eq!(s.catalog.photo(local).unwrap().meta.regions[0].name.as_deref(), Some("Ada"));
+}
+
+/// Issue #5680: Convert to DNG records the DNG's size on the photo and its virtual copies, but the pixels are the raw's:
+/// their faces and the record that they were searched stay through the conversion, Undo and Redo, also when no content
+/// hash is on record (a raw a Lightroom catalog listed while it was offline).
+#[test]
+fn converting_to_dng_keeps_the_faces() {
+    for hashed in [true, false] {
+        let d = temp(if hashed { "todng-hashed" } else { "todng-hashless" });
+        let raw = d.join("shot.dng");
+        std::fs::write(&raw, super::xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        // catalogued as a NEF, so Convert to DNG takes it
+        let source = lightcraft_catalog::Source::File { path: raw.to_string_lossy().into() };
+        s.catalog.apply(Op::Relink { id, file_name: "shot.dng".into(), source, format: Some("NEF".into()), kind: None }).unwrap();
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let copy = PhotoId(s.execute("photo.virtualCopy", &json!({})).unwrap()["ids"][0].as_u64().unwrap());
+        let rect = Rect { x0: 0.2, y0: 0.2, x1: 0.4, y1: 0.4 };
+        for p in [id, copy] {
+            if !hashed {
+                let ph = s.catalog.photo(p).unwrap().clone();
+                let content_hash = None;
+                let (preview_only, preview_checked) = (ph.preview_only.clone(), ph.preview_checked.clone());
+                let (width, height, file_size) = (ph.width, ph.height, ph.file_size);
+                s.catalog.apply(Op::SetContent { id: p, width, height, file_size, content_hash, preview_only, preview_checked }).unwrap();
+            }
+            s.faces.index.insert(p.0, &rect, vec![1.0; 64]);
+            s.faces.scanned.insert(p.0);
+        }
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        let raw_size = s.catalog.photo(id).unwrap().file_size;
+        let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+        assert_eq!(r["converted"].as_array().map(Vec::len), Some(1), "{r}");
+        assert_ne!(s.catalog.photo(id).unwrap().file_size, raw_size, "the DNG's size is recorded: a content update was made");
+        let kept = |s: &Session, after: &str| {
+            for p in [id, copy] {
+                let kept = s.faces.index.get(p.0, &rect).is_some() && s.faces.scanned.contains(p.0);
+                assert!(kept, "hashed {hashed}, after {after}: photo {} keeps its faces and isn't searched again", p.0);
+            }
+        };
+        kept(&s, "the conversion");
+        for (step, back_on_raw) in [("edit.undo", true), ("edit.redo", false)] {
+            s.execute(step, &json!({})).unwrap();
+            assert_eq!(s.catalog.photo(id).unwrap().file_size == raw_size, back_on_raw, "{step} took effect");
+            kept(&s, step);
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

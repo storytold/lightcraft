@@ -14,7 +14,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use lightcraft_catalog::*;
+use lightcraft_catalog::{Catalog, DEFAULT_FORGET_DAYS, FsStore, HistoryStep, Journal, MediaKind, Op, Photo, PhotoId, Source, folder_of};
 use lightcraft_develop::DevelopSettings;
 
 fn ms(t: Instant) -> f64 {
@@ -55,7 +55,7 @@ fn photo(c: &mut Catalog, i: u64) -> Photo {
         let s = Arc::new(d);
         p.develop = s.clone();
         p.edited = Some("2026-09-30T12:00:00".into());
-        p.history = vec![HistoryStep { label: "Exposure".into(), settings: s }];
+        p.history = vec![HistoryStep { label: "Exposure".into(), settings: s, start: false }];
         p.rating = (i % 6) as u8;
     }
     p

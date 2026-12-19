@@ -112,6 +112,18 @@ impl OutputSpace {
         }
     }
 
+    /// The camelCase id automation gives this space (`srgb`, `displayP3`, `adobeRgb`, `proPhoto`,
+    /// `rec2020`); [`Self::parse`] reads it back.
+    pub fn id(self) -> &'static str {
+        match self {
+            OutputSpace::Srgb => "srgb",
+            OutputSpace::DisplayP3 => "displayP3",
+            OutputSpace::AdobeRgb => "adobeRgb",
+            OutputSpace::ProPhoto => "proPhoto",
+            OutputSpace::Rec2020 => "rec2020",
+        }
+    }
+
     pub fn parse(s: &str) -> Option<OutputSpace> {
         let k: String = s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
         Some(match k.as_str() {
@@ -127,6 +139,22 @@ impl OutputSpace {
     /// Linear Rec.2020 → linear target RGB (Bradford-adapted for D50 targets), row-major.
     pub fn from_working(self) -> [[f32; 3]; 3] {
         REC2020.to_space(&self.rgb_space()).to_f32()
+    }
+
+    /// This space as the scopes measure it ([`lightcraft_raster::scope::ScopeSpace`]): the space's
+    /// own luma weights, the matrices to and from linear sRGB and its curve.
+    pub fn scope_space(self) -> lightcraft_raster::scope::ScopeSpace {
+        use lightcraft_raster::scope::{ScopeSpace, ScopeTrc};
+        if self == OutputSpace::Srgb {
+            return ScopeSpace::SRGB;
+        }
+        let rgb = self.rgb_space();
+        let trc = match self.trc() {
+            OutputTrc::Srgb => ScopeTrc::Srgb,
+            OutputTrc::Gamma(g) => ScopeTrc::Gamma(g),
+            OutputTrc::Rec709 => ScopeTrc::Rec709,
+        };
+        ScopeSpace::new(rgb.luma().map(|v| v as f32), SRGB.to_space(&rgb).to_f32(), rgb.to_space(&SRGB).to_f32(), trc)
     }
 
     /// Luminance weights of the target's linear RGB, as the gamut mapper uses them. sRGB keeps the
@@ -346,6 +374,30 @@ pub struct DeepImage {
 }
 
 impl DeepImage {
+    /// The `w × h` part of the image at (`x`, `y`), clamped to the image (at least 1 × 1 when the
+    /// image has pixels). Samples are RGB, three per pixel, row-major.
+    pub fn crop(&self, x: usize, y: usize, w: usize, h: usize) -> DeepImage {
+        let x = x.min(self.width.saturating_sub(1));
+        let y = y.min(self.height.saturating_sub(1));
+        let w = w.min(self.width.saturating_sub(x)).max(usize::from(self.width > 0));
+        let h = h.min(self.height.saturating_sub(y)).max(usize::from(self.height > 0));
+        fn cut<T: Copy>(v: &[T], width: usize, x: usize, y: usize, w: usize, h: usize) -> Vec<T> {
+            let mut out = Vec::with_capacity(w.saturating_mul(h).saturating_mul(3));
+            for row in y..y + h {
+                let start = row.saturating_mul(width).saturating_add(x).saturating_mul(3);
+                if let Some(r) = v.get(start..start.saturating_add(w * 3)) {
+                    out.extend_from_slice(r);
+                }
+            }
+            out
+        }
+        let samples = match &self.samples {
+            DeepSamples::U16(v) => DeepSamples::U16(cut(v, self.width, x, y, w, h)),
+            DeepSamples::F32(v) => DeepSamples::F32(cut(v, self.width, x, y, w, h)),
+        };
+        DeepImage { width: w, height: h, space: self.space, samples }
+    }
+
     /// The same image reduced to 8 bits, display-encoded with the space's curve.
     pub fn to_rgba8(&self) -> lightcraft_raster::Rgba8 {
         let mut out = lightcraft_raster::Rgba8::new(self.width, self.height);
@@ -379,6 +431,23 @@ impl IntoRgba for [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A crop keeps the right pixels and never reads past the image, whatever the request.
+    #[test]
+    fn deep_crop_keeps_the_window_and_clamps() {
+        // 4 × 3, pixel (x, y) holds x + 10 y in every channel
+        let v: Vec<u16> = (0..3).flat_map(|y| (0..4).flat_map(move |x| [x + 10 * y; 3])).collect();
+        let d = DeepImage { width: 4, height: 3, space: OutputSpace::Srgb, samples: DeepSamples::U16(v) };
+        let c = d.crop(1, 1, 2, 2);
+        assert_eq!((c.width, c.height), (2, 2));
+        assert_eq!(c.samples, DeepSamples::U16(vec![11, 11, 11, 12, 12, 12, 21, 21, 21, 22, 22, 22]));
+        for (x, y, w, h) in [(9, 9, 5, 5), (0, 0, usize::MAX, usize::MAX), (3, 2, 0, 0)] {
+            let c = d.crop(x, y, w, h);
+            let DeepSamples::U16(s) = &c.samples else { panic!("a U16 image crops to U16") };
+            assert!(c.width >= 1 && c.height >= 1 && c.width <= 4 && c.height <= 3);
+            assert_eq!(s.len(), c.width * c.height * 3, "{x} {y} {w} {h}");
+        }
+    }
 
     #[test]
     fn trcs_invert() {

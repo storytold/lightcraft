@@ -1,15 +1,53 @@
-use super::*;
+use super::{GESTURE_TIMEOUT_MS, InjectedDrop, InjectedPress, LightcraftApp, drop_overlay, import, panels};
+
+/// The buttons that hold a drag: a side button press while one is down is ignored ([`LightcraftApp::take_side_buttons`]).
+const HELD_BUTTONS: [egui::PointerButton; 3] = [egui::PointerButton::Primary, egui::PointerButton::Secondary, egui::PointerButton::Middle];
 
 impl LightcraftApp {
+    /// Preserve the currently queued handles while a prompt or blocking library window owns
+    /// drops. Hosts call this in their UI phase even if the app is not ready to draw yet.
+    pub fn defer_dropped_files(&mut self) {
+        self.deferred_dropped_file_count = self.dropped_files.len();
+    }
+
     /// Take the host's dropped files, exactly once. The queue is filled by `raw_input_hook`, so a
     /// hidden logic tick can never replay the last pass's drop. Web hosts call this in their UI
     /// phase (they need `bytes_async`, which is not available on a native file path).
     pub fn take_dropped_files(&mut self) -> Vec<egui::DroppedFileHandle> {
+        self.deferred_dropped_file_count = 0;
         std::mem::take(&mut self.dropped_files)
+    }
+
+    /// Take only drops that did not wait behind a prompt or blocking library window.
+    /// Hosts call this in the UI phase to refuse fresh arrivals behind an ordinary dialog
+    /// while preserving the earlier protected prefix for a later pass.
+    pub fn take_unprotected_dropped_files(&mut self) -> Vec<egui::DroppedFileHandle> {
+        if self.deferred_dropped_file_count == 0 {
+            return self.take_dropped_files();
+        }
+        self.dropped_files.split_off(self.deferred_dropped_file_count.min(self.dropped_files.len()))
     }
 
     /// Import native drops as presets, face models or photos.
     pub(super) fn import_dropped_files(&mut self, ctx: &egui::Context) {
+        // A drop that waited behind a prompt or the library window is not dropped again just
+        // because a dialog, Lightroom catalog import, a running Synchronize Folder or the import
+        // a library open started is still running when the barrier goes. Keep it queued and try
+        // the next pass. A drop made outside the barrier keeps the deliberate "close the
+        // dialog"/"An import is running" refusal below.
+        if self.deferred_dropped_file_count > 0
+            && (self.ui.dialog.is_some() || self.lightroom.is_some() || self.sync_run.is_some() || import::running(self))
+        {
+            // Only the earlier barrier-held prefix waits. Fresh drops must still be handled
+            // under the current dialog/import policy instead of inheriting that protection.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let fresh = self.take_unprotected_dropped_files();
+                self.handle_dropped_files(ctx, fresh);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
         let dropped = self.take_dropped_files();
         if dropped.is_empty() {
             return;
@@ -35,10 +73,15 @@ impl LightcraftApp {
             return;
         }
         let drop = drop_overlay::classify(dropped);
-        if let Some(model) = drop.models.first()
-            && let Err(e) = panels::faces::open_dialog(self, model)
-        {
-            self.toast(ctx, e);
+        if let Some(model) = drop.models.first() {
+            // no library open yet (the launch list, a library that failed to open): its licence
+            // dialog would open behind the window that owns input. The drop is refused like a
+            // preset; photos below still wait for the library chosen.
+            if panels::library_problem::holds_drops(self) {
+                self.toast(ctx, crate::i18n::tr("Open a library first, then drop the model again"));
+            } else if let Err(e) = panels::faces::open_dialog(self, model) {
+                self.toast(ctx, e);
+            }
         }
         if !drop.presets.is_empty() {
             // presets live in a library: with none open they would go with the session it replaces
@@ -85,7 +128,82 @@ impl LightcraftApp {
     /// The hook also runs before a hidden logic-only tick, so it injects at most one batch and
     /// keeps that batch in flight until a completed UI pass consumed it. It never injects while
     /// the fonts are not installed (the pass would draw nothing and the events would be lost).
+    ///
+    /// Then the mouse's Back / Forward buttons are taken out of the input, the host's and the
+    /// injected ones alike ([`Self::take_side_buttons`]).
     pub fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.hold_user_edits(ctx, raw);
+        self.host_clipboard = raw.events.iter().any(|e| matches!(e, egui::Event::Cut | egui::Event::Paste(_)));
+        self.host_pastes = u32::try_from(raw.events.iter().filter(|e| matches!(e, egui::Event::Paste(_))).count()).unwrap_or(u32::MAX);
+        self.prepare_raw_input(ctx, raw);
+        let held = ctx.input(|i| HELD_BUTTONS.map(|b| i.pointer.button_down(b)));
+        self.take_side_buttons(raw, held);
+        // The framework routes Escape to its captured press or focused control and removes it
+        // from egui input. The app's drop targets must see that cancellation too, before a
+        // primary release in the same pass can commit a drop. Keep the key for the framework.
+        self.drop_cancel_requested |= self.ui.drag_active()
+            && raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+        // Decide the app-owned bare panel shortcut before the framework's Tab traversal. Then
+        // retain clipboard events on the actual input egui gets for the shortcut pass.
+        crate::shortcuts::reserve_panel_tab(ctx, raw);
+        crate::shortcuts::note_clipboard(ctx, raw);
+        if self.synthetic_in_flight {
+            self.synthetic_input_len = raw.events.len();
+        }
+    }
+
+    /// A batch a hidden logic tick took is still in flight: the host hands that tick's input, the
+    /// batch with it, to the next pass, ahead of what came since. What came since waits for the
+    /// pass after it when it is the user's editing of a field naming a program Edit In starts, so
+    /// that it never shares a pass with a batch that may edit there (#2551). It comes back first.
+    fn hold_user_edits(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if !(self.synthetic_in_flight && self.synthetic_edits) {
+            raw.events.splice(0..0, std::mem::take(&mut self.held_input));
+            return;
+        }
+        let since = self.synthetic_input_len.min(raw.events.len());
+        if !self.held_input.is_empty() || user_edits_a_program(ctx, &raw.events[since..]) {
+            self.held_input.extend(raw.events.drain(since..));
+            ctx.request_repaint();
+        }
+    }
+
+    /// Take the mouse's Back / Forward button events (`Extra1` / `Extra2`) out of `raw` and keep
+    /// their presses for this host frame's UI pass's shortcuts (issue #3303). egui treats any pressed
+    /// button as the start of a click or drag: left in, Back pressed over a slider would set it
+    /// to the pointer, on the photo navigation is about to switch to. A press is kept only when no
+    /// other button (primary, secondary or middle) was down at that point of the batch (`held` is
+    /// their state before the batch): a press made mid-drag is ignored even when the drag's release
+    /// follows it in the same batch. `PointerGone` leaves that state as it is, as egui does: a
+    /// slider held while the pointer leaves the window keeps dragging until the release.
+    ///
+    /// Presses an earlier call kept are dropped first: no UI pass took them, because the host ran a
+    /// hidden logic-only tick (the window minimized or occluded). The host hands that tick's other
+    /// input to the next visible pass, but a press made while the photo could not be seen must not
+    /// step it once the window is back.
+    fn take_side_buttons(&mut self, raw: &mut egui::RawInput, mut held: [bool; 3]) {
+        self.side_button_presses.clear();
+        raw.events.retain(|event| match event {
+            egui::Event::PointerButton { button: button @ (egui::PointerButton::Extra1 | egui::PointerButton::Extra2), pressed, .. } => {
+                if *pressed && !held.contains(&true) {
+                    self.side_button_presses.push(*button);
+                }
+                false
+            }
+            egui::Event::PointerButton { button, pressed, .. } => {
+                if let Some(slot) = HELD_BUTTONS.iter().position(|b| b == button) {
+                    held[slot] = *pressed;
+                }
+                true
+            }
+            _ => true,
+        });
+    }
+
+    /// [`Self::raw_input_hook`] up to the Back / Forward buttons and the clipboard events the
+    /// shortcuts keep.
+    fn prepare_raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        super::shell::prepare(self, ctx);
         let file = |p: &String| (!p.is_empty()).then(|| std::path::PathBuf::from(p));
         if !self.drop_pending.is_empty() {
             raw.dropped_files = std::mem::take(&mut self.drop_pending)
@@ -121,6 +239,8 @@ impl LightcraftApp {
             self.cancel_gestures_for_barrier(batch_in_flight, "a modal prompt appeared");
             self.queue_pointer_cleanup();
         }
+        // A library waiting to open owns the keyboard: no key or text reaches a background widget.
+        crate::library_open::filter_raw_input(self, raw);
         // Enforce the stall deadline before injecting another event: a request that expired during
         // a long frame gap must not get one more event on the frame that resumes.
         self.expire_gestures();
@@ -144,12 +264,36 @@ impl LightcraftApp {
             raw.events.push(egui::Event::ModifiersChanged(self.host_mods));
         }
         if self.synthetic.is_empty() {
+            crate::panels::edit::prepare_keys(self, ctx, raw);
             return;
         }
-        let n = match self.synthetic[0] {
-            egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. } => 1,
-            _ => self.synthetic.iter().position(|e| matches!(e, egui::Event::Key { pressed: false, .. })).map_or(self.synthetic.len(), |i| i + 1),
+        let pointer =
+            |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. });
+        let n = if pointer(&self.synthetic[0]) {
+            1
+        } else {
+            // a key sequence up to its release; a key held down (no release yet) stops before the
+            // pointer events that follow, which then still come one per frame
+            let release = self.synthetic.iter().position(|e| matches!(e, egui::Event::Key { pressed: false, .. })).map(|i| i + 1);
+            let next_pointer = self.synthetic.iter().position(pointer);
+            match (release, next_pointer) {
+                (Some(r), Some(q)) => r.min(q),
+                (r, q) => r.or(q).unwrap_or(self.synthetic.len()),
+            }
         };
+        // What a synthetic pass that may edit text changes in the fields naming a program Edit In
+        // starts is taken back (#2551), so the user's own typing there never shares a pass with
+        // such a batch: it waits for the next one. A batch that only moves the pointer, scrolls or
+        // zooms, with no modifier of the client's held, edits nothing and goes ahead. An assistive
+        // technology's request (set the value, replace the selection) is the user's too: clients
+        // cannot send those. One naming such a field sets it without its focus.
+        let edits = self.synthetic_mods != egui::Modifiers::NONE
+            || !self.synthetic[..n].iter().all(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)));
+        if edits && user_edits_a_program(ctx, &raw.events) {
+            ctx.request_repaint();
+            crate::panels::edit::prepare_keys(self, ctx, raw);
+            return;
+        }
         // A press needs the pointer at its position before the button event; the move that is
         // itself the first event is delivered by the drain below, so it must not be sent twice.
         if let Some(egui::Event::PointerButton { pos: p, .. }) = self.synthetic.first() {
@@ -213,7 +357,27 @@ impl LightcraftApp {
             gesture.deadline_ms = now + GESTURE_TIMEOUT_MS;
         }
         self.synthetic_in_flight = true;
+        self.synthetic_edits = edits;
+        crate::panels::edit::prepare_keys(self, ctx, raw);
     }
+}
+
+/// The user's `events` edit a field naming a program Edit In starts: the focused one, or the one an
+/// assistive technology's request names.
+fn user_edits_a_program(ctx: &egui::Context, events: &[egui::Event]) -> bool {
+    events.iter().any(crate::dialogs::settings::program_field_targeted)
+        || crate::dialogs::settings::program_field_focused(ctx)
+            && events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Text(_)
+                        | egui::Event::Paste(_)
+                        | egui::Event::Cut
+                        | egui::Event::Ime(_)
+                        | egui::Event::AccessKitActionRequest(_)
+                        | egui::Event::Key { pressed: true, .. }
+                )
+            })
 }
 
 #[cfg(test)]
@@ -222,7 +386,7 @@ mod drop_tests {
     fn photo_sidecars_are_not_presets() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let dropped = v(&["/a/IMG_1.CR2", "/a/IMG_1.xmp", "/a/IMG_2.jpg", "/a/IMG_2.jpg.XMP", "/a/Look.xmp", "/b/IMG_1.xmp"]);
-        let (presets, photos) = super::split_presets(dropped);
+        let (presets, photos) = crate::split_presets(dropped);
         assert_eq!(photos, v(&["/a/IMG_1.CR2", "/a/IMG_2.jpg"]));
         assert_eq!(presets, v(&["/a/Look.xmp", "/b/IMG_1.xmp"]));
     }
@@ -231,31 +395,31 @@ mod drop_tests {
     fn detection_results_are_summarised_in_words() {
         let r =
             |counts: &[usize]| serde_json::json!({"photos": counts.iter().map(|n| serde_json::json!({"faces": vec![0; *n]})).collect::<Vec<_>>()});
-        assert_eq!(super::detect_summary(&r(&[0])), "No faces found");
-        assert_eq!(super::detect_summary(&r(&[1])), "Found 1 face");
-        assert_eq!(super::detect_summary(&r(&[3])), "Found 3 faces");
-        assert_eq!(super::detect_summary(&r(&[0, 0])), "No faces found in 2 photos");
-        assert_eq!(super::detect_summary(&r(&[2, 0, 1])), "Found 3 faces in 2 photos");
-        assert_eq!(super::detect_summary(&serde_json::json!({})), "No faces found in 0 photos");
+        assert_eq!(crate::app::detect_summary(&r(&[0])), "No faces found");
+        assert_eq!(crate::app::detect_summary(&r(&[1])), "Found 1 face");
+        assert_eq!(crate::app::detect_summary(&r(&[3])), "Found 3 faces");
+        assert_eq!(crate::app::detect_summary(&r(&[0, 0])), "No faces found in 2 photos");
+        assert_eq!(crate::app::detect_summary(&r(&[2, 0, 1])), "Found 3 faces in 2 photos");
+        assert_eq!(crate::app::detect_summary(&serde_json::json!({})), "No faces found in 0 photos");
     }
 
     #[test]
     fn dropped_face_models_are_told_apart() {
         for p in ["/a/model.onnx", "/a/dir/M.ONNX"] {
-            assert!(super::is_model_file(p), "{p}");
+            assert!(crate::is_model_file(p), "{p}");
         }
         for p in ["/a/model.onnx.jpg", "/a/onnx", "/a/b.png"] {
-            assert!(!super::is_model_file(p), "{p}");
+            assert!(!crate::is_model_file(p), "{p}");
         }
     }
 
     #[test]
     fn dropped_presets_are_told_apart_from_photos() {
         for p in ["/a/Look.lrtemplate", "/a/b.XMP", "/a/pack.zip", "/a/x.lcpreset", "/a/Magic Hour.mplumpack", "/a/Pop.lmp", "/a/Bundle.LMP"] {
-            assert!(super::is_preset_file(p), "{p}");
+            assert!(crate::is_preset_file(p), "{p}");
         }
         for p in ["/a/IMG_1.CR2", "/a/b.dng", "/a/c.jpg", "/a/folder"] {
-            assert!(!super::is_preset_file(p), "{p}");
+            assert!(!crate::is_preset_file(p), "{p}");
         }
     }
 }
