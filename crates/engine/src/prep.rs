@@ -309,10 +309,10 @@ impl std::fmt::Debug for PrepState {
 
 impl Drop for PrepState {
     fn drop(&mut self) {
-        // A held worker would otherwise wait for a tick that can no longer release it.
+        // A worker with a hold requested would wait for a tick that can no longer release it.
         if let Some(b) = &self.build
             && b.running()
-            && b.held.load(Ordering::Relaxed)
+            && b.scan_hold_requested()
         {
             b.cancel.store(true, Ordering::Relaxed);
         }
@@ -404,24 +404,8 @@ impl Drop for TestHold {
 
 /// Wait until foreground rendering is quiet. Returns true if cancelled.
 pub fn wait_for_foreground(cancel: &AtomicBool) -> bool {
-    wait_while_busy(cancel, || false)
-}
-
-/// A preview worker also waits while the face scan holds its build.
-pub(crate) fn wait_for_preview_lane(build: &PreviewBuild) -> bool {
-    wait_while_busy(&build.cancel, || {
-        let held = build.held.load(Ordering::Relaxed);
-        #[cfg(test)]
-        if held && let Some(ack) = build.scan_ack.get() {
-            let _ = ack.try_send(());
-        }
-        held
-    })
-}
-
-fn wait_while_busy(cancel: &AtomicBool, held: impl Fn() -> bool) -> bool {
     // The web build runs in place and must never block the foreground.
-    while !cfg!(target_arch = "wasm32") && (foreground_busy() || held()) {
+    while !cfg!(target_arch = "wasm32") && foreground_busy() {
         if cancel.load(Ordering::Relaxed) {
             return true;
         }
@@ -806,7 +790,7 @@ impl Session {
         // Hold before checking the view, and only release a worker whose jobs are still current.
         let scanning = self.face_scan_running();
         if scanning {
-            build.held.store(true, Ordering::Relaxed);
+            build.set_scan_hold(true);
         }
         if self.prep.started_for.is_some_and(|sig| sig != self.view_signature(scope).0) {
             self.yield_preview_build(build);
@@ -817,7 +801,7 @@ impl Session {
             build.focus_on(id, backward);
         }
         if !scanning {
-            build.held.store(false, Ordering::Relaxed);
+            build.set_scan_hold(false);
         }
     }
 
@@ -921,11 +905,11 @@ impl Session {
         self.drop_plan();
     }
 
-    /// Stop a build displaced by a new view or a successful explicit request. A scan-held automatic build
-    /// keeps its chance to finish the view from the grid, even if the scan ends before the next tick.
+    /// Stop a build displaced by a new view or a successful explicit request. An automatic build with a scan hold
+    /// requested keeps its chance to finish the view from the grid, even if the scan ends before the next tick.
     pub(crate) fn yield_preview_build(&mut self, build: &Arc<PreviewBuild>) {
-        let held = build.running() && build.held.load(Ordering::Relaxed);
-        if !build.cancel.swap(true, Ordering::Relaxed) && held && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(b, build)) {
+        let hold_requested = build.running() && build.scan_hold_requested();
+        if !build.cancel.swap(true, Ordering::Relaxed) && hold_requested && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(b, build)) {
             self.prep.deferred_for_scan = self.prep.started_for;
         }
     }

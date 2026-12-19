@@ -3,8 +3,8 @@
 //! Runs on a background thread (the app keeps working; progress / cancel by command, and a row in
 //! the activity stack, issue #345), or inline with `wait` (CLI, MCP, tests).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 
@@ -42,9 +42,9 @@ pub struct PreviewBuild {
     /// Started by the background preparation ([`crate::prep`]): it yields to the photo on screen,
     /// and a build the user (or an import) asks for replaces it.
     pub background: bool,
-    /// A background build held while the face scan runs (set by [`crate::prep`] every tick): its lanes wait.
-    pub held: AtomicBool,
-    /// Tests: a lane acknowledges that it is waiting for the scan and the foreground is idle.
+    /// Face-scan admission and the lanes finishing work already admitted.
+    pub(crate) scan_hold: Mutex<ScanHold>,
+    /// Tests: a lane acknowledges that the build has drained and is waiting for the scan.
     #[cfg(test)]
     pub(crate) scan_ack: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
     /// The photos in build order (ids), and where the user is among them: the next photo built
@@ -62,23 +62,79 @@ pub struct PreviewBuild {
     pub(crate) pools: std::sync::Mutex<[Option<Arc<rayon::ThreadPool>>; 2]>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct ScanHold {
+    requested: bool,
+    active: usize,
+}
+
+struct ActiveLane<'a>(&'a PreviewBuild);
+
+impl Drop for ActiveLane<'_> {
+    fn drop(&mut self) {
+        self.0.lock_scan_hold().active -= 1;
+    }
+}
+
 impl PreviewBuild {
     pub fn json(&self) -> Value {
+        // Sample progress before a released lane can start another photo.
+        let hold = self.lock_scan_hold();
+        let running = self.running();
+        let cancelled = self.cancel.load(Ordering::Relaxed);
+        let held = running && !cancelled && hold.requested && hold.active == 0;
+        let done = self.done.load(Ordering::Relaxed);
+        let failed = self.failed.load(Ordering::Relaxed);
+        let skipped = self.skipped.load(Ordering::Relaxed);
+        let shared = self.shared.load(Ordering::Relaxed);
+        drop(hold);
         json!({
             "total": self.total,
-            "done": self.done.load(Ordering::Relaxed),
-            "failed": self.failed.load(Ordering::Relaxed),
-            "running": !self.finished.load(Ordering::Relaxed),
-            "cancelled": self.cancel.load(Ordering::Relaxed),
+            "done": done,
+            "failed": failed,
+            "running": running,
+            "cancelled": cancelled,
             "what": if self.what.is_empty() { "previews" } else { self.what },
             "repaired": self.repaired.load(Ordering::Relaxed),
-            "skipped": self.skipped.load(Ordering::Relaxed),
-            "shared": self.shared.load(Ordering::Relaxed),
+            "skipped": skipped,
+            "shared": shared,
             "background": self.background,
-            // (a cancelled or finished build keeps its last `held`: only a live build is waiting)
-            "held": self.running() && self.held.load(Ordering::Relaxed),
+            "held": held,
             "error": self.error(),
         })
+    }
+
+    fn lock_scan_hold(&self) -> MutexGuard<'_, ScanHold> {
+        self.scan_hold.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn scan_hold_requested(&self) -> bool {
+        self.lock_scan_hold().requested
+    }
+
+    pub(crate) fn set_scan_hold(&self, requested: bool) {
+        self.lock_scan_hold().requested = requested;
+    }
+
+    fn admit_background_lane(&self) -> Option<ActiveLane<'_>> {
+        while !crate::prep::wait_for_foreground(&self.cancel) {
+            {
+                let mut hold = self.lock_scan_hold();
+                // Web builds run inline, so a face scan cannot request a hold during the build.
+                if cfg!(target_arch = "wasm32") || !hold.requested {
+                    hold.active += 1;
+                    return Some(ActiveLane(self));
+                }
+                #[cfg(test)]
+                if hold.active == 0
+                    && let Some(ack) = self.scan_ack.get()
+                {
+                    let _ = ack.try_send(());
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        None
     }
 
     pub fn running(&self) -> bool {
@@ -562,10 +618,16 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
             if state.cancel.load(Ordering::Relaxed) {
                 break;
             }
-            // the background preparation waits while the photo on screen is being made, and while it is held
-            if state.background && (state.error().is_some() || crate::prep::wait_for_preview_lane(state)) {
-                break;
-            }
+            // Keep the lane active from admission through publishing the photo's progress.
+            let _lane = if state.background {
+                if state.error().is_some() {
+                    break;
+                }
+                let Some(lane) = state.admit_background_lane() else { break };
+                Some(lane)
+            } else {
+                None
+            };
             let next = {
                 let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 state.next_index(&q).and_then(|i| q.get_mut(i)).and_then(Option::take)
@@ -583,25 +645,23 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 // for a forced build, which renders every photo itself)
                 if !force && shared && (held.is_none() || already_built(&photo_jobs)) {
                     state.shared.fetch_add(1, Ordering::Relaxed);
-                    let done = state.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
-                    if let Some(task) = task {
-                        task.progress(done as u64, total as u64);
+                } else {
+                    #[cfg(test)]
+                    if let Some(gate) = &state.gate {
+                        gate.enter();
                     }
-                    continue;
-                }
-                #[cfg(test)]
-                if let Some(gate) = &state.gate {
-                    gate.enter();
-                }
-                let outcome = crate::guard::catch("building previews", || state.render(photo_jobs, force, light)).unwrap_or(Some(false));
-                let Some(ok) = outcome else { break };
-                if !ok {
-                    state.failed.fetch_add(1, Ordering::Relaxed);
+                    let outcome = crate::guard::catch("building previews", || state.render(photo_jobs, force, light)).unwrap_or(Some(false));
+                    let Some(ok) = outcome else { break };
+                    if !ok {
+                        state.failed.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             } else {
                 // cancelled while another build was rendering it: not counted
                 break;
             }
+            // Publish the count and activity row in the same order across lanes.
+            let _progress = state.lock_scan_hold();
             let done = state.done.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             if let Some(task) = task {
                 task.progress(done as u64, total as u64);
@@ -1324,7 +1384,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             build
         ),
-        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, background, held, running, cancelled, what, error} | null — `held`: the background preparation's own build waits while the face scan has photos left", always, |s, _| {
+        cmd!(read "library.previewProgress", "Preview Build Progress", [], None, "{} → {total, done, failed, repaired, skipped, shared, background, held, running, cancelled, what, error} | null — `held`: the background build has finished its in-flight photos and is waiting for the face scan", always, |s, _| {
             Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
         }),
         cmd!(read "prefs.backgroundPrep", "Background Preparation Settings", [], None, "{} → {app, library|null, settings (in use), own: bool (this library keeps its own), building} — what is prepared in the background per mode (culling | library: previews of every photo in view, ahead = photos ahead rendered for the loupe, eyeAhead = photos ahead whose eye focus strip is worked out, scope all|marked|onScreen; develop: ahead = photos kept decoded ready to edit, scope)", always, |s, _| {

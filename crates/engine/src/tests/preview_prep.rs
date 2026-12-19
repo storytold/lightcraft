@@ -1813,7 +1813,44 @@ fn cancelling_previews_during_a_face_scan_declines_the_deferred_view() {
 fn wait_for_scan_hold(b: &crate::cmd::previews::PreviewBuild) {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     b.scan_ack.set(tx).expect("the acknowledgement is requested once per build");
-    rx.recv_timeout(std::time::Duration::from_secs(30)).expect("a lane is waiting for the scan alone");
+    rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the build has drained and is waiting for the scan");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_face_scan_hold_reports_held_after_admitted_photos_finish() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, ids) = library("prep-faces-draining", 4);
+    let mode = crate::prep::Mode::Library;
+    let gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(gate.0.clone());
+    step_through(&mut s, &ids, mode);
+    let build = s.preview_build.clone().expect("the background build started");
+    assert!(gate.0.wait_entered(1), "a photo was admitted before the scan");
+
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    assert_eq!(build.json()["held"], false, "the admitted photo is still running");
+    let before = build.done.load(Ordering::Relaxed) as u64;
+
+    drop(gate);
+    wait_for_scan_hold(&build);
+    let progress = build.json();
+    assert_eq!(progress["held"], true, "the lanes have drained");
+    let done = progress["done"].as_u64().unwrap();
+    assert!(done > before && done < build.total as u64, "admitted photos finished and work remains: {progress}");
+    s.prep_tick(mode, None, false);
+    assert_eq!(build.json(), progress, "progress stays frozen during the hold");
+    assert_eq!(prep_rows(&s)[0].done, done, "the activity row includes the drained photos");
+
+    drop(scan);
+    s.prep_tick(mode, None, false);
+    assert!(wait_finished(&build), "the same build finishes after release");
+    assert_eq!(build.done.load(Ordering::Relaxed), ids.len());
+    assert_eq!(build.json()["held"], false);
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// Issue #5466: a background build that runs when the face scan begins (recognition switched on, photos added) is held
