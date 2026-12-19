@@ -398,11 +398,12 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.merge_undo(usize::try_from(s.commits().wrapping_sub(commits)).unwrap_or(usize::MAX), "Edit Copy for External Editor");
-    made?;
+    let warnings: Vec<Value> = copies.iter().filter_map(|c| c["warnings"].as_array()).flatten().cloned().collect();
+    // the copies made before a failure stay in the library, so what was left as it was for them is told too
+    made.map_err(|e| with_warnings(e, &warnings))?;
     let new: Vec<lightcraft_catalog::PhotoId> = copies.iter().filter_map(|c| c["id"].as_u64()).map(lightcraft_catalog::PhotoId).collect();
     s.selection = crate::Selection { active: new.first().copied(), ids: new };
     let first = copies.first().cloned().unwrap_or(Value::Null);
-    let warnings: Vec<Value> = copies.iter().filter_map(|c| c["warnings"].as_array()).flatten().cloned().collect();
     let mut r = json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies});
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);
@@ -416,9 +417,45 @@ const MAX_EDIT_COPIES: usize = 50;
 /// Most library photos with a stale content hash one Edit In brings up to date before it gives up on adding its render.
 pub(crate) const MAX_STALE_MATCHES: usize = 8;
 
+/// `e` with what Edit In left as it was (`warnings`, each with its `warning` text) said in its message, so a failure
+/// after some photos were handled does not hide them.
+fn with_warnings(e: crate::EngineError, warnings: &[Value]) -> crate::EngineError {
+    if warnings.is_empty() {
+        return e;
+    }
+    let said: Vec<&str> = warnings.iter().filter_map(|w| w["warning"].as_str()).collect();
+    let also = |msg: String| format!("{msg} (also: {})", said.join("; "));
+    match e {
+        crate::EngineError::BadParams { cmd, msg } => crate::EngineError::BadParams { cmd, msg: also(msg) },
+        crate::EngineError::Other(msg) => crate::EngineError::Other(also(msg)),
+        // (a catalog error carries what the session needs to take back a partly applied step: left as it is)
+        other => other,
+    }
+}
+
 /// One photo's edit copy for [`edit_external`]: rendered with `opts` next to its original (a demo
-/// photo into `dir`), added to the library and stacked on top of the original, expanded.
+/// photo into `dir`), added to the library and stacked on top of the original, expanded. Its result
+/// carries the `warnings` gathered on the way, and so does the message of an error.
 fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: &crate::export::ExportOptions) -> Result<Value> {
+    let mut warnings = Vec::new();
+    match edit_copy_inner(s, p, id, opts, &mut warnings) {
+        Ok(mut copy) => {
+            if !warnings.is_empty() {
+                copy["warnings"] = json!(warnings);
+            }
+            Ok(copy)
+        }
+        Err(e) => Err(with_warnings(e, &warnings)),
+    }
+}
+
+fn edit_copy_inner(
+    s: &mut Session,
+    p: &Value,
+    id: lightcraft_catalog::PhotoId,
+    opts: &crate::export::ExportOptions,
+    warnings: &mut Vec<Value>,
+) -> Result<Value> {
     const C: &str = "photo.editExternal";
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
     let dir = match &ph.source {
@@ -475,7 +512,6 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
     // again would double the reading of a card imported twice. Several photos may hold the stale hash: each is proved in
     // turn, at most `MAX_STALE_MATCHES` of them.)
     let mut stale_content = Vec::new();
-    let mut warnings = Vec::new();
     let mut examined = 0;
     let name = opts.file_name_for(&ph, 1);
     let reuse = loop {
@@ -504,29 +540,40 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
             s.catalog.photos().filter(|p| p.id == stale || matches!(&p.source, Source::File { path } if *path == file)).map(|p| p.id).collect();
         stale_content.extend(family.iter().map(|p| p.0));
         let trashed = family.iter().any(|p| s.catalog.photo(*p).is_some_and(|p| p.deleted));
+        // (`reason`, for a frontend to tell them apart: "unreadable", or "trashed" for a file that was read and differs)
         let failure = match unreadable {
             None => None,
-            Some(Some(why)) => Some((file.clone(), format!("{file} changed on disk since the library read it, and could not be read ({why})"))),
+            Some(Some(why)) => {
+                Some((file.clone(), "unreadable", format!("{file} changed on disk since the library read it, and could not be read ({why})")))
+            }
             Some(None) if trashed => {
-                Some((file.clone(), format!("{file} changed on disk since the library read it, and its photo is in Recently Deleted")))
+                Some((file.clone(), "trashed", format!("{file} changed on disk since the library read it, and its photo is in Recently Deleted")))
             }
             Some(None) => match s.execute("photo.reload", &json!({"ids": [stale.0]})) {
                 Ok(reloaded) => reloaded["failed"].get(0).map(|f| {
                     let path = f["path"].as_str().map_or_else(|| file.clone(), str::to_string);
                     let why = f["error"].as_str().unwrap_or("it could not be read");
-                    (path.clone(), format!("{path} changed on disk since the library read it, and could not be read again ({why})"))
+                    (path.clone(), "unreadable", format!("{path} changed on disk since the library read it, and could not be read again ({why})"))
                 }),
-                Err(e) => Some((file.clone(), format!("{file} changed on disk since the library read it, and could not be read again ({e})"))),
+                Err(e) => {
+                    Some((file.clone(), "unreadable", format!("{file} changed on disk since the library read it, and could not be read again ({e})")))
+                }
             },
         };
-        if let Some((path, why)) = failure {
+        if let Some((path, reason, why)) = failure {
             // (named by the photo whose file it is, not by whichever of its virtual copies import matched)
             let master = s.catalog.photo(stale).and_then(|p| p.copy_of).unwrap_or(stale);
-            warnings.push(json!({"id": master.0, "path": path, "warning": format!("{why}: its photo was left as it was")}));
+            warnings.push(json!({"id": master.0, "path": path, "reason": reason, "warning": format!("{why}: its photo was left as it was")}));
         }
-        r = import(s, &stale_content)?;
+        r = match import(s, &stale_content) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = std::fs::remove_file(&out);
+                return Err(e);
+            }
+        };
     };
-    // every successful return goes through here, so the warnings gathered on the way are never dropped
+    // the warnings gathered on the way are the caller's: in the result, or said in the message of an error
     let (copy, path) = match (r["imported"].get(0).and_then(Value::as_u64), reuse) {
         (Some(new), _) => {
             stack_on_top(s, new, id.0);
@@ -538,11 +585,7 @@ fn edit_copy(s: &mut Session, p: &Value, id: lightcraft_catalog::PhotoId, opts: 
             return Err(bad(C, not_added_reason(s, &r)));
         }
     };
-    let mut copy = json!({"path": path, "id": copy, "original": id.0});
-    if !warnings.is_empty() {
-        copy["warnings"] = json!(warnings);
-    }
-    Ok(copy)
+    Ok(json!({"path": path, "id": copy, "original": id.0}))
 }
 
 /// What Edit In knows of the library photo the import of its render matched, before anything reloads or restores it.
@@ -628,7 +671,11 @@ fn reused_copy(s: &mut Session, copy: lightcraft_catalog::PhotoId, original: lig
             ops.push(crate::cmd::missing::relink_op(copy, out));
             path = out.to_string();
         }
-        s.commit("Restore Edit Copy", Op::Batch { ops }).map_err(|e| bad(C, e.to_string()))?;
+        if let Err(e) = s.commit("Restore Edit Copy", Op::Batch { ops }) {
+            // (no record holds the render: it would stay beside the original as an orphan)
+            let _ = std::fs::remove_file(out);
+            return Err(bad(C, e.to_string()));
+        }
     }
     if path != out {
         let _ = std::fs::remove_file(out);
@@ -1074,7 +1121,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original, warnings?}], warnings?: [{id, path, warning}]} (the app then opens them in the external editor; a warning names a photo whose file an editor changed and that could not be read again, or that is in Recently Deleted: it was left as it was, and the render was added all the same)",
+            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original, warnings?}], warnings?: [{id, path, reason: unreadable | trashed, warning}]} (the app then opens them in the external editor; a warning names a photo whose file an editor changed and that could not be read again, or that is in Recently Deleted: it was left as it was, and the render was added all the same)",
             has_active,
             edit_external
         ),

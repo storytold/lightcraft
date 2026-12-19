@@ -2572,6 +2572,7 @@ fn external_edit_never_reloads_a_trashed_copy_changed_into_a_readable_file() {
     assert_eq!(warnings.len(), 1, "{again}");
     assert_eq!(warnings[0]["id"], json!(first_id.0));
     assert_eq!(warnings[0]["path"], json!(first_path));
+    assert_eq!(warnings[0]["reason"], json!("trashed"), "{again}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2596,6 +2597,7 @@ fn external_edit_leaves_a_trashed_copy_it_cannot_read_deleted() {
     assert_eq!(warnings.len(), 1, "{again}");
     assert_eq!(warnings[0]["id"], json!(first_id.0));
     assert_eq!(warnings[0]["path"], json!(first_path));
+    assert_eq!(warnings[0]["reason"], json!("unreadable"), "{again}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -2626,7 +2628,11 @@ fn external_edit_never_restores_a_trashed_match_it_did_not_examine() {
         let files_before = files();
         let r = s.execute("photo.editExternal", &json!({"ids": [orig.0]}));
         if changed > crate::cmd::convert::MAX_STALE_MATCHES {
-            assert!(r.is_err(), "too many changed copies: {r:?}");
+            let e = r.as_ref().expect_err("too many changed copies").to_string();
+            assert!(
+                e.contains("(also: ") && e.contains("beach-Edit-2.tif changed on disk") && e.contains("left as it was"),
+                "the error keeps the warnings: {e}"
+            );
             assert_eq!(s.undo.len(), undo_before, "nothing to undo");
             assert_eq!(files(), files_before, "no stray render");
         } else {

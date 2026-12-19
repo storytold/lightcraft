@@ -246,15 +246,29 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
     let file_name = |path: &str| std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     // an earlier copy an editor changed that could not be read again was left as it was (the result's `warnings`):
     // the toast says so too, or the app's user would never learn it
-    let mut warned: Vec<String> = Vec::new();
-    for name in r["warnings"].as_array().into_iter().flatten().filter_map(|w| w["path"].as_str()).map(file_name) {
-        if !warned.contains(&name) {
-            warned.push(name);
+    // (each file once, by its whole path: copies of the same name in different folders are two files)
+    let mut warned: Vec<(String, bool)> = Vec::new();
+    for w in r["warnings"].as_array().into_iter().flatten() {
+        if let Some(path) = w["path"].as_str() {
+            let entry = (path.to_string(), w["reason"].as_str() == Some("trashed"));
+            if !warned.contains(&entry) {
+                warned.push(entry);
+            }
         }
     }
     let notes: Vec<String> = warned
         .iter()
-        .map(|name| crate::i18n::tr_format!("{name} changed on disk and could not be read again; it was left as it was", name = name))
+        .map(|(path, trashed)| {
+            // two warned files of one name show their folder too
+            let name = file_name(path);
+            let same_name = warned.iter().filter(|(other, _)| other != path && file_name(other) == name).count() > 0;
+            let name = if same_name { path.clone() } else { name };
+            if *trashed {
+                crate::i18n::tr_format!("{name} changed on disk and is in Recently Deleted; it was left as it was", name = name)
+            } else {
+                crate::i18n::tr_format!("{name} changed on disk and could not be read again; it was left as it was", name = name)
+            }
+        })
         .collect();
     let message = match (failed, copies.as_slice()) {
         // the copies are in the library already (one undo step): an error would invite a retry
