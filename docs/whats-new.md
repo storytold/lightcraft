@@ -264,6 +264,17 @@
   which library is opening until it is open (issue #2718). A large library used to open with the menu still on
   screen and no sign of what was happening, so the app looked hung. An error opening it shows as a message.
 
+### Memory follows a container's limit
+- On Linux, LightCraft now sizes its caches from the memory limit of the container, Flatpak, systemd scope or CI
+  runner it runs in, when that is less than the computer's memory (issue #3072). It used to size them for the whole
+  computer, so it could use more than the limit allows and be stopped. Panorama merges, and exports enlarged past a
+  photo's own size, also check against the limit whether they fit in memory.
+- The automatic size in Settings ▸ Performance ▸ Memory for caches is a quarter of that memory, at most 1.5 GB, and
+  it no longer has a 256 MB minimum. On Windows it is always 1.5 GB, as before. On Linux and macOS, a computer or
+  container with less than 1 GB of memory now
+  gets a smaller cache than before: 128 MB with 512 MB of memory, where it used to get 256 MB. Choose a size there
+  to set one yourself.
+
 ## 0.23.0 (2026-12-13)
 
 ### Profile XMP files import as profiles
