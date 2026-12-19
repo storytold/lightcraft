@@ -66,7 +66,7 @@ fn switch(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, mut on: bool)
 }
 
 fn note(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
-    ui.add(egui::Label::new(RichText::new(text).size(11.0).color(color)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).font(Tokens::role(ui, craft::theme::TypeRole::Caption)).color(color)).wrap());
 }
 
 /// Optics ▸ Defringe ▸ AI Defringe: the switch, its Amount and how the photo's correction is coming along.

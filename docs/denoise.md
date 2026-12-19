@@ -240,6 +240,10 @@ operators. AI Defringe uses a [different, optional manifest](ai-defringe.md#the-
 
 Original RAW files stay untouched. A cleaned picture is cached under
 `<library>/denoise/<key>.lcdn`, keyed by source content, model and algorithm version.
+A photo with Detail ▸ Remove Hot Pixels on is denoised from the mosaic with its hot
+photosites replaced, as its plain picture is, so they don't come back in the cleaned
+picture (issue #5650); its key then also holds the hot pixel limit (Settings ▸ Performance),
+and switching the box or changing the limit makes the picture again.
 The compressed half-float cache has checked headers, bounded windows and checksums.
 It can be cleared or recreated; it is not a new catalog photo or a duplicate DNG.
 
