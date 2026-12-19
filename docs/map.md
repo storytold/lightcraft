@@ -53,7 +53,17 @@ The field at the map's top right (under the location filter bar) finds a place a
 - Return goes to the first place listed, a click to another; the map shows it with a **search pin** in the theme's
   accent colour until Esc in the field or the next search. Nothing you type leaves the machine.
 
-`map.search {query, limit?}` (engine) lists what a query finds; `map.find {query}` (app) goes to the first.
+- A place picked from the list gets a box under the field: **Apply to Selected Photos** writes its City,
+  State/Province, Country, ISO country code, its position (GPS) and, for a sight inside a town such as a museum
+  or a street, its own name as Location, to the selected photos, in one undo step. Empty fields are filled; when
+  a photo already has other text in one of them or another GPS position, the box asks **Replace** or **Cancel**
+  first. A town has
+  only a centre, not where the photo was taken, so before it becomes the position of photos without GPS the box
+  asks "Set the GPS position of the selected photos to the centre of this area?" (**Apply** or **Cancel**); a
+  sight (a museum, a peak) sets it without asking. The button is disabled, with the reason under it,
+  while no photo is selected; the GeoNames credit stays in the box.
+
+`map.search {query, limit?}` (engine) lists what a query finds; `map.applyPlace {place, overwrite?}` (engine) writes one of its places to the photos; `map.find {query}` (app) goes to the first place.
 
 ## Geotagging
 
@@ -476,6 +486,10 @@ User-Agent above. Nothing else leaves the machine: no photo, place name or coord
 tile `z/x/y` in the URL. Reverse geocoding (place names from GPS) is offline (`metadata.reverseGeocode`,
 GeoNames). Choose Offline to fetch nothing.
 
+The map's search field sends nothing, while you type or after: places are looked up in the GeoNames files on the machine,
+which are downloaded once. They are CC-BY 4.0 data (<https://www.geonames.org>): the credit "GeoNames (geonames.org),
+CC-BY 4.0" is shown in the box that applies a place, and `map.search` and `map.applyPlace` return it as `attribution`.
+
 ## Commands
 
 | Command | What it does |
@@ -489,7 +503,8 @@ GeoNames). Choose Offline to fetch nothing.
 | `map.fit` | Fit the view to the photos with a position (app only) |
 | `map.setView` | `{lat?, lon?, zoom?}`: centre and zoom; lat −90…90 (shown within ±85.05°), lon wrapped, zoom 0…24 shown within the source's own range (`zoom: 22` on OpenStreetMap shows 19); anything else is refused (app only) |
 | `map.zoomIn` / `map.zoomOut` | One zoom level in / out (app only) |
-| `map.search` | `{query, limit?}`: typed coordinates → `{coordinates: {lat, lon}}`; else the places whose name starts with the query (then those with a later word that does), most populous first, from the offline place names → `{places: [{name, state, country, iso, lat, lon, population}]}`; at most 200 characters, no control characters |
+| `map.search` | `{query, limit?}`: typed coordinates → `{coordinates: {lat, lon}}`; else the places whose name (or other spelling) starts with the query (then those with a later word that does), most populous or best known first, from the offline place names → `{places: [{name, label, location, city, state, country, iso, lat, lon, kind, area}], attribution}`; at most 200 characters, no control characters; nothing is sent anywhere |
+| `map.applyPlace` | `{ids?, place: {location?, city?, state?, country?, iso? or countryCode?, lat?, lon?, area?}, overwrite?, dryRun?}`: writes one place `map.search` found (its place fields, country code and position) to the photos (`ids`, else the selection) in one undo step → `{changed, replaces, areaGps, attribution}`; empty fields and a missing GPS position are filled; `overwrite: true` is the user's yes, needed to replace other text or another position, and to give photos without GPS the centre of an area (`area: true`, a town); `dryRun` counts the photos it would replace something in (`replaces`) and those that would get an area's centre (`areaGps`), and changes nothing; the country code is two letters; `lat`/`lon` come together, in range; refused with no photo or no field to write |
 | `map.find` | `{query}`: centres the map on the first place `map.search` finds and shows the search pin; `""` removes the pin (app only) |
 | `map.lockMarkers` | `{on?}`: Lock Markers on / off, toggles without `on` (app only) |
 | `map.locationFilter` | `{mode?}`: the location filter (visible, tagged, untagged, none) and its counts (app only) |

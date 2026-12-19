@@ -12,7 +12,8 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 
 use lightcraft_catalog::{Op, PhotoId};
-use lightcraft_geocode::{GEONAMES_ATTRIBUTION, GEONAMES_FILES, GeoNames, LatLon};
+pub use lightcraft_geocode::GEONAMES_ATTRIBUTION;
+use lightcraft_geocode::{GEONAMES_FILES, GeoNames, LatLon};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, has_selection, str_param};
 use crate::activity::Cancel;
@@ -70,7 +71,7 @@ pub(crate) struct FillJob {
     todo: Vec<(PhotoId, LatLon)>,
     /// Each photo's City, State and Country when the job started: true where empty. Only those are filled, so a
     /// field the user clears while the lookup runs stays cleared (and one typed meanwhile stays as typed).
-    empty: std::collections::HashMap<PhotoId, [bool; 3]>,
+    empty: std::collections::HashMap<PhotoId, [bool; 4]>,
     cursor: usize,
     found: Vec<(PhotoId, LatLon, lightcraft_geocode::Place)>,
     names: Arc<GeoNames>,
@@ -109,7 +110,7 @@ fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .filter_map(|(id, _)| {
             let m = &s.catalog.photo(*id)?.meta;
-            Some((*id, [m.city.trim().is_empty(), m.state.trim().is_empty(), m.country.trim().is_empty()]))
+            Some((*id, [m.city.trim().is_empty(), m.state.trim().is_empty(), m.country.trim().is_empty(), m.country_code.trim().is_empty()]))
         })
         .collect();
     let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
@@ -192,10 +193,15 @@ fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
         fill(&mut meta, &place, false);
         // a field that had a value when the job started is the user's: left as it is now, even if cleared since
         // (or one typed since and cleared again)
-        let was_empty = job.empty.get(&id).copied().unwrap_or([true; 3]);
+        let was_empty = job.empty.get(&id).copied().unwrap_or([true; 4]);
         for (i, (empty, (now, before))) in was_empty
             .into_iter()
-            .zip([(&mut meta.city, &ph.meta.city), (&mut meta.state, &ph.meta.state), (&mut meta.country, &ph.meta.country)])
+            .zip([
+                (&mut meta.city, &ph.meta.city),
+                (&mut meta.state, &ph.meta.state),
+                (&mut meta.country, &ph.meta.country),
+                (&mut meta.country_code, &ph.meta.country_code),
+            ])
             .enumerate()
         {
             if !empty || job.typed.contains(&(id, i)) {
@@ -235,7 +241,7 @@ impl FillJob {
         match op {
             Op::SetMeta { id, meta } => {
                 let Some(was) = self.empty.get(id) else { return };
-                for (i, (empty, value)) in was.iter().zip([&meta.city, &meta.state, &meta.country]).enumerate() {
+                for (i, (empty, value)) in was.iter().zip([&meta.city, &meta.state, &meta.country, &meta.country_code]).enumerate() {
                     if *empty && !value.trim().is_empty() {
                         self.typed.insert((*id, i));
                     }
@@ -258,7 +264,7 @@ impl FillJob {
         let ids: Vec<PhotoId> = changed.unwrap_or_else(|| self.todo.iter().map(|(id, _)| *id).collect());
         for id in ids {
             let (Some(was), Some(ph)) = (self.empty.get(&id), catalog.photo(id)) else { continue };
-            let now = [&ph.meta.city, &ph.meta.state, &ph.meta.country];
+            let now = [&ph.meta.city, &ph.meta.state, &ph.meta.country, &ph.meta.country_code];
             for (i, (empty, value)) in was.iter().zip(now).enumerate() {
                 if *empty && !value.trim().is_empty() {
                     self.typed.insert((id, i));
@@ -361,6 +367,7 @@ fn fill(meta: &mut lightcraft_catalog::Meta, place: &lightcraft_geocode::Place, 
         (&mut meta.city, &place.city),
         (&mut meta.state, &place.state),
         (&mut meta.country, &place.country),
+        (&mut meta.country_code, &place.iso),
     ] {
         if !value.is_empty() && (overwrite || field.trim().is_empty()) {
             *field = value.clone();
@@ -450,7 +457,116 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = dataset_dir(p).ok_or_else(|| bad(C, "no settings folder: give `dataset`"))?;
     let names =
         s.place_names.load(&dir).map_err(|e| bad(C, format!("{e}: download the place names first (Photo → Metadata → Download Place Names)")))?;
-    Ok(json!({"places": names.search(query, limit), "attribution": GEONAMES_ATTRIBUTION}))
+    let places: Vec<Value> = names
+        .search(query, limit)
+        .into_iter()
+        .map(|f| {
+            // a town names itself as its City and is an area, not a point (see `map.applyPlace`)
+            let mut v = json!(f);
+            v["city"] = json!(f.name);
+            v["kind"] = json!("town");
+            v["area"] = json!(true);
+            v
+        })
+        .collect();
+    Ok(json!({"places": places, "attribution": GEONAMES_ATTRIBUTION}))
+}
+
+/// Longest text kept for a place field.
+const MAX_FIELD: usize = 300;
+
+/// `map.applyPlace`: one place `map.search` found (its `location`, `city`, `state`, `country`,
+/// `iso` or `countryCode`, and its position `lat`/`lon`) written to the photos' place fields and GPS as one undo
+/// step. Empty fields are filled. `overwrite` is the user's yes to the question the UI asks first
+/// (`dryRun` says whether it must): it is needed to replace text or another position a photo has, and
+/// to give a photo without GPS the centre of an area (`area: true`: a town, not a sight).
+fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "map.applyPlace";
+    let Some(given) = p.get("place").filter(|v| v.is_object()) else {
+        return Err(bad(C, "`place` is one of the places map.search found"));
+    };
+    let part = |k: &str| given[k].as_str().unwrap_or_default().trim().chars().filter(|c| !c.is_control()).take(MAX_FIELD).collect::<String>();
+    let place = lightcraft_geocode::Place {
+        sublocation: part("location"),
+        city: part("city"),
+        state: part("state"),
+        country: part("country"),
+        iso: match given.get("countryCode").or_else(|| given.get("iso")).and_then(Value::as_str) {
+            None => String::new(),
+            Some(t) => lightcraft_catalog::Meta::country_code_of(t).ok_or_else(|| bad(C, format!("countryCode `{t}`: two letters (ISO 3166-1)")))?,
+        },
+        ..Default::default()
+    };
+    // the position: both or neither, in range (as photo.setMeta's `gps`)
+    let gps = match (given.get("lat"), given.get("lon")) {
+        (None | Some(Value::Null), None | Some(Value::Null)) => None,
+        (Some(la), Some(lo)) => match (la.as_f64(), lo.as_f64()) {
+            (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 => Some((la, lo)),
+            _ => return Err(bad(C, "`lat` / `lon` are degrees (−90…90, −180…180)")),
+        },
+        _ => return Err(bad(C, "`lat` and `lon` come together")),
+    };
+    if gps.is_none() && [&place.sublocation, &place.city, &place.state, &place.country, &place.iso].iter().all(|t| t.is_empty()) {
+        return Err(bad(C, "this place has no position, location, city, state or country to write"));
+    }
+    // a town is an area (its position is only its centre); a sight is a point
+    let area = given.get("area").and_then(Value::as_bool).unwrap_or(false);
+    let overwrite = bool_or(p, "overwrite", false);
+    let mut ops = Vec::new();
+    let mut owned = Vec::new();
+    let targets: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some()).collect();
+    if targets.is_empty() {
+        return Err(bad(C, "no photos: select some, or name them in `ids`"));
+    }
+    let (mut replaces, mut area_gps) = (0, 0);
+    for id in targets {
+        let Some(ph) = s.catalog.photo(id) else { continue };
+        let (mut kept, mut meta) = (ph.meta.clone(), ph.meta.clone());
+        fill(&mut kept, &place, false);
+        fill(&mut meta, &place, true);
+        let no_gps = kept.gps.is_none();
+        if let Some(g) = gps {
+            meta.gps = Some(g);
+            // a position kept unless there is none (another one, even nearby, is a replacement)
+            kept.gps = kept.gps.or(Some(g));
+        }
+        replaces += usize::from(kept != meta);
+        // an area's centre isn't where the photo was taken: only with the user's yes
+        if gps.is_some() && no_gps && area {
+            area_gps += 1;
+            if !overwrite {
+                kept.gps = None;
+            }
+        }
+        let meta = if overwrite { meta } else { kept };
+        // the position applied is LightCraft's, changed or not (as photo.setMeta's `gps`)
+        if gps.is_some() && meta.gps == gps {
+            owned.push(id);
+        }
+        if meta != ph.meta {
+            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+        }
+    }
+    let changed = ops.len();
+    if bool_or(p, "dryRun", false) {
+        return Ok(json!({"changed": changed, "replaces": replaces, "areaGps": area_gps, "dryRun": true}));
+    }
+    if area_gps > 0 && !overwrite {
+        return Err(bad(C, format!("{area_gps} photo(s) would get the centre of this area as their GPS position: pass `overwrite: true` to set it")));
+    }
+    if replaces > 0 && !overwrite {
+        return Err(bad(
+            C,
+            format!("{replaces} photo(s) already have other place text or another GPS position: pass `overwrite: true` to replace it"),
+        ));
+    }
+    if changed > 0 {
+        s.commit("Apply Place", Op::Batch { ops })?;
+    }
+    // the position applied is LightCraft's, written or already the same: its sidecar follows it (as
+    // photo.setMeta's `gps`); marked once a commit, if any, landed
+    s.own_gps(owned);
+    Ok(json!({"changed": changed, "replaces": replaces, "areaGps": area_gps, "attribution": GEONAMES_ATTRIBUTION}))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -611,10 +727,23 @@ pub fn specs() -> Vec<CommandSpec> {
             "Search the Map",
             [],
             None,
-            "{query: place name or coordinates (\"48.85, 2.29\", \"48°51'N 2°17'E\"), limit?: 1…50 (default 10), dataset?: folder} → {coordinates: {lat, lon}, places: []} for coordinates, else {places: [{name, state, country, iso, lat, lon, population}], attribution} — places whose name starts with the query (ignoring case; the ASCII spelling also matches), then those with a later word starting with it, the most populous first, from the offline GeoNames place names (download them first; towns of 15 000 people or more); nothing is sent anywhere. Centre the map on one with map.setView",
+            "{query: place name or coordinates (\"48.85, 2.29\", \"48°51'N 2°17'E\"), limit?: 1…50 (default 10), dataset?: folder} → {coordinates: {lat, lon}, places: []} for coordinates, else {places: [{name, label, location, city, state, country, iso, lat, lon, kind: \"town\", area: true, population?}], attribution} — places whose name starts with the query (ignoring case; the ASCII spelling also matches), then those with a later word starting with it, the most populous (or best known) first, from the offline GeoNames place names (download them first; towns of 15 000 people or more); nothing is sent anywhere. Centre the map on one with map.setView",
             always,
             search
         ),
+        // `ids` work without a selection (the command checks them itself)
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "map.applyPlace",
+                "Apply Place to Photos",
+                [],
+                None,
+                "{ids?, place: one of map.search's places ({location?, city?, state?, country?, iso? or countryCode?, lat?, lon?, area?}), overwrite?: bool (the user's yes; default false: refused when a photo has other text in one of these fields or another GPS position, or when a photo without GPS would get the centre of an area, `area: true`: a town), dryRun?: bool} → {changed, replaces, areaGps, attribution} — writes the GeoNames place's Location (a point of interest's own name), City, State/Province, Country, ISO country code and position (GPS) to the photos (`ids`, else the selection) as one undo step; empty fields are filled, replacing text or a position needs overwrite (dryRun counts the photos it would replace in, `replaces`, and those that would get an area's centre, `areaGps`, and changes nothing). Only on an explicit request, one place at a time; show the attribution with the result",
+                has_selection,
+                apply_place
+            )
+        },
         cmd!(read "metadata.placeNamesStatus", "Place Names Status", [], None, "{dataset?: folder} → {downloaded, bytes, path, attribution, source}", always, status),
     ];
     #[cfg(not(target_arch = "wasm32"))]
@@ -663,6 +792,29 @@ mod tests {
         photo.local = true;
         photo.meta.gps = gps;
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+
+    /// A country code typed during a Fill view and then cleared stays cleared; an untouched empty one is filled.
+    #[test]
+    fn a_country_code_cleared_during_a_fill_stays_cleared() {
+        let dir = dataset("cc-cleared-fill");
+        let mut s = Session::new();
+        for id in 1..=300 {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+        }
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("metadata.fillLocations", &json!({"dataset": dir})).unwrap();
+        for code in ["XX", ""] {
+            let mut meta = s.catalog.photo(PhotoId(1)).unwrap().meta.clone();
+            meta.country_code = code.into();
+            s.commit("test", Op::SetMeta { id: PhotoId(1), meta: Box::new(meta) }).unwrap();
+        }
+        while s.execute("metadata.pumpLocations", &json!({})).unwrap()["ready"] != true {}
+        s.execute("metadata.applyLocations", &json!({})).unwrap();
+        assert!(s.catalog.photo(PhotoId(1)).unwrap().meta.country_code.is_empty(), "the cleared code stays cleared");
+        assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().meta.country_code, "FR", "an untouched empty code is filled");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// CodeRabbit on #3761: a field that was empty, typed during the job and then cleared stays cleared.
@@ -1049,6 +1201,83 @@ mod tests {
         assert_eq!(s.catalog.photo(id).unwrap().meta.country_code, "DE", "a refused code changes nothing");
         s.execute("photo.setMeta", &json!({"ids": [id.0], "countryCode": ""})).unwrap();
         assert!(s.catalog.photo(id).unwrap().meta.country_code.is_empty(), "blank clears it");
+    }
+
+    /// `map.applyPlace` fills empty place fields, replaces typed text only with `overwrite` (`dryRun`
+    /// says it would), needs photos, and is one undo step.
+    #[test]
+    fn apply_place_fills_empty_fields_and_asks_before_replacing() {
+        let mut s = Session::with_demo();
+        let ids = s.visible_cloned();
+        set_gps(&mut s, ids[0], None, "");
+        set_gps(&mut s, ids[1], None, "Lyon");
+        set_gps(&mut s, ids[2], Some((45.76, 4.84)), "");
+        let place = json!({"location": "Musée du Louvre", "city": "Paris", "state": "Île-de-France", "country": "France", "kind": "museum",
+            "lat": 48.8611, "lon": 2.3380, "countryCode": "fr"});
+        let both = json!([ids[0].0, ids[1].0]);
+        let meta = |s: &Session, i: usize| s.catalog.photo(ids[i]).unwrap().meta.clone();
+        let before = meta(&s, 1);
+        // Lyon would be replaced: refused, nothing written
+        let e = s.execute("map.applyPlace", &json!({"ids": both, "place": place})).unwrap_err();
+        assert!(e.to_string().contains("overwrite"), "{e}");
+        assert!(meta(&s, 0).city.is_empty() && meta(&s, 1) == before, "a refusal writes nothing");
+        let dry = s.execute("map.applyPlace", &json!({"ids": both, "place": place, "dryRun": true})).unwrap();
+        assert!(dry["replaces"].as_u64() > Some(0) && meta(&s, 0).city.is_empty(), "{dry}");
+        // an empty photo alone is filled
+        s.execute("map.applyPlace", &json!({"ids": [ids[0].0], "place": place})).unwrap();
+        let m0 = meta(&s, 0);
+        assert_eq!([&m0.location, &m0.city, &m0.state, &m0.country].map(String::as_str), ["Musée du Louvre", "Paris", "Île-de-France", "France"]);
+        assert!(m0.gps.is_some_and(|(la, lo)| (la - 48.8611).abs() < 1e-6 && (lo - 2.3380).abs() < 1e-6), "a point's position too");
+        assert_eq!(m0.country_code, "FR", "and its country code, upper case");
+        // another position alone is a replacement: refused without overwrite, replaced with it
+        let lyon = meta(&s, 2).gps;
+        assert!(s.execute("map.applyPlace", &json!({"ids": [ids[2].0], "place": place})).is_err());
+        assert_eq!(meta(&s, 2).gps, lyon, "the position is kept");
+        s.execute("map.applyPlace", &json!({"ids": [ids[2].0], "place": place, "overwrite": true})).unwrap();
+        assert!(meta(&s, 2).gps.is_some_and(|(la, _)| la > 48.0), "the position is replaced");
+        // with overwrite, typed text is replaced; one undo brings it back
+        s.execute("map.applyPlace", &json!({"ids": both, "place": place, "overwrite": true})).unwrap();
+        assert_eq!(meta(&s, 1).city, "Paris");
+        s.undo_step().unwrap();
+        assert_eq!(meta(&s, 1), before, "undo restores the typed place");
+        // no photos, or nothing to write: refused
+        s.selection = crate::Selection::default();
+        assert!(s.execute("map.applyPlace", &json!({"place": place})).is_err(), "no selection");
+        assert!(s.execute("map.applyPlace", &json!({"ids": [], "place": place})).is_err(), "no photos named");
+        assert!(s.execute("map.applyPlace", &json!({"ids": [u64::MAX], "place": place})).is_err(), "no such photo");
+        // named photos need no selection; a position applied unchanged is still LightCraft's
+        let gps = meta(&s, 0).gps;
+        s.gps_edited.clear();
+        s.execute("map.applyPlace", &json!({"ids": [ids[0].0], "place": place, "overwrite": true})).unwrap();
+        assert_eq!(meta(&s, 0).gps, gps, "the same position");
+        assert!(s.gps_edited.contains(&ids[0]), "owned once applied");
+        for bad in [
+            json!({"ids": both}),
+            json!({"ids": both, "place": {"kind": "museum"}}),
+            json!({"ids": both, "place": "Paris"}),
+            json!({"ids": both, "place": {"city": "Paris", "lat": 95.0, "lon": 2.0}}),
+            json!({"ids": both, "place": {"city": "Paris", "lat": 48.0}}),
+            json!({"ids": both, "place": {"city": "Paris", "countryCode": "FRA"}}),
+        ] {
+            assert!(s.execute("map.applyPlace", &bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A whole area's centre (a city) isn't given to a photo without GPS unless the user said yes
+    /// (`overwrite`); `dryRun` says it would.
+    #[test]
+    fn apply_place_sets_an_areas_centre_only_with_a_yes() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        set_gps(&mut s, id, None, "");
+        let city = json!({"city": "Paris", "country": "France", "lat": 48.8535, "lon": 2.3484, "area": true});
+        let dry = s.execute("map.applyPlace", &json!({"ids": [id.0], "place": city, "dryRun": true})).unwrap();
+        assert!(dry["areaGps"].as_u64() > Some(0), "{dry}");
+        let e = s.execute("map.applyPlace", &json!({"ids": [id.0], "place": city})).unwrap_err();
+        assert!(e.to_string().contains("centre"), "{e}");
+        assert!(s.catalog.photo(id).unwrap().meta.gps.is_none() && s.catalog.photo(id).unwrap().meta.city.is_empty(), "a refusal writes nothing");
+        s.execute("map.applyPlace", &json!({"ids": [id.0], "place": city, "overwrite": true})).unwrap();
+        assert!(s.catalog.photo(id).unwrap().meta.gps.is_some(), "set once the user said yes");
     }
 
     #[test]
