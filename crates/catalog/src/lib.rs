@@ -865,6 +865,26 @@ impl Catalog {
         }
     }
 
+    /// The [`Catalog::album_count`] of every folder of albums, worked out in one pass over the
+    /// photos: each folder's photos are gathered once, not once per folder asked about.
+    pub fn folder_counts(&self) -> std::collections::HashMap<AlbumId, usize> {
+        let folders: Vec<AlbumId> = self.albums.values().filter(|a| a.folder).map(|a| a.id).collect();
+        let mut counts: std::collections::HashMap<AlbumId, usize> = folders.iter().map(|id| (*id, 0)).collect();
+        if folders.is_empty() {
+            return counts;
+        }
+        gathering(|| {
+            for p in self.photos.values().filter(|p| !p.deleted) {
+                for id in &folders {
+                    if self.album_contains(*id, p) {
+                        *counts.entry(*id).or_default() += 1;
+                    }
+                }
+            }
+        });
+        counts
+    }
+
     /// Smart-album rules must not reference another smart album (no recursion) or deleted photos.
     fn validate_rules(&self, rules: &Filter) -> Result<()> {
         if rules.deleted {
