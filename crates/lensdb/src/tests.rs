@@ -519,12 +519,39 @@ fn a_built_in_lens_needs_a_fixed_lens_camera() {
     assert!(db.find_built_in_lens("8.8-36.8mm f/1.8-2.8", &compact).is_none());
 }
 
+/// A lens the database does not know by name, on a body whose lens can be changed, gets no profile: the few profiles
+/// on the mount named without a focal length (converters) are not its lens, however well their focal lengths fit (#6058).
+#[test]
+fn an_unknown_lens_on_a_body_gets_no_profile() {
+    let xml = r#"<lensdatabase>
+  <camera><maker>Sony</maker><model>ILCE-7RM2</model><mount>Sony E</mount><cropfactor>1</cropfactor></camera>
+  <lens><maker>Sony</maker><model>Sony VCL-ECF1 fisheye converter</model><type>equisolid</type><mount>Sony E</mount><cropfactor>1.5</cropfactor>
+    <calibration><distortion model="poly3" focal="10" k1="0.02" /></calibration></lens>
+  <lens><maker>Sony</maker><model>Sony VCL-ECU1 ultra wide converter</model><mount>Sony E</mount><cropfactor>1.5</cropfactor>
+    <calibration><distortion model="poly3" focal="12" k1="-0.03" /></calibration></lens>
+  <lens><maker>Zeiss</maker><model>Touit 2.8/12</model><mount>Sony E</mount><cropfactor>1.5</cropfactor>
+    <calibration><distortion model="poly3" focal="12" k1="-0.01" /></calibration></lens>
+  <lens><maker>Sony</maker><model>FE 16-35mm F2.8 GM</model><mount>Sony E</mount><cropfactor>1</cropfactor>
+    <calibration><distortion model="poly3" focal="16" k1="-0.02" /><distortion model="poly3" focal="35" k1="0.01" /></calibration></lens>
+</lensdatabase>"#;
+    let db = LensDb::parse(xml).unwrap();
+    let body = db.find_camera("Sony", "ILCE-7RM2");
+    assert!(body.is_some());
+    assert!(db.find_lens(None, "FE 16-35mm F2.8 GM", body).is_some(), "a lens the database names is still found");
+    for unknown in ["FE 12-24mm F2.8 GM", "8-15mm F4 OSS", "10-18mm F4 OSS"] {
+        assert!(db.find_lens(None, unknown, body).is_none(), "{unknown}");
+    }
+}
+
 #[test]
 fn tied_built_in_lens_matches_prefer_a_known_calibration_crop() {
     let mut db = db();
-    let cam = db.cameras[0].clone();
+    // a compact: only a camera with a fixed lens is matched by focal range (#6058)
+    let mut cam = db.cameras[0].clone();
+    cam.mount = "testcamCompact".into();
     let mut unknown = db.lenses[0].clone();
     unknown.models = vec!["Testcam Compact".into()];
+    unknown.mounts = vec![cam.mount.clone()];
     unknown.crop_factor = None;
     let mut known = unknown.clone();
     known.crop_factor = Some(1.5);
@@ -539,9 +566,12 @@ fn tied_built_in_lens_matches_prefer_a_known_calibration_crop() {
 #[test]
 fn a_higher_built_in_lens_score_still_wins_with_unknown_crop() {
     let mut db = db();
-    let cam = db.cameras[0].clone();
+    // a compact: only a camera with a fixed lens is matched by focal range (#6058)
+    let mut cam = db.cameras[0].clone();
+    cam.mount = "testcamCompact".into();
     let mut unknown = db.lenses[0].clone();
     unknown.models = vec!["Testcam Compact".into()];
+    unknown.mounts = vec![cam.mount.clone()];
     unknown.crop_factor = None;
     unknown.tca.clear();
     unknown.vignetting.clear();
@@ -769,6 +799,37 @@ fn wide_zoom_keeps_distortion_and_shading_at_both_apertures() {
             }
         }
     }
+}
+
+/// Two made-up barrel lenses with the same fit error: only the one removing far more displacement is worth it.
+#[test]
+fn warp_error_limit_scales_with_the_distortion_removed() {
+    let db = LensDb::parse(
+        r#"<lensdatabase><lens><maker>Testcam</maker><model>Strong zoom</model>
+        <cropfactor>1</cropfactor><calibration>
+        <distortion model="ptlens" focal="24" a="0.08" b="-0.2" c="0.17"/>
+        </calibration></lens>
+        <lens><maker>Testcam</maker><model>Weak zoom</model>
+        <cropfactor>1</cropfactor><calibration>
+        <distortion model="ptlens" focal="24" a="0.08" b="-0.23" c="0.17"/>
+        </calibration></lens></lensdatabase>"#,
+    )
+    .unwrap();
+    let strong = db.find_lens(None, "Strong zoom", None).unwrap();
+    let warp = strong.correction(&shot(24.0)).and_then(|lens| lens.warp).expect("strong distortion");
+    let (mut worst, mut removed) = (0.0_f64, 0.0_f64);
+    for i in 0..=1024 {
+        let r = f64::from(i) / 1024.0;
+        let expected = r * strong.distortion_ratio(24.0, r * 3.25_f64.sqrt());
+        let [k0, k1, k2, k3, ..] = warp.planes[1];
+        let r2 = r * r;
+        let actual = r * (k0 + r2 * (k1 + r2 * (k2 + r2 * k3)));
+        worst = worst.max((expected - actual).abs());
+        removed = removed.max((expected - r).abs());
+    }
+    assert!(worst < removed / 10.0, "error {worst} against {removed} removed");
+    let weak = db.find_lens(None, "Weak zoom", None).unwrap();
+    assert!(weak.correction(&shot(24.0)).and_then(|lens| lens.warp).is_none(), "weak distortion");
 }
 
 /// One plane needing the reweighted fit must not leave the others on plain least squares: the planes would then

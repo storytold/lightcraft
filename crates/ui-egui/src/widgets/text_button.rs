@@ -167,14 +167,17 @@ impl Outcome for TextButtonOutput {
     }
 }
 
-pub(super) fn show(ui: &mut Ui, id: &str, label: &str, active: bool, face: Face) -> TextButtonOutput {
-    show_wide(ui, id, label, active, face, None)
+pub(super) fn show(ui: &mut Ui, id: &str, label: &str, name: Option<&str>, active: bool, face: Face) -> TextButtonOutput {
+    show_wide(ui, id, label, name, active, face, None)
 }
 
 /// [`show`] `width` wide (when given) in place of the label's own width.
-pub(super) fn show_wide(ui: &mut Ui, id: &str, label: &str, active: bool, face: Face, width: Option<f32>) -> TextButtonOutput {
+pub(super) fn show_wide(ui: &mut Ui, id: &str, label: &str, name: Option<&str>, active: bool, face: Face, width: Option<f32>) -> TextButtonOutput {
     let label = if id.starts_with("labelSet-") { label } else { crate::i18n::tr(label) };
     let mut button = DenseTextButton::new(ui, label, active, face);
+    if let Some(name) = name {
+        button = button.label(name.to_owned());
+    }
     button.width = width.filter(|w| w.is_finite()).map(|w| w.max(1.0));
     // Use the existing egui layout allocation, not SDK flow allocation, to retain horizontal_wrapped
     // rows and RTL placement. It reserves the room and senses nothing: only the SDK leaf owns clicks.

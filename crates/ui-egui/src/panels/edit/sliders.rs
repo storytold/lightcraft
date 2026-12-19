@@ -139,13 +139,15 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
             }
         }
     };
-    for (title, key, ids) in [("Favorites", "fav", app.session.profile_favorites.clone()), ("Recent", "recent", app.session.profile_recent.clone())] {
-        let list: Vec<_> = ids.iter().filter_map(|id| app.session.profile_info(id).map(|(name, _)| (id.as_str(), name))).collect();
+    // (the profiles this photo can take: an imported one made for another camera is left out of every list, its
+    // favourite kept for a photo from its camera)
+    for (title, key, ids) in [("Favorites", "fav", &app.session.profile_favorites), ("Recent", "recent", &app.session.profile_recent)] {
+        let list = app.session.offered_shortcuts(ids);
         if list.is_empty() {
             continue;
         }
         let _ = MenuItem::heading(crate::i18n::tr(title).to_owned()).id_salt(("profile-heading", key)).show(ui);
-        for (id, name) in list {
+        for (id, name, _) in &list {
             item(ui, key, id, name, &mut pick);
         }
         crate::widgets::menu_divider(ui);
@@ -164,7 +166,8 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         }
     }
     // imported profile groups: LUT folders, then camera profiles
-    let imported = app.session.imported_profiles();
+    // (those made for another camera than this photo's are left out)
+    let imported = app.session.offered_profiles();
     let mut lut_groups: Vec<String> = Vec::new();
     for (_, _, g) in &imported {
         if !lut_groups.contains(g) {
@@ -310,7 +313,11 @@ fn hdr_settings(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
         let help = "Grey below SDR white; yellow, orange, red, magenta up to 1, 2, 3 and over 3 stops above it";
         let checkbox = || {
             // This is a global app preference, not a photo develop value. No per-photo copy is kept.
-            Checkbox::new(Bind::given(current)).id_salt("hdr-visualize").label("Visualize HDR").tooltip(help).sizing(Sizing::FillWidth)
+            Checkbox::new(Bind::given(current))
+                .id_salt("hdr-visualize")
+                .label(crate::i18n::tr("Visualize HDR"))
+                .tooltip(crate::i18n::tr(help))
+                .sizing(Sizing::FillWidth)
         };
         if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
             // The animated parent still receives geometry, but speculative passes must not mount or activate the control.

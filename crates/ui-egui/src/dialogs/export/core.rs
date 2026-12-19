@@ -282,7 +282,7 @@ fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
         } else {
             "The original files, unchanged, each with an XMP sidecar holding its edits."
         };
-        ui.label(egui::RichText::new(note).color(t.text_dim));
+        ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
     }
     if opts.format != before {
         // each format starts at its own default depth (TIFF 16-bit, others 8-bit)
@@ -405,9 +405,17 @@ fn export_output_rows(
         &[(M::All, "All", "all"), (M::AllExceptCamera, "No camera", "noCamera"), (M::Copyright, "Copyright", "copyright"), (M::None, "None", "none")],
         &mut opts.metadata,
     );
-    if !matches!(opts.metadata, M::None | M::Copyright) {
-        check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
-    }
+    // (on one row: the dialog's height is the room it has)
+    ui.horizontal_wrapped(|ui| {
+        if !matches!(opts.metadata, M::None | M::Copyright) {
+            check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
+        }
+        // the camera's Model and LensModel name the device that made the file unless this is on; only the `All` policy writes
+        // them, and only a format with XMP keeps the device they replace (this block is for rendered formats only)
+        if opts.metadata == M::All && opts.format.carries_xmp() {
+            check(ui, "check:exportFilmCameraAsExif", "Film camera and lens in Exif", &mut opts.film_camera_as_exif);
+        }
+    });
     export_watermark(app, ui, opts, resize, photos);
 }
 

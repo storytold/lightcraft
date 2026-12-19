@@ -190,7 +190,8 @@ impl LightcraftApp {
                     gesture.result = outcome.result;
                     gesture.resolved_pass = Some(facts.passes);
                     gesture.remaining_events = self.synthetic.len().saturating_sub(before);
-                    gesture.started = gesture.remaining_events == 0;
+                    // Only input injection marks a gesture started. A host-only request
+                    // (e.g. paste) must not hide an earlier click still in flight.
                     keep.push(gesture);
                 }
                 Err(error) => {
@@ -360,6 +361,29 @@ impl LightcraftApp {
             "error": format!("{} canceled: widget `{}` {reason} before {phase}; nothing was retargeted", gesture.method, target.id),
         }));
         true
+    }
+
+    /// Once the move has been delivered, a reused photo id and the same tile position
+    /// would otherwise pass the remaining hit checks in a different library.
+    pub(super) fn cancel_stale_second_photo(&mut self, library: u64) {
+        // A completed gesture can still be waiting for the queue to drain. Only
+        // the last one that started can have an event queued or in this frame.
+        let Some(index) = self.pending_gestures.iter().rposition(|gesture| gesture.started) else { return };
+        let gesture = &self.pending_gestures[index];
+        let Some(target) = &gesture.target else { return };
+        if (gesture.remaining_events == 0 && !self.synthetic_in_flight)
+            || gesture.frame.library == library
+            || !target.id.starts_with(crate::panels::second::PHOTO_WIDGET_PREFIX)
+        {
+            return;
+        }
+        let at_head = self.head_gesture() == Some(index);
+        let gesture = self.pending_gestures.remove(index);
+        self.cancel_gesture_events(&gesture, at_head);
+        let _ = gesture.reply.send(serde_json::json!({
+            "ok": false,
+            "error": format!("{} canceled: the second window now shows a different library", gesture.method),
+        }));
     }
 
     /// Remove a canceled gesture's unsent events from the front of the queue and release a pointer

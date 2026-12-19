@@ -1062,6 +1062,7 @@ impl Session {
         self.folder_changes = None;
         self.interaction = None;
         self.pending_log.clear();
+        self.place_names.fill_job = None;
         self.selection = Selection::default();
         self.source = LibrarySource::All;
         self.library_folder = None;
@@ -1089,7 +1090,10 @@ impl Session {
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
         let profiles = on_disk.then(|| dir.join("Profiles"));
-        self.lut_profiles = prefs.lut_profiles;
+        // (an id is trusted from here on: one that can't name its copy in Profiles/ is refused, not kept to be written through)
+        let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
+        self.lut_profiles = luts;
+        settings.warnings.extend(refused);
         crate::cmd::lut_profiles::register_all(self, profiles.as_deref());
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
@@ -1807,6 +1811,24 @@ impl Session {
             lib.last_error = Some(format!("compaction: {e}"));
         }
         note_upgrade_kept(lib);
+    }
+
+    /// Protect presets in preferences as well as smart albums in the log. On a
+    /// library that could not upgrade at open, try before changing either one.
+    /// A failed upgrade then leaves the log available for older-format edits.
+    pub(crate) fn prepare_filter_save(&mut self, filter: &lightcraft_catalog::Filter) -> Result<()> {
+        if !self.library.as_ref().is_some_and(|lib| lib.journal.needs_snapshot_for_filter(filter)) {
+            return Ok(());
+        }
+        self.persist()?;
+        if let Some(lib) = self.library.as_mut()
+            && lib.journal.needs_snapshot_for_filter(filter)
+        {
+            let saved = snapshot_for_upgrade(&mut lib.journal, &self.catalog, 0, self.interaction.as_ref());
+            note_upgrade_kept(lib);
+            saved?;
+        }
+        Ok(())
     }
 
     /// Compact the log into a snapshot now.

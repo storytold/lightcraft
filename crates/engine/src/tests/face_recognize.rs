@@ -373,6 +373,196 @@ fn without_a_chosen_model_recognition_says_so() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A scan with jobs handed to the workers but no results collected yet.
+fn scan_in_progress(d: &std::path::Path) -> (Session, String) {
+    let (mut s, _) = fresh_library(d, 64);
+    let (a, b, c) = import_three_photos(&mut s, d);
+    for photo in [a, b, c] {
+        set_regions(&mut s, photo, vec![region(0.1, None)]);
+    }
+    let id = s.execute("faces.models.list", &json!({})).unwrap()["embedder"].as_str().unwrap().to_string();
+    let scan = s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    assert!(scan["inFlight"].as_u64().unwrap() > scan["workers"].as_u64().unwrap(), "{scan}");
+    (s, id)
+}
+
+#[test]
+fn clearing_the_recogniser_stops_the_reserve_and_reselecting_it_restarts_immediately() {
+    let d = temp("clear-recogniser");
+    let (mut s, id) = scan_in_progress(&d);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    assert!(!s.activity.any_of(&["faces"]), "the old scan should stop at the selection change");
+    let paused = json!({"pace": "pause"});
+    assert_eq!(s.execute("faces.pump", &paused).unwrap()["active"], false);
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    let again = s.execute("faces.pump", &paused).unwrap();
+    assert_eq!(again["pendingPhotos"], s.catalog.len(), "no old results and no delay after choosing a model: {again}");
+    assert_eq!(again["inFlight"], 0, "the fresh scan is paused");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn choosing_the_same_recogniser_again_keeps_faces_without_a_disk_cache() {
+    let d = temp("return-to-recogniser");
+    let (mut s, id) = setup(&d, 64);
+    let (photo, _) = two_photos(&s);
+    set_regions(&mut s, photo, vec![region(0.1, None)]);
+    let before = s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    assert!(before["indexedFaces"].as_u64().unwrap() > 0);
+    s.execute("faces.models.select", &json!({"id": null})).unwrap();
+    s.execute("faces.models.select", &json!({"id": id})).unwrap();
+    let after = s.execute("faces.index", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(after["indexedFaces"], before["indexedFaces"]);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn losing_the_model_on_disk_stops_the_reserve_when_the_scan_goes_inactive() {
+    let d = temp("lost-recogniser");
+    let (mut s, id) = scan_in_progress(&d);
+    std::fs::rename(d.join("models").join(id), d.join("moved")).unwrap();
+    s.faces.checked = None; // force the next periodic check without sleeping
+    let r = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    assert_eq!(r["active"], false);
+    assert!(s.faces.in_flight.is_empty(), "inactive must also release the queued work");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn a_reserved_scan_follows_renames_and_leaves_deleted_photos_alone() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    let d = temp("scan-moves");
+    let (mut s, _) = fresh_library(&d, 64);
+    let (renamed, deleted, unchanged) = import_three_photos(&mut s, &d);
+    let face = region(0.1, None);
+    for id in [renamed, deleted, unchanged] {
+        set_regions(&mut s, id, vec![face.clone()]);
+    }
+    // Let the scan take the old paths, but hold the first read until both edits are committed.
+    let load = s.media.file_loader.clone().unwrap();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(Some(wait));
+    s.media.file_loader = Some(Arc::new(move |path, edge, spec| {
+        if let Some(wait) = gate.lock().unwrap().take() {
+            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        load(path, edge, spec)
+    }));
+    let options = json!({"pace": "light", "refillMs": 250});
+    let started = s.execute("faces.pump", &options).unwrap();
+    assert_eq!(started["inFlight"], s.catalog.len());
+    s.execute("photo.rename", &json!({"ids": [renamed.0], "template": "moved"})).unwrap();
+    s.execute("photo.delete", &json!({"ids": [deleted.0]})).unwrap();
+    release.send(()).unwrap();
+    let finish = |s: &mut Session| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while s.execute("faces.pump", &options).unwrap()["pendingPhotos"] != 0 {
+            assert!(Instant::now() < deadline, "the scan did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    finish(&mut s);
+    assert!(s.faces.index.contains(renamed.0, &face.rect), "retry the new path");
+    assert!(s.faces.index.contains(unchanged.0, &face.rect));
+    assert!(!s.faces.index.contains(deleted.0, &face.rect), "skip Recently Deleted");
+    s.execute("edit.undo", &json!({})).unwrap();
+    finish(&mut s);
+    assert!(s.faces.index.contains(deleted.0, &face.rect), "restoring it makes it eligible again");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn scan_file_checks_wake_only_for_answers_the_window_needs() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let d = temp("scan-wake");
+    let (mut s, _) = fresh_library(&d, 64);
+    let (a, b, c) = import_three_photos(&mut s, &d);
+    for id in [a, b, c] {
+        set_regions(&mut s, id, vec![region(0.1, None)]);
+    }
+    let (events, next) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let gate = Mutex::new(Some(wait));
+    let wake = events.clone();
+    s.media.availability.run_in_background(Arc::new(move || wake.send("wake".to_owned()).unwrap()));
+    s.media.availability.set_probe(Arc::new(move |path| {
+        if let Some(wait) = gate.lock().unwrap().take() {
+            events.send(path.to_owned()).unwrap();
+            wait.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        if path == "grid" {
+            events.send(path.to_owned()).unwrap();
+        }
+        false
+    }));
+    s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    let event = || next.recv_timeout(Duration::from_secs(60)).unwrap();
+    let first = event();
+    assert!(s.media.availability.pending() > 0);
+    // The grid asks about one file already being checked and another behind the scan.
+    assert_eq!(s.media.availability.exists(&first), None);
+    assert_eq!(s.media.availability.exists("grid"), None);
+    release.send(()).unwrap();
+    assert_eq!(event(), "wake", "promote the check shared with the grid");
+    assert_eq!(event(), "grid", "answers used only for the scan should stay quiet");
+    assert_eq!(event(), "wake", "a separate visible request wakes immediately");
+    drop(s);
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn an_omitted_or_null_refill_uses_the_same_scan_limit() {
+    let d = temp("null-refill");
+    let (mut s, _) = fresh_library(&d, 64);
+    let omitted = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    let explicit = s.execute("faces.pump", &json!({"pace": "light", "refillMs": null})).unwrap();
+    assert_eq!(explicit, omitted);
+    assert!(s.execute("faces.pump", &json!({"refillMs": -1})).is_err());
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
+fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
+    let d = temp("refill");
+    let (mut s, _) = fresh_library(&d, 64);
+    for seed in 1..=8 {
+        let path = d.join(format!("photo-{seed}.png"));
+        write_photo(&path, seed);
+        let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+        let id = PhotoId(r["imported"][0].as_u64().unwrap());
+        set_regions(&mut s, id, vec![region(0.1, None)]);
+    }
+    let paused = s.execute("faces.pump", &json!({"pace": "pause", "refillMs": 250})).unwrap();
+    assert_eq!(paused["inFlight"], 0, "a paused scan must not start work");
+    let short = s.execute("faces.pump", &json!({"pace": "light"})).unwrap();
+    let long = s.execute("faces.pump", &json!({"pace": "light", "refillMs": 250})).unwrap();
+    assert_eq!(long["workers"], short["workers"]);
+    assert!(long["inFlight"].as_u64().unwrap() > short["inFlight"].as_u64().unwrap(), "{short} then {long}");
+    // Turn recognition off while the reserve is full. A new scan of the same photo ids
+    // must not lose work to late results from the old scan.
+    s.execute("faces.enable", &json!({"enabled": false})).unwrap();
+    assert!(s.faces.in_flight.is_empty() && !s.activity.any_of(&["faces"]));
+    s.execute("faces.enable", &json!({"enabled": true})).unwrap();
+    let (wake, requests) = std::sync::mpsc::channel();
+    s.activity.set_wake(move || {
+        let _ = wake.send(());
+    });
+    let options = json!({"pace": "light", "refillMs": 250});
+    let restarted = s.execute("faces.pump", &options).unwrap();
+    assert_eq!(restarted["inFlight"], restarted["pendingPhotos"]);
+    requests.try_recv().expect("start");
+    requests.recv_timeout(std::time::Duration::from_secs(60)).expect("the last result wakes the host");
+    assert!(s.face_scan_drained(), "the final wake should bypass the ordinary refill interval");
+    assert_eq!(s.execute("faces.pump", &options).unwrap()["pendingPhotos"], 0);
+    assert!(!s.face_scan_drained(), "only until the results have been collected");
+    assert_eq!(s.faces.index.len(), s.catalog.photos().count(), "each face indexed once");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn the_background_pump_indexes_by_itself_once_recognition_is_on() {
     let d = temp("pump");
@@ -618,6 +808,83 @@ fn unnamed_faces_come_with_look_alikes_together_and_the_name_the_named_ones_sugg
         assert!(s.execute("faces.unnamed", &odd).is_ok(), "{odd}");
     }
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `scope: "view"` lists the unnamed faces of the photos the view shows (here an album, the person filter aside), as
+/// the People view does (#2516); without it every unnamed face in the library. Recently Deleted shows photos out of
+/// the library, so there it is the library's faces. An unknown scope is an error.
+#[test]
+fn unnamed_faces_can_be_those_of_the_photos_the_view_shows() {
+    let mut s = Session::with_demo();
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, None)]);
+    set_regions(&mut s, b, vec![region(0.1, None), region(0.4, None), region(0.7, Some("Ann"))]);
+    let album = s.execute("album.create", &json!({"name": "Shoot"})).unwrap()["id"].clone();
+    s.execute("album.addPhotos", &json!({"id": album, "ids": [a.0]})).unwrap();
+    s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+    s.execute("library.filter", &json!({"person": "Ann"})).unwrap();
+    let unnamed = |s: &mut Session, p: Value| {
+        let r = s.execute("faces.unnamed", &p).unwrap();
+        let faces: Vec<u64> = r["faces"].as_array().unwrap().iter().map(|f| f["photo"].as_u64().unwrap()).collect();
+        (r["total"].as_u64().unwrap(), faces)
+    };
+    assert_eq!(unnamed(&mut s, json!({"scope": "view"})), (1, vec![a.0]), "the album's unnamed face");
+    assert_eq!(unnamed(&mut s, json!({})).0, 3, "every unnamed face in the library");
+    assert_eq!(unnamed(&mut s, json!({"scope": null})).0, 3);
+    s.execute("library.source", &json!({"kind": "recentlyDeleted"})).unwrap();
+    assert_eq!(unnamed(&mut s, json!({"scope": "view"})).0, 3, "Recently Deleted: the library's faces");
+    for odd in [json!({"scope": "nope"}), json!({"scope": "visible"}), json!({"scope": 5})] {
+        assert!(s.execute("faces.unnamed", &odd).is_err(), "{odd}");
+    }
+}
+
+/// The People view's photos follow the session clock when they are chosen by "the last N days" (the filter bar, a smart
+/// album shown, or one inside it), as the grid's do: once a photo falls out of that span its unnamed faces leave the
+/// scoped list and its people the cards, even when the clock "in the last…" rules read was last set earlier on this
+/// thread. Cards or unnamed faces asked first, each binds the clock itself.
+#[test]
+fn the_people_view_follows_the_clock_of_an_in_the_last_rule() {
+    let recent = json!({"ruleSet": {"rules": [{"field": "captureDate", "op": "inLast", "value": 1}]}});
+    for by in ["filter", "album", "nested"] {
+        for cards_first in [false, true] {
+            let mut s = Session::with_demo();
+            let (a, _) = two_photos(&s);
+            set_regions(&mut s, a, vec![region(0.1, None), region(0.4, Some("Ann"))]);
+            let captured = s.catalog.photo(a).unwrap().captured.clone().unwrap();
+            let at = |hours: i64| lightcraft_catalog::dates::shift_iso(&captured, hours * 3600).unwrap();
+            let now = std::sync::Arc::new(std::sync::Mutex::new(at(23)));
+            let clock = now.clone();
+            s.clock = Box::new(move || clock.lock().unwrap().clone());
+            assert!(!s.people_depends_on_clock(), "no rule asks about the clock");
+            if by == "filter" {
+                s.execute("library.filter", &recent).unwrap();
+            } else {
+                let mut album = s.execute("album.createSmart", &json!({"name": "Recent", "rules": recent})).unwrap()["id"].clone();
+                if by == "nested" {
+                    let rules = json!({"ruleSet": {"rules": [{"field": "album", "op": "is", "value": album}]}});
+                    album = s.execute("album.createSmart", &json!({"name": "In Recent", "rules": rules})).unwrap()["id"].clone();
+                }
+                s.execute("library.source", &json!({"kind": "album", "id": album})).unwrap();
+            }
+            assert!(s.people_depends_on_clock(), "{by}: the People view's photos change with the clock");
+            let unnamed = |s: &mut Session| s.execute("faces.unnamed", &json!({"scope": "view"})).unwrap()["total"].as_u64().unwrap();
+            let names = |s: &Session| s.people_in_view().into_iter().map(|p| p.name).collect::<Vec<_>>();
+            // within the day: the photo is shown, and its faces are the People view's
+            assert!(s.visible_cloned().contains(&a), "{by}");
+            assert_eq!(unnamed(&mut s), 1, "{by}");
+            assert_eq!(names(&s), ["Ann"], "{by}");
+            // a day and more later, with nothing asked since the clock those rules read was last set
+            *now.lock().unwrap() = at(25);
+            if cards_first {
+                assert!(names(&s).is_empty(), "{by}: the person on the photo left with it");
+                assert_eq!(unnamed(&mut s), 0, "{by}: and so did its unnamed face");
+            } else {
+                assert_eq!(unnamed(&mut s), 0, "{by}: the photo's unnamed face left with it");
+                assert!(names(&s).is_empty(), "{by}: and so did the person on it");
+            }
+            assert!(!s.visible_cloned().contains(&a), "{by}: as it left the grid");
+        }
+    }
 }
 
 #[test]
