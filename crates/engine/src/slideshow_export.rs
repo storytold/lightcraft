@@ -389,7 +389,10 @@ impl PartFile {
         let mut name = target.file_name().ok_or_else(|| format!("{}: not a file name", target.display()))?.to_os_string();
         name.push(".part");
         let part = target.with_file_name(name);
-        let f = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+        // an entry already under the staging name (a leftover, or a link planted to point the
+        // encoder's bytes at another file) is removed, never opened and written through
+        let _ = std::fs::remove_file(&part);
+        let f = std::fs::OpenOptions::new().write(true).create_new(true).open(&part).map_err(|e| format!("{}: {e}", part.display()))?;
         Ok((PartFile { part, target: target.to_path_buf(), done: false }, f))
     }
 
@@ -508,9 +511,13 @@ impl Prepared {
         if pages == 0 {
             return Err("no slide could be rendered".into());
         }
-        let bytes = pdf.len();
         let catalog = if self.request.settings.full_screen { " /PageMode /FullScreen" } else { "" };
-        pdf.finish(catalog)?.into_inner().map_err(|e| format!("PDF: {}", e.error()))?.sync_all().map_err(|e| format!("PDF: {e}"))?;
+        // close the file before the rename below; renaming an open file can fail on Windows
+        let bytes = {
+            let file = pdf.finish(catalog)?.into_inner().map_err(|e| format!("PDF: {}", e.error()))?;
+            file.sync_all().map_err(|e| format!("PDF: {e}"))?;
+            file.metadata().map_err(|e| format!("PDF: {e}"))?.len()
+        };
         part.commit(&self.guard)?;
         progress(total, total, "");
         let mut out = self.summary(Format::Pdf, pages, skipped, warnings);
