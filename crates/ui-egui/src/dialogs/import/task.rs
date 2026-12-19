@@ -26,6 +26,9 @@ pub struct ImportTask {
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
     pub failed: usize,
+    /// Automatic copies the destination could not take (files still unfinished after their commit).
+    /// A non-photo in the watched folder fails its probe but is skipped on purpose, so it is not counted.
+    placement_failed: usize,
     /// The first failed automatic copy, with its recovery instructions.
     auto_error: Option<(String, String)>,
     /// Move: originals moved, and sources left in place (reported by the engine with a reason).
@@ -467,12 +470,18 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             task.duplicates += len("duplicates");
             task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
             task.failed += len("failed");
-            if task.auto
-                && task.auto_error.is_none()
-                && let Some(path) = v["failed"][0][0].as_str()
-                && let Some(reason) = v["failed"][0][1].as_str()
-            {
-                task.auto_error = Some((path.to_owned(), reason.to_owned()));
+            if task.auto {
+                // only a copy still unfinished after the commit is a placement failure
+                for entry in v["failed"].as_array().into_iter().flatten() {
+                    let (Some(path), Some(reason)) = (entry[0].as_str(), entry[1].as_str()) else { continue };
+                    if app.session.auto_import_seen.get(path) == Some(&u64::MAX) {
+                        continue;
+                    }
+                    task.placement_failed += 1;
+                    if task.auto_error.is_none() {
+                        task.auto_error = Some((path.to_owned(), reason.to_owned()));
+                    }
+                }
             }
             task.moved += len("moved");
             task.kept += len("kept");
@@ -496,6 +505,9 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
         Err(e) => {
             log::warn!("import: {e}");
             task.failed += n;
+            if task.auto {
+                task.placement_failed += n;
+            }
         }
     }
 }
@@ -683,8 +695,8 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     let steps = app.session.undo.len().saturating_sub(task.undo0);
     app.session.merge_undo(steps, &undo_label(&task));
     if task.auto || task.browse {
-        if task.auto && !task.cancelled && task.failed > 0 {
-            let other_failures = task.failed > unfinished.len();
+        if task.auto && !task.cancelled && task.placement_failed > 0 {
+            let other_failures = task.placement_failed > unfinished.len();
             let first = app.auto_import_retries.record(unfinished, &app.session, app.tick_now(), task.auto_error.as_ref());
             if !first && !other_failures && task.imported == 0 && task.warnings.is_empty() {
                 return;
@@ -724,8 +736,8 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
 
 /// The end of an automatic import or of one that only browses: a toast only when there is something to warn about.
 fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask) {
-    if task.auto && task.failed > 0 {
-        let mut msg = crate::i18n::tr_format!("Auto Import: {} added, {} failed", task.imported, task.failed);
+    if task.auto && task.placement_failed > 0 {
+        let mut msg = crate::i18n::tr_format!("Auto Import: {} added, {} failed", task.imported, task.placement_failed);
         msg.push_str(&kept_own_profile_text(task));
         if let Some((_, reason)) = &task.auto_error {
             msg.push('\n');
@@ -853,12 +865,19 @@ mod kept_profile_tests {
         assert!(toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
         // A failed placement can occur in the same batch as a retained profile and XMP warnings.
         let reason = "The destination is read-only";
-        task.failed = 1;
+        (task.failed, task.placement_failed) = (1, 1);
         task.auto_error = Some(("b.jpg".into(), reason.into()));
         app.ui.toast = None;
         quiet_finish(&mut app, &ctx, &task);
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains(reason) && toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
+        // a sidecar or other non-photo that failed its probe is skipped on purpose: no failure toast
+        let mut skipped = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false).auto();
+        (skipped.imported, skipped.failed) = (1, 1);
+        app.ui.toast = None;
+        quiet_finish(&mut app, &ctx, &skipped);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("added 1 photo") && !toast.contains("failed"), "{toast}");
         // a browse import says nothing of the kind, as without warnings
         let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, true);
         (browse.kept_own_profile, browse.warnings) = (1, task.warnings.clone());
