@@ -823,6 +823,7 @@ Offline Fill view fills missing City, State and Country in the current folder/fi
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-17 | minor | LRC-LIB-PEOPLE: the unnamed faces are put in order and compared with the named ones on a background thread (`crates/engine/src/faces_arrange.rs`), reusing the comparisons with the named people that did not change (the look-alike order is worked out again whenever the set of unnamed faces changes); `faces.unnamed` takes `wait: false` (the last finished order at once, `ordering` when a newer one is on its way); during a scan the list is refreshed at most every ten seconds; status unchanged (🟡) |
 | 2026-12-16 | patch | LR-PROF-IMPORT: from process V23 an imported `.dcp`'s own tone curve applies per channel in linear ProPhoto, as Adobe applies it (#5147); status unchanged (✅) |
 | 2026-12-16 | minor | LRC-LIB-SMARTCOLL, LRC-LIB-FILTERBAR: a Missing filter in the filter bar (`library.filter` `missing`: GPS, keywords, title, caption, camera, lens, creator, copyright, rating, flag or colour label) and a Missing Value smart album rule find photos without a value for one field; statuses unchanged |
 | 2026-12-16 | minor | LR-VIEW-PHOTOGRID: with Automatic grouping at day size, neighbouring days of one or two photos in the same month fold into one header (`library.groups` keys can be a month or an interval like `2026-09-01/2026-09-18`) (#5670); status unchanged (✅) |

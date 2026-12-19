@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Naming faces no longer makes the window wait
+- In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
+  others stay where they are until the new order is ready. The comparisons with the other named people are reused.
+- While the scan is finding faces, the list is refreshed at most every ten seconds instead of at every photo.
+
 ### Automatic sources for spots near a photo's edge
 - A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
   that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
