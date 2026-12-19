@@ -716,22 +716,7 @@ impl Session {
             return;
         }
         let (sig, ids) = self.view_signature(want.scope);
-        if matches!(self.prep.deferred_for_scan, Some(ScanDeferred::Resumed(view)) if view != sig) {
-            self.prep.deferred_for_scan = None;
-        }
-        if let Some(p) = &self.prep.plan
-            && (p.sig != sig || self.plan_outdated(p))
-        {
-            // the view changed while its photos were being planned (or the library, its preview cache or what a
-            // photo is rendered from did): the plan is of another view, or its jobs are out of date
-            self.drop_plan();
-        }
-        // (a plan that is still current is current as of this catalog: the next tick looks only at what changes from
-        // here, so many unrelated changes over a long plan never outrun what the catalog remembers photo by photo)
-        let revision = self.catalog.revision;
-        if let Some(p) = self.prep.plan.as_mut() {
-            p.revision = revision;
-        }
+        self.revalidate_plan(sig);
         if let Some(at) = at {
             if self.prep.steps_in != Some(sig) {
                 self.prep.steps_in = Some(sig);
@@ -828,6 +813,26 @@ impl Session {
         self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, standard });
         self.prep.deferred_for_scan = scan_deferred.then_some(ScanDeferred::Resumed(sig));
         self.advance_plan(at, backward);
+    }
+
+    /// Keep a resumed view eligible across edits, but discard its plan if the jobs are stale.
+    fn revalidate_plan(&mut self, sig: u64) {
+        if matches!(self.prep.deferred_for_scan, Some(ScanDeferred::Resumed(view)) if view != sig) {
+            self.prep.deferred_for_scan = None;
+        }
+        if let Some(p) = &self.prep.plan
+            && (p.sig != sig || self.plan_outdated(p))
+        {
+            // the view changed while its photos were being planned (or the library, its preview cache or what a
+            // photo is rendered from did): the plan is of another view, or its jobs are out of date
+            self.drop_plan();
+        }
+        // (a plan that is still current is current as of this catalog: the next tick looks only at what changes from
+        // here, so many unrelated changes over a long plan never outrun what the catalog remembers photo by photo)
+        let revision = self.catalog.revision;
+        if let Some(p) = self.prep.plan.as_mut() {
+            p.revision = revision;
+        }
     }
 
     /// Whether the build's photos are still being planned: the app asks for another frame to go on.
