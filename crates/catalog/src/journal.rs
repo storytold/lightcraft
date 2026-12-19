@@ -52,7 +52,7 @@
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
-//! filters before v21, and ignored faces before v23.)
+//! filters before v21, and ignored faces before v24.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -79,7 +79,8 @@
 //! | 20 | lens shading stored as measured attenuation | `EmbeddedVignette.k` also accepts an attenuation model |
 //! | 21 | smart albums with missing metadata | `Filter.missing` and Missing Value rules at any level of a rule set |
 //! | 22 | History's Import step is marked, so an older edit labelled Import is trimmed as an edit (#4203) | `HistoryStep.start` |
-//! | 23 | persistent ignored faces | `RegionKind::IgnoredFace` |
+//! | 23 | the profile a photo had when another app's sidecar was read | `Op::SetSidecarReadProfile`, `Photo.sidecar_read_profile` |
+//! | 24 | persistent ignored faces | `RegionKind::IgnoredFace` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -144,10 +145,10 @@ const MISSING_FORMAT_VERSION: u32 = 21;
 /// The format that marks History's Import step (`HistoryStep.start`).
 const START_STEP_FORMAT_VERSION: u32 = 22;
 /// The format that stores persistent ignored face regions.
-const IGNORED_FACES_FORMAT_VERSION: u32 = 23;
+const IGNORED_FACES_FORMAT_VERSION: u32 = 24;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 23;
+pub const VERSION: u32 = 24;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -1089,7 +1090,7 @@ impl Journal {
 
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
-    /// filters on missing metadata before v21, and ignored faces before v23.
+    /// filters on missing metadata before v21, and ignored faces before v24.
     /// Always false when the library is in this build's format.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };

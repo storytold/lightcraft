@@ -98,12 +98,9 @@ fn show_with_thumbnail(
     divider(ui);
     // (title, cell tag, imported LUT folder, profiles)
     let mut sections: Vec<(&str, &str, bool, Vec<(String, String, String)>)> = Vec::new();
-    let favs: Vec<(String, String, String)> = app
-        .session
-        .profile_favorites
-        .iter()
-        .filter_map(|f| app.session.profile_info(f).map(|(name, group)| (f.clone(), name.to_string(), group.to_string())))
-        .collect();
+    // (the profiles this photo can take: an imported one made for another camera is left out, its favourite kept for
+    // a photo from its camera)
+    let favs = app.session.offered_shortcuts(&app.session.profile_favorites);
     if !favs.is_empty() {
         sections.push(("Favorites", "fav", false, favs));
     }
@@ -116,7 +113,7 @@ fn show_with_thumbnail(
         ));
     }
     // imported profile groups: LUT folders, then camera profiles
-    let imported = app.session.imported_profiles();
+    let imported = app.session.offered_profiles();
     let mut lut_groups: Vec<String> = Vec::new();
     for (_, _, g) in &imported {
         if !lut_groups.contains(g) {

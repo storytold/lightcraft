@@ -66,9 +66,10 @@
   selection controls and a face's right-click **Ignore face** action. Ignored faces stay out of recognition suggestions
   across launches; their photos, face boxes and names are retained. **Ignored faces…** in People lets you review and
   restore them, without a recognition model. Each ignore or restore batch is one Undo step and does not write XMP.
-  Existing libraries upgrade to catalog format 23, retaining History Import markers, smart albums, measured lens
-  shading, negative measurement borders, source facts, chosen lens profiles, lens lookup stamps, per-photo denoiser
-  settings and manually arranged culling bursts. Older builds cannot open an upgraded library.
+  Existing libraries upgrade to catalog format 24, retaining profiles recorded when reading sidecars, History Import
+  markers, smart albums, measured lens shading, negative measurement borders, source facts, chosen lens profiles, lens
+  lookup stamps, per-photo denoiser settings and manually arranged culling bursts. Older builds cannot open an upgraded
+  library.
 
 ### Preset groups of your own
 - ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
@@ -211,6 +212,19 @@
   screen and no sign of what was happening, so the app looked hung. An error opening it shows as a message.
 
 ## 0.23.0 (2026-12-13)
+
+### Profile XMP files import as profiles
+- A creative profile shipped as an XMP file (`crs:PresetType="Look"`) is now imported as a profile, from Import
+  Profiles and from Import Presets, alone, in a folder or inside a zip pack, instead of becoming a preset that
+  listed its colour table as "not carried over". Its own settings apply at the profile's Amount, and presets of the
+  same pack that name it (by UUID, else by name and group) pick it up in either order. Its colour table isn't read
+  yet: the import says so in one line, and the profile renders with its settings only (issue #1001).
+- A profile file that also carries local adjustment fields stays a profile; a zip's damaged entry is reported next to
+  what the zip gave; a profile made for one camera is offered for that camera's photos only (and for photos whose
+  camera isn't recorded, which keep the profile they name), Sync, Paste, Auto Sync,
+  presets, importing with a preset and reading a sidecar leave other cameras' photos their own profile and Amount and
+  say how many, and Apply Settings JSON refuses it for another camera's photo as Set Profile does; a photo using such a
+  profile names it in its XMP sidecar; and an export under way keeps its profiles when another library opens.
 
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
@@ -408,6 +422,10 @@
   itself, and undoes it before merging, so the frames agree more closely about each part of the scene. It needs
   the photos' exposure times and a bracket with a range of tones; when the curve can't be worked out, the bracket
   merges as before and the dialog says why. An HDR panorama's brackets share one curve (#4853).
+
+### Second Window from the toolbar
+- The monitor icon marked **2** in the bottom toolbar opens or closes the second window. It shows whether the
+  window is open and stays in sync with Window ▸ Second Window, its shortcut and the window’s close button.
 
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an

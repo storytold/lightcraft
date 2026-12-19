@@ -13,6 +13,8 @@ use lightcraft_catalog::Rule;
 
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
+/// Pointer requests play out one frame per event, so a long gesture can outlast `T` in slow (instrumented) builds.
+const INPUT: Duration = Duration::from_secs(120);
 
 fn detail(panel: &str) -> Headless {
     let services = Services { png: None, ..Default::default() };
@@ -35,7 +37,7 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
 }
 
 fn pointer(h: &mut Headless, events: serde_json::Value) {
-    let r = h.request("ui.pointer", json!({"events": events}), T);
+    let r = h.request("ui.pointer", json!({"events": events}), INPUT);
     assert_eq!(r["ok"], true, "{r}");
 }
 

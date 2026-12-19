@@ -312,7 +312,10 @@ fn prepare_guarded(
         let work = Work::File {
             path: path.clone(),
             read: session.media.file_bytes.clone(),
-            packet: crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref()),
+            packet: crate::sidecar::with_look(
+                crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref()),
+                crate::profile_refs::sidecar_look(&p.develop, &session.lut_profiles).as_ref(),
+            ),
             dng,
             quality: o.quality,
             lossy_edge: o.resize.is_some().then(|| {

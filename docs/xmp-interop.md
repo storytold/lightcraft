@@ -52,7 +52,9 @@ LightCraft wrote before another app rejected the photo. Develop settings come fr
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
 report. Warnings identify unsupported profile names, saved Upright geometry that will be recalculated, and other
-unmapped adjustments; they do not change the source packet or become catalog edits. The toast at the end of the
+unmapped adjustments. Non-rendering bookkeeping — digests of state LightCraft does not reuse, that is, any
+`crs:` field named around a digest such as `crs:AutoToneDigest` or `crs:AutoToneDigestNoSat` — is reported
+separately as skipped metadata that cannot make the photo differ from Lightroom. Warnings do not change the source packet or become catalog edits. The toast at the end of the
 import groups warnings that say the same thing about different photos into one counted line. It lists at most six
 lines and eight field names per line, each list ending in “+N more”. A counted line names no photos: every warning,
 with its photo’s path, is also written to the log (Help ▸ Open Log Folder), and `library.import`’s report lists them
@@ -258,14 +260,16 @@ angle zero is the full image, and an explicit `HasCrop="False"` always clears th
 
 **Profiles named by presets (`Look`, issue #1001).** A preset keeps the profile it names (`crs:Look`: `Name`, `Group`,
 `UUID`, `Amount`; in `.lrtemplate` files the `Look` table) as `profile.look` in its settings. When the user has imported
-a profile of that name (`profile.import`; the name compared ignoring case and repeated spaces, the group breaking
-ties), applying the preset selects it at the look's amount (`Amount` 1 = 100 %). Lightroom's basic profiles map to our
+a profile it names (`profile.import`, or a profile XMP file among the presets: see *Profiles written as XMP* below; the
+profile with the same `UUID` first when both have one, else the name compared ignoring case and repeated spaces, the
+group breaking ties), applying the preset selects it at the look's amount (`Amount` 1 = 100 %). Lightroom's basic profiles map to our
 own (`Adobe Color` → Color, `Adobe Neutral`, `Adobe Vivid`, `Adobe Landscape`, `Adobe Portrait`, `Adobe Monochrome`
 → Monochrome). Any other `Adobe …` / `Camera …` profile and the numbered creative ones (`Artistic 01`, `B&W 05`,
 `Modern 10`, `Vintage 02`) can't be used here, and a third-party profile not imported yet leaves the photo's profile as it
 is; import reports either per preset (`Profile “Name” (Lightroom's own)` / `(not imported yet)` in `unmapped`).
 References are resolved again whenever profiles are imported or deleted, so a pack's profiles and presets can come in
-either order. The look's embedded `Parameters` are not read.
+either order. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP without its colour table says so in `unmapped`
+(`Profile “Name” (its colour table isn't supported yet)`).
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
 process-version 2010 field names, AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
@@ -397,8 +401,118 @@ with a blend mode other than Normal or with a mask are reported, not applied. Bi
 or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's) name and
 take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded colour
 (trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported); photos with a LUT profile render on the
-CPU. A library on disk keeps a copy of each file in its `Profiles/` folder. XMP camera/creative profiles with embedded
-tables are not read.
+CPU. A library on disk keeps a copy of each file in its `Profiles/` folder.
+
+## Profiles written as XMP (`PresetType="Look"`)
+
+A third-party creative profile is an XMP file with `crs:PresetType="Look"`. Both `profile.import` and `preset.import`
+(single files, folders and `.zip` packs, which mix presets and profiles) make it an imported profile, never a preset:
+its name (`crs:Name`, else the file name), group (`crs:Group`, else `crs:Cluster`, else the folder, named as both commands
+name a folder's presets' group), `UUID` and `SupportsAmount` are kept (characters XML can't hold are dropped from the
+name, group and UUID, which photos' sidecars carry; a profile file larger than 64 MB, a zip's entry too, is refused as
+its file's failure, since the library couldn't read its copy back) with its develop settings (mapped like a preset's), which apply on top of the photo's sliders in proportion to the
+profile's Amount (0–200 %; only a profile with `SupportsAmount="False"` applies fully, whatever the Amount: one
+that doesn't state it scales with it), like the built-in looks: sliders move by
+the profile's difference from their defaults, a black-and-white profile turns the photo black and white, and its point
+curves apply when the photo has none of its own, and its post-crop vignette keeps its style (the default style too,
+when the file states it). White balance, crop,
+geometry and process version in such a file are ignored; other settings a look can't apply (Point Color, masks, lens
+corrections…) are listed in the import row's `unmapped` and named in the app's toast. Its
+colour table (`crs:RGBTable` naming a `crs:Table_<id>` field) is **not read yet**: the profile is kept with its
+settings, the import row says `colorTable: "notSupported"` with the note "its colour table isn't supported yet"
+(`"missing"` when the file names a table it doesn't hold), and `profiles.list` / `profiles.menu` mark it the same way.
+The same profile imported again (same `UUID`, else same name and group) keeps its id and is replaced in place — name,
+group, settings and the library's copy of the file are the new file's — and reported as `existing`, so a pack given to
+both commands is imported once. A batch holding two versions of one profile keeps the last one read, in a dry run
+(`preset.import`'s `dryRun`: `profile.import` has none) as in the import: one profile row, describing that version, and the pack's presets resolve against it. A version without
+a UUID is the profile with its name and group and keeps that profile's UUID, so presets naming it by its UUID still
+find it. One without a UUID whose name and group two profiles with different UUIDs share (in the library or the
+batch) could be either: a file is left out (`[file, "not imported: …"]`), and a profile of the library is replaced by
+neither file (each is added). The files a batch takes for one profile are decided together: the version kept (the
+last one read) takes the profile's UUID and replaces the profile of the library its files replace; when they replace
+two (one by its UUID, another by its name) it replaces the one with its UUID, and when neither has it, none of them
+is imported (`[file, "not imported: …"]`). Which profiles the library a batch leaves holds (by their UUIDs), and which
+profile of the library each replaces, is therefore the same in any order of its files, no two of its profiles share a
+UUID, and no profile with a UUID is lost to a namesake. Which version is kept does follow the order (the last one
+read), and with it the profile's name and group, and the id of a profile the batch adds (minted from them). Importing the files one at a time can give other profiles, as each file then meets the
+library the files before it left: a profile of the library without a UUID that two files with different UUIDs both
+match by name and group is replaced by the first one imported (a batch replaces it with neither), and a file without
+a UUID imported before the version that renames its profile to its name is added on its own (a batch takes it for
+that profile).
+Every file read has one row: each file a later one stands in for is listed in `skipped` (`profile.import`) or
+`lookProfilesSkipped` (`preset.import`) as `[file, "replaced by <file>"]`; when that file then can't be imported
+(its copy can't be written), nothing replaced it, and the row says `[file, "not imported: the file that replaces it
+(<file>) couldn't be imported"]`. A dry run (`preset.import {dryRun: true}`; `profile.import` has no dry run) reports
+(and resolves the pack's presets against) the profile as it would be, changing nothing. The declared type wins: a file typed `Look` is a profile even when it also carries top-level
+`crs:Local…` fields (it never becomes a mask effect), and a file typed anything but `Local` is never a local
+adjustment preset. An XMP file in a folder or zip that can't be read is listed in `failed` (preset XMP files there are
+passed over), and each damaged entry of a zip is listed in `failed` (as `zip/entry`) next to the presets, profiles and
+mask effects the zip gave, even when the rest of it could be read (`profile.import` lists a zip with an entry that
+can't be unpacked once, under the zip's name). A file whose copy in `Profiles/` can't be written (disk full, no
+access, or the folder itself can't be made) is listed in `failed` under its file name, for `.cube`, XMP and `.dcp`
+files alike; the rest of the batch is imported and saved. Every copy is a new file renamed into place. Every imported profile's id (`.cube`, XMP
+or `.dcp`) is minted by one rule: a slug of at most 96 bytes, then `-2`, `-3`… to keep it unique, of the profile's
+group and name (`.cube` and XMP) or of its camera model and file name (`.dcp`: profiles with the same name stay apart),
+so any title gives an id that names its copy. A copy whose name Windows keeps for a device (`con`, `prn`, `aux`,
+`nul`, `com1`–`com9`, `lpt1`–`lpt9`, also before a `.`; e.g. `NUL.dcp` from a camera model with no ASCII letters)
+gets a `_` after it (`nul_.dcp`), a name no other id's copy has. When the library opens, a saved id of another shape than the app ever
+minted (a prefs file edited by hand: `lut:../x`, `lut:My LUT`) is left out with a note; a long id saved by an earlier
+version (whose slugs had no cap) loads as it is, and a new copy for it is named by the start of its slug and a hash of
+the id. A copy is never written through an id.
+
+`crs:CameraModelRestriction` names the camera a profile is made for: the profile is then offered (`profiles.menu`, the
+app's profile dropdown and browser, their Favorites and Recent too — the favourite itself is kept) only while the photo
+is from that camera (the catalog's camera name, case and spacing ignored; a restriction without the maker is the
+photo's model exactly, after the maker the photo records: `S1` is not the `Testmaker Mini S1`; for a photo added before
+the maker was recorded, which words are the maker's isn't known and is never guessed, so the restriction is the end of
+the name: `Nikon Z 8` is the `NIKON CORPORATION NIKON Z 8`), or from a camera that isn't
+recorded: a camera that isn't known is not another camera, so a photo without one (an offline catalog record, a file
+whose metadata names no camera) keeps, renders and is offered the profile rather than losing it. A request that names it
+for one photo from another camera (`develop.profile`, Apply Settings JSON `develop.merge`) is refused with a message
+naming the camera: the caller asked for exactly that profile there, and success would be untrue. Everything that
+carries settings onto photos — Auto Sync, Sync Settings, Paste, Paste from Previous, `preset.apply`, importing with a
+preset or a default preset, and reading a sidecar — carries it only to photos from that camera: the others keep their
+own profile and Amount (also when the edit carried only the Amount; the raw's own local tone mapping switch is not the
+profile's and is carried) and take the rest of the edit, in the same undo step (a photo that keeping its own profile leaves
+as it was gets no History entry, and an edit that so changes no photo makes no undo step; a carry no camera rule touched
+is recorded as asked, a repeat paste of the photo's own settings included), since refusing would hold back the rest of the edit from every photo. The decision is
+whether the carried profile fits the photo, made in one place for all of them; the command's result (and the import's
+report, a catalog import's too) counts those photos as `keptOwnProfile` and the app says so, in one wording: in a toast,
+the file import's summary, or the catalog import's result window. A photo from another camera that names
+it anyway (settings written by an earlier version, or a profile imported again made for another camera, which an edit
+leaves as it is) renders without it; the import row and `profiles.list` carry
+`cameraModel` and the row's note says so. `crs:SupportsHighDynamicRange="False"` marks a profile made for standard
+dynamic range: in an HDR render it shapes the range up to SDR white and never clips the headroom above it away (its
+settings are slider offsets, which work in HDR as in SDR; a darkening post-crop vignette darkens the part up to SDR
+white and leaves the excess above it). `SupportsNormalDynamicRange`, `SupportsColor` and
+`SupportsMonochrome` are informational: a profile applies the same way to colour and black-and-white photos.
+
+A session keeps its own catalogue of what its imported profiles render with (a `.cube` LUT or a look, never both
+under one id), built anew from the library's list when a library opens; there is no process-wide registry, so two
+sessions (or two libraries) giving one id to different profiles never see each other's. A render or export job takes a
+snapshot of that catalogue when it is built and renders from it: a library opened, or a profile deleted or imported
+again, while an export is under way changes neither the frames still to render nor their cache keys. What a profile
+renders with is fingerprinted from the same snapshot, and the fingerprint is part of every render, view and thumbnail
+cache key: a profile replaced with other content renders afresh, one imported again unchanged keeps its cached
+renders.
+
+A photo whose profile is one read from XMP writes the profile's reference into its sidecar as `crs:Look` (name,
+group, `UUID`, amount as a fraction — the fields presets name a profile with), so the other app and LightCraft's own
+import find the profile again. The reference stands beside LightCraft's develop settings (`lc:settings`), so it is
+LightCraft's whenever a save writes them: written when the photo's profile has one, removed when it hasn't (a photo
+switched to another profile leaves no stale reference behind, also none another app wrote); only a packet without
+LightCraft's develop settings leaves another app's `crs:Look` as it is, and so does a save of a photo whose profile is
+an imported one this library doesn't have (the reference is then all that names it: it stays until the profile is
+imported or the photo is given another profile). Read back (import, Read Metadata from File,
+Synchronize Folder), the reference is resolved against this library's imported profiles by UUID first, then name and
+group, like a preset's (a reference naming a UUID never binds by name to a profile with another UUID), and wins over
+the imported-profile id in `lc:settings`, which is only unique within the library that wrote it. A reference that finds
+no profile here gives the photo an id no import can give (the settings' id may be another profile's here, or be given
+to one imported later): the photo renders without a profile until the named one is imported and the sidecar read
+again, and a save keeps the reference.
+`preset.import` lists these profiles under
+`lookProfiles`, and imports them before resolving the pack's presets. A library on disk keeps a copy of each file in
+`Profiles/`, and the list (with the settings) in its preferences.
 
 ## Profiles: camera profiles (`.dcp`)
 

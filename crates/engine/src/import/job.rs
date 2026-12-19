@@ -598,7 +598,8 @@ impl ImportJob {
                     q.captured = info.captured.clone();
                     q.meta = info.meta.clone();
                     if let Some(sc) = &sidecar {
-                        crate::sidecar::merge_into(&mut q, sc, &self.now);
+                        // (the templates read no develop setting: `q`'s are dropped, so no profile list is needed)
+                        crate::sidecar::merge_into(&mut q, sc, &[], &self.now);
                     }
                     let name = if let Some(template) = opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
                         let Some(seq) = self.seq else {
@@ -734,7 +735,7 @@ impl Session {
             level,
             source,
             origin: p.source.clone(),
-            info: crate::media::source_info(&p),
+            info: self.media.with_profiles_for(&p, crate::media::source_info(&p)),
             settings: p.develop.clone(),
             request: lightcraft_pipeline::RenderRequest::fit(render_edge, render_edge),
             key,

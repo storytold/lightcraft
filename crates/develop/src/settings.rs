@@ -250,6 +250,12 @@ pub struct DevelopSettings {
     pub channel_mixer: ChannelMixer,
     /// Section on/off toggles (the "eye" buttons on panel headers): section id → enabled.
     pub disabled_sections: Vec<String>,
+    /// Set only on the settings a render resolves (the pipeline's `profiles::effective`): the profile's imported look
+    /// put something of its own in them. A look's point curve applies only where the photo has none of its own, so
+    /// whether it applied can't be read from the resolved curve (the photo's own may equal it); the resolution step
+    /// records it here. Never stored (not serialized) and `false` on any settings a photo holds.
+    #[serde(skip)]
+    pub profile_look_applied: bool,
 }
 
 impl Default for DevelopSettings {
@@ -285,6 +291,7 @@ impl Default for DevelopSettings {
             calibration: Calibration::default(),
             channel_mixer: ChannelMixer::default(),
             disabled_sections: Vec::new(),
+            profile_look_applied: false,
         }
     }
 }

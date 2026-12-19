@@ -294,6 +294,7 @@ impl LightcraftApp {
         self.last_time = t;
         panels::denoise::pump_ui_input(self, ctx, now);
         panels::faces::pump_ui_input(self, ctx, now);
+        self.pace_previews(ctx);
         // A prompt or the blocking library window owns the library too: files dropped while either
         // is up wait in the queue and are imported on the first UI pass after it goes away, never
         // behind it. With no library open the window's `hold_dropped` path still takes the photos

@@ -633,7 +633,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v22_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v23_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -645,7 +645,7 @@ fn upgrades_from_v15_through_v22_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in 15..=22 {
+    for version in 15..=23 {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -995,14 +995,16 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
             Op::SetLensChecked { .. } => 16,
             Op::SetSourceWb { .. } => 18,
+            Op::SetSidecarReadProfile { .. } => 23,
         }
     }
-    /// v23: `RegionKind::IgnoredFace`; v22: `HistoryStep.start`; v21: `Filter.missing` in saved smart albums;
+    /// v24: `RegionKind::IgnoredFace`; v23: `Photo.sidecar_read_profile`;
+    /// v22: `HistoryStep.start`; v21: `Filter.missing` in saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 23;
-    let newest = since(&Op::SetSourceWb { id: PhotoId(1), wb: None, relative: None });
+    const NEWEST_FIELDS: u32 = 24;
+    let newest = since(&Op::SetSidecarReadProfile { id: PhotoId(1), profile: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
@@ -1080,6 +1082,51 @@ fn measurement_border_survives_upgrade_and_compaction() {
     }
 }
 
+/// A library written by a format 20 build (measured lens shading stored as attenuation, in its snapshot and its log)
+/// opens in this build, is upgraded with its files kept, keeps its attenuation, and then journals the profile a photo
+/// had when another app's sidecar was read (format 23), which replays. Before format 23 had its own number, a v20
+/// snapshot was taken as this build's own format: not upgraded, nothing kept, so the build that wrote it would accept
+/// the library and then refuse it at the first such record.
+#[test]
+fn format_20_library_with_measured_shading_is_upgraded_to_record_sidecar_profiles() {
+    use serde_json::json;
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let key = id.0.to_string();
+    let attenuation = json!({"attenuation":[-0.8, -0.3, 0.05]});
+    let lens = json!({"vignette":{"k":attenuation, "center":{"x":0.5, "y":0.5}, "radius":0.6}, "source":"database"});
+    let mut snap = json!({"format":"lightcraft-catalog", "version":20, "seq":2, "catalog":base});
+    snap["catalog"]["photos"][&key]["embedded_lens"] = lens.clone();
+    let snap = serde_json::to_vec(&snap).unwrap();
+    let mut logged = lens;
+    logged["vignette"]["k"] = json!({"attenuation":[-0.5, -0.2, 0.01]});
+    let logged: Box<lightcraft_develop::EmbeddedLens> = serde_json::from_value(logged).unwrap();
+    let change = Op::SetEmbeddedLens { id, lens: Some(logged.clone()) };
+    let log = format!("{}\n", encode_record(3, &change));
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap.clone());
+    files.set(LOG, log.clone().into_bytes());
+
+    let (mut journal, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+
+    assert_eq!((report.upgraded_from, report.replayed), (Some(20), 1));
+    assert_eq!(report.kept, ["catalog.snap.v20-3", "catalog.log.v20-3"]);
+    assert_eq!(files.get("catalog.snap.v20-3"), Some(snap), "the v20 files are kept byte for byte");
+    assert_eq!(files.get("catalog.log.v20-3"), Some(log.into_bytes()));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    assert_eq!(catalog.photo(id).unwrap().embedded_lens.as_deref(), Some(&*logged));
+    let read = Op::SetSidecarReadProfile { id, profile: Some("lc.color".into()) };
+    assert!(!journal.needs_snapshot_for(std::slice::from_ref(&read)));
+    journal.append(std::slice::from_ref(&read)).unwrap();
+    drop(journal);
+
+    let (_, reopened, report) = Journal::open(Box::new(files)).unwrap();
+    assert_eq!((report.upgraded_from, report.replayed), (None, 1));
+    let photo = reopened.photo(id).unwrap();
+    assert_eq!(photo.sidecar_read_profile.as_deref(), Some("lc.color"));
+    assert_eq!(photo.embedded_lens.as_deref(), Some(&*logged), "the measured shading survives the upgrade");
+}
+
 #[test]
 fn format_17_chosen_lens_survives_the_source_facts_upgrade() {
     use lightcraft_develop::{EmbeddedLens, LensSource};
@@ -1152,7 +1199,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in 18..=22 {
+    for version in 18..=23 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
         files.set(SNAPSHOT, snap_at(version, &base, ""));
@@ -1188,7 +1235,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
             album.smart = Some(Box::new(Filter { missing: Some("caption".into()), ..Default::default() }));
             journal.append(&[Op::AddAlbum { album }]).unwrap();
         }
-        if version == 22 {
+        if version >= 22 {
             let step = HistoryStep { label: IMPORT_STEP.into(), settings: Arc::new(DevelopSettings::default()), start: true };
             let marked = Op::PushHistory { id: photo.id, step };
             journal.append(std::slice::from_ref(&marked)).unwrap();
@@ -1196,6 +1243,10 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
             let record: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
             let change: Op = serde_json::from_value(record["op"].clone()).expect("format 22 can read the marked step without a protected tag");
             assert_eq!(change, marked);
+        }
+        let profile = (version >= 23).then(|| "lc.color".to_owned());
+        if profile.is_some() {
+            journal.append(&[Op::SetSidecarReadProfile { id: photo.id, profile: profile.clone() }]).unwrap();
         }
         drop(journal);
 
@@ -1207,9 +1258,10 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
         let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
         let reopened = catalog.photo(photo.id).unwrap();
         assert!(reopened.meta.regions.iter().any(|r| r.kind == RegionKind::IgnoredFace));
-        if version == 22 {
+        if version >= 22 {
             assert!(reopened.history.last().is_some_and(|step| step.start), "the format-22 Import marker survives the upgrade");
         }
+        assert_eq!(reopened.sidecar_read_profile, profile, "the format-23 sidecar profile survives the upgrade");
         if let Some(lens) = shading {
             assert_eq!(reopened.embedded_lens.as_deref(), Some(&lens));
         }

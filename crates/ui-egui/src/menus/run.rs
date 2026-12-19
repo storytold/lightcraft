@@ -2798,6 +2798,56 @@ struct ImportNews {
     parts: Vec<String>,
     /// `name: reason` for each file that couldn't be imported
     problems: Vec<String>,
+    /// The profile half's `not imported` rows (among `problems`): the preset half reading the same zip or folder
+    /// reports them again, and they are said once.
+    refused: Vec<String>,
+    /// The profiles imported (one row per profile id, both halves': [`merge_profile_rows`]), said once both halves have
+    /// run ([`say_profiles`]).
+    profile_rows: Vec<Value>,
+    /// Where in `parts` what is said of them goes: where the profile half, which runs first, left off.
+    profile_at: Option<usize>,
+}
+
+/// Merge the preset half's profile rows (`later`) into those of the import so far (`rows`): one row per profile id. A
+/// profile already said is said again only when the later file changed it (`updated`): that version is the one said
+/// (its camera, its colour table), as imported when the import so far imported it new. An unchanged duplicate (a zip
+/// handed to both halves) is said once.
+fn merge_profile_rows(rows: &mut Vec<Value>, later: &[Value]) {
+    for r in later {
+        let at = r["id"].as_str().and_then(|id| rows.iter().position(|x| x["id"].as_str() == Some(id)));
+        match at.and_then(|i| rows.get_mut(i)) {
+            Some(slot) if r["updated"] == true => {
+                let mut merged = r.clone();
+                if slot["existing"] != true
+                    && let Some(o) = merged.as_object_mut()
+                {
+                    o.remove("existing");
+                    o.remove("updated");
+                }
+                *slot = merged;
+            }
+            Some(_) => {}
+            None => rows.push(r.clone()),
+        }
+    }
+}
+
+/// Say what the import did with its profiles ([`ImportNews::profile_rows`]), once.
+fn say_profiles(news: &mut ImportNews) {
+    let rows = std::mem::take(&mut news.profile_rows);
+    let mut said = ImportNews::default();
+    profile_news(&rows, &mut said);
+    let at = news.profile_at.take().unwrap_or(news.parts.len()).min(news.parts.len());
+    news.parts.splice(at..at, said.parts);
+}
+
+/// `name: reason` for each row of a `skipped` list (`profile.import`'s, `preset.import`'s `lookProfilesSkipped`) whose
+/// file wasn't imported (`[file, "not imported: …"]`; a file another one replaced, `replaced by …`, was).
+fn refused_files(skipped: &Value) -> impl Iterator<Item = String> + '_ {
+    skipped.as_array().into_iter().flatten().filter_map(|f| {
+        let reason = f.get(1).and_then(Value::as_str).filter(|r| r.starts_with("not imported"))?;
+        Some(format!("{}: {reason}", f.get(0).and_then(Value::as_str).unwrap_or_default()))
+    })
 }
 
 /// `name: reason` for one `[name, reason]` of a `failed` list.
@@ -2812,24 +2862,89 @@ fn failed_files(v: &Value) -> impl Iterator<Item = String> + '_ {
     v["failed"].as_array().into_iter().flatten().map(failed_line)
 }
 
-/// Import the `.cube` LUTs (and those inside zips / folders) as profiles; the answer to report back.
+/// What an import says about the profiles it imported (`rows`: `{existing?, updated?, colorTable?, cameraModel?,
+/// unmapped?}` each, see [`profile_row_note`]): how many are new, how many were updated by a new version of their file,
+/// how many were there already (the same file again), and for
+/// each what of them can't be used — their colour table (missing from its file, or not supported), the
+/// camera they are made for — and the settings they don't carry over. Each clause speaks of its own profiles only.
+fn profile_news(rows: &[Value], news: &mut ImportNews) {
+    let (old, new): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|i| i["existing"] == true);
+    // a profile imported before that the file changed (a new version) is not "already imported": it is said apart
+    let (updated, old): (Vec<&Value>, Vec<&Value>) = old.into_iter().partition(|i| i["updated"] == true);
+    if !new.is_empty() {
+        let n = new.len();
+        let head = crate::i18n::tr_format!("Imported {profiles} profile{} (Profile browser → their groups)", crate::i18n::plural_s(n), profiles = n);
+        news.parts.push(head + &profile_notes(&new));
+    }
+    if !updated.is_empty() {
+        let n = updated.len();
+        let head = crate::i18n::tr_format!("Updated {updated} profile{} from a new version of its file", crate::i18n::plural_s(n), updated = n);
+        news.parts.push(head + &profile_notes(&updated));
+    }
+    if !old.is_empty() {
+        let n = old.len();
+        let head = crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(n), already = n);
+        news.parts.push(head + &profile_notes(&old));
+    }
+}
+
+/// What can't be used of `rows` (one category of an import's profiles), as clauses to follow its count: each note
+/// once with how many it is about (no count for one profile), then the settings they don't carry over.
+fn profile_notes(rows: &[&Value]) -> String {
+    let mut out = String::new();
+    let mut notes: Vec<(String, usize)> = Vec::new();
+    for n in rows.iter().filter_map(|r| profile_row_note(r)) {
+        match notes.iter_mut().find(|(x, _)| *x == n) {
+            Some((_, c)) => *c += 1,
+            None => notes.push((n, 1)),
+        }
+    }
+    for (note, n) in notes {
+        if rows.len() == 1 {
+            out += &format!(" — {note}");
+        } else {
+            out += &crate::i18n::tr_format!(" — {n} profile{}: {note}", crate::i18n::plural_s(n), n = n, note = note);
+        }
+    }
+    // settings of theirs that don't carry over
+    let mut skipped: Vec<&str> = rows.iter().flat_map(|r| r["unmapped"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
+    skipped.sort_unstable();
+    skipped.dedup();
+    if !skipped.is_empty() {
+        let names: Vec<&str> = skipped.iter().take(3).copied().collect();
+        out += &crate::i18n::tr_format!(" — not carried over: {}{}", names.join(", "), if skipped.len() > 3 { "…" } else { "" });
+    }
+    out
+}
+
+/// What the toast says about one imported profile's row (`{colorTable?, cameraModel?}`): fixed messages with the
+/// camera as a parameter, so each is one translatable message (the row's English `note` is for the control channel,
+/// never looked up). `None`: nothing to say.
+pub(crate) fn profile_row_note(r: &Value) -> Option<String> {
+    let mut said: Vec<String> = Vec::new();
+    match r["colorTable"].as_str() {
+        Some("notSupported") => said.push(crate::i18n::tr("its colour table isn't supported yet").to_string()),
+        Some("missing") => said.push(crate::i18n::tr("its colour table is missing from its file").to_string()),
+        _ => {}
+    }
+    if let Some(camera) = r["cameraModel"].as_str().filter(|c| !c.trim().is_empty()) {
+        said.push(crate::i18n::tr_format!("made for the {camera} only: offered for its photos alone", camera = camera));
+    }
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// Import the `.cube` LUTs, profile XMP files and camera profiles (and those inside zips / folders) as profiles; the
+/// answer to report back.
 fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut ImportNews) -> Value {
     match app.session.execute("profile.import", &json!({"paths": lut_paths})) {
         Ok(v) => {
-            let all = v["imported"].as_array().map_or(0, Vec::len);
-            let already = v["imported"].as_array().into_iter().flatten().filter(|i| i["existing"] == true).count();
-            let profiles = all - already;
-            if profiles > 0 {
-                news.parts.push(crate::i18n::tr_format!(
-                    "Imported {profiles} profile{} (Profile browser → their groups)",
-                    crate::i18n::plural_s(profiles),
-                    profiles = profiles
-                ));
-            }
-            if already > 0 {
-                news.parts.push(crate::i18n::tr_format!("{already} profile{} already imported", crate::i18n::plural_s(already), already = already));
-            }
+            // (said once the preset half has run: it may bring a later version of one of them)
+            news.profile_at = Some(news.parts.len());
+            merge_profile_rows(&mut news.profile_rows, v["imported"].as_array().map_or(&[], Vec::as_slice));
             news.problems.extend(failed_files(&v));
+            // a file left out (`not imported`) is not imported: said with the failures, never passed over
+            news.refused = refused_files(&v["skipped"]).collect();
+            news.problems.extend(news.refused.iter().cloned());
             v
         }
         Err(e) => {
@@ -2877,9 +2992,11 @@ fn presets_sentence(v: &Value, profile_news: bool) -> Option<String> {
     Some(msg + &not_carried_over(v))
 }
 
-/// Import the preset files; adds to what `news` reports.
+/// Import the preset files; adds to what `news` reports, and says what the import did with its profiles (both
+/// halves', one row per profile).
 fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: &mut ImportNews) -> Result<Value, String> {
     if preset_paths.is_empty() {
+        say_profiles(news);
         return Ok(json!({"imported": [], "failed": [], "skipped": 0}));
     }
     let r = app.session.execute("preset.import", &json!({"paths": preset_paths})).map_err(|e| e.to_string());
@@ -2887,6 +3004,20 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         // Lightroom local adjustment presets land in the Masking panel's Effect menu: part of the same toast
         if v["effects"].as_array().is_some_and(|e| !e.is_empty()) {
             news.parts.push(crate::panels::mask_effects::import_toast(v));
+        }
+        // profiles read from XMP among the files (a zip handed to both halves has them reported by the profile half:
+        // said once, unless a later file of this half changed one; a profile file imported again on its own is
+        // reported as already imported)
+        merge_profile_rows(&mut news.profile_rows, v["lookProfiles"].as_array().map_or(&[][..], Vec::as_slice));
+        say_profiles(news);
+        // its profile files left out, but those the profile half already said (one row each per half)
+        for refused in refused_files(&v["lookProfilesSkipped"]) {
+            match news.refused.iter().position(|r| *r == refused) {
+                Some(i) => {
+                    news.refused.swap_remove(i);
+                }
+                None => news.problems.push(refused),
+            }
         }
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
         // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
@@ -2906,6 +3037,8 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         if v["imported"].as_array().is_some_and(|i| !i.is_empty()) {
             app.ui.presets = true;
         }
+    } else {
+        say_profiles(news);
     }
     r
 }
@@ -3176,3 +3309,7 @@ fn show_right_panel(app: &mut LightcraftApp, to_detail: bool) {
     }
     remove_brush(app);
 }
+
+#[cfg(test)]
+#[path = "run_profile_news_tests.rs"]
+mod profile_news_tests;
