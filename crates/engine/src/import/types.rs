@@ -244,6 +244,10 @@ pub struct ImportReport {
     /// Per-photo diagnostics from foreign XMP develop settings that could not be fully carried over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ImportWarning>,
+    /// Imported photos whose settings convert a negative and that have no measurement of the scan, and why (Convert
+    /// Negative then uses the film preset's levels).
+    #[serde(rename = "notMeasured", skip_serializing_if = "Vec::is_empty")]
+    pub not_measured: Vec<NotMeasured>,
     /// Photos that kept their own profile because the import's preset (or default preset, or sidecar) names one made
     /// for another camera, as commands report `keptOwnProfile`.
     #[serde(rename = "keptOwnProfile", skip_serializing_if = "is_zero")]
@@ -253,6 +257,13 @@ pub struct ImportReport {
     /// catalogue is still reported.
     #[serde(skip)]
     pub kept_own_profile_photos: std::collections::BTreeSet<u64>,
+}
+
+/// A photo imported with Convert Negative on and no measurement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NotMeasured {
+    pub id: u64,
+    pub reason: String,
 }
 
 fn is_zero(n: &usize) -> bool {
