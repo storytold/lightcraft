@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::menus::MenuEntry;
-use crate::state::{RightPanel, ViewMode};
+use crate::state::{Dialog, RightPanel, ViewMode};
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -64,6 +64,8 @@ pub fn native_menu_delivers(sc: &str) -> bool {
 
 /// Native label and accelerator for a menu row. A grid row may borrow the cycle key as a
 /// hint, but must not consume a modified key and turn cycling into direct grid selection.
+/// Delete Permanently borrows Delete's key the same way: as an accelerator it would bypass
+/// what egui checks before the key deletes anything.
 /// AppKit has no separate shortcut-hint column: borrowed native-owned keys are appended to
 /// the translated label instead, leaving their dispatch with egui. Ordinary G stays in the
 /// native key-equivalent column because AppKit never hands it to the menu.
@@ -75,7 +77,8 @@ pub fn native_item_presentation<'a>(
     shortcut: Option<&'a str>,
 ) -> (String, Option<&'a str>) {
     let label = display_item_label(id, params, label);
-    let borrowed = matches!(id, "view.photoGrid" | "view.squareGrid") && shortcut != crate::shortcuts::shortcut_of(keymap, id);
+    let borrowed =
+        matches!(id, "view.photoGrid" | "view.squareGrid" | "photo.deletePermanently") && shortcut != crate::shortcuts::shortcut_of(keymap, id);
     match shortcut.filter(|sc| borrowed && native_menu_delivers(sc)) {
         Some(sc) => (format!("{label} ({})", shortcut_text(sc, true)), None),
         None => (label.to_string(), shortcut),
@@ -151,6 +154,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.exportKeywords",
             "---",
             "dialog.export",
+            "app.copyPhoto",
             "app.exportPrevious",
             "@Export with Preset",
             "---",
@@ -225,8 +229,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "@Tool Overlay",
             "@Crop Overlay",
             "---",
-            "compare.swap",
-            "compare.makeSelect",
+            "@Compare Options",
             "---",
             "view.fullScreenPreview",
             "view.lightsOut",
@@ -265,6 +268,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "---",
             "develop.auto",
             "develop.treatment",
+            "photo.convertNegative",
             "develop.reset",
             "develop.matchExposure",
             "develop.updateProcess",
@@ -315,6 +319,9 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "view.photoCounts",
             "view.filmstrip",
             "view.histogram",
+            "view.pixelValues",
+            "view.vectorscope",
+            "view.waveform",
             "view.navigator",
             "---",
             "view.secondWindow",
@@ -326,6 +333,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
         &[
             "app.discord",
             "app.feedback",
+            "app.reportBug",
             "---",
             "app.website",
             "app.github",
@@ -366,7 +374,7 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "beforeAfter.resetBefore",
         ],
     ),
-    ("View", "Mask Overlay", &["view.maskOverlay", "view.maskOverlayAll", "view.maskPins", "---", "*"]),
+    ("View", "Mask Overlay", &["view.maskEffects", "---", "view.maskOverlay", "view.maskOverlayAll", "view.maskPins", "---", "*"]),
     (
         "Photo",
         "Metadata",
@@ -382,7 +390,10 @@ const SUBMENUS: &[(&str, &str, &[&str])] = &[
             "---",
             "dialog.captureTime",
             "photo.tagFromTracklog",
+            "map.copyCoordinates",
+            "map.pasteCoordinates",
             "metadata.reverseGeocode",
+            "metadata.fillLocations",
             "metadata.downloadPlaceNames",
             "---",
             "faces.detect",
@@ -439,6 +450,8 @@ fn host_supports(app: &LightcraftApp, id: &str) -> bool {
     match id {
         // Nightly is updated by the ArtCraft Launcher: the Help item would query the stable feed.
         "app.checkForUpdates" => !crate::channel::is_nightly(),
+        "app.newLibrary" | "app.openLibrary" => app.services.picker.is_some() || app.services.pick_folder.is_some(),
+        "file.importLightroom" => app.services.picker.is_some() || app.services.pick_lightroom_catalog.is_some(),
         "file.backupLibrary" => app.services.backup_library.is_some(),
         "file.restoreLibrary" => app.services.restore_library.is_some(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
@@ -525,6 +538,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.squareGrid" => Some(u.view == ViewMode::SquareGrid),
         "view.detail" => Some(u.view == ViewMode::Detail),
         "view.compare" => Some(u.view == ViewMode::Compare),
+        "compare.topBottom" => Some(u.compare_top_bottom),
         "view.survey" => Some(u.view == ViewMode::Survey),
         "view.people" => Some(u.view == ViewMode::People),
         "view.map" | "panel.map" => Some(u.view == ViewMode::Map),
@@ -544,10 +558,14 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.filmstrip" => Some(u.filmstrip),
         "view.frameRate" => Some(u.frame_rate),
         "view.histogram" => Some(u.histogram),
+        "view.pixelValues" => Some(u.pixel_values),
+        c if crate::panels::scopes::command_checked(u, c).is_some() => crate::panels::scopes::command_checked(u, c),
         "view.clipping" => Some(u.show_clipping),
+        "view.compositionGrid" => Some(u.composition_grid),
         "view.visualizeHdr" => Some(u.hdr_visualize),
         "view.softProof" => Some(u.soft_proof),
         "view.maskOverlay" => Some(u.mask_overlay),
+        "view.maskEffects" => Some(!app.mask_effects_hidden()),
         "view.maskOverlayAll" => Some(u.mask_overlay_all),
         "view.maskPins" => Some(u.mask_pins),
         "view.showOriginal" => Some(u.before_after == crate::state::BeforeAfter::Original),
@@ -555,6 +573,7 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "view.beforeAfterSplit" => Some(u.before_after == crate::state::BeforeAfter::Split),
         "view.autoAdvance" => Some(u.auto_advance),
         "view.filterBar" => Some(u.filter_bar),
+        "view.timeline" => Some(u.filter_bar && u.timeline.is_some()),
         "library.toggleFilters" => Some(!app.session.filters_off()),
         "view.soloSections" => Some(u.single_panel),
         "view.navigator" => Some(u.navigator),
@@ -562,13 +581,15 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         "library.holdView" => Some(app.session.hold_view),
         "view.fullScreenPreview" => Some(u.fullscreen),
         "view.lightsOut" => Some(u.lights_out != crate::state::LightsOut::On),
-        "view.enterFullScreen" => Some(app.window_is_fullscreen),
+        // macOS says it in the label instead (`live_label`), as AppKit's own row does
+        "view.enterFullScreen" => (!cfg!(target_os = "macos")).then_some(app.window_is_fullscreen),
         "panel.edit" => panel(RightPanel::Edit),
         "panel.profiles" => panel(RightPanel::Profiles),
         "panel.crop" => panel(RightPanel::Crop),
         "panel.remove" => panel(RightPanel::Remove),
         "panel.masking" => panel(RightPanel::Masking),
         "panel.redeye" => panel(RightPanel::RedEye),
+        "panel.negative" => panel(RightPanel::Negative),
         "panel.versions" => panel(RightPanel::Versions),
         "panel.activity" => panel(RightPanel::Activity),
         "panel.info" => panel(RightPanel::Info),
@@ -579,6 +600,11 @@ pub fn checked(app: &LightcraftApp, id: &str) -> Option<bool> {
         _ => None,
     }
 }
+
+/// The macOS window full-screen row's label while the window is full screen: a message key that
+/// [`live_label`] returns untranslated, like the row's own label, and [`display_item_label`]
+/// translates. No `tr("…")` literal names it, so the translation-gaps report lists it from here.
+pub(crate) const EXIT_FULL_SCREEN: &str = "Exit Full Screen";
 
 /// Labels that follow the state ("Undo Exposure", "Delete 3 Photos").
 fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
@@ -594,6 +620,7 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
         "photo.virtualCopy" if n > 1 => crate::i18n::tr_format!("Create {n} Virtual Copies", n = n),
         "dialog.rename" if n > 1 => crate::i18n::tr_format!("Rename {n} Photos…", n = n),
         "app.showInFinder" => crate::i18n::tr(crate::menus::reveal_label()).to_string(),
+        "view.enterFullScreen" if cfg!(target_os = "macos") && app.window_is_fullscreen => EXIT_FULL_SCREEN.into(),
         _ => label.to_string(),
     }
 }
@@ -695,9 +722,10 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                         Some(custom) => format!("{custom} ({})", crate::i18n::tr(&name)),
                         None => name.clone(),
                     };
+                    // (`toggle`: the menu's own, taken off in `run_item`)
                     item(
                         "photo.label",
-                        json!({"label": name.to_lowercase()}),
+                        json!({"label": name.to_lowercase(), "toggle": true}),
                         label,
                         sc,
                         has,
@@ -851,6 +879,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 ("Modified Date", EditDate, "editDate"),
                 ("File Name", FileName, "fileName"),
                 ("Rating", Rating, "rating"),
+                ("Flag", Flag, "flag"),
                 ("File Size", FileSize, "fileSize"),
                 ("Random", Random, "random"),
             ]
@@ -987,7 +1016,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 v.push(item("app.export", json!({"preset": p.name, "background": true}), p.name, None, sel, None));
             }
             v.push(MenuNode::Separator);
-            v.push(item("dialog.export", Value::Null, "Custom…", None, sel, None));
+            v.push(item("dialog.export", Value::Null, "Export Custom…", None, sel, None));
             v
         }
         "Add to Album" => {
@@ -1016,12 +1045,16 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
 fn node(app: &LightcraftApp, e: &MenuEntry) -> MenuNode {
     // Shift+P picks and advances in Library; don't advertise it on Presets in those views.
     let shortcut = if e.id == "panel.presets" && crate::shortcuts::library_grid(app) { None } else { e.shortcut.as_deref() };
-    // in an album the Delete key removes from the album (issue #1805): the menu says so
+    // in an album the Delete key removes from the album (issue #1805), and in Recently Deleted it deletes
+    // permanently (issue #4425): the menus say so
     let delete_key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "photo.delete");
     let shortcut = match e.id.as_str() {
         "view.photoGrid" | "view.squareGrid" => shortcut.or_else(|| crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.gridToggle")),
         "album.removePhotos" => delete_key,
+        "photo.deletePermanently" if crate::shortcuts::delete_key_deletes_permanently(app) => shortcut.or(delete_key),
         "photo.delete" if matches!(app.session.source, lightcraft_engine::LibrarySource::Album(_)) => None,
+        // a key the Map view uses for its own command (Cmd+1: a map style) isn't this item's there
+        _ if shortcut.is_some_and(|sc| crate::shortcuts::map_view_takes(app, &e.id, sc)) => None,
         _ => shortcut,
     };
     item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
@@ -1169,6 +1202,28 @@ pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Valu
     if id == "photo.delete" && crate::menus::confirm_delete(app) {
         return Ok(Value::Null);
     }
+    // Open Recent Library: the window says which library is opening before it does (#2718)
+    if let Some(r) = crate::library_open::later(app, id, &params) {
+        return r;
+    }
+    // Empty Recently Deleted always asks: the photos leave the library and their files stay on disk
+    if id == "library.emptyRecentlyDeleted" {
+        let (ids, paths) = lightcraft_engine::cmd::library::recently_deleted_files(&app.session.catalog);
+        if !ids.is_empty() {
+            let ids = ids.into_iter().map(|p| p.0).collect();
+            let library = app.session.library_generation();
+            app.ui.dialog = Some(Dialog::EmptyRecentlyDeleted { ids, files: paths.len(), paths: paths.into(), copy_result: None, library });
+            return Ok(Value::Null);
+        }
+    }
+    // a Set Color Label item takes the label off the active photo's colour, as its key does (#3081)
+    if id == "photo.label"
+        && let Some(o) = params.as_object_mut()
+        && o.remove("toggle").and_then(|t| t.as_bool()) == Some(true)
+        && let Some(l) = o.get("label").and_then(Value::as_str).map(str::to_owned)
+    {
+        o.insert("label".into(), Value::String(crate::shortcuts::toggled_label(app, &l)));
+    }
     let was = app.session.active();
     let r = app.run(id, params);
     if culling_cmd && r.is_ok() && app.ui.auto_advance {
@@ -1187,7 +1242,8 @@ pub enum NativeCommand {
     Run,
     /// Quit stays available: the host still runs the existing tasks/unsaved-changes confirmation.
     Quit,
-    /// A quit/settings notice or the blocking library window owns input: drop the command.
+    /// A quit/settings notice, the blocking library window or a library waiting to open owns
+    /// input: drop the command.
     Blocked,
 }
 
@@ -1202,10 +1258,17 @@ pub fn native_command_policy(app: &LightcraftApp, id: &str) -> NativeCommand {
     if id == "app.quit" {
         return NativeCommand::Quit;
     }
-    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) {
+    if crate::panels::notices::blocks_input(app) || crate::panels::library_problem::blocks_dialog_input(app) || crate::library_open::blocks_input(app)
+    {
         return NativeCommand::Blocked;
     }
     NativeCommand::Run
+}
+
+/// Menu commands that can refuse after the click (no folder to export to, unsaved changes before a
+/// restore, a photo that can't be copied): their refusal is shown instead of doing nothing.
+fn says_why_it_refused(id: &str) -> bool {
+    matches!(id, "app.export" | "app.exportPrevious" | "app.copyPhoto" | "file.backupLibrary" | "file.restoreLibrary")
 }
 
 /// Run one command resolved from a native menu event under [`native_command_policy`].
@@ -1217,7 +1280,11 @@ pub fn run_native_command(app: &mut LightcraftApp, id: &str, params: Value) -> N
     let policy = native_command_policy(app, id);
     match policy {
         NativeCommand::Run => {
-            let _ = run_item(app, id, params);
+            if let Err(e) = run_item(app, id, params)
+                && says_why_it_refused(id)
+            {
+                app.toast_error_now(e);
+            }
         }
         NativeCommand::Blocked => log::debug!("native menu: {id} is blocked while another window owns input"),
         NativeCommand::Quit => {}
@@ -1355,7 +1422,7 @@ pub fn show_in_window(app: &mut LightcraftApp, ui: &mut egui::Ui, max_width: f32
         // an export that can't start (e.g. no folder), or a backup / restore the host refuses
         // (changes still unsaved, nothing stored in this browser), says why instead of doing nothing
         if let Err(e) = r
-            && matches!(id.as_str(), "app.export" | "app.exportPrevious" | "file.backupLibrary" | "file.restoreLibrary")
+            && says_why_it_refused(&id)
         {
             app.toast(ui.ctx(), e);
         }

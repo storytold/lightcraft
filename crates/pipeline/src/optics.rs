@@ -359,18 +359,12 @@ fn embedded_stage_real<T: Real>(st: &EmbeddedWarpStage, x: T, y: T, ch: usize, w
     (sx * m + cx, sy * m + cy)
 }
 
-/// DNG `FixVignetteRadial` gain at source position `p` (px).
+/// Embedded or database shading gain at source position `p` (px).
 pub fn embedded_vignette_gain(v: &EmbeddedVignette, p: Point, w: f64, h: f64) -> f64 {
     let (cx, cy) = (v.center.x * w, v.center.y * h);
     let m = (v.radius * w.max(h)).max(1e-9);
     let r2 = ((p.x - cx).powi(2) + (p.y - cy).powi(2)) / (m * m);
-    let mut g = 1.0;
-    let mut rp = r2;
-    for k in v.k {
-        g += k * rp;
-        rp *= r2;
-    }
-    g
+    v.gain_at_radius_squared(r2)
 }
 
 /// Re-express embedded lens data (relative to a `w × h` image) for the image after orientation `o`.
@@ -394,7 +388,7 @@ pub fn reorient_lens(lens: &EmbeddedLens, o: Orientation, w: f64, h: f64) -> Emb
         });
         EmbeddedWarp { planes, center: map_pt(wp.center), radius: wp.radius * long_ratio }
     });
-    let vignette = lens.vignette.map(|v| EmbeddedVignette { k: v.k, center: map_pt(v.center), radius: v.radius * long_ratio });
+    let vignette = lens.vignette.map(|v| EmbeddedVignette { center: map_pt(v.center), radius: v.radius * long_ratio, ..v });
     let stages = lens.stages.map(|st| {
         st.map(|st| {
             let c = Point::new(st.center.x * w, st.center.y * h);
@@ -654,8 +648,8 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
     // never wider than the picture
     let radius = radius.clamp(1, w.max(h).max(1));
     // perceptual lightness and its local range (dilated contrast)
-    let lab: Vec<[f32; 3]> = img.data.iter().map(|p| oklab_from_2020([p[0].max(0.0), p[1].max(0.0), p[2].max(0.0)])).collect();
-    let l = Plane { width: w, height: h, data: lab.iter().map(|p| p[0]).collect() };
+    let lab = img.map(|p| oklab_from_2020(p.map(|channel| channel.max(0.0))));
+    let l = lab.map(|p| p[0]);
     let (lo, hi) = (min_filter(&l, radius, false), min_filter(&l, radius, true));
     for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -664,7 +658,7 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
             if edge <= 0.0 {
                 continue;
             }
-            let [ll, a, b] = lab[i];
+            let [ll, a, b] = lab.data[i];
             let c = a.hypot(b);
             let chroma_w = smoothstep(0.015, 0.05, c);
             if chroma_w <= 0.0 {
@@ -689,20 +683,12 @@ fn min_filter(p: &Plane, r: usize, max: bool) -> Plane {
     let mut tmp = Plane::new(w, h);
     for_rows(&mut tmp.data, w, |y, row| extreme_1d(&p.data[y * w..(y + 1) * w], r, max, row));
     // the vertical pass runs along the rows of the transposed plane
-    let mut t = vec![0f32; w * h];
-    for (i, v) in tmp.data.iter().enumerate() {
-        t[(i % w) * h + i / w] = *v;
-    }
-    // each buffer goes once the next is built, so no more than three planes are alive at once
+    let t = tmp.transpose();
     drop(tmp);
-    let mut tt = vec![0f32; w * h];
-    for_rows(&mut tt, h, |x, col| extreme_1d(&t[x * h..(x + 1) * h], r, max, col));
+    let mut tt = Plane::new(h, w);
+    for_rows(&mut tt.data, h, |x, col| extreme_1d(t.row(x), r, max, col));
     drop(t);
-    let mut out = Plane::new(w, h);
-    for (i, v) in tt.iter().enumerate() {
-        out.data[(i % h) * w + i / h] = *v;
-    }
-    out
+    tt.transpose()
 }
 
 /// `out[x]` = the min (or max) of `src[x - r ..= x + r]` clipped to the slice, by the van Herk /

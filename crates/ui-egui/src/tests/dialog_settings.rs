@@ -379,7 +379,16 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
         h.step();
     }
     h.settle(T);
-    let scrolled = rect(&h, "check:settings.perCamera").top();
+    // (the wheel's smooth scroll may still be a point short of where it stops: measured once it is at rest)
+    let mut scrolled = rect(&h, "check:settings.perCamera").top();
+    for _ in 0..30 {
+        h.step();
+        let now = rect(&h, "check:settings.perCamera").top();
+        if now == scrolled {
+            break;
+        }
+        scrolled = now;
+    }
     assert!(scrolled < top - 50.0);
     // When another tab is opened, it starts at its top
     show(&mut h, "interface");
@@ -387,7 +396,8 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
     assert!(same(fresh, mode), "Interface is at its top, as when first opened: {fresh:?} -> {mode:?}");
     // And Import is where it was left
     show(&mut h, "import");
-    assert!((rect(&h, "check:settings.perCamera").top() - scrolled).abs() < 0.5, "Import is where it was left");
+    let back = rect(&h, "check:settings.perCamera").top();
+    assert!((back - scrolled).abs() < 0.5, "Import is where it was left: {top} scrolled to {scrolled}, back at {back}");
     // And it is still there when Settings is closed and opened again (documented in What's New)
     assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
     h.settle(T);

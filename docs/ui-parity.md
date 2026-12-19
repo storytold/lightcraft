@@ -79,7 +79,7 @@ auto-repeat used to flip the zoom back and forth (`crates/ui-egui/src/space_hand
 
 **Add Keywords key (KEYC-METADATA):** `⌘K` (`Ctrl+K` on Windows and Linux) is Add Keywords (`panel.addKeywords`): it shows the Keywords panel, opens its Keywording section when that is folded shut, and puts the cursor in the Add keyword box; pressed again it leaves the panel open. With no photo selected the panel says "Select photos to give them keywords." and the key does not move the cursor. The shortcut list names the key only; what the key opens is LightCraft's choice. Covered by `crates/ui-egui/src/tests/keywording.rs`.
 
-**Library navigation keys (KEYC-COMPARE):** in Photo Grid and Square Grid, `Home` / `End` make the first / last photo of the view the active, selected one, and `Shift+Left` / `Shift+Right` add the previous / next photo of the view to the selection (the added photo becomes active; the keys never remove a photo from the selection, and do nothing at either end of the view). They wait in the other views, in the full-screen preview, while a text field or a dialog has the keyboard, and when you gave the key to a command; they are listed under Fixed keys in Help → Keyboard Shortcuts. `Cmd+O` (`Ctrl+O` on Windows and Linux) runs File → Open Library… ; View → Visualize HDR has no default key (`Shift+H` cycles the Tool Overlay, issue #224; `Cmd+Shift+H` stays the Histogram). Covered by `crates/ui-egui/src/tests/keymap.rs`; the macOS native menu path for `Cmd+O` is not exercised by the headless tests.
+**Library navigation keys (KEYC-COMPARE):** in Photo Grid and Square Grid, `Page Up` / `Page Down` scroll one page while keeping the selection, `Home` / `End` make the first / last photo of the view the active, selected one, and `Shift+Left` / `Shift+Right` add the previous / next photo of the view to the selection (the added photo becomes active; the keys never remove a photo from the selection, and do nothing at either end of the view). They wait in the other views, in the full-screen preview, while a text field or a dialog has the keyboard, and when you gave the key to a command; they are listed under Fixed keys in Help → Keyboard Shortcuts. `Cmd+O` (`Ctrl+O` on Windows and Linux) runs File → Open Library… ; View → Visualize HDR has no default key (`Shift+H` cycles the Tool Overlay, issue #224; `Cmd+Shift+H` stays the Histogram). Covered by `crates/ui-egui/src/tests/keymap.rs`; the macOS native menu path for `Cmd+O` is not exercised by the headless tests.
 
 **Keyword painter key (KEYC-METADATA):** `⌘⌥K` (`Ctrl+Alt+K` on Windows and Linux) is Photo → Enable Painting (`tool.enablePainting`): it paints the keyword in the Keywords panel's painter box, a second press stops painting, and with the box empty it opens the Keywords panel (the shortcut list does not say what a second press or an empty box does; stopping and opening the panel are LightCraft's choice). Covered by `crates/ui-egui/src/tests/keywording.rs`.
 
@@ -144,6 +144,15 @@ and Space, and the app's other shortcuts still work.
   with the arrows, and turns into a spot of the brush's size when you press Return.
 - Masking: the four edges and the rotation handle of a radial gradient, the start and end of a
   linear one, and each mask pin (moving one selects its mask).
+- Point pickers (`crates/ui-egui/src/panels/detail/point_pick.rs`, tests in
+  `tests/point_pick_keys.rs`): while the White Balance selector, the Channel Mixer's Neutral pick, Point Color's
+  sampler or Convert Negative's Film Base or Gray Point selector is armed, one cursor ("White Balance selector point", "x 50%, y 50%")
+  starts at the center of the photo; Tab reaches it, the arrows move it, and Return picks there
+  through the code a click uses. Esc puts the picker away as before. After a pick or Esc, the focus
+  goes back to the button that armed the picker (once Return or Space is released). A pick that fails
+  shows its error as a toast. The cursor is on the After view in a Before / After layout. The
+  Film Base and Gray Point selectors act only with the Convert Negative panel open. The Color
+  Range eyedropper in Masking is still pointer-only.
 
 Focus order: the audit now also counts any widget that takes the focus or a click, whatever its
 role. That found about 50 hand-drawn icons, tiles and rows with no name: top-bar icons, flags and

@@ -37,8 +37,9 @@ pub(super) struct Transfer {
 pub(super) enum How {
     /// A verified copy, under `name` (default: the file's own).
     Copy { name: Option<String> },
-    /// Move: placed (linked or copied) without touching the source.
-    Place { name: String },
+    /// Move: placed (linked or copied) without touching the source; with the shared stem sidecar
+    /// when the file owns it ([`crate::import_move::place`]).
+    Place { name: String, owns_stem: bool },
 }
 
 /// The names a file called `name` could end up with, as one key: the transfers number a taken name
@@ -145,7 +146,7 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     let mut placed = None;
     let mut converted = false;
     let mut stored = match how {
-        How::Place { name } => match crate::import_move::place(Path::new(&path), &dir, &name) {
+        How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
             Ok(pl) => {
                 let dst = pl.dst.to_string_lossy().to_string();
                 placed = Some(pl);
@@ -168,6 +169,10 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
                 stored = dng;
                 converted = true;
                 info.format = "DNG".into();
+                // the photo records the DNG's length, not the raw's: a folder scan compares the file on disk with it
+                if let Ok(m) = std::fs::metadata(&stored) {
+                    info.file_size = m.len();
+                }
             }
             Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
         }
@@ -225,16 +230,24 @@ fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool 
 /// What a new record takes from its file, as a file import gives it: the file's metadata and
 /// capture time, the import defaults, then its XMP sidecar. Returns the sidecar when it said
 /// anything (labels read through the library's label names).
-pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str) -> Option<crate::sidecar::SidecarData> {
-    let FileFacts { meta, captured, orientation, sidecar } = file;
+///
+/// `kept` says whether the photo kept its own profile because the profile the default preset or the sidecar carried
+/// is made for another camera ([`crate::presets::kept_own_profile`], through the steps by
+/// [`crate::presets::still_kept`]), for the import's `keptOwnProfile`.
+pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str, kept: &mut bool) -> Option<crate::sidecar::SidecarData> {
+    let FileFacts { meta, captured, orientation, stated_orientation, sidecar, .. } = file;
     p.meta = meta;
     p.captured = captured;
-    apply_import_defaults(s, p);
+    *kept = apply_import_defaults(s, p);
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
-    let sc = crate::sidecar::SidecarData { orientation: orientation.or(sc.orientation), ..sc };
-    crate::sidecar::merge_into(p, &sc, now);
+    // (regions read as drawn on the photo as stored turn only by an orientation the photo is shown by)
+    let orientation = if sc.stored_regions { stated_orientation } else { orientation.or(sc.orientation) };
+    let sc = crate::sidecar::SidecarData { orientation, ..sc };
+    let before = p.develop.profile.clone();
+    let merged = crate::sidecar::merge_into(p, &sc, &s.lut_profiles, now);
+    *kept = crate::presets::still_kept(*kept, &before, &p.develop.profile, merged.kept_own_profile);
     Some(sc)
 }
 
@@ -281,12 +294,16 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     }
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
+    let mut restored = std::collections::HashSet::new();
+    let mut existing_by_hash = None;
+    let mut held_paths = None;
     for it in prepared.items {
         match it {
             PreparedItem::Promote(id, fresh) => {
                 // the file was replaced since it was browsed: the record takes what it is now before it joins the library
                 if let Some(info) = &fresh {
-                    crate::cmd::convert::reload_ops(&s.catalog, id, info, &mut ops, &mut Vec::new());
+                    let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
+                    crate::cmd::convert::reload_ops(&s.catalog, id, info, &mut ops, &mut Vec::new(), targets, |target| target == id);
                 }
                 if s.catalog.photo(id).is_some_and(|p| p.local) {
                     ops.push(Op::SetLocal { id, local: false });
@@ -305,23 +322,41 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Duplicate { path, existing, reason, hash, file } => {
                 let existing = existing.or_else(|| {
                     let h = hash?;
-                    new_hash
-                        .get(&h)
-                        .copied()
-                        .or_else(|| s.catalog.photos().find(|p| !p.local && p.content_hash.as_deref() == Some(h.as_str())).map(|p| p.id))
+                    new_hash.get(&h).copied().or_else(|| {
+                        let index = existing_by_hash.get_or_insert_with(|| {
+                            let mut index = HashMap::new();
+                            for photo in s.catalog.photos().filter(|p| !p.local) {
+                                if let Some(hash) = &photo.content_hash {
+                                    index.entry(hash.clone()).or_insert(photo.id);
+                                }
+                            }
+                            index
+                        });
+                        index.get(&h).copied()
+                    })
                 });
                 let trashed = existing.filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
                 match trashed {
                     // (browsing a folder in Local only looks: it never restores)
                     Some(id) if opts.on_deleted == OnDeleted::Restore && !opts.local => {
-                        if !report.restored.contains(&id.0) {
+                        if restored.insert(id) {
                             ops.push(Op::SetDeleted { id, deleted: false });
                             // matched by content from another path, and the file the record
                             // points at is gone (moved, renamed): the photo follows the file
                             // (not onto a path another record holds, a file only browsed in Local)
                             if reason == "content"
                                 && trashed_file_is_gone(&s.catalog, id)
-                                && !s.catalog.photos().any(|p| matches!(&p.source, Source::File { path: held } if *held == path))
+                                && !held_paths
+                                    .get_or_insert_with(|| {
+                                        s.catalog
+                                            .photos()
+                                            .filter_map(|p| match &p.source {
+                                                Source::File { path } => Some(path.clone()),
+                                                _ => None,
+                                            })
+                                            .collect::<std::collections::HashSet<_>>()
+                                    })
+                                    .contains(&path)
                             {
                                 ops.push(crate::cmd::missing::relink_op(id, &path));
                             }
@@ -356,10 +391,24 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.as_shot_wb = info.as_shot_wb;
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
+                p.proraw_local_tone = info.proraw_local_tone;
                 p.set_preview_only(info.preview_only.clone());
-                if let Some(sc) =
-                    start_from_file(s, &mut p, FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar }, &now)
-                {
+                // (the photo kept its own profile: a preset's or its sidecar's is made for another camera)
+                let mut kept_own_profile = false;
+                if let Some(sc) = start_from_file(
+                    s,
+                    &mut p,
+                    FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        stated_orientation: info.stated_orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    },
+                    &now,
+                    &mut kept_own_profile,
+                ) {
                     report.sidecars += 1;
                     report.warnings.extend(sc.warnings.into_iter().map(|mut warning| {
                         warning.path = path.clone();
@@ -376,11 +425,15 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     }
                 }
                 if let Some(preset) = &opts.preset {
-                    let d = std::sync::Arc::new(crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p)));
+                    let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
+                    let (d, preset_kept) =
+                        crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p), &fits);
+                    kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, preset_kept);
+                    let d = std::sync::Arc::new(d);
                     let label = format!("Preset: {}", preset.name);
                     p.develop = d.clone();
                     p.edited = Some(now.clone());
-                    p.history.push(lightcraft_catalog::HistoryStep { label, settings: d });
+                    p.history.push(lightcraft_catalog::HistoryStep { label, settings: d, start: false });
                 }
                 // the batch-edit recipe goes on top of everything above (sidecar, camera default,
                 // preset): only the controls it names change, through the same specs the sliders use
@@ -390,12 +443,17 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                         // (`ImportJob::new` refused any id `set` would not write, and `set` clamps to the range)
                         lightcraft_develop::controls::set(&mut d, id, *v);
                     }
+                    kept_own_profile = crate::presets::still_kept(kept_own_profile, &p.develop.profile, &d.profile, false);
                     let d = std::sync::Arc::new(d);
                     p.develop = d.clone();
                     p.edited = Some(now.clone());
-                    p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d });
+                    p.history.push(lightcraft_catalog::HistoryStep { label: "Import adjustments".into(), settings: d, start: false });
                 }
                 report.imported.push(id.0);
+                report.kept_own_profile += usize::from(kept_own_profile);
+                if kept_own_profile {
+                    report.kept_own_profile_photos.insert(id.0);
+                }
                 s.pin_import_denoisers(&mut p, &mut default_denoiser);
                 p.local = opts.local;
                 if opts.local {
@@ -497,7 +555,7 @@ fn finish_moves(s: &mut Session, placed: Vec<(crate::import_move::Placed, Option
             }
         }
     }
-    if s.pending_log.len() < before && s.interaction.is_none() && !auto.is_empty() {
+    if s.pending_log.len() < before && !auto.is_empty() {
         s.auto_write_sidecars(&auto);
     }
 }

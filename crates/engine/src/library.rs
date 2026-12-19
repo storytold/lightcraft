@@ -4,11 +4,17 @@
 //! ```text
 //! LightCraft Library/
 //!   catalog.snap   catalog.log      (lightcraft-catalog journal)
-//!   presets.json   view.json        (user presets + favourites; last source/sort/selection)
+//!   presets.json   view.json        (user presets + favourites, made and starred preset groups;
+//!                                    last source/sort/selection)
 //!   prefs.json     (library preferences: XMP sidecars, import defaults, cache size, last export)
 //!   thumbs/        (rendered thumbnail cache, safe to delete)
 //!   Originals/     (photos imported with "copy into library")
+//!   Smart Previews/  Profiles/  Interop/  denoise/   (see [`DATA_FOLDERS`])
 //! ```
+//!
+//! People may keep their own photo folders in the library's folder too (a library made inside a
+//! folder of photos): imports, Synchronize Folder and Local walk those like any other folder, and
+//! stay out of the library's own [`DATA_FOLDERS`] ([`crate::walk::files_in`]).
 //!
 //! The files live in [`Store`]s: a directory ([`FsStore`]) natively, or any other implementation
 //! via [`Session::open_library_in`] (the browser build keeps them in OPFS or IndexedDB).
@@ -27,27 +33,45 @@
 
 use std::path::{Path, PathBuf};
 
-use lightcraft_catalog::{FsStore, Journal, LibraryLock, LoadReport, OpenedFolder, Store};
+use lightcraft_catalog::{Catalog, FsStore, Journal, LibraryLock, LoadReport, Op, OpenedFolder, Store};
 use lightcraft_develop::Preset;
 use serde::{Deserialize, Serialize};
 
-use crate::{EngineError, LibrarySource, Result, Selection, Session};
+use crate::{EngineError, Interaction, LibrarySource, Result, Selection, Session};
 
 /// Library directory name inside the user's Pictures folder.
 pub const DEFAULT_NAME: &str = "LightCraft Library";
 
+/// Whether `name` is one of a library folder's own files (`catalog.snap`, `catalog.log`, `catalog.lock`,
+/// `presets.json`, `view.json`, `prefs.json`), in any letter case.
+pub fn is_own_file(name: &str) -> bool {
+    [
+        lightcraft_catalog::journal::SNAPSHOT,
+        lightcraft_catalog::journal::LOG,
+        lightcraft_catalog::lock::LOCK,
+        "presets.json",
+        "view.json",
+        "prefs.json",
+    ]
+    .iter()
+    .any(|own| name.eq_ignore_ascii_case(own))
+}
+
+/// The folders LightCraft keeps its own files in, directly inside a library's folder: the
+/// thumbnail cache, photos copied into the library, smart previews, camera and LUT profiles,
+/// Lightroom catalog archives and denoised results. A folder walk (import, Synchronize Folder,
+/// Local) never enters them; the rest of the library's folder is walked like any other.
+pub const DATA_FOLDERS: &[&str] = &["thumbs", "Originals", "Smart Previews", "Profiles", "Interop", crate::denoise::DIR];
+
 /// The library folder `path` names. A library is a folder; naming one of its own files
-/// (`catalog.snap`, `catalog.log`, `catalog.lock`) means the folder that holds it. Any other
+/// ([`is_own_file`]) means the folder that holds it. Any other
 /// existing file is an error that says so, instead of the OS's "File exists" from creating the
 /// folder.
 pub fn resolve_dir(path: &Path) -> Result<PathBuf> {
     if !path.is_file() {
         return Ok(path.to_path_buf());
     }
-    let own = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| [lightcraft_catalog::journal::SNAPSHOT, lightcraft_catalog::journal::LOG, lightcraft_catalog::lock::LOCK].contains(&n));
+    let own = path.file_name().and_then(|n| n.to_str()).is_some_and(is_own_file);
     if !own {
         return Err(EngineError::Other(format!("{} is a file; a library is a folder", path.display())));
     }
@@ -57,9 +81,30 @@ pub fn resolve_dir(path: &Path) -> Result<PathBuf> {
     })
 }
 
+/// Whether `path` names one of a library's settings files (`presets.json`, `view.json`,
+/// `prefs.json`), in any letter case. Such a path only names a library when the folder that
+/// holds it already is one.
+fn is_settings_file(path: &Path) -> bool {
+    path.is_file()
+        && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name == "presets.json" || name == "view.json" || name == "prefs.json"
+        })
+}
+
 /// Whether `dir` already holds a library (its catalog files).
 pub fn is_library(dir: &Path) -> bool {
     dir.join(lightcraft_catalog::journal::SNAPSHOT).is_file() || dir.join(lightcraft_catalog::journal::LOG).is_file()
+}
+
+/// Whether `path` names one of a library's catalog files (`catalog.snap`, `catalog.log`, `catalog.lock`),
+/// in any letter case. Such a path only names a library when the folder that holds it already is one.
+fn is_catalog_file(path: &Path) -> bool {
+    path.is_file()
+        && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name == lightcraft_catalog::journal::SNAPSHOT || name == lightcraft_catalog::journal::LOG || name == lightcraft_catalog::lock::LOCK
+        })
 }
 
 /// [`is_library`] that tells "no library there" from "can't tell": `Ok(false)` only when the
@@ -156,14 +201,19 @@ pub struct Library {
     log_held: Option<(usize, String)>,
     /// When the frame loop may retry a failed append ([`Session::persist_if_dirty`] backs off).
     retry_at: Option<web_time::Instant>,
+    /// When a failed format-upgrade snapshot may be tried again: until then [`Session::persist`] keeps the ops
+    /// queued instead of cloning and writing the whole catalog on every command.
+    snapshot_retry_at: Option<web_time::Instant>,
     /// What forgetting untouched Local records did when the library opened.
     pub forgot_local: Option<lightcraft_catalog::ForgetPlan>,
     /// What presets.json holds (see [`PresetsSaved`]).
     presets_saved: PresetsSaved,
     view_written: Vec<u8>,
     /// Settings files that were unreadable or damaged when the library opened (`library.info` →
-    /// `settingsWarnings`; shown by the UI once, see [`Session::take_library_warnings`]).
-    pub settings_warnings: Vec<String>,
+    /// `settingsWarnings`), what opening or a snapshot upgraded, a lock that couldn't be taken, and
+    /// a saved map source that can't be used; shown by the UI once, see
+    /// [`Session::take_library_notices`].
+    pub settings_warnings: Vec<LibraryWarning>,
     warnings_reported: usize,
     /// Settings files that couldn't be read or set aside: never overwritten this session.
     blocked: Vec<&'static str>,
@@ -202,6 +252,13 @@ fn disk_gate(folder: Option<&OpenedFolder>) -> Option<lightcraft_preview::WriteG
 struct PresetsFile {
     user: Vec<Preset>,
     favorites: Vec<String>,
+    /// Groups the user made by name, which stay while empty. Left out when there are none, so a
+    /// library that uses none keeps the file it had.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    groups: Vec<String>,
+    /// Groups starred by name, listed first. Left out when there are none, as `groups` is.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    favorite_groups: Vec<String>,
     /// Favourite profiles, and the recently applied ones (newest first).
     profile_favorites: Vec<String>,
     profile_recent: Vec<String>,
@@ -290,6 +347,16 @@ fn lenient_prep<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<O
     Ok(serde_json::from_value(value).ok())
 }
 
+/// [`PrefsFile`]'s `preparedPreviews`, read leniently: a value that isn't a list of markers (one a
+/// different build wrote, a hand edit) is an empty list, and the rest of the file is kept.
+fn lenient_prepared<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<crate::prep::Prepared>, D::Error> {
+    use serde::Deserialize;
+    let value = serde_json::Value::deserialize(d)?;
+    let mut list: Vec<crate::prep::Prepared> = serde_json::from_value(value).unwrap_or_default();
+    list.truncate(crate::prep::MAX_PREPARED);
+    Ok(list)
+}
+
 /// [`PrefsFile`]'s `mapSource`, or `None` (OpenStreetMap) when it isn't a tile source, with a log line.
 fn lenient_tile_source<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::map::TileSource>, D::Error> {
     use serde::Deserialize;
@@ -347,6 +414,10 @@ struct PrefsFile {
     /// the file is kept.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lenient_prep")]
     prep: Option<crate::prep::PrepSettings>,
+    /// The views the background preparation finished on, and the size of their previews (see
+    /// `PrepState::prepared`). Read leniently, like `prep`.
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "lenient_prepared")]
+    prepared_previews: Vec<crate::prep::Prepared>,
     /// Folder for smart previews (default: `Smart Previews` in the library).
     smart_previews_dir: Option<String>,
     /// Days after which untouched Local records of unbrowsed folders are forgotten (missing =
@@ -377,6 +448,27 @@ struct PrefsFile {
     /// that isn't a photo id is skipped, never taking the other preferences with it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     gps_owned: Vec<serde_json::Value>,
+    /// Photos whose capture time was edited in LightCraft ([`Session::captured_edited`]), as
+    /// `gps_owned` is for the position. Read leniently, too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    captured_owned: Vec<serde_json::Value>,
+}
+
+/// The groups `presets.json` names: those the user made, which stay while empty, and the starred
+/// ones. A function of its own to keep `open_stores` within the complexity limit.
+fn restore_preset_groups(presets: &mut crate::presets::PresetList, groups: Vec<String>, favorite_groups: Vec<String>) {
+    // the file may have been edited by hand: the same limits as `preset.createGroup`
+    for g in groups {
+        let g = g.trim();
+        if !g.is_empty() && g.chars().count() <= crate::presets::MAX_GROUP_NAME {
+            presets.add_created_group(g.to_string());
+        }
+    }
+    // as stored: the star of a group with spaces around its name stays on it
+    for g in favorite_groups {
+        presets.set_favorite_group(&g, true);
+    }
+    presets.prune_favorite_groups();
 }
 
 fn presets_json(s: &Session) -> String {
@@ -386,10 +478,36 @@ fn presets_json(s: &Session) -> String {
     let f = PresetsFile {
         user: presets.iter().filter(|p| !p.builtin).cloned().collect(),
         favorites: presets.iter().filter(|p| p.builtin && p.favorite).map(|p| p.id.clone()).collect(),
+        groups: presets.created_groups().iter().cloned().collect(),
+        favorite_groups: presets.favorite_groups().iter().cloned().collect(),
         profile_favorites: s.profile_favorites.clone(),
         profile_recent: s.profile_recent.clone(),
     };
     serde_json::to_string_pretty(&f).unwrap_or_default()
+}
+
+/// Write a format upgrade with the changes that cannot be appended to the old journal.
+fn snapshot_for_upgrade(
+    journal: &mut Journal,
+    catalog: &Catalog,
+    unlogged: u64,
+    interaction: Option<&Interaction>,
+) -> lightcraft_catalog::Result<()> {
+    let Some(interaction) = interaction.filter(|i| catalog.photo(i.photo).is_some()) else {
+        return journal.snapshot_with_unlogged(catalog, unlogged);
+    };
+    // The upgrade must save queued changes even during a drag. Use the committed settings
+    // on disk and keep the live catalog's preview in memory.
+    let (settings, edited) =
+        interaction.superseded.as_ref().map_or((&interaction.original, &interaction.original_edited), |(settings, edited)| (settings, edited));
+    let mut committed = catalog.clone();
+    committed.apply(Op::SetDevelop {
+        id: interaction.photo,
+        settings: settings.clone(),
+        label: interaction.label.clone(),
+        edited: edited.clone(),
+    })?;
+    journal.snapshot_with_unlogged(&committed, unlogged)
 }
 
 /// Finish a background compaction that is done (cheap otherwise). A failed one lost nothing (the
@@ -410,7 +528,7 @@ fn poll_compaction(lib: &mut Library) {
 fn note_upgrade_kept(lib: &mut Library) {
     let kept = lib.journal.take_kept();
     if let Some(note) = kept_note(&kept, None) {
-        lib.settings_warnings.push(note);
+        lib.settings_warnings.push(LibraryWarning { kind: LibraryWarningKind::Upgraded, text: note });
         lib.report.kept.extend(kept);
     }
 }
@@ -456,6 +574,28 @@ struct SettingsLoad {
     warnings: Vec<String>,
     /// Files not to overwrite this session.
     blocked: Vec<&'static str>,
+}
+
+/// What a library warning is about, so a front end can head it (issue #5658).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LibraryWarningKind {
+    /// Opening (or a later snapshot) upgraded the library; the files it was are kept.
+    Upgraded,
+    /// The `catalog.lock` couldn't be taken.
+    Unlocked,
+    /// A settings file was damaged, unreadable, or partly unusable.
+    Settings,
+    /// The saved map source can't be used (an Esri layer without an ArcGIS key): the map shows OpenStreetMap.
+    MapSource,
+    /// XMP writes in the library being left could not finish.
+    Sidecars,
+}
+
+/// A warning about the open library: what it is about, and the text to show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LibraryWarning {
+    pub kind: LibraryWarningKind,
+    pub text: String,
 }
 
 /// What to tell the person when opening the library upgraded it: the files it was are kept
@@ -540,13 +680,28 @@ impl Session {
     /// doesn't exist they are written there first, read back to confirm, and only then left out of
     /// `prefs.json` (by its next save). Until confirmed they stay in `prefs.json`.
     fn load_locations(&mut self, files: &mut dyn Store, settings: &mut SettingsLoad, legacy: Vec<serde_json::Value>) {
+        self.read_locations(files, settings, legacy);
+        // said on every open: the mark stays until the person keeps the list (not for a file that
+        // couldn't be read: its read error says so, and Keep This List can't save until it is read)
+        if self.map.locations.is_incomplete() && !settings.blocked.contains(&crate::locations::FILE) {
+            settings.warnings.push(format!(
+                "some saved locations couldn't be read from {} earlier, so exports leave out the location of every photo that has one; check the saved locations on the Map view, then choose Keep This List there",
+                crate::locations::FILE
+            ));
+        }
+    }
+
+    fn read_locations(&mut self, files: &mut dyn Store, settings: &mut SettingsLoad, legacy: Vec<serde_json::Value>) {
         use crate::locations::{FILE, LocationsFile, SavedLocations};
         let revision = self.map.locations.revision();
         let exists = matches!(files.read(FILE), Ok(Some(_)) | Err(_));
         self.legacy_locations = Vec::new();
         self.legacy_in_locations = false;
+        // (the list loaded keeps it: SavedLocations::is_incomplete)
+        let mut damaged = false;
         if exists {
             let read = settings.read::<LocationsFile>(files, FILE);
+            damaged = read.is_none();
             // damaged (it was set aside, so not blocked) while prefs.json still holds an older copy:
             // that copy is all there is, taken over below as when there is no file. A file written
             // later with only new locations must not be taken for one that holds them.
@@ -575,7 +730,9 @@ impl Session {
                 e
             })
             .collect();
-        let (locations, dropped) = SavedLocations::load(LocationsFile { version: 1, locations: entries, last_id: 0 }, revision);
+        // a damaged locations.json (kept as a copy) may have held what these are missing
+        let file = LocationsFile { version: 1, locations: entries, incomplete: damaged, ..LocationsFile::default() };
+        let (locations, dropped) = SavedLocations::load(file, revision);
         if dropped > 0 {
             settings.warnings.push(format!("{dropped} saved location(s) in prefs.json aren't valid and were left out of {FILE}"));
         }
@@ -594,7 +751,7 @@ impl Session {
     /// Whether the saved locations can be saved: not when `locations.json` couldn't be read at open
     /// (it is never overwritten then). Location commands check it before changing anything, so no
     /// edit lives only in memory.
-    pub(crate) fn locations_writable(&self) -> Result<()> {
+    pub fn locations_writable(&self) -> Result<()> {
         if self.library.as_ref().is_some_and(|l| l.blocked.contains(&crate::locations::FILE)) {
             return Err(EngineError::Other(format!(
                 "{0} couldn't be read when the library opened, so it isn't overwritten; reopen the library to change saved locations",
@@ -618,16 +775,27 @@ impl Session {
         if read.is_none() {
             self.legacy_locations = legacy;
         }
-        let file = read.unwrap_or_default();
+        // a damaged file was kept as a copy: what it held may have been private locations, so the
+        // file written in its place is marked incomplete
+        let damaged = read.is_none();
+        let mut file = read.unwrap_or_default();
+        file.incomplete |= damaged;
         let (locations, dropped) = SavedLocations::load(file, revision);
         if dropped > 0 {
-            settings.set_aside(files, FILE, &format!("{dropped} saved location(s) in it aren't valid and were left out"));
-            // the copy is safe: write the good ones back, so the next open doesn't set it aside again
-            if !settings.blocked.contains(&FILE)
-                && let Err(e) = files.write_atomic(FILE, &locations.to_file())
-            {
-                log::error!("library: {FILE}: {e}");
-            }
+            settings.set_aside(
+                files,
+                FILE,
+                &format!("{dropped} saved location(s) or folder(s) in it aren't valid and were left out or moved to the top level"),
+            );
+        }
+        // the copy is safe: write the good ones back (marked incomplete when location records were
+        // lost or the file was damaged, so exports stay protected after the next open, which no
+        // longer sees the dropped entries; a folder left out or moved doesn't mark it)
+        if (dropped > 0 || damaged)
+            && !settings.blocked.contains(&FILE)
+            && let Err(e) = files.write_atomic(FILE, &locations.to_file())
+        {
+            log::error!("library: {FILE}: {e}");
         }
         self.map.locations.replace(locations);
     }
@@ -691,11 +859,20 @@ impl Session {
     /// Nothing is created; a library folder that exists gets its lock taken and released again.
     /// Opening can still fail afterwards (a damaged catalog, a disk going away).
     pub fn check_library(&self, dir: impl AsRef<Path>) -> Result<PathBuf> {
-        let dir = dir.as_ref().to_path_buf();
-        if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&dir) {
-            return Err(EngineError::LightroomCatalog { path: dir, catalog: place.catalog });
+        let input = dir.as_ref().to_path_buf();
+        if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
+            return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
         }
-        let dir = resolve_dir(&dir)?;
+        let dir = resolve_dir(&input)?;
+        if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&dir) {
+            return Err(EngineError::LightroomCatalog { path: dir.clone(), catalog: place.catalog });
+        }
+        if is_settings_file(&input) && !is_library(&dir) {
+            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
+        }
+        if is_catalog_file(&input) && !is_library(&dir) {
+            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
+        }
         if !dir.exists() {
             return Ok(dir);
         }
@@ -729,9 +906,19 @@ impl Session {
     /// created ([`crate::lightroom_folder`]); a LightCraft library always opens, whatever else
     /// its folder holds.
     pub fn open_library(&mut self, dir: impl AsRef<Path>, seed_demo: bool) -> Result<&LoadReport> {
-        let dir = dir.as_ref().to_path_buf();
+        let input = dir.as_ref().to_path_buf();
+        if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&input) {
+            return Err(EngineError::LightroomCatalog { path: input.clone(), catalog: place.catalog });
+        }
+        let dir = resolve_dir(&input)?;
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&dir) {
-            return Err(EngineError::LightroomCatalog { path: dir, catalog: place.catalog });
+            return Err(EngineError::LightroomCatalog { path: dir.clone(), catalog: place.catalog });
+        }
+        if is_settings_file(&input) && !is_library(&dir) {
+            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
+        }
+        if is_catalog_file(&input) && !is_library(&dir) {
+            return Err(EngineError::Other(format!("{} is not a LightCraft library", dir.display())));
         }
         let dir = resolve_dir(&dir)?;
         let catalog = FsStore::open(&dir).map_err(|e| EngineError::Other(format!("can't open library {}: {e}", dir.display())))?;
@@ -781,14 +968,14 @@ impl Session {
         }
     }
 
-    /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
-    /// folder they write to, when they write to one: the thumbnail cache asks it too.
-    fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
-        let LibraryStores { dir, catalog, mut files, on_disk } = stores;
-        // the current library may be these same files: let its background snapshot land first, and
-        // what its log's thread was handed reach the file before the new journal reads it. When
-        // that can't be written, the open fails and the current library stays open with what its
-        // thread holds (retried): read now, the files would miss it (review of #3557).
+    fn save_before_switch(&mut self) -> Result<()> {
+        // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
+        if !self.pending_log.is_empty()
+            && let Err(e) = self.persist()
+        {
+            return Err(EngineError::NotSaved(format!("the open library's changes aren't on disk yet, so it stays open: {e}")));
+        }
+        // Let the current library's pending writes finish before opening what could be the same files.
         if let Some(old) = self.library.as_mut() {
             if let Err(e) = old.journal.wait() {
                 log::error!("library: {e}");
@@ -802,10 +989,39 @@ impl Session {
                 log::error!("library: {e} (every change is in its snapshot)");
             }
         }
-        self.save_settings_before_switch()?;
+        self.save_settings_before_switch()
+    }
+
+    /// A retry uses a library-local photo ID. Give the old library a last
+    /// chance to write it before the same number can name a different photo.
+    fn finish_sidecar_retries(&mut self) -> Result<Option<LibraryWarning>> {
+        if self.interaction.as_ref().is_some_and(|drag| drag.deferred_sidecar) {
+            // Opening directly, without close_library, discards the preview.
+            self.cancel_interaction()?;
+        }
+        if self.unsaved_sidecars.is_empty() {
+            return Ok(None);
+        }
+        self.retry_unsaved_sidecars();
+        if self.unsaved_sidecars.is_empty() {
+            return Ok(None);
+        }
+        self.unsaved_sidecars.clear();
+        Ok(Some(LibraryWarning {
+            kind: LibraryWarningKind::Sidecars,
+            text: "Some XMP sidecars in the previous library could not be written. Reopen that library and use Save Metadata to File when the folder is writable.".into(),
+        }))
+    }
+
+    /// Open `stores`; the new library takes `lock` once nothing can fail any more. `folder` is the
+    /// folder they write to, when they write to one: the thumbnail cache asks it too.
+    fn open_stores(&mut self, stores: LibraryStores, seed_demo: bool, lock: &mut Option<LibraryLock>, folder: Option<OpenedFolder>) -> Result<()> {
+        let LibraryStores { dir, catalog, mut files, on_disk } = stores;
+        self.save_before_switch()?;
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
+        let sidecar_notice = self.finish_sidecar_retries()?;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
@@ -828,6 +1044,7 @@ impl Session {
         // (nothing of the list the last library showed is this one's)
         self.refresh_view();
         self.library_generation = crate::LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.reload_tickets = Default::default();
         for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             self.pending_sidecar_repairs.append(&mut entry.retry_sidecars);
         }
@@ -836,8 +1053,16 @@ impl Session {
         // photo ids are per library: positions set in the last one say nothing about this one's
         self.gps_edited.clear();
         self.gps_unconfirmed.clear();
+        self.captured_edited.clear();
+        self.captured_unconfirmed.clear();
+        // nor do counts of edits to the last one's detector-made regions
+        self.detector_region_edits.clear();
+        // a saved scan recorded its counts against those edits (and names the last library's
+        // photos), so it can't be reused
+        self.folder_changes = None;
         self.interaction = None;
         self.pending_log.clear();
+        self.place_names.fill_job = None;
         self.selection = Selection::default();
         self.source = LibrarySource::All;
         self.library_folder = None;
@@ -864,16 +1089,21 @@ impl Session {
         self.mask_effects = prefs.mask_effects;
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
-        self.lut_profiles = prefs.lut_profiles;
-        crate::cmd::lut_profiles::register_all(self);
+        let profiles = on_disk.then(|| dir.join("Profiles"));
+        // (an id is trusted from here on: one that can't name its copy in Profiles/ is refused, not kept to be written through)
+        let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
+        self.lut_profiles = luts;
+        settings.warnings.extend(refused);
+        crate::cmd::lut_profiles::register_all(self, profiles.as_deref());
         self.dcp_profiles = prefs.dcp_profiles;
-        crate::cmd::dcp_profiles::register_all(self, on_disk.then(|| dir.join("Profiles")).as_deref());
+        crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
         self.keyword_sets = prefs.keyword_sets;
         self.keyword_set = prefs.keyword_set;
         self.recent_keywords = prefs.recent_keywords;
         self.import_defaults = prefs.import;
         self.cache_mb = prefs.cache_mb;
         self.prep.library = prefs.prep.map(crate::prep::PrepSettings::sanitized);
+        self.prep.prepared = prefs.prepared_previews;
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
         self.slide_overlays = prefs.slide_overlays.sanitized();
@@ -882,32 +1112,41 @@ impl Session {
         self.hold_view = prefs.hold_view;
         self.load_locations(files.as_mut(), &mut settings, prefs.saved_locations);
         // (only ids of this library's photos: the file may be older than the catalog)
-        self.gps_edited = prefs
-            .gps_owned
-            .iter()
-            .filter_map(serde_json::Value::as_u64)
-            .map(lightcraft_catalog::PhotoId)
-            .filter(|id| self.catalog.photo(*id).is_some())
-            .collect();
-        if let Some(notice) = self.map.load_source(prefs.map_source) {
-            settings.warnings.push(notice);
-        }
+        let owned = |ids: &[serde_json::Value]| {
+            ids.iter().filter_map(serde_json::Value::as_u64).map(lightcraft_catalog::PhotoId).filter(|id| self.catalog.photo(*id).is_some()).collect()
+        };
+        self.gps_edited = owned(&prefs.gps_owned);
+        self.captured_edited = owned(&prefs.captured_owned);
+        let map_notice = self.map.load_source(prefs.map_source);
         self.refresh_view();
         self.smart_previews_dir = prefs.smart_previews_dir.filter(|_| on_disk).map(PathBuf::from);
         if let Some(d) = &self.smart_previews_dir {
             self.media.smart_dir = Some(d.clone());
         }
         // presets
+        self.presets.clear_group_names();
         if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
             for p in &mut self.presets {
                 p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
             }
-            let mut ids: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
-            for u in f.user {
-                if ids.insert(u.id.clone()) {
-                    self.presets.push(u);
+            let listed: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
+            // every id in the file is reserved, so a replacement never takes the id of a later preset
+            let mut taken: std::collections::HashSet<String> = listed.iter().cloned().chain(f.user.iter().map(|u| u.id.clone())).collect();
+            let mut seen = std::collections::HashSet::new();
+            for mut u in f.user {
+                // a user preset that shares its id with an earlier one in the file (Create Preset could give a new
+                // preset a used id, #4903) gets a free id, so it is kept; one with the id of a preset already listed
+                // (a built-in) is skipped, as before
+                if listed.contains(&u.id) {
+                    continue;
                 }
+                if !seen.insert(u.id.clone()) {
+                    u.id = crate::presets::free_id(&u.id, |id| taken.contains(id));
+                    taken.insert(u.id.clone());
+                }
+                self.presets.push(u);
             }
+            restore_preset_groups(&mut self.presets, f.groups, f.favorite_groups);
             let known = |id: &String| {
                 crate::presets::profile(id).is_some()
                     || self.lut_profiles.iter().any(|p| &p.id == id)
@@ -967,10 +1206,18 @@ impl Session {
             locations_error: None,
             log_held: None,
             retry_at: None,
+            snapshot_retry_at: None,
             forgot_local: None,
             presets_saved,
             view_written,
-            settings_warnings: unlocked_warning(lock.as_ref()).into_iter().chain(kept).chain(settings.warnings).collect(),
+            settings_warnings: unlocked_warning(lock.as_ref())
+                .into_iter()
+                .map(|text| LibraryWarning { kind: LibraryWarningKind::Unlocked, text })
+                .chain(kept.map(|text| LibraryWarning { kind: LibraryWarningKind::Upgraded, text }))
+                .chain(settings.warnings.into_iter().map(|text| LibraryWarning { kind: LibraryWarningKind::Settings, text }))
+                .chain(map_notice.map(|text| LibraryWarning { kind: LibraryWarningKind::MapSource, text }))
+                .chain(sidecar_notice)
+                .collect(),
             warnings_reported: 0,
             blocked: settings.blocked,
             folder,
@@ -1075,19 +1322,40 @@ impl Session {
     pub fn persist(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
-            if let Err(e) = lib.journal.append(&self.pending_log) {
+            let upgrade = lib.journal.needs_snapshot_for(&self.pending_log);
+            if upgrade && lib.snapshot_retry_at.is_some_and(|t| web_time::Instant::now() < t) {
+                // the last snapshot failed a moment ago: the ops stay queued, the retry waits
+                return Err(EngineError::NotSaved(lib.unsaved_error.clone().unwrap_or_default()));
+            }
+            let saved = if upgrade {
+                let unlogged = self.pending_log.len() as u64;
+                let before = lib.journal.seq();
+                let result = snapshot_for_upgrade(&mut lib.journal, &self.catalog, unlogged, self.interaction.as_ref());
+                match result {
+                    Err(e) if lib.journal.seq() > before => {
+                        log::warn!("library: the format upgrade saved the changes, but could not reset the log: {e}");
+                        Ok(())
+                    }
+                    result => result,
+                }
+            } else {
+                lib.journal.append(&self.pending_log)
+            };
+            if let Err(e) = saved {
                 // the ops stay queued (and applied in memory): the next persist retries them
                 let reason = e.to_string();
                 log::error!("library: {} change(s) not written to disk: {reason}", self.pending_log.len());
                 lib.last_error = Some(reason.clone());
                 lib.unsaved_error = Some(reason.clone());
                 lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+                lib.snapshot_retry_at = upgrade.then(|| web_time::Instant::now() + RETRY_BACKOFF);
                 return Err(EngineError::NotSaved(reason));
             }
             if lib.unsaved_error.take().is_some() {
                 log::info!("library: queued changes written to disk");
             }
             lib.retry_at = None;
+            lib.snapshot_retry_at = None;
             self.pending_log.clear();
             lib.last_error = None;
         }
@@ -1123,6 +1391,13 @@ impl Session {
                 lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
             }
         }
+        let _ = self.save_presets_if_due();
+        Ok(())
+    }
+
+    /// Write presets.json if the preset list (presets, made groups, stars) changed since it was last
+    /// written. A failed write stays due, retried by the next command and the frame loop.
+    fn save_presets_if_due(&mut self) -> std::result::Result<(), String> {
         let due = self.library.as_ref().is_some_and(|l| l.presets_saved.differs(self) && !l.blocked.contains(&"presets.json"));
         if !due {
             return Ok(());
@@ -1140,6 +1415,7 @@ impl Session {
             log::error!("library: presets: {e}");
             lib.presets_error = Some(format!("presets: {e}"));
             lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            return Err(e.to_string());
         } else {
             if lib.presets_error.take().is_some() {
                 log::info!("library: presets written to disk");
@@ -1155,7 +1431,8 @@ impl Session {
         let backing_off = self.library.as_ref().and_then(|l| l.retry_at).is_some_and(|t| web_time::Instant::now() < t);
         let presets_unsaved =
             self.library.as_ref().is_some_and(|l| l.presets_error.is_some() || l.prefs_error.is_some() || l.locations_error.is_some())
-                || !self.gps_unconfirmed.is_empty();
+                || !self.gps_unconfirmed.is_empty()
+                || !self.captured_unconfirmed.is_empty();
         // records the log's thread can't write: a snapshot (a fresh file holding everything) is due
         let log_held = self.library.as_ref().is_some_and(|l| l.log_held.is_some());
         if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved || log_held) && !backing_off {
@@ -1241,6 +1518,7 @@ impl Session {
             self.pending_log.clear();
             lib.unsaved_error = None;
             lib.retry_at = None;
+            lib.snapshot_retry_at = None;
             lib.last_error = None;
         }
         let result = match (persisted, snapshot) {
@@ -1251,8 +1529,9 @@ impl Session {
         };
         // ownership not confirmed yet: the closing snapshot holds its changes now, so it is written
         // (or the close fails below with what's left unsaved)
-        if result.is_ok() && !self.gps_unconfirmed.is_empty() {
+        if result.is_ok() && !(self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty()) {
             self.gps_unconfirmed.clear();
+            self.captured_unconfirmed.clear();
             if let Err(e) = self.save_prefs() {
                 log::error!("library: {e}");
             }
@@ -1325,10 +1604,22 @@ impl Session {
         }
     }
 
-    /// Ownership of GPS changes now in the log: confirmed when nothing is queued and the log is on
-    /// disk. Returns whether some was (prefs.json is due).
+    /// After Edit Capture Time changed the capture time of `ids` (once its commit landed): they
+    /// become LightCraft's for their sidecar capture time ([`Session::captured_edited`]), confirmed
+    /// as [`Session::own_gps`]'s are.
+    pub(crate) fn own_captured(&mut self, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) {
+        let open = self.library.is_some();
+        for id in ids {
+            if self.captured_edited.insert(id) && open {
+                self.captured_unconfirmed.insert(id);
+            }
+        }
+    }
+
+    /// Ownership of GPS and capture-time changes now in the log: confirmed when nothing is queued
+    /// and the log is on disk. Returns whether some was (prefs.json is due).
     fn confirm_gps_ownership(&mut self) -> bool {
-        if self.gps_unconfirmed.is_empty() || !self.pending_log.is_empty() {
+        if (self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty()) || !self.pending_log.is_empty() {
             return false;
         }
         if let Err(e) = self.flush_log() {
@@ -1339,12 +1630,14 @@ impl Session {
             return false;
         }
         self.gps_unconfirmed.clear();
+        self.captured_unconfirmed.clear();
         true
     }
 
-    /// Before another library replaces this one: its pending prefs.json / locations.json writes
-    /// (which photos' GPS is LightCraft's, a saved location) are lost once it is replaced, so they
-    /// are tried once more and the open fails if one still can't be written. A prefs.json
+    /// Before another library replaces this one: its pending prefs.json / locations.json /
+    /// presets.json writes (which photos' GPS is LightCraft's, a saved location, a preset or preset
+    /// group) are lost once it is replaced, so they are tried once more and the open fails if one
+    /// still can't be written. A prefs.json
     /// unreadable at open is never written: it doesn't hold the switch back.
     fn save_settings_before_switch(&mut self) -> Result<()> {
         // (its log was flushed just before: ownership of what is in it is confirmed)
@@ -1361,6 +1654,9 @@ impl Session {
             && let Err(e) = self.save_locations()
         {
             return Err(EngineError::NotSaved(format!("the open library's saved locations aren't on disk yet, so it stays open: {e}")));
+        }
+        if let Err(e) = self.save_presets_if_due() {
+            return Err(EngineError::NotSaved(format!("the open library's presets aren't on disk yet, so it stays open: {e}")));
         }
         Ok(())
     }
@@ -1403,6 +1699,7 @@ impl Session {
             import: self.import_defaults.clone(),
             cache_mb: self.cache_mb,
             prep: self.prep.library,
+            prepared_previews: self.prep.prepared.clone(),
             smart_previews_dir: self.smart_previews_dir.as_ref().map(|d| d.to_string_lossy().to_string()),
             forget_local_days: Some(self.forget_local_days),
             slideshow: self.slideshow.clone(),
@@ -1418,6 +1715,17 @@ impl Session {
                     .gps_edited
                     .iter()
                     .filter(|id| self.catalog.photo(**id).is_some() && !self.gps_unconfirmed.contains(id))
+                    .map(|id| id.0)
+                    .collect();
+                ids.sort_unstable();
+                ids.into_iter().map(serde_json::Value::from).collect()
+            },
+            captured_owned: {
+                // as gps_owned: only confirmed ownership
+                let mut ids: Vec<u64> = self
+                    .captured_edited
+                    .iter()
+                    .filter(|id| self.catalog.photo(**id).is_some() && !self.captured_unconfirmed.contains(id))
                     .map(|id| id.0)
                     .collect();
                 ids.sort_unstable();
@@ -1439,9 +1747,16 @@ impl Session {
         written.map_err(EngineError::Other)
     }
 
-    /// Warnings about the open library not handed out yet: its settings files, and a lock that
-    /// couldn't be taken (the UI shows each once; the CLI and MCP print them on stderr).
+    /// Warnings about the open library not handed out yet: its settings files, an upgrade that
+    /// kept the files it was, a lock that couldn't be taken, and a saved map source that can't be
+    /// used (the UI shows each once; the CLI and MCP print them on stderr).
     pub fn take_library_warnings(&mut self) -> Vec<String> {
+        self.take_library_notices().into_iter().map(|w| w.text).collect()
+    }
+
+    /// [`Session::take_library_warnings`] with what each one is about, so a front end can head it
+    /// (issue #5658). Shares the same cursor: each warning is handed out once by either.
+    pub fn take_library_notices(&mut self) -> Vec<LibraryWarning> {
         let Some(lib) = self.library.as_mut() else { return vec![] };
         let new = lib.settings_warnings[lib.warnings_reported..].to_vec();
         lib.warnings_reported = lib.settings_warnings.len();
@@ -1498,6 +1813,24 @@ impl Session {
         note_upgrade_kept(lib);
     }
 
+    /// Protect presets in preferences as well as smart albums in the log. On a
+    /// library that could not upgrade at open, try before changing either one.
+    /// A failed upgrade then leaves the log available for older-format edits.
+    pub(crate) fn prepare_filter_save(&mut self, filter: &lightcraft_catalog::Filter) -> Result<()> {
+        if !self.library.as_ref().is_some_and(|lib| lib.journal.needs_snapshot_for_filter(filter)) {
+            return Ok(());
+        }
+        self.persist()?;
+        if let Some(lib) = self.library.as_mut()
+            && lib.journal.needs_snapshot_for_filter(filter)
+        {
+            let saved = snapshot_for_upgrade(&mut lib.journal, &self.catalog, 0, self.interaction.as_ref());
+            note_upgrade_kept(lib);
+            saved?;
+        }
+        Ok(())
+    }
+
     /// Compact the log into a snapshot now.
     pub fn compact_library(&mut self) -> Result<()> {
         self.persist()?;
@@ -1514,10 +1847,18 @@ impl Session {
 }
 
 /// The warning for a library opened without its one-program-at-a-time lock (issue #171): its
-/// file system can't lock `catalog.lock` (some network shares). It opens anyway, as documented —
-/// refusing would lock the user out — but the user must learn that a second program could open it.
+/// file system can't lock `catalog.lock` (some network shares), or a link or a folder is at that
+/// name (issue #2552). It opens anyway, as documented — refusing would lock the user out — but the
+/// user must learn that a second program could open it, and in the second case what to remove.
 fn unlocked_warning(lock: Option<&LibraryLock>) -> Option<String> {
-    lock.filter(|l| !l.held()).map(|_| {
+    lock.filter(|l| !l.held()).map(|l| {
+        if l.refused_entry() {
+            return "This library is open without protection against a second program: its catalog.lock is a link, a folder \
+                    or something else that isn't a regular file, so LightCraft won't lock it. Remove it and open the library \
+                    again. Until then, use it in one LightCraft app or command at a time, or changes made in one of them can \
+                    be lost."
+                .to_string();
+        }
         "This library could not be locked (its catalog.lock file can't be locked where it is stored, e.g. on some network \
          shares), so it is open without protection against a second program: use it in one LightCraft app or command at \
          a time, or changes made in one of them can be lost."
@@ -1566,6 +1907,44 @@ mod resolve_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A library's settings files (`presets.json`, `view.json`, `prefs.json`) name the folder that
+    /// holds them, like its catalog files do.
+    #[test]
+    fn a_library_settings_file_opens_its_folder() {
+        let dir = std::env::temp_dir().join(format!("lc-resolve-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["presets.json", "view.json", "prefs.json", "PREFS.JSON"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"{}").unwrap();
+            assert_eq!(resolve_dir(&file).ok(), Some(dir.clone()), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opening a library session with a settings file path (`presets.json`, `view.json`, `prefs.json`)
+    /// opens the library folder that holds them, the same as opening its catalog files do.
+    #[test]
+    fn opening_a_library_via_a_settings_file_opens_the_library_folder() {
+        let dir = std::env::temp_dir().join(format!("lc-open-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&dir, false).unwrap();
+        s.close_library().unwrap();
+        drop(s);
+        assert!(is_library(&dir));
+        for name in ["presets.json", "view.json", "prefs.json", "PREFS.JSON"] {
+            std::fs::write(dir.join(name), b"{}").unwrap();
+            let mut s = Session::new().with_fs();
+            s.open_library(dir.join(name), false).unwrap();
+            assert_eq!(s.library.as_ref().map(|l| l.dir.clone()), Some(dir.clone()), "{name}");
+            s.close_library().unwrap();
+            drop(s);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A host that ends the process without destructors releases the lock by hand: the owner note
     /// goes and another opener is let in, while the session keeps its library.
     #[test]
@@ -1611,6 +1990,19 @@ mod resolve_tests {
         assert!(matches!(s.check_library(dir.join("Cat.lrcat")), Err(EngineError::LightroomCatalog { .. })));
         assert!(s.library.as_ref().is_some_and(|l| l.dir == a));
         drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_standalone_settings_file_is_not_opened_as_a_library() {
+        let dir = std::env::temp_dir().join(format!("lc-standalone-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("prefs.json");
+        std::fs::write(&file, b"{}").unwrap();
+        let mut s = Session::new().with_fs();
+        let res = s.open_library(&file, false);
+        assert!(res.is_err(), "a standalone settings file must not be adopted as a library: {res:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

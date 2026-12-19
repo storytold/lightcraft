@@ -20,6 +20,18 @@ pub trait Backend {
     fn describe(&self) -> String;
     /// Progress/cancellation for the next headless batch export. Other backends ignore it.
     fn set_progress(&mut self, _hook: Option<ProgressHook>) {}
+    /// Whether a long export may run in this process, so the server gives it a progress hook
+    /// ([`Self::set_progress`]): a session without a window does, an app's window reports its own.
+    fn runs_exports_here(&self) -> bool {
+        !self.has_ui()
+    }
+    /// The `agent_folders` tool's answer: Settings › AI Agents' folders, else the default agent
+    /// folder `Documents/ArtCraft/Agents/LightCraft`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn agent_folders(&self) -> Value {
+        let default = craft_control::agents::default_folder(crate::live::APP_NAME);
+        crate::live::agent_folders(lightcraft_engine::config::config_dir().as_deref(), default.as_deref())
+    }
 }
 
 /// `(completed photos, total photos, next filename)`; false stops before the next photo.
@@ -149,8 +161,24 @@ fn is_idle_close(reply: &Value) -> bool {
         && (reply.get("closed").and_then(Value::as_str) == Some("idle") || reply.get("error").and_then(Value::as_str) == Some(IDLE_CLOSE_ERROR))
 }
 
+/// Older windows ignore unknown command options. Use a distinct method so
+/// that even a reconnect to an older app fails before it can read any files.
+pub(crate) fn desktop_method<'a>(method: &'a str, request: &Value) -> &'a str {
+    if matches!(method, "engine.execute" | "ui.menu.invoke" | "command") {
+        let id = request["command"].as_str().or_else(|| request["id"].as_str());
+        let options = &request["params"];
+        match id {
+            Some("library.importLightroom" | "file.importLightroom") if options.get("fileTypes").is_some() => return "engine.executeWithFileTypes",
+            Some("library.inspectLightroom") if options.get("typesOnly").is_some() => return "engine.executeWithFileTypes",
+            _ => {}
+        }
+    }
+    method
+}
+
 impl Backend for Remote {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let method = desktop_method(method, &params);
         let id = self.next_id;
         self.next_id += 1;
         let line = json!({"id": id, "method": method, "params": params}).to_string();
@@ -210,6 +238,42 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn older_windows_cannot_accidentally_run_an_unrestricted_catalog_import() {
+        let _serial = crate::serial_sockets_and_children();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut remote = Remote::connect(&listener.local_addr().unwrap().to_string()).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut writer, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(writer.try_clone().unwrap());
+            let mut ran = Vec::new();
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                // An older app accepts ordinary commands but ignores unknown options.
+                let reply = if matches!(request["method"].as_str(), Some("engine.execute" | "ui.menu.invoke" | "command")) {
+                    ran.push(request["params"]["params"]["path"].clone());
+                    json!({"id":request["id"], "ok":true, "result":"ran"})
+                } else {
+                    json!({"id":request["id"], "ok":false, "error":"unknown method"})
+                };
+                writeln!(writer, "{reply}").unwrap();
+            }
+            ran
+        });
+        for (method, command, options) in [
+            ("engine.execute", "library.importLightroom", json!({"path":"filtered", "fileTypes":["arw"]})),
+            ("ui.menu.invoke", "file.importLightroom", json!({"path":"filtered", "fileTypes":["psd"]})),
+            ("command", "library.inspectLightroom", json!({"path":"count", "typesOnly":true})),
+        ] {
+            assert!(remote.call(method, json!({"command":command,"params":options})).is_err());
+        }
+        remote.call("engine.execute", json!({"command":"library.importLightroom","params":{"path":"all"}})).unwrap();
+        drop(remote);
+        assert_eq!(worker.join().unwrap(), [json!("all")]);
+    }
 
     fn with_reply(reply: &[u8], check: impl FnOnce(&mut Remote, Result<Value, String>)) {
         let _serial = crate::serial_sockets_and_children();

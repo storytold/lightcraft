@@ -63,6 +63,41 @@ fn rebound_shortcut_fires_and_the_old_key_does_not() {
 }
 
 #[test]
+fn perspective_shortcuts_leave_guided_and_undo_only_the_last_correction() {
+    use lightcraft_develop::Upright;
+    let library = SyntheticLibrary::new("keymap-perspective");
+    let mut h = detail(library.app());
+    let id = h.app.session.active().unwrap();
+    h.app.run("app.shortcuts", json!({})).unwrap();
+    h.step();
+    h.step();
+    click(&mut h, "check:shortcuts.showAll");
+    click(&mut h, "field:shortcutsSearch");
+    assert_eq!(h.request("ui.text", json!({"text":"perspective"}), T)["ok"], true);
+    h.step();
+    h.step();
+    click(&mut h, "button:shortcut-geometry.upright.full");
+    key(&mut h, "K", true);
+    assert_eq!(crate::shortcuts::shortcut_of(&h.app.ui.settings.keymap, "geometry.upright.full"), Some("Shift+K"));
+    assert_eq!(h.request("ui.dialog.cancel", json!({}), T)["ok"], true);
+    assert!(h.app.ui.dialog.is_none());
+    h.app.run("app.setShortcut", json!({"id":"geometry.upright.off","shortcut":"Shift+O"})).unwrap();
+    h.app.run("tool.guidedUpright", json!({})).unwrap();
+    assert_eq!(h.app.ui.tool, "guidedUpright");
+    key(&mut h, "K", true);
+    let full = h.app.session.develop_of(id).unwrap().geometry.clone();
+    assert_eq!(full.upright, Upright::Full);
+    assert!(full.upright_transform.is_some());
+    assert!(h.app.ui.tool.is_empty(), "a drag must no longer place perspective guides");
+    key(&mut h, "O", true);
+    let off = h.app.session.develop_of(id).unwrap().geometry.clone();
+    assert_eq!(off.upright, Upright::Off);
+    assert!(off.upright_transform.is_none());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.develop_of(id).unwrap().geometry, full);
+}
+
+#[test]
 fn the_editor_records_a_key_and_esc_cancels_without_closing() {
     let mut h = demo();
     h.app.run("app.shortcuts", json!({})).unwrap();

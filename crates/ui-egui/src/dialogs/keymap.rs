@@ -226,6 +226,8 @@ fn build_fixed_rows() -> Vec<(String, &'static str)> {
     for (sc, label) in [
         ("Home", "Grid: first photo of the view"),
         ("End", "Grid: last photo of the view"),
+        ("Page Up", "Grid: scroll up one page"),
+        ("Page Down", "Grid: scroll down one page"),
         ("Shift+Left", "Grid: add the previous photo to the selection"),
         ("Shift+Right", "Grid: add the next photo to the selection"),
     ] {
