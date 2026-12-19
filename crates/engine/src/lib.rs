@@ -1812,15 +1812,22 @@ impl Session {
     /// Change a photo's develop settings. During an interaction the change is previewed without an
     /// undo step; otherwise it is committed with a history entry.
     pub fn set_develop(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
-        self.set_develop_with(id, settings, label, AutoWb::Refresh)
+        self.set_develop_with(id, settings, label, AutoWb::Refresh, None)
+    }
+
+    /// [`Self::set_develop`], with `carry` merged into the Auto Sync delta: settings that must
+    /// reach the other selected photos even when this photo's own value did not change (the AI
+    /// Denoise switch turning on carries its Amount).
+    pub(crate) fn set_develop_carrying(&mut self, id: PhotoId, settings: DevelopSettings, label: &str, carry: Option<&Value>) -> Result<()> {
+        self.set_develop_with(id, settings, label, AutoWb::Refresh, carry)
     }
 
     /// [`Session::set_develop`] for settings that bring their own white balance (a version restore).
     pub(crate) fn set_develop_keeping_wb(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
-        self.set_develop_with(id, settings, label, AutoWb::Keep)
+        self.set_develop_with(id, settings, label, AutoWb::Keep, None)
     }
 
-    fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
+    fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb, carry: Option<&Value>) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
         // settings that bring their own white balance are a step of their own: after the drag's, not a preview in it
@@ -1886,7 +1893,7 @@ impl Session {
         }
         let own_auto = self.own_auto_wb(id, &requested, label);
         let mut ops = vec![self.develop_op(id, (*settings).clone(), label).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?];
-        ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto));
+        ops.extend(self.auto_sync_ops(id, &requested, label, &own_auto, carry));
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
             AutoWb::Refresh => self.commit(label, op),
@@ -2107,13 +2114,28 @@ impl Session {
     ///
     /// White balance goes on each photo as the active photo's mode or value on the photo's own
     /// scale ([`sync_same`]): As Shot its own camera white, Auto its own (`own_auto`, worked out on
-    /// its pixels), a Temp or Tint the same number, only the slider that moved.
-    fn auto_sync_ops(&self, id: PhotoId, new: &DevelopSettings, label: &str, own_auto: &HashMap<PhotoId, (f64, f64)>) -> Vec<Op> {
+    /// its pixels), a Temp or Tint the same number, only the slider that moved. `carry` adds
+    /// settings that must travel even when this photo's own value did not change.
+    fn auto_sync_ops(
+        &self,
+        id: PhotoId,
+        new: &DevelopSettings,
+        label: &str,
+        own_auto: &HashMap<PhotoId, (f64, f64)>,
+        carry: Option<&Value>,
+    ) -> Vec<Op> {
         if !self.auto_sync_applies(id, label) {
             return Vec::new();
         }
         let Some(old) = self.develop_of(id) else { return Vec::new() };
-        let Some(delta) = Self::auto_sync_delta(&old, new) else { return Vec::new() };
+        let mut delta = match Self::auto_sync_delta(&old, new) {
+            Some(d) => d,
+            None if carry.is_some() => Value::Object(Default::default()),
+            None => return Vec::new(),
+        };
+        if let Some(carry) = carry {
+            lightcraft_develop::presets::deep_merge(&mut delta, carry);
+        }
         let ainfo = self.source_info(id);
         let wb_changed = old.wb != new.wb;
         self.selection

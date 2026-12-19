@@ -976,6 +976,109 @@ fn the_denoise_switch_validates_arguments_and_accepts_explicit_targets_without_s
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+/// Auto Sync carries the AI Denoise switch to the other selected photos, like any other develop setting.
+#[test]
+fn auto_sync_carries_the_denoise_switch_to_the_other_selected_photos() {
+    let mut x = setup("autosync", false);
+    let second = x.dir.join("originals").join("ramp2.dng");
+    std::fs::write(&second, ramp_dng(192, 176, "RGGB")).unwrap();
+    x.s.execute("library.import", &json!({"paths": [second.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = x.s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    x.s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    x.s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": ids[0], "enabled": true})).unwrap();
+    let other = x.s.develop_of(lightcraft_catalog::PhotoId(ids[1])).unwrap();
+    assert!(other.enhance.denoise_enabled(), "{:?}", other.enhance);
+    assert_eq!(other.enhance.denoise, 50.0);
+    x.s.execute("denoise.toggle", &json!({"id": ids[0], "enabled": false})).unwrap();
+    assert!(!x.s.develop_of(lightcraft_catalog::PhotoId(ids[1])).unwrap().enhance.denoise_enabled());
+    // turning it on carries the active photo's Amount, not the other photo's own
+    x.s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    for (i, amount) in [(0usize, 80.0), (1, 20.0)] {
+        let id = lightcraft_catalog::PhotoId(ids[i]);
+        let mut d = (*x.s.develop_of(id).unwrap()).clone();
+        d.enhance.denoise = amount;
+        d.enhance.denoise_on = Some(false);
+        x.s.set_develop(id, d, "Setup").unwrap();
+    }
+    x.s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
+    x.s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let r = x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    assert_eq!(r["auto"], false);
+    x.s.execute("denoise.toggle", &json!({"id": ids[0], "enabled": true})).unwrap();
+    let other = x.s.develop_of(lightcraft_catalog::PhotoId(ids[1])).unwrap();
+    assert!(other.enhance.denoise_enabled(), "{:?}", other.enhance);
+    assert_eq!(other.enhance.denoise, 80.0);
+    assert_eq!(other.enhance.denoise_on, Some(true));
+    // the photo the switch was turned on for is queued first, the carried photo next, with no pump
+    assert_eq!(x.s.denoise_photo_state(lightcraft_catalog::PhotoId(ids[0])), PhotoState::Queued { ahead: 0 });
+    assert_eq!(x.s.denoise_photo_state(lightcraft_catalog::PhotoId(ids[1])), PhotoState::Queued { ahead: 1 });
+    x.s.execute("denoise.toggle", &json!({"id": ids[0], "enabled": false})).unwrap();
+    for id in &ids {
+        assert!(
+            matches!(x.s.denoise_photo_state(lightcraft_catalog::PhotoId(*id)), PhotoState::Idle),
+            "{:?}",
+            x.s.denoise_photo_state(lightcraft_catalog::PhotoId(*id))
+        );
+    }
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Turning the switch off on a photo that is already off changes nothing, including other photos' work.
+#[test]
+fn no_op_disable_does_not_cancel_another_photos_queued_work() {
+    let mut x = setup("noop-disable", false);
+    let second = x.dir.join("originals").join("ramp2.dng");
+    std::fs::write(&second, ramp_dng(192, 176, "RGGB")).unwrap();
+    x.s.execute("library.import", &json!({"paths": [second.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = x.s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    x.s.execute("library.select", &json!({"ids": [b.0], "active": b.0})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": b.0, "enabled": true})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(b), PhotoState::Queued { ahead: 0 });
+    // a is off already: this call is what states its switch, with b's work untouched
+    x.s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": a.0, "enabled": false})).unwrap();
+    assert_eq!(x.s.develop_of(a).unwrap().enhance.denoise_on, Some(false));
+    assert_eq!(x.s.denoise_photo_state(b), PhotoState::Queued { ahead: 0 });
+    x.s.execute("library.select", &json!({"ids": ids, "active": a.0})).unwrap();
+    x.s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // off again is a no-op for a: it must not reach b
+    x.s.execute("denoise.toggle", &json!({"id": a.0, "enabled": false})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(b), PhotoState::Queued { ahead: 0 }, "another photo's work was cancelled");
+    assert_eq!(x.s.denoise_photo_state(a), PhotoState::Idle);
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Turning the switch on for a photo that is already on changes nothing, including other photos' work.
+#[test]
+fn no_op_enable_does_not_queue_another_photos_work() {
+    let mut x = setup("noop-enable", false);
+    let second = x.dir.join("originals").join("ramp2.dng");
+    std::fs::write(&second, ramp_dng(192, 176, "RGGB")).unwrap();
+    x.s.execute("library.import", &json!({"paths": [second.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = x.s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    x.s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": a.0, "enabled": true})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(a), PhotoState::Queued { ahead: 0 });
+    x.s.execute("library.select", &json!({"ids": ids, "active": a.0})).unwrap();
+    x.s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    // on again is a no-op for a: it must not reach b
+    x.s.execute("denoise.toggle", &json!({"id": a.0, "enabled": true})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(b), PhotoState::Idle, "a no-op queued another photo");
+    assert!(!matches!(x.s.denoise_photo_state(a), PhotoState::Idle), "the photo stays queued");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
 #[test]
 fn denoise_row_while_queue_is_busy() {
     let mut x = setup("activity", true);
@@ -1298,4 +1401,131 @@ fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothin
     s.close_library().unwrap();
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A cancelled job stays in `running` until its outcome is polled: asking for the photo's picture
+/// again in that window must queue a successor, not be swallowed by the dead job.
+#[test]
+fn a_cancelled_running_job_does_not_swallow_the_next_enable() {
+    use std::sync::{Mutex, mpsc};
+    let timeout = denoise_ready_timeout();
+    let mut x = setup("cancelled-enqueue", true);
+    let id = photo(&x.s);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    *x.s.denoise.active.as_ref().unwrap().model.lock().unwrap() = None;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let runs = x.runs.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let worker_calls = calls.clone();
+    x.s.denoise.loader = Arc::new(move |_, _| {
+        if worker_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            entered_tx.send(()).map_err(|e| e.to_string())?;
+            release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
+        }
+        Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
+    });
+    let finished = watch_next_denoise_outcome(&mut x.s);
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    entered_rx.recv_timeout(timeout).unwrap();
+    // stop, then ask again straight away while the cancelled job is still the one in `running`
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": false})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    assert_eq!(x.s.denoise.queued(), 1, "the cancelled job must not swallow the successor");
+    release_tx.send(()).unwrap();
+    finished.recv_timeout(timeout).expect("cancelled worker did not report its outcome");
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Queued { ahead: 0 });
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Toggling Denoise mid-drag ends the drag first: the edit must build on the committed settings,
+/// not on the stale preview crop the drag was showing.
+#[test]
+fn denoise_toggle_mid_interaction_does_not_carry_the_stale_preview() {
+    let mut x = setup("toggle-interaction", true);
+    let second = x.dir.join("originals").join("ramp2.dng");
+    std::fs::write(&second, ramp_dng(192, 176, "RGGB")).unwrap();
+    x.s.execute("library.import", &json!({"paths": [second.to_string_lossy()]})).unwrap();
+    let ids: Vec<u64> = x.s.catalog.photos().map(|p| p.id.0).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let (a, b) = (lightcraft_catalog::PhotoId(ids[0]), lightcraft_catalog::PhotoId(ids[1]));
+    for id in [a, b] {
+        x.s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+        x.s.execute("develop.merge", &json!({"settings": {"geometry": {"constrain_crop": true}}, "label": "Constrain Crop"})).unwrap();
+    }
+    x.s.execute("library.select", &json!({"ids": ids, "active": a.0})).unwrap();
+    x.s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let original = (*x.s.develop_of(a).unwrap()).clone();
+    x.s.execute("develop.beginInteraction", &json!({"label": "Vertical"})).unwrap();
+    // the drag overshoots to -100 and settles at -60: the preview keeps the -100 crop, while
+    // end_interaction puts the start crop back and fits it once at -60, so the stale preview
+    // crop genuinely differs (not just by rounding)
+    for v in [-20.0, -40.0, -100.0, -60.0] {
+        x.s.execute("develop.set", &json!({"control": "geometry.vertical", "value": v})).unwrap();
+    }
+    let preview = (*x.s.develop_of(a).unwrap()).clone();
+    let mut expected = original.clone();
+    expected.geometry.vertical = -60.0;
+    let photo = x.s.catalog.photo(a).unwrap();
+    let expected_crop =
+        lightcraft_pipeline::geometry::Frame::with_lens(photo.width as usize, photo.height as usize, &expected, true, photo.embedded_lens.as_deref())
+            .crop
+            .rect;
+    assert_ne!(preview.crop.geometry.rect, expected_crop, "the drag previews a stale crop other than the single fit");
+    x.s.execute("denoise.toggle", &json!({"id": a.0, "enabled": true})).unwrap();
+    let da = x.s.develop_of(a).unwrap();
+    assert_eq!(da.crop.geometry.rect, expected_crop, "the toggle must not submit the drag's stale preview crop");
+    assert!(da.enhance.denoise_enabled(), "{:?}", da.enhance);
+    assert_eq!(da.enhance.denoise, 50.0);
+    assert!(x.s.develop_of(b).unwrap().enhance.denoise_enabled(), "Auto Sync carries the switch to the other selected photo");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A successful job clears an earlier failure for the same photo, so the failure cannot outlive
+/// the product that replaced it.
+#[test]
+fn a_successful_job_clears_an_earlier_failure_for_the_photo() {
+    use std::sync::{Mutex, mpsc};
+    let timeout = denoise_ready_timeout();
+    let mut x = setup("recover-clears-failure", true);
+    let id = photo(&x.s);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    *x.s.denoise.active.as_ref().unwrap().model.lock().unwrap() = None;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let runs = x.runs.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let worker_calls = calls.clone();
+    x.s.denoise.loader = Arc::new(move |_, _| {
+        if worker_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            entered_tx.send(()).map_err(|e| e.to_string())?;
+            release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
+            // The cancelled job was already loading: its failure is recorded, then the queued
+            // successor succeeds.
+            return Err("the cancelled job's model failed to load".into());
+        }
+        Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
+    });
+    let finished = watch_next_denoise_outcome(&mut x.s);
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    entered_rx.recv_timeout(timeout).unwrap();
+    // cancel and re-enable while the running job is blocked: the successor waits in the queue
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": false})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id": id.0, "enabled": true})).unwrap();
+    release_tx.send(()).unwrap();
+    finished.recv_timeout(timeout).expect("cancelled worker did not report its outcome");
+    // the next pump records the failure, then starts and finishes the successor
+    pump_until_ready(&mut x.s, 1);
+    // with the picture gone again, the photo is Idle: the success cleared the earlier failure
+    x.s.media.denoise.remove(id);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle, "the success clears the earlier failure");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
 }

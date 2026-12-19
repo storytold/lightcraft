@@ -281,7 +281,8 @@ impl Session {
                 continue;
             }
             let Some((_, key)) = self.denoise_spec(&p) else { continue };
-            if self.denoise.running.as_ref().is_some_and(|r| r.photo == *id && r.key == key)
+            // a cancelled job can still be in `running` until its outcome is polled, so the successor must be queued now
+            if self.denoise.running.as_ref().is_some_and(|r| r.photo == *id && r.key == key && !r.progress.is_cancelled())
                 || self.media.denoise.spec(*id).is_some_and(|spec| spec.key == key)
             {
                 continue;
@@ -409,6 +410,8 @@ impl Session {
         match outcome {
             Outcome::Done => {
                 self.denoise.made += 1;
+                // the picture is current again: an earlier failure for this photo no longer stands
+                self.denoise.failed.remove(&r.photo);
                 self.denoise_check_photo(r.photo);
                 self.denoise_evict(Some(&r.product));
             }
