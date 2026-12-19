@@ -390,10 +390,14 @@ pub struct FindPlan {
     /// In-scope photos that stay missing (the ambiguous ones included).
     pub missing: usize,
     pub ambiguous: Vec<AmbiguousFile>,
+    /// Matches left out of the commit because photos' files or presence changed while the search ran
+    /// and the match's content is no longer known to agree. They were found, but out of date: searching
+    /// again would likely find them. Only a commit result carries a count.
+    pub stale: usize,
 }
 
 impl FindPlan {
-    /// `{found: [{id, from, to, by, verified}], missing, ambiguous: [{id, from, candidates}]}` — the
+    /// `{found: [{id, from, to, by, verified}], missing, stale, ambiguous: [{id, from, candidates}]}` — the
     /// command's result. Snapshot fields and verified hashes travel only
     /// from a worker to the commit, never in a public command result.
     pub fn to_json(&self) -> Value {
@@ -411,7 +415,7 @@ impl FindPlan {
             })
             .collect();
         let ambiguous: Vec<Value> = self.ambiguous.iter().map(|a| json!({"id": a.id.0, "from": a.from, "candidates": a.candidates})).collect();
-        let mut result = json!({"found": found, "missing": self.missing, "ambiguous": ambiguous});
+        let mut result = json!({"found": found, "missing": self.missing, "stale": self.stale, "ambiguous": ambiguous});
         if let Some(revision) = self.snapshot_revision {
             result["snapshotRevision"] = json!(revision);
             if let Some(library) = self.snapshot_library {
@@ -447,12 +451,14 @@ impl FindPlan {
             })
             .collect();
         let missing = v.get("missing").and_then(Value::as_u64).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        let stale = v.get("stale").and_then(Value::as_u64).map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
         FindPlan {
             snapshot_library: v.get("snapshotLibrary").and_then(Value::as_u64),
             snapshot_revision: v.get("snapshotRevision").and_then(Value::as_u64),
             found,
             missing,
             ambiguous,
+            stale,
         }
     }
 }
@@ -598,18 +604,30 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     }
     let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| p.library_file()) == Some(from);
     // A fallback depends on *every* missing photo having had first pick by
-    // content. Undo can restore another photo's missing path without changing
-    // either endpoint of this match. If that pass may be stale, leave the
-    // fallback for a new search. Never re-read files on the session thread.
-    let stale = plan.snapshot_revision.is_some_and(|revision| {
-        revision != s.catalog.revision
-            // Only photo changes matter. Album edits and browsing a Local
-            // folder invalidate catalog-wide tallies but leave these claims intact.
-            && s.catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE)).is_none_or(|ids| !ids.is_empty())
+    // content. A photo whose file or presence changed during the search may
+    // have been checked against a file that is out of date, so its fallback
+    // is left for a new search and reported as stale. Never re-read files on
+    // the session thread. Only photo changes matter: album edits and browsing
+    // a Local folder leave these claims intact.
+    let changed: Option<HashSet<PhotoId>> = match plan.snapshot_revision {
+        Some(revision) if revision != s.catalog.revision => {
+            s.catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE)).map(|ids| ids.into_iter().collect())
+        }
+        _ => Some(HashSet::new()),
+    };
+    // Undo can restore another photo's missing path without changing either
+    // endpoint of a match. A changed photo that knows its content and may be
+    // missing now had no first pick, so it could own any name match's file:
+    // then every fallback waits. So does an unknown set of changes.
+    let may_be_missing = |f: &str| s.media.availability.exists(f) != Some(true);
+    let contender = changed.as_ref().is_none_or(|ids| {
+        ids.iter().filter_map(|&id| s.catalog.photo(id)).any(|p| stored_hash(p).is_some() && p.library_file().is_some_and(may_be_missing))
     });
+    let touched = |id: PhotoId| contender || changed.as_ref().is_some_and(|ids| ids.contains(&id));
     let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
     let mut found = Vec::new();
     let mut missing = plan.missing;
+    let mut stale = 0usize;
     for f in plan.found {
         if !still_at(&s.catalog, f.id, &f.from) {
             continue;
@@ -618,8 +636,12 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         // same path. The worker verified that previous value only.
         let still_verified =
             || f.verified && f.verified_hash.as_deref().is_some_and(|hash| s.catalog.photo(f.id).and_then(|photo| stored_hash(photo)) == Some(hash));
-        if (stale && !still_verified()) || in_use.contains(&f.to) {
+        if in_use.contains(&f.to) {
             missing = missing.saturating_add(1);
+            continue;
+        }
+        if touched(f.id) && !still_verified() {
+            stale = stale.saturating_add(1);
             continue;
         }
         in_use.insert(f.to.clone());
@@ -639,7 +661,7 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
             s.media.forget(f.id);
         }
     }
-    Ok(FindPlan { found, missing, ambiguous, ..FindPlan::default() }.to_json())
+    Ok(FindPlan { found, missing, ambiguous, stale, ..FindPlan::default() }.to_json())
 }
 
 /// Search `folder` (recursively) for each missing photo's file ([`plan_find_missing`]) and
@@ -682,7 +704,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content, verified: the content hash matched}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
+            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content, verified: the content hash matched}], missing, stale (matches left out because the photos changed during the search: search again), ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
             always,
             find_missing
         ),

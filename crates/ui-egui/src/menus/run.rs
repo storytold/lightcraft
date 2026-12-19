@@ -2680,11 +2680,18 @@ fn find_missing_done(app: &mut LightcraftApp, ctx: &egui::Context, plan: Result<
         Ok(v) => {
             let n = v["found"].as_array().map_or(0, Vec::len);
             let left = v["missing"].as_u64().unwrap_or(0);
+            let stale = v["stale"].as_u64().unwrap_or(0);
             let unsure = v["ambiguous"].as_array().map_or(0, Vec::len);
             let unsure = if unsure > 0 {
                 crate::i18n::tr_format!(" ({unsure} with several look-alike files: use Locate)", unsure = unsure)
             } else {
                 String::new()
+            };
+            // matches found but out of date: a new search would likely find them
+            let unsure = if stale > 0 {
+                unsure + &crate::i18n::tr_format!(" ({stale} changed during the search: search again)", stale = stale)
+            } else {
+                unsure
             };
             app.toast(
                 ctx,
