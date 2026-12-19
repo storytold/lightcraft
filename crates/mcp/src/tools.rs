@@ -167,7 +167,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             "Query photos",
             "List photos (id, file name, size, rating, flag, edited…). Without filter/sort: the current library view.",
             json!({
-                "filter": {"type": "object", "description": "Catalog Filter JSON (e.g. {\"rating\": 3, \"text\": \"-keyword:Travel\"} excludes Travel and its subkeywords). Unknown filter fields are errors.", "additionalProperties": true},
+                "filter": {"type": "object", "description": "Catalog Filter JSON (e.g. {\"rating\": 3, \"missing\": \"caption\"} for photos with at least three stars and no caption; {\"text\": \"-keyword:Travel\"} excludes Travel and its subkeywords). Unknown filter fields are errors.", "additionalProperties": true},
                 "sort": {"type": "object", "additionalProperties": true},
                 "offset": {"type": "integer"},
                 "limit": {"type": "integer", "description": "Default 200"}
@@ -271,6 +271,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "startNumber": {"type": "integer", "description": "First {seq} value (default 1)"},
                     "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "none"]},
                     "removeLocation": {"type": "boolean"},
+                    "filmCameraAsExif": {"type": "boolean", "description": "Write the photo's film camera and film lens as the file's camera Model and LensModel (default false: they stay the scanner's); the replaced device is kept in the file's lc:scanCamera and lc:scanLens. Only with metadata all and a rendered format: not for original or dng, which copy the source file's own Exif, and not for avif, which has no XMP to keep them in (its Model and LensModel stay the scanner's); rendereddng is rendered"},
                     "colorSpace": {"type": "string", "enum": ["srgb", "displayP3", "adobeRgb", "proPhoto", "rec2020"], "description": "Output colour space (default sRGB; AVIF is always sRGB; lossy JPEG XL writes adobeRgb/proPhoto as rec2020). adobeRgb = Adobe RGB (1998) compatible; the embedded ICC profile is generated from the published primaries"},
                     // the values in words, not an `enum`: the Gemini API refuses a tool list with a non-string enum (issue #4496)
                     "bitDepth": {"type": "integer", "description": "Bits per channel (8, 10, 16 or 32): PNG 8|16 (default 8), TIFF 8|16|32 (default 16; 32 = linear float with a linear profile), PSD 8|16 (default 16), AVIF 8|10, JPEG XL 8|16; JPEG/WebP are 8-bit"},
@@ -632,7 +633,19 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
 }
 
 fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
-    b.call("engine.execute", json!({"command": command, "params": params}))
+    use serde::Deserialize;
+    let needs_confirmation = if command == "catalog.query"
+        && let Some(filter) = params.get("filter").filter(|f| f.get("missing").is_some() || f.get("ruleSet").is_some())
+    {
+        lightcraft_engine::catalog::Filter::deserialize(filter).map_err(|e| format!("catalog.query: {e}"))?.tests_missing_metadata()
+    } else {
+        false
+    };
+    let result = b.call("engine.execute", json!({"command": command, "params": params}))?;
+    if needs_confirmation && result.get("missingMetadataApplied").and_then(Value::as_bool) != Some(true) {
+        return Err("The connected app did not confirm the missing metadata filter. Update the app before using this filter.".into());
+    }
+    Ok(result)
 }
 
 /// Make `args.id` (if any) the active photo.
@@ -1026,6 +1039,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                         "startNumber",
                         "metadata",
                         "removeLocation",
+                        "filmCameraAsExif",
                         "rights",
                         "watermark",
                         "colorSpace",

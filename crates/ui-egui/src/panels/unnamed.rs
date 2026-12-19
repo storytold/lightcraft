@@ -28,7 +28,7 @@ pub struct UnnamedFace {
 /// What `faces.unnamed` said.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Unnamed {
-    /// Unnamed faces in the library (more than are listed when the list was cut).
+    /// Unnamed faces in the photos the view shows (more than are listed when the list was cut).
     pub total: usize,
     pub faces: Vec<UnnamedFace>,
     /// Look-alikes are next to each other.
@@ -83,6 +83,8 @@ pub struct Asked {
     /// How many faces the scan has learned, and whether it is still at it.
     indexed: u64,
     scanning: bool,
+    /// What the view shows ([`crate::Caches::people_scope`], hashed): another one is another list.
+    scope: u64,
     /// How many times the engine finished putting the faces in order.
     orders_done: u64,
     /// How many of the orders that come in next are shown at once, even while the scan holds the list back: two after an
@@ -93,13 +95,17 @@ pub struct Asked {
 }
 
 impl Asked {
-    pub fn now(app: &LightcraftApp, at: f64) -> Asked {
+    pub fn now(app: &mut LightcraftApp, at: f64) -> Asked {
+        use std::hash::{Hash, Hasher};
         let revision = app.session.catalog.revision;
+        let mut scope = std::collections::hash_map::DefaultHasher::new();
+        app.caches.people_scope(&app.session).hash(&mut scope);
         Asked {
             revision,
             edits: revision.wrapping_sub(app.caches.faces_scan_revisions),
             indexed: app.caches.faces_indexed,
             scanning: app.caches.faces_pending > 0,
+            scope: scope.finish(),
             orders_done: app.caches.faces_orders_done,
             after_edit: 0,
             at,
@@ -110,7 +116,7 @@ impl Asked {
     fn shown_at_once(&self, before: Option<&Asked>, ordering: bool) -> u8 {
         match before {
             _ if !ordering => 0,
-            Some(then) if then.edits == self.edits => {
+            Some(then) if then.edits == self.edits && then.scope == self.scope => {
                 if then.orders_done != self.orders_done {
                     then.after_edit.saturating_sub(1)
                 } else {
@@ -126,7 +132,7 @@ impl Asked {
     /// meanwhile waits with it, since asking would start the next one and the scan would have one going all the time.
     fn is_out_of_date(&self, list: &Unnamed, now: &Asked) -> bool {
         let scan_found = self.revision != now.revision || self.indexed != now.indexed;
-        if self.edits != now.edits || (self.after_edit > 0 && self.orders_done != now.orders_done) {
+        if self.edits != now.edits || self.scope != now.scope || (self.after_edit > 0 && self.orders_done != now.orders_done) {
             true
         } else if scan_found && now.scanning && !list.faces.is_empty() && !list.is_waiting() {
             now.at - self.at >= SCAN_REFRESH
@@ -136,16 +142,17 @@ impl Asked {
     }
 }
 
-/// The unnamed faces, asked for again only when something changed ([`Asked::is_out_of_date`]). The question never waits for
-/// the faces to be put in order: the last finished order is shown until the next one comes in.
+/// The unnamed faces in the photos the view shows (its source and filter bar), asked for again only when something changed
+/// ([`Asked::is_out_of_date`]). The question never waits for the faces to be put in order: the last finished order is shown
+/// until the next one comes in.
 pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
-    let mut asked = Asked::now(app, now);
+    let mut asked = Asked::now(&mut *app, now);
     if let Some((then, list)) = &app.caches.unnamed
         && !then.is_out_of_date(list, &asked)
     {
         return list.clone();
     }
-    let v = app.session.execute("faces.unnamed", &json!({"wait": false})).unwrap_or(Value::Null);
+    let v = app.session.execute("faces.unnamed", &json!({"scope": "view", "wait": false})).unwrap_or(Value::Null);
     let list = Arc::new(parse(&v));
     // only while an order is on its way is there one to be shown at once
     asked.after_edit = asked.shown_at_once(app.caches.unnamed.as_ref().map(|(then, _)| then), list.ordering);
@@ -413,7 +420,7 @@ mod tests {
     fn the_list_is_asked_for_again_at_once_after_an_edit_and_now_and_then_while_the_scan_finds_faces() {
         let face = UnnamedFace { photo: 1, index: 0, view: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 }, suggestion: None };
         let list = Unnamed { total: 1, faces: vec![face], ordered: true, ready: true, ordering: true };
-        let then = Asked { revision: 5, edits: 5, indexed: 10, scanning: true, orders_done: 1, after_edit: 0, at: 100.0 };
+        let then = Asked { revision: 5, edits: 5, indexed: 10, scanning: true, scope: 7, orders_done: 1, after_edit: 0, at: 100.0 };
         let soon = Asked { at: 100.1, ..then };
         assert!(!then.is_out_of_date(&list, &soon), "nothing changed");
         assert!(then.is_out_of_date(&list, &Asked { orders_done: 2, ..soon }), "the order came in");
@@ -441,6 +448,9 @@ mod tests {
         assert_eq!(last.shown_at_once(Some(&second), true), 0, "and then the scan waits again");
         assert!(!then.is_out_of_date(&list, &Asked { orders_done: 2, ..found }), "an ask that was not an edit waits");
         assert!(then.is_out_of_date(&list, &Asked { revision: 7, edits: 6, ..found }));
+        // the view shows other photos now
+        assert!(then.is_out_of_date(&list, &Asked { scope: 8, ..soon }));
+        assert_eq!(Asked { scope: 8, ..soon }.shown_at_once(Some(&then), true), 2, "and its order is shown when it is ready");
         // with no faces on screen, what the scan finds is shown as it comes
         let first = Unnamed { ordered: false, ..list };
         assert!(first.is_waiting() && then.is_out_of_date(&first, &found));

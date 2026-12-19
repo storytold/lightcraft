@@ -132,3 +132,146 @@ fn curve_presets_over_the_limit_are_not_called_unreadable() {
     assert!(!t.contains("not readable"), "{t}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A profile written as XMP (`crs:PresetType="Look"`, issue #1001) is a profile, not a preset: the
+/// toast says it was imported and, in one line, that its colour table isn't supported yet (no
+/// field names).
+#[test]
+fn a_look_xmp_is_reported_as_a_profile() {
+    let dir = temp_dir("look");
+    let xmp = dir.join("mb1.xmp");
+    let table = "0F1E2D3C4B5A69788796A5B4C3D2E1F0";
+    std::fs::write(
+        &xmp,
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Look"
+   crs:Cluster="Test Pack" crs:UUID="A1B2C3D4E5F60718293A4B5C6D7E8F90" crs:SupportsAmount="True" crs:Highlights2012="-6"
+   crs:ConvertToGrayscale="False" crs:RGBTable="{table}" crs:Table_{table}="QmFzZTY0IGlzIG5vdCB0aGUgcmVhbCBlbmNvZGluZw" crs:HasSettings="True">
+  <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">mb1 profile</rdf:li></rdf:Alt></crs:Name>
+ </rdf:Description></rdf:RDF></x:xmpmeta>"#
+        ),
+    )
+    .unwrap();
+    let mut h = app();
+    let r = import(&mut h, &[&xmp]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("Imported 1 profile") && t.contains("its colour table isn't supported yet"), "{t}");
+    assert!(!t.contains("preset") && !t.contains("Table"), "{t}");
+    assert!(h.app.session.presets.iter().all(|p| p.builtin), "no preset was made");
+    // the same file again: the profile is there already (updated from it), not "no new presets",
+    // and its colour table is still reported
+    let r = import(&mut h, &[&xmp]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("1 profile already imported") && t.contains("its colour table isn't supported yet"), "{t}");
+    assert!(!t.contains("No new presets"), "{t}");
+    // in a zip (handed to both halves of the import): reported once, as imported
+    let zip = dir.join("pack.zip");
+    let text = std::fs::read(&xmp).unwrap();
+    std::fs::write(&zip, zip_of("Pack/other.xmp", &String::from_utf8(text).unwrap().replace("A1B2C3D4", "FFFFFFFF").replace("mb1 profile", "other")))
+        .unwrap();
+    let r = import(&mut h, &[&zip]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert_eq!(t.matches("profile").count(), 1, "one sentence for the profile: {t}");
+    assert!(t.contains("Imported 1 profile"), "{t}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A zip with one stored entry (the reader doesn't check the CRC: left 0).
+fn zip_of(name: &str, text: &str) -> Vec<u8> {
+    let data = text.as_bytes();
+    let head = |sig: &[u8], out: &mut Vec<u8>, central: bool| {
+        out.extend_from_slice(sig);
+        if central {
+            out.extend_from_slice(&20u16.to_le_bytes());
+        }
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&[0; 4]); // flags, method (stored)
+        out.extend_from_slice(&[0; 8]); // time, date, crc
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+    };
+    let mut out = Vec::new();
+    head(b"PK\x03\x04", &mut out, false);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(data);
+    let mut central = Vec::new();
+    head(b"PK\x01\x02", &mut central, true);
+    central.extend_from_slice(&[0; 10]);
+    central.extend_from_slice(&0u32.to_le_bytes());
+    central.extend_from_slice(name.as_bytes());
+    let cd = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// A profile XMP file `name` in `group`, with `uuid` (none when empty).
+fn look_file(name: &str, uuid: &str) -> String {
+    let uuid = if uuid.is_empty() { String::new() } else { format!(r#"crs:UUID="{uuid}""#) };
+    format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+ <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Look"
+   crs:Cluster="Refused Pack" {uuid} crs:SupportsAmount="True" crs:Contrast2012="+10" crs:HasSettings="True">
+  <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">{name}</rdf:li></rdf:Alt></crs:Name>
+ </rdf:Description></rdf:RDF></x:xmpmeta>"#
+    )
+}
+
+/// A profile file the import leaves out (`not imported`: without a UUID, it has the name and group of two profiles
+/// with different UUIDs) is said as a file that wasn't imported, once, also when the folder goes to both halves of
+/// the import. Before, the toast said only that the other two were imported, a full success.
+#[test]
+fn a_profile_file_left_out_is_said() {
+    let dir = temp_dir("refused");
+    let pack = dir.join("Refused Pack");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(pack.join("a.xmp"), look_file("Twin", "AAAA0001")).unwrap();
+    std::fs::write(pack.join("b.xmp"), look_file("Twin", "BBBB0002")).unwrap();
+    std::fs::write(pack.join("plain.xmp"), look_file("Twin", "")).unwrap();
+    let mut h = app();
+    let r = import(&mut h, &[&pack]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("Imported 2 profiles"), "{t}");
+    assert_eq!(t.matches("plain: not imported").count(), 1, "the file left out, once: {t}");
+    assert!(t.contains("1 failed"), "{t}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Import Presets with a pack's zip and a newer file of one of its profiles (the same UUID, now made for one camera):
+/// the zip goes to both halves, the file to the preset half alone, whose batch keeps the newer version. The toast says
+/// the profile once, with what the newer version says (its camera). Before, the preset half's row was dropped as
+/// already announced by the profile half, and the camera restriction was never said.
+#[test]
+fn a_newer_file_of_a_zipped_profile_is_said_once_with_its_notes() {
+    let dir = temp_dir("newerfile");
+    let zip = dir.join("pack.zip");
+    std::fs::write(&zip, zip_of("Pack/versioned.xmp", &look_file("Versioned", "CCCC0003"))).unwrap();
+    let newer = dir.join("versioned.xmp");
+    std::fs::write(
+        &newer,
+        look_file("Versioned", "CCCC0003").replace(r#"crs:HasSettings"#, r#"crs:CameraModelRestriction="Test Cam X1" crs:HasSettings"#),
+    )
+    .unwrap();
+    let mut h = app();
+    let r = import(&mut h, &[&zip, &newer]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("Imported 1 profile"), "{t}");
+    assert!(t.contains("Test Cam X1"), "the newer version's camera is said: {t}");
+    assert_eq!(t.matches("profile").count(), 1, "one sentence for the profile: {t}");
+    let p = h.app.session.lut_profiles.iter().find(|p| p.name == "Versioned").unwrap();
+    assert_eq!(p.camera_model(), Some("Test Cam X1"), "the newer version is the one kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}

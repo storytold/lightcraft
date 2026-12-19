@@ -574,7 +574,8 @@ impl Serialize for PhotoRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let p = self.0;
         let skip = (!self.1).then_some("text");
-        let mut out = serializer.serialize_struct("CatalogPhotoArchive", 9)?;
+        let captioned = !p.caption.is_empty();
+        let mut out = serializer.serialize_struct("CatalogPhotoArchive", 10 + usize::from(captioned))?;
         out.serialize_field("source_id", &p.source_id)?;
         out.serialize_field("uuid", &p.uuid)?;
         out.serialize_field("path", &p.path)?;
@@ -585,6 +586,13 @@ impl Serialize for PhotoRef<'_> {
         out.serialize_field("keywords", &p.keywords)?;
         out.serialize_field("history", &RowSeq(&p.history, skip))?;
         out.serialize_field("snapshots", &RowSeq(&p.snapshots, skip))?;
+        // a caption only Lightroom's IPTC table holds is in no other column: the recovery copy keeps it (#4043). An
+        // empty one is left out, so a captionless catalog archives byte for byte as before and reuses its older copy.
+        if captioned {
+            out.serialize_field("caption", &p.caption)?;
+        } else {
+            out.skip_field("caption")?;
+        }
         out.end()
     }
 }
@@ -653,6 +661,7 @@ mod tests {
             history: vec![BTreeMap::from([("text".into(), serde_json::json!("step")), ("curve".into(), serde_json::json!([0, 128, 255]))])],
             snapshots: vec![BTreeMap::from([("name".into(), serde_json::json!("before"))])],
             original: crate::lightroom_catalog::Original::Local,
+            caption: "Only in IPTC".into(),
         };
         CatalogImport {
             source: "source.lrcat".into(),
@@ -745,6 +754,7 @@ mod tests {
                     ])],
                     snapshots: vec![BTreeMap::from([("name".into(), serde_json::json!("Before")), ("text".into(), serde_json::json!("s = {}"))])],
                     original: crate::lightroom_catalog::Original::Local,
+                    caption: String::new(),
                 }
             })
             .collect();
@@ -814,12 +824,54 @@ mod tests {
         assert_eq!(decoded["photos"][0]["history"].as_array().unwrap().len(), 1);
         assert_eq!(decoded["photos"][0]["history"][0]["curve"], serde_json::json!([0, 128, 255]));
         assert_eq!(decoded["photos"][0]["snapshots"].as_array().unwrap().len(), 1);
+        // the caption from Lightroom's IPTC table, read back as the photo had it (#4043)
+        let photo: CatalogPhoto = serde_json::from_value(decoded["photos"][0].clone()).unwrap();
+        assert_eq!(photo.caption, "Only in IPTC");
         assert_eq!(decoded["collections"].as_array().unwrap().len(), 1);
         assert_eq!(decoded["collections"][0]["name"], serde_json::json!("Keepers"));
         assert_eq!(decoded["members"].as_array().unwrap().len(), 1);
         assert_eq!(decoded["members"][0]["image"], serde_json::json!(7));
         assert_eq!(decoded["collection_content"].as_array().unwrap().len(), 1);
         assert_eq!(decoded["warnings"], serde_json::json!(["one warning"]));
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    /// An archive written before captions were archived has no `caption` field. A captionless catalog still archives
+    /// without one, so storing it again reuses that copy (deduplication compares bytes) instead of adding one that
+    /// retires another, and it reads back with an empty caption (#4043).
+    #[test]
+    fn a_captionless_catalog_reuses_its_archive_from_before_captions() {
+        let path = tempdir();
+        let mut input = rich_data();
+        input.photos[0].caption.clear();
+        // the copy an earlier build wrote: this archive's JSON without the caption field it did not know, recompressed
+        let written = store(&path, &rich_data()).unwrap().path;
+        let json = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&fs::read(&written).unwrap()[HEADER.len()..], MAX_ARCHIVE_BYTES as usize)
+            .unwrap();
+        let json = String::from_utf8(json).unwrap().replace(r#","caption":"Only in IPTC""#, "");
+        assert!(!json.contains("caption"), "the earlier format has no caption field");
+        fs::remove_file(&written).unwrap();
+        let older = path.join("lightroom-import-0.lca");
+        let mut bytes = Vec::new();
+        {
+            let mut sink = BoundedWriter { inner: &mut bytes, total: 0 };
+            sink.write_all(HEADER).unwrap();
+            let mut compressor = ZlibWriter::new(&mut sink);
+            compressor.write_all(json.as_bytes()).unwrap();
+            compressor.finish().unwrap();
+        }
+        fs::write(&older, bytes).unwrap();
+        let decoded = crate::lightroom_fixture::read_archive(&older);
+        let photo: CatalogPhoto = serde_json::from_value(decoded["photos"][0].clone()).unwrap();
+        assert_eq!(photo.caption, "", "an archive without captions reads as captionless");
+        assert_eq!(photo.uuid, "uuid-7");
+        assert_eq!(store(&path, &input).unwrap().path, older);
+        assert_eq!(managed_count(&path), 1);
+        // a caption still makes a new copy that keeps it
+        input.photos[0].caption = "Only in IPTC".into();
+        let captioned = store(&path, &input).unwrap().path;
+        assert_ne!(captioned, older);
+        assert_eq!(crate::lightroom_fixture::read_archive(&captioned)["photos"][0]["caption"], serde_json::json!("Only in IPTC"));
         fs::remove_dir_all(path).unwrap();
     }
 

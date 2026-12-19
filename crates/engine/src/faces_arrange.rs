@@ -124,8 +124,8 @@ fn suggest(input: &Input, people: &HashMap<String, Scores>, place: usize) -> Opt
     matching::suggest(&best, input.threshold, input.margin).map(|s| (s.name, s.score))
 }
 
-/// The state of the library a run is for: the catalog's revision and the face index's generation.
-pub(crate) type Stamp = (u64, u64);
+/// The state a run is for: the catalog's revision, the face index's generation and which faces were asked for.
+pub(crate) type Stamp = (u64, u64, u64);
 
 /// The runs, one at a time, and what the last one worked out.
 #[derive(Default)]

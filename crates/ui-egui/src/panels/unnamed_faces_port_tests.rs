@@ -48,7 +48,7 @@ impl Panel {
                 })
                 .collect(),
         };
-        app.caches.unnamed = Some((Asked::now(&app, 0.0), Arc::new(list.clone())));
+        app.caches.unnamed = Some((Asked::now(&mut app, 0.0), Arc::new(list.clone())));
         let view = HeadlessView::new();
         app.install_framework(&view.ctx);
         Self { app, view, list, now: 0.0, rects: vec![], hits: vec![], elements: vec![] }
