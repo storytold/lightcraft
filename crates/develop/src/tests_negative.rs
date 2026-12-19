@@ -281,3 +281,66 @@ fn a_preset_from_an_unconverted_photo_keeps_its_measurement_and_no_conversion() 
     assert!(keys.contains(&"measured") && !keys.contains(&"enabled"), "{keys:?}");
     assert!(crate::presets::preset_settings(&s, &[SettingsGroup::ConvertNegative]).get("negative").is_none());
 }
+
+/// The ids of the Advanced toning controls, with a value off the default for each.
+const TONING: [(&str, f64); 11] = [
+    ("negative.separation", 20.0),
+    ("negative.highlightHue", 45.0),
+    ("negative.highlightAmount", 60.0),
+    ("negative.highlightReach", 70.0),
+    ("negative.shadowHue", 220.0),
+    ("negative.shadowAmount", 35.0),
+    ("negative.shadowReach", 10.0),
+    ("negative.midHue", 120.0),
+    ("negative.midAmount", 25.0),
+    ("negative.highlightRolloff", 40.0),
+    ("negative.shadowRolloff", 80.0),
+];
+
+#[test]
+fn the_toning_controls_are_not_written_at_their_defaults_and_stated_values_round_trip() {
+    let plain = on();
+    let negative = plain.to_json()["negative"].clone();
+    for (id, _) in TONING {
+        let key = id.trim_start_matches("negative.");
+        assert!(controls::find(id).is_some(), "{id}");
+        // (the JSON keys are snake case)
+        assert!(
+            negative.as_object().unwrap().keys().all(|k| k.replace('_', "").to_lowercase() != key.to_lowercase()),
+            "{id} is written at its default"
+        );
+    }
+    let mut s = plain.clone();
+    for (id, v) in TONING {
+        assert!(controls::set(&mut s, id, v), "{id}");
+        assert_eq!(controls::get(&s, id), Some(v), "{id}");
+    }
+    assert_ne!(s.hash64(), plain.hash64());
+    assert_eq!(DevelopSettings::from_json(&s.to_json()).unwrap(), s);
+    // copying states them all, so a photo at the defaults resets the target's
+    let copied = s.merged(&plain.to_json_for_merge()).unwrap();
+    assert_eq!(copied.negative, plain.negative);
+    // a file that predates them reads at the defaults
+    let old = DevelopSettings::from_json(&json!({"negative": {"enabled": true}})).unwrap();
+    assert_eq!(controls::get(&old, "negative.highlightReach"), Some(30.0));
+    assert_eq!(controls::get(&old, "negative.separation"), Some(0.0));
+}
+
+#[test]
+fn untrusted_toning_values_are_fitted_to_their_ranges() {
+    let read = |k: &str, v: serde_json::Value| {
+        DevelopSettings::from_untrusted_json(&json!({"negative": {"enabled": true, k: v}})).map(|s| s.negative.sanitized())
+    };
+    assert_eq!(read("separation", json!(900.0)).unwrap().separation, 50.0);
+    // a hue goes round the circle rather than stopping at its end
+    assert_eq!(read("highlight_hue", json!(9100.0)).unwrap().highlight_hue, 100.0);
+    assert_eq!(read("shadow_hue", json!(400.0)).unwrap().shadow_hue, 40.0);
+    assert_eq!(read("mid_hue", json!(-30.0)).unwrap().mid_hue, 330.0);
+    assert_eq!(read("mid_hue", json!(360.0)).unwrap().mid_hue, 360.0);
+    assert_eq!(read("shadow_amount", json!(-5.0)).unwrap().shadow_amount, 0.0);
+    assert_eq!(read("shadow_reach", json!(101.0)).unwrap().shadow_reach, 100.0);
+    assert_eq!(read("highlight_rolloff", json!(1e9)).unwrap().highlight_rolloff, 100.0);
+    assert!(read("mid_amount", json!("x")).is_err());
+    let hostile = Negative { highlight_reach: f64::NAN, mid_hue: f64::INFINITY, separation: f64::NAN, ..Negative::default() }.sanitized();
+    assert_eq!((hostile.highlight_reach, hostile.mid_hue, hostile.separation), (30.0, 0.0, 0.0));
+}

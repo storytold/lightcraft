@@ -33,6 +33,58 @@ pub fn has_focus(ctx: &egui::Context) -> bool {
     focused.is_some() && focused == ctx.data(|d| d.get_temp::<Id>(focused_key()))
 }
 
+/// Shortcuts run before the next canvas pass. Transfer ownership together with
+/// focus so that even a key repeat in that first frame stays on the overlay.
+pub fn focus_box(ctx: &egui::Context, id: Id) {
+    ctx.memory_mut(|m| m.request_focus(id));
+    mark_focused(ctx, id);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("lc-box-delete"), id));
+}
+
+/// After removal, repeated Delete belongs to the overlay. It has no handle
+/// to move or activate, so leave navigation and activation to the app.
+pub fn focus_box_overlay(ctx: &egui::Context, id: Id) {
+    ctx.memory_mut(|m| m.request_focus(id));
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::unique("lc-box-overlay"), id);
+        d.insert_temp(Id::unique("lc-box-delete"), id);
+    });
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BoxFocus {
+    Overlay,
+    Handle,
+}
+
+pub fn box_focus(ctx: &egui::Context) -> Option<BoxFocus> {
+    let id = ctx.memory(|m| m.focused())?;
+    ctx.data(|d| {
+        if d.get_temp::<Id>(Id::unique("lc-box-overlay")) == Some(id) {
+            Some(BoxFocus::Overlay)
+        } else if d.get_temp::<Id>(Id::unique("lc-box-delete")) == Some(id) {
+            Some(BoxFocus::Handle)
+        } else {
+            None
+        }
+    })
+}
+
+// The modifiers can change again before this frame is drawn.
+fn plain_box_delete(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Key { key: Key::Delete | Key::Backspace, pressed: true, modifiers, .. } if modifiers.is_none())
+}
+
+/// A focused box owns Delete and Backspace. Other handles leave the photo shortcuts alone.
+pub fn box_delete(ui: &Ui, id: Id) -> bool {
+    ui.data_mut(|d| d.insert_temp(Id::unique("lc-box-delete"), id));
+    ui.input_mut(|i| {
+        let before = i.events.len();
+        i.events.retain(|e| !plain_box_delete(e));
+        i.events.len() != before
+    })
+}
+
 /// What the keys did to a focused handle this frame.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct HandleKeys {
@@ -107,9 +159,13 @@ pub fn read_keys(ui: &Ui, key: &str) -> HandleKeys {
         if dx != 0.0 || dy != 0.0 {
             out.delta = Some((dx, dy));
         }
-        out.activated = i.consume_key(egui::Modifiers::NONE, Key::Enter) || i.consume_key(egui::Modifiers::NONE, Key::Space);
+        out.activated = activate(i);
     });
     out
+}
+
+pub fn activate(i: &mut egui::InputState) -> bool {
+    i.consume_key(egui::Modifiers::NONE, Key::Enter) || i.consume_key(egui::Modifiers::NONE, Key::Space)
 }
 
 #[cfg(test)]

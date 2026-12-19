@@ -532,6 +532,11 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.vignette.amount = -40.0;
             s.vignette.style = VignetteStyle::PaintOverlay;
         }),
+        ("vignette (paint, process V19)", |s| {
+            s.process = Process::V19.version();
+            s.vignette.amount = -40.0;
+            s.vignette.style = VignetteStyle::PaintOverlay;
+        }),
         ("grain", |s| {
             s.grain.amount = 50.0;
             s.grain.size = 40.0;
@@ -1098,8 +1103,13 @@ fn display_exposure_shoulder_matches() {
         // Dehaze before the compression, in the plain gain's domain of its airlight, on both
         s.effects.dehaze = 60.0;
         check(&format!("V22 display Exposure +{ev}, Highlights -60, Dehaze 60"), &src, &info, &s, &req);
+        // a negative Dehaze adds its haze after the compression, towards the compressed airlight, on both
+        s.effects.dehaze = -60.0;
+        check(&format!("V22 display Exposure +{ev}, Highlights -60, Dehaze -60"), &src, &info, &s, &req);
         // an existing V19 edit keeps its plain gain on both
         s.process = Process::V19.version();
+        check(&format!("V19 display Exposure +{ev}, Highlights -60, Dehaze -60"), &src, &info, &s, &req);
+        s.effects.dehaze = 60.0;
         check(&format!("V19 display Exposure +{ev}, Highlights -60, Dehaze 60"), &src, &info, &s, &req);
     }
     // a mask brightening the whole frame takes the same shoulder on its own gain, on both
@@ -1775,9 +1785,11 @@ fn lut_profiles_match() {
         return;
     }
     let src = scene(1, 900, 600);
-    let raw = SourceInfo { raw: true, ..Default::default() };
-    lightcraft_pipeline::lut::register("lut:gpu-test-17", look_lut(17, 1.0));
-    lightcraft_pipeline::lut::register("lut:gpu-test-domain", look_lut(9, 1.2));
+    let mut raw = SourceInfo { raw: true, ..Default::default() };
+    // (the render resolves imported profiles through its source info's snapshot of them)
+    for (id, lut) in [("lut:gpu-test-17", look_lut(17, 1.0)), ("lut:gpu-test-domain", look_lut(9, 1.2))] {
+        raw.profiles.set(id, lightcraft_pipeline::imported::Registration { lut: Some(lut), ..Default::default() });
+    }
     for (id, amount) in [("lut:gpu-test-17", 100.0), ("lut:gpu-test-17", 160.0), ("lut:gpu-test-domain", 60.0)] {
         for (name, edit) in [("default", (|_| {}) as Edit), ("saturated + curves + grain", saturated as Edit)] {
             let mut s = DevelopSettings::default();
@@ -1847,7 +1859,8 @@ fn hdr_float_render_matches() {
         s.light.blacks = -30.0;
         check_hdr(&format!("{p:?} HDR typical"), &src, &raw, &s, &req, true);
     }
-    lightcraft_pipeline::lut::register("lut:gpu-test-hdr", look_lut(17, 1.0));
+    let mut with_lut = raw.clone();
+    with_lut.profiles.set("lut:gpu-test-hdr", lightcraft_pipeline::imported::Registration { lut: Some(look_lut(17, 1.0)), ..Default::default() });
     let cases: [(&str, Edit); 7] = [
         ("HDR vignette out", |s| s.vignette.amount = -40.0),
         ("HDR vignette lighten", |s| s.vignette.amount = 40.0),
@@ -1871,7 +1884,39 @@ fn hdr_float_render_matches() {
     for (name, edit) in cases {
         let mut s = hdr(Process::LATEST);
         edit(&mut s);
-        check_hdr(name, &src, &raw, &s, &req, true);
+        check_hdr(name, &src, &with_lut, &s, &req, true);
+    }
+    // a profile made for SDR only: the photo's darkening vignette darkens the range up to SDR white and keeps the
+    // headroom above it (`VIG_KEEP`), in each style
+    // (a look that changes the photo, at Amount 100: an empty one, or one at 0 %, isn't in the render at all, and being
+    // made for SDR only then keeps nothing)
+    let mut look_settings = DevelopSettings::default();
+    look_settings.light.contrast = 30.0;
+    let look = lightcraft_pipeline::profiles::Look::new(&look_settings, true);
+    let (mut sdr_only, mut not_sdr_only) = (raw.clone(), raw.clone());
+    let reg = |sdr_only: bool| lightcraft_pipeline::imported::Registration { look: Some(look.clone()), sdr_only, ..Default::default() };
+    sdr_only.profiles.set("lut:gpu-test-sdr-only", reg(true));
+    not_sdr_only.profiles.set("lut:gpu-test-sdr-only", reg(false));
+    for style in [VignetteStyle::HighlightPriority, VignetteStyle::PaintOverlay, VignetteStyle::ColorPriority] {
+        let mut s = hdr(Process::LATEST);
+        s.profile.id = "lut:gpu-test-sdr-only".into();
+        s.profile.amount = 100.0;
+        s.vignette.amount = -60.0;
+        s.vignette.style = style;
+        s.vignette.highlights = 50.0;
+        // the headroom kept (`VIG_KEEP`) shows on the CPU first: a bright vignetted pixel differs from the same look
+        // without the flag, so the comparison below covers that branch
+        let float = |info: &SourceInfo| {
+            let r = render(&src, info, &s, &RenderRequest { depth: lightcraft_pipeline::OutputDepth::F32Hdr, ..req });
+            match r.deep.map(|d| d.samples) {
+                Some(lightcraft_pipeline::DeepSamples::F32(v)) => v,
+                _ => panic!("float samples"),
+            }
+        };
+        let (kept, plain) = (float(&sdr_only), float(&not_sdr_only));
+        let bright_differs = kept.iter().zip(&plain).any(|(a, b)| a.max(*b) > 1.0 && (a - b).abs() > 1e-3);
+        assert!(bright_differs, "{style:?}: being made for SDR only keeps the vignetted headroom");
+        check_hdr(&format!("HDR SDR-only vignette {style:?}"), &src, &sdr_only, &s, &req, true);
     }
     // Apple ProRAW: Lightroom's chain with the highlights lifted past white
     let proraw = SourceInfo { proraw: Some(proraw_tone()), ..raw.clone() };

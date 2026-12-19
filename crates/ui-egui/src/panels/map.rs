@@ -46,9 +46,17 @@ use crate::theme::Tokens;
 
 /// Height of the map's bottom toolbar (Map Style, zoom, Lock Markers, credit).
 const TOOLBAR_H: f32 = 36.0;
-/// The navigator panel's width, and the least the map keeps beside it (narrower: the panel isn't drawn).
-const NAVIGATOR_W: f32 = 220.0;
+/// The navigator panel's width (its edge drags it, `map.navigatorWidth`), and the least the map keeps
+/// beside it (no room for the panel's least width: the panel isn't drawn).
+pub(crate) const NAVIGATOR_WIDTH: crate::state::PanelWidth = crate::state::PanelWidth { min: 180.0, default: 220.0, max: 420.0 };
 const MIN_MAP_W: f32 = 240.0;
+
+/// The navigator panel's width for a map view `room` wide: the one asked for, within the limits and
+/// leaving the map [`MIN_MAP_W`]; `None` when even its least width leaves too little.
+fn navigator_width(asked: f32, room: f32) -> Option<f32> {
+    let w = NAVIGATOR_WIDTH.clamp(asked).min(room - MIN_MAP_W);
+    (w >= NAVIGATOR_WIDTH.min).then_some(w)
+}
 
 /// Height of the location filter bar over the top of the map, with its margin.
 const FILTER_BAR_H: f32 = 50.0;
@@ -80,15 +88,16 @@ pub struct Points {
     pub points: Vec<MapPoint>,
     /// Photos of the list without a valid position.
     pub without: usize,
-    /// Each saved location's photos among [`Points::points`] (by location id), and the saved
-    /// locations' membership revision (`membership_revision()`: what the locations and folders
-    /// hold, which opening, closing or renaming a folder leaves alone) they were found for: found
-    /// again only when the points (a new [`Points`]) or what the locations hold change, not every frame.
-    inside: Option<(u64, std::collections::HashMap<u64, Vec<u64>>)>,
-    /// How many of [`Points::points`] each location folder holds (every location inside it, at any
-    /// depth, each photo once), found with [`Points::inside`] for the same revision. Only the count is
-    /// kept: the list works out a folder's checkbox from its locations.
-    folder_inside: std::collections::HashMap<u64, usize>,
+    /// Each saved location's photos among [`Points::points`] (by location id; while the location
+    /// filter narrows, only those it leaves), and the saved locations' membership revision
+    /// (`membership_revision()`: what the locations and folders hold, which opening, closing or renaming
+    /// a folder leaves alone) and the narrowed list's generation (0: none) they were found for: found
+    /// again only when the points (a new [`Points`]), what the locations hold or the narrowing change,
+    /// not every frame.
+    inside: Option<((u64, u64), std::collections::HashMap<u64, Vec<u64>>)>,
+    /// The photos each location folder holds (every location inside it, at any depth, each photo
+    /// once), found with [`Points::inside`] for the same key: its count and checkbox.
+    folder_inside: std::collections::HashMap<u64, Vec<u64>>,
 }
 
 /// The current list's points (recomputed only when the list changed).
@@ -211,12 +220,52 @@ impl LocationFilterChoice {
 #[derive(Clone, Debug, PartialEq)]
 pub struct HoverCard {
     pub ids: Vec<u64>,
+    /// The photo drawn (or, before the first draw, to draw).
     pub index: usize,
+    /// A Previous / Next click: the photo the next frame draws.
+    pub next: Option<usize>,
     pub at: Pos2,
     pub keep: Rect,
     /// Opened by `map.hoverCard`: stays open without the pointer, until closed or another pin is hovered
     /// (hidden, not closed, while photos are carried or a pin is moved).
     pub held: bool,
+}
+
+impl HoverCard {
+    /// The photo shown and whether it stays held once the card is on the pin of photos `ids`: as it
+    /// was on the same pin; a held card on the pin now holding its photo (a zoom split or merged its
+    /// group) stays on that photo, held; another pin starts at its first photo.
+    fn on(&self, ids: &[u64]) -> (usize, bool) {
+        if self.ids == ids {
+            return (self.next.unwrap_or(self.index), self.held);
+        }
+        let shown = self.ids.get(self.index).filter(|_| self.held);
+        shown.and_then(|s| ids.iter().position(|i| i == s)).map_or((0, false), |i| (i, true))
+    }
+}
+
+/// The photo the card on the pin of photos `ids` starts from and whether it is held (see
+/// [`HoverCard::on`]); the focused group's (`own`) goes on from its own photo when another pin's
+/// card was shown since, unless a held card followed its photo onto the group.
+fn card_start(map_ui: &crate::state::MapUi, ids: &[u64], own: bool) -> (usize, bool) {
+    let (index, held) = map_ui.hover_card.as_ref().map_or((0, false), |c| c.on(ids));
+    let elsewhere = map_ui.hover_card.as_ref().is_none_or(|c| c.ids != ids);
+    let focus = map_ui.focus_card.as_ref().filter(|(g, _)| own && elsewhere && !held && g == ids);
+    (focus.map_or(index, |(_, i)| *i), held)
+}
+
+/// The drawn pin a kept card goes on: the copy of its own pin nearest where it was (the world repeats
+/// at low zoom, and a focused copy may be the one shown); for a held card whose group a zoom split or
+/// merged, the pin now holding the photo it shows. A copy inside `canvas` wins over one outside it.
+fn card_pin(pins: &[DrawnPin], c: &HoverCard, canvas: Rect) -> Option<(Vec<u64>, Pos2)> {
+    let key = |at: Pos2| (!canvas.contains(at), (at - c.at).length_sq());
+    let nearest = |pick: &dyn Fn(&[u64]) -> bool| {
+        pins.iter().filter(|p| pick(&p.ids)).map(|p| (p.ids.clone(), p.at)).reduce(|a, b| if key(b.1) < key(a.1) { b } else { a })
+    };
+    nearest(&|ids| ids == c.ids.as_slice()).or_else(|| {
+        let shown = c.ids.get(c.index).filter(|_| c.held)?;
+        nearest(&|ids| ids.contains(shown))
+    })
 }
 
 /// A single photo's pin being dragged to a new place.
@@ -299,6 +348,7 @@ pub fn state(app: &LightcraftApp) -> Value {
         "lockMarkers": app.ui.map.locked,
         "showPins": app.ui.map.show_pins,
         "showLocations": app.ui.map.navigator_open,
+        "navigatorWidth": app.ui.map.navigator_width,
         "movingPin": d.moving.map(|(id, at)| json!({"id": id, "x": at.x, "y": at.y})),
         "hovered": d.hovered,
         "stripHover": d.strip_hover.map(|(id, at)| json!({"id": id, "x": at.x, "y": at.y})),
@@ -482,7 +532,16 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             app.ui.map.navigator_open = on;
             Ok(json!({"on": on}))
         }
-        // {on?}: the Albums section under the saved locations (opens and closes it without `on`)
+        // {width}: the navigator panel's width (dragging its edge), kept within its limits
+        "map.navigatorWidth" => {
+            let Some(w) = p.get("width").and_then(Value::as_f64).filter(|w| w.is_finite()) else {
+                return Some(Err("map.navigatorWidth: `width` is a number".into()));
+            };
+            // clamped as f64 first: a huge width would turn infinite as f32 (and fall back to the default)
+            let w = w.clamp(f64::from(NAVIGATOR_WIDTH.min), f64::from(NAVIGATOR_WIDTH.max)) as f32;
+            app.ui.map.navigator_width = NAVIGATOR_WIDTH.clamp(w);
+            Ok(json!({"width": app.ui.map.navigator_width}))
+        }
         // {photo?, step?, close?}: open the hover card on the pin holding `photo` (it stays open
         // without the pointer), step through the open card's photos, or close it
         "map.hoverCard" => {
@@ -513,10 +572,16 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
                 return Some(Ok(state(app)));
             }
             let pin = match photo {
-                Some(photo) => match app.map_drawn.pins.iter().find(|pin| pin.ids.contains(&photo)) {
-                    Some(pin) => Some((photo, pin.ids.clone(), pin.at)),
-                    None => return Some(Err(format!("map.hoverCard: photo {photo} has no pin on the map"))),
-                },
+                Some(photo) => {
+                    // at low zoom the world repeats: the copy of the pin on the canvas, not one beside it
+                    let canvas = app.map_drawn.canvas.unwrap_or(Rect::EVERYTHING);
+                    let pins = &app.map_drawn.pins;
+                    let holding = |pin: &&DrawnPin| pin.ids.contains(&photo);
+                    match pins.iter().filter(holding).find(|pin| canvas.contains(pin.at)).or_else(|| pins.iter().find(holding)) {
+                        Some(pin) => Some((photo, pin.ids.clone(), pin.at)),
+                        None => return Some(Err(format!("map.hoverCard: photo {photo} has no pin on the map"))),
+                    }
+                }
                 None => None,
             };
             if step.is_some() && pin.is_none() && !app.ui.map.hover_card.as_ref().is_some_and(|c| !c.ids.is_empty()) {
@@ -524,7 +589,7 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
             }
             if let Some((photo, ids, at)) = pin {
                 let index = ids.iter().position(|id| *id == photo).unwrap_or(0);
-                app.ui.map.hover_card = Some(HoverCard { ids, index, at, keep: Rect::NOTHING, held: true });
+                app.ui.map.hover_card = Some(HoverCard { ids, index, next: None, at, keep: Rect::NOTHING, held: true });
             }
             if let Some(step) = step {
                 let Some(card) = app.ui.map.hover_card.as_mut().filter(|c| !c.ids.is_empty()) else {
@@ -533,10 +598,11 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Result<Va
                 // the step reduced first, so any whole number wraps without overflowing
                 let n = card.ids.len();
                 let ahead = usize::try_from(step.rem_euclid(i64::try_from(n).unwrap_or(1))).unwrap_or(0);
-                card.index = (card.index % n + ahead) % n;
+                card.index = (card.next.take().unwrap_or(card.index) % n + ahead) % n;
             }
             Ok(state(app))
         }
+        // {on?}: the Albums section under the saved locations (opens and closes it without `on`)
         "map.showAlbums" => {
             let on = match p.get("on") {
                 None | Some(Value::Null) => !app.ui.map.albums_open,
@@ -686,8 +752,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let max_zoom = f64::from(source.max_zoom());
     // the navigator panel only when the map keeps a usable width beside it (the setting stays: it
     // comes back when the window is wide enough)
-    let shows_navigator = app.ui.map.navigator_open && rect.width() >= NAVIGATOR_W + MIN_MAP_W;
-    let (left_w, navigator_h) = if shows_navigator { (NAVIGATOR_W, 160.0_f32) } else { (0.0, 0.0) };
+    let navigator_w = navigator_width(app.ui.map.navigator_width, rect.width()).filter(|_| app.ui.map.navigator_open);
+    let shows_navigator = navigator_w.is_some();
+    let (left_w, navigator_h) = navigator_w.map_or((0.0, 0.0), |w| (w, 160.0_f32));
     let canvas_rect = Rect::from_min_max(pos2(rect.left() + left_w, rect.top()), rect.max);
     app.ui.map.last_canvas = Some(canvas_rect);
     refresh_points(app);
@@ -881,49 +948,42 @@ fn show_hover_card(
     let focused_ids = focused.as_ref().map(|(ids, _)| ids.clone());
     // (the focused one's not when its loupe is drawn: the card already shows it)
     let focused = focused.filter(|(ids, _)| loupe_shown.is_none_or(|a| !ids.contains(&a)));
-    // the pointer's pin, then a card held or kept under the pointer, then the keyboard focus's copy
-    // (where it is: the world repeats at low zoom)
-    let (pointer_card, focus_card) = match &hovered {
-        // (the copy under the pointer, not the first drawn)
-        Some(ids) => (hovered_at.map(|at| (ids.clone(), at)), None),
-        None => (None, focused),
-    };
+    // the pointer's pin (the copy under the pointer, not the first drawn), then a card held or kept
+    // under the pointer, then the keyboard focus's copy (where it is: the world repeats at low zoom)
+    let (pointer_card, focus_card) = (hovered.clone().zip(hovered_at), focused);
     // kept only while its pin is still drawn (pins hidden, or the photos' GPS removed: it closes), where it is now
     let kept = map_ui
         .hover_card
         .as_ref()
         .filter(|c| c.held || pointer.is_some_and(|p| c.keep.contains(p)))
-        // the copy nearest where the card was (the world repeats at low zoom, and a focused copy may be the one shown)
-        .and_then(|c| {
-            app.map_drawn
-                .pins
-                .iter()
-                .filter(|p| p.ids == c.ids)
-                .map(|p| (c.ids.clone(), p.at))
-                .reduce(|a, b| if (b.1 - c.at).length_sq() < (a.1 - c.at).length_sq() { b } else { a })
-        });
+        .and_then(|c| card_pin(&app.map_drawn.pins, c, canvas_rect));
+    // Shift+arrows on a focused group show and step its card, over the pointer's or a held one
+    let stepped = focus_card.clone().filter(|_| card_step != 0);
     // carried photos or a moved pin hide the card (`hidden`; a held one comes back when they are let go)
     let had_card = map_ui.hover_card.is_some();
     let held_card = map_ui.hover_card.clone().filter(|c| c.held && hidden);
     // the part of the map the filter bar and the toolbar leave free: the card goes above its pin there, or below
     let free = card_free(canvas_rect, map_ui.show_filter_bar);
-    map_ui.hover_card = match pointer_card.or(kept).or(focus_card).filter(|_| !hidden) {
+    map_ui.hover_card = match stepped.or(pointer_card).or(kept).or(focus_card).filter(|_| !hidden) {
         Some((ids, at)) => {
-            let same = map_ui.hover_card.as_ref().filter(|c| c.ids == ids);
-            let (index, held) = same.map_or((0, false), |c| (c.index, c.held));
             // Shift+arrows step the focused group's own card (wrapping), not another pin's
             let own = focused_ids.as_ref() == Some(&ids);
+            let (index, held) = card_start(map_ui, &ids, own);
             let n = i64::try_from(ids.len()).unwrap_or(1).max(1);
             let index = usize::try_from((i64::try_from(index).unwrap_or(0) + if own { card_step } else { 0 }).rem_euclid(n)).unwrap_or(0);
             let drawn = index;
-            let (index, keep) = hover_thumbnail(app, ui, t, (at, free), &ids, index);
+            let (next, keep) = hover_thumbnail(app, ui, t, (at, free), &ids, index);
+            if own {
+                map_ui.focus_card = Some((ids.clone(), next));
+            }
             // a screen reader hears which of the focused group's photos the card shows (the one drawn:
             // a card button's click shows the next one from the next frame)
             if own && ids.len() > 1 {
                 let shown = crate::i18n::tr_format!("{n} of {count}", n = drawn + 1, count = ids.len());
                 ui.ctx().accesskit_node_builder(pin_focus_id(ids[0]), |node| node.set_value(shown));
             }
-            Some(HoverCard { ids, index, at, keep, held })
+            // reported with the photo drawn; a click's photo waits for the next frame
+            Some(HoverCard { ids, index: drawn, next: (next != drawn).then_some(next), at, keep, held })
         }
         None => held_card,
     };
@@ -1897,6 +1957,11 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     bar_ui.horizontal_centered(|ui| {
         // first, so it stays reachable when the bar is wider than the map: what the bar shows
         ui.add_space(6.0);
+        // the navigator panel folds and unfolds as the Library's side panel does (its sidebar button)
+        let nav = "Show/hide the Navigator and Saved Locations panel (O)";
+        if crate::widgets::icon_button(ui, "map:navigator:toggle", Icon::Sidebar, vec2(24.0, 24.0), map_ui.navigator_open, true, nav).clicked() {
+            map_ui.navigator_open = !map_ui.navigator_open;
+        }
         let menu = crate::widgets::icon_button(ui, "map:toolbar", Icon::ChevronDown, vec2(20.0, 20.0), false, true, "Choose what the toolbar shows");
         egui::Popup::menu(&menu).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             for (key, label) in TOOLBAR_ITEMS {
@@ -2129,10 +2194,35 @@ fn render_left_navigator(
     let left_rect = Rect::from_min_size(rect.min, vec2(left_w, rect.height()));
 
     ui.painter().rect_filled(left_rect, 0.0, t.chrome);
-    ui.painter()
-        .line_segment([pos2(left_rect.right(), left_rect.top()), pos2(left_rect.right(), left_rect.bottom())], Stroke::new(1.0, t.button_border));
+    // its edge resizes it: a drag, or Left / Right with the edge focused (Tab)
+    let edge = Rect::from_x_y_ranges(left_rect.right() - 3.0..=left_rect.right() + 3.0, left_rect.y_range());
+    let handle = ui.interact(edge, egui::Id::unique("map:navigator:resize"), Sense::click_and_drag());
+    crate::widgets::register_response("map:navigator:resize", edge, &handle);
+    handle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Splitter, true, crate::i18n::tr("Navigator panel width")));
+    let mut step = handle.drag_delta().x;
+    if handle.has_focus() {
+        ui.memory_mut(|m| m.set_focus_lock_filter(handle.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+        step += ui.input_mut(|i| {
+            16.0 * (f32::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+                - f32::from(i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)))
+        });
+    }
+    // within the limits and leaving the map its least width, as the next frame lays it out; stored
+    // only when the drawn width changes, so a wider stored one comes back when the window widens
+    let resized = navigator_width(left_w + step, rect.width()).unwrap_or(left_w);
+    if step != 0.0 && resized != left_w {
+        map_ui.navigator_width = resized;
+    }
+    let edge_hot = handle.hovered() || handle.dragged() || handle.has_focus();
+    if handle.hovered() || handle.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    let edge_stroke = if edge_hot { Stroke::new(2.0, t.accent) } else { Stroke::new(1.0, t.button_border) };
+    ui.painter().line_segment([pos2(left_rect.right(), left_rect.top()), pos2(left_rect.right(), left_rect.bottom())], edge_stroke);
 
     let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
+    // nothing in the panel (a long location name) is drawn over the map
+    panel_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
     panel_ui.vertical(|ui| {
         // Navigator mini-map header
         ui.add_space(8.0);
@@ -2193,9 +2283,11 @@ fn render_left_navigator(
 
         ui.add_space(14.0);
         // the saved locations above, the albums below (open: about half the space left), so the
-        // source can change without leaving the map
-        let rest = Rect::from_min_max(pos2(left_rect.left(), ui.cursor().top()), left_rect.max);
+        // source can change without leaving the map; only the space below the mini-map is shared,
+        // and when it is short the saved locations give way first (down to none), never overlapping
+        let rest = Rect::from_min_max(pos2(left_rect.left(), ui.cursor().top().min(left_rect.bottom())), left_rect.max);
         let albums_h = if map_ui.albums_open { (rest.height() * 0.45).max(ALBUMS_HEADER_H) } else { ALBUMS_HEADER_H };
+        let albums_h = albums_h.min(rest.height());
         let (top, bottom) = rest.split_top_bottom_at_y(rest.bottom() - albums_h);
         let mut locations_ui = ui.new_child(egui::UiBuilder::new().max_rect(top).layout(egui::Layout::top_down(egui::Align::Min)));
         locations::list(app, &mut locations_ui, map_ui, center, zoom);
@@ -2255,7 +2347,9 @@ fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state:
     if map_ui.albums_open {
         egui::ScrollArea::vertical().id_salt("map-albums").show(ui, |ui| {
             left::drag_auto_scroll(app, ui);
-            left::albums_rows(app, ui, reveal, "map-albums");
+            // the rows' counts sit at this list's edge, not the Library sidebar's
+            let right = ui.clip_rect().right();
+            left::with_visible_right(ui, right, |ui| left::albums_rows(app, ui, reveal, "map-albums"));
         });
     }
     left::top_level_drop_target(app, ui, header.response.rect);
@@ -2281,6 +2375,20 @@ mod tests {
         assert!(north.lat > 85.0 && north.lat <= 85.06, "{north:?}");
     }
 
+    /// The navigator panel's width stays within its limits and always leaves the map its least
+    /// width; a view with no room for its least width leaves it out.
+    #[test]
+    fn the_navigator_width_is_clamped_and_leaves_the_map_room() {
+        for asked in [0.0, 300.0, 10_000.0, f32::NAN, f32::NEG_INFINITY] {
+            for room in [500.0, 900.0, 3000.0] {
+                let w = navigator_width(asked, room).expect("room for the panel");
+                assert!((NAVIGATOR_WIDTH.min..=NAVIGATOR_WIDTH.max).contains(&w), "{asked} in {room}: {w}");
+                assert!(room - w >= MIN_MAP_W, "{asked} in {room}: the map keeps its least width beside {w}");
+            }
+        }
+        assert!(navigator_width(300.0, NAVIGATOR_WIDTH.min + MIN_MAP_W - 1.0).is_none(), "too narrow: no panel");
+    }
+
     /// Rating a photo rebuilds the list of points, but the photos are where they were: the photos
     /// each saved location holds aren't found again (a recount over every point and location).
     /// A photo moved: they are.
@@ -2290,7 +2398,7 @@ mod tests {
         let ids: Vec<u64> = app.session.visible().iter().map(|p| p.0).collect();
         app.session.execute("photo.setGps", &json!({"ids": &ids[..2], "lat": 48.86, "lon": 2.33})).unwrap();
         refresh_points(&mut app);
-        app.map_points.inside = Some((7, std::collections::HashMap::new()));
+        app.map_points.inside = Some(((7, 0), std::collections::HashMap::new()));
         app.session.execute("photo.rate", &json!({"ids": [ids[0]], "rating": 4})).unwrap();
         refresh_points(&mut app);
         assert!(app.map_points.inside.is_some(), "a rating: the counts stay");

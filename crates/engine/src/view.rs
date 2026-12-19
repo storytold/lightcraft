@@ -228,9 +228,15 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     {
         add(format!("Missing {label}"), json!({"missing": Null}));
     }
-    for (name, key, val) in
-        [("Camera", "camera", &f.camera), ("Lens", "lens", &f.lens), ("Keyword", "keyword", &f.keyword), ("Person", "person", &f.person)]
-    {
+    for (name, key, val) in [
+        ("Camera", "camera", &f.camera),
+        ("Lens", "lens", &f.lens),
+        ("Film stock", "filmStock", &f.film_stock),
+        ("Film camera", "filmCamera", &f.film_camera),
+        ("Film lens", "filmLens", &f.film_lens),
+        ("Keyword", "keyword", &f.keyword),
+        ("Person", "person", &f.person),
+    ] {
         if let Some(x) = val {
             add(format!("{name}: {x}"), json!({key: Null}));
         }

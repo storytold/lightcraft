@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::panels::settings::{check, heading, hint};
+use crate::progress::BACKGROUND_REFRESH;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -428,7 +429,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                             .label(text)
                             .width(crate::progress::ROW_WIDTH.min(ui.available_width()))
                             .widget(format!("faces:progress:{id}"))
-                            .show(ui);
+                            .show_with_refresh(ui, BACKGROUND_REFRESH);
                     }
                     (Some("done"), _) => {
                         ui.horizontal(|ui| {
@@ -816,13 +817,15 @@ pub fn pump_ui_input(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
 /// Worker results and pacing on monotonic deadlines; safe while hidden.
 pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     watch_downloads(app, ctx);
-    if now < app.caches.faces_next_pump {
+    let (pace, in_front) = scan_pace(app, ctx, now);
+    // Let input change the worker limit and collect the last result straight away.
+    if now < app.caches.faces_next_pump && pace == app.caches.faces_pace && !app.session.face_scan_drained() {
+        schedule_scan(app, ctx);
         return;
     }
-    let (pace, in_front) = scan_pace(app, ctx, now);
     app.caches.faces_pace = pace;
     app.caches.faces_in_front = in_front;
-    let Ok(v) = app.session.execute("faces.pump", &json!({"pace": pace})) else { return };
+    let Ok(v) = app.session.execute("faces.pump", &json!({"pace": pace, "refillMs": BACKGROUND_REFRESH.as_millis()})) else { return };
     app.caches.faces_active = v["active"] == true;
     app.caches.faces_indexed = v["indexedFaces"].as_u64().unwrap_or(0);
     app.caches.faces_pending = v["pendingPhotos"].as_u64().unwrap_or(0);
@@ -836,26 +839,23 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     // the progress bar's whole: the most photos that were left at once since the scan last finished (the engine keeps
     // it, so Settings and the activity stack agree)
     app.caches.faces_peak = v["peak"].as_u64().unwrap_or(0);
-    // Frames are drawn only when something asks for one, so nothing here wakes the window needlessly: while there is work it
-    // asks to be called again in 50 ms (the progress in Settings, the next photos for the workers); with recognition on and
-    // nothing to do it looks again every few seconds (a few wake-ups a minute); with recognition off it asks for nothing
-    // (and is called on every frame, which is cheap: whatever makes a frame, such as switching recognition on, is seen at once).
-    let busy = app.caches.faces_active && (app.caches.faces_pending > 0 || v["inFlight"].as_u64().unwrap_or(0) > 0);
-    let wait = match (busy, app.caches.faces_active) {
-        (true, _) => Some(0.05),
-        (false, true) => Some(5.0),
-        (false, false) => None,
-    };
+    // Take results sooner when something else is already drawing frames, including
+    // while the last batch is still running.
     app.caches.faces_next_pump = now
-        + if busy {
+        + if app.caches.faces_pending > 0 {
             0.05
         } else if app.caches.faces_active {
             1.0
         } else {
             0.0
         };
-    if let Some(secs) = wait {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs));
+    schedule_scan(app, ctx);
+}
+
+fn schedule_scan(app: &LightcraftApp, ctx: &egui::Context) {
+    if app.caches.faces_active {
+        let delay = if app.caches.faces_pending > 0 { BACKGROUND_REFRESH } else { std::time::Duration::from_secs(5) };
+        ctx.request_repaint_after(delay);
     }
 }
 
@@ -911,7 +911,7 @@ fn watch_downloads(app: &mut LightcraftApp, ctx: &egui::Context) {
         app.ui.status = text;
         app.toast(ctx, toast);
     }
-    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    ctx.request_repaint_after(BACKGROUND_REFRESH);
 }
 
 #[cfg(test)]
