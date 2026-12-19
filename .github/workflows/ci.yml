@@ -48,10 +48,11 @@ jobs:
       test-shards: 4
       # Keep memory headroom: locally the full UI suite peaked at 14.61 GiB with four threads and 12.10 GiB with two.
       shard-command: RUST_TEST_THREADS=2 cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS"
-      # The slowest leg took 30 min on #5096's first run, with a cold lint cache (28 min); a hung test is stopped
-      # at 50 min instead of the unsharded gate's 140.
-      timeout-minutes: 60
-      gate-timeout-minutes: 50
+      # A cold build (no rolling entry to restore: the nightly run, a Cargo.lock or toolchain change) compiled for
+      # 26-33 min a shard on the fork, then ~17 min of tests; a hung test is still stopped well before the
+      # unsharded gate's 140.
+      timeout-minutes: 80
+      gate-timeout-minutes: 70
       # xtask ci runs cargo test: the demo scene cache is per process, so nextest is slower here.
       tools: ""
       # Stripped test builds: binaries about a third the size, so the rolling cache entry below fits the
