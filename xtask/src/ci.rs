@@ -335,13 +335,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                         Ok(())
                     }
                     Some(s) => {
-                        let count = shard::run_shard(
-                            &root,
-                            s,
-                            scope.as_ref().unwrap_or(&packages),
-                            !packages.is_empty(),
-                            &ci_report::skip_log(&root, "test"),
-                        )?;
+                        let count = shard::run_shard(&root, s, &packages, scope.as_ref(), &ci_report::skip_log(&root, "test"))?;
                         listed_tests.set(Some(count));
                         if workspace_extras { test(doctests(), "test") } else { Ok(()) }
                     }

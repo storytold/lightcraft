@@ -65,12 +65,10 @@ fn workspace_deps(metadata: &serde_json::Value) -> BTreeMap<String, BTreeSet<Str
         .collect()
 }
 
-/// The packages this shard tests: `None` for the full shard (a change that keeps the full gate),
-/// else the affected packages (and xtask, whose tests read other crates' sources), limited to
-/// `only` (`-p`) when it isn't empty; a `-p` name that isn't a workspace package is an error. The
-/// set can be empty: nothing this change affects has tests here. Prints the base and what was chosen.
+/// Returns `None` for the full shard on a workspace-wide change or a comparison failure on GitHub
+/// Actions. Otherwise returns the affected packages (including xtask when files changed). The set
+/// can be empty. A nonempty `only` (`-p`) limits the shard in either case and must name workspace packages.
 pub(crate) fn scope(root: &Path, base: Option<&str>, only: &BTreeSet<String>) -> Result<Option<BTreeSet<String>>, String> {
-    let (base, files) = ci_quick::tracked_changes(root, base)?;
     let metadata = metadata()?;
     let deps = workspace_deps(&metadata);
     let unknown: Vec<&str> = only.iter().map(String::as_str).filter(|p| !deps.contains_key(*p)).collect();
@@ -78,6 +76,14 @@ pub(crate) fn scope(root: &Path, base: Option<&str>, only: &BTreeSet<String>) ->
         let names: Vec<&str> = deps.keys().map(String::as_str).collect();
         return Err(format!("ci --affected: not a workspace package: {} (packages: {})", unknown.join(", "), names.join(", ")));
     }
+    let (base, files) = match ci_quick::tracked_changes(root, base) {
+        Ok(changes) => changes,
+        Err(err) if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") => {
+            eprintln!("::warning::ci --affected: could not compare tracked changes. Running the full shard.\n  {err}");
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
     let plan = ci_quick::plan(&files, &ci_quick::packages(root, &metadata), base);
     let wide = files.iter().find(|f| full_gate_path(&f.path)).map(|f| f.path.as_str());
     eprintln!("ci --affected: {} changed file(s) since {}", plan.files, plan.base);

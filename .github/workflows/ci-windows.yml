@@ -109,9 +109,16 @@ jobs:
         pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask)
         cargo clippy "${pkgs[@]}" --all-targets --keep-going -- -D warnings
       test-shards: 4
-      # Pull requests (not `full-ci`, not `integration-*`) test only the affected packages among these (see
-      # ci.yml); the strings keep $GATE_* and the array for bash.
-      shard-command: >-
-        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-')) &&
-        'pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask) && git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS" --affected --base HEAD^1 "${pkgs[@]}"' ||
-        'pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask) && cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS" "${pkgs[@]}"' }}
+      # Pull requests (not `full-ci`, not `integration-*`) test only the affected packages among these
+      # when the merge commit's first parent can be fetched (see ci.yml).
+      shard-command: |
+        pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask)
+        affected=()
+        if ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-') }}; then
+          if git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA"; then
+            affected=(--affected --base HEAD^1)
+          else
+            echo "::warning::Could not fetch the PR base. Running the full shard."
+          fi
+        fi
+        cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS" "${affected[@]}" "${pkgs[@]}"
