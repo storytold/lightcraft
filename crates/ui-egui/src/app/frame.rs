@@ -85,6 +85,7 @@ impl LightcraftApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let now = self.tick_now();
+        self.sync_window_fullscreen(ctx);
         self.drain_control(ctx);
         // a panel shown since Hide All Panels drops its snapshot (commands do it as they run)
         self.ui.forget_hidden_panels_once_shown();
@@ -525,7 +526,9 @@ impl LightcraftApp {
         // (and the mask pin or component row under the pointer: the overlay shows that mask)
         self.ui.mask_hover_prev = self.ui.mask_hover.take();
         self.end_stale_mask_preview();
-        if self.ui.fullscreen {
+        let show_fullscreen = self.presenting_fullscreen();
+        self.last_presented_fullscreen = show_fullscreen;
+        if show_fullscreen {
             // Capture pointer, scroll/wheel, pinch and touch activity before panels::detail::show
             // can consume and zero `smooth_scroll_delta` during gesture navigation (#5532).
             let pointer_active = Self::fullscreen_pointer_active(&ctx);

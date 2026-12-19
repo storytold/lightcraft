@@ -157,6 +157,16 @@ impl QuitPrompt {
     }
 }
 
+/// An in-flight native full-screen transition queued on the host viewport.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WindowFullscreenTransition {
+    pub(crate) target: bool,
+    pub(crate) expect_maximized: bool,
+    pub(crate) hold_preview: bool,
+    pub(crate) start_size: egui::Vec2,
+    pub(crate) deadline: f64,
+}
+
 pub struct LightcraftApp {
     /// Per-catalog-revision caches of library-wide results the panels show every frame
     /// (expensive on big libraries).
@@ -448,6 +458,24 @@ pub struct LightcraftApp {
     pub hover_preview: Option<HoverPreview>,
     /// The window is in full screen (as last reported by the host, or as last requested).
     pub window_is_fullscreen: bool,
+    /// Target and deadline of the last native fullscreen request awaiting the host.
+    pub(crate) window_fullscreen_request_outstanding: Option<(bool, f64)>,
+    /// Full Screen Preview (`F`) took a windowed window into native full screen, so leaving
+    /// preview restores the windowed state unless `view.enterFullScreen` took over meanwhile.
+    pub(crate) fullscreen_preview_entered_window: bool,
+    /// A new preview relies on existing or pending fullscreen until the host confirms it.
+    pub(crate) fullscreen_preview_check_host: bool,
+    /// Windows only (`winit#4756`): the window was maximized when entering native full screen,
+    /// so leaving full screen restores the maximized state.
+    pub(crate) window_maximized_before_fullscreen: bool,
+    /// Deadline for a maximize restore sent to the host but not yet acknowledged.
+    pub(crate) window_maximize_restore_deadline: Option<f64>,
+    /// Last full-screen presentation state drawn by `draw_window` (`true`: photo-only preview).
+    pub(crate) last_presented_fullscreen: bool,
+    /// In-flight native full-screen transition; while the host viewport still reports the old
+    /// window state or size, `draw_window` holds `hold_preview` so entering or leaving preview
+    /// does not flash at the wrong size and native-only toggles keep their current layout.
+    pub(crate) window_fullscreen_transition: Option<WindowFullscreenTransition>,
     /// The GPU preference last applied (`app.gpu`), to apply Settings changes once.
     gpu_applied: Option<bool>,
     /// Say once, when the GPU device has been tried, that no graphics processor was found

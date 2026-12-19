@@ -215,6 +215,13 @@ impl LightcraftApp {
             slideshow_export_reported: true,
             hover_preview: None,
             window_is_fullscreen: false,
+            window_fullscreen_request_outstanding: None,
+            fullscreen_preview_entered_window: false,
+            fullscreen_preview_check_host: false,
+            window_maximized_before_fullscreen: false,
+            window_maximize_restore_deadline: None,
+            last_presented_fullscreen: false,
+            window_fullscreen_transition: None,
             gpu_applied: None,
             gpu_notice: false,
             disk_space_notice: false,
@@ -1162,8 +1169,12 @@ impl LightcraftApp {
         self.sync_theme(&ctx);
         crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
+        self.flush_window_fullscreen(&ctx);
         self.draw_window(ui);
         crate::shortcuts::finish_deferred(self, &ctx);
+        if !ctx.will_discard() && self.flush_window_fullscreen(&ctx) {
+            ctx.request_repaint();
+        }
         self.capture_ui_completion(&ctx);
     }
 }

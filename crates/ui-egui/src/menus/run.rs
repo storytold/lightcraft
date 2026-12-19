@@ -105,10 +105,9 @@ fn color_mixer_layout(app: &mut LightcraftApp, p: &Value) -> Result<Value, Strin
     app.ui.right = RightPanel::Edit;
     app.ui.view = ViewMode::Detail;
     // (full-screen preview and a slideshow show only the photo: the mixer would not appear)
-    if app.ui.slideshow.is_some() {
+    if app.ui.fullscreen || app.ui.slideshow.is_some() {
         crate::panels::slideshow::end(app);
     }
-    app.ui.fullscreen = false;
     if !app.ui.section_open("color") {
         app.ui.toggle_section("color");
     }
@@ -978,14 +977,11 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         }
         "view.fullScreenPreview" => {
             if app.ui.fullscreen {
-                // Through `slideshow::end`: it also releases the held slide textures. Clearing the
-                // two fields directly left every rendered slide in the renderer.
+                // Through `slideshow::end`: it also releases the held slide textures and restores
+                // native window full screen when preview acquired it.
                 crate::panels::slideshow::end(app);
-            } else {
-                app.ui.fullscreen = true;
-                app.ui.zoom = Zoom::Fit;
-                app.ui.tool.clear();
-                app.end_drag();
+            } else if app.session.active().is_some() {
+                crate::panels::slideshow::begin_full_screen_preview(app);
             }
             Ok(json!({"fullscreen": app.ui.fullscreen}))
         }
@@ -1003,7 +999,10 @@ fn ui_commands_3(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.enterFullScreen" => {
             // applied by the host's frame logic (it knows the window's current state)
             let on = p.get("on").and_then(Value::as_bool);
-            app.ui.window_fullscreen = Some(on.unwrap_or(!app.window_is_fullscreen));
+            let current = app.effective_window_fullscreen();
+            app.ui.window_fullscreen = Some(on.unwrap_or(!current));
+            app.fullscreen_preview_entered_window = false;
+            app.fullscreen_preview_check_host = false;
             Ok(json!({"windowFullscreen": app.ui.window_fullscreen}))
         }
         "view.infoOverlay" => {
@@ -1632,10 +1631,9 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.ui.right = RightPanel::Negative;
             app.ui.view = ViewMode::Detail;
             // (full-screen preview and a slideshow show only the photo: the panel would not appear)
-            if app.ui.slideshow.is_some() {
+            if app.ui.fullscreen || app.ui.slideshow.is_some() {
                 crate::panels::slideshow::end(app);
             }
-            app.ui.fullscreen = false;
             if !app.ui.tool.starts_with("neg") {
                 app.ui.tool.clear();
             }
@@ -1878,10 +1876,9 @@ fn ui_commands_8(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     app.ui.right = RightPanel::Negative;
                     app.ui.view = ViewMode::Detail;
                     // (full-screen preview and a slideshow show only the photo, as for Convert Negative)
-                    if app.ui.slideshow.is_some() {
+                    if app.ui.fullscreen || app.ui.slideshow.is_some() {
                         crate::panels::slideshow::end(app);
                     }
-                    app.ui.fullscreen = false;
                     app.ui.tool = tool.into();
                 }
                 other => return Some(Err(format!("unknown tool `{other}`"))),
