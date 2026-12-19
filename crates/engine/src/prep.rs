@@ -401,8 +401,12 @@ impl Session {
             let mine = self.preview_build.as_ref().is_some_and(|p| Arc::ptr_eq(p, &b));
             if b.cancel.load(Ordering::Relaxed) {
                 if mine && wanted {
-                    // stopped from its row: not again for this view
-                    self.prep.declined_for = self.prep.started_for.map(|(sig, _)| sig);
+                    // stopped from its row: not again for this view. (Its view already forgotten: this
+                    // preparation cancelled it itself, for another view or size, and the user stopped
+                    // nothing; an earlier stop in another view stays.)
+                    if let Some((sig, _)) = self.prep.started_for {
+                        self.prep.declined_for = Some(sig);
+                    }
                 } else {
                     // replaced by a build that was asked for, or switched off: may start again later
                     self.prep.started_for = None;

@@ -369,6 +369,49 @@ fn a_smaller_size_keeps_the_running_build_and_starts_no_new_pass() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A stop in one view is not forgotten when a new size cancels the pass of another view: going back
+/// to the view stopped in doesn't prepare it again.
+#[test]
+fn a_stop_in_one_view_survives_a_size_change_cancelling_another_views_pass() {
+    let (mut s, root, ids) = library("prep-edge-decline", 4);
+    s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+    let mode = crate::prep::Mode::Library;
+    let tick = |s: &mut Session, k: usize| s.prep_tick(mode, Some(ids[k % 3]), false);
+    // view A (the photos marked): its pass is stopped from its row
+    s.execute("photo.rate", &json!({"ids": [ids[1].0], "rating": 3})).unwrap();
+    let hold = crate::prep::TestHold::new();
+    for k in 0..3 {
+        tick(&mut s, k);
+    }
+    let a = s.preview_build.clone().expect("view A is prepared");
+    a.cancel.store(true, Ordering::Relaxed);
+    drop(hold);
+    assert!(wait_finished(&a), "a cancelled build stops");
+    tick(&mut s, 0);
+    // view B (another photo marked): its pass starts
+    s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 2})).unwrap();
+    let hold = crate::prep::TestHold::new();
+    for k in 0..3 {
+        tick(&mut s, k);
+    }
+    let b = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &a)).expect("view B is prepared");
+    assert!(b.running());
+    // a bigger size cancels B's pass (not the user)
+    s.prep.edge = 500;
+    tick(&mut s, 0);
+    assert!(b.cancel.load(Ordering::Relaxed), "the new size cancelled the pass");
+    drop(hold);
+    assert!(wait_finished(&b), "a cancelled build stops");
+    // back in view A, where the user stopped: not prepared again
+    s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 0})).unwrap();
+    for k in 0..6 {
+        tick(&mut s, k);
+    }
+    assert!(same_build(&s, &b), "view A isn't prepared again after the stop");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// CodeRabbit on #4096: a size that changes while a stopped build is still finishing its photos
 /// doesn't undo the stop: the view it was stopped in isn't prepared again at the new size.
 #[test]
