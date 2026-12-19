@@ -2376,7 +2376,8 @@ fn fitted_tone_steep_segment_is_smoothed() {
     let _ = (xy, fitted_t);
     // The way this fix is verified may be `starting_colour_at` (module-internal) smoothing the look, or
     // `dng_colour` smoothing it for the tags; the render path is pinned here, and the tags are pinned below.
-    let rendered = look.expect("the fitted look reaches the render").tone;
+    let rendered_look = look.expect("the fitted look reaches the render");
+    let rendered = rendered_look.tone;
     let rendered_knots = rendered.knots();
     let worst_change = rendered_knots.windows(3).map(|w| (elasticity(&[w[1], w[2]]) - elasticity(&[w[0], w[1]])).abs()).fold(0.0f64, f64::max);
     assert!(
@@ -2385,8 +2386,8 @@ fn fitted_tone_steep_segment_is_smoothed() {
         rendered_knots.windows(2).map(elasticity).collect::<Vec<_>>()
     );
 
-    // 2. The DNG tags: `dng_colour`'s tone curve must not carry the steep segment to the file unchanged.
-    let dng = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&fitted)).unwrap();
+    // 2. The DNG tags: the render's look, as `starting_colour_tags` hands it to `dng_colour`, carries no steep segment.
+    let dng = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&rendered_look)).unwrap();
     let tagged =
         crate::files::dng_tone_curve(dng.profile.tone_curve.as_ref().expect("the look's tone curve as tags")).expect("the tagged tone curve");
     let tagged_knots = tagged.knots();
@@ -2396,6 +2397,81 @@ fn fitted_tone_steep_segment_is_smoothed() {
         "a narrow steep segment reaches the DNG tags unsmoothed: adjacent-segment elasticity changes by {tagged_change} (segment elasticities {:?})",
         tagged_knots.windows(2).map(elasticity).collect::<Vec<_>>()
     );
+}
+
+/// The look `starting_colour_at` hands the render for a fitted `tone`, and the tags' tone curve read back from it.
+fn rendered_and_tagged(tone: CameraTone) -> (CameraTone, lightcraft_raw::profile::ToneCurve) {
+    use lightcraft_raw::color::camera_transform_of;
+
+    let t = camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
+    let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+    let fitted = CameraLook { matrix: Mat3::IDENTITY, tone, hue_sat: None };
+    let (_, _, look) = starting_colour_at(
+        false,
+        &mut raw,
+        |_, _| (Some(fitted), false),
+        |_, _| panic!("no monochrome fit after an accepted fit"),
+        |_, _| panic!("no dark tone fit after an accepted fit"),
+    );
+    let look = look.expect("the fitted look reaches the render");
+    let dng = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&look)).unwrap();
+    let tagged = dng.profile.tone_curve.expect("the look's tone curve as tags");
+    (look.tone, tagged)
+}
+
+/// The shape of issue #5186: a narrow band (0.020 to 0.031) whose linear slope is about 5.8, flanked by flat
+/// segments, every segment well under the elasticity bound of the fits.
+fn spike_tone() -> CameraTone {
+    let xs: [f32; 32] = std::array::from_fn(|i| if i < 16 { 0.020 * 0.8f32.powi(15 - i as i32) } else { 0.031 * 1.25f32.powi(i as i32 - 16) });
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let y = 0.418 * xs[i].powf(0.6) + if i >= 16 { 0.0513 } else { 0.0 };
+        [xs[i], y]
+    });
+    CameraTone::new(knots).unwrap()
+}
+
+/// A narrow steep band between flat segments is under the fits' elasticity bound but still posterises: the render
+/// and the tags must spread it, keeping the knots away from it where they are.
+#[test]
+fn fitted_tone_narrow_slope_spike_is_spread() {
+    let linear_slope = |w: &[[f32; 2]]| (w[1][1] - w[0][1]) / (w[1][0] - w[0][0]);
+    // the steepest linear slope around the band (the toe below it is steep in its own right)
+    let max_slope =
+        |tone: &CameraTone| tone.knots().windows(2).filter(|w| w[0][0] >= 0.012 && w[1][0] <= 0.06).map(linear_slope).fold(0.0f32, f32::max);
+    let fitted = spike_tone();
+    assert!(max_slope(&fitted) > 5.0, "the synthetic curve must carry the band's steep slope: {}", max_slope(&fitted));
+    let (rendered, tagged) = rendered_and_tagged(fitted);
+    assert!(max_slope(&rendered) < max_slope(&fitted), "the band's linear slope reaches the render: {}", max_slope(&rendered));
+    assert!(rendered.knots().windows(2).all(|w| w[1][1] >= w[0][1]), "the smoothed curve stays monotone");
+    for (a, b) in fitted.knots().iter().zip(rendered.knots()) {
+        assert_eq!(a[0], b[0], "the scene knots do not move");
+    }
+    assert_eq!(fitted.knots()[0], rendered.knots()[0]);
+    assert_eq!(fitted.knots()[31], rendered.knots()[31]);
+    // read back as LightCraft does (32 knots over 12 stops), against the tags of the unsmoothed look
+    let tagged = crate::files::dng_tone_curve(&tagged).expect("the tagged tone curve");
+    let t = lightcraft_raw::color::camera_transform_of(&ColorData::default(), Xy::new(0.36, 0.37));
+    let plain = CameraLook { matrix: Mat3::IDENTITY, tone: fitted, hue_sat: None };
+    let plain = dng_colour(&ColorData::default(), &crate::files::DngWhite::At(t.white_xy), &t, Some(&plain)).unwrap();
+    let plain = crate::files::dng_tone_curve(plain.profile.tone_curve.as_ref().unwrap()).expect("the unsmoothed tone curve");
+    assert!(max_slope(&tagged) < max_slope(&plain), "the band's linear slope reaches the DNG tags: {} vs {}", max_slope(&tagged), max_slope(&plain));
+}
+
+/// A smooth camera curve, with no band steeper than its neighbours, keeps its knots in the render, and the tags
+/// carry the render's curve sampled densely.
+#[test]
+fn fitted_tone_smooth_curve_is_unchanged() {
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| {
+        let x = 0.005 * 1.13f32.powi(i as i32);
+        [x, 0.8 * x / (x + 0.12)]
+    });
+    let fitted = CameraTone::new(knots).unwrap();
+    let (rendered, tagged) = rendered_and_tagged(fitted);
+    assert_eq!(rendered, fitted, "a curve under the bound with no spike passes unchanged");
+    let tags = crate::files::dng_tone_curve(&tagged).expect("the tagged tone curve");
+    for x in [0.01, 0.05, 0.2, 0.6] {
+        assert!((tags.apply(x) - rendered.apply(x)).abs() < 0.003, "the tag follows the render at {x}");
+    }
 }
 
 /// The merged DNG declares the white balance its source shows, also when the look's matrix doesn't keep white

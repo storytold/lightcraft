@@ -178,9 +178,9 @@ pub(crate) fn correspondence_correction(raw: &RawImage, bytes: &[u8]) -> Option<
     crate::lens_profiles::for_raw(&raw.info(), || lightcraft_meta::extract(bytes))
 }
 
-/// `look.tone` held to the same segment elasticity the fits use ([`limit_elasticity`]), chroma kept: a curve
-/// below that bound (a look assembled elsewhere, a pooled curve, a synthetic one) passes unchanged, since the
-/// bound is met. With no pairs to weigh a window that reaches either end against leaving that end free, the pinned
+/// `look.tone` held to the same segment elasticity the fits use ([`limit_elasticity`]) and free of narrow
+/// elasticity spikes ([`flatten_spikes`]), chroma kept: a curve below that bound with no spike (a look assembled
+/// elsewhere, a pooled curve, a synthetic one) passes unchanged. With no pairs to weigh a window that reaches either end against leaving that end free, the pinned
 /// window is kept; when that window cannot bring a segment under the bound, the segment is spread over a wider
 /// window between its unchanged ends ([`spread_steep_segments`]) instead of reaching the render as a step.
 fn smoothed_tone(tone: &CameraTone) -> CameraTone {
@@ -189,11 +189,52 @@ fn smoothed_tone(tone: &CameraTone) -> CameraTone {
         let du = f64::from(w[1][0]).ln() - f64::from(w[0][0]).ln();
         du > 0.0 && (f64::from(w[1][1]) + ELASTICITY_BLACK).ln() - (f64::from(w[0][1]) + ELASTICITY_BLACK).ln() > MAX_TONE_ELASTICITY * du
     });
-    if !steep {
-        return smoothed;
+    let bounded = if steep {
+        CameraTone::new(spread_steep_segments(*smoothed.knots())).and_then(|t| t.with_chroma(*tone.chroma())).unwrap_or(smoothed)
+    } else {
+        smoothed
+    };
+    CameraTone::new(flatten_spikes(*bounded.knots())).and_then(|t| t.with_chroma(*tone.chroma())).unwrap_or(bounded)
+}
+
+/// How far a segment's elasticity may rise above both of its neighbours' before it counts as a spike. A fitted
+/// segment can be well under [`MAX_TONE_ELASTICITY`] and still be a narrow steep band between flat ones (issue #5186: a
+/// linear slope of 5.8 over 0.020 to 0.031, an elasticity of about 2.2, flanked by segments under 1): it amplifies the
+/// noise of the tones in the band and compresses those next to it, so a smooth gradient splits into two levels.
+const MAX_SPIKE_ELASTICITY: f64 = 1.0;
+
+/// `knots` with each elasticity spike (a segment more than [`MAX_SPIKE_ELASTICITY`] steeper than both neighbours)
+/// spread over it and its two neighbours: the two inner knots of that window move onto the straight log-log line between
+/// the window's unchanged ends, so the window's average elasticity is kept and its monotonicity too. Knots
+/// away from a spike do not move, and a curve without one is returned as it is.
+fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
+    let u: [f64; 32] = std::array::from_fn(|i| f64::from(knots[i][0]).ln());
+    let mut v: [f64; 32] = std::array::from_fn(|i| (f64::from(knots[i][1]) + ELASTICITY_BLACK).ln());
+    if u.iter().chain(v.iter()).any(|x| !x.is_finite()) || u.windows(2).any(|w| w[1] <= w[0]) {
+        return knots;
     }
-    let spread = spread_steep_segments(*smoothed.knots());
-    CameraTone::new(spread).and_then(|t| t.with_chroma(*tone.chroma())).unwrap_or(smoothed)
+    let mut moved = [false; 32];
+    for _ in 0..64 {
+        let elasticity: [f64; 31] = std::array::from_fn(|i| (v[i + 1] - v[i]) / (u[i + 1] - u[i]));
+        let spike = (1..30)
+            .map(|i| (i, elasticity[i] - elasticity[i - 1].max(elasticity[i + 1])))
+            .filter(|&(_, excess)| excess > MAX_SPIKE_ELASTICITY)
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let Some((i, _)) = spike else { break };
+        for k in i..=i + 1 {
+            v[k] = v[i - 1] + (v[i + 2] - v[i - 1]) * (u[k] - u[i - 1]) / (u[i + 2] - u[i - 1]);
+            moved[k] = true;
+        }
+    }
+    let mut out = knots;
+    let mut previous = 0.0f32;
+    for i in 0..32 {
+        if moved[i] {
+            out[i][1] = ((v[i].exp() - ELASTICITY_BLACK) as f32).max(previous).max(0.0);
+        }
+        previous = out[i][1];
+    }
+    out
 }
 
 /// Spread each segment still steeper than [`MAX_TONE_ELASTICITY`] over a window widened until its average
@@ -367,19 +408,13 @@ fn declaring(xy: Xy, neutral: [f64; 3]) -> Option<Mat3> {
 }
 
 /// A camera tone curve as a DNG `ProfileToneCurve` (linear in, linear out, 1 = white): sampled densely over the
-/// 12 stops below white, the range the curve is read back over (`files::dng_tone_curve`).
+/// 12 stops below white, the range the curve is read back over (`files::dng_tone_curve`). The look's tone is already
+/// the smoothed one ([`smoothed_tone`], in [`starting_colour_at`]), so the tags carry the curve the render uses.
 fn dng_tone_curve(tone: &CameraTone) -> Option<ToneCurve> {
     const N: usize = 256;
-    // Smooth at the tag's own 32-knot resolution as well as at the source's: resampling onto 12 stops can
-    // re-concentrate a jump the source spread out, so the curve sampled below is the limited one.
-    let resampled: [[f32; 2]; 32] = std::array::from_fn(|i| {
-        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
-        [x, tone.apply(x).min(0.9995)]
-    });
-    let resampled = CameraTone::new(resampled).map(|t| smoothed_tone(&t)).unwrap_or_else(|| smoothed_tone(tone));
     let samples = (0..=N).map(|i| {
         let x = 2f32.powf(-12.0 + 12.0 * i as f32 / N as f32);
-        [x, resampled.apply(x).min(1.0)]
+        [x, tone.apply(x).min(1.0)]
     });
     let flat: Vec<f64> = std::iter::once([0.0, 0.0]).chain(samples).flatten().map(f64::from).collect();
     ToneCurve::from_tag(&flat)
