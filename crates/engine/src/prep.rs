@@ -18,7 +18,10 @@
 //! user first and re-aimed as they move ([`crate::cmd::previews::PreviewBuild::focus_on`]), photos
 //! with previews skipped, one row in the activity stack that can be cancelled. It starts once the
 //! user is culling (a few photos stepped through in the loupe), never just because a library was
-//! opened (note 36: opening an old library to look at two photos must not start rebuilding).
+//! opened (note 36: opening an old library to look at two photos must not start rebuilding). While
+//! the face scan has photos left nothing is planned, a build that runs is held, and the view is
+//! prepared once the scan is done, from the grid too (issue #5466): both decode and develop every
+//! photo, and side by side they slow the window too.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -218,8 +221,8 @@ pub struct PrepState {
     /// The view (its signature) whose build was started, or that the user stopped.
     started_for: Option<u64>,
     declined_for: Option<u64>,
-    /// A build that couldn't start: the view (its signature), and when it may try again (not on
-    /// every tick while the cause lasts; CodeRabbit on #3080).
+    /// A build that couldn't start, or that waits for the face scan: the view (its signature), and when it may try
+    /// again (not on every tick while the cause lasts; CodeRabbit on #3080).
     pub retry_at: Option<(u64, web_time::Instant)>,
     /// Tests: the next starts to fail, as a build thread that can't be spawned does.
     #[cfg(test)]
@@ -386,15 +389,19 @@ impl Drop for TestHold {
     }
 }
 
-/// Wait while the photo on screen is being made. `true`: `cancel` was set meanwhile.
-pub fn wait_for_foreground(cancel: &AtomicBool) -> bool {
+/// Wait while the photo on screen is being made, or the build is `held` (the face scan runs). `true`: `cancel` was set
+/// meanwhile.
+pub fn wait_for_foreground(cancel: &AtomicBool, held: &AtomicBool) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    while foreground_busy() {
+    while foreground_busy() || held.load(Ordering::Relaxed) {
         if cancel.load(Ordering::Relaxed) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
+    // (a build on the web runs in place and is never held: no face scan there)
+    #[cfg(target_arch = "wasm32")]
+    let _ = held;
     cancel.load(Ordering::Relaxed)
 }
 
@@ -594,6 +601,8 @@ impl Session {
         // the running build: re-aimed at the user, stopped when switched off
         if let Some(b) = self.prep.build.clone() {
             if b.running() {
+                // held, not stopped, while the face scan runs: it goes on (in the grid too) once the scan is done
+                b.held.store(self.face_scan_running(), Ordering::Relaxed);
                 if !wanted {
                     b.cancel.store(true, Ordering::Relaxed);
                 } else if self.prep.started_for.is_some_and(|sig| sig != self.view_signature(want.scope).0) {
@@ -660,8 +669,9 @@ impl Session {
         // a view whose build failed to start (its plan may have ended in the grid) is tried again where it is, once its
         // wait is over (CodeRabbit on #3936); which view that is gets checked below
         let retry_due = self.prep.retry_at.is_some_and(|(_, at)| web_time::Instant::now() >= at);
-        if at.is_none() && self.prep.plan.is_none() && !retry_due {
-            // (the grid: no photo to build from, and no frame wanted for it)
+        if at.is_none() && self.prep.plan.is_none() && (!retry_due || self.face_scan_running()) {
+            // (the grid: no photo to build from, and no frame wanted for it; a view waiting for the face scan is looked
+            // at once the scan is done, not hashed again on every frame meanwhile)
             self.prep.advancing = false;
             return;
         }
@@ -695,6 +705,11 @@ impl Session {
             if busy {
                 // a build that was asked for began, or waits to: this one starts over once it is done
                 self.drop_plan();
+            } else if self.face_scan_running() {
+                // the face scan began: no row that never moves meanwhile; planned again once it is done, from the grid
+                // too (as a view whose start failed is tried again where it is)
+                self.drop_plan();
+                self.prep.retry_at = Some((sig, web_time::Instant::now()));
             } else {
                 // (in the grid too: a plan goes on to its build as a build that runs goes on, its row advancing; a
                 // plan held there would show a preparation that never moves, @vangel76 on #3936)
@@ -722,6 +737,12 @@ impl Session {
         // over meanwhile). The app asks for a pass then, as nothing else may draw a frame.
         if self.denoise_index_pending() {
             self.prep.index_wait = true;
+            return;
+        }
+        // the face scan has photos left: nothing is planned beside it, and the view is started where the user is once
+        // the scan is done, from the grid too (as a view whose start failed is tried again)
+        if self.face_scan_running() {
+            self.prep.retry_at = Some((sig, web_time::Instant::now()));
             return;
         }
         self.prep.started_for = Some(sig);
@@ -850,6 +871,13 @@ impl Session {
             self.prep.declined_for = Some(p.sig);
         }
         self.drop_plan();
+    }
+
+    /// Whether the face scan has photos left (its row is in the activity stack). It decodes and develops each photo
+    /// too, so the background preparation waits for it rather than compete with it and the window for the machine
+    /// (issue #5466).
+    fn face_scan_running(&self) -> bool {
+        self.activity.any_of(&["faces"])
     }
 
     /// Plan one more slice of the build's photos; once all are planned, start the build, from `at` (the photo in the
@@ -996,10 +1024,11 @@ mod tests {
         foreground();
         assert!(foreground_busy());
         let t = web_time::Instant::now();
-        assert!(!wait_for_foreground(&cancel));
+        let free = AtomicBool::new(false);
+        assert!(!wait_for_foreground(&cancel, &free));
         assert!(t.elapsed().as_millis() >= 100, "waited for the foreground to go quiet");
         cancel.store(true, Ordering::Relaxed);
         foreground();
-        assert!(wait_for_foreground(&cancel), "a cancel ends the wait");
+        assert!(wait_for_foreground(&cancel, &free), "a cancel ends the wait");
     }
 }

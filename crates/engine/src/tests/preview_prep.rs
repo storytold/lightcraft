@@ -1586,3 +1586,103 @@ fn a_tick_over_an_unchanged_view_neither_copies_nor_hashes_it() {
     drop(s);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Issue #5466: while the face scan has photos left (its row in the activity stack), the background preparation, which
+/// develops every photo of the view too, plans and builds nothing beside it: a plan under way is given up, and no row
+/// sits there without moving. Once the scan is done the view is prepared, though the user is back in the grid by then
+/// and edited a photo meanwhile.
+#[test]
+fn the_background_preparation_waits_for_the_face_scan_then_prepares_the_view() {
+    let (mut s, root, ids) = library("prep-faces", 4);
+    let mode = crate::prep::Mode::Library;
+    start_planning(&mut s, &ids, mode);
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    let planned = s.prep.planned;
+    for _ in 0..5 {
+        s.prep_tick(mode, Some(ids[2]), false);
+    }
+    let preparing = s.activity.list().iter().any(|t| t.label == "Preparing photos in the background");
+    assert!(s.preview_build.is_none() && !preparing, "nothing is planned or built while faces are being found");
+    assert!(!s.prep_planning(), "and no frames are asked for to plan it");
+    // back in the grid, edits, and then the scan ends
+    let signatures = s.prep.signatures;
+    s.prep_tick(mode, None, false);
+    s.execute("photo.rate", &json!({"ids": [ids[1].0], "rating": 3})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    for _ in 0..5 {
+        s.prep_tick(mode, None, false);
+    }
+    assert_eq!(s.prep.planned, planned, "no photo was planned during the scan");
+    assert_eq!(s.prep.signatures, signatures, "the grid doesn't look at the view during the scan");
+    drop(scan);
+    let mut built = None;
+    for _ in 0..30 {
+        s.prep_tick(mode, None, false);
+        if let Some(b) = &s.preview_build {
+            built = Some(b.clone());
+            break;
+        }
+    }
+    let b = built.expect("the view is prepared once the scan is done");
+    assert!(wait_finished(&b), "the build ends");
+    assert_eq!((b.done.load(Ordering::Relaxed), b.failed.load(Ordering::Relaxed)), (4, 0));
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #5466: a background build that runs when the face scan begins (recognition switched on, photos added) is held
+/// while the scan has photos left, not stopped, and says so: its photos aren't planned again, and the same build goes on
+/// once the scan is done, also in the grid.
+#[test]
+fn a_running_background_build_is_held_while_faces_are_found_then_goes_on() {
+    let (mut s, root, ids) = library("prep-faces-held", 4);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    step_through(&mut s, &ids, mode);
+    let b = s.preview_build.clone().expect("the view is prepared");
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    // the photo on screen is no longer being made: only the scan holds the build back
+    drop(hold);
+    for _ in 0..10 {
+        s.prep_tick(mode, None, false);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(b.running() && !b.cancel.load(Ordering::Relaxed), "held, not stopped");
+    assert_eq!(b.done.load(Ordering::Relaxed), 0, "nothing is built while faces are being found");
+    assert_eq!(b.json()["held"], true, "and the build says so");
+    drop(scan);
+    for _ in 0..600 {
+        s.prep_tick(mode, None, false);
+        if !b.running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(same_build(&s, &b), "the same build, not one planned again");
+    assert!(wait_finished(&b), "it ends");
+    assert_eq!((b.done.load(Ordering::Relaxed), b.failed.load(Ordering::Relaxed)), (4, 0));
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A held build that is cancelled ends: its progress no longer says "held", also after the scan is done.
+#[test]
+fn a_cancelled_held_build_does_not_report_held() {
+    let (mut s, root, ids) = library("prep-faces-held-cancelled", 4);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    step_through(&mut s, &ids, mode);
+    let b = s.preview_build.clone().expect("the view is prepared");
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    drop(hold);
+    assert_eq!(b.json()["held"], true, "a live build waiting for the scan says so");
+    b.cancel.store(true, Ordering::Relaxed);
+    assert!(wait_finished(&b), "the cancelled build ends");
+    drop(scan);
+    s.prep_tick(mode, None, false);
+    assert_eq!(b.json()["held"], false, "a build that ended is not waiting");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
