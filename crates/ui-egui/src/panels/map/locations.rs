@@ -494,8 +494,9 @@ impl<'a> Tree<'a> {
     }
 
     fn count(&self, ui: &mut egui::Ui, n: usize) {
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             ui.label(egui::RichText::new(n.to_string()).small().color(self.t.text_dim));
         });
     }
@@ -937,13 +938,14 @@ fn rename_field(ui: &mut egui::Ui, widget: &str, label: &str, text: &mut String)
 /// picked.
 pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &mut LatLon, zoom: &mut f64) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let mut ask: Option<Ask> = None;
     let mut dropped_on_header: Option<Moving> = None;
     let header = ui.horizontal(|ui| {
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         ui.label(egui::RichText::new(crate::i18n::tr("Saved Locations")).strong().color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             let b = ui
                 .add(egui::Button::new("+").frame_when_inactive(false))
                 .on_hover_text(crate::i18n::tr("New saved location: around the selected photos, or at the map's centre"));
@@ -965,11 +967,11 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     } else if header.response.dnd_hover_payload::<(u64, Moving)>().is_some_and(|p| p.0 == library) {
         ui.painter().rect_stroke(header.response.rect, 3.0, Stroke::new(1.5, t.pick), egui::StrokeKind::Inside);
     }
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     // entries of locations.json were left out: exports protect every located photo until the list is kept
     if app.session.map.locations.is_incomplete() {
         ui.horizontal_wrapped(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             // a file blocked at open (unreadable, or its copy couldn't be kept) can't be kept as it is
             // (map.locations.confirm refuses): it is read again on reopening
             if app.session.locations_writable().is_err() {
@@ -989,7 +991,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
                 app.toast(ui.ctx(), e);
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
     }
     let selected: HashSet<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
     // which photos each location and folder holds: found again only when the points, what the
@@ -1049,7 +1051,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     if let Some(said) = &m.said {
         // (what a move did, said to screen readers as it happens)
         let r = ui.horizontal_wrapped(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             ui.label(egui::RichText::new(said).small().color(t.text_dim))
         });
         crate::widgets::announce_live(&r.inner);
@@ -1057,7 +1059,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     egui::ScrollArea::vertical().id_salt("map-locations").show(ui, |ui| {
         if locations.is_empty() && folders.is_empty() {
             ui.horizontal(|ui| {
-                ui.add_space(12.0);
+                ui.add_space(gap.section);
                 ui.label(egui::RichText::new(crate::i18n::tr("No saved locations. Click + to save.")).small().italics().color(t.text_dim));
             });
         }
