@@ -271,6 +271,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "startNumber": {"type": "integer", "description": "First {seq} value (default 1)"},
                     "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "none"]},
                     "removeLocation": {"type": "boolean"},
+                    "filmCameraAsExif": {"type": "boolean", "description": "Write the photo's film camera and film lens as the file's camera Model and LensModel (default false: they stay the scanner's); the replaced device is kept in the file's lc:scanCamera and lc:scanLens. Only with metadata all and a rendered format: not for original or dng, which copy the source file's own Exif, and not for avif, which has no XMP to keep them in (its Model and LensModel stay the scanner's); rendereddng is rendered"},
                     "colorSpace": {"type": "string", "enum": ["srgb", "displayP3", "adobeRgb", "proPhoto", "rec2020"], "description": "Output colour space (default sRGB; AVIF is always sRGB; lossy JPEG XL writes adobeRgb/proPhoto as rec2020). adobeRgb = Adobe RGB (1998) compatible; the embedded ICC profile is generated from the published primaries"},
                     // the values in words, not an `enum`: the Gemini API refuses a tool list with a non-string enum (issue #4496)
                     "bitDepth": {"type": "integer", "description": "Bits per channel (8, 10, 16 or 32): PNG 8|16 (default 8), TIFF 8|16|32 (default 16; 32 = linear float with a linear profile), PSD 8|16 (default 16), AVIF 8|10, JPEG XL 8|16; JPEG/WebP are 8-bit"},
@@ -1038,6 +1039,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                         "startNumber",
                         "metadata",
                         "removeLocation",
+                        "filmCameraAsExif",
                         "rights",
                         "watermark",
                         "colorSpace",

@@ -212,6 +212,18 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // Fill Location works on every selected photo with GPS, not only the active one (#2329)
         let any_gps = lightcraft_engine::cmd::geocode::has_usable_gps(&app.session, &app.session.selected());
         super::super::locations::controls(app, ui, any_gps);
+        // what was shot on a film photo (the camera card above names the scanner or the camera that copied it)
+        let small_label = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).font(t.font(11.5)).color(t.text_dim));
+        small_label(ui, "Film");
+        let values = app.caches.filter_values(&app.session.catalog);
+        for (label, key, value, library, menu) in [
+            ("Film stock", "filmStock", &m.film_stock, &values.film_stocks, "Film stock from library"),
+            ("Film camera", "filmCamera", &m.film_camera, &values.film_cameras, "Film camera from library"),
+            ("Film lens", "filmLens", &m.film_lens, &values.film_lenses, "Film lens from library"),
+        ] {
+            meta_field(app, ui, label, key, value, 1, mixed.contains(&key), &targets);
+            from_library(app, ui, (label, menu), key, (!mixed.contains(&key)).then_some(value.as_str()), library, &targets);
+        }
         if let Some(a) = p.analysis {
             let mut line = crate::i18n::tr_format!("Focus {:.0}", a.sharpness);
             if a.clipped > 0.02 {
@@ -397,7 +409,7 @@ impl FieldEdit {
 }
 
 /// The Info panel's text fields, by their `photo.setMeta` key.
-const META_TEXT_KEYS: [&str; 12] = [
+const META_TEXT_KEYS: [&str; 15] = [
     "title",
     "caption",
     "altText",
@@ -406,6 +418,9 @@ const META_TEXT_KEYS: [&str; 12] = [
     "usageTerms",
     "copyrightUrl",
     "creator",
+    "filmStock",
+    "filmCamera",
+    "filmLens",
     "location",
     "city",
     "state",
@@ -423,6 +438,9 @@ fn meta_text<'a>(m: &'a lightcraft_catalog::Meta, key: &str) -> Option<&'a str> 
         "usageTerms" => &m.usage_terms,
         "copyrightUrl" => &m.copyright_url,
         "creator" => &m.creator,
+        "filmStock" => &m.film_stock,
+        "filmCamera" => &m.film_camera,
+        "filmLens" => &m.film_lens,
         "location" => &m.location,
         "city" => &m.city,
         "state" => &m.state,
@@ -467,6 +485,50 @@ pub(crate) fn mixed_meta(catalog: &lightcraft_catalog::Catalog, ids: &[PhotoId],
         }
     }
     mixed
+}
+
+/// A menu of the values the library's photos already hold for the text field `key`, so a film stock or camera named
+/// on one photo is picked, not retyped, on the next: choosing a row sets the field on the photos `targets`. Its
+/// button is named for the field (`label`, translated), and a pick is announced as `field` set to the value, since three of them sit on the panel. Nothing is drawn while
+/// the library holds no value, and the row of the shown value is marked (`value` is `None` while the selected photos differ: no row is marked, and a row picked is given to all of them).
+fn from_library(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    (field, label): (&str, &str),
+    key: &str,
+    value: Option<&str>,
+    library: &[String],
+    targets: &[PhotoId],
+) {
+    use craft::ui::contract::{Props as _, ShowContainer as _, Trigger};
+    use craft::ui::menu::Menu;
+    if library.is_empty() {
+        return;
+    }
+    let text = crate::i18n::tr(label).to_owned();
+    let face = crate::panels::filterbar::dropdown_face(ui, &format!("info-{key}"), &text, false);
+    // (a measuring or sizing run draws no menu: its rows would claim the menu's ids a second time in the pass)
+    if crate::panels::filterbar::measuring(ui) {
+        ui.add_space(6.0);
+        return;
+    }
+    let mut chosen = None;
+    Menu::new(text).id_salt(("info-library-menu", key)).values().opened_by(&face, Trigger::Click).show(ui, |ui, _| {
+        for v in library {
+            // a value the library names is data, shown as it is
+            if crate::panels::filterbar::value_row(ui, (key, v.as_str()), v, Some(v.as_str()) == value) {
+                chosen = Some(v.clone());
+            }
+        }
+    });
+    if let Some(v) = chosen
+        && app.run("photo.setMeta", json!({"ids": targets.iter().map(|id| id.0).collect::<Vec<_>>(), key: v})).is_ok()
+    {
+        // the field changed away from the focus, which stays on the menu button: the toast is a polite live region
+        let field = crate::i18n::tr(field);
+        app.toast(ui.ctx(), crate::i18n::tr_format!("{field} set to {value}", field = field, value = v));
+    }
+    ui.add_space(6.0);
 }
 
 /// Target Photo / Selected Photos: whose metadata the fields below show while several photos
