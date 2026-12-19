@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Auto Fix: light and colour in one click
+- Photo ▸ Auto Fix (Alt+Shift+A, also in the grid's right-click menu) does what Auto Settings does and also removes a
+  clear colour cast with the automatic white balance, in one undo step, on every selected photo it can read: a photo
+  that can't be read (offline, no decoder) is left out and reported. A photo that is already neutral keeps its white
+  balance, and a second Auto Fix changes nothing. Auto Settings is unchanged
+  (`develop.autoFix`, issue #4856).
+
 ### Save or read the metadata of a whole folder from a script
 - `folder.saveMetadata {path}` and `folder.readMetadata {path}` (CLI and MCP) do what Save Metadata to File and Read
   Metadata from File do for the selection, for every library photo imported from a folder and the folders inside it.

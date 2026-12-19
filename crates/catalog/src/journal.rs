@@ -1105,9 +1105,11 @@ impl Journal {
     }
 
     /// A preset can outlive a session in the same way as an album. Older
-    /// readers of the library would silently ignore a missing-field filter.
+    /// readers of the library would silently ignore a missing-field filter or a film filter.
     pub fn needs_snapshot_for_filter(&self, filter: &crate::Filter) -> bool {
-        self.behind.is_some_and(|version| version < MISSING_FORMAT_VERSION) && filter.tests_missing_metadata()
+        self.behind.is_some_and(|version| {
+            (version < MISSING_FORMAT_VERSION && filter.tests_missing_metadata()) || (version < FILM_FORMAT_VERSION && names_film_field(filter))
+        })
     }
 
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot

@@ -508,7 +508,10 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         return Some(crate::lightroom_import::command(app, id, p, &ctx));
     }
     if id == "develop.auto" {
-        return Some(crate::auto_settings::command(app, p));
+        return Some(crate::auto_settings::command(app, p, false));
+    }
+    if id == "develop.autoFix" {
+        return Some(crate::auto_settings::command(app, p, true));
     }
     if matches!(id, "develop.negative" | "develop.negativeRoll")
         && let Some(r) = crate::negative_task::command(app, id, p)
@@ -2337,7 +2340,12 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
                 Some(x) => Some(x.to_string()),
                 None => {
                     let name = format!("{}.lcpreset", group.as_deref().unwrap_or("LightCraft Presets"));
-                    let req = PickRequest::save(crate::i18n::tr("Export Presets"), crate::i18n::tr("LightCraft Preset"), &["lcpreset"], name.clone());
+                    let req = PickRequest::save(
+                        crate::i18n::tr_ctx(crate::i18n::DEVELOP_PRESETS_CONTEXT, "Export Presets"),
+                        crate::i18n::tr("LightCraft Preset"),
+                        &["lcpreset"],
+                        name.clone(),
+                    );
                     match crate::pick::ask(app, id, p, "path", req, |s| s.save_preset_file.as_mut().map(|f| f(&name).into_iter().collect())) {
                         Picked::Now(v) => v.into_iter().next(),
                         Picked::Later => return Some(Ok(Value::Null)),

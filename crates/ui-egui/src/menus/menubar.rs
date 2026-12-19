@@ -66,7 +66,7 @@ pub fn display_item_label<'a>(id: &str, params: &Value, label: &'a str) -> &'a s
     {
         label
     } else {
-        crate::i18n::tr(label)
+        crate::i18n::command_label(id, label)
     }
 }
 
@@ -305,6 +305,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "photo.convertToDng",
             "---",
             "develop.auto",
+            "develop.autoFix",
             "develop.treatment",
             "photo.convertNegative",
             "develop.reset",
