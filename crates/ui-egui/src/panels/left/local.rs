@@ -1165,14 +1165,21 @@ mod tests {
         let mut settle = |time: &mut f64| -> Vec<(String, egui::Rect)> {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             let mut prev: Option<Vec<String>> = None;
+            let ctx = view.ctx.clone();
+            let (first, _) = super::RecursiveLane::FirstListing.slot(&ctx);
+            let (refresh, _) = super::RecursiveLane::Refresh.slot(&ctx);
+            let pending = || {
+                super::fs_cached_running(&ctx) + first.load(std::sync::atomic::Ordering::Acquire) + refresh.load(std::sync::atomic::Ordering::Acquire)
+            };
             loop {
+                assert!(std::time::Instant::now() < deadline, "timed out waiting for folder listing");
                 *time += 0.016;
                 let raw = crate::headless::HeadlessView::raw_input(egui::vec2(300.0, 600.0), 1.0, *time, vec![]);
                 view.run(raw, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| super::local_rows(&mut app, ui, &now));
                 });
                 let widgets = crate::widgets::take_registry(&view.ctx);
-                if super::fs_cached_running(&view.ctx) == 0 {
+                if pending() == 0 {
                     let ids: Vec<String> = widgets.iter().map(|(id, _)| id.clone()).collect();
                     if prev.as_ref() == Some(&ids) {
                         return widgets;
@@ -1180,8 +1187,7 @@ mod tests {
                     prev = Some(ids);
                 } else {
                     prev = None;
-                    assert!(std::time::Instant::now() < deadline, "timed out waiting for folder listing");
-                    while super::fs_cached_running(&view.ctx) > 0 && std::time::Instant::now() < deadline {
+                    while pending() > 0 && std::time::Instant::now() < deadline {
                         std::thread::sleep(std::time::Duration::from_millis(2));
                     }
                 }
