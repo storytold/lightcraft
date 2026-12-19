@@ -88,7 +88,14 @@ fn paste_onto(s: &Session, source: Option<&str>, partial: &Value, from: Option<(
 /// oriented), so a pasted crop is refitted to each photo's shape ([`paste_onto`]). A conversion that comes without its
 /// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
 /// the photos that could not be measured are returned with the reason.
-fn paste_ops(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value, from: Option<(f64, f64)>, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
+fn paste_ops(
+    s: &mut Session,
+    ids: &[PhotoId],
+    source: Option<&str>,
+    partial: &Value,
+    from: Option<(f64, f64)>,
+    label: &str,
+) -> (Vec<Op>, super::negative::NotMeasured) {
     // (a profile made for another camera than a photo's stays off it: `source` is the profile of the photo the
     // settings come from, when known, [`Session::carried_onto`])
     let mut items: Vec<(PhotoId, DevelopSettings)> =
