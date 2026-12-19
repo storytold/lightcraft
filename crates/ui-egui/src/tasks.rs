@@ -96,6 +96,18 @@ fn start<T: Send + 'static>(
     Ok(())
 }
 
+/// Block until the worker of task `label` has finished, leaving its result for the next [`poll`].
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn wait_until_ready(app: &mut LightcraftApp, label: &str) {
+    for t in app.tasks.running.iter_mut().filter(|t| t.label == label) {
+        if let Ok(finish) = t.rx.recv() {
+            let (tx, rx) = channel::<Finish>();
+            let _ = tx.send(finish);
+            t.rx = rx;
+        }
+    }
+}
+
 /// Apply finished tasks (called every frame).
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     app.tasks.repaint = Some(ctx.clone());
