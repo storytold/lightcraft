@@ -15,8 +15,6 @@
 - A smart album saved from the view of an album is marked ⚠ when that album is deleted, instead of being
   quietly empty. OK in Edit Smart Album, or Update Rules from Current Filter, saves its rules without the album that
   is gone and clears the mark.
-- Edit Smart Album ▸ OK on a smart album saved from the view of an album no longer drops the album: it used to
-  save the rules without it, and the smart album quietly matched the whole library.
 
 ### Lens profile for photos browsed under Local
 - A lens profile can now be chosen by hand for raws you are only browsing under Local, not just those in the library.
