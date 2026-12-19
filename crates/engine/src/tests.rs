@@ -79,6 +79,7 @@ mod spots;
 mod sync;
 mod task_queue;
 mod tracklog;
+mod trash;
 mod vectorscope;
 mod view_follow;
 mod waveform;
