@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Adding a curve point no longer bends the curve toward the pointer
+- Clicking the Tone Curve graph to add a point now puts it on the curve at the clicked spot's input value, as in
+  Lightroom Classic, so a click no longer bends the curve toward the pointer (LightCraft Classic issue #340). The point
+  used to land at the pointer's height, so a click a pixel off the line already bent the curve.
+
 ### Sorting a big library by file name is faster
 - Every comparison of two file names went through the Unicode lower-casing tables, even for a plain camera name such
   as `IMG_1234.CR3`. The start that two names share in plain ASCII characters is now skipped byte by byte, and the
