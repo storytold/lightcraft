@@ -39,6 +39,9 @@ pub struct FilterValues {
     pub cameras: Vec<String>,
     pub lenses: Vec<String>,
     pub keywords: Vec<String>,
+    pub film_stocks: Vec<String>,
+    pub film_cameras: Vec<String>,
+    pub film_lenses: Vec<String>,
 }
 
 /// What the smart-album rule dialog shows besides the rules themselves: their problems (each row
@@ -70,6 +73,9 @@ const READS_META: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRE
 /// The keyword tree: the keywords photos carry, and the keyword list's own.
 const READS_KEYWORDS: lightcraft_catalog::Aspects =
     lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::KEYWORDS).with(lightcraft_catalog::Aspects::KEYWORD_LIST);
+
+/// The pick lists: the cameras, lenses and film notes of the photos in the library (their metadata), and the keyword list.
+const READS_FILTER_VALUES: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::KEYWORD_LIST);
 
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
@@ -284,14 +290,19 @@ impl Caches {
         self.date_groups = Some((cat.revision, g.clone()));
         g
     }
-    /// Cameras, lenses and keywords in the library (filter bar pickers).
+    /// Cameras, lenses, keywords and film notes in the library (filter bar pickers, Info panel menus).
     pub fn filter_values(&mut self, cat: &lightcraft_catalog::Catalog) -> std::sync::Arc<FilterValues> {
         match &self.filter_values {
-            Some((r, v)) if *r == cat.revision => v.clone(),
+            Some((r, v)) if still_right(cat, *r, READS_FILTER_VALUES) => {
+                let v = v.clone();
+                self.filter_values = Some((cat.revision, v.clone()));
+                v
+            }
             _ => {
                 let distinct = |mut v: Vec<String>| {
                     v.retain(|s| !s.trim().is_empty());
-                    v.sort_by_key(|s| s.to_lowercase());
+                    // by lowercase, then exact spelling: case variants stay together and exact duplicates are adjacent for dedup
+                    v.sort_by_cached_key(|s| (s.to_lowercase(), s.clone()));
                     v.dedup();
                     v
                 };
@@ -300,6 +311,9 @@ impl Caches {
                     cameras: distinct(lib().map(|p| p.meta.camera.clone()).collect()),
                     lenses: distinct(lib().map(|p| p.meta.lens.clone()).collect()),
                     keywords: cat.keywords().into_iter().map(|(k, _)| k).collect(),
+                    film_stocks: distinct(lib().map(|p| p.meta.film_stock.clone()).collect()),
+                    film_cameras: distinct(lib().map(|p| p.meta.film_camera.clone()).collect()),
+                    film_lenses: distinct(lib().map(|p| p.meta.film_lens.clone()).collect()),
                 });
                 self.filter_values = Some((cat.revision, v.clone()));
                 v

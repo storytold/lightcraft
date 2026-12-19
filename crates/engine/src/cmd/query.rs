@@ -144,8 +144,14 @@ fn scope_space_arg(p: &Value, cmd: &str) -> crate::Result<lightcraft_pipeline::O
     }
 }
 
+enum ScopeInput {
+    InMemory,
+    AllowDecode,
+}
+
 /// Read a scope query's `id`, `size`, `at`, `cells` and `space` and render the photo for it.
-fn scope_query(s: &mut Session, p: &Value, cmd: &str) -> crate::Result<ScopeQuery> {
+fn scope_query(s: &mut Session, p: &Value, cmd: &str, input: ScopeInput) -> crate::Result<ScopeQuery> {
+    use crate::media::SourceRef;
     if !p.is_object() {
         return Err(bad(cmd, "parameters must be an object"));
     }
@@ -176,17 +182,30 @@ fn scope_query(s: &mut Session, p: &Value, cmd: &str) -> crate::Result<ScopeQuer
     // (not through `render_now`, which also records what the decode learned in the catalog: a
     // read changes nothing, and keeps the decoded file only when that leaves nothing unlearned)
     let job = s.render_job(id, size, size, false, true).ok_or_else(|| bad(cmd, "no such photo"))?.with_space(space);
+    if matches!(input, ScopeInput::InMemory) && !matches!(&job.source, SourceRef::Demo { .. } | SourceRef::Loaded(_) | SourceRef::Fit { .. }) {
+        return Err(bad(cmd, "the requested preview is not decoded in memory"));
+    }
     let result = job.run();
     s.cache_source_read_only(&result);
     let rendered = result.rendered.map_err(|e| bad(cmd, e))?;
     Ok(ScopeQuery { image: rendered.image, area, at, cells, space })
 }
 
+fn lab_histogram(s: &mut Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "photo.labHistogram";
+    if let Some(key) = ["area", "at", "cells"].into_iter().find(|key| p.get(key).is_some_and(|v| !v.is_null())) {
+        return Err(bad(CMD, format!("`{key}` is not a parameter of this command")));
+    }
+    let ScopeQuery { image, space, .. } = scope_query(s, p, CMD, ScopeInput::InMemory)?;
+    let h = lightcraft_raster::scope::LabHistogram::of(&image, &space.scope_space());
+    Ok(json!({"space":space.id(),"white":"D65","total":h.total,"l":&h.l[..],"a":&h.a[..],"b":&h.b[..]}))
+}
+
 /// `photo.vectorscope`: render the photo small and measure it ([`lightcraft_raster::scope`]).
 fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
     use lightcraft_raster::scope::{SkinTones, Vectorscope, chroma_in, hue_degrees};
     const CMD: &str = "photo.vectorscope";
-    let query = scope_query(s, p, CMD)?;
+    let query = scope_query(s, p, CMD, ScopeInput::AllowDecode)?;
     let ScopeQuery { ref image, area, at, cells, space } = query;
     let scope_space = space.scope_space();
     let crop = area.map(|a| a.crop(image));
@@ -235,7 +254,7 @@ fn vectorscope(s: &mut Session, p: &Value) -> crate::Result<Value> {
 fn waveform(s: &mut Session, p: &Value) -> crate::Result<Value> {
     use lightcraft_raster::scope::{Waveform, luma_in};
     const CMD: &str = "photo.waveform";
-    let query = scope_query(s, p, CMD)?;
+    let query = scope_query(s, p, CMD, ScopeInput::AllowDecode)?;
     let ScopeQuery { ref image, area, at, cells, space } = query;
     let scope_space = space.scope_space();
     let crop = area.map(|a| a.crop(image));
@@ -379,6 +398,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{id?, size?: 512, area?: [left, top, right, bottom] (0 to 1), at?: [x, y], cells?: false, space?: \"srgb\"} → {space, area?, total, peak, skinShare, reach, skinTones: {centerDegrees, halfWidthDegrees, minChroma, maxChroma}, at?: {rgb, hsl, hsb, lab, cb, cr, hueDegrees, inSkinRange}, gridSize?, counts?} — the photo's colors on the BT.709 Cb/Cr plane, as the Vectorscope under the Histogram plots them (unmagnified), measured on a render whose long edge is `size` (64..=2048) in the color space `space` (srgb, displayP3, adobeRgb or rec2020; sRGB unless given; echoed back), with that space's own luma weights for Cb/Cr and its skin tone band (`skinTones.centerDegrees` is where the band sits in that space). The render has the photo's stored edits: unlike the panel, it does not follow soft proofing or grading wheels hidden for a moment, and `at` reads this render (`rgb` is encoded in `space`). `skinShare` is the fraction of its colorful pixels in the skin tone range. With `area` (fractions of the cropped photo's width and height, left and top before right and bottom; echoed back as `area`) only the pixels the rectangle touches are counted, so `total`, `peak`, `skinShare` and the cells are of that part, not the whole cropped photo. `at` (0..1 across and down the cropped photo, whatever `area` is) reads the color there, as hovering the photo shows it in the pixel readout and on the scope, and is null for a point outside `area`: `rgb` 0..255, `hsl` and `hsb` as [degrees, 0..1, 0..1], `lab` CIE L*a*b* (D65). `cells: true` adds the `gridSize` × `gridSize` grid of counts, row 0 at the top (+Cr)",
             always,
             vectorscope
+        ),
+        cmd!(
+            read "photo.labHistogram",
+            "Lab Histogram",
+            [],
+            None,
+            "{id?, size?: 512, space?: \"srgb\"} → {space, white, total, l, a, b}. Sample a demo or an edited preview already decoded in memory. Uses the chosen scope space, converted to sRGB as in Pixel Values. CIE Lab with D65 white. Without the window's soft proofing or hidden color grading wheels, which the Edit panel's Lab histogram applies. Counts at integer values of L* (0 to 100) and a*, b* (−128 to 127, neutral at index 128).",
+            always,
+            lab_histogram
         ),
         cmd!(
             read "photo.waveform",

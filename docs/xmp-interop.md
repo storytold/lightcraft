@@ -35,9 +35,29 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
 | Location | `lc:location` |
+| Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
 
 `lc:` is `http://ns.lightcraft.app/lc/1.0/`.
+
+The film fields record what exposed a scanned negative. No XMP, Exif or IPTC property for a film stock, or for the
+film camera and lens, is documented by the Exif specification or by ExifTool's tag lists, so they live in `lc:`
+and other applications do not read them. Exif `Make`, `Model` and `LensModel` keep naming the device that made the
+file (a scanner, or the camera that copied the negative). Reading a sidecar takes the three properties like any
+other field it states; clearing a field in LightCraft removes its property on the next save.
+An image whose own embedded XMP holds a film field is the exception: clearing the field removes it from the catalog and
+the sidecar, but importing the unchanged file again as a new photo reads the embedded value back.
+
+Exports embed the three properties in the file's XMP under the metadata policies All (all three) and No camera
+(the film stock only); Copyright and None write none. The XMP sidecar of an Original export and the XMP embedded in a DNG export follow the same policy for the film fields. Exif `Make`, `Model` and `LensModel` are not changed, unless the export option
+`filmCameraAsExif` is on (Export dialog: Film camera and lens in Exif; default off, only with All). It applies to the rendered formats except AVIF (JPEG, PNG, TIFF, PSD, WebP, JPEG XL and `rendereddng`). `original` and `dng` copy the source file's own Exif and do not use it; an AVIF file has no XMP to keep the replaced device in.
+Then `Model` and `LensModel` carry the film camera and film lens (`Make` and `LensMake` are left out), and the
+device they replace is written to `lc:scanCamera` and `lc:scanLens` (the names as the catalog keeps them, maker
+included) with the makers apart in `lc:scanMake` and `lc:scanLensMake`. Reading such a file puts those two back as the
+photo's camera, lens and their makers, exactly as they were before the export (a replaced camera or lens name that was blank is written as an empty `lc:scanCamera` or `lc:scanLens` property, so reading the file back leaves it blank instead of taking the film camera as the device; a blank maker is not written at all and reads back blank, and a lens maker is restored without a lens name), and takes the film camera and lens from `lc:filmCamera` and `lc:filmLens`. No documentation
+of another application's handling of Make and Model for scanned film was found.
+
+AVIF exports (SDR and HDR) embed Exif only: the encoder (`ravif` through craft-libs) has no XMP item, so the film fields, like the other `lc:` properties, are not in an AVIF file. With `filmCameraAsExif` on, an AVIF export leaves the Exif `Make`, `Model`, `LensMake` and `LensModel` as the scanner's, because nothing in the file could record the device they would replace.
 
 Reading merges into the catalog with the **sidecar winning** for every field it states; fields it doesn't state are
 kept. The one exception is the **capture time**: a valid time embedded in the file (EXIF/IPTC) wins. Invalid EXIF

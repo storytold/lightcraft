@@ -313,7 +313,7 @@ fn prepare_guarded(
             path: path.clone(),
             read: session.media.file_bytes.clone(),
             packet: crate::sidecar::with_look(
-                crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref()),
+                crate::sidecar::sidecar_packet_with(p, &session.catalog, removes_location(p, &session.catalog, o), o.rights.as_deref(), o.metadata),
                 crate::profile_refs::sidecar_look(&p.develop, &session.lut_profiles).as_ref(),
             ),
             dng,
