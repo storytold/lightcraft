@@ -488,6 +488,13 @@ the slider's display scale and stops at its limit. The row applies the edit on t
 draw, so read back the active photo after the frame. Use `develop.adjust` for edits
 without an open panel.
 
+Use `dialog.gallery` for the desktop gallery dialog. `app.exportGallery` accepts the
+[gallery export parameters](mcp.md#export-an-offline-photo-gallery) and starts a cancellable
+background export. Follow its progress with `activity.list` and `ui.inspect`. The first
+item of `export.last.files` reports the index path or an error. For a synchronous
+result use `gallery.export`. Both commands in the desktop app use the language set when
+you start the export unless you supply `labels`. Web gallery export needs the desktop application or CLI.
+
 The import review's **Thumbnail size** slider is `slider:importThumbSize` in `ui.widgets`.
 `engine.execute {command: "view.importThumbSize", params: {size: 240}}` sets its size in points
 (80–320, clamped); omitting `size` reads it. Both return `{size}`. Non-numeric or non-finite

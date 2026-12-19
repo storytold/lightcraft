@@ -453,6 +453,15 @@ impl LightcraftApp {
     }
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
+        let mut params = params;
+        if matches!(id, "app.exportGallery" | "gallery.export")
+            && let Some(p) = params.as_object_mut()
+        {
+            let language = self.ui.language;
+            p.entry("labels").or_insert_with(|| {
+                serde_json::json!(lightcraft_engine::export::gallery::Labels::translated(language.code(), |key| language.tr(key)))
+            });
+        }
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             // a panel this command showed drops Hide All Panels' snapshot at once, so a batch that
             // shows and closes a panel within one frame doesn't leave it stale

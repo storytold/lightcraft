@@ -60,6 +60,19 @@ pub enum Dialog {
     ContactSheet {
         options: lightcraft_engine::contact_sheet::Options,
     },
+    Gallery {
+        library: u64,
+        path: String,
+        album: Option<u64>,
+        preset: String,
+        title: String,
+        description: String,
+        watermark: String,
+        titles: bool,
+        captions: bool,
+        keywords: bool,
+        download: bool,
+    },
     /// View ▸ Slideshow ▸ Export Slideshow…: format, size, quality, frame rate, container.
     SlideshowExport {
         settings: lightcraft_engine::slideshow_export::ExportSettings,

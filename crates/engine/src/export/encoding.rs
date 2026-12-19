@@ -130,7 +130,25 @@ pub fn encode_image(img: &Rgba8, o: &ExportOptions) -> Result<Vec<u8>, String> {
 
 /// Like [`encode_image`], embedding `meta` (already filtered by the policy) as EXIF + XMP.
 pub fn encode_with_metadata(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
-    let img = finish_8bit(img, o);
+    encode_finished(&finish_8bit(img, o), o, meta)
+}
+
+/// A gallery downsamples the finished image so that the thumbnail contains exactly the same
+/// crop and watermark. It never contains a second copy of the photo's embedded metadata.
+pub(super) fn gallery_images(r: &lightcraft_pipeline::Rendered, o: &ExportOptions, meta: Option<&Metadata>) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let img = finish_8bit(&r.image, o);
+    let image = match &r.deep {
+        Some(d) if o.effective_depth() != OutputDepth::U8 => encode_deep(d, o, meta)?,
+        _ => encode_finished(&img, o, meta)?,
+    };
+    // The preview shrinker averages the pixels directly without a full-size float copy.
+    // It declines to upscale a small original, which we can encode as it is.
+    let small = crate::media::fit_cached(&img, 420, 420);
+    let thumb = ExportOptions { format: ExportFormat::Jpeg, quality: 82, color_space: o.effective_space(), ..Default::default() };
+    Ok((image, encode_finished(small.as_ref().unwrap_or(&img), &thumb, None)?))
+}
+
+fn encode_finished(img: &Rgba8, o: &ExportOptions, meta: Option<&Metadata>) -> Result<Vec<u8>, String> {
     let space = o.effective_space();
     let profile = icc::write_named(named_space(space));
     let exif = meta.map(lightcraft_meta::write_exif);
@@ -143,7 +161,7 @@ pub fn encode_with_metadata(img: &Rgba8, o: &ExportOptions, meta: Option<&Metada
     .then(|| img.data.iter().flat_map(|p| p.iter().take(3).copied()).collect());
     let e = match &rgb {
         Some(data) => EncodeImage::new(img.width as u32, img.height as u32, 3, Samples::U8(data)),
-        None => EncodeImage::rgba8(&img),
+        None => EncodeImage::rgba8(img),
     };
     let r = match o.format {
         ExportFormat::Jpeg => {

@@ -52,6 +52,9 @@ pub struct Watermark {
     /// The colour space the photo is in (set by the encoder; the graphic is converted into it).
     #[serde(skip)]
     pub target: Option<OutputSpace>,
+    /// A gallery pins its decoded graphic for the whole export. Presets store just the path.
+    #[serde(skip)]
+    pub resolved_image: Option<std::sync::Arc<Rgba8>>,
 }
 
 impl Default for Watermark {
@@ -71,6 +74,7 @@ impl Default for Watermark {
             image: String::new(),
             image_width: 0.2,
             target: None,
+            resolved_image: None,
         }
     }
 }
@@ -284,7 +288,7 @@ pub fn read_graphic(path: &str) -> Result<Rgba8, String> {
 /// The graphic watermark: scaled (premultiplied, so transparent edges stay clean) to
 /// `image_width` of the photo, placed like the text, blended with its alpha × opacity.
 fn logo_coverage(width: usize, height: usize, wm: &Watermark, mut blend_px: impl FnMut(usize, usize, f32, [u8; 3])) {
-    let Some(logo) = watermark_logo(wm.image.trim()) else {
+    let Some(logo) = wm.resolved_image.clone().or_else(|| watermark_logo(wm.image.trim())) else {
         log::warn!("watermark: can't read {}", wm.image);
         return;
     };

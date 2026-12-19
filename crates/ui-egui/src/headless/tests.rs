@@ -345,6 +345,43 @@ fn invalid_control_resize_preserves_the_headless_viewport() {
 /// settle would show a half-rendered UI.
 const SETTLE: Duration = Duration::from_secs(120);
 
+#[test]
+fn gallery_dialog_writes_the_selected_photo_in_the_background_with_public_text_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_string_lossy().into_owned();
+    let mut h = demo([1280.0, 900.0]);
+    h.app.services.pick_folder = Some(Box::new(move || Some(path.clone())));
+    let id = h.app.session.visible_cloned()[0];
+    h.app.run("library.select", json!({"ids":[id]})).unwrap();
+    h.app.run("photo.setMeta", json!({"caption":"Morning fog", "title":"Untold story"})).unwrap();
+    h.app.run("export.savePreset", json!({"name":"Proof", "params":{"longEdge":96,"metadata":"none"}})).unwrap();
+    h.view.ctx.enable_accesskit();
+    h.app.run("dialog.gallery", json!({})).unwrap();
+    let Some(crate::state::Dialog::Gallery { preset, .. }) = &mut h.app.ui.dialog else { panic!("no gallery dialog") };
+    *preset = "Proof".to_owned();
+    h.settle(SETTLE);
+    let caption_box = |h: &Headless| {
+        h.view.accesskit.as_ref().and_then(|tree| {
+            tree.nodes.iter().find_map(|(_, node)| {
+                (node.role() == egui::accesskit::Role::CheckBox && node.label() == Some("Captions")).then(|| node.toggled()).flatten()
+            })
+        })
+    };
+    assert_eq!(caption_box(&h), Some(egui::accesskit::Toggled::False));
+    for widget in ["check:galleryCaptions", "button:galleryParent"] {
+        let r = h.request("ui.clickWidget", json!({"id":widget}), SETTLE);
+        assert_eq!(r["ok"], true, "{widget} {r}");
+    }
+    assert_eq!(caption_box(&h), Some(egui::accesskit::Toggled::True));
+    let response = h.request("ui.dialog.confirm", json!({}), SETTLE);
+    assert_eq!(response["ok"], true, "{response}");
+    assert!(h.step_until(SETTLE, |h| h.app.export.is_none() && h.app.last_export_result.is_some()));
+    let output = dir.path().join("Gallery");
+    let page = std::fs::read_to_string(output.join("photo-1.html")).unwrap();
+    assert!(page.contains("Morning fog") && !page.contains("Untold story") && !page.contains("download"));
+    assert!(output.join("index.html").is_file() && !output.join("photo-2.html").exists());
+}
+
 fn demo(size: [f32; 2]) -> Headless {
     let services = crate::Services { png: None, ..Default::default() };
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);

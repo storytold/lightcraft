@@ -405,6 +405,36 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    /// All the photos in a gallery use the same preset. Resolve the graphic once on
+    /// the worker so the encoder never needs to reopen it between photos or sizes.
+    pub(super) fn pin_gallery_watermark(&mut self, logo: &mut Option<std::sync::Arc<super::Rgba8>>) -> Result<(), String> {
+        let Work::Render(work) = &mut self.work else { return Err("a gallery needs rendered photos".into()) };
+        if let Some(mark) = &mut work.opts.watermark {
+            let path = mark.image.trim();
+            if !path.is_empty() {
+                if logo.is_none() {
+                    *logo = Some(super::watermark_logo(path).ok_or_else(|| format!("cannot load the gallery watermark image: {path}"))?);
+                }
+                mark.resolved_image = logo.clone();
+            }
+        }
+        Ok(())
+    }
+
+    /// One render for both sizes of a gallery photo, under the same memory budget as a batch.
+    pub(super) fn gallery_picture(self) -> Result<super::gallery::Picture, String> {
+        let Work::Render(work) = self.work else { return Err("a gallery needs rendered photos".into()) };
+        let RenderWork { job, hdr_job, meta, opts, locations_unknown } = *work;
+        if hdr_job.is_some() {
+            return Err("choose an SDR export preset for the gallery".into());
+        }
+        let _held = crate::memory::export_gate().acquire(self.weight);
+        let result = job.run();
+        let (image, thumb) = super::encoding::gallery_images(&result.rendered?, &opts, meta.as_ref())?;
+        let warnings = result.gpu_fallback.into_iter().chain(locations_unknown.map(str::to_owned)).collect();
+        Ok(super::gallery::Picture { image, thumb, warnings })
+    }
+
     pub fn run(self) -> Result<Exported, String> {
         let file_name = self.file_name;
         match self.work {

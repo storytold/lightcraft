@@ -159,6 +159,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "---",
             "dialog.print",
             "dialog.contactSheet",
+            "dialog.gallery",
             "---",
             "library.toggleAutoWriteXmp",
             "@Previews",

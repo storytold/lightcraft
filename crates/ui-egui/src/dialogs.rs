@@ -11,6 +11,7 @@ mod confirm;
 mod cull;
 pub(crate) mod export;
 mod frame;
+mod gallery;
 mod keyword_set;
 mod rename;
 mod sam_model;
@@ -272,7 +273,7 @@ fn dialog_width(dlg: &Dialog) -> f32 {
         Dialog::ManageEffects { .. } => 560.0,
         Dialog::ReportBug { .. } => 560.0,
         // Keep Export wide for the sliders, watermark preview and folder path even with compact dropdowns.
-        Dialog::Export { .. } => 599.2,
+        Dialog::Export { .. } | Dialog::Gallery { .. } => 599.2,
         _ => 380.0,
     }
 }
@@ -869,6 +870,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::PasteSettings { .. } => "Paste Selected Settings",
         Dialog::Export { .. } => "Export",
         Dialog::ContactSheet { .. } => "Contact Sheet PDF",
+        Dialog::Gallery { .. } => "Export Web Gallery",
         Dialog::SlideshowExport { .. } => "Export Slideshow",
         Dialog::Print => "Print",
         Dialog::Merge { opts } => opts.title(),
@@ -976,6 +978,7 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::Import { .. } | Dialog::Export { .. } | Dialog::SamModel { .. } => "",
         Dialog::LightroomResult { first: Some(_), .. } => "Show in Library",
         Dialog::ContactSheet { .. } => "Choose PDF…",
+        Dialog::Gallery { .. } => "Export Gallery",
         Dialog::SlideshowExport { .. } => "Export…",
         Dialog::Print => "Print to PDF…",
         Dialog::Merge { .. } => "Merge",
@@ -1087,6 +1090,7 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
                 Dialog::Import { .. }
                     | Dialog::Export { .. }
                     | Dialog::ContactSheet { .. }
+                    | Dialog::Gallery { .. }
                     | Dialog::SlideshowExport { .. }
                     | Dialog::Print
                     | Dialog::NewAlbum { .. }
@@ -2432,6 +2436,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
         Dialog::PasteSettings { .. } => paste_settings_body(app, ui, t, dlg),
         Dialog::SlideshowExport { settings } => slideshow_export_body(app, ui, settings),
         Dialog::ContactSheet { .. } => contact_sheet_body(app, ui, dlg),
+        Dialog::Gallery { .. } => gallery::body(app, ui, dlg),
         Dialog::Export { .. } => export_body(app, ui, t, dlg),
         Dialog::Merge { opts } => crate::merge::body(app, ui, opts),
         Dialog::MergeResult { summary, omitted } => crate::merge::result_body(ui, summary, omitted),

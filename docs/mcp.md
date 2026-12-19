@@ -438,6 +438,47 @@ lightcraft-cli run --connect ui.set view=detail ui.screenshot path=/tmp/ui.png
 lightcraft-cli run --demo --script steps.jsonl --keep-going
 ```
 
+## Export an offline photo gallery
+
+Use **File → Export Web Gallery…** or run `gallery.export` through `command_run` or the CLI.
+Choose a **new folder** in an existing parent directory. For example, from a writable directory run
+
+```sh
+lightcraft-cli run --demo gallery.export path=Proofs ids='[1,2]' \
+    'title=Coastal walks' 'preset=Web / Portfolio' captions=true download=true
+```
+
+Open `Proofs/index.html` in a browser. Keep the folder together when moving or uploading it.
+The index links to individual photo pages with links to the previous and next photo. Nothing is uploaded.
+The pages use local images, a local stylesheet and system fonts. No script or server is needed.
+
+The desktop app uses the interface language at the start of the export. Standalone commands
+default to English. To supply the page language and labels yourself, pass a `labels` object
+with all seven fields. For example, these English labels change the default gallery title
+to **Proofs** and the numbered photo titles to **Image 1**, **Image 2** and so on.
+
+```json
+{"language":"en-GB","photos":"Proofs","photo":"Image","previous":"Previous image","next":"Next image","download":"Download","keywords":"Keywords"}
+```
+
+Use a language tag such as `en-GB` or `pt-BR` and nonempty text labels of at most 1,024 bytes each.
+The pages escape labels as plain text. The export keeps your own titles, descriptions and captions as written.
+
+The command takes `path`, either ordered `ids` or an `album` id (including smart albums), and
+an optional `title` and `description`. With neither photo source it uses the selection. A gallery
+can contain 1 to 1,000 photos. `preset` defaults to `Web / Portfolio`. Choose an SDR JPEG,
+PNG, WebP or AVIF export preset. The gallery numbers the files itself and ignores the preset's
+folder and naming choices. Its size, quality, colour, watermark and embedded metadata settings
+apply to the exported images. An optional `watermark` object overrides the preset as in `app.export`.
+
+The `titles`, `captions` and `keywords` switches independently opt into **visible text on the
+pages**, even when the preset strips embedded metadata. Keywords excluded from export stay out.
+`download` adds a link to each exported image. Hiding that link does not prevent saving the image.
+All four switches default to false.
+
+The result includes `path`, `index`, `photos` and `warnings`. Failed or cancelled writes may
+leave a partial folder. The index is written last and the command never replaces an existing folder.
+
 ## Other CLI subcommands
 
 ```sh

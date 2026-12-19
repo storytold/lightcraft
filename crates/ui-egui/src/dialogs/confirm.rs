@@ -247,6 +247,22 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }),
         ),
         Dialog::ContactSheet { options } => app.run("app.contactSheet", json!(options)),
+        Dialog::Gallery { library, path, album, preset, title, description, watermark, titles, captions, keywords, download } => {
+            if *library != app.session.library_generation() {
+                return Err(crate::i18n::tr("The library changed. Open the gallery dialog again.").to_owned());
+            }
+            let mut params = json!({"path":path, "preset":preset, "title":title, "description":description, "titles":titles,
+                "captions":captions, "keywords":keywords, "download":download});
+            if let Some(album) = album {
+                params["album"] = json!(album);
+            } else {
+                params["ids"] = json!(crate::control::export_selection(app));
+            }
+            if !watermark.trim().is_empty() {
+                params["watermark"] = json!({"text":watermark});
+            }
+            app.run("app.exportGallery", params)
+        }
         Dialog::SlideshowExport { settings } => app.run("app.slideshowExport", json!(settings)),
         Dialog::Print => app.run("app.print", json!({})),
         Dialog::CopySettings { groups } => app.run("develop.copy", json!({"groups": groups})),

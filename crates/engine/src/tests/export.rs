@@ -6,6 +6,159 @@ use crate::Session;
 use crate::export::{ExportFormat, ExportOptions, export_photo};
 use crate::tests_xmp::{synthetic_dng_with, synthetic_psd_with_metadata, temp_dir};
 
+#[test]
+fn gallery_links_an_album_in_order_and_keeps_private_metadata_out_of_the_pages() {
+    let dir = temp_dir("gallery-album");
+    let path = dir.join("Proofs");
+    let mut s = Session::with_demo();
+    let ids = s.visible_cloned();
+    s.execute("keyword.create", &json!({"name":"Unpublished", "includeOnExport":false})).unwrap();
+    s.execute("photo.setMeta", &json!({"id":ids[1], "title":"Birds & reeds", "caption":"Evening <light>", "keywords":["Estuary", "Unpublished"]}))
+        .unwrap();
+    let album = s.execute("album.create", &json!({"name":"River","ids":[ids[1],ids[0]]})).unwrap();
+    s.execute("export.savePreset", &json!({"name":"Small proofs", "params":{"format":"png","longEdge":560,"metadata":"none"}})).unwrap();
+    let params = json!({"album":album["id"], "preset":"Small proofs", "path":path, "title":"A <coast>", "description":"Ready & waiting",
+        "titles":true, "captions":true, "keywords":true, "download":true, "watermark":{"text":"Proof"}});
+    let out = s.execute("gallery.export", &params).unwrap();
+    assert_eq!(out["photos"], 2);
+    let read = |file| std::fs::read_to_string(path.join(file)).unwrap();
+    let index = read("index.html");
+    assert!(index.contains("A &lt;coast&gt;") && index.contains("Ready &amp; waiting"));
+    assert!(index.contains("photo-1.html") && index.contains("photo-2.html"));
+    let first = read("photo-1.html");
+    assert!(first.contains("Birds &amp; reeds") && first.contains("Evening &lt;light&gt;"), "{first}");
+    assert!(first.contains("Estuary") && !first.contains("Unpublished"), "{first}");
+    assert!(first.contains("photo-2.html") && first.contains("download") && !first.contains("photo-0.html"));
+    let last = read("photo-2.html");
+    assert!(last.contains("index.html") && last.contains("photo-1.html") && !last.contains("photo-3.html"));
+    let decode = |name| lightcraft_codecs::decode(&std::fs::read(path.join(name)).unwrap(), Default::default()).unwrap().image;
+    let image = decode("photo-1.png");
+    let thumb = decode("thumb-1.jpg");
+    assert!(image.width.max(image.height) <= 560 && thumb.width < image.width && thumb.height < image.height);
+    assert!(s.execute("gallery.export", &params).is_err());
+    assert_eq!(read("index.html"), index, "an existing gallery is never replaced");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gallery_escapes_supplied_labels_and_refuses_an_invalid_language_before_writing() {
+    let dir = temp_dir("gallery-labels");
+    let path = dir.join("Proofs");
+    let mut s = Session::with_demo();
+    let labels = json!({"language":"en-GB","photos":"Sea & sky","photo":"View <test>","previous":"Earlier","next":"Later",
+        "download":"Get <original>","keywords":"Tags"});
+    let mut p = json!({"path":path,"ids":[s.active().unwrap()],"download":true,"labels":labels});
+    p["labels"]["language"] = json!("en\" title=\"other");
+    assert!(s.execute("gallery.export", &p).is_err());
+    assert!(!path.exists());
+    p["labels"]["language"] = json!("en-GB");
+    s.execute("gallery.export", &p).unwrap();
+    let page = std::fs::read_to_string(path.join("photo-1.html")).unwrap();
+    assert!(page.contains("lang=\"en-GB\"") && page.contains("Sea &amp; sky"));
+    assert!(page.contains("View &lt;test&gt; 1") && page.contains("Get &lt;original&gt;"));
+    assert!(!page.contains("<original>") && !page.contains("<test>"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gallery_keeps_the_same_watermark_when_the_graphic_goes_away() {
+    let dir = temp_dir("gallery-graphic");
+    let logo = dir.join("logo.jpg");
+    std::fs::write(&logo, jpeg_with_xmp(&Default::default())).unwrap();
+    let mut s = Session::with_demo();
+    s.execute("export.savePreset", &json!({"name":"Proof", "params":{"format":"png","longEdge":160,"metadata":"none"}})).unwrap();
+    let ids = s.visible_cloned();
+    let request = |name| json!({"path":dir.join(name),"ids":&ids[..2],"preset":"Proof","watermark":{"image":logo,"opacity":1.0}});
+    s.execute("gallery.export", &request("Before")).unwrap();
+    let job = crate::export::gallery::prepare(&mut s, &request("After")).unwrap();
+    let mut removed = false;
+    job.run(|_, name| {
+        if !name.is_empty() && !removed {
+            std::fs::remove_file(&logo).unwrap();
+            removed = true;
+        }
+        true
+    })
+    .unwrap();
+    assert!(removed);
+    for file in ["photo-1.png", "thumb-1.jpg", "photo-2.png", "thumb-2.jpg"] {
+        let read = |folder: &str| std::fs::read(dir.join(folder).join(file)).unwrap();
+        assert!(read("Before") == read("After"), "{file} lost its watermark");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gallery_does_not_replace_an_index_added_during_export() {
+    let dir = temp_dir("gallery-competing-index");
+    let path = dir.join("Proofs");
+    let index = path.join("index.html");
+    let mut s = Session::with_demo();
+    s.execute("export.savePreset", &json!({"name":"Small", "params":{"longEdge":120}})).unwrap();
+    let task = crate::export::gallery::prepare(&mut s, &json!({"path":path,"preset":"Small"})).unwrap();
+    let result = task.run(|_, name| {
+        if name == "index.html" {
+            std::fs::write(&index, "Earlier page").unwrap();
+        }
+        true
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read_to_string(index).unwrap(), "Earlier page");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn gallery_refuses_a_replacement_folder_before_publishing_the_index() {
+    let dir = temp_dir("gallery-moved");
+    let path = dir.join("Proofs");
+    let moved = dir.join("Earlier");
+    let mut s = Session::with_demo();
+    s.execute("export.savePreset", &json!({"name":"Small", "params":{"longEdge":120}})).unwrap();
+    let task = crate::export::gallery::prepare(&mut s, &json!({"path":path,"preset":"Small"})).unwrap();
+    let result = task.run(|_, name| {
+        if name == "index.html" {
+            std::fs::rename(&path, &moved).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        true
+    });
+    assert!(moved.join("photo-1.html").is_file());
+    assert!(result.is_err(), "a detached index would link to missing photos");
+    assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+    assert!(!moved.join("index.html").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gallery_preflights_every_photo_and_only_links_completed_exports() {
+    let dir = temp_dir("gallery-preflight");
+    let path = dir.join("Small");
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    for bad in
+        [json!({"ids":[id, u64::MAX]}), json!({"ids":[]}), json!({"album":1,"ids":[id]}), json!({"preset":"unknown"}), json!({"downlaod":true})]
+    {
+        let mut p = bad;
+        p["path"] = json!(path);
+        assert!(s.execute("gallery.export", &p).is_err());
+        assert!(!path.exists());
+    }
+    let missing = json!({"path":path,"watermark":{"image":dir.join("missing.png")}});
+    let error = s.execute("gallery.export", &missing).unwrap_err();
+    assert!(error.to_string().contains("watermark"), "{error}");
+    assert!(!path.exists(), "an unavailable logo must not produce an unmarked gallery");
+    let params = json!({"path":path});
+    let task = crate::export::gallery::prepare(&mut s, &params).unwrap();
+    assert!(task.run(|_, name| name.is_empty()).unwrap_err().contains("cancelled"));
+    assert!(!path.join("index.html").exists());
+    let task = crate::export::gallery::prepare(&mut s, &json!({"path":dir.join("Reserved")})).unwrap();
+    std::fs::create_dir(dir.join("Reserved")).unwrap();
+    assert!(task.run(|_, _| true).is_err());
+    assert!(std::fs::read_dir(dir.join("Reserved")).unwrap().next().is_none());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn jpeg_with_xmp(metadata: &lightcraft_meta::Metadata) -> Vec<u8> {
     let pixels = [96u8; 12];
     let image = lightcraft_codecs::EncodeImage::new(2, 2, 3, lightcraft_codecs::Samples::U8(&pixels));

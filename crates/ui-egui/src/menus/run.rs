@@ -1964,6 +1964,26 @@ fn ui_commands_9(app: &mut LightcraftApp, _ctx: &egui::Context, id: &str, p: &Va
             Ok(Value::Null)
         }
         "app.slideshowExport" => crate::slideshow_export::start(app, id, p),
+        "dialog.gallery" => {
+            if cfg!(target_arch = "wasm32") {
+                return Some(Err(crate::i18n::tr("Web gallery export requires the desktop app.").to_owned()));
+            }
+            app.ui.dialog = Some(Dialog::Gallery {
+                library: app.session.library_generation(),
+                path: String::new(),
+                album: None,
+                preset: lightcraft_engine::export::gallery::DEFAULT_PRESET.into(),
+                title: crate::i18n::tr("Photos").to_owned(),
+                description: String::new(),
+                watermark: String::new(),
+                titles: false,
+                captions: false,
+                keywords: false,
+                download: false,
+            });
+            Ok(Value::Null)
+        }
+        "app.exportGallery" => crate::export_task::start_gallery(app, p),
         "dialog.contactSheet" => {
             app.ui.dialog = Some(Dialog::ContactSheet { options: lightcraft_engine::contact_sheet::Options::default() });
             Ok(Value::Null)
