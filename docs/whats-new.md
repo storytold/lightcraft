@@ -244,14 +244,18 @@
 - A creative profile shipped as an XMP file (`crs:PresetType="Look"`) is now imported as a profile, from Import
   Profiles and from Import Presets, alone, in a folder or inside a zip pack, instead of becoming a preset that
   listed its colour table as "not carried over". Its own settings apply at the profile's Amount, and presets of the
-  same pack that name it (by UUID, else by name and group) pick it up in either order. Its colour table isn't read
-  yet: the import says so in one line, and the profile renders with its settings only (issue #1001).
+  same pack that name it (by UUID, else by name and group) pick it up in either order. Its colour table applies
+  too, in the table's own colour space and within the Amount range the file allows; a table that is damaged or of a
+  kind not known leaves the profile with its settings, and the import says why in one line (issue #1001).
 - A profile file that also carries local adjustment fields stays a profile; a zip's damaged entry is reported next to
   what the zip gave; a profile made for one camera is offered for that camera's photos only (and for photos whose
   camera isn't recorded, which keep the profile they name), Sync, Paste, Auto Sync,
   presets, importing with a preset and reading a sidecar leave other cameras' photos their own profile and Amount and
   say how many, and Apply Settings JSON refuses it for another camera's photo as Set Profile does; a photo using such a
   profile names it in its XMP sidecar; and an export under way keeps its profiles when another library opens.
+- A profile whose file can't be read when the library opens (an offline drive) says so once, in its menu entry and
+  in the profile browser, and gets its colour table back on a later open; colour tables take less memory and no
+  longer make first renders wait on one another.
 
 ### The loupe stays smooth in a big library
 - Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos

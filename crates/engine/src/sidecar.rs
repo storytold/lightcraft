@@ -483,20 +483,19 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
 /// given ([`unresolved_id`]), never the id as it is: a profile of this library with that id is not the one named (the
 /// reference would have found it), and one imported later may be given it (ids are minted from names here). The photo
 /// renders without a profile until the named one is imported and the sidecar read again, and a later save keeps the
-/// reference ([`Session::profile_reference_known`]). Settings that name one of our built-in profiles are left as they
-/// are.
+/// reference ([`Session::profile_reference_known`]). Settings that name one of our built-in profiles or a `.cube`
+/// profile of this library are left as they are (a reference beside them is another app's), and so are settings beside
+/// a reference to one of the other app's own profiles, which ours never writes.
 fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile]) -> std::borrow::Cow<'a, Option<DevelopPatch>> {
     if let (Some(look), Some(DevelopPatch::Full(s))) = (&sc.look, &sc.develop)
         && s.profile.id.starts_with("lut:")
+        // a `.cube` profile of this library never has a reference of ours beside it: a `crs:Look` there is another app's
+        && !luts.iter().any(|p| p.id == s.profile.id && p.look.is_none())
     {
-        // a `.cube` profile of this library never has a reference of ours (only a profile read from XMP is written with
-        // one), so a reference beside it is another app's: the settings stand
-        if luts.iter().any(|p| p.id == s.profile.id && p.look.is_none()) {
-            return std::borrow::Cow::Borrowed(&sc.develop);
-        }
         let id = match crate::profile_refs::resolve(look, luts) {
             crate::profile_refs::Resolved::Imported(id) => id,
-            // (a reference to one of the other app's own profiles is not one of ours either: the settings stand)
+            // one of the other app's own profiles: ours never writes a reference for those, so it is not ours and the
+            // settings stay as they are
             crate::profile_refs::Resolved::BuiltIn(_) | crate::profile_refs::Resolved::OtherAppBuiltIn => {
                 return std::borrow::Cow::Borrowed(&sc.develop);
             }
