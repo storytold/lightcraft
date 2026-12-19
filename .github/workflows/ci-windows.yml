@@ -87,6 +87,11 @@ jobs:
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       targets: ""
       tools: ""
+      # Stripped test builds and no dev-profile line tables: smaller binaries, faster links.
+      dev-strip: true
+      dev-debug: "0"
+      # No workspace-crate cache here: a Windows rolling entry would not fit the 10 GB Actions cache beside
+      # Linux's, and the Windows build is meant to move to a Linux cross-compile.
       # A cold clippy build is the slow part of the lint leg; each shard builds and tests only these packages.
       timeout-minutes: 90
       gate-timeout-minutes: 80

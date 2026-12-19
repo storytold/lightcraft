@@ -170,7 +170,40 @@ fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], then: Opti
     if !out.status.success() {
         return Err(format!("{what}: exited with {}", out.status));
     }
-    Ok(binaries(&String::from_utf8_lossy(&out.stdout), packages))
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    record_units(&stdout);
+    Ok(binaries(&stdout, packages))
+}
+
+/// Record xtask's own build units: `cargo xtask` builds it before anything can record, and the
+/// trim would drop an unrecorded unit from the entry, so every run would rebuild it. The build is
+/// fresh, so this only prints the messages.
+pub fn record_xtask() {
+    if std::env::var_os("CRAFT_CACHE_UNITS").is_none_or(|p| p.is_empty()) {
+        return;
+    }
+    let out = super::cargo()
+        .args(["build", "--package", "xtask", "--message-format=json-render-diagnostics"])
+        .stderr(std::process::Stdio::inherit())
+        .output();
+    match out {
+        Ok(out) if out.status.success() => record_units(&String::from_utf8_lossy(&out.stdout)),
+        Ok(out) => eprintln!("note: recording xtask's build units: cargo build exited with {}", out.status),
+        Err(e) => eprintln!("note: recording xtask's build units: {e}"),
+    }
+}
+
+/// Append cargo's JSON messages from `stdout` to the file `CRAFT_CACHE_UNITS` names, where the
+/// gate's cache trim reads which build units this run used. A failed write only warns: without
+/// the record the trim goes by package name and the saved entry is bigger.
+fn record_units(stdout: &str) {
+    let Some(path) = std::env::var_os("CRAFT_CACHE_UNITS").filter(|p| !p.is_empty()) else { return };
+    let lines: String = stdout.lines().filter(|l| l.starts_with("{\"reason\":")).flat_map(|l| [l, "\n"]).collect();
+    let written =
+        std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, lines.as_bytes()));
+    if let Err(e) = written {
+        eprintln!("note: could not record build units in {}: {e}", Path::new(&path).display());
+    }
 }
 
 fn names<'a>(packages: impl Iterator<Item = &'a Package>) -> String {

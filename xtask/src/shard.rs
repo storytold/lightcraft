@@ -156,6 +156,7 @@ pub(crate) fn run_shard(root: &Path, shard: Shard, packages: &std::collections::
     if map.shards != shard.n {
         return Err(format!("{MAP_FILE} is for {} shards, not {}: run `cargo xtask shard-map --shards {}`", map.shards, shard.n, shard.n));
     }
+    test::record_xtask();
     let binaries = test_binaries(packages)?;
     let mut counts = Vec::new();
     let mut failed = Vec::new();
