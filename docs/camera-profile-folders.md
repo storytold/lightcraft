@@ -1,0 +1,17 @@
+# Camera profile folders
+
+LightCraft can develop raws with camera profiles (`.dcp` files) that lie in folders you choose. It reads them where
+they are: nothing is copied into a library, and LightCraft ships no profile of its own.
+
+- **Where it looks.** The per-user `Camera Profiles` folder in the config folder, the folders added in Settings ▸
+  Profiles ▸ Camera profile folders (Choose…), and the folders listed in `LIGHTCRAFT_DCP_DIRS` (separated like `PATH`).
+  Nothing else is searched.
+- **Choosing one.** A raw's Profile menu lists the profiles made for its camera (the `UniqueCameraModel` of the file),
+  under "Camera profile folders". A raw left on Color with no profile chosen uses the profile of its camera whose
+  name is the one set in Settings ▸ Profiles (a DNG keeps its own colour model). Turn that off with Automatic.
+- **Commands.** `profiles.cameraFolders` lists the folders and what they hold, `profiles.setCameraFolders` sets them,
+  `profiles.rescanCameraFolders` reads them again, `profiles.setDefaultCameraProfile` and
+  `profiles.setAutomaticCameraProfile` set the default name and the automatic choice, `profiles.camera` lists the
+  profiles of one camera. `lightcraft-cli render --profile-folders` develops with the folders of the machine it runs on.
+- **Cost.** The folders are scanned on a worker thread; an index of each file's name and camera, saved in the config
+  folder, makes the next start read only the files that changed.

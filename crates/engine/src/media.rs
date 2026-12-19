@@ -114,6 +114,9 @@ pub struct MediaCache {
     /// ([`crate::cmd::lut_profiles`]): this session's own catalogue. Each render job takes a snapshot of it
     /// ([`MediaCache::with_profiles`]) for its pixels and its cache keys alike.
     pub imported_profiles: lightcraft_pipeline::imported::ImportedProfiles,
+    /// Camera profiles in the camera profile folders ([`crate::dcp_folders`]): chosen like imported ones, and a raw's
+    /// camera's profile of the default name when none is chosen.
+    pub dcp_folders: crate::dcp_folders::DcpFolders,
 }
 
 /// An imported camera profile ready for the decoder, with a fingerprint of its file: decoded sources and cached renders

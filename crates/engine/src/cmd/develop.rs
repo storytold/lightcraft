@@ -1040,12 +1040,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 if !crate::presets::PROFILES.iter().any(|x| x.id == id)
                     && !s.lut_profiles.iter().any(|x| x.id == id)
                     && !s.dcp_profiles.iter().any(|x| x.id == id)
+                    && s.media.dcp_folders.snapshot.by_id(&id).is_none()
                 {
                     return Err(bad("develop.profile", format!("unknown profile `{id}`")));
                 }
                 // an imported camera profile whose file is missing or damaged: choosing it would develop with the
                 // file's own colour without saying so
-                if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) {
+                let folder_ok = s.media.dcp_folders.snapshot.by_id(&id).is_some_and(|e| s.media.dcp_folders.load(e).is_some());
+                if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) && !folder_ok {
                     return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
                 }
                 // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
@@ -1068,7 +1070,11 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("profile.favorite", "Favorite Profile", [], None, "{id, favorite?: bool} (toggles when omitted)", always, |s, p| {
             let id = str_param(p, "id").ok_or_else(|| bad("profile.favorite", "missing id"))?.to_string();
-            if crate::presets::profile(&id).is_none() && !s.lut_profiles.iter().any(|x| x.id == id) && !s.dcp_profiles.iter().any(|x| x.id == id) {
+            if crate::presets::profile(&id).is_none()
+                && !s.lut_profiles.iter().any(|x| x.id == id)
+                && !s.dcp_profiles.iter().any(|x| x.id == id)
+                && s.media.dcp_folders.snapshot.by_id(&id).is_none()
+            {
                 return Err(bad("profile.favorite", format!("unknown profile `{id}`")));
             }
             let on = s.profile_favorites.contains(&id);

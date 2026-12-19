@@ -21,6 +21,7 @@ mod cube_browser_bench;
 mod cube_profiles;
 mod dcp;
 mod dcp_corpus;
+mod dcp_folders;
 mod denoise;
 mod export;
 mod face_models;
