@@ -26,6 +26,11 @@ pub struct ImportTask {
     /// The library photos the skipped duplicates match (shown when nothing new was added).
     existing: Vec<u64>,
     pub failed: usize,
+    /// Automatic copies the destination could not take (files still unfinished after their commit).
+    /// A non-photo in the watched folder fails its probe but is skipped on purpose, so it is not counted.
+    placement_failed: usize,
+    /// The first failed automatic copy, with its recovery instructions.
+    auto_error: Option<(String, String)>,
     /// Move: originals moved, and sources left in place (reported by the engine with a reason).
     pub moved: usize,
     pub kept: usize,
@@ -57,6 +62,69 @@ pub struct ImportTask {
     run: Option<ImportRun>,
     /// The import's row in the activity stack (its ✕ and `activity.cancel` set the run's cancel flag).
     guard: Option<lightcraft_engine::activity::TaskGuard>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AutoRetries {
+    library: u64,
+    files: std::collections::HashMap<String, Retry>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Retry {
+    after: f64,
+    delay: f64,
+    notice: Option<String>,
+}
+
+impl AutoRetries {
+    fn for_library(&mut self, session: &lightcraft_engine::Session) {
+        if self.library != session.library_generation() {
+            self.library = session.library_generation();
+            self.files.clear();
+        }
+    }
+
+    /// Retry once on the next scan, then wait longer between attempts. Announce
+    /// each new failure without repeating a toast for an unchanged arrival.
+    fn record(&mut self, paths: Vec<String>, session: &lightcraft_engine::Session, now: f64, detail: Option<&(String, String)>) -> bool {
+        self.for_library(session);
+        let mut new = false;
+        for path in paths {
+            let reason = detail.filter(|(file, _)| file == &path).map(|(_, reason)| reason);
+            let retry = self.files.entry(path).or_default();
+            new |= retry.delay == 0.0;
+            if let Some(reason) = reason
+                && retry.notice.as_ref() != Some(reason)
+            {
+                new = true;
+                retry.notice = Some(reason.clone());
+            }
+            retry.after = now + retry.delay;
+            retry.delay = (retry.delay * 2.0).clamp(30.0, 300.0);
+        }
+        new
+    }
+
+    /// A file that disappeared, changed size or completed loses its delay.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn filter(&mut self, listing: &mut Vec<(String, u64)>, session: &lightcraft_engine::Session, now: f64) {
+        self.for_library(session);
+        if self.files.is_empty() {
+            return;
+        }
+        let mut previous = std::mem::take(&mut self.files);
+        listing.retain(|(path, size)| {
+            if let Some(retry) = previous.remove(path)
+                && session.auto_import_seen.get(path) == Some(size)
+            {
+                let ready = now >= retry.after;
+                self.files.insert(path.clone(), retry);
+                return ready;
+            }
+            true
+        });
+    }
 }
 
 impl ImportTask {
@@ -256,9 +324,18 @@ pub fn start(app: &mut LightcraftApp, d: &ImportDialog) -> Result<Value, String>
         if let Some(o) = d.organize_param()? {
             params["organize"] = json!(o);
         }
+        if d.organize != "flat" && d.missing_date != lightcraft_engine::import::MissingDate::File {
+            params["missingDate"] = json!(d.missing_date);
+        }
         if !d.rename.trim().is_empty() {
             params["rename"] = json!(d.rename.trim());
             params["renameStart"] = json!(1);
+        }
+        if d.needs_event() {
+            if d.event.trim().is_empty() {
+                return Err(crate::i18n::tr("Enter an event name for this import.").to_owned());
+            }
+            params["event"] = json!(d.event.trim());
         }
         if d.dng && !d.move_files {
             params["dng"] = json!(true);
@@ -328,6 +405,10 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
                 task.run = Some(run);
             }
             Err(e) => {
+                let unfinished = app.session.finish_auto_import(task.params["watchBatch"].as_u64());
+                if !unfinished.is_empty() && !app.auto_import_retries.record(unfinished, &app.session, app.tick_now(), None) {
+                    return;
+                }
                 log::warn!("import: {e}");
                 app.toast(ctx, crate::i18n::tr_format!("Import failed: {e}", e = e));
                 return;
@@ -392,6 +473,19 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
             task.duplicates += len("duplicates");
             task.existing.extend(v["duplicates"].as_array().into_iter().flatten().filter_map(|d| d["existing"].as_u64()));
             task.failed += len("failed");
+            if task.auto {
+                // only a copy still unfinished after the commit is a placement failure
+                for entry in v["failed"].as_array().into_iter().flatten() {
+                    let (Some(path), Some(reason)) = (entry[0].as_str(), entry[1].as_str()) else { continue };
+                    if app.session.auto_import_seen.get(path) == Some(&u64::MAX) {
+                        continue;
+                    }
+                    task.placement_failed += 1;
+                    if task.auto_error.is_none() {
+                        task.auto_error = Some((path.to_owned(), reason.to_owned()));
+                    }
+                }
+            }
             task.moved += len("moved");
             task.kept += len("kept");
             task.backed_up += len("backups");
@@ -419,6 +513,9 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
         Err(e) => {
             log::warn!("import: {e}");
             task.failed += n;
+            if task.auto {
+                task.placement_failed += n;
+            }
         }
     }
 }
@@ -602,9 +699,17 @@ fn undo_label(task: &ImportTask) -> String {
 /// The import is done (or cancelled): one undo step, show and select the first photo (unless the
 /// user chose another meanwhile), say what happened.
 fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
+    let unfinished = app.session.finish_auto_import(task.params["watchBatch"].as_u64());
     let steps = app.session.undo.len().saturating_sub(task.undo0);
     app.session.merge_undo(steps, &undo_label(&task));
     if task.auto || task.browse {
+        if task.auto && !task.cancelled && task.placement_failed > 0 {
+            let other_failures = task.placement_failed > unfinished.len();
+            let first = app.auto_import_retries.record(unfinished, &app.session, app.tick_now(), task.auto_error.as_ref());
+            if !first && !other_failures && task.imported == 0 && task.warnings.is_empty() {
+                return;
+            }
+        }
         quiet_finish(app, ctx, &task);
         return;
     }
@@ -661,7 +766,19 @@ fn not_measured_text(reasons: &[String]) -> Option<String> {
 /// The end of an automatic import or of one that only browses: a toast only when there is something to warn about.
 fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask) {
     let notes = import_notes(task);
-    if !notes.is_empty() {
+    if task.auto && task.placement_failed > 0 {
+        let mut msg = crate::i18n::tr_format!("Auto Import: {} added, {} failed", task.imported, task.placement_failed);
+        msg.push_str(&kept_own_profile_text(task));
+        if let Some((_, reason)) = &task.auto_error {
+            msg.push('\n');
+            msg.push_str(reason);
+        }
+        if !notes.is_empty() {
+            msg.push_str("\n\n");
+            msg.push_str(&notes);
+        }
+        app.toast_for(ctx, msg, 8.0);
+    } else if !notes.is_empty() {
         // (an Auto Import's photos that kept their own profile are said here too, as without notes)
         let kept = crate::app::kept_own_profile_text(task.kept_own_profile).filter(|_| task.auto).map(|t| format!("{t}\n\n")).unwrap_or_default();
         app.toast_for(ctx, kept + &notes, 8.0);
@@ -776,6 +893,21 @@ mod kept_profile_tests {
         quiet_finish(&mut app, &ctx, &task);
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
+        // A failed placement can occur in the same batch as a retained profile and XMP warnings.
+        let reason = "The destination is read-only";
+        (task.failed, task.placement_failed) = (1, 1);
+        task.auto_error = Some(("b.jpg".into(), reason.into()));
+        app.ui.toast = None;
+        quiet_finish(&mut app, &ctx, &task);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains(reason) && toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
+        // a sidecar or other non-photo that failed its probe is skipped on purpose: no failure toast
+        let mut skipped = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, false).auto();
+        (skipped.imported, skipped.failed) = (1, 1);
+        app.ui.toast = None;
+        quiet_finish(&mut app, &ctx, &skipped);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("added 1 photo") && !toast.contains("failed"), "{toast}");
         // a browse import says nothing of the kind, as without warnings
         let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, true);
         (browse.kept_own_profile, browse.warnings) = (1, task.warnings.clone());
