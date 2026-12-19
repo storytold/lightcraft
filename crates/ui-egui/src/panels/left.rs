@@ -218,7 +218,15 @@ pub(super) enum FocusedFolder {
     Branch { kind: &'static str, key: String, open_id: egui::Id },
     Header(SidebarSection),
     Pending(String),
+    Failure(String),
+    SectionLeaf(SidebarSection),
     Leaf,
+}
+
+#[derive(Clone)]
+struct FocusedFolderRecord {
+    target: FocusedFolder,
+    owner: Option<egui::Id>,
 }
 
 fn focused_folder_id() -> egui::Id {
@@ -226,15 +234,17 @@ fn focused_folder_id() -> egui::Id {
 }
 
 fn clear_focused_folder(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.remove::<FocusedFolder>(focused_folder_id()));
+    ctx.data_mut(|d| d.remove::<FocusedFolderRecord>(focused_folder_id()));
 }
 
 pub(super) fn set_focused_folder(ctx: &egui::Context, target: FocusedFolder) {
-    ctx.data_mut(|d| d.insert_temp(focused_folder_id(), target));
+    let owner = ctx.memory(|m| m.focused());
+    ctx.data_mut(|d| d.insert_temp(focused_folder_id(), FocusedFolderRecord { target, owner }));
 }
 
 fn focused_folder(ctx: &egui::Context) -> Option<FocusedFolder> {
-    ctx.data(|d| d.get_temp::<FocusedFolder>(focused_folder_id()))
+    let record = ctx.data(|d| d.get_temp::<FocusedFolderRecord>(focused_folder_id()))?;
+    (record.owner == ctx.memory(|m| m.focused())).then_some(record.target)
 }
 
 /// A parameter that is text when given: absent, `null` and `""` are not given, anything else is refused.
@@ -253,8 +263,9 @@ fn library_target(app: &mut LightcraftApp, path: &str) -> Option<FocusedFolder> 
 }
 
 /// The Local row that stands for `path`, in `place` or else in the most specific place holding it.
-fn local_target(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Option<&str>) -> Result<FocusedFolder, String> {
+fn local_target(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Option<&str>) -> Result<FocusedFolder, local::RowLookupError> {
     let (place, path) = local::row_for(app, ctx, path, place)?;
+    local::require_listing(ctx, &path)?;
     Ok(FocusedFolder::Local { place, path })
 }
 
@@ -262,8 +273,9 @@ fn local_target(app: &LightcraftApp, ctx: &egui::Context, path: &str, place: Opt
 fn untyped_folder_target(app: &mut LightcraftApp, ctx: &egui::Context, path: &str) -> Result<FocusedFolder, String> {
     let tree = app.caches.folder_tree(&app.session.catalog);
     let library = folder_row_of(&tree, path);
+    let alias = library.is_some_and(|node| cfg!(unix) && path.starts_with('/') && path.contains('\\') && !local::same_folder(path, &node.path));
     if let Some(node) = library
-        && !(cfg!(unix) && path.starts_with('/') && path.contains('\\') && !local::same_folder(path, &node.path))
+        && !alias
     {
         let target = folders::focused_target(node);
         // A Folders row only has children for subfolders with imported photos, so a childless one
@@ -276,8 +288,8 @@ fn untyped_folder_target(app: &mut LightcraftApp, ctx: &egui::Context, path: &st
                     expandable => return Ok(expandable),
                 },
                 Ok(_) => {}
-                Err(e) if e.contains(local::LISTING_PENDING) => return Err(e),
-                Err(_) => {}
+                Err(local::RowLookupError::Pending(e) | local::RowLookupError::Failure(e)) => return Err(e),
+                Err(local::RowLookupError::Refused(_)) => {}
             }
         }
         return Ok(target);
@@ -285,8 +297,10 @@ fn untyped_folder_target(app: &mut LightcraftApp, ctx: &egui::Context, path: &st
 
     match local_target(app, ctx, path, None) {
         Ok(target) => Ok(target),
-        Err(e) if e.contains(local::LISTING_PENDING) => Err(e),
-        Err(_) => library.map(folders::focused_target).ok_or_else(|| format!("`{path}` is not a folder in Folders or Local")),
+        Err(local::RowLookupError::Pending(e) | local::RowLookupError::Failure(e)) => Err(e),
+        Err(local::RowLookupError::Refused(_)) => {
+            library.filter(|_| !alias).map(folders::focused_target).ok_or_else(|| format!("`{path}` is not a folder in Folders or Local"))
+        }
     }
 }
 
@@ -326,8 +340,9 @@ fn revalidate_focused(app: &mut LightcraftApp, ctx: &egui::Context, focused: Foc
             }
             return match local::row_for(app, ctx, path, Some(place)) {
                 Ok((place, path)) => Some(local::focused_target(ctx, place, path)),
-                Err(e) if e.contains(local::LISTING_PENDING) => Some(FocusedFolder::Pending(e)),
-                Err(_) => None,
+                Err(local::RowLookupError::Pending(e)) => Some(FocusedFolder::Pending(e)),
+                Err(local::RowLookupError::Failure(e)) => Some(FocusedFolder::Failure(e)),
+                Err(local::RowLookupError::Refused(_)) => None,
             };
         }
         FocusedFolder::Branch { kind, ref key, .. } => match kind {
@@ -345,14 +360,15 @@ fn revalidate_focused(app: &mut LightcraftApp, ctx: &egui::Context, focused: Foc
                 }
                 return match find_keyword(&app.caches.keyword_tree(&app.session.catalog), key) {
                     Some(n) if !n.children.is_empty() => Some(focused),
-                    Some(_) => Some(FocusedFolder::Leaf),
+                    Some(_) => Some(FocusedFolder::SectionLeaf(SidebarSection::Keywords)),
                     None => None,
                 };
             }
             _ => false,
         },
         FocusedFolder::Header(section) => section.available() && !app.ui.sidebar.is_hidden(section),
-        FocusedFolder::Leaf | FocusedFolder::Pending(_) => true,
+        FocusedFolder::SectionLeaf(section) => section_open(app, section),
+        FocusedFolder::Leaf | FocusedFolder::Pending(_) | FocusedFolder::Failure(_) => true,
     };
     valid.then_some(focused)
 }
@@ -412,9 +428,9 @@ pub(crate) fn folder_branch_command(
     } else if app.session.source == LibrarySource::Folder
         && let Some(path) = app.session.browse.as_ref().map(|b| b.path.clone())
     {
-        local_target(app, ctx, &path, None).map_err(|e| {
-            // (a listing still on its way is not a refusal: the caller can try again)
-            if e.contains(local::LISTING_PENDING) { e } else { crate::i18n::tr("The selected folder is not listed in Local").to_string() }
+        local_target(app, ctx, &path, None).map_err(|e| match e {
+            local::RowLookupError::Pending(e) | local::RowLookupError::Failure(e) => e,
+            local::RowLookupError::Refused(_) => crate::i18n::tr("The selected folder is not listed in Local").to_string(),
         })?
     } else {
         return Err(crate::i18n::tr("no folder selected").to_string());
@@ -449,8 +465,8 @@ pub(crate) fn folder_branch_command(
             ctx.request_repaint();
             Ok(json!({"kind": kind, "path": key, "open": open}))
         }
-        FocusedFolder::Pending(e) => Err(e),
-        FocusedFolder::Leaf | FocusedFolder::Header(_) => Err(match named {
+        FocusedFolder::Pending(e) | FocusedFolder::Failure(e) => Err(e),
+        FocusedFolder::Leaf | FocusedFolder::SectionLeaf(_) | FocusedFolder::Header(_) => Err(match named {
             Some(path) => format!("`{path}` has no subfolders"),
             None => crate::i18n::tr("focused item has no subfolders").to_string(),
         }),

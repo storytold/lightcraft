@@ -102,6 +102,34 @@ fn a_rejected_model_file_says_why_in_settings() {
 use super::*;
 use std::sync::Arc;
 
+#[test]
+fn queued_browse_transitions_reveal_a_previously_collapsed_local_branch() {
+    let root = std::env::temp_dir().join(format!("lc-queued-browse-{}", std::process::id()));
+    let child = root.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let mut h = Headless::new(
+        LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, local_places: Some(Vec::new()), ..Default::default() }),
+        [1400.0, 1400.0],
+        1.0,
+    );
+    let t = Duration::from_secs(30);
+    assert_eq!(h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), t)["ok"], true);
+    h.app.run("local.addRoot", json!({"path": root})).unwrap();
+    assert_eq!(h.request("engine.execute", json!({"command": "library.browse", "params": {"path": child}}), t)["ok"], true);
+    assert!(h.settle(t));
+    assert_eq!(h.request("engine.execute", json!({"command": "folder.collapseAll", "params": {"kind": "local", "path": root}}), t)["ok"], true);
+    let row = format!("source:local:{}", child.display());
+    h.step();
+    assert!(!h.app.widgets.iter().any(|(id, _)| id == &row), "explicit collapse remains closed");
+    let away = h.send("engine.execute", json!({"command": "library.source", "params": {"kind": "all"}})).unwrap();
+    let back = h.send("engine.execute", json!({"command": "library.browse", "params": {"path": child}})).unwrap();
+    h.step();
+    assert_eq!(away.try_recv().unwrap()["ok"], true);
+    assert_eq!(back.try_recv().unwrap()["ok"], true);
+    assert!(h.step_until(t, |h| h.app.widgets.iter().any(|(id, _)| id == &row)), "the new visit reveals the ancestor");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// The pretend host has a clipboard, as a desktop does: text the UI copies lands in it, and a
 /// cut, copy or paste request (from a context menu) comes back as that event on the next frame.
 #[test]

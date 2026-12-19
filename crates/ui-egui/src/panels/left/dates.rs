@@ -245,12 +245,15 @@ fn sdk_date_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         && let Some(key) =
             current_lead.or_else(|| ui.data(|d| d.get_temp::<String>(lead_id)).filter(|k| source.index.contains_key(k))).or_else(|| picked.cloned())
     {
-        let target =
-            if key.len() < 10 { super::FocusedFolder::Branch { kind: "date", open_id: date_open_id(&key), key } } else { super::FocusedFolder::Leaf };
+        let target = if key.len() < 10 {
+            super::FocusedFolder::Branch { kind: "date", open_id: date_open_id(&key), key }
+        } else {
+            super::FocusedFolder::SectionLeaf(super::SidebarSection::ByDate)
+        };
         super::set_focused_folder(ui.ctx(), target);
     } else if out.response.has_focus() {
         // Focus is in the list but names no row yet: the command must not fall back to the selected folder.
-        super::set_focused_folder(ui.ctx(), super::FocusedFolder::Leaf);
+        super::set_focused_folder(ui.ctx(), super::FocusedFolder::SectionLeaf(super::SidebarSection::ByDate));
     }
     if let Some(first) = out.shown.first() {
         super::rows::note_row_height(ui, SALT, first.rect.height());

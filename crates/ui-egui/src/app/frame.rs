@@ -82,6 +82,8 @@ impl LightcraftApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let now = self.tick_now();
+        // Commands can arrive before the first task poll. They must write to this host's context.
+        self.tasks.repaint = Some(ctx.clone());
         self.drain_control(ctx);
         // a panel shown since Hide All Panels drops its snapshot (commands do it as they run)
         self.ui.forget_hidden_panels_once_shown();

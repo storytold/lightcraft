@@ -69,7 +69,7 @@ pub(super) fn keyword_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[
             .get(key)
             .filter(|_| branches.contains(key))
             .map(|path| super::FocusedFolder::Branch { kind: "keyword", key: path.clone(), open_id: open_key(path) })
-            .unwrap_or(super::FocusedFolder::Leaf);
+            .unwrap_or(super::FocusedFolder::SectionLeaf(super::SidebarSection::Keywords));
         super::set_focused_folder(ui.ctx(), target);
     }
     let mut request = None;

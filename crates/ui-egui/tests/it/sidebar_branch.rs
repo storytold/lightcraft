@@ -716,6 +716,21 @@ fn focused_leaf_keyword_refuses_instead_of_acting_on_selected_folder() {
 
     press_key(&mut h, "Left", &["cmd"]);
     assert!(has(&h, "source:libfolder:/2025/01/RAW"), "Cmd/Ctrl+Left on focused leaf keyword must not collapse /2025");
+
+    h.app.ui.sidebar.set_hidden(lightcraft_ui_egui::sidebar::SidebarSection::Keywords, true);
+    let result = h.app.run("folder.collapseAll", json!({})).unwrap();
+    assert_eq!(result["path"], "/2025", "a hidden keyword leaf no longer owns the shortcut");
+}
+
+#[test]
+fn stale_folder_focus_is_discarded_when_the_keyboard_owner_changes() {
+    let mut h = start(library(&[("/2025/01/one.jpg", &[], "2025-01-05T10:00:00")]));
+    click(&mut h, "source:libfolder:/2025", false);
+    press_key(&mut h, "Right", &["cmd"]);
+    press_key(&mut h, "Down", &[]);
+    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("another-control")));
+    let result = h.app.run("folder.collapseAll", json!({})).unwrap();
+    assert_eq!(result["path"], "/2025", "focus outside the sidebar uses the selected folder");
 }
 
 /// Focus that is in the sidebar but on no row (a section header, or a list just entered by Tab)
@@ -823,6 +838,17 @@ fn library_collapse_before_draw_wins_over_selection_reveal() {
 }
 
 #[test]
+fn first_control_request_updates_the_host_sidebar_context() {
+    let session = library(&[("/2025/01/RAW/one.jpg", &[], "2025-01-05T10:00:00")]);
+    let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1400.0, 1400.0], 1.0);
+    h.app.ui.left_panel = true;
+    h.app.ui.view = lightcraft_ui_egui::state::ViewMode::PhotoGrid;
+    let r = h.request("engine.execute", json!({"command": "folder.expandAll", "params": {"kind": "libraryFolder", "path": "/2025"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| has(h, "source:libfolder:/2025/01/RAW")), "the first command opens the real sidebar");
+}
+
+#[test]
 fn local_collapse_before_first_draw_is_not_undone_by_browse_reveal() {
     let root = std::env::temp_dir().join(format!("lc-local-reveal-{}", std::process::id()));
     let browsed = root.join("child").join("browsed");
@@ -877,11 +903,19 @@ fn local_branch_command_keeps_literal_backslashes_distinct_from_nested_folders()
     let root = std::env::temp_dir().join(format!("lc-local-backslash-{}", std::process::id()));
     let literal = root.join(r"a\b");
     let nested = root.join("a").join("b");
+    let missing_alias = root.join(r"missing\branch");
+    let pending_named = root.join("still being listed in Local");
     std::fs::create_dir_all(literal.join("literal-child")).unwrap();
     std::fs::create_dir_all(nested.join("nested-child")).unwrap();
 
     let catalog_path = nested.join("imported").join("photo.jpg").to_string_lossy().replace('\\', "/");
-    let mut h = start(library(&[(&catalog_path, &[], "2025-01-05T10:00:00")]));
+    let alias_path = root.join("missing/branch/imported/photo.jpg").to_string_lossy().into_owned();
+    let pending_named_path = pending_named.join("photo.jpg").to_string_lossy().into_owned();
+    let mut h = start(library(&[
+        (&catalog_path, &[], "2025-01-05T10:00:00"),
+        (&alias_path, &[], "2025-01-05T10:00:00"),
+        (&pending_named_path, &[], "2025-01-05T10:00:00"),
+    ]));
     h.app.run("local.addRoot", json!({"path": root})).unwrap();
     let catalog = h.app.run("folder.collapseAll", json!({"kind": "libraryFolder", "path": literal})).unwrap();
     assert_eq!(catalog["kind"], "libraryFolder", "the catalog has an alias for the same spelling");
@@ -895,5 +929,9 @@ fn local_branch_command_keeps_literal_backslashes_distinct_from_nested_folders()
     h.settle(T);
     assert!(has(&h, &format!("source:local:{}", nested.display())), "the distinct nested row is visible");
     assert!(!has(&h, &format!("source:local:{}", nested.join("nested-child").display())), "the nested row stayed closed");
+    let absent = execute(&mut h, "folder.expandAll", json!({"path": missing_alias}));
+    assert_eq!(absent["ok"], false, "a catalog alias must not stand in for a missing native folder: {absent}");
+    let error = h.app.run("folder.expandAll", json!({"path": pending_named})).unwrap_err();
+    assert!(error.contains("has no subfolders"), "a path containing the pending message is still a permanent refusal: {error}");
     let _ = std::fs::remove_dir_all(&root);
 }
