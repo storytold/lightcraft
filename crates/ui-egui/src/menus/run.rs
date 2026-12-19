@@ -3096,9 +3096,19 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
                 None => news.problems.push(refused),
             }
         }
+        let mut shown = v.clone();
+        // a failed save of the mask effects is a problem of the library's settings, not an unreadable input file (#6072)
+        if let Some(failed) = shown["failed"].as_array_mut() {
+            failed.retain(|f| {
+                let mask_effects = f.get(0).and_then(Value::as_str) == Some("mask effects");
+                if mask_effects {
+                    news.problems.push(format!("mask effects: {}", f.get(1).and_then(Value::as_str).unwrap_or_default()));
+                }
+                !mask_effects
+            });
+        }
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
         // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
-        let mut shown = v.clone();
         if let Some(failed) = shown["failed"].as_array_mut() {
             // (the profile half names a file by its stem, this half by its path)
             failed.retain(|f| {
@@ -3108,16 +3118,6 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
                 let stem = path.and_then(|p| p.file_stem()).and_then(|s| s.to_str());
                 let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
                 !(zip && stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}"))))
-            });
-        }
-        // a failed save of the mask effects is a problem of the library's settings, not an unreadable input file (#6072)
-        if let Some(failed) = shown["failed"].as_array_mut() {
-            failed.retain(|f| {
-                let mask_effects = f.get(0).and_then(Value::as_str) == Some("mask effects");
-                if mask_effects {
-                    news.problems.push(format!("mask effects: {}", f.get(1).and_then(Value::as_str).unwrap_or_default()));
-                }
-                !mask_effects
             });
         }
         news.parts.extend(presets_sentence(&shown, profile_news));
