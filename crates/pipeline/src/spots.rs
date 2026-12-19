@@ -14,7 +14,7 @@
 //!   Deterministic; the source offset is ignored.
 
 use lightcraft_develop::{DevelopSettings, Process, Spot, SpotMode};
-use lightcraft_geom::Point;
+use lightcraft_geom::{Point, Rect, Vec2};
 use lightcraft_raster::Rgb32f;
 
 use crate::geometry::Frame;
@@ -195,7 +195,7 @@ pub fn pick_source(
     spot: &Spot,
     avoid: Option<Point>,
 ) -> Option<Point> {
-    SourceProxy::new(src, info, s)?.pick_for_stroke(spot, avoid)
+    SourceProxy::new(src, info, s)?.pick_for_stroke(spot, avoid, s, info)
 }
 
 /// The small render of a photo that sources are picked on, made once for all of its spots.
@@ -243,10 +243,7 @@ impl SourceProxy {
         let (frame, w, h) = (&self.frame, self.img.width, self.img.height);
         let (to_out, to_norm) = (frame.norm_to_out(w, h), frame.out_to_norm(w, h));
         let r = radius_px(spot.size, frame.px_per_long(w)) as f32;
-        let avoid = avoid.map(|o| {
-            let (a, b) = (to_out.apply(Point::new(0.0, 0.0)), to_out.apply(o));
-            ((b.x - a.x) as f32, (b.y - a.y) as f32)
-        });
+        let avoid = avoid.map(|o| pixel_offset(to_out, o));
         PickSetup { to_out, to_norm, r, avoid }
     }
 
@@ -267,7 +264,8 @@ impl SourceProxy {
     /// none fits, and for a single point, the best source from the first point that takes the box
     /// inside the photo; when none does, as near an edge, the candidate that overruns the photo
     /// least, then scores best on the surroundings both of it and the target have inside.
-    pub(crate) fn pick_for_stroke(&self, spot: &Spot, avoid: Option<Point>) -> Option<Point> {
+    /// Every candidate must fit the spot's read window at full output size.
+    fn pick_for_stroke(&self, spot: &Spot, avoid: Option<Point>, settings: &DevelopSettings, info: &crate::SourceInfo) -> Option<Point> {
         let img = &self.img;
         let s = self.setup(spot, avoid);
         let pts: Vec<Point> = spot.points.iter().map(|p| s.to_out.apply(*p)).collect();
@@ -284,30 +282,52 @@ impl SourceProxy {
         if !(x0 < x1 && y0 < y1) {
             return None;
         }
+        // A thumbnail can have rounded dimensions of its own, so lay out the read window using
+        // the original photo's framing when its dimensions are available.
+        let native_frame = self
+            .frame
+            .native_size
+            .filter(|&(w, h)| w > 0 && h > 0 && (w, h) != (self.frame.src_w, self.frame.src_h))
+            .map(|(w, h)| Frame::with_lens(w, h, settings, true, info.lens.as_ref()));
+        let full_frame = native_frame.as_ref().unwrap_or(&self.frame);
+        let (fw, fh) = full_frame.native_size();
+        let (fw, fh) = (fw.round().max(1.0) as usize, fh.round().max(1.0) as usize);
+        let full = layout(spot, full_frame, fw, fh, full_frame.px_per_long(fw))?;
+        let to_full = full_frame.norm_to_out(fw, fh);
+        let target = box_of(&full).map(|v| v as f64);
+        let method = HealMethod::of(settings);
+        let fits = |d: &(f32, f32)| {
+            let offset = pixel_offset(to_full, s.offset(first, *d));
+            let src = shifted_read_box(target, offset, method);
+            src.iter().all(|v| v.is_finite())
+                && target[2].max(src[2]).min(fw as f64) - target[0].min(src[0]).max(0.0) <= MAX_SPOT_SPAN as f64
+                && target[3].max(src[3]).min(fh as f64) - target[1].min(src[1]).max(0.0) <= MAX_SPOT_SPAN as f64
+        };
         // how far the box moved by `d` passes a side of the photo
         let overrun = |d: &(f32, f32)| {
             let (dx, dy) = (d.0 as f64, d.1 as f64);
             (-(x0 + dx)).max(-(y0 + dy)).max(x1 + dx - w).max(y1 + dy - h).max(0.0)
         };
         let at = (first.x as f32, first.y as f32);
+        let eligible = |d: &(f32, f32)| s.far(d) && fits(d);
+        let inside = |d: &(f32, f32)| eligible(d) && overrun(d) == 0.0;
         if pts.len() > 1 {
-            let xy: Vec<(f32, f32)> = pts.iter().map(|p| (p.x as f32, p.y as f32)).collect();
-            let ok = |d: &(f32, f32)| s.far(d) && overrun(d) == 0.0;
-            if let Some(d) = best_along_stroke(img, s.r, &xy, candidates(s.r), &ok) {
+            let path = collision_groups(&pts);
+            let clear = |d: &(f32, f32)| inside(d) && !overlaps_itself(&path, *d, r);
+            if let Some(d) = best_along_stroke(img, s.r, &pts, candidates(s.r), &clear) {
                 return Some(s.offset(first, d));
             }
-            let path = path_samples(&xy, s.r);
-            if let Some(d) = best_along_stroke(img, s.r, &xy, far_candidates(s.r, &path), &ok) {
+            if let Some(d) = best_along_stroke(img, s.r, &pts, far_candidates(s.r, &pts), &clear) {
                 return Some(s.offset(first, d));
             }
         }
-        if let Some(d) = ranked_sources(img, at, s.r).into_iter().find(|d| s.far(d) && overrun(d) == 0.0) {
+        if let Some(d) = ranked_sources(img, at, s.r).into_iter().find(inside) {
             return Some(s.offset(first, d));
         }
         let inside = pts.iter().find(|p| p.x >= 0.0 && p.y >= 0.0 && p.x < w && p.y < h).unwrap_or(&first);
         let at = (inside.x as f32, inside.y as f32);
         let mut best: Option<((f64, f32), (f32, f32))> = None;
-        for d in candidates(s.r).into_iter().filter(|d| s.far(d)) {
+        for d in candidates(s.r).into_iter().filter(eligible) {
             let key = (overrun(&d), score_partial(img, at, (at.0 + d.0, at.1 + d.1), s.r));
             if best.is_none_or(|(b, _)| key.0.total_cmp(&b.0).then(key.1.total_cmp(&b.1)).is_lt()) {
                 best = Some((key, d));
@@ -321,61 +341,73 @@ impl SourceProxy {
 const MAX_SPOT_SPAN: usize = if cfg!(target_arch = "wasm32") { 4096 } else { 8192 };
 /// The most dabs of a stroke a source is scored on.
 const SCORED_DABS: usize = 16;
-/// The most points a stroke's path is sampled at to find where a source overlaps it.
-const PATH_SAMPLES: usize = 256;
+/// The most groups of segments compared per candidate.
+const MAX_PATH_GROUPS: usize = 256;
 
-/// The stroke's path as points at most half a radius apart along it (fewer, further apart, for a
-/// path longer than `PATH_SAMPLES` half radii), so its cost stays bounded however many dabs it has.
-fn path_samples(pts: &[(f32, f32)], r: f32) -> Vec<(f32, f32)> {
-    let dist = |a: (f32, f32), b: (f32, f32)| ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
-    let Some(&first) = pts.first() else { return Vec::new() };
-    let len: f32 = pts.windows(2).map(|w| dist(w[0], w[1])).sum();
-    let n = ((len / (r * 0.5)).ceil() as usize).clamp(1, PATH_SAMPLES - 1);
-    let step = len / n as f32;
-    let mut out = vec![first];
-    let (mut walked, mut next) = (0.0f32, step);
-    for w in pts.windows(2) {
-        let seg = dist(w[0], w[1]);
-        while out.len() <= n && next <= walked + seg && seg > 0.0 {
-            let f = (next - walked) / seg;
-            out.push((w[0].0 + (w[1].0 - w[0].0) * f, w[0].1 + (w[1].1 - w[0].1) * f));
-            next += step;
-        }
-        walked += seg;
-    }
-    // rounding can leave the end short of the last step
-    if let Some(&last) = pts.last()
-        && out.len() <= n
-    {
-        out.push(last);
-    }
-    out
+struct PathGroup {
+    bounds: Rect,
+    segment: Option<[Point; 2]>,
 }
 
-/// Whether `path` shifted by `d` comes within two radii of `path` (its segments, so a path sampled
-/// sparsely still counts as the line it is).
-fn overlaps_itself(path: &[(f32, f32)], d: (f32, f32), r: f32) -> bool {
-    let to_segment = |p: (f32, f32), a: (f32, f32), b: (f32, f32)| {
-        let (vx, vy) = (b.0 - a.0, b.1 - a.1);
-        let len2 = vx * vx + vy * vy;
-        let t = if len2 > 0.0 { (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / len2).clamp(0.0, 1.0) } else { 0.0 };
-        ((p.0 - a.0 - vx * t).powi(2) + (p.1 - a.1 - vy * t).powi(2)).sqrt()
+/// Keep both ends of every segment in a group, including bends inside a group. Compare single
+/// segments exactly and use their enclosing boxes for groups with multiple segments.
+fn collision_groups(pts: &[Point]) -> Vec<PathGroup> {
+    let n = pts.len().saturating_sub(1);
+    let step = n.div_ceil(MAX_PATH_GROUPS).max(1);
+    (0..n)
+        .step_by(step)
+        .map(|start| {
+            let end = (start + step).min(n);
+            let bounds = pts[start + 1..=end].iter().fold(Rect::from_points(pts[start], pts[start]), |b, &p| b.union(&Rect::from_points(p, p)));
+            PathGroup { bounds, segment: (end == start + 1).then_some([pts[start], pts[end]]) }
+        })
+        .collect()
+}
+
+/// Test interior crossings first, then the four endpoint distances (also covering collinear
+/// and zero-length segments).
+fn segments_within([a, b]: [Point; 2], [c, d]: [Point; 2], limit2: f64) -> bool {
+    let (ab, cd, ac) = (b - a, d - c, c - a);
+    let cross = ab.cross(cd);
+    if cross != 0.0 && (0.0..=1.0).contains(&(ac.cross(cd) / cross)) && (0.0..=1.0).contains(&(ac.cross(ab) / cross)) {
+        return true;
+    }
+    let near = |p: Point, start: Point, v: Vec2| {
+        let diff = p - start;
+        let len2 = v.dot(v);
+        let t = if len2 > 0.0 { (diff.dot(v) / len2).clamp(0.0, 1.0) } else { 0.0 };
+        let gap = diff - v * t;
+        gap.dot(gap) < limit2
     };
-    path.iter().any(|q| {
-        let q = (q.0 + d.0, q.1 + d.1);
-        match path {
-            [only] => to_segment(q, *only, *only) < 2.0 * r,
-            _ => path.windows(2).any(|w| to_segment(q, w[0], w[1]) < 2.0 * r),
-        }
+    near(a, c, cd) || near(b, c, cd) || near(c, a, ab) || near(d, a, ab)
+}
+
+/// Whether the shifted path comes within two radii of itself. A nearby pair of grouped boxes is
+/// conservatively treated as a collision.
+fn overlaps_itself(path: &[PathGroup], d: (f32, f32), r: f64) -> bool {
+    let shift = Vec2::new(f64::from(d.0), f64::from(d.1));
+    let limit2 = (2.0 * r).powi(2);
+    path.iter().any(|a| {
+        let moved = a.bounds.translate(shift);
+        let segment = a.segment.map(|s| s.map(|p| p + shift));
+        path.iter().any(|b| {
+            let dx = (moved.x0 - b.bounds.x1).max(b.bounds.x0 - moved.x1).max(0.0);
+            let dy = (moved.y0 - b.bounds.y1).max(b.bounds.y0 - moved.y1).max(0.0);
+            dx * dx + dy * dy < limit2
+                && match (segment, b.segment) {
+                    (Some(a), Some(b)) => segments_within(a, b, limit2),
+                    _ => true,
+                }
+        })
     })
 }
 
 /// Candidate offsets for a stroke too long for the rings around its first point to clear it: 16
 /// directions at its extent (the furthest its path gets from its first point) plus 2.4 and plus 4.2
 /// radii.
-fn far_candidates(r: f32, path: &[(f32, f32)]) -> Vec<(f32, f32)> {
+fn far_candidates(r: f32, path: &[Point]) -> Vec<(f32, f32)> {
     let first = path.first().copied().unwrap_or_default();
-    let extent = path.iter().map(|p| ((p.0 - first.0).powi(2) + (p.1 - first.1).powi(2)).sqrt()).fold(0.0f32, f32::max);
+    let extent = path.iter().map(|&p| p.dist(first)).fold(0.0, f64::max) as f32;
     let mut c = Vec::with_capacity(32);
     for ring in [2.4f32, 4.2] {
         for i in 0..16 {
@@ -386,15 +418,18 @@ fn far_candidates(r: f32, path: &[(f32, f32)]) -> Vec<(f32, f32)> {
     c
 }
 
-/// The candidate that passes `ok`, keeps the stroke `pts` two radii off itself and scores best,
-/// averaged over up to `SCORED_DABS` of its dabs spread along it (the first and the last among
-/// them); ties go to the earlier candidate. `None` when no candidate does.
-fn best_along_stroke(img: &Rgb32f, r: f32, pts: &[(f32, f32)], cands: Vec<(f32, f32)>, ok: &dyn Fn(&(f32, f32)) -> bool) -> Option<(f32, f32)> {
-    let path = path_samples(pts, r);
+/// The candidate that passes `ok` and scores best, averaged over up to `SCORED_DABS` of the
+/// stroke's dabs (including the first and last). Ties go to the earlier candidate.
+fn best_along_stroke(img: &Rgb32f, r: f32, pts: &[Point], cands: Vec<(f32, f32)>, ok: &dyn Fn(&(f32, f32)) -> bool) -> Option<(f32, f32)> {
     let m = pts.len().min(SCORED_DABS);
-    let dabs: Vec<(f32, f32)> = (0..m).filter_map(|k| pts.get(if m > 1 { k * (pts.len() - 1) / (m - 1) } else { 0 }).copied()).collect();
+    let dabs: Vec<(f32, f32)> = (0..m)
+        .map(|k| {
+            let p = pts[if m > 1 { k * (pts.len() - 1) / (m - 1) } else { 0 }];
+            (p.x as f32, p.y as f32)
+        })
+        .collect();
     let mut best: Option<(f32, (f32, f32))> = None;
-    for d in cands.into_iter().filter(|d| ok(d) && !overlaps_itself(&path, *d, r)) {
+    for d in cands.into_iter().filter(ok) {
         let scores: Vec<f32> = dabs.iter().map(|p| score_partial(img, *p, (p.0 + d.0, p.1 + d.1), r)).filter(|s| *s < f32::MAX).collect();
         if scores.is_empty() {
             continue;
@@ -409,6 +444,17 @@ fn best_along_stroke(img: &Rgb32f, r: f32, pts: &[(f32, f32)], cands: Vec<(f32, 
 
 /// Strokes with more dabs than this are not examined dab by dab (the render would be too slow anyway).
 const MAX_DABS_CONSIDERED: usize = 200_000;
+
+/// The pixels read by an explicit source, before clipping. From V14 its offset is rounded to
+/// whole pixels. Earlier processes also read the bilinear neighbour unless the offset is whole.
+fn shifted_read_box(t: [f64; 4], (dx, dy): (f32, f32), method: HealMethod) -> [f64; 4] {
+    let reach = |d: f32| match method {
+        HealMethod::Pinned => (f64::from(d.round()), f64::from(d.round())),
+        HealMethod::Averaged => (f64::from(d.floor()), f64::from(d.ceil())),
+    };
+    let ((x0, x1), (y0, y1)) = (reach(dx), reach(dy));
+    [t[0] + x0, t[1] + y0, t[2] + x1, t[3] + y1]
+}
 
 /// `win` (a window of the `full_w × full_h` output of `frame`) grown to hold, for every spot (or
 /// Auto Mask stroke) that reaches into it, the whole spot and the patch it reads from: [`apply`] works on the pixels it
@@ -463,17 +509,9 @@ pub fn window_for_reads_checked(
         .iter()
         .filter_map(|spot| {
             let l = layout(spot, frame, full_w, full_h, ppl)?;
-            let t = [l.bx, l.by, l.bx + l.bw, l.by + l.bh].map(|v| v as f64);
+            let t = box_of(&l).map(|v| v as f64);
             let s = match l.offset {
-                // whole pixels from V14; before, the bilinear neighbour too unless the offset is whole
-                Some((dx, dy)) => {
-                    let reach = |d: f32| match method {
-                        HealMethod::Pinned => (d.round(), d.round()),
-                        HealMethod::Averaged => (d.floor(), d.ceil()),
-                    };
-                    let ((x0, x1), (y0, y1)) = (reach(dx), reach(dy));
-                    [t[0] + f64::from(x0), t[1] + f64::from(y0), t[2] + f64::from(x1), t[3] + f64::from(y1)]
-                }
+                Some(d) => shifted_read_box(t, d, method),
                 // the source is chosen as the spot renders, up to 4.2 radii away
                 None => {
                     let d = 4.2 * f64::from(l.r) + 1.0;
@@ -564,6 +602,12 @@ pub struct SpotLayout {
     pub fill: bool,
 }
 
+/// Transform a normalized displacement without the affine's translation.
+fn pixel_offset(to_out: lightcraft_geom::Affine, offset: Point) -> (f32, f32) {
+    let (a, b) = (to_out.apply(Point::ZERO), to_out.apply(offset));
+    ((b.x - a.x) as f32, (b.y - a.y) as f32)
+}
+
 /// `spot`'s layout in a `w × h` output of `frame` (`ppl` = output pixels per long-edge unit);
 /// `None` when it has no points or its box misses the image.
 pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Option<SpotLayout> {
@@ -579,15 +623,7 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
         .collect();
     pts.first()?;
     let fill = spot.mode == SpotMode::Fill;
-    let offset = if fill {
-        Some((0.0, 0.0))
-    } else {
-        spot.source_offset.map(|o| {
-            let a = to_out.apply(Point::new(0.0, 0.0));
-            let b = to_out.apply(o);
-            ((b.x - a.x) as f32, (b.y - a.y) as f32)
-        })
-    };
+    let offset = if fill { Some((0.0, 0.0)) } else { spot.source_offset.map(|o| pixel_offset(to_out, o)) };
     // Bounding box of the stroke.
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for p in &pts {
@@ -1356,12 +1392,96 @@ mod tests {
     }
 
     #[test]
+    fn an_automatic_stroke_source_cannot_grow_a_native_window_past_its_limit() {
+        // The closed loop collides with every nearby offset. The far rings clear it, but only
+        // fit the read window when the thumbnail is treated as the original.
+        let img = Rgb32f::from_fn(512, 512, |_, _| [0.0; 3]);
+        let points = [(206.0, 206.0), (306.0, 206.0), (306.0, 306.0), (206.0, 306.0), (206.0, 206.0)].map(|(x, y)| Point::new(x / 512.0, y / 512.0));
+        let spot = Spot { points: points.to_vec(), size: 2.0 / 512.0, ..Default::default() };
+        let d = DevelopSettings::default();
+        let n = 3 * MAX_SPOT_SPAN;
+        let frame = Frame::new(n, n, &d, true);
+        let ppl = frame.px_per_long(n);
+        let l = layout(&spot, &frame, n, n, ppl).expect("the stroke is in frame");
+        let win = crate::PixelWindow { x: l.bx, y: l.by, w: l.bw, h: l.bh };
+        let reads = |offset| {
+            let d = with_spots(vec![Spot { source_offset: Some(offset), ..spot.clone() }]);
+            window_for_reads_checked(&d, &frame, n, n, ppl, win)
+        };
+        let thumbnail_pick = pick_source(&img, &crate::SourceInfo::default(), &d, &spot, None).expect("a far source fits the thumbnail");
+        assert!(reads(thumbnail_pick).is_none());
+        let info = crate::SourceInfo { native_size: Some((n, n)), ..Default::default() };
+        let native_pick = pick_source(&img, &info, &d, &spot, None).expect("a nearby fallback fits at native size");
+        assert!(reads(native_pick).is_some());
+    }
+
+    #[test]
+    fn a_stroke_source_at_the_native_span_limit_leaves_room_for_bilinear_reads() {
+        let img = Rgb32f::from_fn(512, 512, |_, _| [0.0; 3]);
+        let n = 3 * MAX_SPOT_SPAN;
+        let info = crate::SourceInfo { native_size: Some((n, n)), ..Default::default() };
+        let span = MAX_SPOT_SPAN as f64;
+        let r = span * (1250.1 / 8192.0);
+        // The first ring's horizontal offset fits if rounded to the nearest pixel. Its extra
+        // bilinear neighbour takes the read window past the limit.
+        let width = span - (2.4 * r).round();
+        let mid = n as f64 / 2.0;
+        let points = [Point::new(mid + 2.0 * r + 0.25, mid), Point::new(mid + width - 2.0 * r - 0.25, mid + span / 6.0)]
+            .map(|p| Point::new(p.x / n as f64, p.y / n as f64));
+        let mut spot = Spot { points: points.to_vec(), size: r / n as f64, ..Default::default() };
+        let mut d = DevelopSettings { process: Process::V14.version(), ..Default::default() };
+        let frame = Frame::new(n, n, &d, true);
+        let ppl = frame.px_per_long(n);
+        let l = layout(&spot, &frame, n, n, ppl).expect("the stroke is in frame");
+        let win = crate::PixelWindow { x: l.bx, y: l.by, w: l.bw, h: l.bh };
+        spot.source_offset = pick_source(&img, &info, &d, &spot, None);
+        assert!(spot.source_offset.is_some());
+        d.spots = vec![spot.clone()];
+        assert_eq!(window_for_reads_checked(&d, &frame, n, n, ppl, win).expect("rounded offset fits").w, MAX_SPOT_SPAN);
+        d.process = Process::V13.version();
+        assert!(window_for_reads_checked(&d, &frame, n, n, ppl, win).is_none(), "that source needs one more pixel");
+        d.spots[0].source_offset = Some(pick_source(&img, &info, &d, &spot, None).expect("another source leaves room"));
+        assert!(window_for_reads_checked(&d, &frame, n, n, ppl, win).is_some());
+    }
+
+    #[test]
+    fn a_source_picked_for_a_stroke_keeps_clear_of_short_bends() {
+        let img = Rgb32f::from_fn(512, 512, |_, _| [0.0; 3]);
+        let pts = [(200.0, 100.0), (200.0, 450.0), (200.0, 100.0), (200.0, 450.0), (200.0, 100.0), (202.4, 100.0), (200.0, 100.0)]
+            .map(|(x, y)| Point::new(x, y));
+        let points = pts.map(|p| Point::new(p.x / 512.0, p.y / 512.0)).to_vec();
+        let spot = Spot { points, size: 1.0 / 512.0, ..Default::default() };
+        let off = pick_source(&img, &crate::SourceInfo::default(), &DevelopSettings::default(), &spot, None).expect("a clear source fits");
+        let (dx, dy) = (off.x * 512.0, off.y * 512.0);
+        assert!(dx.hypot(dy) < 4.21, "a nearby source fits: {off:?}");
+        // For this L, a nearby offset must move the vertical legs apart and clear the
+        // horizontal tip on the side where one leg approaches the other stroke.
+        let tip_gap = (dx.abs() - 2.4).max(0.0);
+        let vertical_gap = if dx * dy < 0.0 { dy.abs() } else { 0.0 };
+        assert!(dx.abs() >= 2.0 && tip_gap.hypot(vertical_gap) >= 2.0, "source intersects the stroke: {off:?}");
+    }
+
+    #[test]
+    fn stroke_collision_checks_segment_crossings_and_grouped_bends() {
+        let path = collision_groups(&[Point::ZERO, Point::new(10.0, 0.0), Point::new(10.0, 10.0)]);
+        assert!(overlaps_itself(&path, (-5.0, -5.0), 1.0), "the shifted upright crosses the horizontal segment");
+        assert!(!overlaps_itself(&path, (5.0, -5.0), 1.0));
+
+        let mut pts = vec![Point::ZERO; MAX_PATH_GROUPS + 3];
+        pts[1] = Point::new(0.0, 10.0);
+        let path = collision_groups(&pts);
+        assert!(overlaps_itself(&path, (0.0, 9.0), 1.0), "the bend inside a group reaches the shifted path");
+        assert!(!overlaps_itself(&path, (3.0, 0.0), 1.0));
+    }
+
+    #[test]
     fn a_spot_without_a_source_renders_the_same_source_as_before() {
         // the first point's best source, near the edge or not (saved spots keep their look)
         let img = striped_rows();
-        let proxy = SourceProxy::new(&img, &crate::SourceInfo::default(), &DevelopSettings::default()).unwrap();
+        let (info, d) = (crate::SourceInfo::default(), DevelopSettings::default());
+        let proxy = SourceProxy::new(&img, &info, &d).unwrap();
         let spot = spot_at(0.5, 0.5, 0.03, None);
-        assert_eq!(proxy.pick(&spot, None), proxy.pick_for_stroke(&spot, None), "away from the edges both agree");
+        assert_eq!(proxy.pick(&spot, None), proxy.pick_for_stroke(&spot, None, &d, &info), "away from the edges both agree");
         let spot = spot_at(0.99, 0.5, 0.03, None);
         assert_eq!(proxy.pick(&spot, None), None, "the render of a saved spot at the edge has no source of its own");
     }
