@@ -217,6 +217,97 @@ pub fn put_selector_away(app: &mut LightcraftApp) {
     }
 }
 
+/// Film formats Crop to Frame can be told (value for `crop.toFilmFrame`'s `format`, label).
+pub(crate) const FORMATS: [(&str, &str); 9] = [
+    ("auto", "Auto"),
+    ("35mm", "35 mm"),
+    ("half", "Half frame"),
+    ("pano", "Panoramic"),
+    ("6x4.5", "6×4.5"),
+    ("6x6", "6×6"),
+    ("6x7", "6×7"),
+    ("6x8", "6×8"),
+    ("6x9", "6×9"),
+];
+
+/// The detectors Crop to Frame can use (value for `crop.toFilmFrame`'s `method`, label).
+pub(crate) const METHODS: [(&str, &str); 3] = [("auto", "Auto"), ("holder", "Film holder"), ("picture", "Picture")];
+
+/// The labels of the two Crop to Frame choices.
+pub(crate) const FORMAT_LABEL: &str = "Film format";
+pub(crate) const METHOD_LABEL: &str = "Method";
+
+/// The messages after Crop to Frame, by the method that found the frame.
+pub(crate) const CROPPED_FROM_HOLDER: &str = "Cropped to the frame found from the film holder";
+pub(crate) const CROPPED_FROM_PICTURE: &str = "Cropped to the frame found from the picture";
+
+/// The saved choice `value` when `options` has it, else the first (Auto): a settings file from
+/// another version may hold a name this one does not know.
+fn known<'a>(value: &'a str, options: &[(&'a str, &str)]) -> &'a str {
+    options.iter().map(|(v, _)| *v).find(|v| *v == value).unwrap_or("auto")
+}
+
+/// The Film format and Method choices for Crop to Frame, remembered in the settings.
+fn frame_options(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    for (key, label, options) in [("negative-frameFormat", FORMAT_LABEL, &FORMATS[..]), ("negative-frameMethod", METHOD_LABEL, &METHODS[..])] {
+        let current =
+            known(if key == "negative-frameFormat" { &app.ui.settings.film_format } else { &app.ui.settings.frame_method }, options).to_string();
+        let items: Vec<(&str, &str, &str)> = options.iter().map(|(v, name)| (*v, *name, *v)).collect();
+        padded(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(crate::i18n::tr(label)).font(t.font(13.0)).color(t.text_dim));
+                if let Some(value) = crate::widgets::menu_dropdown(ui, key, label, "", &items, &current) {
+                    let slot = if key == "negative-frameFormat" { &mut app.ui.settings.film_format } else { &mut app.ui.settings.frame_method };
+                    *slot = value.to_string();
+                }
+            });
+        });
+    }
+}
+
+/// The Crop to Frame button: `crop.toFilmFrame` with the saved Film format and Method, saying which
+/// method found the frame, or why none did and which method was tried.
+fn crop_to_frame_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if text_button(ui, "negative-crop-frame", "Crop to Frame", false).clicked() {
+        let format = known(&app.ui.settings.film_format, &FORMATS).to_string();
+        let method = known(&app.ui.settings.frame_method, &METHODS).to_string();
+        // the command refuses to run over a slider drag, so the click ends it first
+        app.end_drag();
+        match app.run("crop.toFilmFrame", json!({"format": format, "method": method})) {
+            Ok(r) => {
+                let text = match r.get("method").and_then(Value::as_str) {
+                    Some("holder") => CROPPED_FROM_HOLDER,
+                    _ => CROPPED_FROM_PICTURE,
+                };
+                let mut message = crate::i18n::tr(text).to_string();
+                // what the command did besides cropping: said, not shown as a plain success
+                let fell_back = r.get("note").is_some();
+                if fell_back {
+                    message = crate::i18n::tr_format!(
+                        "{cropped}. The picked film base found no frame, so the base estimated from the scan was used",
+                        cropped = message
+                    );
+                }
+                let not_measured = r.get("notMeasured").and_then(Value::as_str);
+                if let Some(why) = not_measured {
+                    message = crate::i18n::tr_format!(
+                        "{cropped}. The crop could not be measured, so the film preset's levels are used: {why}",
+                        cropped = message,
+                        why = why
+                    );
+                }
+                if fell_back || not_measured.is_some() {
+                    app.toast_for(ui.ctx(), message, 6.0);
+                } else {
+                    app.toast(ui.ctx(), message);
+                }
+            }
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    }
+}
+
 /// The Done button: as Return (`tool.done`), back to the Edit panel.
 fn done_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if text_button(ui, "negative-done", "Done", false).clicked()
@@ -270,8 +361,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         padded(ui, |ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Switch on to render this scan of a film negative as a positive.")).color(t.text_dim));
             ui.add_space(6.0);
-            done_button(app, ui);
+            ui.horizontal_wrapped(|ui| {
+                crop_to_frame_button(app, ui);
+                done_button(app, ui);
+            });
         });
+        frame_options(app, ui);
         return;
     }
     let preset = lightcraft_pipeline::negative::preset_of(&n);
@@ -312,8 +407,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     }
     divider(ui);
+    frame_options(app, ui);
     padded(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            crop_to_frame_button(app, ui);
             if text_button(ui, "negative-measure", "Measure Again", false).clicked() {
                 set(app, ui, json!({"measure": true}));
             }
@@ -330,7 +427,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(crate::i18n::tr_format!(
-                "The film base and levels are measured inside the crop, {} % in from each edge. Crop to the frame and measure again if the holder or the border shows.",
+                "The film base and levels are measured inside the crop, {} % in from each edge. Crop to Frame finds the picture and measures it again. Measure Again alone re-reads the current crop.",
                 format!("{}", (n.measure_border * 1e8).round() / 1e6)
             ))
             .font(t.font(12.0))
