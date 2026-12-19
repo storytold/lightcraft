@@ -302,6 +302,11 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
         ),
         Dialog::ContactSheet { options } => app.run("app.contactSheet", json!(options)),
         Dialog::FlickrUpload { opts } => {
+            // its photos are ids of the library it opened in: once another is open (from the menu
+            // bar, an agent) they would be other photos, going up with this one's title
+            if opts.library.is_some_and(|g| g != app.session.library_generation()) {
+                return Err(crate::i18n::tr("Another library was opened since this dialog opened: close it and share again").to_string());
+            }
             // its album choice belongs to the account it opened under: with another signed in by
             // now, nothing goes up until the person chooses again (a dialog set up without one,
             // through the UI state, is the current account's)
