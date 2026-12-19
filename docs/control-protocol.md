@@ -380,6 +380,26 @@ empty) and `button:dialogCancel`. With `"alwaysMerge"` (`ui.set {"settings": {"l
 or Settings ▸ General `dropdown:settingsLightroomImport`, then `settingsLightroomImport:ask|alwaysMerge`), or in a session in memory, it imports into the open
 library without asking.
 
+### Measuring part of a photo
+
+`photo.vectorscope` and `photo.waveform` accept `area: [left, top, right, bottom]` in fractions of
+the edited photo's width and height, measured from its top left after cropping. Both intervals
+must increase and stay in the range 0 to 1. For example, `{"area":[0.25,0.25,0.75,0.75]}`
+measures the centre quarter of the picture. Counts include pixels touched by the rectangle.
+The result echoes the rectangle as `area` when one was given, and its counts (`total`, `peak`, `columns`
+and the cells) are of that rectangle only. `at` still takes photo coordinates. A point outside the
+rectangle returns `null`.
+
+The same `area` on `view.vectorscope` or `view.waveform` sets the shared rectangle on the active
+photo. Omit it to keep the current measurement or use `area: null` for the whole photo.
+Changing photos or libraries clears the selection, even between commands queued in the same frame.
+Changes that reshape the image, such as a crop or disabling a perspective correction, also clear it.
+While a new measurement is pending, the marker follows the area and pixel columns of the displayed plot.
+In the Edit panel choose **Select Area…** (`selectArea: true`)
+to drag on a single photo or enter the four edges as percentages. **Done** closes the controls
+and keeps the measurement live during edits. **Whole Photo** clears it. Pixel Values continues
+to read anywhere on the photo.
+
 ## External controllers
 
 External apps can use this channel to send commands and poll the running desktop app for feedback
@@ -512,7 +532,10 @@ one pixel.
 
   `tour.jsonl` holds one request per line (`#` comments allowed), e.g.
   `{"method": "ui.set", "params": {"view": "detail", "right": "edit", "openSections": ["optics"]}}`
-  then `{"method": "ui.screenshot"}`. Replies are printed to stdout. A failed request
+  then `{"method": "ui.screenshot"}`. The Masking panel's groups of sliders open the same way:
+  `"maskOpenGroups": ["maskLight", "maskColor", "maskEffectsGroup", "maskDetail"]` (Light alone is open at first;
+  the tiles of a new mask open with `ui.clickWidget` on `button:maskNewToggle`, and the overlay settings with
+  `ui.clickWidget` on `button:maskOverlayOptions`). Replies are printed to stdout. A failed request
   (`"ok": false`) does not stop the script — the remaining lines and the final screenshot still
   run — but the exit status is non-zero when any request failed, as with `run --keep-going`, so
   CI and nightly runs can judge a snapshot by its exit status. A `ui.screenshot` without

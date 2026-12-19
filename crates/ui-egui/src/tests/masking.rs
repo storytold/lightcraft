@@ -47,6 +47,12 @@ fn develop(h: &Headless) -> lightcraft_develop::DevelopSettings {
 }
 
 fn click(h: &mut Headless, id: &str) {
+    // a photo with masks shows the tiles of a new mask once New Mask is open
+    let on_screen = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    if id.starts_with("maskNew:") && !on_screen(h, id) && on_screen(h, "button:maskNewToggle") {
+        let r = h.request("ui.clickWidget", json!({"id": "button:maskNewToggle"}), T);
+        assert_eq!(r["ok"], true, "button:maskNewToggle: {r}");
+    }
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
 }
@@ -181,7 +187,7 @@ fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     exec(&mut h, "mask.add", json!({"kind": "sky"}));
     let r = h.request("ui.set", json!({"brushSize": 0.15, "brushFeather": 0.0, "brushFlow": 100.0}), T);
     assert_eq!(r["ok"], true, "{r}");
-    click(&mut h, "button:maskMinus:1");
+    click(&mut h, "button:maskSubComp");
     click(&mut h, "maskComp:subtract:brush");
     brush_at(&mut h, 0.5, 0.5);
     assert!(mask_coverage(&h, 0, 50, 50) < 0.01, "Subtract > Brush must remove sky coverage");
@@ -202,7 +208,7 @@ fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     h.app.ui.brush_erase = true;
     brush_at(&mut h, 0.5, 0.5);
     assert!(mask_coverage(&h, 0, 50, 50) > 0.99);
-    click(&mut h, "button:maskPlus:1");
+    click(&mut h, "button:maskAddComp");
     click(&mut h, "maskComp:add:brush");
     brush_at(&mut h, 0.25, 0.5);
     assert!(mask_coverage(&h, 0, 25, 50) > 0.99, "Add must be composed after Subtract");
@@ -337,6 +343,9 @@ fn mask_adjustments_hide_overlay_without_disabling_the_mask() {
     // Changing the shape needs the overlay; changing the image needs an unobscured preview.
     exec(&mut h, "mask.refine", json!({"value": 10.0}));
     assert!(shown(&h), "Refine Edges is the mask's shape, not a setting");
+    // (a short window, so the panel's sliders are below its first screen)
+    h.request("ui.resize", json!({"width": 1200.0, "height": 520.0}), T);
+    h.settle(SETTLE);
     // The dock header pushes this adjustment below the initial viewport. Exercise the
     // actual visible slider rather than sending a synthetic click outside its clipped body.
     let panel = h.app.widgets.iter().find(|(id, _)| id == "panel:right_panel").unwrap().1;
@@ -3447,7 +3456,7 @@ fn gradient_shortcuts_and_components_wait_for_a_drag() {
     assert!(develop(&h).masks.is_empty(), "a drag without the tool draws nothing");
 
     exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
-    click(&mut h, "button:maskMinus:1");
+    click(&mut h, "button:maskSubComp");
     click(&mut h, "maskComp:subtract:linear");
     assert_eq!(develop(&h).masks[0].components.len(), 1, "picking it adds nothing yet");
     assert_eq!(h.app.ui.tool, "draw:linear:subtract");
@@ -4148,10 +4157,10 @@ fn another_new_mask_puts_down_a_picked_gradient() {
     let d = develop(&h);
     assert_eq!((d.masks.len(), d.masks[0].components.len()), (1, 1), "the drag drew no gradient");
 
-    click(&mut h, "button:maskPlus:1");
+    click(&mut h, "button:maskAddComp");
     click(&mut h, "maskComp:add:linear");
     assert_eq!(h.app.ui.tool, "draw:linear:add");
-    click(&mut h, "button:maskPlus:1");
+    click(&mut h, "button:maskAddComp");
     click(&mut h, "maskComp:add:luminanceRange");
     assert!(crate::panels::detail::gradient_tool(&h.app.ui.tool).is_none(), "put down: {}", h.app.ui.tool);
     let before = develop(&h).masks[0].components.len();
@@ -4332,8 +4341,7 @@ fn a_slow_pointer_pick_still_waits_for_a_drag() {
 
     let mut h = detail("panel.masking");
     exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
-    let mid = h.app.session.active_mask.expect("a selected mask");
-    click(&mut h, &format!("button:maskPlus:{mid}"));
+    click(&mut h, "button:maskAddComp");
     held_click(&mut h, "maskComp:add:linear");
     assert_eq!(h.app.ui.tool, "draw:linear:add", "the menu row picks the tool");
     assert_eq!(develop(&h).masks[0].components.len(), 1, "and adds nothing yet");
@@ -4402,4 +4410,80 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
     let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").map(|(_, r)| *r).expect("the right panel is laid out");
     let last = h.app.widgets.iter().find(|(w, _)| w == "slider:lens_blur_transition").map(|(_, r)| *r).expect("the Transition slider is drawn");
     assert!(panel.contains_rect(last), "the Transition slider {last:?} is out of the right panel {panel:?}");
+}
+
+fn on_screen(h: &Headless, id: &str) -> usize {
+    h.app.widgets.iter().filter(|(w, _)| w == id).count()
+}
+
+fn rect_of(h: &Headless, id: &str) -> egui::Rect {
+    h.app.widgets.iter().find(|(w, _)| w == id).unwrap_or_else(|| panic!("no widget {id} on screen")).1
+}
+
+/// With masks, the tiles wait behind New Mask; choosing one makes its mask and puts them away.
+#[test]
+fn new_mask_opens_the_tiles_and_choosing_one_adds_a_mask_and_closes_them() {
+    let mut h = detail("panel.masking");
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 1, "with no masks the tiles show");
+    assert_eq!(on_screen(&h, "button:maskNewToggle"), 0, "and there is no New Mask button");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 0, "the tiles are put away once there is a mask");
+    assert_eq!(on_screen(&h, "button:maskNewToggle"), 1);
+    click(&mut h, "button:maskNewToggle");
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 1, "New Mask opens the tiles");
+    click(&mut h, "maskNew:luminanceRange");
+    h.step();
+    h.step();
+    assert_eq!(develop(&h).masks.len(), 2, "the tile made a mask");
+    assert_eq!(on_screen(&h, "maskNew:luminanceRange"), 0, "and the tiles closed");
+}
+
+/// The selected mask's parts sit under its row and above the next mask's row.
+#[test]
+fn parts_are_laid_out_between_their_masks_row_and_the_next() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange"}));
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    exec(&mut h, "mask.select", json!({"id": 1}));
+    exec(&mut h, "mask.addComponent", json!({"id": 1, "op": "subtract", "kind": "linear"}));
+    h.step();
+    h.step();
+    let (row, first, second, next) = (rect_of(&h, "mask:1"), rect_of(&h, "component:0"), rect_of(&h, "component:1"), rect_of(&h, "mask:2"));
+    assert!(row.bottom() <= first.top(), "{row:?} {first:?}");
+    assert!(first.bottom() <= second.top(), "{first:?} {second:?}");
+    assert!(second.bottom() <= next.top(), "{second:?} {next:?}");
+}
+
+/// Everything the overlay used to show in the panel is in the options its row opens.
+#[test]
+fn the_overlay_options_hold_every_overlay_control_and_escape_closes_them() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "mask.add", json!({"kind": "linear"}));
+    h.step();
+    h.step();
+    assert_eq!(on_screen(&h, "button:maskOverlay"), 1, "Show Overlay is in the row");
+    assert_eq!(on_screen(&h, "button:maskOverlayOptions"), 1);
+    let options = ["dropdown:maskOverlayMode", "slider:ui.maskOverlayOpacity", "button:maskOverlayAll", "check:maskPins", "maskOverlayColor:e61e28"];
+    for id in options {
+        assert_eq!(on_screen(&h, id), 0, "{id} waits in the options");
+    }
+    click(&mut h, "button:maskOverlayOptions");
+    for _ in 0..4 {
+        h.step();
+    }
+    for id in options {
+        assert_eq!(on_screen(&h, id), 1, "{id} is reachable in the options");
+    }
+    let r = h.request("ui.key", json!({"key": "escape"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    for id in options {
+        assert_eq!(on_screen(&h, id), 0, "Escape closes the options: {id}");
+    }
 }

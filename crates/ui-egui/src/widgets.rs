@@ -697,6 +697,20 @@ pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: 
     icon_button::show(ui, id, icon, size, active, enabled, tooltip)
 }
 
+/// [`icon_button`] with the ordinary filled button face (the face of [`text_button`]) over the whole of `size`, for a row
+/// of icon buttons that sit with text buttons. `active` is the pressed face.
+pub(crate) fn icon_button_filled(
+    ui: &mut Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> IconButtonOutput {
+    icon_button::show_filled(ui, id, icon, size, active, enabled, tooltip)
+}
+
 /// [`icon_button`] named `name` as it is, not as a tooltip with a key hint in brackets: for a name that
 /// is a person's own text (a folder called "Trips (2019)" is not "Trips" with a hint "2019").
 pub fn icon_button_named(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, name: &str) -> IconButtonOutput {

@@ -197,8 +197,9 @@ pub fn format(m: Modifiers, k: Key) -> Option<String> {
     if m.command || m.mac_cmd {
         s.push_str("Cmd+");
     }
-    // off macOS Ctrl *is* Cmd; on macOS it is the separate Control key
-    if m.ctrl && (m.mac_cmd || !m.command) {
+    // off macOS Ctrl *is* Cmd; on macOS it is the separate Control key (⌃⌘F is both, `parse` makes it
+    // `command` without `mac_cmd`)
+    if m.ctrl && (m.mac_cmd || !m.command || cfg!(target_os = "macos")) {
         s.push_str("Ctrl+");
     }
     if m.alt {
@@ -458,8 +459,11 @@ fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Ke
 fn key_matches(key: Key, physical: Option<Key>, modifiers: Modifiers, m: Modifiers, k: Key) -> bool {
     // `Ctrl` is the physical Control key (on macOS distinct from Cmd; elsewhere Cmd = Ctrl);
     // "Delete" (⌫ = Backspace) also matches forward-delete
-    let ctrl_ok = if m.ctrl { modifiers.ctrl } else { !modifiers.ctrl || modifiers.command };
-    let cmd_ok = m.ctrl || modifiers.command == m.command;
+    // and a Ctrl+Cmd binding (⌃⌘F) wants both keys; on macOS ⌃⌘F is not ⌘F with Control held (there
+    // `mac_cmd` is ⌘, and Control held is no ⌘)
+    let ctrl_ok = if m.ctrl { modifiers.ctrl } else { !modifiers.ctrl || (modifiers.command && !modifiers.mac_cmd) };
+    // with ⌘ held on macOS (`mac_cmd`) a Control binding needs the ⌘ in it too; elsewhere Ctrl is Command
+    let cmd_ok = if m.ctrl && !modifiers.mac_cmd { !m.command || modifiers.command } else { modifiers.command == m.command };
     // winit can report shifted digits as punctuation (Shift+1 = `!`). Recognize the
     // physical number key for culling, without changing layout-aware letter shortcuts.
     let shifted_digit = m.shift
@@ -1136,9 +1140,6 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         app.toast_error(ctx, e);
     }
     match f {
-        "photo.pick" => flag_toast(app, ctx, lightcraft_catalog::Flag::Pick),
-        "photo.reject" => flag_toast(app, ctx, lightcraft_catalog::Flag::Reject),
-        "photo.unflag" => flag_toast(app, ctx, lightcraft_catalog::Flag::None),
         "edit.undo" => app.toast(ctx, crate::i18n::tr("Undo")),
         "edit.redo" => app.toast(ctx, crate::i18n::tr("Redo")),
         _ => {}
@@ -1237,7 +1238,8 @@ fn fire_flag_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
             flag_toast(app, ctx, flag);
         }
         true
-    } else if matches!(f, "photo.pick" | "photo.reject" | "photo.unflag") && tool_panel(app) != crate::state::RightPanel::Crop {
+    } else if matches!(f, "photo.pick" | "photo.unflag") || (f == "photo.reject" && tool_panel(app) != crate::state::RightPanel::Crop) {
+        // P and U are the flag keys with Crop open too; X there swaps the crop aspect (`context_key_skipped`, #1866)
         cull(app, f, json!({}), false);
         let flag = match f {
             "photo.pick" => lightcraft_catalog::Flag::Pick,

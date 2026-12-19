@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use super::folders::{library_node_for, move_folder_item, reveal_item, synchronize_item};
+use super::folders::{find_missing_here_item, library_node_for, move_folder_item, reveal_item, synchronize_item};
 use super::rows::{
     MAX_DEPTH, MenuAt, Said, SideEvent, SideOut, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_at, set_tree_open_with,
     side_list, tree_inside, tree_open,
@@ -586,6 +586,7 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &Meta) {
         move_folder_item(app, ui, path);
     }
     reveal_item(app, ui, path);
+    find_missing_here_item(app, ui, path, false);
     if let Some(held) = &held {
         synchronize_item(app, ui, &held.0, &held.1);
     }
