@@ -433,7 +433,6 @@ impl TrashPlan {
             removed: w.removed,
             planned,
             owner: w.owner,
-            checked_paths: near.into_values().flatten().collect(),
             moved: w.moved,
             missing: w.missing,
             shared: w.shared,
@@ -441,6 +440,7 @@ impl TrashPlan {
             no_trash: w.no_trash,
             failed: w.failed,
             stopped: w.stopped,
+            checked_paths: near.into_values().flatten().collect(),
             browsed,
             library,
             // (before the lease: the files are back when another run may start)
