@@ -466,8 +466,8 @@ pub struct LightcraftApp {
     /// Windows only (`winit#4756`): the window was maximized when entering native full screen,
     /// so leaving full screen restores the maximized state.
     pub(crate) window_maximized_before_fullscreen: bool,
-    /// A maximize restore has been sent but not yet reported by the host.
-    pub(crate) window_maximize_restore_pending: bool,
+    /// Deadline for a maximize restore sent to the host but not yet acknowledged.
+    pub(crate) window_maximize_restore_deadline: Option<f64>,
     /// Last full-screen presentation state drawn by `draw_window` (`true`: photo-only preview).
     pub(crate) last_presented_fullscreen: bool,
     /// In-flight native full-screen transition; while the host viewport still reports the old

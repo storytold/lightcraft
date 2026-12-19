@@ -419,6 +419,7 @@ fn windows_reenter_after_presentation_timeout_preserves_maximized_restore() {
     assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
     h.step();
     assert_eq!(h.window_commands, vec![ViewportCommand::Maximized(false), ViewportCommand::Fullscreen(true)]);
+    assert!(h.app.window_fullscreen_transitioning(), "a reversal renews the Windows animation hold");
     h.step();
     h.window_commands.clear();
     assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
@@ -471,4 +472,54 @@ fn windows_repeated_enter_keeps_restore_after_intermediate_unmaximize() {
     run(&mut h, "view.enterFullScreen", json!({"on": false}));
     assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false), ViewportCommand::Maximized(true)]);
     assert!(!h.window_fullscreen && h.window_maximized);
+}
+
+#[test]
+fn direct_preview_preserves_externally_entered_fullscreen() {
+    let (_lib, mut h) = demo_app("fullscreen-window-direct-host-entry");
+    h.window_fullscreen = true;
+    h.window_commands.clear();
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+    assert!(h.app.ui.fullscreen);
+    key(&mut h, Key::Escape);
+    assert!(!h.app.ui.fullscreen && h.window_fullscreen);
+    assert!(h.window_commands.is_empty());
+}
+
+#[test]
+fn windows_unacknowledged_maximize_restore_expires() {
+    let (_lib, mut h) = demo_app("fullscreen-window-win-restore-expires");
+    h.view.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h.window_maximized = true;
+    h.step();
+    key(&mut h, Key::F);
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+    // Windows left fullscreen but ignored the separate maximize request.
+    assert!(!h.window_fullscreen);
+    h.window_maximized = false;
+    h.step();
+    h.time += 3.0;
+    h.step();
+    h.window_commands.clear();
+
+    key(&mut h, Key::F);
+    key(&mut h, Key::Escape);
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(true), ViewportCommand::Fullscreen(false)]);
+    assert!(!h.window_fullscreen && !h.window_maximized);
+}
+
+#[test]
+fn direct_exit_and_reentry_before_flush_keep_preview_ownership() {
+    let (_lib, mut h) = demo_app("fullscreen-window-direct-reentry");
+    key(&mut h, Key::F);
+    h.window_commands.clear();
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+
+    key(&mut h, Key::Escape);
+    assert!(!h.app.ui.fullscreen && !h.window_fullscreen);
+    assert_eq!(h.window_commands.last(), Some(&ViewportCommand::Fullscreen(false)));
 }
