@@ -925,6 +925,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::ManageEffects { .. } => "Manage Effect Presets",
         Dialog::DeleteEffects { names } if names.len() == 1 => "Delete Effect Preset",
         Dialog::DeleteEffects { .. } => "Delete Effect Presets",
+        Dialog::DeleteProfileGroup { .. } => "Delete Profile Group",
         Dialog::DeletePresetGroup { .. } => "Delete Preset Group",
         Dialog::RemoveFolder { disk: true, .. } => "Remove Disk from Library",
         Dialog::RemoveFolder { .. } => "Remove Folder from Library",
@@ -1024,7 +1025,11 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::DenoiseModel { .. } if !informational => "Install",
         Dialog::FaceModel { info, .. } if !informational && info["download"].is_string() => "Download",
         Dialog::FaceModel { .. } if !informational => "Install",
-        Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } | Dialog::DeletePresetGroup { .. } => "Delete",
+        Dialog::ConfirmDelete { .. }
+        | Dialog::DeleteKeyword { .. }
+        | Dialog::DeleteEffects { .. }
+        | Dialog::DeleteProfileGroup { .. }
+        | Dialog::DeletePresetGroup { .. } => "Delete",
         Dialog::EmptyRecentlyDeleted { .. } => "Empty",
         Dialog::SaveEffect { .. }
         | Dialog::NewAlbum { .. }
@@ -1151,10 +1156,10 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
                 *error = Some(e);
             }
         }
-        // Rename Group asked in another library closes: no other name makes that prompt go through
+        // a Rename Group (or profile rename / move) prompt asked in another library closes: no other name makes it go through
         Err(e)
             if matches!(&dlg, Dialog::TextPrompt { command, params, .. }
-                if command == "preset.renameGroup"
+                if confirm::records_library(command)
                     && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))) =>
         {
             app.toast_error(ctx, e);
@@ -1186,6 +1191,12 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             app.toast(ctx, e);
             closed = !dlg.waits_for_path_copy();
         }
+        // a group that can't be deleted (changed meanwhile, another library, a prefs file that won't save) says why,
+        // and so does a copy that stayed behind
+        r if matches!(dlg, Dialog::DeleteProfileGroup { .. }) => {
+            crate::panels::profiles::tell_group_deletion(app, ctx, r);
+            closed = true;
+        }
         // photos whose capture time doesn't read are left as they were: say so
         Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r["unreadable"].as_u64().is_some_and(|n| n > 0) => {
             app.toast(ctx, crate::i18n::tr("Photos whose capture time can't be read were left as they were"));
@@ -1215,9 +1226,16 @@ const BACKDROP_SHOWN: &str = "dialog-backdrop-shown";
 /// listed (one opened by automation) has no verb to name and keeps "OK".
 fn prompt_verb(command: &str) -> &'static str {
     match command {
-        "album.rename" | "folder.rename" | "version.rename" | "preset.rename" | "preset.renameGroup" | "mask.renameEffect" => "Rename",
+        "album.rename"
+        | "folder.rename"
+        | "version.rename"
+        | "preset.rename"
+        | "preset.renameGroup"
+        | "mask.renameEffect"
+        | "profile.renameImported"
+        | "profile.renameGroup" => "Rename",
         "folder.create" | "mask.setEffectGroup" | "app.newLibrary" | "preset.createGroup" => "Create",
-        "preset.move" => "Move",
+        "preset.move" | "profile.moveImported" => "Move",
         "keyword.saveSet" | "filter.savePreset" | "curve.savePreset" | "metadata.savePreset" => "Save",
         "photo.tagFromTracklog" => "Add Locations",
         _ => "OK",
@@ -2295,6 +2313,21 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     ui.label(egui::RichText::new(crate::i18n::tr("Masks keep their sliders. Export presets first to keep a copy.")).color(t.text_dim));
 }
 
+/// The body of the DeleteProfileGroup dialog.
+fn delete_profile_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let Dialog::DeleteProfileGroup { group, ids, .. } = dlg else { return };
+    let count = ids.len();
+    ui.label(if count == 1 {
+        crate::i18n::tr_format!("Delete the group “{group}” and its profile?", group = group)
+    } else {
+        crate::i18n::tr_format!("Delete the group “{group}” and its {n} profiles?", group = group, n = count)
+    });
+    ui.label(
+        egui::RichText::new(crate::i18n::tr("Photos using them develop with their own colour again. The files you imported stay where they are."))
+            .color(t.text_dim),
+    );
+}
+
 /// The body of the DeletePresetGroup dialog. Presets have no undo.
 fn delete_preset_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::DeletePresetGroup { name, ids, .. } = dlg else { return };
@@ -2458,7 +2491,8 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             }
         }
         Dialog::CreatePreset { name, group, groups } => {
-            if dialog_field(ui, "field:presetName", name, "Preset name") {
+            let hint = crate::i18n::tr_ctx(crate::i18n::DEVELOP_PRESETS_CONTEXT, "Preset name");
+            if dialog_field(ui, "field:presetName", name, hint) {
                 *confirm = true;
             }
             crate::text_field::TextField::singleline("field:presetGroup", group)
@@ -2495,6 +2529,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             crate::panels::mask_effects::manage_body(app, ui, search, selected, rename, confirm_delete, new_group)
         }
         Dialog::DeleteEffects { .. } => delete_effects_body(ui, t, dlg),
+        Dialog::DeleteProfileGroup { .. } => delete_profile_group_body(ui, t, dlg),
         Dialog::DeletePresetGroup { .. } => delete_preset_group_body(ui, t, dlg),
         Dialog::ConfirmDelete { count } => {
             let what =

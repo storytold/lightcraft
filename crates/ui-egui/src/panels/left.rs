@@ -29,6 +29,9 @@ pub(crate) use albums::{SIDEBAR_ALBUMS, albums_rows};
 pub use albums::{album_drag_feedback, auto_scroll_speed};
 pub(crate) use dates::browse_all_photos;
 use dates::date_rows;
+pub(crate) use folders::folder_moved_message;
+#[cfg(test)]
+pub(crate) use folders::move_folder_to;
 pub(crate) use folders::{created_text, folder_row_of, keep_selection_visible, move_photos, moved_text};
 use folders::{folder_rows, reveal_chosen};
 use keywords::keyword_rows;

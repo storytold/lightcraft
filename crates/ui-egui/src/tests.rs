@@ -51,6 +51,7 @@ mod filmstrip_height;
 mod find_similar;
 mod focus_point;
 mod folder_drop;
+mod folder_move_message;
 mod fullscreen_cursor;
 mod gpu_warm_up;
 mod grading;

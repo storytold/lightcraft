@@ -153,7 +153,7 @@ impl LightcraftApp {
                     if app.session.import_defaults.auto_folder.as_ref() != Some(&folder) {
                         return;
                     }
-                    let listing = match listing {
+                    let mut listing = match listing {
                         Ok(l) => {
                             if app.ui.auto_import_error.as_ref().is_some_and(|(f, _)| *f == folder) {
                                 app.ui.auto_import_error = None;
@@ -179,6 +179,7 @@ impl LightcraftApp {
                     if import::running(app) || app.sync.is_some() || app.sync_run.is_some() || app.lightroom.is_some() {
                         return;
                     }
+                    app.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());
                     let p = serde_json::json!({"listing": listing, "start": false});
                     let Ok(r) = app.session.execute("library.autoImportScan", &p) else { return };
                     let Some(mut params) = r.get("import").cloned().filter(|_| app.import.is_none()) else { return };

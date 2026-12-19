@@ -23,6 +23,7 @@ pub mod canvas_keys;
 pub mod channel;
 mod command_error;
 pub mod control;
+mod crop_suggestions;
 pub mod destination;
 pub mod dialogs;
 pub mod docking;
@@ -187,6 +188,8 @@ pub struct LightcraftApp {
     /// upgraded library…, issues #103 and #5658).
     pub notices: Vec<panels::notices::Notice>,
     pub(crate) updates_rt: updates_ui::Runtime,
+    /// Per-arrival delays after repeated failures to place a watched copy.
+    auto_import_retries: import::AutoRetries,
     /// Quitting was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
     /// Keyboard/focus/input state for the prompt above, including its one-frame creation barrier.
@@ -693,6 +696,7 @@ pub fn split_presets(dropped: Vec<String>) -> (Vec<String>, Vec<String>) {
 /// Results recomputed only when the catalog (or their inputs) change.
 #[derive(Default)]
 pub struct Caches {
+    crop_suggestions: Option<crop_suggestions::State>,
     keyword_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>)>,
     /// The Bursts panel's bursts, by the view's generation.
     bursts: Option<(u64, panels::bursts::Shown)>,
