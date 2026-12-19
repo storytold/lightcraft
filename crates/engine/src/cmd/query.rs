@@ -601,6 +601,9 @@ mod memory_budget_tests {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "cmd::query::memory_budget_tests::applies_a_memory_budget_in_its_own_process", "--ignored", "--test-threads=1"])
             .env("LC_MEMORY_BUDGET_CHILD", "1")
+            // the automatic budget must differ from the ones the child sets, which an override
+            // such as LIGHTCRAFT_MEMORY_MB=1048576 would not
+            .env_remove("LIGHTCRAFT_MEMORY_MB")
             .output()
             .unwrap();
         let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
