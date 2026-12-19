@@ -602,9 +602,11 @@ impl Session {
     pub(crate) fn refresh_preview_sizes(&mut self) -> bool {
         let mut views = self.prep.view_edges.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut changed = false;
-        let pending = self.cache_mb == 0 && self.prep.verify_on_automatic;
-        // Wait until the last writer has finished or retired before checking headers.
-        if self.prep.reservations.is_empty()
+        let pending = self.prep.verify_on_automatic;
+        // With a manual limit, leave the prune flag on the cache. Only Automatic
+        // needs the headers, and only after the last writer has finished or retired.
+        if self.cache_mb == 0
+            && self.prep.reservations.is_empty()
             && let Some(disk) = self.media.rendered.disk()
             && (disk.take_pruned() || pending)
             && !views.0.is_empty()

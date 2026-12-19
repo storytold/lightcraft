@@ -398,6 +398,36 @@ fn automatic_space_follows_the_large_views_left_after_pruning() {
 }
 
 #[test]
+fn returning_to_automatic_counts_a_view_restored_after_a_manual_limit_pruned_it() {
+    let (mut s, root, a) = large_library("diskroom-deferred");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    let result = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a.0, b.0], "wait": true})).unwrap();
+    assert_eq!(result["failed"], 0, "{result}");
+    let both = s.cache_bytes();
+    s.set_cache_mb(64).unwrap();
+    let manual = s.cache_bytes();
+    let key = s.view_key(s.catalog.photo(b).unwrap(), true);
+    let disk = s.media.rendered.disk().unwrap();
+    let image = disk.get(key).unwrap();
+    disk.set_budget(1);
+    disk.prune();
+    assert_eq!(disk.size(), 0);
+    disk.set_budget(manual);
+
+    // One build ends while both large views are gone. A later loupe write restores just b.
+    let result = s.execute("library.buildPreviews", &json!({"edge": 512, "ids": [a.0], "force": true, "wait": true})).unwrap();
+    assert_eq!(result["failed"], 0, "{result}");
+    assert_eq!(s.cache_bytes(), manual);
+    assert!(s.media.rendered.disk().unwrap().put(key, &image));
+    s.set_cache_mb(0).unwrap();
+    let room = s.cache_bytes();
+    assert!(small < room && room < both, "the manual build must not discard the restored view's allowance");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn an_interrupted_return_to_automatic_recovers_the_views_left_by_the_last_writer() {
     use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
 
