@@ -20,6 +20,7 @@ mod copy_paste_dialogs;
 mod covered_escape;
 mod crop_aspects;
 mod crop_blackout;
+mod crop_layout;
 mod crop_lr;
 mod crop_rotate;
 mod crop_tool;
