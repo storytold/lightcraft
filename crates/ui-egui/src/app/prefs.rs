@@ -113,6 +113,11 @@ impl LightcraftApp {
 
     /// Read the host state before control commands decide whether preview owns fullscreen.
     pub(super) fn sync_window_fullscreen(&mut self, ctx: &egui::Context) {
+        // A discarded layout pass still sees the same host snapshot, before any commands
+        // sent in the first pass can take effect.
+        if ctx.current_pass_index() != 0 {
+            return;
+        }
         let (fullscreen, maximized) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized));
         if let Some(fs) = fullscreen {
             self.window_is_fullscreen = fs;
