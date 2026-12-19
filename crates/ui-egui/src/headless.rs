@@ -451,7 +451,7 @@ impl Headless {
                         self.size = native_size;
                     }
                 }
-                ViewportCommand::Close => self.quit = true,
+                ViewportCommand::Close if crate::panels::notices::may_close(&mut self.app) => self.quit = true,
                 ViewportCommand::Maximized(on) => {
                     self.window_maximized = on;
                     self.window_commands.push(c);

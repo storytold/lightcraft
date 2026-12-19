@@ -594,6 +594,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
 /// used (that photo stays missing). `missing` is the plan's count, corrected for what changed
 /// among the photos the plan names.
 fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
+    s.refuse_while_trashing("library.findMissing")?;
     if plan.snapshot_library.is_some_and(|library| library != s.library_generation()) {
         return Err(bad("library.findMissing", "another library was opened before the search ended"));
     }

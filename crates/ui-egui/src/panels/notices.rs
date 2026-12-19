@@ -182,6 +182,7 @@ fn unsaved_message(n: usize, e: &str) -> String {
 /// written are retried — the log, then a snapshot of everything in memory.
 pub fn may_close(app: &mut LightcraftApp) -> bool {
     if app.quit_confirmed {
+        app.finish_background_file_work();
         return true;
     }
     // before the library is touched: a Cancel here keeps working with it
@@ -197,6 +198,8 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
         app.quit_prompt = Some(QuitPrompt::Tasks(tasks_message(names.len(), &names.join(", "))));
         return false;
     }
+    // A task already stopping can still hand back catalog changes.
+    app.finish_background_file_work();
     // what the catalog log's thread was handed is written first, and what it holds read now: a
     // change it accepted but hasn't written yet must not pass for saved (review of #3557)
     let flushed = app.session.flush_log();
@@ -701,10 +704,9 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             if app.import.as_ref().is_some_and(|t| !t.listed()) {
                 app.import = None;
             }
+            app.finish_background_file_work();
             // unsaved changes still get their own question
             if may_close(app) {
-                // files moving to the Trash stop after the one in hand, and what moved is kept
-                app.finish_background_file_work();
                 app.ui.quit = true;
             }
         }
@@ -728,12 +730,14 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 // focus to the safe Cancel/OK choice.
                 app.notice_input.reset_to(None);
                 clear_prompt_focus(ctx);
+                app.finish_background_file_work();
                 if may_close(app) {
                     app.ui.quit = true;
                 }
             }
             Some(Choice::QuitAnyway) => {
                 app.quit_prompt = None;
+                app.finish_background_file_work();
                 app.quit_confirmed = true;
                 app.ui.quit = true;
             }

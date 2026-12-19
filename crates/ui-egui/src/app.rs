@@ -824,9 +824,9 @@ impl LightcraftApp {
     }
 
     /// Quitting: file work in the background stops after the file in hand, and what it did is
-    /// kept (the photos whose files moved to the Trash leave the library). Waits at most a minute.
+    /// settled before the catalog is saved.
     pub fn finish_background_file_work(&mut self) {
-        trash_run::settle_for_quit(self, std::time::Duration::from_secs(60));
+        trash_run::settle_for_quit(self);
     }
 
     pub fn toast(&mut self, ctx: &egui::Context, text: impl Into<String>) {
@@ -1181,11 +1181,17 @@ impl LightcraftApp {
 /// driver. A process that ends while it does crashes inside the driver (issue #620; in CI, tests
 /// killed by SIGSEGV after they had passed). The window ends through [`LightcraftApp::shutdown`],
 /// which decides that itself; any other end (a test returning, a headless run) passes through here
-/// first, so it waits for the warm-up, bounded. (Native only: there is no warm-up thread on the web,
-/// and the web host moves fields out of the app.)
+/// first, so it settles file moves and gives the warm-up time to finish. The web host moves fields
+/// out of the app and runs neither worker.
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for LightcraftApp {
     fn drop(&mut self) {
+        if self.trash_run.is_some() {
+            self.finish_background_file_work();
+            if let Err(e) = self.session.close_library() {
+                log::error!("saving the library failed: {e}");
+            }
+        }
         if !lightcraft_engine::gpu::shutting_down() {
             let _ = lightcraft_engine::gpu::wait_warm_up(WARM_UP_EXIT_WAIT);
         }

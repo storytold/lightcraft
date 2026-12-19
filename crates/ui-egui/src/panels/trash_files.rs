@@ -3,7 +3,11 @@
 //! asked first: once for the Trash, and once more before a file on a disk without a Trash is
 //! erased for good. The work runs in the background ([`crate::trash_run`]).
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use lightcraft_catalog::PhotoId;
+use lightcraft_engine::trash_job::EraseMarks;
 use serde_json::Value;
 
 use crate::LightcraftApp;
@@ -21,7 +25,14 @@ pub enum TrashAsk {
     /// These photos are on a disk without a Trash: erase their files for good? `since`: when it
     /// came up (its button waits a moment, so a second click meant for the question before it
     /// does not answer this one). `library`: as for `Trash`.
-    Erase { ids: Vec<u64>, since: f64, library: u64 },
+    Erase {
+        ids: Vec<u64>,
+        since: f64,
+        library: u64,
+        /// Deferred confirmation uses the identities observed by the first worker.
+        #[serde(skip)]
+        originals: Arc<EraseMarks>,
+    },
 }
 
 /// How long the Erase question's button stays unavailable after it came up (s).
@@ -157,33 +168,30 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
         // asked by the run at work before anything moved: it goes on with them
         TrashAsk::Erase { ids, .. } if crate::trash_run::answer_erase(app, ids) => {}
         // asked after a run (files there were found to have no Trash only as they were tried)
-        TrashAsk::Erase { ids, .. } => crate::trash_run::start(app, ids.clone(), Some(ids.clone()))?,
+        TrashAsk::Erase { ids, originals, .. } => crate::trash_run::start(app, ids.clone(), Some(originals.clone()))?,
     }
     Ok(Value::Null)
 }
 
 /// Say what a run did (`photo.trashFiles`'s answer `r`). Photos found to be on a disk without a
 /// Trash only as their files were tried get the Erase question now, unless they were `asked`
-/// about before anything moved or this run was `erasing`.
-pub(crate) fn report(app: &mut LightcraftApp, ctx: &egui::Context, r: &Value, asked: &[u64], library: u64, erasing: bool) {
+/// about before anything moved or this run already had permission to erase.
+pub(crate) fn report(app: &mut LightcraftApp, ctx: &egui::Context, r: &Value, asked: &HashSet<u64>, library: u64, pending: Option<EraseMarks>) {
     let n = |key: &str| r[key].as_u64().unwrap_or(0);
+    let (trashed, erased, photos) = (n("trashed"), n("erased"), n("removed"));
     let mut said = Vec::new();
-    if n("removed") > 0 {
-        said.push(if n("trashed") > 0 && n("erased") > 0 {
+    if photos > 0 || erased > 0 || trashed > 0 {
+        said.push(if trashed > 0 && erased > 0 {
             crate::i18n::tr_format!(
                 "Files moved to the Trash: {trashed}, files erased: {erased} (photos out of the library: {photos})",
-                trashed = n("trashed"),
-                erased = n("erased"),
-                photos = n("removed")
+                trashed = trashed,
+                erased = erased,
+                photos = photos
             )
-        } else if erasing || (n("trashed") == 0 && n("erased") > 0) {
-            crate::i18n::tr_format!("Files erased: {files} (photos out of the library: {photos})", files = n("erased"), photos = n("removed"))
+        } else if erased > 0 {
+            crate::i18n::tr_format!("Files erased: {files} (photos out of the library: {photos})", files = erased, photos = photos)
         } else {
-            crate::i18n::tr_format!(
-                "Files moved to the Trash: {files} (photos out of the library: {photos})",
-                files = n("trashed"),
-                photos = n("removed")
-            )
+            crate::i18n::tr_format!("Files moved to the Trash: {files} (photos out of the library: {photos})", files = trashed, photos = photos)
         });
     }
     let failed = r["failed"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -214,15 +222,19 @@ pub(crate) fn report(app: &mut LightcraftApp, ctx: &egui::Context, r: &Value, as
     // a disk without a Trash found only as its files were tried: asked about separately, and
     // nothing of it was touched. (Another dialog is up: the question waits until it closes.
     // One still waiting from an earlier run, in this library, is asked together with it.)
+    let Some(mut marks) = pending else { return };
+    let mut seen = HashSet::new();
     let mut no_trash: Vec<u64> =
-        r["noTrash"].as_array().map(|a| a.iter().filter_map(Value::as_u64).filter(|id| !asked.contains(id)).collect()).unwrap_or_default();
-    if !erasing && !no_trash.is_empty() {
-        if let Some((waiting, at)) = app.trash_erase_later.take()
+        r["noTrash"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter(|id| !asked.contains(id) && seen.insert(*id)).collect();
+    if !no_trash.is_empty() {
+        if let Some((waiting, at, mut earlier)) = app.trash_erase_later.take()
             && at == library
         {
-            no_trash.extend(waiting.into_iter().filter(|id| !no_trash.contains(id)).collect::<Vec<_>>());
+            earlier.merge(marks);
+            marks = earlier;
+            no_trash.extend(waiting.into_iter().filter(|id| seen.insert(*id)));
         }
-        app.trash_erase_later = Some((no_trash, library));
+        app.trash_erase_later = Some((no_trash, library, marks));
         crate::trash_run::ask_erase_later(app);
     }
 }

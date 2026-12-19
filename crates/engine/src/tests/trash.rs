@@ -631,7 +631,7 @@ fn photos_on_a_disk_without_a_trash_are_not_touched_before_the_question() {
     const C: &str = "photo.trashFiles";
     let never = AtomicBool::new(false);
     let nas_calls = |bin: &FolderBin| bin.calls.lock().unwrap().iter().filter(|p| under(p, "nas")).count();
-    // not erasing: the disk is named, its file not looked at
+    // Without permission to erase, the file is never offered to the Trash.
     let dir = Scratch::new("ask-first");
     let (far, near) = (dir.file("nas/a.jpg", "A"), dir.file("b.jpg", "B"));
     let first_bin = bin(&dir);
@@ -667,7 +667,11 @@ fn a_cancelled_job_keeps_the_photos_it_did_not_reach() {
     let dir = Scratch::new("cancelled");
     let paths: Vec<String> = (1..=3).map(|i| dir.file(&format!("p{i}.jpg"), "x")).collect();
     let mut s = session(&dir);
-    let ids: Vec<PhotoId> = paths.iter().map(|p| PhotoId(add(&mut s, p))).collect();
+    let mut ids: Vec<PhotoId> = paths.iter().map(|p| PhotoId(add(&mut s, p))).collect();
+    let demo = s.catalog.alloc_photo_id();
+    let photo = Photo::new(demo, Source::Demo { scene: 1 }, "demo.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    s.commit("Add Photo", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    ids.push(demo);
     let steps = s.undo.len();
     let mut plan = TrashPlan::new(&s, &ids, "photo.trashFiles").unwrap();
     let stop = AtomicBool::new(false);
@@ -675,7 +679,7 @@ fn a_cancelled_job_keeps_the_photos_it_did_not_reach() {
     plan.resolve(&s, &survey).unwrap();
     stop.store(true, Ordering::Relaxed);
     let r = plan.work(survey, &HashSet::new(), &stop, None, &RealFs).finish(&mut s, "photo.trashFiles").unwrap();
-    assert_eq!((r["removed"].as_u64(), r["stopped"].as_u64()), (Some(0), Some(3)), "{r}");
+    assert_eq!((r["removed"].as_u64(), r["stopped"].as_u64()), (Some(0), Some(ids.len() as u64)), "{r}");
     assert!(paths.iter().all(|p| exists(p)) && ids.iter().all(|id| has(&s, id.0)));
     assert_eq!(s.undo.len(), steps, "no step to undo");
 }
@@ -879,6 +883,7 @@ fn commands_that_move_files_or_undo_wait_for_a_trash_job() {
         ("photo.moveToFolder", json!({"folder": bin_dir, "ids": [ib]})),
         ("photo.convertToDng", json!({"ids": [ib]})),
         ("photo.relink", json!({"id": ib, "path": a})),
+        ("library.findMissing", json!({"found": [], "missing": [], "ambiguous": []})),
         // (a copy made while a run works would share a file that run is about to erase)
         ("photo.virtualCopy", json!({"ids": [ib]})),
         // (a new file named for the photo may be written where a file of the run was)
@@ -1772,4 +1777,59 @@ fn the_photos_named_must_be_there_and_a_browsed_photo_is_refused() {
     assert!(s.execute("photo.trashFiles", &json!({"ids": "all"})).is_err());
     assert!(s.execute("photo.trashFiles", &json!({"ids": [1.5]})).is_err());
     assert!(exists(&local_path) && has(&s, id.0));
+}
+
+#[test]
+fn a_fresh_import_cannot_replace_the_record_being_erased() {
+    let dir = Scratch::new("import-during-erase");
+    let path = dir.file("nas/a.jpg", "original");
+    let mut s = session(&dir);
+    let old = PhotoId(add(&mut s, &path));
+    s.commit("Delete", Op::SetDeleted { id: old, deleted: true }).unwrap();
+    let plan = TrashPlan::new(&s, &[old], "photo.trashFiles").unwrap();
+    let new = s.catalog.alloc_photo_id();
+    let photo = Photo::new(new, Source::File { path: path.clone() }, "a.jpg", "JPEG", 60, 40, "2026-01-01T10:00:00");
+    let batch = Op::Batch { ops: vec![s.catalog.delete_photos_permanently_ops(&[old]), Op::AddPhoto { photo: Box::new(photo) }] };
+    assert!(s.commit("Import", batch.clone()).is_err());
+    assert!(has(&s, old.0) && !has(&s, new.0) && exists(&path));
+    drop(plan);
+    s.commit("Import", batch).unwrap();
+    assert!(!has(&s, old.0) && has(&s, new.0));
+}
+
+#[test]
+fn erase_refuses_a_replacement_at_the_surveyed_path() {
+    let dir = Scratch::new("changed-original");
+    let path = dir.file("nas/a.jpg", "original");
+    let mut s = session(&dir);
+    let id = PhotoId(add(&mut s, &path));
+    let mut plan = TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
+    let stop = AtomicBool::new(false);
+    let survey = plan.survey(&stop, None);
+    plan.resolve(&s, &survey).unwrap();
+    std::fs::rename(&path, dir.at("old.jpg")).unwrap();
+    std::fs::write(&path, "new").unwrap();
+    let work = plan.work_real(survey, &HashSet::from([id]), &stop, None);
+    assert!(work.finish(&mut s, "photo.trashFiles").is_err());
+    assert!(has(&s, id.0));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "new");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_case_variant_does_not_restore_a_different_original() {
+    let dir = Scratch::new("new-case-variant");
+    let upper = dir.file("IMG.jpg", "original");
+    let mut s = session(&dir);
+    let id = PhotoId(add(&mut s, &upper));
+    let mut plan = TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
+    let stop = AtomicBool::new(false);
+    let survey = plan.survey(&stop, None);
+    plan.resolve(&s, &survey).unwrap();
+    let work = plan.work_real(survey, &HashSet::new(), &stop, None);
+    let lower = dir.file("img.jpg", "different");
+    let other = add(&mut s, &lower);
+    let r = work.finish(&mut s, "photo.trashFiles").unwrap();
+    assert_eq!(r["shared"], 0);
+    assert!(!exists(&upper) && exists(&lower) && has(&s, other));
 }

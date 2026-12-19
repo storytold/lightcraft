@@ -582,7 +582,7 @@ pub struct Session {
     pub trash: std::sync::Arc<dyn trash::Bin>,
     /// Held by a Move Files to Trash at work ([`trash_job::TrashPlan`]): another one, and the
     /// commands that move files, wait for it ([`Session::refuse_while_trashing`]).
-    pub(crate) trash_busy: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) trash_state: Arc<trash_job::TrashState>,
     depth: u32,
     /// [`Session::start_waiting`] is starting tasks (the commands it runs don't start more themselves).
     starting_waiting: bool,
@@ -760,7 +760,7 @@ impl Session {
     /// Commands that move files or undo a step wait while Move Files to Trash is at work: a path
     /// it planned must not come to name another photo's file before it is moved or erased.
     pub(crate) fn refuse_while_trashing(&self, c: &str) -> Result<()> {
-        if self.trash_busy.load(std::sync::atomic::Ordering::Acquire) {
+        if self.trash_state.busy() {
             return Err(cmd::bad(c, "files are being moved to the Trash: try again when that has finished"));
         }
         Ok(())
@@ -846,7 +846,7 @@ impl Session {
             active_spot: None,
             library: None,
             library_identity: Arc::new(()),
-            trash_busy: Arc::default(),
+            trash_state: Arc::default(),
             xmp: sidecar::XmpPrefs::default(),
             last_export: None,
             last_merge: Default::default(),
@@ -1236,8 +1236,22 @@ impl Session {
         let mut requeue_faces = false;
         // whether a photo's detector-made regions are replaced by different ones (they are not compared again after the apply)
         let mut detector_regions_changed = Vec::new();
+        let protect_sources = self.trash_state.working();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
+            // Also covers nested import batches prepared before the Trash plan was made.
+            if protect_sources
+                && matches!(
+                    op,
+                    Op::AddPhoto { .. }
+                        | Op::Relink { .. }
+                        | Op::SetFile { .. }
+                        | Op::SetDeleted { deleted: false, .. }
+                        | Op::SetLocal { local: false, .. }
+                )
+            {
+                return Err(cmd::bad("catalog", "files are being moved to the Trash: try again when that has finished"));
+            }
             // A rename keeps the content hash but invalidates a queued decoder's path.
             #[cfg(not(target_arch = "wasm32"))]
             if let Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::RemovePhoto { id } = op

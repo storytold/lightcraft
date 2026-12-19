@@ -92,6 +92,23 @@ impl Gate {
     }
 }
 
+/// Releases the worker before the app is dropped, including when a test assertion fails.
+struct OpenGateOnDrop(Arc<Gate>);
+
+impl std::ops::Deref for OpenGateOnDrop {
+    type Target = Gate;
+
+    fn deref(&self) -> &Gate {
+        &self.0
+    }
+}
+
+impl Drop for OpenGateOnDrop {
+    fn drop(&mut self) {
+        self.open();
+    }
+}
+
 /// Run frames until `n` files arrived at `gate` (the work starts from a frame, once the disks
 /// were surveyed). `false`: not within `T`.
 fn wait_arrived(h: &mut Headless, gate: &Gate, n: usize) -> bool {
@@ -144,7 +161,7 @@ fn app(dir: &Scratch, rel: &[&str]) -> (Headless, Vec<u64>, Vec<String>) {
 }
 
 /// [`app`], with the gate files in a `slow` folder wait at, closed.
-fn app_gated(dir: &Scratch, rel: &[&str]) -> (Headless, Vec<u64>, Vec<String>, Arc<Gate>) {
+fn app_gated(dir: &Scratch, rel: &[&str]) -> (Headless, Vec<u64>, Vec<String>, OpenGateOnDrop) {
     let mut session = lightcraft_engine::Session::new();
     let gate = Arc::new(Gate::default());
     session.trash = Arc::new(FolderBin { dir: dir.0.join("bin"), next: Mutex::new(0), gate: gate.clone() });
@@ -162,7 +179,7 @@ fn app_gated(dir: &Scratch, rel: &[&str]) -> (Headless, Vec<u64>, Vec<String>, A
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
     ask(&mut h, "ui.set", json!({"view": "photoGrid"}));
     run(&mut h, "library.select", json!({"ids": [ids[0]]}));
-    (h, ids, paths, gate)
+    (h, ids, paths, OpenGateOnDrop(gate))
 }
 
 fn ask(h: &mut Headless, method: &str, params: Value) -> Value {
@@ -443,11 +460,25 @@ fn cancel_on_the_erase_question_still_moves_the_rest_and_asks_no_more() {
 fn a_second_move_to_trash_waits_for_the_first() {
     let dir = Scratch::new("second");
     let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "b.jpg"]);
+    run(&mut h, "photo.delete", json!({"ids": ids}));
+    run(&mut h, "library.source", json!({"kind": "recentlyDeleted"}));
+    run(&mut h, "library.select", json!({"ids": [ids[0]]}));
     run(&mut h, "dialog.trashFiles", json!({}));
     confirm_and_go(&mut h);
     assert!(wait_arrived(&mut h, &gate, 1));
     h.app.session.selection.ids = vec![PhotoId(ids[1])];
     assert!(!crate::menus::ui_enabled(&h.app, "dialog.trashFiles"), "the menu items are off while a run is at work");
+    h.view.ctx.enable_accesskit();
+    let click = h.request("ui.clickWidget", json!({"id": format!("thumb:{}", ids[1]), "button": "right"}), T);
+    assert_eq!(click["ok"], true, "{click}");
+    assert!(
+        h.step_until(T, |h| {
+            h.view.accesskit.as_ref().is_some_and(|tree| {
+                tree.nodes.iter().any(|(_, node)| node.label() == Some("Move All Files in Recently Deleted to Trash…") && node.is_disabled())
+            })
+        }),
+        "the context menu exposes Move All as disabled"
+    );
     // (the one that is clicked anyway, from a menu of an older frame, says why it does nothing)
     let refused = h.app.run("dialog.trashFiles", json!({})).unwrap_err();
     assert!(refused.contains("already being moved"), "{refused}");
@@ -455,6 +486,7 @@ fn a_second_move_to_trash_waits_for_the_first() {
     assert_eq!(r["ok"], false, "{r}");
     assert!(r.to_string().contains("already being moved"), "{r}");
     // the Delete question does not offer it either: its answer would lose the Delete
+    assert_eq!(h.request("ui.key", json!({"key": "Escape"}), T)["ok"], true);
     h.app.ui.dialog = Some(Dialog::ConfirmDelete { count: 1 });
     h.step();
     assert!(has(&h, "button:dialogOk") && !has(&h, "button:dialogTrashFiles"), "no second answer while files move");
@@ -487,6 +519,13 @@ fn a_later_erase_question_waits_for_another_dialog() {
         "asked once the window is free: {:?}",
         h.app.ui.dialog
     );
+    // A deferred confirmation must not authorize a replacement at the same path.
+    std::fs::write(&paths[1], "a different original").unwrap();
+    wait_for_erase(&mut h);
+    click(&mut h, "button:dialogOk");
+    assert!(in_library(&h, ids[1]));
+    assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "a different original");
+    assert!(toast(&h).contains("not erased"), "{}", toast(&h));
 }
 
 #[test]
@@ -500,18 +539,42 @@ fn quitting_waits_for_the_file_in_hand() {
     // (as Quit Anyway does: the stop is set before the file in hand is let go)
     h.app.session.activity.cancel_all();
     let opener = {
-        let gate = gate.clone();
+        let gate = gate.0.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
             gate.open();
         })
     };
-    h.app.finish_background_file_work();
+    assert!(crate::panels::notices::may_close(&mut h.app));
     opener.join().unwrap();
     assert!(h.app.trash_run.is_none());
     assert!(!in_library(&h, ids[0]) && !exists(&paths[0]), "the file in hand went, and its photo left");
     assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 1, "it is in the Trash");
     assert!(ids[1..].iter().all(|id| in_library(&h, *id)) && paths[1..].iter().all(|p| exists(p)));
+}
+
+#[test]
+fn quitting_after_a_library_switch_puts_the_file_in_hand_back() {
+    let dir = Scratch::new("quit-after-switch");
+    let (mut h, _, paths, gate) = app_gated(&dir, &["slow/a.jpg"]);
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    assert!(wait_arrived(&mut h, &gate, 1));
+    h.app.session.open_library(dir.0.join("other/lib"), false).unwrap();
+    gate.open();
+    h.app.finish_background_file_work();
+    assert!(exists(&paths[0]), "the file was restored to the old library's folder");
+    assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 0);
+}
+
+#[test]
+fn trash_summary_counts_the_files_that_moved_after_erase_was_allowed() {
+    let dir = Scratch::new("after-erase-approval");
+    let (mut h, _, _) = app(&dir, &["a.jpg"]);
+    let (ctx, library) = (h.view.ctx.clone(), h.app.session.library_generation());
+    let result = json!({"trashed": 1, "erased": 0, "removed": 1});
+    crate::panels::trash_files::report(&mut h.app, &ctx, &result, &Default::default(), library, None);
+    assert!(toast(&h).contains("Files moved to the Trash: 1"), "{}", toast(&h));
 }
 
 #[test]

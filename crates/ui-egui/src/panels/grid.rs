@@ -1725,7 +1725,10 @@ fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     if app.session.source == lightcraft_engine::LibrarySource::RecentlyDeleted
         && crate::panels::trash_files::available()
-        && Row::new(crate::i18n::tr("Move All Files in Recently Deleted to Trash…")).named("button:contextEmptyTrashFiles").show(ui)
+        && Row::new(crate::i18n::tr("Move All Files in Recently Deleted to Trash…"))
+            .enabled(app.trash_run.is_none())
+            .named("button:contextEmptyTrashFiles")
+            .show(ui)
         && let Err(e) = app.run("dialog.trashFiles", json!({"recentlyDeleted": true}))
     {
         app.toast(ui.ctx(), e);

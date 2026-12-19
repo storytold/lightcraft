@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::activity::{Cancel, TaskGuard};
-use lightcraft_engine::trash_job::{Survey, TrashPlan, TrashWork};
+use lightcraft_engine::trash_job::{EraseMarks, Survey, TrashPlan, TrashWork};
 
 use crate::LightcraftApp;
 use crate::i18n::{tr, tr_format};
@@ -37,12 +37,12 @@ pub struct TrashRun {
     guard: TaskGuard,
     /// The library it was started in (`Session::library_generation`).
     library: u64,
-    /// How many photos with a file it is about, for the "Stopped" count.
+    /// Number of selected library photos, including demo photos.
     planned: usize,
     /// Some: a run the Erase question asked for after another run (these ids may be erased).
     erase: Option<Vec<u64>>,
     /// The photos asked about before anything moved: not asked about again afterwards.
-    asked: Vec<u64>,
+    asked: HashSet<u64>,
     /// Another library was opened: whatever the worker hands over is dropped or put back.
     stopping: bool,
 }
@@ -94,10 +94,14 @@ fn spawn(name: &str, job: impl FnOnce() + Send + 'static) -> std::io::Result<()>
 /// Start moving the files of photos `ids` to the Trash (`erase`: these may be erased where
 /// there is no Trash, as the Erase question asked after another run). Refused, with the
 /// command's words, when there is nothing to move or another run is at work.
-pub fn start(app: &mut LightcraftApp, ids: Vec<u64>, erase: Option<Vec<u64>>) -> Result<(), String> {
+pub fn start(app: &mut LightcraftApp, ids: Vec<u64>, originals: Option<Arc<EraseMarks>>) -> Result<(), String> {
+    if app.trash_run.is_some() {
+        return Err(tr("Files are already being moved to the Trash").to_string());
+    }
     let photos: Vec<PhotoId> = ids.iter().map(|i| PhotoId(*i)).collect();
     let plan = TrashPlan::new(&app.session, &photos, COMMAND).map_err(|e| e.to_string())?;
     let planned = plan.len();
+    let erase = originals.as_ref().map(|_| ids);
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = app.session.activity.start("trash", "Moving files to the Trash", Cancel::Flag(cancel.clone()));
     guard.detail(tr("Checking disks"));
@@ -105,7 +109,10 @@ pub fn start(app: &mut LightcraftApp, ids: Vec<u64>, erase: Option<Vec<u64>>) ->
     let (handle, stop) = (guard.handle(), cancel.clone());
     let job = move || {
         let msg = match lightcraft_engine::guard::catch(WHAT, || {
-            let survey = plan.survey(&stop, Some(&handle));
+            let mut survey = plan.survey(&stop, Some(&handle));
+            if let Some(marks) = originals {
+                survey.use_originals(Arc::unwrap_or_clone(marks));
+            }
             (plan, survey)
         }) {
             Ok((plan, survey)) => Msg::Surveyed(plan, survey),
@@ -118,7 +125,7 @@ pub fn start(app: &mut LightcraftApp, ids: Vec<u64>, erase: Option<Vec<u64>>) ->
         return Err(tr("Could not start moving files to the Trash").to_string());
     }
     let library = app.session.library_generation();
-    app.trash_run = Some(TrashRun { stage: Stage::Surveying, rx, cancel, guard, library, planned, erase, asked: Vec::new(), stopping: false });
+    app.trash_run = Some(TrashRun { stage: Stage::Surveying, rx, cancel, guard, library, planned, erase, asked: HashSet::new(), stopping: false });
     Ok(())
 }
 
@@ -171,12 +178,12 @@ pub fn ask_erase_later(app: &mut LightcraftApp) {
     if app.ui.dialog.is_some() || app.trash_run.is_some() {
         return;
     }
-    let Some((mut ids, library)) = app.trash_erase_later.take() else { return };
+    let Some((mut ids, library, marks)) = app.trash_erase_later.take() else { return };
     // (a run since may have taken some of them out)
     ids.retain(|id| app.session.catalog.photo(PhotoId(*id)).is_some());
     if library == app.session.library_generation() && !ids.is_empty() {
         let since = app.tick_now();
-        app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Erase { ids, since, library }));
+        app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Erase { ids, since, library, originals: Arc::new(marks) }));
     }
 }
 
@@ -228,7 +235,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     let Stage::Asking { ids, shown, answer, .. } = &mut run.stage else { return };
     if !*shown {
         if free {
-            app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Erase { ids: ids.clone(), since: now, library }));
+            app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Erase { ids: ids.clone(), since: now, library, originals: Arc::default() }));
             *shown = true;
         }
         return;
@@ -272,21 +279,23 @@ fn received(app: &mut LightcraftApp, ctx: &egui::Context, msg: Msg) {
                 start_work(app, ctx, plan, survey, &[]);
                 return;
             }
-            run.asked = ids.clone();
+            run.asked.extend(ids.iter().copied());
             run.guard.detail(tr("Waiting for an answer"));
             run.stage = Stage::Asking { plan: Box::new(plan), survey, ids, shown: false, answer: None };
         }
-        Msg::Worked(work) => {
+        Msg::Worked(mut work) => {
             let Some(run) = app.trash_run.take() else { return };
             if run.stopping {
-                let note = work.put_back();
-                let text = tr("Another library was opened while files were moving to the Trash: they were put back");
-                app.toast_for(ctx, note.map_or_else(|| text.to_string(), |n| format!("{text} ({n})")), 12.0);
+                let text = match work.put_back() {
+                    Some(note) => tr_format!("Another library was opened while files were moving to the Trash: {note}", note = note),
+                    None => tr("Another library was opened while files were moving to the Trash: they were put back").to_string(),
+                };
+                app.toast_for(ctx, text, 12.0);
                 return;
             }
-            let erasing = run.erase.is_some();
+            let pending = run.erase.is_none().then(|| work.take_pending());
             match app.session.execute_fn(COMMAND, |s| work.finish(s, COMMAND)) {
-                Ok(r) => crate::panels::trash_files::report(app, ctx, &r, &run.asked, run.library, erasing),
+                Ok(r) => crate::panels::trash_files::report(app, ctx, &r, &run.asked, run.library, pending),
                 Err(e) => app.toast_for(ctx, e.to_string(), 12.0),
             }
         }
@@ -297,27 +306,28 @@ fn received(app: &mut LightcraftApp, ctx: &egui::Context, msg: Msg) {
     }
 }
 
-/// Quitting: stop the run after the file in hand and take out of the library the photos whose
-/// files moved, waiting at most `timeout` for the worker.
-pub fn settle_for_quit(app: &mut LightcraftApp, timeout: Duration) {
+/// Stop after the file in hand and settle the worker's result before the library is saved.
+pub fn settle_for_quit(app: &mut LightcraftApp) {
     let Some(run) = app.trash_run.take() else { return };
     run.cancel.store(true, Ordering::Relaxed);
-    // (surveying or asking: nothing has moved, and the plan goes with the run or its worker)
+    if matches!(run.stage, Stage::Asking { shown: true, .. }) && erase_question_up(app) {
+        app.ui.dialog = None;
+    }
+    // A survey cannot move files. Once work starts, the result must be applied or rolled back.
     if !matches!(run.stage, Stage::Working) {
         return;
     }
-    match run.rx.recv_timeout(timeout) {
+    match run.rx.recv() {
         Ok(Msg::Worked(work)) => {
             if run.stopping || run.library != app.session.library_generation() {
-                work.put_back();
+                if let Some(note) = work.put_back() {
+                    log::error!("quit: {note}");
+                }
             } else if let Err(e) = app.session.execute_fn(COMMAND, |s| work.finish(s, COMMAND)) {
-                log::error!("quit: the photos whose files moved to the Trash could not be taken out of the library: {e}");
+                log::error!("quit: finishing Move Files to Trash: {e}");
             }
         }
         Ok(Msg::Crashed(why)) => log::error!("quit: {why}"),
-        Ok(Msg::Surveyed(..)) => {}
-        Err(_) => log::error!(
-            "quit: the Trash job did not stop within {timeout:?}; files moved so far stay in the Trash or are erased, and their photos show as missing"
-        ),
+        Ok(Msg::Surveyed(..)) | Err(_) => log::error!("quit: the Trash worker stopped without reporting its result"),
     }
 }
