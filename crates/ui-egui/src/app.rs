@@ -314,11 +314,16 @@ impl LightcraftApp {
     /// Auto white balance the commit kept for a photo that did not load is toasted as it is after a slider release.
     /// (`run_command`, not `run`: the command this is part of notes the panels and the selection once, at its end)
     pub(crate) fn end_drag(&mut self) {
+        let _ = self.try_end_drag();
+    }
+
+    /// A command that ends a drag must report a failed write to its caller.
+    pub(crate) fn try_end_drag(&mut self) -> Result<(), String> {
         // (with none open the command would do nothing but add an entry to the command journal)
         if self.session.interaction.is_none() {
-            return;
+            return Ok(());
         }
-        let _ = self.run_command("develop.endInteraction", serde_json::json!({}));
+        self.run_command("develop.endInteraction", serde_json::json!({})).map(|_| ()).map_err(|e| e.message)
     }
 
     /// Run a UI or engine command by id. The single entry point for every frontend path.
