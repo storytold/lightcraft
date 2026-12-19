@@ -334,6 +334,39 @@ fn accepts_a_much_better_fit_despite_local_camera_processing() {
     assert!(fit_pairs(&sensor, &reference).is_some());
 }
 
+/// A mostly neutral scene still measures a second colour direction in a small patch. Pulling
+/// the matrix toward identity using the energy of the entire scene leaves that patch nearly grey.
+#[test]
+fn a_small_colour_patch_keeps_its_camera_chromaticity() {
+    let camera = Mat3([[3.0, -2.0, 0.0], [-0.658, 1.772, -0.114], [-0.45, -0.85, 2.30]]);
+    let mut sensor = Rgb32f::new(96, 64);
+    let mut reference = sensor.clone();
+    let patch = |i: usize| (24..32).contains(&(i / 96)) && (48..52).contains(&(i % 96));
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        let level = 0.13 + ((i * 37) % 77) as f32 / 230.0;
+        let red = if patch(i) { -0.12 } else { (i as i32 % 7 - 3) as f32 * 0.0004 };
+        let blue = if i % 5 == 1 { 0.23 } else { (i as i32 % 13 - 6) as f32 * 0.008 };
+        *src = [level * (1.0 + red), level, level * (1.0 + blue)];
+        let rgb = camera.apply_f32(*src);
+        let y = luminance_2020(rgb);
+        *dst = rgb.map(|v| v * (1.0 - (-2.0 * y).exp()) / y);
+    }
+    let look = fit_pairs(&sensor, &reference).expect("a full look");
+    let table = look.hue_sat.as_ref().and_then(HueSat::new);
+    let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+    let (mut error, mut target_chroma) = (0.0, 0.0);
+    for i in (0..sensor.data.len()).step_by(3).filter(|&i| patch(i)) {
+        let rgb = look.matrix.apply_f32(sensor.data[i]);
+        let p = displayed(table.as_ref().map_or(rgb, |t| t.apply(rgb)).map(f64::from), &tone);
+        let target = reference.data[i].map(f64::from);
+        for c in 0..3 {
+            error += (p[c] / luma(p) - target[c] / luma(target)).powi(2);
+            target_chroma += (target[c] / luma(target) - 1.0).powi(2);
+        }
+    }
+    assert!(error < 0.1 * target_chroma, "held-out patch error {error}, chroma {target_chroma}");
+}
+
 /// A camera that rotates saturated yellow-greens toward green (like Sony's "Standard" on a lime
 /// shirt) can't be followed by a matrix alone: the fitted hue/saturation table must close most
 /// of the gap, keep neutrals neutral and keep luminance.
@@ -786,6 +819,83 @@ fn an_accepted_jpeg_fit_comes_before_the_spectral_matrices() {
         assert_eq!(raw.color, lightcraft_raw::ColorData::default(), "{model}: spectral matrices left out");
         assert!(t.matrix_is_fallback, "{model}");
         assert_eq!(xy, lightcraft_raw::color::as_shot_white_xy(&raw));
+    }
+}
+
+/// A fitted chroma gain above 1 is a saturation boost the camera JPEG showed: the starting look
+/// keeps it above unity on the accepted, monochrome and dark paths, gains at or below 1 are
+/// unchanged, and no gain is raised past the fitted one.
+#[test]
+fn fitted_look_keeps_chroma_gains_above_unity() {
+    let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let original = *fitted.tone.chroma();
+    assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
+    assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
+    for case in 0..3 {
+        let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+        let look = match case {
+            0 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (Some(fitted.clone()), false),
+                    |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
+                    |_, _| panic!("no dark tone fit after an accepted fit"),
+                )
+                .2
+            }
+            1 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, true),
+                    |_, _| Some(fitted.clone()),
+                    |_, _| panic!("no dark tone fit after a monochrome fit"),
+                )
+                .2
+            }
+            _ => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, false),
+                    |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+                    |_, _| Some(fitted.clone()),
+                )
+                .2
+            }
+        };
+        let look = look.expect("the fitted look is kept");
+        for (got, want) in look.tone.chroma().iter().zip(&original) {
+            if *want > 1.0 {
+                assert!(*got > 1.0 && *got <= *want, "case {case}: fitted gain {want} became {got}");
+            } else {
+                assert_eq!(got, want, "case {case}: gain at or below unity changed");
+            }
+        }
+    }
+}
+
+/// The DNG branch of `starting_colour_for` keeps the fitted chroma as fitted: gains above 1 stay above
+/// unity, gains at or below 1 are unchanged, and nothing is raised past the fitted value.
+#[test]
+fn dng_tone_fit_keeps_fitted_chroma() {
+    let own = Mat3([[0.6, -0.1, -0.05], [-0.4, 1.3, 0.1], [-0.1, 0.2, 0.7]]);
+    let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(own), None], ..Default::default() };
+    let mut raw = raw_of(RawFormat::Dng, "Make", "Model", color);
+    let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let original = *fitted.tone.chroma();
+    assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
+    assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
+    let fitted_for_dng = fitted.clone();
+    let (_, t, look) = super::colour::starting_colour_for_with(&mut raw, &[], None, None, false, move |_, _, _, _| Some(fitted_for_dng));
+    assert!(!t.matrix_is_fallback, "a DNG with its own matrices is not a fallback");
+    let look = look.expect("the DNG branch returns the fitted look");
+    assert_eq!(look.matrix, fitted.matrix);
+    for (got, want) in look.tone.chroma().iter().zip(&original) {
+        assert!(*got <= *want, "never raised past the fitted gain: {got} > {want}");
+        if *want > 1.0 {
+            assert!(*got > 1.0, "fitted gain {want} kept above unity: {got}");
+        } else {
+            assert_eq!(got, want, "gain at or below unity changed: {got} != {want}");
+        }
     }
 }
 
@@ -1306,8 +1416,11 @@ fn assert_external_dng_vignette_contract(raw: &RawImage, sensor: &Rgb32f, lens: 
     // The JPEG shows the shading correction. Opening the RAW can use it, while exporting a DNG
     // keeps only the corrections represented by its opcodes.
     let mut vignetted = *lens;
-    vignetted.vignette =
-        Some(lightcraft_develop::EmbeddedVignette { k: [0.5, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.45, 0.55), radius: 0.6 });
+    vignetted.vignette = Some(lightcraft_develop::EmbeddedVignette {
+        k: [0.5, 0.0, 0.0, 0.0, 0.0].into(),
+        center: lightcraft_geom::Point::new(0.45, 0.55),
+        radius: 0.6,
+    });
     let mut corrected = sensor.clone();
     correct_vignetting(&mut corrected, Some(&vignetted), raw.orientation);
     let mut jpeg = profile_geometry_target(&corrected, lens, Cr3Framing { scale: 0.95, offset: [0.006, -0.004] });
@@ -1571,8 +1684,11 @@ fn cr3_pooled_warp_must_match_the_unshaded_framing() {
     let sensor = profile_geometry_scene(192, 128);
     let mask = Rgb32f::new(sensor.width, sensor.height);
     let mut lens = synthetic_profile_lens();
-    lens.vignette =
-        Some(lightcraft_develop::EmbeddedVignette { k: [3.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 });
+    lens.vignette = Some(lightcraft_develop::EmbeddedVignette {
+        k: [3.0, 0.0, 0.0, 0.0, 0.0].into(),
+        center: lightcraft_geom::Point::new(0.5, 0.5),
+        radius: 0.6,
+    });
     let mut shaded = sensor.clone();
     correct_vignetting(&mut shaded, Some(&lens), lightcraft_geom::Orientation::Normal);
     // The JPEG corrects only 53% of the profile distortion. The full proposal beats the
@@ -1686,8 +1802,11 @@ fn check_cr3_profile_geometry_orientation(vignetted: bool) {
     // A file-owned vignette is applied in full; a database vignette is measured separately below.
     lens.source = lightcraft_develop::LensSource::File;
     if vignetted {
-        lens.vignette =
-            Some(lightcraft_develop::EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.45, 0.55), radius: 0.6 });
+        lens.vignette = Some(lightcraft_develop::EmbeddedVignette {
+            k: [1.0, 0.0, 0.0, 0.0, 0.0].into(),
+            center: lightcraft_geom::Point::new(0.45, 0.55),
+            radius: 0.6,
+        });
     }
     super::look_fit::correct_vignetting(&mut sensor, Some(&lens), lightcraft_geom::Orientation::Normal);
     sensor.map_in_place(|p| {
@@ -1724,7 +1843,8 @@ fn check_cr3_profile_geometry_orientation(vignetted: bool) {
             let mut database = oriented_lens;
             database.source = lightcraft_develop::LensSource::Database;
             let vignette = database.vignette.as_mut().unwrap();
-            vignette.k[0] *= 2.0;
+            let lightcraft_develop::VignettePolynomial::Gain(k) = &mut vignette.k else { panic!("synthetic DNG gain") };
+            k[0] *= 2.0;
             let vignette = *vignette;
             let warp_only = lightcraft_develop::EmbeddedLens { vignette: None, ..database };
             let (unshaded, jpeg, mask, frame) =
@@ -2059,8 +2179,11 @@ fn cr3_rejected_profile_preserves_accepted_framing_fallback() {
     let plain_samples = profile_samples(&raw, &file, None, None).unwrap();
     assert!(!plain_samples.colour.is_empty() && !plain_samples.tone.is_empty());
     let mut correction = lens;
-    correction.vignette =
-        Some(lightcraft_develop::EmbeddedVignette { k: [0.15, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 });
+    correction.vignette = Some(lightcraft_develop::EmbeddedVignette {
+        k: [0.15, 0.0, 0.0, 0.0, 0.0].into(),
+        center: lightcraft_geom::Point::new(0.5, 0.5),
+        radius: 0.6,
+    });
     correction.source = lightcraft_develop::LensSource::Database;
     let no_warp = lightcraft_develop::EmbeddedLens { warp: None, ..correction };
     let measured = super::look_fit::look_proxies(&raw, &file, &transform, None, Some(&no_warp)).unwrap();
@@ -2861,6 +2984,133 @@ fn clipped_fit_falls_back_to_all_pixels() {
     assert!(without_clipped(&sensor, &[true; 3]).is_none(), "a mask of another size is ignored");
 }
 
+/// A frame whose upper quarter is a pale, unclipped sky: white in the camera's JPEG, with the sensor's channels
+/// near their ceiling and a tint the colour matrix leaves in, under colourful foliage.
+fn pale_sky_scene() -> (Rgb32f, Rgb32f, Vec<bool>) {
+    let known = Mat3([[1.8, -0.4, -0.1], [-0.2, 1.5, -0.1], [-0.05, -0.3, 1.7]]);
+    let (w, h) = (96usize, 64usize);
+    let mut sensor = Rgb32f::new(w, h);
+    let mut reference = sensor.clone();
+    let mut seed = 0x2545_f491_u32;
+    let mut next = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f32::from((seed >> 16) as u16) / 65536.0
+    };
+    let camera = |p: [f32; 3]| {
+        let y = luminance_2020(p);
+        let o = 1.0 - (-2.5 * y).exp();
+        p.map(|v| (v * o / y).clamp(0.0, 0.97))
+    };
+    let white = known.inverse().unwrap().apply_f32([1.5; 3]);
+    for (i, (src, dst)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i < w * h / 4 {
+            let level = 0.9 + 0.2 * next();
+            *src = [white[0] * level * 1.08, white[1] * level * 0.92, white[2] * level * 1.12];
+            *dst = camera([1.5 * level; 3]);
+        } else {
+            let ev = 0.02 + next() * 0.4;
+            *src = [ev * (0.6 + next() * 0.8), ev, ev * (0.5 + next() * 0.8)];
+            *dst = camera(known.apply_f32(*src));
+        }
+    }
+    (sensor, reference, vec![false; w * h])
+}
+
+/// A file's baseline exposure doesn't change what its fitted look makes of a pale sky. The fit's pairs come from a
+/// fixed sensor range, so a baseline gain on the proxy pushed the brightest unclipped pixels out of it: the chroma
+/// curve never saw the sky go white in the camera's JPEG and left it tinted (an X-T50 frame, +0.72 EV, rendered
+/// its sky 8 b* too blue). The look is fitted and rendered at unit gain; a photo with no look keeps the baseline.
+#[test]
+fn a_fitted_looks_sky_does_not_depend_on_the_files_baseline_exposure() {
+    let (sensor, reference, clipped) = pale_sky_scene();
+    let sky = |baseline: f64| {
+        let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
+        let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+        let (_, t, look) = starting_colour_with(
+            &mut raw,
+            |_, t| {
+                // what `proxies` hands the fit: the sensor with the baseline exposure on it
+                let gain = 2f32.powf(t.baseline_exposure as f32);
+                let mut scaled = sensor.clone();
+                scaled.map_in_place(|p| p.map(|v| v * gain));
+                (fit_look(&scaled, &reference, &clipped, None), false)
+            },
+            |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+            |_, _| panic!("an accepted fit takes no dark tone fit"),
+        );
+        let look = look.expect("the fit accepts the look");
+        // as `load` renders a pixel: the look's matrix, the file's gain, then the tone with its chroma curve
+        let gain = 2f64.powf(t.baseline_exposure);
+        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+        let sky = &sensor.data[..sensor.data.len() / 4];
+        let chroma = sky
+            .iter()
+            .map(|x| {
+                let p = displayed(look.matrix.apply(x.map(|v| f64::from(v) * gain)), &tone);
+                let y = luma(p);
+                p.iter().map(|v| (v / y - 1.0).powi(2)).sum::<f64>().sqrt()
+            })
+            .sum::<f64>()
+            / sky.len() as f64;
+        (chroma, t.baseline_exposure)
+    };
+    let (plain, _) = sky(0.0);
+    let (with_baseline, gain_used) = sky(0.72);
+    assert_eq!(gain_used, 0.0, "a fitted look is rendered at unit gain");
+    assert!((with_baseline - plain).abs() < 0.01, "sky chroma {with_baseline} with the baseline, {plain} without");
+
+    // no fitted look: the baseline stays
+    let color = lightcraft_raw::ColorData { baseline_exposure: 0.72, ..Default::default() };
+    let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+    let (_, t, look) = starting_colour_with(&mut raw, |_, _| (None, false), |_, _| None, |_, _| None);
+    assert!(look.is_none());
+    assert_eq!(t.baseline_exposure, 0.72);
+}
+
+/// An imported camera profile without a tone curve keeps the tone of the look fitted to the camera's JPEG
+/// (`files::load`), and its render keeps the file's baseline exposure on the sensor. That tone is fitted with the
+/// baseline on too ([`starting_colour_at_file_gain`]): fitted at unit gain, it met input 0.72 EV brighter than it
+/// was fitted on (an X-T50 frame with a chart-made profile) and the render came out about that much too bright.
+#[test]
+fn a_kept_tone_is_fitted_with_the_baseline_its_profiles_render_keeps() {
+    let (sensor, reference, clipped) = pale_sky_scene();
+    let baseline = 0.72;
+    let error = |keep_baseline: bool| {
+        let color = lightcraft_raw::ColorData { baseline_exposure: baseline, ..Default::default() };
+        let mut raw = raw_of(RawFormat::Raf, "FUJIFILM", "X-T50", color);
+        let (_, _, look) = starting_colour_at(
+            keep_baseline,
+            &mut raw,
+            |_, t| {
+                // what `proxies` hands the fit: the sensor with the transform's baseline exposure on it
+                let gain = 2f32.powf(t.baseline_exposure as f32);
+                let mut scaled = sensor.clone();
+                scaled.map_in_place(|p| p.map(|v| v * gain));
+                (fit_look(&scaled, &reference, &clipped, None), false)
+            },
+            |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+            |_, _| panic!("an accepted fit takes no dark tone fit"),
+        );
+        let look = look.expect("the fit accepts the look");
+        let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+        // the profile's render of the foliage: the file's gain on the sensor, a matrix (here the one the look was
+        // fitted with), then the kept tone; against the camera's JPEG
+        let gain = 2f64.powf(baseline);
+        let foliage = sensor.data.len() / 4..sensor.data.len();
+        let off: f64 = foliage
+            .clone()
+            .map(|i| {
+                let p = displayed(look.matrix.apply(sensor.data[i].map(|v| f64::from(v) * gain)), &tone);
+                (luma(p) / luma(reference.data[i].map(f64::from))).log2().abs()
+            })
+            .sum();
+        off / foliage.len() as f64
+    };
+    let (kept, unit) = (error(true), error(false));
+    assert!(kept < 0.05, "a tone fitted with the baseline renders {kept:.3} stops from the camera's JPEG");
+    assert!(unit > 10.0 * kept, "fitted without it: {unit:.3} stops, against {kept:.3}");
+}
+
 /// Quantile matching is tried first; the conditional-median fit is the fallback and is used
 /// only where the quantile look misses the acceptance gates, so no photo loses its look.
 #[test]
@@ -3365,7 +3615,7 @@ fn monochrome_look_reads_the_files_black_and_white_jpeg() {
 fn the_look_is_fitted_on_the_vignetting_corrected_sensor() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     let (w, h) = (192usize, 128usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3390,7 +3640,7 @@ fn the_look_is_fitted_on_the_vignetting_corrected_sensor() {
 fn the_colour_look_is_fitted_on_the_vignetting_corrected_sensor() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     let (w, h) = (192usize, 128usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3416,7 +3666,7 @@ fn the_colour_look_is_fitted_on_the_vignetting_corrected_sensor() {
 fn a_lens_database_vignetting_reaches_the_fit_as_far_as_the_camera_jpeg_shows_it() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, LensSource};
     let (w, h) = (192usize, 128usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3458,6 +3708,12 @@ fn a_lens_database_vignetting_reaches_the_fit_as_far_as_the_camera_jpeg_shows_it
     let (raw, bytes) = grey_raw_with_jpeg((w, h), vignetted, scene, tint);
     let (with_profile, without) = (colour_at_quarter(&raw, &bytes, Some(&database)), colour_at_quarter(&raw, &bytes, None));
     assert!(without > with_profile + 0.03, "without the profile the colour fit's curve brightens: {without} vs {with_profile}");
+
+    // a profile chosen by hand (issue #1049) describes the lens as a looked-up one does: the same share reaches the fit
+    let chosen = EmbeddedLens { source: LensSource::Chosen, ..database };
+    let (raw, bytes) = grey_raw_with_jpeg((w, h), vignetted, vignetted, [1.0; 3]);
+    let (by_hand, looked_up) = (at_quarter(&raw, &bytes, Some(&chosen)), at_quarter(&raw, &bytes, Some(&database)));
+    assert!((by_hand - looked_up).abs() < 0.01, "an uncorrected JPEG, chosen as looked up: {by_hand} vs {looked_up}");
 }
 
 /// A lens-warped sensor proxy gets the vignetting gain of the position it samples, as the render applies it: the
@@ -3467,7 +3723,7 @@ fn the_vignetting_correction_is_applied_before_the_lens_warp() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     // twice the 384 px proxy edge: the demosaiced proxy of this linear raw is then the size a warp needs (bins of 2)
     let (w, h) = (768usize, 512usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3651,7 +3907,7 @@ fn dng_tone_fit_trains_on_dark_pixels() {
 fn dng_sensor_proxy_gets_the_embedded_vignetting_correction() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     let lens = EmbeddedLens {
-        vignette: Some(EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 }),
         ..Default::default()
     };
     let mut proxy = Rgb32f::new(96, 64);
@@ -3719,7 +3975,7 @@ fn dng_tone_gates_follow_the_files_own_tags() {
 fn dng_tone_fit_takes_a_lens_database_vignetting_as_far_as_the_camera_jpeg_shows_it() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, LensSource};
     let (w, h) = (384usize, 256usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3745,6 +4001,11 @@ fn dng_tone_fit_takes_a_lens_database_vignetting_as_far_as_the_camera_jpeg_shows
     assert!((with_profile - without).abs() < 0.01, "an uncorrected JPEG, as without the profile: {with_profile} vs {without}");
     let (with_profile, without) = (at_quarter(&scene, Some(&database)), at_quarter(&scene, None));
     assert!(without > with_profile + 0.03, "a corrected JPEG: without the profile the curve brightens: {without} vs {with_profile}");
+
+    // a profile chosen by hand (issue #1049) describes the lens as a looked-up one does: the same share reaches the fit
+    let chosen = EmbeddedLens { source: LensSource::Chosen, ..database };
+    let (by_hand, looked_up) = (at_quarter(&vignetted, Some(&chosen)), at_quarter(&vignetted, Some(&database)));
+    assert!((by_hand - looked_up).abs() < 0.01, "an uncorrected JPEG, chosen as looked up: {by_hand} vs {looked_up}");
 
     // the file's own vignetting data is what its camera applied: it reaches the fit whole, whatever the JPEG shows
     let file = EmbeddedLens { source: LensSource::File, ..database };
@@ -4129,6 +4390,52 @@ fn a_fitted_matrix_led_by_another_channel_is_refused() {
     assert!(plausible_matrix(&Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])));
 }
 
+/// #5230: a Sony ILCE-7RM3 frame that was almost all olive and yellow bokeh fitted a matrix that passed every
+/// holdout gate but tinted grey by 1.45 (cream whites, grey blues). Training pairs spanning only those hues,
+/// made by that matrix, are fitted with grey pulled back to neutral; the same kind of fit from a diverse
+/// scene (a Nikon Z 7II's) is kept as the least-squares solution.
+#[test]
+fn a_fit_from_one_hue_keeps_grey_neutral_and_a_diverse_fit_is_unchanged() {
+    use super::pairs::{MAX_NEUTRAL_TINT, fit_matrix, neutral_tint};
+    let pairs_of = |m: &Mat3, inputs: &[[f64; 3]]| -> Vec<([f64; 3], [f64; 3])> { inputs.iter().map(|x| (*x, m.apply(*x))).collect() };
+    let a7r3 = Mat3([[2.1826, -1.3582, 0.2936], [-0.5026, 1.6480, -0.1712], [0.5071, -1.3923, 1.6567]]);
+    assert!(neutral_tint(&a7r3) > 1.4, "the reported fit tints grey");
+    // olive and yellow hues only, at three brightness levels
+    let mut olive = Vec::new();
+    for level in [0.15, 0.4, 0.8] {
+        for r in 0..5 {
+            for g in 0..5 {
+                for b in 0..5 {
+                    let (r, g, b) = (0.8 + 0.1 * f64::from(r), 0.9 + 0.05 * f64::from(g), 0.2 + 0.075 * f64::from(b));
+                    olive.push([level * r, level * g, level * b]);
+                }
+            }
+        }
+    }
+    let fitted = fit_matrix(&pairs_of(&a7r3, &olive), true).expect("an anchored fit is kept");
+    assert!(neutral_tint(&fitted) <= MAX_NEUTRAL_TINT, "grey is back near neutral: {:?}", fitted.0);
+    assert!(neutral_tint(&fitted) < neutral_tint(&a7r3));
+
+    let z7_ii = Mat3([[1.791, -0.633, -0.149], [-0.305, 1.390, -0.089], [-0.020, -1.653, 2.675]]);
+    assert!(neutral_tint(&z7_ii) <= MAX_NEUTRAL_TINT);
+    let levels = [0.1, 0.35, 0.7, 1.0];
+    let mut diverse = Vec::new();
+    for r in levels {
+        for g in levels {
+            for b in levels {
+                diverse.push([r, g, b]);
+                diverse.push([0.5 * r + 0.05, 0.5 * g + 0.05, 0.5 * b + 0.05]);
+            }
+        }
+    }
+    let kept = fit_matrix(&pairs_of(&z7_ii, &diverse), true).expect("a neutral fit is kept");
+    for (row, want) in kept.0.iter().zip(&z7_ii.0) {
+        for (got, want) in row.iter().zip(want) {
+            assert!((got - want).abs() < 0.03, "{:?} vs {:?}", kept.0, z7_ii.0);
+        }
+    }
+}
+
 /// Build camera JPEGs that apply none, some, or all of an off-centre database vignette before distortion and
 /// framing. Both the file look and the pooled colour and tone samples must follow the JPEG in the default crop.
 #[test]
@@ -4144,7 +4451,7 @@ fn external_profile_vignetting_precedes_geometry_in_every_orientation() {
     assert_eq!((sensor.width, sensor.height), (384, 256));
     let mut lens = synthetic_profile_lens();
     let vignette =
-        lightcraft_develop::EmbeddedVignette { k: [1.15, 0.3, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.34, 0.62), radius: 0.6 };
+        lightcraft_develop::EmbeddedVignette { k: [1.15, 0.3, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.34, 0.62), radius: 0.6 };
     lens.vignette = Some(vignette);
     sensor.map_in_place(|p| {
         transform.matrix.apply_f32(std::array::from_fn(|i| p[i] * transform.wb[i] * 2f32.powf(transform.baseline_exposure as f32)))
@@ -4225,7 +4532,7 @@ fn external_profile_vignetting_precedes_geometry_in_every_orientation() {
 #[test]
 fn camera_vignetting_amount_measures_the_share_the_jpeg_shows() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let gain = |i: usize| {
         lightcraft_pipeline::optics::embedded_vignette_gain(
@@ -4278,7 +4585,7 @@ fn camera_vignetting_amount_measures_the_share_the_jpeg_shows() {
 #[test]
 fn camera_vignetting_amount_is_not_misled_by_hues_gathered_in_the_corners() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let mut seed = 54321u32;
     let mut random = || {
@@ -4307,7 +4614,7 @@ fn camera_vignetting_amount_is_not_misled_by_hues_gathered_in_the_corners() {
 #[test]
 fn the_vignetting_gain_of_a_framed_proxy_is_taken_where_its_pixels_come_from() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let framing = Cr3Framing { scale: 0.92, offset: [0.02, -0.015] };
     let frame = ProxyFrame { orientation: lightcraft_geom::Orientation::Normal, framing: Some(framing), lens: None };
@@ -4332,7 +4639,7 @@ fn the_vignetting_gain_of_a_framed_proxy_is_taken_where_its_pixels_come_from() {
 #[test]
 fn camera_vignetting_amount_falls_back_and_leaves_out_what_it_cannot_measure() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let gains: Vec<f32> = (0..w * h)
         .map(|i| {
@@ -4406,7 +4713,7 @@ fn camera_vignetting_amount_falls_back_and_leaves_out_what_it_cannot_measure() {
 fn the_vignetting_gain_of_a_turned_proxy_is_taken_in_the_upright_frame() {
     use lightcraft_develop::EmbeddedVignette;
     use lightcraft_geom::{Orientation, Point};
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: Point::new(0.3, 0.6), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.3, 0.6), radius: 0.6 };
     let (w, h) = (96usize, 64usize);
     let (wf, hf) = (w as f64, h as f64);
     let normal = vignetting_gains(&Rgb32f::new(w, h), &vignette, ProxyFrame::new(Orientation::Normal));
@@ -4432,7 +4739,7 @@ fn the_vignetting_gain_of_a_turned_proxy_is_taken_in_the_upright_frame() {
 fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
     use lightcraft_develop::EmbeddedVignette;
     use lightcraft_geom::{Orientation, Point};
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96usize, 64usize);
     let framing = Cr3Framing { scale: 0.8, offset: [0.08, -0.06] };
     // a scene of unrelated brightnesses, one per sensor pixel
