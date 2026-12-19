@@ -3,7 +3,8 @@
 //! **Write** ([`Session::save_sidecar`], `photo.saveMetadataToFile`, or automatically after every
 //! change when [`XmpPrefs::auto_write`] is on): rating, colour label, title, caption, copyright,
 //! creator, keywords, capture time and GPS in the standard namespaces, plus our complete develop
-//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`) and location (`lc:location`).
+//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`) and location (`lc:location`), and, as the
+//! metadata policy allows, the film notes (`lc:filmStock`, `lc:filmCamera` and `lc:filmLens`).
 //! A sidecar is written only beside an original that is an existing file at an absolute path;
 //! otherwise the save fails.
 //!
@@ -169,6 +170,17 @@ pub struct SidecarData {
     pub usage_terms: Option<String>,
     pub copyright_url: Option<String>,
     pub creator: Option<String>,
+    /// `lc:filmStock`, `lc:filmCamera` and `lc:filmLens`: what was shot on a film photo.
+    pub film_stock: Option<String>,
+    pub film_camera: Option<String>,
+    pub film_lens: Option<String>,
+    /// `lc:scanCamera`, `lc:scanLens`: the device that made the file, when an export wrote the film camera and lens
+    /// in its place as Exif `Model` and `LensModel`. [`merge_into`] puts them back as the photo's camera and lens.
+    pub scan_camera: Option<String>,
+    pub scan_lens: Option<String>,
+    /// `lc:scanMake`, `lc:scanLensMake`: the makers of those, as the catalog keeps them apart from the names.
+    pub scan_make: Option<String>,
+    pub scan_lens_make: Option<String>,
     pub location: Option<String>,
     pub city: Option<String>,
     pub state: Option<String>,
@@ -228,6 +240,13 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         usage_terms: m.usage_terms.clone(),
         copyright_url: m.copyright_url.clone(),
         creator: m.artist.clone(),
+        film_stock: lc("filmStock"),
+        film_camera: lc("filmCamera"),
+        film_lens: lc("filmLens"),
+        scan_camera: lc("scanCamera"),
+        scan_lens: lc("scanLens"),
+        scan_make: lc("scanMake"),
+        scan_lens_make: lc("scanLensMake"),
         location: lc("location").or_else(|| m.sublocation.clone()),
         city: m.city.clone(),
         state: m.state.clone(),
@@ -387,6 +406,9 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
         (&sc.usage_terms, &mut m.usage_terms),
         (&sc.copyright_url, &mut m.copyright_url),
         (&sc.creator, &mut m.creator),
+        (&sc.film_stock, &mut m.film_stock),
+        (&sc.film_camera, &mut m.film_camera),
+        (&sc.film_lens, &mut m.film_lens),
         (&sc.location, &mut m.location),
         (&sc.city, &mut m.city),
         (&sc.state, &mut m.state),
@@ -397,6 +419,16 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
         if let Some(v) = src {
             *dst = v.clone();
         }
+    }
+    // the file names the film camera as its camera: the device it replaced is the photo's camera and lens, each from
+    // its own record (an empty one says the device had none, a lens maker can stand without a lens name)
+    if sc.scan_camera.is_some() || sc.scan_make.is_some() {
+        m.camera = sc.scan_camera.clone().unwrap_or_default();
+        m.make = sc.scan_make.clone().unwrap_or_default();
+    }
+    if sc.scan_lens.is_some() || sc.scan_lens_make.is_some() {
+        m.lens = sc.scan_lens.clone().unwrap_or_default();
+        m.lens_make = sc.scan_lens_make.clone().unwrap_or_default();
     }
     if let Some(marked) = sc.copyright_marked {
         m.copyright_status = lightcraft_catalog::CopyrightStatus::from_marked(Some(marked));
@@ -543,6 +575,27 @@ impl SidecarData {
         }
         if other.creator.is_some() {
             self.creator = other.creator;
+        }
+        if other.film_stock.is_some() {
+            self.film_stock = other.film_stock;
+        }
+        if other.film_camera.is_some() {
+            self.film_camera = other.film_camera;
+        }
+        if other.film_lens.is_some() {
+            self.film_lens = other.film_lens;
+        }
+        if other.scan_camera.is_some() {
+            self.scan_camera = other.scan_camera;
+        }
+        if other.scan_lens.is_some() {
+            self.scan_lens = other.scan_lens;
+        }
+        if other.scan_make.is_some() {
+            self.scan_make = other.scan_make;
+        }
+        if other.scan_lens_make.is_some() {
+            self.scan_lens_make = other.scan_lens_make;
         }
         if other.location.is_some() {
             self.location = other.location;
@@ -887,19 +940,22 @@ const ORIENTATION_SPAN: u64 = 1 << 20;
 /// The sidecar packet for a photo; the colour label is written by its name in `cat` (custom
 /// label names included, as other editors do).
 pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
-    sidecar_packet_with(p, cat, false, None)
+    sidecar_packet_with(p, cat, false, None, crate::export::MetadataPolicy::All)
 }
 
 /// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
 /// `remove_location` is set (an export with "Remove location info"). `rights` replaces the photo's rights
 /// fields (an export's override, issue #5067): for an Original export it goes in the XMP sidecar, and the
-/// copied original's own embedded metadata is unchanged.
+/// copied original's own embedded metadata is unchanged. `policy` is the export's metadata policy for the film
+/// fields: All writes the film stock, camera and lens, All except camera the stock only, Copyright and None none.
 pub fn sidecar_packet_with(
     p: &Photo,
     cat: &lightcraft_catalog::Catalog,
     remove_location: bool,
     rights: Option<&crate::export::RightsOverride>,
+    policy: crate::export::MetadataPolicy,
 ) -> String {
+    use crate::export::MetadataPolicy;
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`).
     let keywords = lightcraft_catalog::keywords::to_file(&p.meta.keywords);
@@ -944,6 +1000,16 @@ pub fn sidecar_packet_with(
     let mut lc = vec![("settings", settings.as_str()), ("flag", flag)];
     if !remove_location && !p.meta.location.trim().is_empty() {
         lc.push(("location", p.meta.location.as_str()));
+    }
+    for (key, value) in [("filmStock", &p.meta.film_stock), ("filmCamera", &p.meta.film_camera), ("filmLens", &p.meta.film_lens)] {
+        let allowed = match policy {
+            MetadataPolicy::All => true,
+            MetadataPolicy::AllExceptCamera => key == "filmStock",
+            MetadataPolicy::Copyright | MetadataPolicy::None => false,
+        };
+        if allowed && !value.trim().is_empty() {
+            lc.push((key, value.as_str()));
+        }
     }
     lightcraft_meta::write_xmp_lc(&meta, &lc)
 }
@@ -2472,7 +2538,7 @@ mod tests {
         let cat = lightcraft_catalog::Catalog::new();
         let r = crate::export::RightsOverride { creator: Some("Studio X".into()), copyright: Some(String::new()), ..Default::default() };
         let artist = |x: &str| lightcraft_meta::parse_xmp(x).unwrap().metadata;
-        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r)));
+        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r), crate::export::MetadataPolicy::All));
         assert_eq!((over.artist.as_deref(), over.copyright.as_deref()), (Some("Studio X"), None));
         let plain = artist(&sidecar_packet(&p, &cat));
         assert_eq!((plain.artist.as_deref(), plain.copyright.as_deref()), (Some("Ann Lee"), Some("© 2026 Me")));

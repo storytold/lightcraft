@@ -3395,6 +3395,32 @@ fn info_fields_keep_typing_and_save() {
     assert!(w["result"].to_string().contains("field:copyrightStatus"), "{w}");
 }
 
+/// The Film group of the Info panel: a typed film stock is saved when the field loses focus, and a film field where
+/// the selected photos differ is marked mixed.
+#[test]
+fn info_film_fields_save_and_mark_mixed() {
+    let mut h = demo([1300.0, 1000.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail", "right": "info"}), t);
+    h.settle(SETTLE);
+    click_field_in_view(&mut h, "filmStock", t);
+    h.request("ui.key", json!({"key": "A", "cmd": true}), t);
+    h.request("ui.text", json!({"text": "Ilford HP5 Plus"}), t);
+    h.step();
+    h.step();
+    h.request("ui.key", json!({"key": "Tab"}), t);
+    h.settle(Duration::from_secs(5));
+    let id = h.app.session.active().unwrap();
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.film_stock, "Ilford HP5 Plus");
+
+    let ids: Vec<lightcraft_catalog::PhotoId> = h.app.session.visible_cloned().into_iter().take(2).collect();
+    let other = h.app.session.catalog.photo(ids[1]).unwrap().meta.clone();
+    assert_ne!(other.film_stock, "Ilford HP5 Plus");
+    let shown = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    let mixed = crate::panels::right::mixed_meta(&h.app.session.catalog, &ids, &shown);
+    assert!(mixed.contains(&"filmStock") && !mixed.contains(&"filmCamera"), "{mixed:?}");
+}
+
 /// Info panel fields are shared text fields. The caption takes several lines: Return starts a
 /// new one and only leaving the field saves it. Esc gives up an edit (the title stays as it
 /// was, nothing saved), and right-click ▸ Paste works there too.

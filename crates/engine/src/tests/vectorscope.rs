@@ -4,6 +4,43 @@ use serde_json::json;
 
 use super::demo;
 
+#[test]
+fn lab_histogram_uses_the_decoded_image_without_loading_a_file() {
+    use crate::media::SourceLevel;
+    use lightcraft_catalog::{Op, Photo, Source};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mut s = crate::Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let source = Source::File { path: "sample.png".into() };
+    let photo = Photo::new(id, source, "sample.png", "png", 64, 64, "");
+    s.commit("Add", Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let called = Arc::new(AtomicBool::new(false));
+    let loader = called.clone();
+    s.media.file_loader = Some(Arc::new(move |_, _, _| {
+        loader.store(true, Ordering::Relaxed);
+        Err("no decoded image".into())
+    }));
+    let params = json!({"id": id.0, "size": 64});
+    assert!(s.execute("photo.labHistogram", &params).is_err());
+    assert!(!called.load(Ordering::Relaxed));
+
+    s.media.insert(id, SourceLevel::Thumb, Arc::new(lightcraft_raster::Rgb32f::new(64, 64)));
+    let h = s.execute("photo.labHistogram", &params).unwrap();
+    let total = h["total"].as_u64().unwrap();
+    assert!(total > 0);
+    for channel in ["l", "a", "b"] {
+        let count = h[channel].as_array().unwrap().iter().map(|n| n.as_u64().unwrap()).sum::<u64>();
+        assert_eq!(count, total);
+    }
+    for extra in [json!({"id": id.0, "size": 64, "at": [0.5, 0.5]}), json!({"id": id.0, "size": 64, "cells": true})] {
+        assert!(s.execute("photo.labHistogram", &extra).is_err(), "{extra}");
+    }
+}
+
 /// Taking the colour out of a photo pulls its scope into the centre: every pixel lands in the grey
 /// cells, so the busiest cell holds (nearly) all of them, and the colour under a point has no hue.
 #[test]

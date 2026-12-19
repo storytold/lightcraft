@@ -22,7 +22,11 @@ fn detail(panel: &str) -> Headless {
 }
 
 fn detail_with_app(app: LightcraftApp, panel: &str) -> Headless {
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    detail_sized(app, panel, [1200.0, 800.0])
+}
+
+fn detail_sized(app: LightcraftApp, panel: &str, size: [f32; 2]) -> Headless {
+    let mut h = Headless::new(app, size, 1.0);
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": panel}), T);
@@ -1243,7 +1247,9 @@ fn smart_album_rule_editor_creates_and_edits() {
 /// picking a field from a submenu changes the rule and gives it an operator of that field.
 #[test]
 fn smart_album_field_menu_groups_fields_in_submenus() {
-    let mut h = detail("panel.edit");
+    // (a window tall enough for the whole field menu below the rule's field button)
+    let services = Services { png: None, ..Default::default() };
+    let mut h = detail_sized(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), "panel.edit", [1200.0, 900.0]);
     exec(&mut h, "dialog.smartAlbum", json!({"name": "Grouped"}));
     let has = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
     let r = h.request("ui.clickWidget", json!({"id": "ruleField:rules-0"}), T);
@@ -2483,6 +2489,243 @@ fn second_window_shows_the_active_photo() {
     exec(&mut h, "view.secondWindow", json!({}));
     assert!(!h.app.ui.second_window);
     h.settle(SETTLE);
+}
+
+#[test]
+fn second_window_tiles_keep_their_thumbnails_when_the_main_grid_evicts_its_own() {
+    let library = SyntheticLibrary::with_photos("second-idle", 3);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids": &ids[..2], "active": ids[0]}));
+    // Simulate a full main grid scrolled past the selection. Only the third
+    // photo still belongs to the main grid's working set.
+    let keep = [ids[2]].into_iter().collect();
+    for mode in ["compare", "survey"] {
+        exec(&mut h, "view.secondWindow", json!({"view":mode}));
+        assert!(h.settle(SETTLE));
+        assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()));
+        h.app.renderer.evict_thumbs(&keep, keep.len());
+        assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()), "{mode} would have to remake a visible thumbnail");
+    }
+    exec(&mut h, "view.secondWindow", json!({"show":false}));
+    h.step();
+    h.app.renderer.evict_thumbs(&keep, keep.len());
+    assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_none()));
+}
+
+#[test]
+fn second_window_grid_and_comparisons_select_without_changing_the_main_view() {
+    use crate::render::Slot;
+    let library = SyntheticLibrary::with_photos("second-views", 5);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    h.view.ctx.enable_accesskit();
+    let ids = h.app.session.visible_cloned();
+    let click = |h: &mut Headless, widget: &str| {
+        let r = h.request("ui.clickWidget", json!({"id":widget}), T);
+        assert_eq!(r["ok"], true, "{widget} {r}");
+        h.settle(SETTLE);
+    };
+    exec(&mut h, "library.select", json!({"ids":[ids[0]]}));
+    let shown = exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    assert_eq!(shown["show"], true);
+    h.settle(SETTLE);
+    let tree = h.view.accesskit.as_ref().unwrap();
+    let name = &h.app.session.catalog.photo(ids[1]).unwrap().file_name;
+    assert!(tree.nodes.iter().any(|(_, n)| n.label().is_some_and(|s| s.starts_with(name)) && n.supports_action(egui::accesskit::Action::Focus)));
+    click(&mut h, &format!("secondPhoto:{}", ids[1].0));
+    assert_eq!(h.app.session.active(), Some(ids[1]));
+    assert_eq!(h.app.renderer.textures[&Slot::Main].photo, ids[1]);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    click(&mut h, "button:secondView-compare");
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(0)].photo, ids[1]);
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2]);
+    assert!(h.app.ui.compare.is_none());
+    click(&mut h, &format!("secondPhoto:{}", ids[2].0));
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+    assert!(h.app.session.selection.contains(ids[1]));
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(0)].photo, ids[1], "the left photo stays on the left");
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2]);
+    let updated = h.request("ui.set", json!({"brushSize": 0.15}), T);
+    assert_eq!(updated["ok"], true, "{updated}");
+    assert!(h.settle(SETTLE));
+    assert_eq!(h.app.renderer.textures[&Slot::SecondTile(1)].photo, ids[2], "an unrelated setting keeps the active photo on the right");
+    exec(&mut h, "library.select", json!({"ids":[ids[3]],"mode":"add"}));
+    h.settle(SETTLE);
+    // (left, right) as the panes show them; each photo keeps its own tile slot, so find it there
+    let pair = |h: &Headless| {
+        let (a, b) = h.app.ui.second_compare.unwrap();
+        let painted = |id| h.app.renderer.textures.iter().any(|(s, t)| matches!(s, Slot::SecondTile(_)) && t.photo == id);
+        assert!(painted(a) && painted(b));
+        [a, b]
+    };
+    let shown = pair(&h);
+    assert_eq!(shown[0], ids[3], "a new selection starts a different comparison");
+    click(&mut h, &format!("secondPhoto:{}", shown[1].0));
+    assert_eq!(pair(&h), shown, "activating the right photo must not substitute a third one");
+    click(&mut h, &format!("secondPhoto:{}", shown[0].0));
+    click(&mut h, "button:secondView-survey");
+    let mut painted: Vec<_> = (0..3).map(|i| h.app.renderer.textures[&Slot::SecondTile(i)].photo).collect();
+    painted.sort_by_key(|id| id.0);
+    let mut expected = ids[1..4].to_vec();
+    expected.sort_by_key(|id| id.0);
+    assert_eq!(painted, expected);
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::Detail);
+    assert!(h.app.run("view.secondWindow", json!({"view":"missing"})).is_err());
+    exec(&mut h, "view.photoGrid", json!({}));
+    assert_eq!(h.app.ui.second_view, crate::state::SecondView::Survey);
+    click(&mut h, "button:secondView-loupe");
+    assert_eq!(h.app.renderer.textures[&Slot::Second].photo, ids[3]);
+    assert!(h.app.renderer.wanted(Slot::SecondTile(0)).is_none());
+    assert_eq!(h.app.ui.view, crate::state::ViewMode::PhotoGrid);
+    exec(&mut h, "view.secondWindow", json!({"show":false}));
+    h.settle(SETTLE);
+    assert!(h.app.renderer.wanted(Slot::Second).is_none());
+}
+
+#[test]
+fn second_window_survey_keeps_each_photos_render_slot_when_the_selection_changes() {
+    use crate::render::Slot;
+    let library = SyntheticLibrary::with_photos("second-survey-slots", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1], ids[2]],"active":ids[0]}));
+    exec(&mut h, "view.secondWindow", json!({"view":"survey"}));
+    h.settle(SETTLE);
+    let slot_of = |h: &Headless, id| (0..4).find(|&i| h.app.renderer.textures.get(&Slot::SecondTile(i)).is_some_and(|t| t.photo == id));
+    let before = [ids[1], ids[2]].map(|id| slot_of(&h, id));
+    assert!(before.iter().all(Option::is_some), "{before:?}");
+    exec(&mut h, "library.select", json!({"ids":[ids[0]],"mode":"toggle"}));
+    h.settle(SETTLE);
+    assert_eq!([ids[1], ids[2]].map(|id| slot_of(&h, id)), before, "photos that stay keep their renders");
+    assert_eq!(slot_of(&h, ids[0]), None);
+    exec(&mut h, "library.select", json!({"ids":[ids[3]],"mode":"add"}));
+    h.settle(SETTLE);
+    assert_eq!([ids[1], ids[2]].map(|id| slot_of(&h, id)), before, "a photo joining does not move the others");
+    assert!(slot_of(&h, ids[3]).is_some());
+}
+
+#[test]
+fn second_window_survey_and_compare_keep_the_selection_when_activating_a_main_compare_photo() {
+    let library = SyntheticLibrary::with_photos("second-compare-selection", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1]],"active":ids[0]}));
+    exec(&mut h, "view.compare", json!({}));
+    crate::panels::compare::select_with_modifier(&mut h.app, ids[2], false).unwrap();
+    let selected = h.app.session.selection.ids.clone();
+    assert_eq!(selected.len(), 3);
+    for (view, pick) in [("survey", ids[1]), ("survey", ids[2]), ("compare", ids[0])] {
+        exec(&mut h, "view.secondWindow", json!({"view":view}));
+        assert!(h.settle(SETTLE));
+        let r = h.request("ui.clickWidget", json!({"id":format!("secondPhoto:{}",pick.0)}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.settle(SETTLE));
+        assert_eq!(h.app.session.selection.ids, selected);
+        assert_eq!(h.app.session.active(), Some(pick));
+        let (a, b) = h.app.ui.compare.unwrap();
+        assert!([a, b].contains(&pick.0), "the rating target must stay visible");
+    }
+}
+
+#[test]
+fn a_second_window_grid_click_cannot_select_a_photo_in_another_library() {
+    let first = SyntheticLibrary::with_photos("second-click-first", 2);
+    let next = SyntheticLibrary::with_photos("second-click-next", 2);
+    let open = |session: &mut lightcraft_engine::Session, dir: &std::path::Path, paths: &[std::path::PathBuf]| {
+        session.open_library(dir, false).unwrap();
+        session.execute("library.import", &json!({"paths": paths})).unwrap();
+        session.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+        let ids = session.visible_cloned();
+        session.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+        ids
+    };
+    for release_in_flight in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        let ids = open(&mut session, &root.path().join("first"), first.paths());
+        let (active, target) = (ids[0], ids[1]);
+        let mut h = detail_with_app(LightcraftApp::new(session, Services::default()), "panel.edit");
+        exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+        assert!(h.settle(SETTLE));
+        let click = json!({"id": format!("secondPhoto:{}", target.0)});
+        h.app.ui.focus_search = true;
+        h.step();
+        assert!(h.view.ctx.text_edit_focused());
+        let (hover_tx, hover_rx) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.admit_gesture(&h.view.ctx, "ui.hoverWidget".into(), click.clone(), hover_tx).unwrap();
+        h.app.admit_gesture(&h.view.ctx, "ui.clickWidget".into(), click.clone(), tx).unwrap();
+        // A host paste request has no synthetic input of its own.
+        let (paste_tx, paste_rx) = std::sync::mpsc::channel();
+        h.app.admit_gesture(&h.view.ctx, "ui.clipboard".into(), json!({"action":"paste"}), paste_tx).unwrap();
+        h.step(); // resolve the queue
+        h.step(); // finish the hover, whose reply waits for the queue to drain
+        h.step(); // deliver the click's pointer move
+        let dir = root.path().join("next");
+        let paths = next.paths().to_vec();
+        let switch = move |app: &mut LightcraftApp| {
+            assert_eq!(open(&mut app.session, &dir, &paths), ids, "the library reuses the same photo ids");
+        };
+        if release_in_flight {
+            h.step(); // deliver the press, then switch after the host accepts the release
+            h.set_after_raw_input_hook(switch);
+        } else {
+            switch(&mut h.app);
+        }
+        assert!(h.settle(SETTLE));
+        let reply = rx.try_recv().unwrap();
+        assert_eq!(h.app.session.active(), Some(active), "{reply}");
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(hover_rx.try_recv().unwrap()["ok"], true);
+        let paste = paste_rx.try_recv().unwrap();
+        assert_eq!(paste["ok"], true, "{paste}");
+        assert!(!h.view.ctx.input(|i| i.pointer.any_down()));
+        assert_eq!(h.request("ui.clickWidget", click, T)["ok"], true);
+        assert_eq!(h.app.session.active(), Some(target));
+    }
+}
+
+#[test]
+fn second_window_grid_keeps_the_main_compare_target_on_screen() {
+    let library = SyntheticLibrary::with_photos("second-main-compare", 4);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0], ids[1]],"active":ids[0]}));
+    exec(&mut h, "view.compare", json!({}));
+    exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id":format!("secondPhoto:{}", ids[2].0)}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), Some(ids[2]));
+    assert_eq!(h.app.ui.compare, Some((ids[0].0, ids[2].0)), "rating keys must act on the photo shown");
+}
+
+#[test]
+fn second_window_grid_tabs_through_photos_beyond_the_viewport() {
+    let library = SyntheticLibrary::with_photos("second-grid-focus", 24);
+    let mut h = detail_with_app(library.app(), "panel.edit");
+    h.app.ui.thumb_size = 240.0;
+    h.view.ctx.enable_accesskit();
+    let ids = h.app.session.visible_cloned();
+    exec(&mut h, "library.select", json!({"ids":[ids[0]]}));
+    exec(&mut h, "view.secondWindow", json!({"view":"grid"}));
+    h.settle(SETTLE);
+    let tile = |h: &Headless, i: usize| crate::control::widget_hit(&h.app, &format!("secondPhoto:{}", ids[i].0));
+    let last = ids.len() - 1;
+    assert!(tile(&h, last).is_none(), "later rows start off screen");
+    let first = tile(&h, 0).unwrap().id;
+    h.view.ctx.memory_mut(|m| m.request_focus(first));
+    h.step();
+    for (shift, i) in (1..=last).map(|i| (false, i)).chain((0..last).rev().map(|i| (true, i))) {
+        let r = h.request("ui.key", json!({"key":"Tab","shift":shift}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let hit = tile(&h, i).unwrap_or_else(|| panic!("photo {i} was not built"));
+        assert!(h.view.ctx.memory(|m| m.has_focus(hit.id)), "Tab should focus photo {i}, reverse={shift}");
+        assert!(hit.interact_rect.is_positive(), "photo {i} is clipped away");
+    }
+    assert_eq!(h.app.session.active(), Some(ids[0]), "walking focus leaves the selection alone");
 }
 
 #[test]

@@ -252,12 +252,26 @@ With several photos selected, the Info panel's Show Metadata For is `view.infoSe
 shows the values the selected photos share, leaves each text field and GPS where they differ empty with a Mixed hint,
 and shows Mixed as the Copyright Status when the statuses differ.
 
-The second display accepts `view.secondWindow {show?, mode?, id?}`. With no arguments it
-toggles the window. Choosing a mode opens it unless `show` is false. In `normal` it follows
-the active photo. In `live` a hovered or focused grid or filmstrip thumbnail takes precedence.
-In `locked` it holds the current selection's active photo or the given photo `id` until
-another mode or reference is chosen. Changing libraries clears the lock. The command and
-`ui.inspect.secondWindow` report `{show, mode, id}` with the target photo or null.
+Choose an independent view on a second display with `view.secondWindow {view?, mode?, id?, show?}`.
+The views are `loupe`, `grid`, `compare` and `survey`. Choosing a view or mode opens the window
+unless `show` is false. With no arguments the window toggles. The two windows share the selection,
+filters and sort order. In an embedded second window, including headless mode, activate
+`secondPhoto:<id>` to select a grid photo or make a compared or surveyed photo active.
+A queued tile click is canceled if another library opens before activation, even when it reuses
+the photo id. A separate native window handles its own pointer input. Its tiles are absent
+from `ui.widgets`. Use `library.select` to change the shared selection.
+
+The second comparison keeps its left and right photos as you switch between them.
+When the main window is in Compare, activating a tile puts that photo on screen.
+Compare and Survey keep the other photos selected (`compare.set` with `keepSelection: true`).
+Grid replaces the selection with the new pair, like the main filmstrip.
+Tab and Shift+Tab scroll through the second grid without changing the selection.
+
+A mode by itself selects Loupe. In `normal` it follows the active photo. In `live` a hovered or
+focused grid or filmstrip thumbnail takes precedence. In `locked` it holds the current selection's
+active photo or the given photo `id` until another mode or reference is chosen. Switching views
+keeps the Loupe mode. Changing libraries clears the lock. The command and `ui.inspect.secondWindow`
+report `{show, view, mode, id}` with the Loupe target photo or null.
 
 The interface theme is `view.appearance {mode?: "auto" | "light" | "dark"}` (no mode: the next one,
 Auto → Light → Dark → Auto, like the top bar's `icon:appearance` button) and `view.theme {theme:
@@ -392,6 +406,26 @@ choice it opens with, `"open"` when the library is empty, else `"new"`). Its wid
 empty) and `button:dialogCancel`. With `"alwaysMerge"` (`ui.set {"settings": {"lightroomImport": "alwaysMerge"}}`,
 or Settings ▸ General `dropdown:settingsLightroomImport`, then `settingsLightroomImport:ask|alwaysMerge`), or in a session in memory, it imports into the open
 library without asking.
+
+### Lab histogram
+
+Right-click the Edit panel histogram or focus it and press Shift+F10 to switch
+between **RGB Histogram** and **Lab Histogram**. In Lab mode each channel
+has its own scale. The checkboxes choose which rows to show. The distribution
+uses the edited scope preview as it appears in sRGB, with D65 white, like
+Pixel Values. Switch back to RGB for the clipping buttons and status, EXIF strip,
+tonal-zone drags and HDR stop scale. J still toggles clipping warnings in Lab.
+Hiding the plot or switching to Lab during a tonal-zone drag commits the edit
+as one undo step. If saving fails, the command reports the error and keeps the
+RGB plot visible. The edit remains in memory.
+
+Use `engine.execute` with `view.setHistogram` and
+`{"show":true,"mode":"lab","l":true,"a":false,"b":true}` for L* and b*.
+At least one Lab channel must stay selected. The choices persist across
+mode changes. Omitted settings stay as they are. An empty object returns
+the current settings. Check for `view.setHistogram` in `engine.commands`
+before configuring an older window. Use `view.histogram` with no arguments
+to toggle visibility. This toggle returns `null`.
 
 ### Measuring part of a photo
 

@@ -7,6 +7,7 @@ mod map;
 mod settings;
 mod view;
 
+pub(crate) use dialog::RegionTarget;
 pub use dialog::{Dialog, NameEdit, SyncCounts, default_preset_groups};
 pub use map::{MapUi, RECENT_TRACKS};
 pub use settings::{
@@ -17,8 +18,17 @@ pub use settings::{
 pub use view::{
     BRIEF_INFO_SECS, BeforeAfter, BriefInfo, CLICK_ZOOMS, CropOverlay, FILM_HEIGHT_MAX, FILM_HEIGHT_MIN, FILM_HEIGHT_STEP, FOCUS_KEYWORDS_PASSES,
     InfoOverlay, KeywordingView, LEFT_WIDTH, LayoutImage, LightsOut, LoupeInfo, LoupeInfoField, MAX_ZOOM, MIN_PHOTO_WIDTH, PanelWidth, RIGHT_WIDTH,
-    RightPanel, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
+    RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
 };
+
+/// Distribution shown in the Edit panel's histogram.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HistogramMode {
+    #[default]
+    Rgb,
+    Lab,
+}
 
 /// Which photo to show on the second display. Photo ids only apply
 /// to the open library, so a lock lives for that session.
@@ -461,6 +471,9 @@ pub struct UiState {
     /// Session-only thirds over the loupe and Survey photos, independent of Crop's guides.
     pub composition_grid: bool,
     pub histogram: bool,
+    pub histogram_mode: HistogramMode,
+    /// L*, a*, b*, in display order. At least one stays visible.
+    pub lab_channels: [bool; 3],
     /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
     /// Waveform); with two or more on they are tabs.
     pub scopes: ScopeStack,
@@ -760,8 +773,12 @@ pub struct UiState {
     pub lights_out: LightsOut,
     /// Window ▸ Second Window.
     pub second_window: bool,
+    pub second_view: SecondView,
     #[serde(skip)]
     pub second_follow: SecondFollow,
+    /// The second window keeps its own left and right photos as focus moves between them.
+    #[serde(skip)]
+    pub second_compare: Option<(lightcraft_catalog::PhotoId, lightcraft_catalog::PhotoId)>,
     /// Grid or filmstrip thumbnail under the pointer or keyboard focus this frame.
     #[serde(skip)]
     pub second_hover: Option<lightcraft_catalog::PhotoId>,
@@ -1045,6 +1062,8 @@ impl Default for UiState {
             show_clipping: false,
             composition_grid: false,
             histogram: true,
+            histogram_mode: HistogramMode::Rgb,
+            lab_channels: [true; 3],
             scopes: ScopeStack::default(),
             legacy_scope: None,
             vectorscope: VectorscopeSettings::default(),
@@ -1152,7 +1171,9 @@ impl Default for UiState {
             lights_out: LightsOut::On,
             slideshow: None,
             second_window: false,
+            second_view: SecondView::Loupe,
             second_follow: SecondFollow::Normal,
+            second_compare: None,
             second_hover: None,
             keyword_painter: None,
             keyword_painter_text: String::new(),
@@ -1226,6 +1247,13 @@ impl UiState {
     pub fn forget_hidden_panels_once_shown(&mut self) {
         if self.hidden_panels.is_some() && !self.no_panel_shown() {
             self.hidden_panels = None;
+        }
+    }
+
+    /// Keep the second window's pane order across `ui.set` even when the right photo is active.
+    pub(crate) fn keep_second_compare(&mut self, current: &Self) {
+        if self.second_window && self.second_view == SecondView::Compare {
+            self.second_compare = current.second_compare;
         }
     }
 
@@ -1343,6 +1371,9 @@ impl UiState {
 
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
+        if !self.lab_channels.contains(&true) {
+            self.lab_channels = [true; 3];
+        }
         self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
         self.film_height = film_height(self.film_height, f32::INFINITY);
         self.import_thumb_size = crate::import::thumb_size(self.import_thumb_size);

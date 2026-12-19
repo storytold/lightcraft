@@ -314,11 +314,16 @@ impl LightcraftApp {
     /// Auto white balance the commit kept for a photo that did not load is toasted as it is after a slider release.
     /// (`run_command`, not `run`: the command this is part of notes the panels and the selection once, at its end)
     pub(crate) fn end_drag(&mut self) {
+        let _ = self.try_end_drag();
+    }
+
+    /// A command that ends a drag must report a failed write to its caller.
+    pub(crate) fn try_end_drag(&mut self) -> Result<(), String> {
         // (with none open the command would do nothing but add an entry to the command journal)
         if self.session.interaction.is_none() {
-            return;
+            return Ok(());
         }
-        let _ = self.run_command("develop.endInteraction", serde_json::json!({}));
+        self.run_command("develop.endInteraction", serde_json::json!({})).map(|_| ()).map_err(|e| e.message)
     }
 
     /// Run a UI or engine command by id. The single entry point for every frontend path.
@@ -339,8 +344,10 @@ impl LightcraftApp {
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
+        self.check_face_editor();
         let mask = self.session.active_mask;
         let r = self.run_command(id, params);
+        self.check_face_editor();
         // A fixed perspective shortcut can leave Guided while its drawing tool is still open.
         if self.ui.tool == "guidedUpright"
             && (id == "geometry.upright" || id.starts_with("geometry.upright."))
@@ -386,6 +393,15 @@ impl LightcraftApp {
             self.selection_seen = (key, self.selection_seen.1.wrapping_add(1));
         }
         self.selection_seen.1
+    }
+
+    // Two commands between frames can remove a face and put an identical
+    // one in its slot. Observe each change while the editor owns focus.
+    fn check_face_editor(&mut self) {
+        if let Some(editor) = &mut self.ui.name_edit {
+            let photo = self.session.catalog.photo(lightcraft_catalog::PhotoId(editor.photo));
+            editor.check_target(photo.map(AsRef::as_ref));
+        }
     }
 
     /// The notices a command's result `r` carries for photos it left partly as they were (`after_command`).

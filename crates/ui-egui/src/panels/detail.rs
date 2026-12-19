@@ -62,7 +62,7 @@ pub(crate) use info::{draw_focus_point, failed_pill, loupe_pill, rendering_overd
 use lens_blur::{lens_blur_brush_overlay, lens_blur_shape_overlay};
 use look_ahead::BEHIND;
 pub use look_ahead::LookAhead;
-pub(crate) use look_ahead::{Prepare, look_ahead};
+pub(crate) use look_ahead::{Prepare, look_ahead, thumbs_around};
 use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_overlay};
 pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
@@ -175,6 +175,8 @@ pub enum Gesture {
     HistogramDrag {
         control: &'static str,
         value: f64,
+        /// Library generation and serial of the interaction the drag began.
+        owner: (u64, u64),
     },
 }
 
@@ -587,15 +589,24 @@ fn face_boxes(
             app.ui.name_edit = None;
             super::faces::take_step(app, ui.ctx(), setup);
         }
-        Some(RegionEdit::Remove(index)) => {
-            let _ = app.run("photo.removeRegion", json!({"id": id.0, "index": index}));
-        }
+        Some(RegionEdit::Remove(index)) => match app.run("photo.removeRegion", json!({"id": id.0, "index": index})) {
+            Ok(_) => app.toast(ui.ctx(), crate::i18n::tr("Region removed. Undo to restore it.")),
+            Err(e) => app.toast_error(ui.ctx(), e),
+        },
         Some(RegionEdit::Name(index, name)) => {
             app.ui.name_edit = None;
             let _ = app.run("faces.setName", json!({"id": id.0, "index": index, "name": name}));
+            if let Some(current) = app.session.catalog.photo(id) {
+                masks::remember_face(ui.ctx(), current, index);
+            }
         }
         Some(RegionEdit::Resize(index, r)) => {
-            let _ = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": {"x0": r.x0, "y0": r.y0, "x1": r.x1, "y1": r.y1}}));
+            if let Err(e) = app.run("photo.setRegion", json!({"id": id.0, "index": index, "rect": r})) {
+                app.toast_error(ui.ctx(), e);
+            }
+            if let Some(current) = app.session.catalog.photo(id) {
+                masks::remember_face(ui.ctx(), current, index);
+            }
         }
         None => {}
     }

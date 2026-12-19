@@ -68,12 +68,24 @@ pub(crate) fn starting_colour_at_file_gain(
     starting_colour_for(raw, bytes, lens, embedded, true)
 }
 
-fn starting_colour_for(
+pub(super) fn starting_colour_for(
     raw: &mut RawImage,
     bytes: &[u8],
     lens: Option<&LensGeometry>,
     embedded: Option<&lightcraft_develop::EmbeddedLens>,
     keep_baseline: bool,
+) -> (Xy, CameraTransform, Option<CameraLook>) {
+    starting_colour_for_with(raw, bytes, lens, embedded, keep_baseline, fit_dng_tone)
+}
+
+/// [`starting_colour_for`] with the DNG tone fit passed in (tests pin the DNG branch with it).
+pub(super) fn starting_colour_for_with(
+    raw: &mut RawImage,
+    bytes: &[u8],
+    lens: Option<&LensGeometry>,
+    embedded: Option<&lightcraft_develop::EmbeddedLens>,
+    keep_baseline: bool,
+    fit_dng: impl FnOnce(&RawImage, &[u8], &CameraTransform, Option<&lightcraft_develop::EmbeddedLens>) -> Option<CameraLook>,
 ) -> (Xy, CameraTransform, Option<CameraLook>) {
     let (xy, t, look) = starting_colour_at(
         keep_baseline,
@@ -89,7 +101,7 @@ fn starting_colour_for(
         },
     );
     if look.is_none() && dng_tone_eligible(raw, &t) {
-        let look = fit_dng_tone(raw, bytes, &t, embedded);
+        let look = fit_dng(raw, bytes, &t, embedded);
         return (xy, t, look);
     }
     (xy, t, look)

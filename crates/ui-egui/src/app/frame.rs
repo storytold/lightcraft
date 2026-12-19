@@ -99,6 +99,7 @@ impl LightcraftApp {
             self.ui.scope_region.selecting = false;
         }
         self.renderer.measure_scope = self.ui.scopes.front();
+        self.renderer.measure_lab = self.ui.histogram && self.ui.histogram_mode == crate::state::HistogramMode::Lab;
         self.renderer.scope_region = self.ui.scope_region;
         self.renderer.poll(ctx, &mut self.session);
         merge::poll(self, ctx);
@@ -371,6 +372,8 @@ impl LightcraftApp {
             self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
             self.renderer.scope_region = self.ui.scope_region;
             self.ui.second_follow = crate::state::SecondFollow::Normal;
+            self.ui.second_compare = None;
+            self.cancel_stale_second_photo(generation);
         }
         self.shown_library = Some(generation);
         if let Some(l) = self.session.library.as_ref().filter(|l| l.on_disk) {
@@ -518,6 +521,7 @@ impl LightcraftApp {
         // (a tool panel opened some other way still remembers the panel it took the place of)
         self.ui.note_right();
         self.ui.second_hover = None;
+        self.renderer.thumbs_in_use.clear();
         // panels set it again this frame while the pointer rests on a preset or profile
         self.hover_preview = None;
         // (and the mask pin or component row under the pointer: the overlay shows that mask)
