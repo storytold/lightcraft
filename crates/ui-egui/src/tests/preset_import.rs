@@ -117,6 +117,40 @@ fn a_failure_of_a_same_named_non_zip_preset_is_still_counted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #6072: a failed save of an import's mask effects is said with its reason, never counted as an unreadable file, and
+/// the presets that were added are still counted.
+#[test]
+fn a_failed_mask_effect_save_is_said_with_its_reason() {
+    let dir = temp_dir("effect-save");
+    let lib = dir.join("lib");
+    // a folder in place of prefs.json: the library opens with the defaults and never writes its preferences
+    std::fs::create_dir_all(lib.join("prefs.json")).unwrap();
+    let preset = dir.join("a.lcpreset");
+    std::fs::write(&preset, r#"{"id": "user.a", "name": "Mine", "group": "User Presets", "settings": {"light": {"exposure": 1.0}}}"#).unwrap();
+    let effect = dir.join("b.lrtemplate");
+    let text = r#"s = { id = "00000000-0000-0000-0000-000000000001", internalName = "Soft Glow", title = "Soft Glow",
+        type = "LocalizedAdjustmentPreset", value = { exposure2012 = 0.125, } }"#;
+    std::fs::write(&effect, text).unwrap();
+    let mut session = lightcraft_engine::Session::new();
+    session.open_library(&lib, false).unwrap();
+    let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    assert!(h.settle(SETTLE), "the empty library settles before importing presets");
+    // the first failed save is also announced by the library's own notice, which takes the toast's place: once only
+    import(&mut h, &[&effect]);
+    assert!(h.app.ui.unsaved_seen, "the unsaved preferences are announced");
+    let r = import(&mut h, &[&preset, &effect]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("Imported 1 preset") && t.contains("mask effects: ") && t.contains("prefs.json"), "{t}");
+    assert!(!t.contains("not readable"), "{t}");
+    // the effects alone: the failure is all there is to say
+    import(&mut h, &[&effect]);
+    let t = toast(&h);
+    assert!(t.contains("mask effects: ") && !t.contains("No new presets"), "{t}");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #5410: presets past the library's limit are reported as such, not as an unreadable file.
 #[test]
 fn curve_presets_over_the_limit_are_not_called_unreadable() {

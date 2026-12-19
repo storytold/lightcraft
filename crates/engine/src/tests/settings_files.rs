@@ -98,6 +98,30 @@ fn unreadable_settings_are_not_overwritten() {
     assert_eq!(files.files.get("prefs.json").unwrap(), prefs);
 }
 
+/// Issue #6072: when saving the mask effects of an import fails, the presets that were already added are still
+/// listed, and the failure is one more failed row.
+#[test]
+fn a_failed_mask_effect_save_keeps_the_imported_preset_rows() {
+    let files = Unreadable::default();
+    files.files.set("prefs.json", br#"{"cacheMb": 777}"#.to_vec());
+    *files.unreadable.lock().unwrap() = vec!["prefs.json".into()];
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "unreadable".into(), catalog: Box::new(MemStore::new()), files: Box::new(files), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    let d = temp_dir("import-effects");
+    let preset = r#"{"id": "user.a", "name": "Mine", "group": "User Presets", "settings": {"light": {"exposure": 1.0}}}"#;
+    std::fs::write(d.join("a.lcpreset"), preset).unwrap();
+    let effect = r#"s = { id = "00000000-0000-0000-0000-000000000001", internalName = "Soft Glow", title = "Soft Glow",
+        type = "LocalizedAdjustmentPreset", value = { exposure2012 = 0.125, } }"#;
+    std::fs::write(d.join("b.lrtemplate"), effect).unwrap();
+    let r = s.execute("preset.import", &json!({"paths": [d.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(s.presets.iter().any(|p| p.name == "Mine"), "the preset is in the library");
+    let failed = r["failed"].as_array().unwrap();
+    assert!(failed.iter().any(|f| f[1].as_str().is_some_and(|e| e.contains("prefs"))), "{r}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Issue #171: a library whose `catalog.lock` can't be locked (here a directory of that name, which
 /// opens unlocked as a file system without locks does) still opens, and the user is told it is
 /// unprotected — in `library.info` and once through the library warnings the app's notices and the
