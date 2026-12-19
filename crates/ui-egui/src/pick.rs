@@ -193,7 +193,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// for itself). The same words whether the dialog answered at once or later.
 pub fn answered_message(command: &str, result: &Value) -> Option<String> {
     match command {
-        "folder.move" => Some(crate::i18n::tr_format!("Moved; {} photo(s) relinked", result["relinked"])),
+        "folder.move" => crate::panels::left::folder_moved_message(result),
         "photo.moveToFolder" => {
             Some(crate::panels::left::moved_text(result["moved"].as_u64().unwrap_or(0), &folder_name(result["folder"].as_str().unwrap_or_default())))
         }
