@@ -110,6 +110,12 @@ impl LightcraftApp {
         }
         if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
             self.window_is_fullscreen = fs;
+            if self.window_fullscreen_request_outstanding == Some(fs) {
+                self.window_fullscreen_request_outstanding = None;
+            }
+            if !fs && ctx.input(|i| i.viewport().maximized) == Some(true) {
+                self.window_maximize_restore_pending = false;
+            }
         }
         self.sync_window_fullscreen_transition(ctx);
         self.flush_window_fullscreen(ctx);
@@ -118,7 +124,11 @@ impl LightcraftApp {
     /// Effective native window full-screen state, accounting for any queued or in-flight request
     /// that the host viewport has not yet reported back.
     pub(crate) fn effective_window_fullscreen(&self) -> bool {
-        self.ui.window_fullscreen.or_else(|| self.window_fullscreen_transition.map(|t| t.target)).unwrap_or(self.window_is_fullscreen)
+        self.ui
+            .window_fullscreen
+            .or(self.window_fullscreen_request_outstanding)
+            .or_else(|| self.window_fullscreen_transition.map(|t| t.target))
+            .unwrap_or(self.window_is_fullscreen)
     }
 
     /// Whether a native window full-screen transition is currently in flight (used by the Windows
@@ -165,18 +175,24 @@ impl LightcraftApp {
         let (host_fs, host_max, start_size) = ctx.input(|i| (i.viewport().fullscreen, i.viewport().maximized, i.content_rect().size()));
         let mut restored_maximized = false;
         if on {
-            if !self.window_is_fullscreen {
-                let maximized = host_max == Some(true);
+            if !self.window_is_fullscreen || self.window_maximize_restore_pending {
+                // An exit flushed earlier in this frame may have queued maximize, even though
+                // the host snapshot still describes the fullscreen, non-maximized window.
+                let maximized = host_max == Some(true) || self.window_maximize_restore_pending;
+                self.window_maximize_restore_pending = false;
                 self.window_maximized_before_fullscreen = keep_apart && maximized;
                 if self.window_maximized_before_fullscreen {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                 }
             }
+            self.window_fullscreen_request_outstanding = Some(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
         } else {
+            self.window_fullscreen_request_outstanding = Some(false);
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             if keep_apart && std::mem::take(&mut self.window_maximized_before_fullscreen) {
                 restored_maximized = true;
+                self.window_maximize_restore_pending = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
         }

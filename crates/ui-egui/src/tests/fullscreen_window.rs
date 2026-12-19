@@ -325,3 +325,97 @@ fn windows_maximized_window_unmaximizes_for_fullscreen_and_remaximizes_on_exit()
     assert_eq!(h.app.canvas_rect, first_canvas, "workspace canvas_rect does not jump on the frame after exiting preview");
     assert_eq!(h.app.image_rect, first_image, "workspace image_rect does not jump on the frame after exiting preview");
 }
+
+#[test]
+fn rapid_preview_toggles_restore_an_outstanding_fullscreen_enter() {
+    let (_lib, mut h) = demo_app("fullscreen-window-outstanding-enter");
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+    assert!(h.app.window_fullscreen_transitioning());
+
+    // The host has not yet acknowledged the already-sent enter request.
+    h.window_fullscreen = false;
+    h.time += 1.0; // The presentation timeout must not forget the outstanding native request.
+    h.step();
+    assert!(!h.app.window_fullscreen_transitioning());
+    h.window_commands.clear();
+    for _ in 0..3 {
+        assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    }
+    assert_eq!(h.app.ui.window_fullscreen, Some(false));
+    h.step();
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false)]);
+    assert!(!h.app.ui.fullscreen && !h.window_fullscreen);
+}
+
+#[test]
+fn preview_preserves_manual_fullscreen_request_after_presentation_timeout() {
+    let (_lib, mut h) = demo_app("fullscreen-window-manual-timeout");
+    assert!(h.app.run("view.enterFullScreen", json!({"on": true})).is_ok());
+    h.step();
+    h.window_fullscreen = false;
+    h.time += 1.0;
+    h.step();
+    assert!(!h.app.window_fullscreen_transitioning());
+    h.window_commands.clear();
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+    assert!(h.window_commands.is_empty(), "preview must not reverse the outstanding manual request");
+}
+
+#[test]
+fn windows_reenter_before_exit_lands_preserves_maximized_restore() {
+    let (_lib, mut h) = demo_app("fullscreen-window-win-reenter");
+    h.view.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h.window_maximized = true;
+    h.step();
+    key(&mut h, Key::F);
+    h.window_commands.clear();
+
+    // The control request is flushed in logic; F re-enters during UI using the same host snapshot.
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    key_down(&mut h, Key::F);
+    assert_eq!(
+        h.window_commands,
+        vec![
+            ViewportCommand::Fullscreen(false),
+            ViewportCommand::Maximized(true),
+            ViewportCommand::Maximized(false),
+            ViewportCommand::Fullscreen(true)
+        ]
+    );
+    assert!(h.app.ui.fullscreen && h.window_fullscreen && !h.window_maximized);
+    key_up(&mut h, Key::F);
+    h.window_commands.clear();
+    key_down(&mut h, Key::Escape);
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false), ViewportCommand::Maximized(true)]);
+    assert!(!h.window_fullscreen && h.window_maximized);
+}
+
+#[test]
+fn windows_reenter_after_presentation_timeout_preserves_maximized_restore() {
+    let (_lib, mut h) = demo_app("fullscreen-window-win-delayed-restore");
+    h.view.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h.window_maximized = true;
+    h.step();
+    key(&mut h, Key::F);
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+
+    // The exit and maximize were sent, but the host still reports the previous state.
+    h.window_fullscreen = true;
+    h.window_maximized = false;
+    h.time += 1.0;
+    h.step();
+    assert!(!h.app.window_fullscreen_transitioning());
+    h.window_commands.clear();
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+    assert_eq!(h.window_commands, vec![ViewportCommand::Maximized(false), ViewportCommand::Fullscreen(true)]);
+    h.step();
+    h.window_commands.clear();
+    assert!(h.app.run("view.fullScreenPreview", json!({})).is_ok());
+    h.step();
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(false), ViewportCommand::Maximized(true)]);
+}
