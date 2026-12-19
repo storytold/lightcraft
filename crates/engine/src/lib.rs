@@ -2532,7 +2532,7 @@ impl Session {
     }
 
     /// [`Session::people_in_view`] in the People view's order: the most photos first, or with `by_name` A to Z, ignoring
-    /// capitals (the order of the sidebar's People).
+    /// capitals; names that differ only in capitals keep a fixed order.
     pub fn people_in_view_sorted(&self, by_name: bool) -> Vec<lightcraft_catalog::Person> {
         let mut people = self.people_in_view();
         if by_name {
