@@ -414,6 +414,7 @@ fn replace_ui_state(app: &mut LightcraftApp, mut state: crate::UiState) {
     let ends_full_screen = app.ui.fullscreen && !state.fullscreen;
     state.window_fullscreen = app.ui.window_fullscreen;
     crate::docking::cancel_replaced_gesture(app, state.docking.as_ref());
+    state.slideshow = app.ui.slideshow.take();
     app.ui = state;
     if ends_full_screen {
         crate::panels::slideshow::end(app);

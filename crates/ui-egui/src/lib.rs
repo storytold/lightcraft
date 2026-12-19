@@ -458,8 +458,8 @@ pub struct LightcraftApp {
     pub hover_preview: Option<HoverPreview>,
     /// The window is in full screen (as last reported by the host, or as last requested).
     pub window_is_fullscreen: bool,
-    /// The last native fullscreen request, until the host reports its target state.
-    pub(crate) window_fullscreen_request_outstanding: Option<bool>,
+    /// Target and deadline of the last native fullscreen request awaiting the host.
+    pub(crate) window_fullscreen_request_outstanding: Option<(bool, f64)>,
     /// Full Screen Preview (`F`) took a windowed window into native full screen, so leaving
     /// preview restores the windowed state unless `view.enterFullScreen` took over meanwhile.
     pub(crate) fullscreen_preview_entered_window: bool,
