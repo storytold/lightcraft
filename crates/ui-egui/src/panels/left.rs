@@ -274,7 +274,7 @@ fn local_target(
 ) -> Result<FocusedFolder, local::RowLookupError> {
     let (place, path) = local::row_for(app, ctx, path, place, lookup)?;
     if local::at_disclosure_limit(&place, &path) {
-        return Ok(FocusedFolder::Leaf);
+        return Err(local::RowLookupError::Failure(format!("`{path}` is at the deepest level Local shows")));
     }
     if open || !local::branch_is_open(ctx, &place, &path) {
         local::require_listing(ctx, &path, lookup)?;

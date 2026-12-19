@@ -476,6 +476,8 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     std::fs::create_dir_all(base.join("shoot").join("RAW")).unwrap();
     std::fs::create_dir_all(base.join("fresh").join("deep")).unwrap();
     std::fs::create_dir_all(base.join(".private")).unwrap();
+    let deepest = base.join("a/b/c/d/e/f/g/h");
+    std::fs::create_dir_all(deepest.join("child")).unwrap();
     std::fs::write(base.join("notes.txt"), "").unwrap();
     let base_s = base.to_string_lossy().to_string();
     let outside = base.with_extension("outside").to_string_lossy().to_string();
@@ -514,6 +516,12 @@ fn folder_branch_automation_refuses_what_it_cannot_do() {
     ] {
         let r = execute(&mut h, "folder.expandAll", params.clone());
         assert_eq!(r["ok"], false, "{params}: {r}");
+    }
+
+    for params in [json!({"kind": "local", "path": deepest}), json!({"path": deepest})] {
+        let r = execute(&mut h, "folder.expandAll", params);
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap_or_default().contains("deepest level Local shows"), "{r}");
     }
 
     let spelled = format!("{}/", base.join("shoot").join(".").to_string_lossy());
