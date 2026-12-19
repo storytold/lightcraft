@@ -420,6 +420,166 @@ fn a_failed_thumbnail_is_retried_only_when_its_photo_changes() {
     assert!(r.request_needed(slot, 77, 10), "a missing file is tried again");
 }
 
+/// A photo whose file is missing, shown at two sizes at once (the grid and the filmstrip, the
+/// filmstrip and the loupe's look-ahead): each caller took the other's failure for another job
+/// and asked again, so the file failed, and was logged, once a frame while the app was open.
+#[test]
+fn a_failed_thumbnail_is_asked_once_at_each_size() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    let mut asked = 0;
+    for _ in 0..30 {
+        for size in [256, 512] {
+            crate::panels::grid::request_thumb(&mut app, id, size, 10);
+            let job = work.borrow_mut().jobs.pop();
+            if let Some((slot, job)) = job {
+                asked += 1;
+                let mut result = job.run();
+                result.rendered = Err("No such file or directory (os error 2)".into());
+                finish(&mut app, &work, &ctx, slot, result);
+            }
+        }
+    }
+    assert!(app.renderer.thumb_failure(id).is_some(), "the cells show the failure");
+    assert!(asked <= 2, "each size is asked once: asked {asked} times in 30 frames");
+    // the photo changing is still a reason to try again
+    app.session.catalog.apply(Op::SetRating { id, rating: 2 }).unwrap();
+    app.renderer.poll(&ctx, &mut app.session);
+    crate::panels::grid::request_thumb(&mut app, id, 256, 10);
+    assert!(app.renderer.is_pending(Slot::Thumb(id)), "asked again once its photo changed");
+}
+
+/// A failure can depend on the size (a brush budget counted at the output size) and another size can
+/// still be cached, so a thumbnail that failed at 512 is still asked for at 256; once 256 has failed
+/// too, neither is asked again.
+#[test]
+fn a_thumbnail_failed_at_one_size_is_still_asked_at_another() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    for (size, why) in [(512, "asked at the first size"), (256, "another size is asked once")] {
+        crate::panels::grid::request_thumb(&mut app, id, size, 10);
+        assert!(app.renderer.is_pending(Slot::Thumb(id)), "{why}");
+        let jobs = std::mem::take(&mut work.borrow_mut().jobs);
+        for (slot, job) in jobs {
+            let mut result = job.run();
+            result.rendered = Err("over the brush budget".into());
+            finish(&mut app, &work, &ctx, slot, result);
+        }
+    }
+    for size in [512, 256] {
+        crate::panels::grid::request_thumb(&mut app, id, size, 10);
+    }
+    assert!(work.borrow().jobs.is_empty(), "both sizes failed: none is asked again");
+    assert!(!app.renderer.is_pending(Slot::Thumb(id)));
+}
+
+/// A failure must not outlive the missing file: when its drive comes
+/// back (found back, with no library change), the photo is asked for again at another size.
+#[test]
+fn a_missing_file_found_back_is_asked_again_at_another_size() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (mut app, work, ctx) = fixture();
+    let here = Arc::new(AtomicBool::new(false));
+    let probe = {
+        let h = here.clone();
+        move || -> lightcraft_engine::availability::ExistsProbe {
+            let h = h.clone();
+            Arc::new(move |_| h.load(Ordering::SeqCst))
+        }
+    };
+    app.session.media.availability.set_probe(probe());
+    let id = PhotoId(1);
+    for size in [256, 512] {
+        crate::panels::grid::request_thumb(&mut app, id, size, 10);
+        let job = work.borrow_mut().jobs.pop();
+        if let Some((slot, job)) = job {
+            let mut result = job.run();
+            result.rendered = Err("No such file or directory (os error 2)".into());
+            finish(&mut app, &work, &ctx, slot, result);
+        }
+    }
+    assert!(app.renderer.thumb_failure(id).is_some());
+    // another file found gone or back: this one is still missing, so its failure stands
+    app.session.media.availability.set_probe(probe());
+    app.renderer.poll(&ctx, &mut app.session);
+    crate::panels::grid::request_thumb(&mut app, id, 512, 10);
+    assert!(!app.renderer.is_pending(Slot::Thumb(id)), "still missing: not asked again");
+    // its drive is back
+    here.store(true, Ordering::SeqCst);
+    app.session.media.availability.set_probe(probe());
+    app.renderer.poll(&ctx, &mut app.session);
+    crate::panels::grid::request_thumb(&mut app, id, 512, 10);
+    assert!(app.renderer.is_pending(Slot::Thumb(id)), "found back: asked again");
+}
+
+/// Compare asks for its tiles' thumbnails at 256 px, outside `grid::request_thumb`, while the
+/// filmstrip under it asks at 512 px on a 2x display, first in the frame. Compare's request
+/// replaces the filmstrip's, so the failure that comes back is Compare's: each size is asked once,
+/// then neither again, or the two would ask again every frame.
+#[test]
+fn a_failed_thumbnail_in_compare_and_the_filmstrip_is_asked_once_each() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    let mut asked = 0;
+    for _ in 0..30 {
+        crate::panels::grid::request_thumb(&mut app, id, 512, 8);
+        crate::panels::compare::request_thumb(&mut app, id);
+        let jobs = std::mem::take(&mut work.borrow_mut().jobs);
+        for (slot, job) in jobs {
+            asked += 1;
+            let mut result = job.run();
+            result.rendered = Err("No such file or directory (os error 2)".into());
+            finish(&mut app, &work, &ctx, slot, result);
+        }
+    }
+    assert!(app.renderer.thumb_failure(id).is_some(), "the tiles show the failure");
+    assert!(asked <= 4, "asked {asked} times in 30 frames");
+}
+
+/// A healthy photo shown by Compare (256 px) over the filmstrip (512 px on a 2x display) settles:
+/// once the 256 px thumbnail has arrived the filmstrip's request is no longer held, and Compare
+/// must not replace it with its own every frame.
+#[test]
+fn compare_and_the_filmstrip_settle_on_a_healthy_thumbnail() {
+    let (mut app, work, ctx) = fixture();
+    let id = PhotoId(1);
+    let mut asked = 0;
+    for _ in 0..30 {
+        crate::panels::grid::request_thumb(&mut app, id, 512, 8);
+        crate::panels::compare::request_thumb(&mut app, id);
+        let jobs = std::mem::take(&mut work.borrow_mut().jobs);
+        for (slot, job) in jobs {
+            asked += 1;
+            finish(&mut app, &work, &ctx, slot, job.run());
+        }
+    }
+    assert!(app.renderer.thumb(id).is_some(), "the tile shows a thumbnail");
+    assert!(asked <= 3, "asked {asked} times in 30 frames");
+}
+
+/// An unedited raw's thumbnail is its camera preview alone (no render behind it), so a missing
+/// file fails in the quick slot. Asked at two sizes, each size asks once, then neither again
+/// (`missing_or_failed_larger_embedded_preview_does_not_cover_a_smaller_cell`).
+#[test]
+fn a_failed_camera_preview_is_asked_once_at_each_size() {
+    let (mut app, _work, ctx) = raw_quick_fixture();
+    app.renderer.pool = JobPool::new(0);
+    app.session.media.preview_loader = Some(Arc::new(|_, _| None));
+    app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("No such file or directory (os error 2)".into())));
+    let id = PhotoId(1);
+    let mut asked = 0;
+    for _ in 0..30 {
+        for size in [512, 256] {
+            crate::panels::grid::request_thumb(&mut app, id, size, 10);
+            asked += app.renderer.pool.run_inline(8);
+            app.renderer.poll(&ctx, &mut app.session);
+        }
+    }
+    assert!(app.renderer.failure(Slot::ThumbQuick(id)).is_some(), "the camera preview failed");
+    assert!(!app.renderer.is_pending(Slot::Thumb(id)), "no render of the raw behind it");
+    assert!(asked <= 2, "asked {asked} times in 30 frames");
+}
+
 /// A quick thumbnail that answered "online only" is asked for again when a library change touches its photo, not
 /// only the regular thumbnail slot; another photo's change leaves it.
 #[test]
@@ -479,6 +639,53 @@ fn a_fast_draft_is_drawn_in_the_frame_that_asked_for_it() {
     r.wait_for_draft(&ctx, &mut s, budget);
     assert!(!r.is_pending(Slot::Main));
     assert_eq!(r.textures.get(&Slot::Main).map(|t| t.key), want);
+}
+
+/// While a render runs, the window is not asked for frames at 60 fps: polling asks for a late
+/// safety frame only. The pool's worker asks for one soon, for the root viewport, when the render
+/// finishes, and the next poll turns it into the texture.
+#[test]
+fn a_pending_render_lets_the_window_sleep_until_a_worker_wakes_it() {
+    use std::time::Duration;
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = std::sync::Mutex::new(released);
+    let mut s = Session::new();
+    s.media.file_loader = Some(Arc::new(move |_, _, _| {
+        let _ = released.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(Duration::from_secs(10));
+        Ok((lightcraft_raster::Rgb32f::new(8, 8), Default::default()))
+    }));
+    s.catalog.apply(Op::AddPhoto { photo: Box::new((*photo()).clone()) }).unwrap();
+    let mut r = Renderer::with_worker_threads(1);
+    let ctx = egui::Context::default();
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<(egui::ViewportId, Duration)>::new()));
+    let seen = asked.clone();
+    ctx.set_request_repaint_callback(move |info| seen.lock().unwrap_or_else(|e| e.into_inner()).push((info.viewport_id, info.delay)));
+    let raw = egui::RawInput::default();
+    let poll = |r: &mut Renderer, s: &mut Session| {
+        let _ = ctx.run_logic(&raw, |ctx| {
+            r.poll(ctx, s);
+        });
+    };
+    r.request(Slot::Main, s.render_job(PhotoId(1), 32, 32, false, true).unwrap(), 100);
+    // (the first passes of a context ask for frames at once, which would hide the renderer's)
+    for _ in 0..3 {
+        poll(&mut r, &mut s);
+    }
+    asked.lock().unwrap().clear();
+    poll(&mut r, &mut s);
+    assert!(r.is_pending(Slot::Main));
+    let got = asked.lock().unwrap().clone();
+    assert!(!got.is_empty() && got.iter().all(|(_, d)| *d > Duration::from_millis(100)), "no quick frame while it runs: {got:?}");
+    // the render ends with no poll: the worker alone asks for a frame
+    asked.lock().unwrap().clear();
+    drop(release);
+    let t0 = std::time::Instant::now();
+    while !asked.lock().unwrap().iter().any(|(v, d)| *v == egui::ViewportId::ROOT && *d <= Duration::from_millis(50)) {
+        assert!(t0.elapsed() < Duration::from_secs(10), "the worker never asked for a frame: {:?}", asked.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    poll(&mut r, &mut s);
+    assert!(!r.is_pending(Slot::Main) && r.textures.contains_key(&Slot::Main));
 }
 
 #[derive(Default)]
@@ -2647,4 +2854,140 @@ fn a_thumbnail_error_after_an_online_only_quick_answer_replaces_it() {
     result.rendered = Err("bad header".into());
     finish(&mut app, &work, &ctx, slot, result);
     assert_eq!(app.renderer.thumb_failure(id), Some("bad header"));
+}
+
+/// A profile imported again keeps the photo's `Arc` (only the session's profiles change), which is how a thumbnail
+/// record knows its photo: a profile whose content changed makes the records of the photos that use it stale, so the
+/// grid and filmstrip ask for their thumbnails again, while one imported again unchanged, or another profile
+/// changing, keeps them (and their cached pictures).
+#[test]
+fn a_profile_reimported_with_other_content_refreshes_its_photos_thumbnails() {
+    use lightcraft_pipeline::imported::{ImportedProfiles, Registration};
+    let look = |contrast: f64| {
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.light.contrast = contrast;
+        Registration { look: Some(lightcraft_pipeline::profiles::Look::new(&d, true)), ..Default::default() }
+    };
+    let mut catalog = Catalog::default();
+    let mut p = (*photo()).clone();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:thumb-refresh".into();
+    p.develop = Arc::new(d);
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut profiles = ImportedProfiles::default();
+    profiles.set("lut:thumb-refresh", look(20.0));
+    profiles.set("lut:thumb-other", look(10.0));
+    let mut r = Renderer::default();
+    r.follow_profiles(&profiles);
+    let remember = |r: &mut Renderer| {
+        r.remember_thumb(&ph, 384, 77, false, 10);
+        r.pending.insert(Slot::Thumb(PhotoId(1)), (77, 10));
+    };
+    remember(&mut r);
+    assert!(r.thumb_current(&ph, 384, 10));
+    // imported again unchanged (a new registration, the same content): still current
+    let mut again = profiles.clone();
+    again.set("lut:thumb-refresh", look(20.0));
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10), "an unchanged import keeps the thumbnail");
+    // another profile's content changed: still current
+    again.set("lut:thumb-other", look(-30.0));
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10), "another profile's change keeps it");
+    // this photo's profile changed: asked for again
+    again.set("lut:thumb-refresh", look(60.0));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the photo's profile changed: its thumbnail is stale");
+    // and once asked for again, it is current until the next change
+    remember(&mut r);
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10));
+    // deleted: stale too
+    again.remove("lut:thumb-refresh");
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the photo's profile was deleted");
+}
+
+/// A profile imported again with only its camera restriction changed renders otherwise for the photos it now fits or
+/// no longer fits: their thumbnail records are stale, as their render keys changed; imported again unchanged, they
+/// stay. (Before, the catalogues compared equal, so the grid kept the old thumbnails under the old keys.)
+#[test]
+fn a_profile_reimported_with_only_another_camera_refreshes_its_photos_thumbnails() {
+    use lightcraft_pipeline::imported::{ImportedProfiles, Registration};
+    let made_for = |camera: &str| Registration {
+        look: Some(lightcraft_pipeline::profiles::Look::new(&lightcraft_develop::DevelopSettings::default(), true)),
+        camera: Some(camera.to_string()),
+        ..Default::default()
+    };
+    let mut catalog = Catalog::default();
+    let mut p = (*photo()).clone();
+    p.meta.camera = "Synthetic S1".into();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:thumb-recamera".into();
+    p.develop = Arc::new(d);
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut profiles = ImportedProfiles::default();
+    profiles.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    let mut r = Renderer::default();
+    r.follow_profiles(&profiles);
+    let remember = |r: &mut Renderer| {
+        r.remember_thumb(&ph, 384, 77, false, 10);
+        r.pending.insert(Slot::Thumb(PhotoId(1)), (77, 10));
+    };
+    remember(&mut r);
+    let mut again = profiles.clone();
+    again.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10), "an unchanged import keeps the thumbnail");
+    // now made for this photo's camera: it renders with it from here on
+    again.set("lut:thumb-recamera", made_for("Synthetic S1"));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the profile now fits this photo: its thumbnail is stale");
+    remember(&mut r);
+    // and back to another camera: it renders without it again
+    again.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the profile no longer fits this photo");
+}
+
+/// The grid (and filmstrip, which asks the same way) after a profile is imported again: unchanged, the thumbnail it
+/// shows stays and no job is built; with other content, it is asked for again under a new key.
+#[test]
+fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
+    use lightcraft_pipeline::imported::Registration;
+    let look = |contrast: f64| {
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.light.contrast = contrast;
+        Registration { look: Some(lightcraft_pipeline::profiles::Look::new(&d, true)), ..Default::default() }
+    };
+    let mut s = Session::new();
+    s.media.imported_profiles.set("lut:grid-refresh", look(20.0));
+    let mut p = (*photo()).clone();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:grid-refresh".into();
+    p.develop = Arc::new(d);
+    let (mut app, work, ctx) = fixture_with(s, p);
+    request(&mut app);
+    let (slot, job) = take_job(&work);
+    let first = job.key;
+    finish(&mut app, &work, &ctx, slot, job.run());
+    request(&mut app);
+    assert_eq!(app.renderer.thumb_jobs_built, 1);
+    // imported again, the same content
+    app.session.media.imported_profiles.set("lut:grid-refresh", look(20.0));
+    app.renderer.poll(&ctx, &mut app.session);
+    for _ in 0..10 {
+        request(&mut app);
+    }
+    assert_eq!(app.renderer.thumb_jobs_built, 1, "an unchanged import keeps the thumbnail");
+    assert!(work.borrow().jobs.is_empty());
+    // imported again with other content
+    app.session.media.imported_profiles.set("lut:grid-refresh", look(60.0));
+    app.renderer.poll(&ctx, &mut app.session);
+    request(&mut app);
+    assert_eq!(app.renderer.thumb_jobs_built, 2, "the changed profile's thumbnail is asked for again");
+    let (_, job) = take_job(&work);
+    assert_ne!(job.key, first, "under the new content's key");
 }
