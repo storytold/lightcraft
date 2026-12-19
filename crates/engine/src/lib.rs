@@ -653,6 +653,8 @@ pub struct Session {
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
+    /// Copies handed to an importer and placements awaiting a catalog retry.
+    pub(crate) watched_copies: import::WatchedCopies,
     /// Keyword sets (⌥1–⌥9 apply the current set's keywords), the one in use (`None` = Recent
     /// Keywords) and the recently added keywords, newest first.
     pub keyword_sets: Vec<cmd::keywords::KeywordSet>,
@@ -845,6 +847,7 @@ impl Session {
             captured_edited: Default::default(),
             captured_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
+            watched_copies: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,
             recent_keywords: Vec::new(),

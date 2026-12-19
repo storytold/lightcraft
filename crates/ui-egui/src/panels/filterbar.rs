@@ -28,8 +28,8 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 pub const HEIGHT: f32 = 40.0;
-/// Bar width (points) below which the controls take two rows.
-const WIDE: f32 = 1380.0;
+/// Bar width (points) below which the controls take two rows: one row needs 1672 with the default labels.
+const WIDE: f32 = 1680.0;
 
 /// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
@@ -276,7 +276,8 @@ enum PresetAction {
 
 /// The saved filters: apply one (right-click deletes it) or save the current filter.
 fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, filtering: bool) {
-    let face = dropdown_face(ui, "filterPresets", crate::i18n::tr("Presets"), false);
+    let title = crate::i18n::tr_ctx(crate::i18n::FILTER_BAR_CONTEXT, "Presets");
+    let face = dropdown_face(ui, "filterPresets", title, false);
     if !measuring(ui) {
         register(ui, "button:filterPresets", face.rect);
     }
@@ -286,7 +287,7 @@ fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, filtering: bool) {
     let names: Vec<String> = app.session.filter_presets.iter().map(|f| f.name.clone()).collect();
     let mut action = None;
     note_opening(ui, &face);
-    let menu = Menu::new(crate::i18n::tr("Presets")).id_salt("filter-presets-menu").opened_by(&face, Trigger::Click).show(ui, |ui, _| {
+    let menu = Menu::new(title).id_salt("filter-presets-menu").opened_by(&face, Trigger::Click).show(ui, |ui, _| {
         // a preset's name is the user's: shown as written, never read for a mnemonic marker
         for name in &names {
             let row = MenuItem::new(name.replace('&', "&&")).id_salt(("filter-preset", name.as_str())).show(ui);
