@@ -18,13 +18,13 @@
 //!   the call only plans it and returns; a frontend calls `folder.metadataPump` every frame, which
 //!   does photos for a few milliseconds and ends the job after the last, so the window keeps
 //!   drawing, the row shows its count and its ✕ (or `activity.cancel`) stops the job at the next
-//!   pump (a stopped job nobody pumps is ended by the next folder command, a stopped read then
-//!   committing what it read as its own undo step). One job runs at a time; opening another
+//!   pump (a stopped job, or one nobody has pumped for [`IDLE_LIMIT`], is ended by the next folder
+//!   command, a read then committing what it had read as its own undo step). One job runs at a time; opening another
 //!   library drops it. The work never goes through the automatic sidecar writes: an explicit
 //!   save writes its files before it reports.
-//!   Which photos share a stem sidecar is worked out again whenever the catalog changed since the
-//!   last photo (never during a plain call), so a file imported while a paced job waits is
-//!   named as the photo commands would name it.
+//!   Which photos share a stem sidecar is worked out again whenever the catalog or the library's
+//!   sidecar naming changed since the last photo (a save's own catalog change doesn't count), so a
+//!   file imported while a paced job waits is named as the photo commands would name it.
 //! - **Cancel** is checked before each photo. A canceled save keeps the sidecars already
 //!   written. A canceled read commits what it has read so far as one undo step. Either way the
 //!   result has `cancelled: true`, and `done` of `total` says how far it got.
@@ -43,9 +43,9 @@ use std::time::Duration;
 use lightcraft_catalog::{Filter, Op, Photo, PhotoId, Sort, Source};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
+use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::activity::{Cancel, TaskGuard};
-use crate::sidecar::{SidecarLookup, StemOwners};
+use crate::sidecar::{SidecarLookup, SidecarNaming, StemOwners};
 use crate::{Result, Session};
 
 /// What a job does with each photo's file.
@@ -89,6 +89,28 @@ struct Read {
     photo: Arc<Photo>,
     op: Op,
     from: String,
+    /// What reading its sidecar had to say; reported only when the read is committed.
+    warnings: Vec<crate::import::ImportWarning>,
+}
+
+/// How long a background job may wait without a `folder.metadataPump` before the next folder command ends it:
+/// a client that started one and never pumps it (the app doesn't yet) must not block every later folder command.
+const IDLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Whether the photo is still as it was when its sidecar was read, as far as that read goes: the fields a read of a
+/// sidecar sets are as they were, and the photo is in the library and has the file it had. Any other change (the
+/// engine's own bookkeeping, such as a focus scan or an as-shot white balance read) leaves the read valid.
+fn unchanged_for_read(now: &Arc<Photo>, then: &Arc<Photo>) -> bool {
+    Arc::ptr_eq(now, then)
+        || (now.in_library()
+            && now.source == then.source
+            && now.rating == then.rating
+            && now.flag == then.flag
+            && now.label == then.label
+            && now.meta == then.meta
+            && now.captured == then.captured
+            && now.sidecar_read_profile == then.sidecar_read_profile
+            && now.develop == then.develop)
 }
 
 /// A folder's metadata save or read in progress: planned without touching the disk, advanced one
@@ -102,6 +124,11 @@ pub struct FolderMetadataJob {
     naming: Naming,
     /// The catalog revision `naming` was worked out at.
     revision: u64,
+    /// The library's sidecar naming and region frame `naming` was worked out with (`library.xmpPreferences` changes them
+    /// without a catalog change).
+    prefs: (SidecarNaming, lightcraft_meta::RegionFrame),
+    /// When the job was planned or last pumped ([`IDLE_LIMIT`]).
+    last_active: web_time::Instant,
     cancelled: bool,
     written: Vec<String>,
     merged: Vec<String>,
@@ -155,6 +182,8 @@ impl FolderMetadataJob {
             task,
             naming,
             revision: s.catalog.revision,
+            prefs: (s.xmp.naming, s.xmp.region_frame),
+            last_active: web_time::Instant::now(),
             cancelled: false,
             written: Vec::new(),
             merged: Vec::new(),
@@ -163,6 +192,14 @@ impl FolderMetadataJob {
             warnings: Vec::new(),
             failed: Vec::new(),
         })
+    }
+
+    /// Makes the job look as if nobody had pumped it for longer than [`IDLE_LIMIT`].
+    #[cfg(test)]
+    pub(crate) fn pretend_idle(&mut self) {
+        if let Some(then) = web_time::Instant::now().checked_sub(IDLE_LIMIT + Duration::from_secs(1)) {
+            self.last_active = then;
+        }
     }
 
     /// The photos the folder held when the job was planned.
@@ -190,21 +227,23 @@ impl FolderMetadataJob {
             self.cancelled = true;
             return false;
         }
-        // a file imported or relinked since may now share a stem with these photos: name from the catalog as it is
-        if self.revision != s.catalog.revision {
+        // a file imported or relinked since may now share a stem with these photos, and the library's naming may have
+        // changed: name from the catalog and the preferences as they are
+        if self.revision != s.catalog.revision || self.prefs != (s.xmp.naming, s.xmp.region_frame) {
             let ids: Vec<PhotoId> = self.items.iter().map(|i| i.id).collect();
             self.naming = match &self.naming {
                 Naming::Save(_) => Naming::Save(StemOwners::among(&s.catalog, &ids)),
                 Naming::Read(_) => Naming::Read(s.sidecar_lookups(&ids)),
             };
             self.revision = s.catalog.revision;
+            self.prefs = (s.xmp.naming, s.xmp.region_frame);
         }
         let Some(item) = self.items.get(self.next) else { return false };
         let id = item.id;
         if let Some(name) = std::path::Path::new(&item.path).file_name() {
             self.task.detail(&name.to_string_lossy());
         }
-        let in_place = s.catalog.photo(id).is_some_and(|p| !p.deleted && matches!(&p.source, Source::File { path } if *path == item.path));
+        let in_place = s.catalog.photo(id).is_some_and(|p| p.in_library() && matches!(&p.source, Source::File { path } if *path == item.path));
         if !in_place {
             self.failed.push(json!({"id": id.0, "error": "the photo was deleted, moved or relinked while the folder was being done"}));
         } else {
@@ -219,16 +258,20 @@ impl FolderMetadataJob {
                             self.backups.push(json!({"path": path, "backup": b.display().to_string()}));
                         }
                         self.written.push(path);
+                        // the save's own catalog change (the photo's sidecar read profile) moves no stem: the naming stands
+                        self.revision = s.catalog.revision;
                     }
-                    Err(e) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
+                    Err(e) => {
+                        self.revision = s.catalog.revision;
+                        self.failed.push(json!({"id": id.0, "error": e.to_string()}));
+                    }
                 },
                 Naming::Read(lookups) => {
                     let lookup = lookups.get(self.next).copied().unwrap_or_else(|| s.sidecar_lookup(id));
                     let photo = s.catalog.photo(id).cloned();
                     match (s.read_sidecar_op_named(id, lookup), photo) {
-                        (Ok(Some((op, from, mut warnings))), Some(photo)) => {
-                            self.reads.push(Read { id, photo, op, from: from.display().to_string() });
-                            self.warnings.append(&mut warnings);
+                        (Ok(Some((op, from, warnings))), Some(photo)) => {
+                            self.reads.push(Read { id, photo, op, from: from.display().to_string(), warnings });
                         }
                         (Ok(_), None) | (Ok(None), _) => self.failed.push(json!({"id": id.0, "error": "no XMP sidecar or embedded XMP"})),
                         (Err(e), _) => self.failed.push(json!({"id": id.0, "error": e.to_string()})),
@@ -253,15 +296,16 @@ impl FolderMetadataJob {
                 let mut ops = Vec::new();
                 let mut read = Vec::new();
                 for r in std::mem::take(&mut self.reads) {
-                    if s.catalog.photo(r.id).is_some_and(|now| Arc::ptr_eq(now, &r.photo)) {
+                    if s.catalog.photo(r.id).is_some_and(|now| unchanged_for_read(now, &r.photo)) {
                         ops.push(r.op);
+                        self.warnings.extend(r.warnings);
                         read.push(json!({"id": r.id.0, "from": r.from}));
                     } else {
                         self.failed.push(json!({"id": r.id.0, "error": "the photo changed while the folder was being read (an edit, or an update made in the background): read it again"}));
                     }
                 }
                 if !ops.is_empty() {
-                    s.commit("Read Metadata from Files", Op::Batch { ops })?;
+                    s.commit_keeping_wb("Read Metadata from Files", Op::Batch { ops })?;
                     // the sidecars just read are not written back (see the module docs)
                     s.skip_auto_write = true;
                 }
@@ -284,15 +328,20 @@ impl FolderMetadataJob {
 fn run(s: &mut Session, p: &Value, direction: Direction) -> Result<Value> {
     let c = direction.command();
     let folder = str_param(p, "path").ok_or_else(|| bad(c, "missing `path`"))?;
-    // a waiting job whose row was stopped has nobody left to end it when no frontend pumps: end it here
-    if let Some(stopped) = s.folder_metadata.take_if(|j| j.task.is_cancelled()) {
-        stopped.finish(s)?;
+    let background =
+        p.get("background").map(|v| v.as_bool().ok_or_else(|| bad(c, "`background` must be true or false"))).transpose()?.unwrap_or(false);
+    // a waiting job whose row was stopped, or that nobody has pumped for a while, has nobody left to end it when no
+    // frontend pumps: end it here. Its own failure is its result's loss, not this command's.
+    if let Some(stopped) = s.folder_metadata.take_if(|j| j.task.is_cancelled() || j.last_active.elapsed() >= IDLE_LIMIT)
+        && let Err(e) = stopped.finish(s)
+    {
+        log::warn!("{c}: ending the earlier folder job failed: {e}");
     }
     if s.folder_metadata.is_some() {
         return Err(bad(c, "a folder's metadata is already being saved or read: let it finish, or stop it in the activity stack"));
     }
     let mut job = FolderMetadataJob::plan(s, direction, folder)?;
-    if bool_or(p, "background", false) {
+    if background {
         let total = job.total();
         s.folder_metadata = Some(job);
         return Ok(json!({"started": true, "total": total}));
@@ -307,6 +356,7 @@ fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     let budget = Duration::from_millis(p.get("budgetMs").and_then(Value::as_u64).unwrap_or(10).clamp(0, 1000));
     let Some(mut job) = s.folder_metadata.take() else { return Ok(json!({"running": false})) };
     let began = web_time::Instant::now();
+    job.last_active = began;
     // (the job is out of the session while it works, so a panic below drops it and its row)
     let more = loop {
         if !job.step(s) {
@@ -331,7 +381,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Metadata to Files",
             [],
             None,
-            "{path, background?: false} — as photo.saveMetadataToFile for every library photo imported from the folder or a folder inside it (not Local-only browse records, Recently Deleted or virtual copies), with a row in the activity stack (`saveMetadata`); a photo whose file can't be written lands in `failed` and the rest go on. Plain, it does every photo before it returns → {total, done, cancelled, written: [path], merged: [path], backups: [{path, backup}], failed: [{id, error}]}. With `background: true` it only plans the work → {started, total}; each `folder.metadataPump` call (the caller repeats it; the app doesn't yet) then does it a few milliseconds at a time, and the row's ✕ or `activity.cancel` stops it (the sidecars already written stay)",
+            "{path, background?: false} — as photo.saveMetadataToFile for every library photo imported from the folder or a folder inside it (not Local-only browse records, Recently Deleted or virtual copies), with a row in the activity stack (`saveMetadata`); a photo whose file can't be written lands in `failed` and the rest go on. Plain, it does every photo before it returns → {total, done, cancelled, written: [path], merged: [path], backups: [{path, backup}], failed: [{id, error}]}. With `background: true` it only plans the work → {started, total}; each `folder.metadataPump` call (the caller repeats it; the app doesn't yet) then does it a few milliseconds at a time, and the row's ✕ or `activity.cancel` stops it (the sidecars already written stay); a job nobody pumps for a minute is ended by the next folder command",
             always,
             |s, p| run(s, p, Direction::Save)
         ),
@@ -340,7 +390,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Read Metadata from Files",
             [],
             None,
-            "{path, background?: false} — as photo.readMetadataFromFile for every library photo imported from the folder or a folder inside it (not Local-only browse records, Recently Deleted or virtual copies), with a row in the activity stack (`readMetadata`): one undo step, never writes the sidecars it reads, even with auto-write on; a photo without a readable sidecar lands in `failed` and the rest go on, and so does one edited while a background read ran. Plain, it does every photo before it returns → {total, done, cancelled, read: [{id, from}], failed: [{id, error}], warnings?}. With `background: true` it only plans the work → {started, total}; `folder.metadataPump` then does it, and a stopped read commits what it had read",
+            "{path, background?: false} — as photo.readMetadataFromFile for every library photo imported from the folder or a folder inside it (not Local-only browse records, Recently Deleted or virtual copies), with a row in the activity stack (`readMetadata`): one undo step, never writes the sidecars it reads, even with auto-write on; a photo without a readable sidecar lands in `failed` and the rest go on, and so does one edited while a background read ran. Plain, it does every photo before it returns → {total, done, cancelled, read: [{id, from}], failed: [{id, error}], warnings?}. With `background: true` it only plans the work → {started, total}; `folder.metadataPump` then does it, and a stopped read (or one nobody pumps for a minute) commits what it had read when the next folder command ends it",
             always,
             |s, p| run(s, p, Direction::Read)
         ),

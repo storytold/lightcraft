@@ -501,3 +501,76 @@ fn a_file_imported_while_a_background_save_waits_is_named_as_the_photo_command_w
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+#[test]
+fn a_background_job_nobody_pumps_for_long_does_not_block_the_next_one() {
+    let mut f = Fixture::new("bg-idle");
+    f.s.execute("folder.saveMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
+    assert!(f.s.execute("folder.saveMetadata", &json!({"path": f.folder("b")})).is_err(), "a job that was pumped lately still blocks");
+    f.s.folder_metadata.as_mut().unwrap().pretend_idle();
+    let r = f.s.execute("folder.saveMetadata", &json!({"path": f.folder("b")})).unwrap();
+    assert_eq!(count(&r, "written"), 1, "{r}");
+    assert!(f.s.activity.list().is_empty(), "the idle job's row ended");
+}
+
+#[test]
+fn a_background_flag_of_the_wrong_type_is_refused_not_run_at_once() {
+    let mut f = Fixture::new("bg-type");
+    f.rate_all(3);
+    for bad in [json!("true"), json!(1), json!(null), json!([true])] {
+        for cmd in ["folder.saveMetadata", "folder.readMetadata"] {
+            assert!(f.s.execute(cmd, &json!({"path": f.folder("a"), "background": bad})).is_err(), "{cmd} {bad}");
+        }
+    }
+    assert!(!f.sidecar("a/one.xmp").exists(), "nothing was written");
+    assert!(f.s.folder_metadata.is_none());
+}
+
+#[test]
+fn a_photo_the_engine_touched_while_a_background_read_waits_is_still_read() {
+    let mut f = Fixture::new("bg-read-bookkeeping");
+    saved_at_three(&mut f);
+    f.s.execute("folder.readMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
+    f.s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    f.s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    // an op on a field the sidecar doesn't set, as the engine's own bookkeeping makes
+    let (one, two) = (f.id("one.png"), f.id("two.png"));
+    f.s.execute_fn("test.bookkeeping", |s| {
+        for id in [one, two] {
+            s.apply_system(Op::SetSourceWb { id, wb: Some((1.0, 1.0)), relative: Some(true) })?;
+        }
+        Ok(Value::Null)
+    })
+    .unwrap();
+    let r = pump_until_done(&mut f, 10);
+    assert_eq!((count(&r["result"], "read"), count(&r["result"], "failed")), (3, 0), "{r}");
+}
+
+#[test]
+fn a_photo_made_local_only_while_a_background_save_waits_is_not_written() {
+    let mut f = Fixture::new("bg-save-local");
+    f.s.execute("folder.saveMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
+    let one = f.id("one.png");
+    f.s.execute_fn("test.local", |s| s.apply_system(Op::SetLocal { id: one, local: true }).map(|()| Value::Null)).unwrap();
+    let r = pump_until_done(&mut f, 10);
+    assert_eq!((count(&r["result"], "written"), count(&r["result"], "failed")), (2, 1), "{r}");
+    assert!(!f.sidecar("a/one.xmp").exists());
+}
+
+#[test]
+fn a_paced_read_follows_a_change_of_the_sidecar_naming() {
+    let mut f = Fixture::new("bg-read-naming");
+    saved_at_three(&mut f);
+    // the same photos' `<file>.xmp` sidecars say 4
+    f.rate_all(4);
+    f.s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    let ids: Vec<u64> = f.s.catalog.photos().map(|p| p.id.0).collect();
+    f.s.execute("photo.saveMetadataToFile", &json!({"ids": ids})).unwrap();
+    f.rate_all(1);
+    f.s.execute("library.xmpPreferences", &json!({"naming": "stem"})).unwrap();
+    f.s.execute("folder.readMetadata", &json!({"path": f.folder("a"), "background": true})).unwrap();
+    f.s.execute("library.xmpPreferences", &json!({"naming": "full"})).unwrap();
+    let r = pump_until_done(&mut f, 10);
+    assert_eq!((count(&r["result"], "read"), count(&r["result"], "failed")), (3, 0), "{r}");
+    assert_eq!(f.rating("one.png"), 4, "read by the naming in force when it ran: {r}");
+}

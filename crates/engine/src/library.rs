@@ -1023,8 +1023,7 @@ impl Session {
         })?;
         let sidecar_notice = self.finish_sidecar_retries()?;
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
-        // Photo ids belong to one library; a folder's metadata job and denoise work must not carry into the next.
-        self.folder_metadata = None;
+        // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
         self.media.denoise.clear();
         // what was learned about the old library's faces is saved, and none of it carries over (photo ids are per library)
@@ -1037,6 +1036,8 @@ impl Session {
         static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
         self.catalog = catalog;
+        // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
+        self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
         let dropped = self.activity.library_changed();
         if dropped > 0 {
