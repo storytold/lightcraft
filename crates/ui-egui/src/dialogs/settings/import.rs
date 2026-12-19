@@ -5,6 +5,8 @@ use craft::ui::contract::{Bind, Props as _, Show as _};
 use super::general::{cameras, preset_combo};
 use super::widgets::{button_width, check, choices, field, heading, hint, path_label, row};
 use super::{LightcraftApp, RichText, Tokens, json};
+use crate::dialogs::import::{DEFAULT_FOLDER_TEMPLATE, folder_param, missing_date_picker, organize_picker};
+use lightcraft_engine::import::Organize;
 
 fn auto_import_measuring(ui: &egui::Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
@@ -60,6 +62,116 @@ fn camera_entries(app: &LightcraftApp, ui: &egui::Ui, raw_default: &str) -> std:
     let entries = Arc::new(entries);
     ui.data_mut(|data| data.insert_temp(cache, (generation, language, Arc::clone(&entries))));
     entries
+}
+
+fn auto_layout(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let d = &app.session.import_defaults;
+    let mut missing = d.auto_missing_date;
+    let mut layout = d.auto_organize.as_deref().and_then(Organize::parse).unwrap_or_default();
+    let key = match layout {
+        Organize::ByDay => "date",
+        Organize::ByMonth => "month",
+        Organize::YearMonth => "yearMonth",
+        Organize::Flat => "flat",
+        Organize::Template(_) => "custom",
+    };
+    let draft = egui::Id::unique(("auto-template", app.session.library.as_ref().map(|l| &l.dir)));
+    // (the last saved custom template: picking a preset and then Custom again brings it back)
+    let last = egui::Id::unique(("auto-last-template", app.session.library.as_ref().map(|l| &l.dir)));
+    if let Organize::Template(saved) = &layout
+        && !auto_import_measuring(ui)
+    {
+        ui.data_mut(|m| m.insert_temp(last, saved.clone()));
+    }
+    let picked = row(ui, t, "Folders", |ui| organize_picker(ui, "settingsAutoOrganize", key));
+    if let Some(next) = picked.filter(|next| next != key) {
+        let value =
+            if next == "custom" { ui.data(|m| m.get_temp::<String>(last)).unwrap_or_else(|| DEFAULT_FOLDER_TEMPLATE.to_owned()) } else { next };
+        if let Err(e) = app.run("library.autoImport", json!({"organize":value})) {
+            app.toast(ui.ctx(), e);
+            return;
+        }
+        ui.data_mut(|m| m.remove::<(String, String)>(draft));
+        layout = Organize::parse(&value).unwrap_or_default();
+    }
+    if let Organize::Template(saved) = &layout {
+        let mut template =
+            ui.data(|m| m.get_temp::<(String, String)>(draft)).filter(|(base, _)| base == saved).map_or_else(|| saved.clone(), |(_, edit)| edit);
+        let shown = row(ui, t, "Template", |ui| {
+            let edit = crate::text_field::TextField::singleline("field:settingsAutoTemplate", &mut template)
+                .label(crate::i18n::tr("Template"))
+                .hint(DEFAULT_FOLDER_TEMPLATE)
+                .width(ui.available_width());
+            field(ui, edit)
+        });
+        if !auto_import_measuring(ui) {
+            ui.data_mut(|m| {
+                if &template == saved {
+                    m.remove::<(String, String)>(draft);
+                } else {
+                    m.insert_temp(draft, (saved.clone(), template.clone()));
+                }
+            });
+        }
+        let valid = if lightcraft_engine::import::uses_event(&template) {
+            Err(crate::i18n::tr("The {event} tag needs a manual import.").to_owned())
+        } else {
+            folder_param(&template)
+        };
+        let value = match valid {
+            Ok(value) => value,
+            Err(e) => {
+                ui.label(RichText::new(crate::i18n::tr_format!("Template not saved. {}", e)).color(t.caution));
+                return;
+            }
+        };
+        if shown.committed() && !auto_import_measuring(ui) {
+            ui.data_mut(|m| m.remove::<(String, String)>(draft));
+            if &value != saved
+                && let Err(e) = app.run("library.autoImport", json!({"organize":value}))
+            {
+                app.toast(ui.ctx(), e);
+                return;
+            }
+        }
+        layout = Organize::Template(value);
+        hint(ui, t, "Each / starts a folder level. Use tags such as {date:%Y-%m}, {camera} or {folder}.");
+    }
+    if layout != Organize::Flat
+        && let Some(next) = row(ui, t, "No capture date", |ui| missing_date_picker(ui, "settingsAutoMissingDate", missing))
+    {
+        if let Err(e) = app.run("library.autoImport", json!({"missingDate":next})) {
+            app.toast(ui.ctx(), e);
+        } else {
+            missing = next;
+        }
+    }
+    let path = auto_example(app, &layout, missing, true);
+    let r = ui.add(egui::Label::new(RichText::new(crate::i18n::tr_format!("Example: {example}", example = path)).color(t.text_dim)).wrap());
+    if !auto_import_measuring(ui) {
+        crate::widgets::register_response("label:settingsAutoExample", r.rect, &r);
+    }
+    if layout != Organize::Flat && missing != lightcraft_engine::import::MissingDate::File {
+        let fallback = auto_example(app, &layout, missing, false);
+        let text = crate::i18n::tr_format!("Without a capture date: {example}", example = fallback);
+        ui.add(egui::Label::new(RichText::new(text).color(t.text_dim)).wrap());
+    }
+}
+
+/// Use a sample photo so opening Settings never needs to scan the watched folder.
+fn auto_example(app: &LightcraftApp, layout: &Organize, missing: lightcraft_engine::import::MissingDate, has_capture: bool) -> String {
+    use lightcraft_catalog::{Photo, PhotoId, Source};
+    use std::path::PathBuf;
+    let file = "IMG_0001.jpg";
+    let dir = app.session.import_defaults.auto_folder.as_deref().unwrap_or_default();
+    let path = PathBuf::from(dir).join(file).to_string_lossy().into_owned();
+    let mut photo = Photo::new(PhotoId(0), Source::File { path }, file, "JPEG", 0, 0, &(app.session.clock)());
+    photo.captured = has_capture.then(|| photo.imported.clone());
+    photo.meta.camera = crate::i18n::tr("Camera").to_owned();
+    let mut root = app.session.library.as_ref().map(|l| l.dir.clone()).unwrap_or_default().join("Originals");
+    root.extend(layout.import_folders(&photo, "", has_capture, missing));
+    root.push(file);
+    root.to_string_lossy().into_owned()
 }
 
 pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
@@ -255,6 +367,9 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
                     let _ = app.run("library.autoImport", json!({"copy": copy}));
                 }
             });
+            if d.auto_copy {
+                auto_layout(app, ui, t);
+            }
             row(ui, t, crate::i18n::tr("Album"), |ui| {
                 // (per library: a name left here by one library is not another's)
                 let id = egui::Id::unique(("auto-album", app.session.library.as_ref().map(|l| l.dir.clone())));

@@ -53,7 +53,7 @@ fn entries(ui: &Ui, key: u64, current: &str, names: impl FnOnce() -> Vec<String>
 pub(super) fn show(ui: &mut Ui, key: u64, chosen: Option<&str>, names: impl FnOnce() -> Vec<String>) -> Option<String> {
     let t = Tokens::get(ui.ctx());
     let label = crate::i18n::tr("Lens Profile");
-    ui.add(egui::Label::new(RichText::new(label).color(t.text_label)).wrap());
+    ui.add(egui::Label::new(RichText::new(label).font(Tokens::role(ui, craft::theme::TypeRole::Body)).color(t.text_label)).wrap());
     // no choice yet: a value none of the lenses has, shown as the placeholder
     let current = chosen.unwrap_or_default().to_owned();
     let entries = entries(ui, key, &current, names);
