@@ -117,7 +117,7 @@ pub fn end(app: &mut LightcraftApp) {
     app.ui.fullscreen = false;
     app.renderer.release_slides(&[]);
     if std::mem::take(&mut app.fullscreen_preview_entered_window) {
-        if app.ui.window_fullscreen == Some(true) && !app.window_is_fullscreen {
+        if app.ui.window_fullscreen == Some(true) && !app.window_is_fullscreen && app.window_fullscreen_request_outstanding != Some(true) {
             app.ui.window_fullscreen = None;
         } else {
             app.ui.window_fullscreen = Some(false);
