@@ -18,6 +18,8 @@ fn text_shapes(shape: &egui::Shape, out: &mut Vec<egui::epaint::TextShape>) {
 fn panel(width: f32, scale: f32, locale: Locale, describe: bool) -> (Vec<egui::epaint::TextShape>, Vec<(String, Rect)>) {
     let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
     app.run("mask.add", json!({"kind": "subject", "name": LONG_NAME})).unwrap();
+    // the photo has a mask: its tiles are shown once New Mask is open
+    app.ui.mask_create_open = app.session.active();
     app.ui.describe = describe.then(|| ("new".into(), LONG_NAME.repeat(4)));
     app.ui.detail_due = Some((100.0, 1));
     let photo = app.session.active().unwrap();
@@ -91,6 +93,63 @@ fn masking_long_names_and_describe_controls_stay_inside_the_panel() {
             let button = widgets.iter().find(|(id, _)| id == "button:maskDescribeGo").unwrap().1;
             assert!(field.right() <= button.left(), "the prompt must not overlap Select");
             assert!(field.left() >= 24.0 && button.right() <= width - 22.0, "{locale:?} {width}: {field:?} {button:?}");
+        }
+    }
+}
+
+/// A narrow panel in German, with a mask of three parts and every group open: nothing is painted past its edges.
+#[test]
+fn masking_text_stays_inside_a_narrow_german_panel() {
+    let width = 250.0;
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
+    app.run("mask.add", json!({"kind": "linear", "name": LONG_NAME})).unwrap();
+    app.run("mask.addComponent", json!({"op": "subtract", "kind": "radial"})).unwrap();
+    app.run("mask.addComponent", json!({"op": "intersect", "kind": "linear"})).unwrap();
+    app.run("mask.adjust", json!({"values": {"exposure": 0.5, "clarity": 10.0}})).unwrap();
+    app.ui.mask_create_open = app.session.active();
+    crate::panels::masking::open_all_mask_groups(&mut app);
+    let photo = app.session.active().unwrap();
+    let ctx = egui::Context::default();
+    crate::i18n::set_language(Locale::De);
+    crate::theme::install_fonts(&ctx);
+    crate::theme::apply(&ctx);
+    let mut texts = Vec::new();
+    for frame in 0..3 {
+        let raw = HeadlessView::raw_input(vec2(width, 3200.0), 1.0, frame as f64 / 60.0, vec![]);
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                crate::panels::masking::show(&mut app, ui, photo);
+            });
+        });
+        out.textures_delta.clear();
+        texts.clear();
+        for shape in &out.shapes {
+            text_shapes(&shape.shape, &mut texts);
+        }
+        crate::widgets::take_registry(&ctx);
+    }
+    crate::i18n::set_language(Locale::En);
+    assert!(texts.len() > 20, "the panel painted its text: {}", texts.len());
+    for text in &texts {
+        let bounds = text.visual_bounding_rect();
+        assert!(bounds.left() >= -0.5 && bounds.right() <= width + 0.5, "{:?} is painted outside the panel: {bounds:?}", text.galley.job.text);
+    }
+}
+
+/// The four actions of the selected mask share one row in a narrow German panel, side by side and inside it.
+#[test]
+fn mask_actions_share_one_row_in_a_narrow_german_panel() {
+    let width = 250.0;
+    let (_, widgets) = panel(width, 1.0, Locale::De, false);
+    let rects: Vec<Rect> = ["maskAddComp", "maskSubComp", "maskIntComp", "maskInvert"]
+        .iter()
+        .map(|id| widgets.iter().find(|(w, _)| w == &format!("button:{id}")).unwrap_or_else(|| panic!("no button:{id}")).1)
+        .collect();
+    for (i, r) in rects.iter().enumerate() {
+        assert!((r.top() - rects[0].top()).abs() <= 1.0, "action {i} is on another row: {r:?} vs {:?}", rects[0]);
+        assert!(r.left() >= 0.0 && r.right() <= width, "action {i} is outside the panel: {r:?}");
+        if let Some(next) = rects.get(i + 1) {
+            assert!(r.right() <= next.left(), "action {i} overlaps the next: {r:?} {next:?}");
         }
     }
 }

@@ -58,7 +58,7 @@ pub(crate) fn key_of(parts: impl std::hash::Hash) -> u64 {
 /// `reads` of a photo: nothing changed since, or only other things of some photos did (a rating changes no folder's
 /// count, a slider changes none at all). Each of these tallies asks every photo, so one kept is a pass over the
 /// library saved on every edit.
-fn still_right(cat: &lightcraft_catalog::Catalog, revision: u64, reads: lightcraft_catalog::Aspects) -> bool {
+pub(crate) fn still_right(cat: &lightcraft_catalog::Catalog, revision: u64, reads: lightcraft_catalog::Aspects) -> bool {
     revision == cat.revision || cat.aspects_since(revision).is_some_and(|changed| !changed.any_of(reads))
 }
 
@@ -73,7 +73,7 @@ const READS_KEYWORDS: lightcraft_catalog::Aspects =
 
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
-const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
+pub(crate) const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
 
 const READS_FLAG: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::FLAG);
 
@@ -214,19 +214,36 @@ impl Caches {
             }
         }
     }
-    /// The people named on faces among the photos the filter lets through (its own `person` aside),
-    /// with photo counts.
-    pub fn people(
-        &mut self,
-        cat: &lightcraft_catalog::Catalog,
-        filter: &lightcraft_catalog::Filter,
-    ) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
-        let key = lightcraft_catalog::Filter { person: None, ..filter.clone() };
-        match &self.people {
-            Some((r, f, t)) if *r == cat.revision && *f == key => t.clone(),
+    /// What the People view lists people and unnamed faces from, as a cache key: the source, the folder it shows, the
+    /// filter bar (its person aside) and, when an "in the last…" rule is among them, the session clock's minute. Whether
+    /// such a rule is there is worked out again only when the rest of the key or the library changes.
+    pub(crate) fn people_scope(&mut self, s: &lightcraft_engine::Session) -> String {
+        let filter = lightcraft_catalog::Filter { person: None, ..s.filter.clone() };
+        let base = format!("{:?}|{:?}|{:?}|{filter:?}", s.source, s.browse, s.library_folder);
+        let clocked = match &self.people_clocked {
+            Some((r, b, c)) if *r == s.catalog.revision && *b == base => *c,
             _ => {
-                let t = std::sync::Arc::new(cat.people_in(&key));
-                self.people = Some((cat.revision, key, t.clone()));
+                let c = s.people_depends_on_clock();
+                self.people_clocked = Some((s.catalog.revision, base.clone(), c));
+                c
+            }
+        };
+        if !clocked {
+            return base;
+        }
+        let now = (s.clock)();
+        format!("{base}|{}", now.get(..16).unwrap_or(&now))
+    }
+    /// The people named on faces among the photos the view shows (its source and filter bar, the
+    /// filter's own `person` aside: [`lightcraft_engine::Session::people_filter`]), with photo counts.
+    pub fn people(&mut self, s: &lightcraft_engine::Session) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
+        let key = self.people_scope(s);
+        match &self.people {
+            Some((r, k, t)) if *r == s.catalog.revision && *k == key => t.clone(),
+            _ => {
+                // (asked only when something changed: Recently Added looks through the library for its start)
+                let t = std::sync::Arc::new(s.people_in_view());
+                self.people = Some((s.catalog.revision, key, t.clone()));
                 t
             }
         }
@@ -325,20 +342,19 @@ impl Caches {
     /// all bump its revision) and — only while some smart album has an "in the last…" rule —
     /// when `now` (the session clock, ISO) enters a new minute, so such counts follow the clock
     /// within a minute without rescanning every frame.
-    /// [`RulesView`] for `rules` edited in smart album `editing` (`None`: a new album), within
-    /// `folder` when it was made from a folder view: worked out again only when the catalog, the
-    /// rules, the language or (for "in the last…" rules) the minute changes, not every frame.
+    /// [`RulesView`] for a smart album draft, including constraints kept when replacing
+    /// the rules. Refresh when the catalog, draft, language or a relative date changes.
     pub fn rules_view(
         &mut self,
         cat: &lightcraft_catalog::Catalog,
         rules: &lightcraft_catalog::RuleSet,
         editing: Option<u64>,
-        folder: Option<String>,
+        remove_missing: bool,
         now: &str,
     ) -> std::sync::Arc<RulesView> {
         let relative = rules.depends_on_now();
         let minute = if relative { now.get(..16).unwrap_or(now) } else { "" };
-        let k = key_of((cat.revision, serde_json::to_string(rules).unwrap_or_default(), editing, &folder, minute, i18n::language().code()));
+        let k = key_of((cat.revision, serde_json::to_string(rules).unwrap_or_default(), editing, remove_missing, minute, i18n::language().code()));
         if let Some((key, v)) = &self.rules_view
             && *key == k
         {
@@ -348,7 +364,14 @@ impl Caches {
             lightcraft_catalog::rules::set_now(Some(now.to_string()));
         }
         let problems = rules.check_for(cat, editing.map(lightcraft_catalog::AlbumId));
-        let filter = lightcraft_catalog::Filter { rule_set: Some(rules.clone()), library_folder: folder, ..Default::default() };
+        let saved = editing.and_then(|id| cat.album(lightcraft_catalog::AlbumId(id))).and_then(|a| a.smart.as_deref());
+        let filter = lightcraft_catalog::Filter {
+            rule_set: Some(rules.clone()),
+            library_folder: saved.and_then(|f| f.library_folder.clone()),
+            album: saved.and_then(|f| f.album),
+            missing: saved.filter(|_| !remove_missing).and_then(|f| f.missing.clone()),
+            ..Default::default()
+        };
         let count = if problems.is_empty() { cat.query(&filter, &Default::default()).len() } else { 0 };
         let v = std::sync::Arc::new(RulesView { problems, count, albums: panels::dialogs::album_entries(cat, editing) });
         self.rules_view_scans += 1;
@@ -627,16 +650,16 @@ mod cache_tests {
         let rules =
             |v: u64| -> RuleSet { serde_json::from_value(serde_json::json!({"rules": [{"field": "rating", "op": "gte", "value": v}]})).unwrap() };
         let now = "2026-09-30T12:00:00";
-        let view = c.rules_view(&cat, &rules(3), None, None, now);
+        let view = c.rules_view(&cat, &rules(3), None, false, now);
         assert_eq!((view.count, view.problems.len()), (1, 0));
         for _ in 0..10 {
-            c.rules_view(&cat, &rules(3), None, None, now);
+            c.rules_view(&cat, &rules(3), None, false, now);
         }
         assert_eq!(c.rules_view_scans, 1, "unchanged frames reuse it");
-        assert_eq!(c.rules_view(&cat, &rules(1), None, None, now).count, 3, "a rule change");
-        assert_eq!(c.rules_view(&cat, &rules(9), None, None, now).problems.len(), 1);
+        assert_eq!(c.rules_view(&cat, &rules(1), None, false, now).count, 3, "a rule change");
+        assert_eq!(c.rules_view(&cat, &rules(9), None, false, now).problems.len(), 1);
         cat.apply(Op::SetRating { id: PhotoId(2), rating: 4 }).unwrap();
-        assert_eq!(c.rules_view(&cat, &rules(3), None, None, now).count, 2, "a catalog change");
+        assert_eq!(c.rules_view(&cat, &rules(3), None, false, now).count, 2, "a catalog change");
         assert_eq!(c.rules_view_scans, 4);
         // the sidebar's problems
         cat.apply(Op::AddAlbum { album: lightcraft_catalog::Album::new(AlbumId(20), "Trip") }).unwrap();
