@@ -1,5 +1,5 @@
 //! Merge inputs: scene-linear frames decoded from raw files (camera RGB, before white balance) or
-//! standard images (linear light in the file's primaries), with their exposure from EXIF.
+//! standard images (the file's transfer function undone, in its primaries), with their exposure from EXIF.
 
 use lightcraft_color::Mat3;
 use lightcraft_geom::Orientation;
@@ -45,6 +45,10 @@ pub struct Frame {
     /// when the file doesn't say.
     pub exposure: Option<f64>,
     pub raw: bool,
+    /// The values come from a file's display encoding (an integer-coded standard image: JPEG, 8- or 16-bit TIFF or
+    /// PNG). Besides the transfer function the decoder undid, they may carry a camera's or an editor's tone curve,
+    /// which the HDR merge recovers from the bracket ([`crate::response`]). False for raws, float files and radiance.
+    pub display_referred: bool,
     pub color: FrameColor,
     /// How `image` must be rotated/flipped for display (`Normal` once applied).
     pub orientation: Orientation,
@@ -71,6 +75,7 @@ impl Frame {
             clip,
             exposure,
             raw: false,
+            display_referred: false,
             color: FrameColor::Linear { to_xyz_d50 },
             orientation: Orientation::Normal,
             metadata: Metadata::default(),
@@ -152,7 +157,8 @@ pub fn detect_clip(img: &Rgb32f) -> f32 {
 }
 
 /// The colour tags a raw source starts from when the caller knows better than the file (`None`: the
-/// file's own tags). Called with the decoded raw, its samples still there, and the file's bytes.
+/// file's own tags). Called with the decoded raw, its samples and lens opcodes still there, and the file's bytes.
+/// The callback must leave those opcodes intact; it can temporarily remove them for a colour-only fit.
 pub type RawColour<'a> = dyn Fn(&mut lightcraft_raw::RawImage, &[u8]) -> Option<ColorData> + Sync + 'a;
 
 /// Decode a photo (raw or standard format) into a frame no larger than `max_edge` (when given).
@@ -175,6 +181,10 @@ pub fn load_frame_with(bytes: &[u8], max_edge: Option<usize>, orient: bool, colo
         None => lightcraft_codecs::DecodeOptions::default(),
     };
     let d = lightcraft_codecs::decode(bytes, opts).map_err(|e| MergeError::Decode(e.to_string()))?;
+    // Integer-coded and no brighter than white: a display encoding, which may carry a tone curve. An HDR transfer (PQ or
+    // HLG, in AVIF or PNG) is integer-coded too, but its decode is linear light with highlights above 1.0. Measured
+    // before any downscale, so a preview and the full-size merge agree.
+    let display_referred = !d.float && d.image.data.iter().all(|p| p.iter().all(|v| *v <= 1.0 + 1e-3));
     let mut image = d.image;
     if let Some(m) = max_edge
         && image.width.max(image.height) > m
@@ -187,6 +197,7 @@ pub fn load_frame_with(bytes: &[u8], max_edge: Option<usize>, orient: bool, colo
         clip,
         exposure,
         raw: false,
+        display_referred,
         color: FrameColor::Linear { to_xyz_d50: d.space.to_xyz_d50 },
         orientation: Orientation::from_exif(d.orientation),
         metadata,
@@ -224,10 +235,10 @@ fn raw_frame(
             op => op,
         })
         .collect();
-    raw.opcodes.list3.retain(|op| !op.is_lens_correction());
     if let Some(color) = colour(&mut raw, bytes) {
         raw.color = color;
     }
+    raw.opcodes.list3.retain(|op| !op.is_lens_correction());
     let small = max_edge.is_some_and(|m| m <= 1200);
     let method = if small { lightcraft_raw::Method::Bilinear } else { lightcraft_raw::Method::Ahd };
     let mut image = raw.develop(method).map_err(|e| MergeError::Decode(e.to_string()))?;
@@ -245,6 +256,7 @@ fn raw_frame(
         clip,
         exposure,
         raw: true,
+        display_referred: false,
         color: FrameColor::Camera(Box::new(raw.color.clone())),
         orientation: raw.orientation,
         metadata: if raw.metadata == Metadata::default() { metadata } else { raw.metadata.clone() },
@@ -316,6 +328,23 @@ mod tests {
 
     fn frame_of(raw: RawImage, colour: &RawColour) -> Frame {
         raw_frame(raw, &[], Metadata::default(), None, None, true, colour).unwrap()
+    }
+
+    #[test]
+    fn colour_callback_sees_file_lens_but_merge_pixels_stay_uncorrected() {
+        let plain = mosaic(None);
+        let expected = frame_of(plain.clone(), &|_, _| None);
+        let mut raw = plain;
+        let warp = Opcode::WarpRectilinear { planes: vec![[1.05, -0.15, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+        raw.opcodes.list3.push(warp.clone());
+        let actual = frame_of(raw, &|raw, _| {
+            assert_eq!(raw.opcodes.list3, vec![warp.clone()], "resolve file correction before stripping it");
+            Some(ColorData { as_shot_neutral: Some([0.5, 1.0, 0.6]), ..Default::default() })
+        });
+        assert_eq!(actual.image, expected.image, "the merge itself still uses unwarped camera samples");
+        assert_eq!(actual.lens.len(), 1, "output DNG keeps the reference correction");
+        let FrameColor::Camera(tags) = actual.color else { panic!("camera colour") };
+        assert_eq!(tags.as_shot_neutral, Some([0.5, 1.0, 0.6]));
     }
 
     /// Issue #1144: the as-shot multipliers of a CR2, NEF… (its only white balance) were dropped on loading, so

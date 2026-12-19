@@ -34,36 +34,39 @@ fn sidebar_in(language: Locale) -> Harness<'static, LightcraftApp> {
     app.ui.view = ViewMode::PhotoGrid;
     app.ui.right = RightPanel::None;
     app.ui.language = language;
-    let mut h = Harness::builder().with_size(vec2(1500.0, 950.0)).build_ui_state(
-        |ui, app: &mut LightcraftApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = Harness::builder()
+        .with_size(vec2(1500.0, 950.0))
+        .with_context_setup(|ctx| LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()).install_framework(ctx))
+        .build_ui_state(
+            |ui, app: &mut LightcraftApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(10);
     h
 }
 
-fn buttons(h: &Harness<'_, LightcraftApp>) -> Vec<String> {
-    h.root().children_recursive().filter(|n| n.accesskit_node().role() == Role::Button).filter_map(|n| n.accesskit_node().label()).collect()
+fn names_of(h: &Harness<'_, LightcraftApp>, role: Role) -> Vec<String> {
+    h.root().children_recursive().filter(|n| n.accesskit_node().role() == role).filter_map(|n| n.accesskit_node().label()).collect()
 }
 
 #[test]
 fn an_empty_folders_names_its_two_import_rows() {
     let h = sidebar();
-    let names = buttons(&h);
+    // the rows are tree items of the sidebar's list (the top bar's Import Photos… is a button)
+    let names = names_of(&h, Role::TreeItem);
     let count = |name: &str| names.iter().filter(|n| *n == name).count();
     assert_eq!(count("Import from Folder…"), 1, "{names:?}");
-    // (the top bar's Import Photos… button is the other one)
-    assert_eq!(count("Import Photos…"), 2, "{names:?}");
+    assert_eq!(count("Import Photos…"), 1, "{names:?}");
 }
 
 #[test]
 fn hovering_local_says_it_is_the_computers_own_folders() {
     let mut h = sidebar();
     assert!(h.query_by_label(LOCAL_HINT).is_none(), "no tooltip until the pointer is there");
-    h.get_by_label("Local").hover();
+    h.get_by_role_and_label(Role::TreeItem, "Local").hover();
     h.run_steps(30);
     assert!(h.query_by_label(LOCAL_HINT).is_some(), "the hover line is shown");
 }
@@ -76,7 +79,7 @@ fn the_local_hover_line_is_translated() {
     assert_eq!(hint, LOCAL_HINT, "no German entry here: it falls back to English");
     let mut h = sidebar_in(Locale::De);
     let local = Locale::De.tr("Local").to_string();
-    h.get_by_label(&local).hover();
+    h.get_by_role_and_label(Role::TreeItem, &local).hover();
     h.run_steps(30);
     let shown = h.query_by_label(&hint).is_some();
     set_language(Locale::En);

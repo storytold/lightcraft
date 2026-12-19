@@ -1,6 +1,6 @@
-//! Headless tests of the Temp slider's scale: the Kelvin temperature of a raw follows Lightroom's track
-//! (2000–7000 K on the left half, logarithmic up to 50000 K on the right); the relative temperature of a
-//! rendered photo and every other slider stay linear.
+//! Headless tests of the Temp slider's scale: the Kelvin temperature of a raw follows Lightroom's track by
+//! default (2000–7000 K on the left half, logarithmic up to 50000 K on the right), or the logarithmic or mired
+//! track Settings picks; the relative temperature of a rendered photo and every other slider stay linear.
 
 use std::time::Duration;
 
@@ -41,21 +41,13 @@ fn widget(h: &Headless, id: &str) -> egui::Rect {
     h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no widget {id}"))
 }
 
-/// Where the slider's thumb (the hollow ring on the track's centre line) is drawn, from 0 to 1 along the track.
+/// Where the slider's thumb is, from 0 to 1 along the track: the framework slider's real thumb (`sliderThumb:`),
+/// whose centre runs along the span `slider:` names.
 fn thumb(h: &Headless, control: &str) -> f32 {
     let track = widget(h, &format!("slider:{control}"));
-    let rings: Vec<f32> = h
-        .view
-        .painted_shapes()
-        .iter()
-        .filter_map(|s| match s {
-            egui::epaint::Shape::Circle(c) if c.radius == 7.0 && (c.center.y - track.center().y).abs() < 0.5 => Some(c.center.x),
-            _ => None,
-        })
-        .filter(|x| (track.left() - 0.5..=track.right() + 0.5).contains(x))
-        .collect();
-    assert!(!rings.is_empty() && rings.iter().all(|x| (x - rings[0]).abs() < 0.01), "one thumb on {control}: {rings:?}");
-    (rings[0] - track.left()) / track.width()
+    let thumbs: Vec<egui::Rect> = h.app.widgets.iter().filter(|(w, _)| *w == format!("sliderThumb:{control}")).map(|(_, r)| *r).collect();
+    assert_eq!(thumbs.len(), 1, "one thumb on {control}: {thumbs:?}");
+    (thumbs[0].center().x - track.left()) / track.width()
 }
 
 fn develop(h: &Headless) -> lightcraft_develop::DevelopSettings {
@@ -102,11 +94,22 @@ fn the_kelvin_temp_slider_has_lightrooms_scale() {
 #[test]
 fn other_sliders_stay_linear() {
     let mut h = edit_panel(true);
-    set(&mut h, "light.exposure", 1.0);
-    assert!((thumb(&h, "light.exposure") - 0.6).abs() < 0.005, "+1.00 of −5…+5 at 60 %");
-    assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure", "fx": 0.75}), T)["ok"], true);
-    h.settle(SETTLE);
-    assert!((develop(&h).light.exposure - 2.5).abs() < 0.011, "{}", develop(&h).light.exposure);
+    // The framework slider exposes its actual thumb geometry (`sliderThumb:`), as the Temp
+    // tests read it too.
+    for value in [-4.0, -2.5, 0.0, 1.0, 3.75] {
+        set(&mut h, "light.exposure", value);
+        let track = widget(&h, "slider:light.exposure");
+        let knob = widget(&h, "sliderThumb:light.exposure");
+        let at = (knob.center().x - track.left()) / track.width();
+        let expected = (value + 5.0) / 10.0;
+        assert!((f64::from(at) - expected).abs() < 0.005, "{value} drawn at {at}, linear position is {expected}");
+    }
+    for fraction in [0.1, 0.25, 0.6, 0.75, 0.9] {
+        assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:light.exposure", "fx": fraction}), T)["ok"], true);
+        h.settle(SETTLE);
+        let expected = -5.0 + 10.0 * fraction;
+        assert!((develop(&h).light.exposure - expected).abs() < 0.011, "click {fraction}: {} vs linear {expected}", develop(&h).light.exposure);
+    }
 }
 
 /// The relative temperature of a rendered photo (−100…+100, 0 = as shot, in the middle) is unchanged.
@@ -122,4 +125,34 @@ fn the_relative_temp_slider_stays_linear() {
     let k = develop(&h).wb.temp;
     let rel = (1e6 / 6500.0 - 1e6 / k) / 0.8;
     assert!((rel - 50.0).abs() < 0.6, "{k} K is {rel} on the relative scale");
+}
+
+/// Settings ▸ Interface ▸ Temp slider scale: logarithmic puts √(2000 · 50000) = 10000 K in the middle of the
+/// track, even in mireds puts 260 mired (≈ 3846 K) there; a click in the middle sets that temperature, and the
+/// ends are still 2000 and 50000 K. The relative slider of a rendered photo ignores the setting.
+#[test]
+fn the_temp_slider_scale_setting() {
+    use lightcraft_develop::KelvinScale;
+    let mut h = edit_panel(true);
+    for (scale, middle, at_6500) in
+        [(KelvinScale::Logarithmic, 10000.0, (3.25f64).ln() / 25f64.ln()), (KelvinScale::Mired, 1e6 / 260.0, (500.0 - 1e6 / 6500.0) / 480.0)]
+    {
+        h.app.ui.settings.temp_scale = scale;
+        set(&mut h, "wb.temp", 6500.0);
+        let at = thumb(&h, "wb.temp");
+        assert!((f64::from(at) - at_6500).abs() < 0.005, "{scale:?}: 6500 K drawn at {at}, expected {at_6500}");
+        assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:wb.temp", "fx": 0.5}), T)["ok"], true);
+        h.settle(SETTLE);
+        let k = develop(&h).wb.temp;
+        assert!((k - middle).abs() <= 50.0, "{scale:?}: the middle of the track is {k} K, expected {middle}");
+        for (fx, end) in [(0.0, 2000.0), (1.0, 50000.0)] {
+            assert_eq!(h.request("ui.clickWidget", json!({"id": "slider:wb.temp", "fx": fx}), T)["ok"], true);
+            h.settle(SETTLE);
+            assert_eq!(develop(&h).wb.temp, end, "{scale:?}");
+        }
+    }
+    let mut h = edit_panel(false);
+    h.app.ui.settings.temp_scale = KelvinScale::Logarithmic;
+    h.settle(SETTLE);
+    assert!((thumb(&h, "wb.tempRel") - 0.5).abs() < 0.005, "the relative slider stays linear");
 }

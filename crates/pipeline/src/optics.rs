@@ -359,18 +359,12 @@ fn embedded_stage_real<T: Real>(st: &EmbeddedWarpStage, x: T, y: T, ch: usize, w
     (sx * m + cx, sy * m + cy)
 }
 
-/// DNG `FixVignetteRadial` gain at source position `p` (px).
+/// Embedded or database shading gain at source position `p` (px).
 pub fn embedded_vignette_gain(v: &EmbeddedVignette, p: Point, w: f64, h: f64) -> f64 {
     let (cx, cy) = (v.center.x * w, v.center.y * h);
     let m = (v.radius * w.max(h)).max(1e-9);
     let r2 = ((p.x - cx).powi(2) + (p.y - cy).powi(2)) / (m * m);
-    let mut g = 1.0;
-    let mut rp = r2;
-    for k in v.k {
-        g += k * rp;
-        rp *= r2;
-    }
-    g
+    v.gain_at_radius_squared(r2)
 }
 
 /// Re-express embedded lens data (relative to a `w × h` image) for the image after orientation `o`.
@@ -394,7 +388,7 @@ pub fn reorient_lens(lens: &EmbeddedLens, o: Orientation, w: f64, h: f64) -> Emb
         });
         EmbeddedWarp { planes, center: map_pt(wp.center), radius: wp.radius * long_ratio }
     });
-    let vignette = lens.vignette.map(|v| EmbeddedVignette { k: v.k, center: map_pt(v.center), radius: v.radius * long_ratio });
+    let vignette = lens.vignette.map(|v| EmbeddedVignette { center: map_pt(v.center), radius: v.radius * long_ratio, ..v });
     let stages = lens.stages.map(|st| {
         st.map(|st| {
             let c = Point::new(st.center.x * w, st.center.y * h);
@@ -654,8 +648,8 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
     // never wider than the picture
     let radius = radius.clamp(1, w.max(h).max(1));
     // perceptual lightness and its local range (dilated contrast)
-    let lab: Vec<[f32; 3]> = img.data.iter().map(|p| oklab_from_2020([p[0].max(0.0), p[1].max(0.0), p[2].max(0.0)])).collect();
-    let l = Plane { width: w, height: h, data: lab.iter().map(|p| p[0]).collect() };
+    let lab = img.map(|p| oklab_from_2020(p.map(|channel| channel.max(0.0))));
+    let l = lab.map(|p| p[0]);
     let (lo, hi) = (min_filter(&l, radius, false), min_filter(&l, radius, true));
     for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -664,7 +658,7 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
             if edge <= 0.0 {
                 continue;
             }
-            let [ll, a, b] = lab[i];
+            let [ll, a, b] = lab.data[i];
             let c = a.hypot(b);
             let chroma_w = smoothstep(0.015, 0.05, c);
             if chroma_w <= 0.0 {
@@ -681,30 +675,46 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
     });
 }
 
-/// Separable square min (or max) filter of radius `r`.
+/// Separable square min (or max) filter of radius `r`, linear in the pixels whatever `r` is (a
+/// crop can make the radius as wide as the output, and a scan of every neighbourhood was then
+/// cubic in the side).
 fn min_filter(p: &Plane, r: usize, max: bool) -> Plane {
     let (w, h) = (p.width, p.height);
-    let pick = |a: f32, b: f32| if max { a.max(b) } else { a.min(b) };
     let mut tmp = Plane::new(w, h);
-    for_rows(&mut tmp.data, w, |y, row| {
-        let src = &p.data[y * w..(y + 1) * w];
-        for (x, v) in row.iter_mut().enumerate() {
-            let (a, b) = (x.saturating_sub(r), (x + r).min(w - 1));
-            *v = src[a..=b].iter().copied().fold(src[x], pick);
-        }
-    });
-    let mut out = Plane::new(w, h);
-    for_rows(&mut out.data, w, |y, row| {
-        let (a, b) = (y.saturating_sub(r), (y + r).min(h - 1));
-        for (x, v) in row.iter_mut().enumerate() {
-            let mut m = tmp.data[y * w + x];
-            for yy in a..=b {
-                m = pick(m, tmp.data[yy * w + x]);
-            }
-            *v = m;
-        }
-    });
-    out
+    for_rows(&mut tmp.data, w, |y, row| extreme_1d(&p.data[y * w..(y + 1) * w], r, max, row));
+    // the vertical pass runs along the rows of the transposed plane
+    let t = tmp.transpose();
+    drop(tmp);
+    let mut tt = Plane::new(h, w);
+    for_rows(&mut tt.data, h, |x, col| extreme_1d(t.row(x), r, max, col));
+    drop(t);
+    tt.transpose()
+}
+
+/// `out[x]` = the min (or max) of `src[x - r ..= x + r]` clipped to the slice, by the van Herk /
+/// Gil–Werman blocks: three passes over the line however wide the window.
+fn extreme_1d(src: &[f32], r: usize, max: bool, out: &mut [f32]) {
+    let n = src.len();
+    if n == 0 {
+        return;
+    }
+    // past the line's length a wider window takes in nothing more
+    let r = r.min(n);
+    let id = if max { f32::NEG_INFINITY } else { f32::INFINITY };
+    let pick = |a: f32, b: f32| if max { a.max(b) } else { a.min(b) };
+    let (k, m) = (2 * r + 1, n + 2 * r);
+    let pad = |i: usize| if i < r || i >= r + n { id } else { src[i - r] };
+    let mut g = vec![id; m];
+    let mut hh = vec![id; m];
+    for i in 0..m {
+        g[i] = if i % k == 0 { pad(i) } else { pick(g[i - 1], pad(i)) };
+    }
+    for i in (0..m).rev() {
+        hh[i] = if i % k == k - 1 || i == m - 1 { pad(i) } else { pick(hh[i + 1], pad(i)) };
+    }
+    for (x, o) in out.iter_mut().enumerate().take(n) {
+        *o = pick(hh[x], g[x + k - 1]);
+    }
 }
 
 #[cfg(test)]
