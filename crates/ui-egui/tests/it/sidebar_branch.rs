@@ -886,7 +886,8 @@ fn focused_local_leaf_refuses_instead_of_acting_on_selected_folder() {
     let mut h = start(Session::new());
     h.app.run("local.addRoot", json!({"path": root})).unwrap();
     click(&mut h, &format!("source:local:{}", root.display()), false);
-    h.app.run("folder.expandAll", json!({"kind": "local", "path": root})).unwrap();
+    let r = execute(&mut h, "folder.expandAll", json!({"kind": "local", "path": root}));
+    assert_eq!(r["ok"], true, "{r}");
     let row = format!("source:local:{}", child.display());
     assert!(h.step_until(T, |h| has(h, &row)));
     press_key(&mut h, "Down", &[]);
