@@ -804,7 +804,7 @@ fn thinned_knots(knots: &[[f32; 2]; 32], keep: usize) -> Option<Vec<[f32; 2]>> {
 /// A camera profile's colour model (matrix from white-balanced camera RGB, hue/saturation table)
 /// fitted to pairs pooled from many photos.
 pub(crate) fn fit_profile(pairs: &[([f64; 3], [f64; 3])]) -> Option<(Mat3, Option<HsvTable>)> {
-    let matrix = fit_matrix(pairs)?;
+    let matrix = fit_matrix(pairs, false)?;
     Some((matrix, fit_hue_sat(pairs, &matrix)))
 }
 

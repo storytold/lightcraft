@@ -13,6 +13,10 @@ fn new_smart_rules_instance() -> u64 {
 }
 
 impl Dialog {
+    pub(crate) fn waits_for_path_copy(&self) -> bool {
+        matches!(self, Dialog::EmptyRecentlyDeleted { copy_result: Some(_), .. })
+    }
+
     /// A fresh Create Preset dialog.
     pub fn create_preset() -> Dialog {
         Dialog::CreatePreset { name: String::new(), group: "User Presets".into(), groups: default_preset_groups() }
@@ -20,7 +24,36 @@ impl Dialog {
 
     /// A new smart album rules dialog: a fresh one, whatever rules it holds.
     pub fn smart_rules(id: Option<u64>, name: String, rules: lightcraft_catalog::RuleSet, parent: Option<u64>) -> Dialog {
-        Dialog::SmartRules { id, name, rules, parent, allow_matching: false, instance: new_smart_rules_instance() }
+        Dialog::SmartRules { id, name, rules, parent, allow_matching: false, remove_missing: false, instance: new_smart_rules_instance() }
+    }
+}
+
+/// Regions have no stable IDs. A later removal leaves this slot intact, unless
+/// an identical region could have shifted into it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RegionTarget {
+    photo: u64,
+    pub index: usize,
+    region: lightcraft_meta::Region,
+    later_copies: usize,
+}
+
+impl RegionTarget {
+    pub fn capture(photo: &lightcraft_catalog::Photo, index: usize) -> Option<Self> {
+        let all = &photo.meta.regions;
+        let region = all.get(index)?;
+        let later_copies = all[index + 1..].iter().filter(|r| *r == region).count();
+        Some(Self { photo: photo.id.0, index, region: region.clone(), later_copies })
+    }
+
+    pub fn matches(&self, photo: &lightcraft_catalog::Photo, index: usize) -> bool {
+        let all = &photo.meta.regions;
+        // Removal can move an identical successor into this slot. Undo can
+        // also put a predecessor back and shift the original to the right.
+        self.photo == photo.id.0
+            && self.index == index
+            && all.get(index) == Some(&self.region)
+            && all[index + 1..].iter().filter(|r| *r == &self.region).count() == self.later_copies
     }
 }
 
@@ -30,8 +63,24 @@ pub struct NameEdit {
     pub photo: u64,
     pub index: usize,
     pub text: String,
+    /// Only a name opened from a keyboard-focused box returns focus to it.
+    pub(crate) return_to_box: bool,
+    /// The original slot and its contents while the text field owns focus.
+    pub(crate) original: Option<RegionTarget>,
     /// Just opened: the text box takes the keyboard focus once.
     pub fresh: bool,
+}
+
+impl NameEdit {
+    /// Once the slot changes, even Undo or an identical replacement cannot
+    /// prove it holds the face whose name the user began typing.
+    pub(crate) fn check_target(&mut self, photo: Option<&lightcraft_catalog::Photo>) -> bool {
+        if self.original.as_ref().is_some_and(|target| photo.is_some_and(|p| target.matches(p, self.index))) {
+            return true;
+        }
+        self.original = None;
+        false
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -69,6 +118,10 @@ pub enum Dialog {
         parent: Option<u64>,
         #[serde(default = "yes")]
         include_selected: bool,
+        /// Photos the new album takes instead of the selection (a map pin's, from Create Album…).
+        /// `None` when the dialog was not given a list, so the selection decides; `Some([])` is an empty album.
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
     },
     RenameAlbum {
         id: u64,
@@ -221,6 +274,13 @@ pub enum Dialog {
     SystemInfo {
         rows: Vec<(String, String)>,
     },
+    /// Help ▸ Report a Bug… (#1015): the choices, and the logs found when it opened.
+    ReportBug {
+        opts: crate::bug_report::ReportOptions,
+        /// The System Info rows when it opened: what the preview shows is what the report holds.
+        rows: Vec<(String, String)>,
+        logs: Vec<crate::bug_report::LogInfo>,
+    },
     /// Every metadata field of a photo's file (`photo.allMetadata`), filtered by `search`.
     AllMetadata {
         title: String,
@@ -235,6 +295,9 @@ pub enum Dialog {
         /// For an explicit no-match album, allow its original saved criteria to match again.
         #[serde(skip)]
         allow_matching: bool,
+        /// A missing-field filter is separate from the rule group. Keep it until explicitly cleared.
+        #[serde(skip)]
+        remove_missing: bool,
         /// The folder a new smart album is created in (ignored when editing).
         #[serde(default)]
         parent: Option<u64>,
@@ -268,6 +331,9 @@ pub enum Dialog {
         preset_name: String,
         limit_kb: u32,
         dir: String,
+        /// Library and selected photos captured before checking a previous export folder.
+        #[serde(skip)]
+        photos: Option<(u64, Vec<lightcraft_catalog::PhotoId>)>,
     },
     /// Photo Merge (HDR / Panorama / HDR Panorama) options; the preview lives in the app.
     Merge {
@@ -319,6 +385,9 @@ pub enum Dialog {
         location: String,
         /// "Don't ask again (always merge into the open library)".
         dont_ask: bool,
+        /// Counts and original formats chosen in the file type picker.
+        #[serde(default)]
+        file_types: Box<crate::lightroom_destination::FileTypePicker>,
         /// `Session::library_generation` when the window opened.
         generation: u64,
         /// The other catalogs chosen with this one, imported after it into the same library once the window
@@ -347,6 +416,15 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
+    /// Confirm deleting a preset group and the user presets in it.
+    DeletePresetGroup {
+        name: String,
+        /// The presets it holds as asked: the deletion is refused if they changed meanwhile, a swap too.
+        ids: Vec<String>,
+        /// The library it was asked in (`Session::library_generation`): another one opened
+        /// meanwhile can have a group of that name.
+        library: u64,
+    },
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {
         count: usize,
@@ -357,6 +435,12 @@ pub enum Dialog {
         /// the time it is answered, nothing is removed.
         ids: Vec<u64>,
         files: usize,
+        /// Snapshot behind the displayed count, shared by cloned dialog frames.
+        #[serde(default)]
+        paths: std::sync::Arc<[String]>,
+        /// The browser's pending reply belongs to this open dialog only.
+        #[serde(skip)]
+        copy_result: Option<std::sync::Arc<std::sync::OnceLock<bool>>>,
         /// The library the question was asked in (`Session::library_generation`): ids are
         /// numbered per library, so in another one they name other photos.
         library: u64,
@@ -416,6 +500,10 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncCounts {
+    #[serde(default)]
+    pub mode: lightcraft_engine::sync::SyncMode,
+    #[serde(default)]
+    pub sidecars: usize,
     /// The folder isn't there (moved, renamed, or on a disk that isn't connected).
     #[serde(default)]
     pub offline: bool,

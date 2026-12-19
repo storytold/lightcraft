@@ -22,7 +22,8 @@ ENVIRONMENT:
   LIGHTCRAFT_CONFIG_DIR=DIR   use this settings folder instead of the platform default (empty = no settings folder).
                    Without it, a portable.txt file next to the program puts the folder beside it (LightCraftData)
   LIGHTCRAFT_GPU_BACKEND=dx12|vulkan|metal|auto|off   graphics backend (default: DX12 on Windows, Metal on macOS,
-                   Vulkan on Linux; off = render on the CPU); else WGPU_BACKEND. LIGHTCRAFT_GPU=0: CPU rendering.
+                   Vulkan on Linux; off = render on the CPU); else WGPU_BACKEND. LIGHTCRAFT_GPU=0: CPU rendering;
+                   LIGHTCRAFT_GPU=1: GPU rendering even on older AMD cards on macOS, which start on the CPU.
   LIGHTCRAFT_SAM3_DIR=DIR   the SAM 3 model for Object / Describe masks (default: <settings folder>/models/sam3;
                    optional: LightCraft offers to download it when first needed)
   LIGHTCRAFT_SAM3_MIRRORS=URL,…   where to download the SAM 3 model from (base URLs, tried in order)
@@ -60,11 +61,12 @@ pub(crate) fn launch_library_choice(
 pub(crate) struct LaunchArgs {
     pub(crate) files: Vec<String>,
     pub(crate) library: Option<std::path::PathBuf>,
-    pub(crate) notices: Vec<String>,
+    pub(crate) notices: Vec<lightcraft_ui_egui::panels::notices::Notice>,
 }
 
 pub(crate) fn launch_imports_in(args: &[String], cwd: Option<&std::path::Path>, home: Option<&std::path::Path>) -> LaunchArgs {
     use lightcraft_engine::import::{LaunchPath, launch_deadline, launch_path_until};
+    use lightcraft_ui_egui::panels::notices::{self as heading, Notice};
     let (mut files, mut notices, mut library) = (Vec::new(), Vec::new(), None);
     // one deadline for every argument's library check: they all run before the window opens
     let deadline = launch_deadline();
@@ -73,13 +75,18 @@ pub(crate) fn launch_imports_in(args: &[String], cwd: Option<&std::path::Path>, 
             Some(LaunchPath::Library(dir)) if library.is_none() => library = Some(std::path::PathBuf::from(dir)),
             Some(LaunchPath::Library(dir)) => {
                 log::warn!("one library at a time: not opening {dir} given at launch");
-                notices.push(format!("{dir} was not opened: LightCraft opens one library at a time. Open it with File ▸ Open Library…"));
+                notices.push(Notice::new(
+                    heading::LIBRARY_NOT_OPENED,
+                    format!("{dir} was not opened: LightCraft opens one library at a time. Open it with File → Open Library…"),
+                ));
             }
             Some(LaunchPath::Import(p)) => files.push(p),
             Some(LaunchPath::Refused { path, why }) => {
                 log::warn!("not importing {path} given at launch: {why}");
-                notices
-                    .push(format!("{path} was not imported: it is {why}. To import from it, choose a folder inside it with File → Import Photos…"));
+                notices.push(Notice::new(
+                    heading::NOT_IMPORTED,
+                    format!("{path} was not imported: it is {why}. To import from it, choose a folder inside it with File → Import Photos…"),
+                ));
             }
             None => {}
         }

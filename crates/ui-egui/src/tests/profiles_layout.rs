@@ -23,10 +23,13 @@ fn panel(width: f32) -> (Vec<egui::epaint::TextShape>, Vec<(String, Rect)>) {
         name: LONG_NAME.into(),
         group: "Film Stocks".into(),
         file: String::new(),
+        look: None,
     });
-    // its LUT, loaded (`develop.profile` refuses an imported LUT it couldn't load): an identity table
+    // its LUT, loaded in the session's catalogue (`develop.profile` refuses an imported LUT it couldn't load): an
+    // identity table
     let identity = lightcraft_pipeline::lut::Lut3d::parse_cube("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
-    lightcraft_pipeline::lut::register(LONG_ID, identity);
+    let p = app.session.lut_profiles.last().cloned().unwrap();
+    p.publish(&mut app.session.media.imported_profiles, Some(identity));
     app.run("develop.profile", json!({"id": LONG_ID})).unwrap();
     let photo = app.session.active().unwrap();
     let ctx = egui::Context::default();
@@ -38,6 +41,9 @@ fn panel(width: f32) -> (Vec<egui::epaint::TextShape>, Vec<(String, Rect)>) {
         let raw = HeadlessView::raw_input(vec2(width, 4000.0), 1.0, frame as f64 / 60.0, vec![]);
         let mut out = ctx.run_ui(raw, |ui| {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                // chrome holds the applied profile's header (drawn above the cells); show is the
+                // scrolling body — both are needed to draw the full browser like right.rs does
+                crate::panels::profiles::chrome(&mut app, ui, photo);
                 crate::panels::profiles::show(&mut app, ui, photo);
             });
         });
