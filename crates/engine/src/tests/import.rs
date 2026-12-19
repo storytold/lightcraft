@@ -937,7 +937,7 @@ fn browsing_breaks_ties_by_name_in_the_views_direction() {
     };
     assert_eq!(order(SortKey::CaptureDate, false), ["y.png", "x.png", "z.png"]);
     assert_eq!(order(SortKey::CaptureDate, true), ["z.png", "x.png", "y.png"]);
-    for key in [SortKey::ImportDate, SortKey::EditDate, SortKey::Rating] {
+    for key in [SortKey::ImportDate, SortKey::EditDate, SortKey::Rating, SortKey::Flag] {
         assert_eq!(order(key, true), ["x.png", "y.png", "z.png"], "{key:?}");
         assert_eq!(order(key, false), ["z.png", "y.png", "x.png"], "{key:?}");
     }
@@ -2002,16 +2002,15 @@ fn cube_luts_become_profiles() {
     assert_eq!(listed(&mut s), Some(json!({"id": id, "name": "Warm Test", "group": "Film Looks", "favorite": true, "imported": true})));
     // the library keeps it
     drop(s);
-    lightcraft_pipeline::lut::unregister(&id);
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
     assert!(s.lut_profiles.iter().any(|p| p.id == id));
     assert!(s.profile_favorites.contains(&id), "imported LUT favorite survives reopen");
     assert_eq!(s.profile_info(&id), Some(("Warm Test", "Film Looks")));
-    assert!(lightcraft_pipeline::lut::get(&id).is_some(), "registered again on open");
+    assert!(s.media.imported_profiles.lut(&id).is_some(), "registered again on open");
     assert!(listed(&mut s).is_some_and(|p| p["favorite"] == true), "listed after reopen");
     s.execute("profile.deleteImported", &json!({"id": id})).unwrap();
-    assert!(lightcraft_pipeline::lut::get(&id).is_none());
+    assert!(s.media.imported_profiles.lut(&id).is_none());
     assert_eq!(listed(&mut s), None, "a deleted profile is no longer listed");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
@@ -2047,13 +2046,12 @@ fn cube_profiles_follow_a_moved_library() {
     s.persist().unwrap();
     s.close_library().unwrap();
     drop(s);
-    // a new process: nothing registered until the library is opened
-    lightcraft_pipeline::lut::unregister(&id);
+    // a new process
     std::fs::rename(&old, &new).unwrap();
 
     let mut s = Session::new().with_fs();
     s.open_library(&new, false).unwrap();
-    assert!(lightcraft_pipeline::lut::get(&id).is_some(), "the LUT is found in the moved library");
+    assert!(s.media.imported_profiles.lut(&id).is_some(), "the LUT is found in the moved library");
     let file = s.lut_profiles.iter().find(|p| p.id == id).map(|p| PathBuf::from(&p.file)).unwrap();
     assert!(file.starts_with(&new), "the saved path follows the library: {}", file.display());
     s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
@@ -2067,9 +2065,8 @@ fn cube_profiles_follow_a_moved_library() {
         s.lut_profiles.iter_mut().find(|p| p.id == id).unwrap().file = saved.clone();
         s.save_prefs().unwrap();
         s.close_library().unwrap();
-        lightcraft_pipeline::lut::unregister(&id);
         s.open_library(&new, false).unwrap();
-        assert!(lightcraft_pipeline::lut::get(&id).is_some(), "the LUT saved as {saved} is found");
+        assert!(s.media.imported_profiles.lut(&id).is_some(), "the LUT saved as {saved} is found");
     }
     s.close_library().unwrap();
     drop(s);
@@ -2107,12 +2104,30 @@ fn cube_import_without_a_library_leaves_no_temp_copy() {
     let mut s = Session::new().with_fs();
     let r = s.execute("profile.import", &json!({"paths": [src.join("mem.cube").to_string_lossy()]})).unwrap();
     let id = r["imported"][0]["id"].as_str().unwrap().to_string();
-    assert!(lightcraft_pipeline::lut::get(&id).is_some(), "usable in this session");
+    assert!(s.media.imported_profiles.lut(&id).is_some(), "usable in this session");
     let file = s.lut_profiles.iter().find(|p| p.id == id).unwrap().file.clone();
     assert!(file.is_empty(), "no file kept without a library: {file}");
     drop(s);
     assert!(!leak.exists(), "{} left behind", leak.display());
-    lightcraft_pipeline::lut::unregister(&id);
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A profile pack's zip that can't be opened (an interrupted download) is reported in `failed`
+/// with the reason, not passed over as an empty pack (#5649).
+#[test]
+fn a_truncated_profile_zip_is_reported_as_failed() {
+    let src = temp_dir("cubetruncated");
+    let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    let whole = crate::preset_import::tests::zip(&[("Pack/look.cube", cube.as_bytes())], true);
+    let zip = src.join("pack.zip");
+    std::fs::write(&zip, &whole[..whole.len() / 2]).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("profile.import", &json!({"paths": [zip.to_string_lossy()]})).unwrap();
+    assert!(r["imported"].as_array().unwrap().is_empty(), "{r}");
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{r}");
+    assert_eq!(failed[0][0], "pack", "{r}");
+    assert!(!failed[0][1].as_str().unwrap().is_empty(), "a reason is given: {r}");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -2177,11 +2192,7 @@ fn cube_imported_twice_is_one_profile() {
         .execute("profile.import", &json!({"paths": [src.join("Twice Looks").to_string_lossy(), src.join("Twice Looks").to_string_lossy()]}))
         .unwrap();
     assert_eq!(batch["imported"].as_array().map(Vec::len), Some(1), "{batch}");
-    let redone_id = redone["imported"][0]["id"].as_str().unwrap().to_string();
     drop(s);
-    lightcraft_pipeline::lut::unregister(&id);
-    lightcraft_pipeline::lut::unregister(&other);
-    lightcraft_pipeline::lut::unregister(&redone_id);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
@@ -5719,6 +5730,121 @@ fn review_reload_keeps_an_implicit_copy_when_its_selected_parent_moves() {
 }
 
 #[test]
+fn review_relink_recognizes_an_extensionless_dng() {
+    use lightcraft_catalog::MediaKind;
+    let dir = super::TestDir::new("relink-extensionless-raw");
+    let image = dir.join("old.png");
+    let raw = dir.join("new-source");
+    write_png(&image, 10);
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [image.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"id": id.0, "control": "light.exposure", "value": 0.4})).unwrap();
+    let develop = s.catalog.photo(id).unwrap().develop.clone();
+    let wb = crate::cmd::reload::file_probe(&s).unwrap()(&raw.to_string_lossy()).unwrap().as_shot_wb;
+    assert!(wb.is_some());
+    s.execute("photo.relink", &json!({"id": id.0, "path": raw.to_string_lossy()})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.kind, p.format.as_str()), (MediaKind::Raw, "DNG"));
+    assert_eq!(p.as_shot_wb, wb, "the replacement raw supplies its verified As Shot value");
+    assert_eq!(p.develop, develop, "the relink preserves the user's Develop settings");
+}
+
+#[test]
+fn followup_relink_replaces_database_lens_without_changing_develop_settings() {
+    use lightcraft_catalog::Op;
+    let dir = super::TestDir::new("relink-database-lens");
+    let raw = dir.join("sensor.dng");
+    let rendered = dir.join("rendered.png");
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    write_png(&rendered, 30);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let lens = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Database, ..Default::default() };
+    s.catalog.apply(Op::SetEmbeddedLens { id, lens: Some(Box::new(lens)) }).unwrap();
+    let before = s.catalog.photo(id).unwrap().clone();
+    assert!(!before.develop.optics.lens_profile);
+    s.execute("photo.relink", &json!({"id": id.0, "path": rendered.to_string_lossy()})).unwrap();
+    let after = s.catalog.photo(id).unwrap().clone();
+    assert!(after.embedded_lens.is_none(), "the old database profile does not belong to the replacement image");
+    assert_eq!(after.develop, before.develop, "reading lens facts does not enable a correction");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap(), &before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap(), &after);
+}
+
+#[test]
+fn relink_uses_the_replacement_cameras_white_balance_scale() {
+    use lightcraft_catalog::MediaKind;
+    let dir = super::TestDir::new("relink-camera-wb");
+    let original = dir.join("original.png");
+    let replacement = dir.join("replacement.arw");
+    write_png(&original, 10);
+    std::fs::write(&replacement, []).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(|path| {
+        let mut info = crate::media::ProbeInfo { kind: MediaKind::Raw, format: "ARW".into(), as_shot_wb: Some((4300.0, 7.0)), ..Default::default() };
+        info.meta.camera = "SONY ILCA-99M2".into();
+        if path.ends_with("replacement.arw") {
+            info.meta.lens = "Replacement lens".into();
+            info.meta.lens_make = "Replacement maker".into();
+        }
+        Ok(info)
+    }));
+    s.execute("photo.relink", &json!({"id": id.0, "path": replacement.to_string_lossy()})).unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    assert!(photo.develops_raw() && !photo.relative_wb());
+    assert_eq!(photo.as_shot_wb, Some((4300.0, 7.0)));
+    assert_eq!(photo.meta.lens, "Replacement lens");
+    assert_eq!(photo.meta.lens_make, "Replacement maker");
+    s.execute("photo.relink", &json!({"id": id.0, "path": original.to_string_lossy()})).unwrap();
+    let meta = &s.catalog.photo(id).unwrap().meta;
+    assert_eq!((meta.lens.as_str(), meta.lens_make.as_str()), ("Replacement lens", "Replacement maker"));
+}
+
+#[test]
+fn relink_keeps_a_missing_white_balance_measurement_only_for_the_same_content() {
+    use lightcraft_catalog::{MediaKind, Op};
+    let dir = super::TestDir::new("relink-missing-wb");
+    let original = dir.join("original.dng");
+    let moved = dir.join("moved.dng");
+    let other = dir.join("other.dng");
+    let raw = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    for path in [&original, &moved, &other] {
+        std::fs::write(path, &raw).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let measured = Some((4300.0, 7.0));
+    s.commit("Set as shot", Op::SetAsShotWb { id, wb: measured }).unwrap();
+    let old = s.catalog.photo(id).unwrap().clone();
+    s.media.file_probe = Some(std::sync::Arc::new(move |path| {
+        let changed = path.ends_with("other.dng");
+        Ok(crate::media::ProbeInfo {
+            kind: MediaKind::Raw,
+            format: "DNG".into(),
+            width: old.width,
+            height: old.height,
+            file_size: old.file_size,
+            content_hash: if changed { Some("replacement-content".into()) } else { old.content_hash.clone() },
+            ..Default::default()
+        })
+    }));
+    s.execute("photo.relink", &json!({"path": moved.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, measured, "identical contents retain their measured fallback");
+    s.execute("photo.relink", &json!({"path": other.to_string_lossy()})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, measured);
+}
+
+#[test]
 fn reload_refreshes_a_copy_created_during_the_probe() {
     use crate::cmd::reload;
     let dir = super::TestDir::new("reload-late-copy");
@@ -5736,4 +5862,41 @@ fn reload_refreshes_a_copy_created_during_the_probe() {
     let out = reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
     assert!(out.reloaded.contains(&copy));
     assert_eq!(s.catalog.photo(copy).unwrap().content_hash, hash);
+}
+
+#[test]
+fn reload_repairs_old_source_classification_without_replacing_edits() {
+    use lightcraft_catalog::{MediaKind, Op};
+    for raw in [false, true] {
+        let dir = super::TestDir::new(&format!("reload-kind-{raw}"));
+        let file = dir.join(if raw { "sensor.dng" } else { "rendered.png" });
+        if raw {
+            std::fs::write(&file, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        } else {
+            write_png(&file, 50);
+        }
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = s.active().unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.75})).unwrap();
+        let correct = s.catalog.photo(id).unwrap().clone();
+        assert!(correct.is_edited());
+        let mut old = (*correct).clone();
+        old.kind = if raw { MediaKind::Image } else { MediaKind::Raw };
+        old.format = if raw { "JPEG" } else { "ORF" }.into();
+        old.preview_checked = old.preview_stamp(&old.preview_only);
+        old.as_shot_wb = Some((4300.0, 7.0));
+        s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(old) }).unwrap();
+        let before = s.catalog.photo(id).unwrap().clone();
+        assert_eq!(s.execute("photo.reload", &json!({"ids": [id.0]})).unwrap()["reloaded"], json!([id.0]));
+        let repaired = s.catalog.photo(id).unwrap().clone();
+        assert_eq!((repaired.kind, &repaired.format, &repaired.preview_checked), (correct.kind, &correct.format, &correct.preview_checked));
+        assert_eq!((repaired.develop.clone(), repaired.meta.clone()), (before.develop.clone(), before.meta.clone()));
+        assert_eq!(repaired.as_shot_wb, correct.as_shot_wb);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap(), &before);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap(), &repaired);
+    }
 }

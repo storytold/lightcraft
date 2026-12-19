@@ -238,13 +238,10 @@ pub fn specs() -> Vec<CommandSpec> {
             "Filter",
             [],
             None,
-            "partial Filter: {text?, rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?}",
+            "partial Filter: {text?: search (keyword:Travel includes a keyword and all descendants, -keyword:Travel excludes them, kw: and -kw: are shorter forms, quote names with spaces), rating?, ratingOp?: atLeast|exactly|atMost, flag?: pick|reject|none|null, flags?: [pick|reject|none] (any of them; [] = no constraint), label?, labels?: [red|yellow|green|blue|purple] (any of them; [] = no constraint), unlabeled?: bool (the photos without a label, one more choice of `labels`), kind?, merged?: hdr|panorama|hdrPanorama|any, edited?, virtualCopy?: bool (true: only virtual copies, false: only originals), date?, libraryFolder?: a path from library.folders, keyword?, person?, camera?, filmStock?, filmCamera?, filmLens? (case-insensitive substrings of the film notes), missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label|null}",
             always,
             |s, p| {
-                let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
-                lightcraft_develop::presets::deep_merge(&mut v, p);
-                let f: Filter = serde_json::from_value(v).map_err(|e| bad("library.filter", e.to_string()))?;
-                let mut f = f;
+                let mut f = crate::cmd::filters::command_filter("library.filter", p, Some(&s.filter))?;
                 // a blank folder is no folder: no hidden "filters active" state
                 f.library_folder = f.library_folder.filter(|d| !d.trim().is_empty());
                 if f.library_folder.is_some() && s.source == LibrarySource::LibraryFolder {
@@ -253,9 +250,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 // checked like a smart album's rules when this call sets them: an unknown field or a value
                 // that can't match is an error, not an empty grid. Rules that stopped checking since
                 // (their album was deleted) don't block other filter changes.
-                if let Some(rules) = f.rule_set.as_mut() {
-                    rules.upgrade();
-                }
                 let sets_rules = p.get("ruleSet").is_some_and(|r| !r.is_null());
                 if let Some(problems) = f.rule_set.as_ref().filter(|_| sets_rules).map(|rs| rs.check(&s.catalog)).filter(|p| !p.is_empty()) {
                     return Err(bad("library.filter", problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")));
@@ -421,7 +415,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort",
             ["View", "Sort"],
             None,
-            "{key?: captureDate|importDate|editDate|fileName|rating|fileSize|random, ascending?: bool, group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
+            "{key?: captureDate|importDate|editDate|fileName|rating|flag|fileSize|random, ascending?: bool (flag: descending puts picks first, then unflagged, then rejected), group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
                 let key: SortKey = match p.get("key") {
@@ -500,15 +494,36 @@ pub fn specs() -> Vec<CommandSpec> {
             "Date Groups",
             [],
             None,
-            "{by?: day|month|year (default: the sort's grouping; auto = day)} → [{key, label, start, count}] date headers of the grid",
+            "{by?: auto|day|month|year (default: the sort's grouping; auto = days, with neighbouring days of one or two photos folded under their month)} → [{key, label, start, count}] date headers of the grid (Recently Added groups by import date, Recently Deleted has none); key is a day, a month, a year or, for a fold of part of a month, an interval like 2026-09-01/2026-09-18",
             always,
             |s, p| {
                 let by = match str_param(p, "by") {
                     Some(g) => GroupBy::parse(g).ok_or_else(|| bad("library.groups", "by must be auto|none|day|month|year"))?,
                     None => s.sort.group,
                 };
+                let Some(key) = s.source.group_key(s.sort.key) else {
+                    return Ok(serde_json::json!([]));
+                };
                 let vis = s.visible_cloned();
-                Ok(serde_json::to_value(s.catalog.date_runs(&vis, s.sort.key, by)).unwrap_or_default())
+                Ok(serde_json::to_value(s.catalog.date_runs(&vis, key, by)).unwrap_or_default())
+            }
+        ),
+        cmd!(
+            query "library.dateHistogram",
+            "Capture Date Timeline",
+            [],
+            None,
+            "{by?: year (default) | month | day} → {by, counts: {ISO date prefix: photos}, undated} in the current view, regardless of sort",
+            always,
+            |s, p| {
+                let by = match p.get("by") {
+                    None | Some(serde_json::Value::Null) => GroupBy::Year,
+                    Some(v) => v.as_str().and_then(GroupBy::parse)
+                        .filter(|by| matches!(by, GroupBy::Year | GroupBy::Month | GroupBy::Day))
+                        .ok_or_else(|| bad("library.dateHistogram", "by must be year, month or day"))?,
+                };
+                let ids = s.visible_shared().1;
+                Ok(json!(s.catalog.date_histogram(&ids, by)))
             }
         ),
         // ---- selection
@@ -567,12 +582,13 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "library.devices", "Cameras and Cards", [], None, "{} → [{name, path (its DCIM folder), root}] — mounted volumes with a DCIM folder", always, |_, _| {
             Ok(serde_json::to_value(crate::devices::devices_now()).unwrap_or_default())
         }),
-        cmd!(query "photo.copyMetadata", "Copy Metadata", ["Photo", "Metadata"], Some("Cmd+Alt+Shift+C"), "{} — title, caption, copyright (notice, status, usage terms, info URL), creator, location and keywords of the active photo", has_active, |s, _| {
+        cmd!(query "photo.copyMetadata", "Copy Metadata", ["Photo", "Metadata"], Some("Cmd+Alt+Shift+C"), "{} — title, caption, copyright (notice, status, usage terms, info URL), creator, film stock, film camera, film lens, location and keywords of the active photo", has_active, |s, _| {
             let id = s.active().ok_or_else(|| bad("photo.copyMetadata", "no active photo"))?;
             let m = &s.catalog.photo(id).ok_or_else(|| bad("photo.copyMetadata", "no photo"))?.meta;
             let v = json!({"title": m.title, "caption": m.caption, "altText": m.alt_text, "extendedDescription": m.extended_description,
                 "copyright": m.copyright, "copyrightStatus": m.copyright_status.id(), "usageTerms": m.usage_terms, "copyrightUrl": m.copyright_url,
-                "creator": m.creator, "location": m.location, "city": m.city, "state": m.state, "country": m.country,
+                "creator": m.creator, "filmStock": m.film_stock, "filmCamera": m.film_camera, "filmLens": m.film_lens,
+                "location": m.location, "city": m.city, "state": m.state, "country": m.country,
                 "keywords": m.keywords});
             s.meta_clipboard = Some(v.clone());
             Ok(v)
@@ -582,7 +598,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Metadata",
             ["Photo", "Metadata"],
             Some("Cmd+Alt+Shift+V"),
-            "{ids?, fields?: [title|caption|copyright|copyrightStatus|usageTerms|copyrightUrl|creator|location|keywords] (default: all copied)}",
+            "{ids?, fields?: [title|caption|copyright|copyrightStatus|usageTerms|copyrightUrl|creator|filmStock|filmCamera|filmLens|location|keywords] (default: all copied)}",
             has_selection,
             |s, p| {
                 let c = "photo.pasteMetadata";
@@ -636,148 +652,196 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| { step(s, -row_step(p)) }
         ),
         // ---- rating / flags / labels
-        cmd!(
-            "photo.rate",
-            "Set Rating",
-            ["Photo", "Set Rating"],
-            None,
-            "{rating: 0..5, ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| {
-                let r = crate::cmd::index_req(p, "rating", "photo.rate")
-                    .ok()
-                    .filter(|r| *r <= 5)
-                    .ok_or_else(|| bad("photo.rate", "rating must be a whole number 0..5"))?;
-                cull(s, p, |s| for_targets(s, p, "Set Rating", |id| Some(Op::SetRating { id, rating: r as u8 })))
-            }
-        ),
-        cmd!(
-            "photo.decreaseRating",
-            "Decrease Rating",
-            [],
-            None,
-            "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| { cull(s, p, |s| change_rating(s, p, -1, "Decrease Rating")) }
-        ),
-        cmd!(
-            "photo.increaseRating",
-            "Increase Rating",
-            [],
-            None,
-            "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| { cull(s, p, |s| change_rating(s, p, 1, "Increase Rating")) }
-        ),
-        cmd!(
-            "photo.flag",
-            "Set Flag",
-            ["Photo", "Set Flag"],
-            None,
-            "{flag: pick|reject|none, ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| {
-                let f = str_param(p, "flag").and_then(Flag::parse).ok_or_else(|| bad("photo.flag", "flag must be pick|reject|none"))?;
-                cull(s, p, |s| for_targets(s, p, "Set Flag", |id| Some(Op::SetFlag { id, flag: f })))
-            }
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.rate",
+                "Set Rating",
+                ["Photo", "Set Rating"],
+                None,
+                "{rating: 0..5, ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| {
+                    let r = crate::cmd::index_req(p, "rating", "photo.rate")
+                        .ok()
+                        .filter(|r| *r <= 5)
+                        .ok_or_else(|| bad("photo.rate", "rating must be a whole number 0..5"))?;
+                    cull(s, p, |s| for_targets(s, p, "Set Rating", |id| Some(Op::SetRating { id, rating: r as u8 })))
+                }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.decreaseRating",
+                "Decrease Rating",
+                [],
+                None,
+                "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| { cull(s, p, |s| change_rating(s, p, -1, "Decrease Rating")) }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.increaseRating",
+                "Increase Rating",
+                [],
+                None,
+                "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| { cull(s, p, |s| change_rating(s, p, 1, "Increase Rating")) }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.flag",
+                "Set Flag",
+                ["Photo", "Set Flag"],
+                None,
+                "{flag: pick|reject|none, ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| {
+                    let f = str_param(p, "flag").and_then(Flag::parse).ok_or_else(|| bad("photo.flag", "flag must be pick|reject|none"))?;
+                    cull(s, p, |s| for_targets(s, p, "Set Flag", |id| Some(Op::SetFlag { id, flag: f })))
+                }
+            )
+        },
         // Classic: ` cycles the flag; Cmd+Up / Cmd+Down raise / lower it (Ctrl on Windows and Linux)
-        cmd!(
-            "photo.cycleFlag",
-            "Cycle Flag",
-            ["Photo", "Set Flag"],
-            Some("`"),
-            "{ids?, advance?: bool} — each photo's own flag: unflagged -> pick -> reject -> unflagged; without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| {
-                cull(s, p, |s| {
-                    change_flag(s, p, "Cycle Flag", |f| match f {
-                        Flag::None => Flag::Pick,
-                        Flag::Pick => Flag::Reject,
-                        Flag::Reject => Flag::None,
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.cycleFlag",
+                "Cycle Flag",
+                ["Photo", "Set Flag"],
+                Some("`"),
+                "{ids?, advance?: bool} — each photo's own flag: unflagged -> pick -> reject -> unflagged; without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| {
+                    cull(s, p, |s| {
+                        change_flag(s, p, "Cycle Flag", |f| match f {
+                            Flag::None => Flag::Pick,
+                            Flag::Pick => Flag::Reject,
+                            Flag::Reject => Flag::None,
+                        })
                     })
-                })
-            }
-        ),
-        cmd!(
-            "photo.increaseFlag",
-            "Increase Flag Status",
-            ["Photo", "Set Flag"],
-            Some("Cmd+Up"),
-            "{ids?, advance?: bool} — reject -> unflagged -> pick (stops at pick); without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| { cull(s, p, |s| change_flag(s, p, "Increase Flag Status", |f| if f == Flag::Reject { Flag::None } else { Flag::Pick })) }
-        ),
-        cmd!(
-            "photo.decreaseFlag",
-            "Decrease Flag Status",
-            ["Photo", "Set Flag"],
-            Some("Cmd+Down"),
-            "{ids?, advance?: bool} — pick -> unflagged -> reject (stops at reject); without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| { cull(s, p, |s| change_flag(s, p, "Decrease Flag Status", |f| if f == Flag::Pick { Flag::None } else { Flag::Reject })) }
-        ),
-        cmd!(
-            "photo.pick",
-            "Flag as Pick",
-            ["Photo", "Set Flag"],
-            Some("P"),
-            "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| { cull(s, p, |s| for_targets(s, p, "Flag as Pick", |id| Some(Op::SetFlag { id, flag: Flag::Pick }))) }
-        ),
-        cmd!(
-            "photo.reject",
-            "Flag as Reject",
-            ["Photo", "Set Flag"],
-            Some("X"),
-            "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| { cull(s, p, |s| for_targets(s, p, "Flag as Reject", |id| Some(Op::SetFlag { id, flag: Flag::Reject }))) }
-        ),
-        cmd!(
-            "photo.unflag",
-            "Unflag",
-            ["Photo", "Set Flag"],
-            Some("U"),
-            "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| { cull(s, p, |s| for_targets(s, p, "Unflag", |id| Some(Op::SetFlag { id, flag: Flag::None }))) }
-        ),
-        cmd!(
-            "photo.label",
-            "Set Color Label",
-            ["Photo", "Set Color Label"],
-            None,
-            "{label: red|yellow|green|blue|purple|none, ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| {
-                // `none` (or null) clears; a missing label or one that isn't text is an error, not a clear
-                let l = match p.get("label") {
-                    Some(Value::Null) => None,
-                    Some(Value::String(x)) if x == "none" => None,
-                    Some(Value::String(x)) => Some(ColorLabel::parse(x).ok_or_else(|| bad("photo.label", "unknown label"))?),
-                    None => return Err(bad("photo.label", "missing `label` (red|yellow|green|blue|purple|none)")),
-                    Some(_) => return Err(bad("photo.label", "label must be red|yellow|green|blue|purple|none")),
-                };
-                cull(s, p, |s| for_targets(s, p, "Set Color Label", |id| Some(Op::SetLabel { id, label: l })))
-            }
-        ),
+                }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.increaseFlag",
+                "Increase Flag Status",
+                ["Photo", "Set Flag"],
+                Some("Cmd+Up"),
+                "{ids?, advance?: bool} — reject -> unflagged -> pick (stops at pick); without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| { cull(s, p, |s| change_flag(s, p, "Increase Flag Status", |f| if f == Flag::Reject { Flag::None } else { Flag::Pick })) }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.decreaseFlag",
+                "Decrease Flag Status",
+                ["Photo", "Set Flag"],
+                Some("Cmd+Down"),
+                "{ids?, advance?: bool} — pick -> unflagged -> reject (stops at reject); without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| { cull(s, p, |s| change_flag(s, p, "Decrease Flag Status", |f| if f == Flag::Pick { Flag::None } else { Flag::Reject })) }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.pick",
+                "Flag as Pick",
+                ["Photo", "Set Flag"],
+                Some("P"),
+                "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| { cull(s, p, |s| for_targets(s, p, "Flag as Pick", |id| Some(Op::SetFlag { id, flag: Flag::Pick }))) }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.reject",
+                "Flag as Reject",
+                ["Photo", "Set Flag"],
+                Some("X"),
+                "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| { cull(s, p, |s| for_targets(s, p, "Flag as Reject", |id| Some(Op::SetFlag { id, flag: Flag::Reject }))) }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.unflag",
+                "Unflag",
+                ["Photo", "Set Flag"],
+                Some("U"),
+                "{ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| { cull(s, p, |s| for_targets(s, p, "Unflag", |id| Some(Op::SetFlag { id, flag: Flag::None }))) }
+            )
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.label",
+                "Set Color Label",
+                ["Photo", "Set Color Label"],
+                None,
+                "{label: red|yellow|green|blue|purple|none, ids?, advance?: bool} — without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| {
+                    // `none` (or null) clears; a missing label or one that isn't text is an error, not a clear
+                    let l = match p.get("label") {
+                        Some(Value::Null) => None,
+                        Some(Value::String(x)) if x == "none" => None,
+                        Some(Value::String(x)) => Some(ColorLabel::parse(x).ok_or_else(|| bad("photo.label", "unknown label"))?),
+                        None => return Err(bad("photo.label", "missing `label` (red|yellow|green|blue|purple|none)")),
+                        Some(_) => return Err(bad("photo.label", "label must be red|yellow|green|blue|purple|none")),
+                    };
+                    cull(s, p, |s| for_targets(s, p, "Set Color Label", |id| Some(Op::SetLabel { id, label: l })))
+                }
+            )
+        },
         // `photo.label` takes the colour as a parameter, so a key can't be given to "none" alone
-        cmd!(
-            "photo.clearLabel",
-            "Clear Color Label",
-            ["Photo", "Set Color Label"],
-            None,
-            "{ids?, advance?: bool} — `photo.label` with `none`; without `ids`, the selection moves on when this takes the active photo out of the view",
-            has_selection,
-            |s, p| { cull(s, p, |s| for_targets(s, p, "Set Color Label", |id| Some(Op::SetLabel { id, label: None }))) }
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.clearLabel",
+                "Clear Color Label",
+                ["Photo", "Set Color Label"],
+                None,
+                "{ids?, advance?: bool} — `photo.label` with `none`; without `ids`, the selection moves on when this takes the active photo out of the view",
+                has_selection,
+                |s, p| { cull(s, p, |s| for_targets(s, p, "Set Color Label", |id| Some(Op::SetLabel { id, label: None }))) }
+            )
+        },
         // ---- orientation
-        cmd!("photo.rotateLeft", "Rotate Left", ["Photo"], Some("Cmd+["), "{ids?}", has_selection, |s, p| rotate(s, p, false)),
-        cmd!("photo.rotateRight", "Rotate Right", ["Photo"], Some("Cmd+]"), "{ids?}", has_selection, |s, p| rotate(s, p, true)),
-        cmd!("photo.flipHorizontal", "Flip Horizontal", ["Photo"], None, "{ids?}", has_selection, |s, p| flip(s, p, true)),
-        cmd!("photo.flipVertical", "Flip Vertical", ["Photo"], None, "{ids?}", has_selection, |s, p| flip(s, p, false)),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("photo.rotateLeft", "Rotate Left", ["Photo"], Some("Cmd+["), "{ids?}", has_selection, |s, p| rotate(s, p, false))
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("photo.rotateRight", "Rotate Right", ["Photo"], Some("Cmd+]"), "{ids?}", has_selection, |s, p| rotate(s, p, true))
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("photo.flipHorizontal", "Flip Horizontal", ["Photo"], None, "{ids?}", has_selection, |s, p| flip(s, p, true))
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("photo.flipVertical", "Flip Vertical", ["Photo"], None, "{ids?}", has_selection, |s, p| flip(s, p, false))
+        },
         // ---- face / pet regions
         cmd!(
             "photo.removeRegion",
@@ -809,7 +873,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Resize Face Box",
             [],
             None,
-            "{id?, index, rect: {x0, y0, x1, y1}} — set one face / pet region's box (normalized, in the photo's upright frame; clamped to the photo, at least 0.5 % each way) in the catalog; undoable. Like photo.removeRegion it never rewrites the XMP sidecar",
+            "{id?, index, rect: {x0, y0, x1, y1}} — set one face / pet region's box in the catalog (normalized in the upright frame, clamped to the photo). Each dimension must be at least 0.5 % unless already smaller, in which case it can stay the same or grow. Undoable. Like photo.removeRegion it never rewrites the XMP sidecar",
             always,
             |s, p| {
                 const C: &str = "photo.setRegion";
@@ -827,11 +891,17 @@ pub fn specs() -> Vec<CommandSpec> {
                 let (a, b, c, d) = (num("x0")?, num("y0")?, num("x1")?, num("y1")?);
                 let (x0, x1) = (a.min(c).clamp(0.0, 1.0), a.max(c).clamp(0.0, 1.0));
                 let (y0, y1) = (b.min(d).clamp(0.0, 1.0), b.max(d).clamp(0.0, 1.0));
-                if x1 - x0 < 0.005 || y1 - y0 < 0.005 {
-                    return Err(bad(C, "the box would be too small"));
-                }
                 let mut meta = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?.meta.clone();
                 let region = meta.regions.get_mut(index).ok_or_else(|| bad(C, "no such region"))?;
+                // Inverting a rotation or flip can round either edge by a few ulps,
+                // both at the minimum size and when moving a smaller imported box.
+                let fits = |size: f64, old: f64| {
+                    let minimum = if old > 0.0 { old.min(0.005) } else { 0.005 };
+                    size > 0.0 && size + 4.0 * f64::EPSILON >= minimum
+                };
+                if !fits(x1 - x0, region.rect.width()) || !fits(y1 - y0, region.rect.height()) {
+                    return Err(bad(C, "the box would be too small"));
+                }
                 region.rect = lightcraft_geom::Rect { x0, y0, x1, y1 };
                 s.commit("Resize Face Box", Op::SetMeta { id, meta: Box::new(meta) })?;
                 s.skip_auto_write = true;
@@ -839,19 +909,24 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         // ---- delete / restore
-        cmd!("photo.delete", "Delete Photo", ["Photo"], Some("Delete"), "{ids?} — moves to Recently Deleted", has_selection, |s, p| {
-            let before = s.visible_cloned();
-            let targets = s.targets(p)?;
-            // an open drag ends first, as its own undo step (the selection moves on)
-            s.end_interaction()?;
-            let n = mark_deleted(s, &targets, "Delete")?;
-            select_after_deletion(s, &before);
-            Ok(json!({"changed": n}))
-        }),
-        cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| for_targets(s, p, "Restore", |id| Some(Op::SetDeleted {
-            id,
-            deleted: false
-        }))),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("photo.delete", "Delete Photo", ["Photo"], Some("Delete"), "{ids?} — moves to Recently Deleted", has_selection, |s, p| {
+                let before = s.visible_cloned();
+                let targets = s.targets(p)?;
+                // an open drag ends first, as its own undo step (the selection moves on)
+                s.end_interaction()?;
+                let n = mark_deleted(s, &targets, "Delete")?;
+                select_after_deletion(s, &before);
+                Ok(json!({"changed": n}))
+            })
+        },
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("photo.restore", "Restore", ["Photo"], None, "{ids?}", has_selection, |s, p| for_targets(s, p, "Restore", |id| Some(
+                Op::SetDeleted { id, deleted: false }
+            )))
+        },
         cmd!(
             "library.emptyRecentlyDeleted",
             "Empty Recently Deleted",
@@ -870,138 +945,149 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"deleted": ids.len(), "filesKept": files_kept.len(), "keptPaths": files_kept}))
             }
         ),
-        cmd!("photo.deletePermanently", "Delete Permanently", ["Photo"], None, "{ids?}", has_selection, |s, p| {
-            let before = s.visible_cloned();
-            let t = s.targets(p)?;
-            // before the inverse ops are taken, so undo brings the photo back with its edit
-            s.end_interaction()?;
-            let op = s.catalog.delete_photos_permanently_ops(&t);
-            s.commit("Delete Permanently", op)?;
-            select_after_deletion(s, &before);
-            Ok(json!({"deleted": t.len()}))
-        }),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("photo.deletePermanently", "Delete Permanently", ["Photo"], None, "{ids?}", has_selection, |s, p| {
+                let before = s.visible_cloned();
+                let t = s.targets(p)?;
+                // before the inverse ops are taken, so undo brings the photo back with its edit
+                s.end_interaction()?;
+                let op = s.catalog.delete_photos_permanently_ops(&t);
+                s.commit("Delete Permanently", op)?;
+                select_after_deletion(s, &before);
+                Ok(json!({"deleted": t.len()}))
+            })
+        },
         // ---- metadata
-        cmd!(
-            "photo.setMeta",
-            "Edit Info",
-            [],
-            None,
-            "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, location?, city?, state?, country?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]}",
-            has_selection,
-            |s, p| {
-                let strs =
-                    |k: &str| p.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>());
-                let targets = s.targets(p)?;
-                // GPS: "lat, lon" (decimal or 51°30'26"N 0°7'39"W), [lat, lon], or null / "" to clear
-                let gps: Option<Option<(f64, f64)>> = match p.get("gps") {
-                    None => None,
-                    Some(Value::Null) => Some(None),
-                    Some(Value::String(t)) if t.trim().is_empty() => Some(None),
-                    Some(Value::String(t)) => Some(Some(
-                        parse_gps(t).ok_or_else(|| bad("photo.setMeta", format!("can't read `{t}` as coordinates (e.g. 51.5072, -0.1276)")))?,
-                    )),
-                    Some(Value::Array(a)) if a.len() == 2 => match (a[0].as_f64(), a[1].as_f64()) {
-                        (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 => Some(Some((la, lo))),
-                        _ => return Err(bad("photo.setMeta", "gps is [latitude, longitude] in degrees")),
-                    },
-                    Some(_) => return Err(bad("photo.setMeta", "gps is \"lat, lon\", [lat, lon] or null")),
-                };
-                let status = match str_param(p, "copyrightStatus") {
-                    Some(t) => Some(
-                        CopyrightStatus::parse(t)
-                            .ok_or_else(|| bad("photo.setMeta", format!("copyrightStatus `{t}`: unknown, copyrighted or publicDomain")))?,
-                    ),
-                    None => None,
-                };
-                // the keywords given that the library refuses as new names, each checked once
-                let refused: Vec<(String, String)> = strs("keywords")
-                    .into_iter()
-                    .flatten()
-                    .chain(strs("addKeywords").unwrap_or_default())
-                    .map(|k| lightcraft_catalog::keywords::clean(&k))
-                    .filter_map(|k| s.catalog.check_keyword_name(&k).err().map(|e| (k, e.to_string())))
-                    .collect();
-                let mut ops = Vec::new();
-                let mut owned = Vec::new();
-                for id in targets {
-                    let Some(ph) = s.catalog.photo(id) else { continue };
-                    let mut m = ph.meta.clone();
-                    if let Some(g) = gps {
-                        m.gps = g;
-                        // the position typed in is LightCraft's: its sidecar follows it, cleared too
-                        owned.push(id);
-                    }
-                    if let Some(st) = status {
-                        m.copyright_status = st;
-                    }
-                    for (k, field) in [
-                        ("title", &mut m.title),
-                        ("caption", &mut m.caption),
-                        ("copyright", &mut m.copyright),
-                        ("usageTerms", &mut m.usage_terms),
-                        ("copyrightUrl", &mut m.copyright_url),
-                        ("creator", &mut m.creator),
-                        ("location", &mut m.location),
-                        ("city", &mut m.city),
-                        ("state", &mut m.state),
-                        ("country", &mut m.country),
-                        ("altText", &mut m.alt_text),
-                        ("extendedDescription", &mut m.extended_description),
-                    ] {
-                        if let Some(v) = str_param(p, k) {
-                            *field = v.to_string();
-                        }
-                    }
-                    // keywords are stored cleaned (`a | b ` is `a|b`), each once whatever its case
-                    use lightcraft_catalog::keywords::{clean, same};
-                    // (a set of the lower-cased keywords keeps this linear however many are supplied)
-                    let mut seen: std::collections::HashSet<String> = m.keywords.iter().map(|x| x.to_lowercase()).collect();
-                    let add = |m: &mut lightcraft_catalog::Meta, seen: &mut std::collections::HashSet<String>, k: &str| {
-                        let k = clean(k);
-                        if !k.is_empty() && seen.insert(k.to_lowercase()) {
-                            m.keywords.push(k);
-                        }
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.setMeta",
+                "Edit Info",
+                [],
+                None,
+                "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, filmStock?, filmCamera?, filmLens?, location?, city?, state?, country?, gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]}",
+                has_selection,
+                |s, p| {
+                    let strs = |k: &str| {
+                        p.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
                     };
-                    // a keyword the photo or the library doesn't have yet can't end in `*`
-                    if let Some((_, e)) = refused.iter().find(|(k, _)| !m.keywords.iter().any(|x| same(&clean(x), k))) {
-                        return Err(bad("photo.setMeta", e.clone()));
-                    }
-                    if let Some(k) = strs("keywords") {
-                        m.keywords.clear();
-                        seen.clear();
-                        for k in k {
+                    let targets = s.targets(p)?;
+                    // GPS: "lat, lon" (decimal or 51°30'26"N 0°7'39"W), [lat, lon], or null / "" to clear
+                    let gps: Option<Option<(f64, f64)>> = match p.get("gps") {
+                        None => None,
+                        Some(Value::Null) => Some(None),
+                        Some(Value::String(t)) if t.trim().is_empty() => Some(None),
+                        Some(Value::String(t)) => Some(Some(
+                            parse_gps(t).ok_or_else(|| bad("photo.setMeta", format!("can't read `{t}` as coordinates (e.g. 51.5072, -0.1276)")))?,
+                        )),
+                        Some(Value::Array(a)) if a.len() == 2 => match (a[0].as_f64(), a[1].as_f64()) {
+                            (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 => Some(Some((la, lo))),
+                            _ => return Err(bad("photo.setMeta", "gps is [latitude, longitude] in degrees")),
+                        },
+                        Some(_) => return Err(bad("photo.setMeta", "gps is \"lat, lon\", [lat, lon] or null")),
+                    };
+                    let status = match str_param(p, "copyrightStatus") {
+                        Some(t) => Some(
+                            CopyrightStatus::parse(t)
+                                .ok_or_else(|| bad("photo.setMeta", format!("copyrightStatus `{t}`: unknown, copyrighted or publicDomain")))?,
+                        ),
+                        None => None,
+                    };
+                    // the keywords given that the library refuses as new names, each checked once
+                    let refused: Vec<(String, String)> = strs("keywords")
+                        .into_iter()
+                        .flatten()
+                        .chain(strs("addKeywords").unwrap_or_default())
+                        .map(|k| lightcraft_catalog::keywords::clean(&k))
+                        .filter_map(|k| s.catalog.check_keyword_name(&k).err().map(|e| (k, e.to_string())))
+                        .collect();
+                    let mut ops = Vec::new();
+                    let mut owned = Vec::new();
+                    for id in targets {
+                        let Some(ph) = s.catalog.photo(id) else { continue };
+                        let mut m = ph.meta.clone();
+                        if let Some(g) = gps {
+                            m.gps = g;
+                            // the position typed in is LightCraft's: its sidecar follows it, cleared too
+                            owned.push(id);
+                        }
+                        if let Some(st) = status {
+                            m.copyright_status = st;
+                        }
+                        for (k, field) in [
+                            ("title", &mut m.title),
+                            ("caption", &mut m.caption),
+                            ("copyright", &mut m.copyright),
+                            ("usageTerms", &mut m.usage_terms),
+                            ("copyrightUrl", &mut m.copyright_url),
+                            ("creator", &mut m.creator),
+                            ("filmStock", &mut m.film_stock),
+                            ("filmCamera", &mut m.film_camera),
+                            ("filmLens", &mut m.film_lens),
+                            ("location", &mut m.location),
+                            ("city", &mut m.city),
+                            ("state", &mut m.state),
+                            ("country", &mut m.country),
+                            ("altText", &mut m.alt_text),
+                            ("extendedDescription", &mut m.extended_description),
+                        ] {
+                            if let Some(v) = str_param(p, k) {
+                                *field = v.to_string();
+                            }
+                        }
+                        // keywords are stored cleaned (`a | b ` is `a|b`), each once whatever its case
+                        use lightcraft_catalog::keywords::{clean, same};
+                        // (a set of the lower-cased keywords keeps this linear however many are supplied)
+                        let mut seen: std::collections::HashSet<String> = m.keywords.iter().map(|x| x.to_lowercase()).collect();
+                        let add = |m: &mut lightcraft_catalog::Meta, seen: &mut std::collections::HashSet<String>, k: &str| {
+                            let k = clean(k);
+                            if !k.is_empty() && seen.insert(k.to_lowercase()) {
+                                m.keywords.push(k);
+                            }
+                        };
+                        // a keyword the photo or the library doesn't have yet can't end in `*`
+                        if let Some((_, e)) = refused.iter().find(|(k, _)| !m.keywords.iter().any(|x| same(&clean(x), k))) {
+                            return Err(bad("photo.setMeta", e.clone()));
+                        }
+                        if let Some(k) = strs("keywords") {
+                            m.keywords.clear();
+                            seen.clear();
+                            for k in k {
+                                add(&mut m, &mut seen, &k);
+                            }
+                        }
+                        for k in strs("addKeywords").unwrap_or_default() {
                             add(&mut m, &mut seen, &k);
                         }
+                        let removed: std::collections::HashSet<String> =
+                            strs("removeKeywords").unwrap_or_default().iter().map(|k| clean(k).to_lowercase()).collect();
+                        if !removed.is_empty() {
+                            m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
+                        }
+                        ops.push(Op::SetMeta { id, meta: Box::new(m) });
                     }
-                    for k in strs("addKeywords").unwrap_or_default() {
-                        add(&mut m, &mut seen, &k);
+                    let n = ops.len();
+                    s.commit("Edit Info", Op::Batch { ops })?;
+                    // marked once the commit landed (a refused one marks nothing)
+                    s.own_gps(owned);
+                    // keywords just added become the Recent Keywords set
+                    let added: Vec<String> =
+                        strs("addKeywords").unwrap_or_default().into_iter().chain(strs("keywords").unwrap_or_default()).collect();
+                    if n > 0 && !added.is_empty() {
+                        crate::cmd::keywords::note_recent(s, &added);
                     }
-                    let removed: std::collections::HashSet<String> =
-                        strs("removeKeywords").unwrap_or_default().iter().map(|k| clean(k).to_lowercase()).collect();
-                    if !removed.is_empty() {
-                        m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
-                    }
-                    ops.push(Op::SetMeta { id, meta: Box::new(m) });
+                    Ok(json!({"changed": n}))
                 }
-                let n = ops.len();
-                s.commit("Edit Info", Op::Batch { ops })?;
-                // marked once the commit landed (a refused one marks nothing)
-                s.own_gps(owned);
-                // keywords just added become the Recent Keywords set
-                let added: Vec<String> = strs("addKeywords").unwrap_or_default().into_iter().chain(strs("keywords").unwrap_or_default()).collect();
-                if n > 0 && !added.is_empty() {
-                    crate::cmd::keywords::note_recent(s, &added);
-                }
-                Ok(json!({"changed": n}))
-            }
-        ),
+            )
+        },
         // ---- albums
         cmd!(
             "album.create",
             "New Album",
             ["File"],
             None,
-            "{name, parent?: folderId, folder?: bool, addSelected?: bool} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
+            "{name, parent?: folderId, folder?: bool, addSelected?: bool, ids?: photo ids (instead of the selection)} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Untitled Album").trim().to_string();
@@ -1010,7 +1096,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let folder = bool_or(p, "folder", false);
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
-                let (photos, skipped) = if !folder && bool_or(p, "addSelected", false) { album_targets(s, s.selected()) } else { (vec![], 0) };
+                let (photos, skipped) = if folder {
+                    (vec![], 0)
+                } else if let Some(ids) = crate::cmd::photo_ids(p, "album.create")? {
+                    album_targets(s, ids)
+                } else if bool_or(p, "addSelected", false) {
+                    album_targets(s, s.selected())
+                } else {
+                    (vec![], 0)
+                };
                 let id = s.catalog.alloc_album_id();
                 let cover = photos.first().copied();
                 s.commit(
@@ -1025,7 +1119,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Smart Album…",
             [],
             None,
-            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, dateFrom, dateTo, date, text, album, ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
+            "{name, rules?: partial Filter (rating, ratingOp, flag, flags, label, labels, unlabeled, kind, edited, virtualCopy?: bool (true: only virtual copies, false: only originals), keyword, camera, lens, dateFrom, dateTo, date, text, album, missing?: gps|keywords|title|caption|camera|lens|creator|copyright|rating|flag|label (only photos without a value for it), ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]} — see album.ruleFields), parent?: folderId} — without `rules`, saves the current view (source + filter)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Smart Album").trim().to_string();
@@ -1036,6 +1130,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(r) => merge_rules(&lightcraft_catalog::Filter::default(), r, "album.createSmart", &s.catalog, None)?,
                     None => view_rules(s),
                 };
+                s.prepare_filter_save(&rules)?;
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
                 let id = s.catalog.alloc_album_id();
                 let album = Album { parent, smart: Some(Box::new(rules)), ..Album::new(id, name) };
@@ -1098,7 +1193,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     view
                 } else {
                     let replace = bool_or(p, "replace", false);
-                    let (folder, album) = (cur.library_folder.clone(), cur.album);
+                    let (folder, album, missing) = (cur.library_folder.clone(), cur.album, cur.missing.clone());
                     let base = if replace { Default::default() } else { cur };
                     let mut r = merge_rules(&base, p.get("rules").unwrap_or(&Value::Null), "album.setRules", &s.catalog, Some(id))?;
                     // the rules dialog has no folder field: replacing its rules keeps the folder
@@ -1111,8 +1206,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     if replace && p.get("rules").and_then(|r| r.get("album")).is_none() {
                         r.album = album;
                     }
+                    // Keep a saved missing field unless the editor explicitly
+                    // removes it with `missing: null`.
+                    if replace && p.get("rules").and_then(|r| r.get("missing")).is_none() {
+                        r.missing = missing;
+                    }
                     r
                 };
+                s.prepare_filter_save(&rules)?;
                 let set = Op::SetAlbumRules { id, rules: Box::new(rules) };
                 // a new name goes with the rules: one step, applied (and undone) together
                 let rename = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty() && s.catalog.album(id).is_some_and(|a| a.name != *n));
@@ -1546,25 +1647,27 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         // ---- import
         cmd!(query "library.inspectLightroom", "Inspect Lightroom Catalog", [], None,
-        "{path: .lrcat, or a Lightroom catalog backup .zip} → {photos, collections, missing, warnings}; read-only, no Lightroom required",
+        "{path: .lrcat, or a Lightroom catalog backup .zip, typesOnly?: bool} → {photos, collections, fileTypes: counts per extension, missing?, warnings}; typesOnly skips checks on originals and omits missing",
         always, |s, p| {
             let path = str_param(p,"path").ok_or_else(|| bad("library.inspectLightroom","missing path"))?;
+            let types_only = crate::lightroom_catalog::types_only(p).map_err(|why| bad("library.inspectLightroom", why))?;
             let (cancel, total, done) = Default::default();
             let temp = crate::lightroom_catalog::backup_temp_root(s);
             let data = crate::lightroom_catalog::read_source(std::path::Path::new(path), temp.as_deref(), &cancel, &total, &done)
                 .map_err(|e| bad("library.inspectLightroom",e))?;
-            Ok(json!({"photos":data.photos.len(),"collections":data.collections.iter().filter(|r|r.get("systemOnly").and_then(Value::as_f64).unwrap_or(0.0)==0.0).count(),"missing":data.photos.iter().filter(|p| !p.original_is_file()).map(|p|&p.path).collect::<Vec<_>>(),"warnings":data.warnings,"skipped":data.skipped}))
+            Ok(data.inspection(types_only))
         }),
         cmd!(
             "library.importLightroom",
             "Import Lightroom Catalog",
             [],
             None,
-            "{path: .lrcat, or a Lightroom catalog backup .zip (unpacked to a temporary folder in the library, removed after reading; the zip is not changed), updateExisting?: false}; direct import of paths, ratings, flags, metadata, keywords, collections, virtual copies & mapped edits. Archives source settings/history first. Existing edited photos are preserved unless updateExisting=true; source catalog is read-only.",
+            "{path: .lrcat, or a Lightroom catalog backup .zip (unpacked to a temporary folder in the library, removed after reading; the zip is not changed), updateExisting?: false, fileTypes?: [extension, ...]}; only matching originals and their virtual copies are read and imported. Reports excludedImages. Direct import of paths, ratings, flags, metadata, keywords, collections, virtual copies & mapped edits. Archives source settings/history first. Existing edited photos are preserved unless updateExisting=true; source catalog is read-only. → {source, photos, imported, library, collections, preservedExistingEdits, inRecentlyDeleted, missing, failed, warnings, skipped, unmapped, archive, mapping, keptOwnProfile?: photos that kept their own profile and Amount, the one the default preset, the sidecar or the catalog gave being made for another camera}",
             always,
             |s, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("library.importLightroom", "missing path"))?;
-                crate::lightroom_catalog::import(s, std::path::Path::new(path), bool_or(p, "updateExisting", false))
+                let types = crate::lightroom_catalog::parse_file_types(p).map_err(|why| bad("library.importLightroom", why))?;
+                crate::lightroom_catalog::import_selected(s, std::path::Path::new(path), bool_or(p, "updateExisting", false), types)
             }
         ),
         cmd!(
@@ -1595,7 +1698,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), album?}. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source — only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`) — dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), backup?: folder (copy or move: each file the import copies or moves is also copied here, under the same folders and name as in the destination — a mirror of it — and verified like the main copy; a bad backup copy is removed and reported, a different file already at its place is left alone and reported; must be outside the destination and not contain it; a move keeps the original of a photo with no backup copy), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has — a duplicate, one restored from Recently Deleted, one joined from a browsed folder — is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits — relinked to the file when its own is gone, skip = leave it there and say so, fresh = delete the trashed record and import the file as new)} → {imported, duplicates: [{path, existing, reason, existingDeleted?}], restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp|skippedXmpMetadata, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), backups?: [{path, to}] (backup: the copy in the destination and its backup), backupFailed?: [{path, reason}] (backup: imported photos with no backup copy, and why), album?}. Folder scans skip the library's managed folders; explicitly selected files are still attempted.",
             always,
             |s, p| {
                 let req = import_params(s, p)?;
@@ -1656,7 +1759,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "logBytes": j.log_bytes(),
                 "lastError": lib.last_error,
                 // settings files that were unreadable or damaged at open (kept, defaults used)
-                "settingsWarnings": lib.settings_warnings,
+                "settingsWarnings": lib.settings_warnings.iter().map(|w| &w.text).collect::<Vec<_>>(),
                 // the drive holding the preview cache ran low this session (warned once)
                 "lowDiskSpace": s.disk_space_alert_raised(),
                 // changes applied in memory whose write failed (retried by every save)

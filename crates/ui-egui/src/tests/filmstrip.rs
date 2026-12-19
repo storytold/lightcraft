@@ -21,12 +21,89 @@ fn filmstrip_shows_a_cjk_file_name() {
     session.catalog.apply(Op::SetFile { id: first, file_name: "202407層三限定訂閱圖(4).jpg".into(), source }).unwrap();
     let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    h.app.ui.settings.film_names = true; // labels at rest, not only on hover
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    assert!(h.app.ui.settings.film_names);
     let film = format!("film:{}", first.0);
     assert!(h.app.widgets.iter().any(|(w, _)| *w == film), "{film} drawn in the filmstrip");
+}
+
+/// The name and format of a cell show only while the pointer is over it or it has the keyboard focus
+/// (or always when "Show file names" is on), and showing them moves nothing: the picture keeps its rect.
+#[test]
+fn filmstrip_labels_show_on_hover_and_keyboard_focus_without_moving_the_picture() {
+    use egui::epaint::Shape;
+    let library = crate::tests_fixtures::SyntheticLibrary::with_photos("filmstrip-labels", 3);
+    let mut app = library.app();
+    let vis = app.session.visible_cloned();
+    let (active, hovered, focused) = (vis[0], vis[1], vis[2]);
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    // an unselected photo for the hovered and focused cells: selection must not be what shows the labels
+    let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [active.0]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    // the pointer starts away from the strip (the window's top-left corner)
+    let r = h.request("ui.move", json!({"x": 1.0, "y": 1.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.settle(SETTLE), "the filmstrip settles");
+    // the cell's name and format texts, and its picture's rect, from the last frame
+    let cell_paint = |h: &Headless, id: lightcraft_catalog::PhotoId| -> (Vec<String>, Option<egui::Rect>) {
+        let cell = h.app.widgets.iter().find(|(w, _)| *w == format!("film:{}", id.0)).map(|(_, r)| *r).expect("cell drawn");
+        let tex = h.app.renderer.thumb(id).map(|t| t.id());
+        let (mut texts, mut picture) = (Vec::new(), None);
+        for s in h.view.painted_shapes() {
+            match s {
+                Shape::Text(t) if cell.contains(t.pos) => texts.push(t.galley.job.text.clone()),
+                Shape::Mesh(m) if Some(m.texture_id) == tex && cell.contains_rect(m.calc_bounds()) => picture = Some(m.calc_bounds()),
+                _ => {}
+            }
+        }
+        (texts, picture)
+    };
+    // the fixture's names are short, so `film_label` leaves the stem as it is
+    let labels = |h: &Headless, id: lightcraft_catalog::PhotoId| -> bool {
+        let photo = h.app.session.catalog.photo(id).expect("photo");
+        let stem = photo.file_name.rsplit_once('.').map_or(photo.file_name.as_str(), |(n, _)| n).to_string();
+        let (texts, _) = cell_paint(h, id);
+        let (name, format) = (texts.contains(&stem), texts.contains(&photo.format));
+        assert_eq!(name, format, "name and format go together: {texts:?}");
+        name
+    };
+    let picture = |h: &Headless, id| cell_paint(h, id).1.expect("the cell's picture is painted");
+
+    assert!(!labels(&h, hovered) && !labels(&h, focused), "no labels at rest, with the settings as they come");
+    let (rest_h, rest_f) = (picture(&h, hovered), picture(&h, focused));
+
+    let r = h.request("ui.hoverWidget", json!({"id": format!("film:{}", hovered.0)}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(labels(&h, hovered), "labels under the pointer");
+    assert!(!labels(&h, focused) && !labels(&h, active), "and only there");
+    assert_eq!(picture(&h, hovered), rest_h, "the picture does not move when the labels appear");
+
+    // the pointer leaves, then the keyboard focus alone shows the labels
+    let r = h.request("ui.move", json!({"x": 1.0, "y": 1.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert!(!labels(&h, hovered), "labels go when the pointer leaves");
+    h.view.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("film", focused.0))));
+    h.step();
+    h.step();
+    assert!(labels(&h, focused), "labels on the cell with the keyboard focus");
+    assert!(!labels(&h, hovered), "and not on the others");
+    assert_eq!(picture(&h, focused), rest_f, "the picture does not move for the focus either");
+
+    // a saved `"filmNames": true` keeps them on every cell at rest
+    h.view.ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique(("film", focused.0))));
+    let saved: crate::state::AppSettings = serde_json::from_value(json!({"filmNames": true})).unwrap();
+    h.app.ui.settings.film_names = saved.film_names;
+    h.step();
+    h.step();
+    assert!(labels(&h, hovered) && labels(&h, focused) && labels(&h, active), "always on when the setting is on");
 }
 
 #[test]

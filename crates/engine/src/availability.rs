@@ -47,7 +47,8 @@ struct State {
     /// path → (exists, when checked)
     known: HashMap<String, (bool, std::time::Instant)>,
     queue: VecDeque<String>,
-    queued: HashSet<String>,
+    /// A visible request for an already queued path upgrades it to wake the window.
+    queued: HashMap<String, bool>,
     /// What a sweep has left to check: after the queue, whatever it holds.
     sweep: VecDeque<String>,
     /// The files found not there (and not found there since).
@@ -70,12 +71,14 @@ fn lock(m: &Mutex<State>) -> MutexGuard<'_, State> {
 pub struct Availability {
     probe: ExistsProbe,
     background: Option<Waker>,
+    /// This caller only needs to warm the cache. Other clones can still request immediate answers.
+    prefetch: bool,
     state: Arc<Mutex<State>>,
 }
 
 impl Default for Availability {
     fn default() -> Self {
-        Self { probe: Arc::new(fs_exists), background: None, state: Arc::default() }
+        Self { probe: Arc::new(fs_exists), background: None, prefetch: false, state: Arc::default() }
     }
 }
 
@@ -121,6 +124,12 @@ impl Availability {
         self.background.is_some()
     }
 
+    /// A handle for work that has its own progress wake, sharing the same cache and worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn for_prefetch(&self) -> Self {
+        Self { prefetch: true, ..self.clone() }
+    }
+
     /// Does `path` exist? Synchronous mode: checked now. Background mode: the cached answer
     /// (`None` while unknown); unknown or stale answers are queued for the worker.
     pub fn exists(&self, path: &str) -> Option<bool> {
@@ -130,10 +139,14 @@ impl Availability {
         let mut st = lock(&self.state);
         let now = std::time::Instant::now();
         let cached = st.known.get(path).copied();
-        if cached.is_none_or(|(_, at)| now.saturating_duration_since(at) >= RECHECK) && !st.queued.contains(path) {
-            st.queued.insert(path.to_string());
-            st.queue.push_back(path.to_string());
-            self.start(st, wake);
+        if cached.is_none_or(|(_, at)| now.saturating_duration_since(at) >= RECHECK) {
+            if let Some(notify) = st.queued.get_mut(path) {
+                *notify |= !self.prefetch;
+            } else {
+                st.queued.insert(path.to_string(), !self.prefetch);
+                st.queue.push_back(path.to_string());
+                self.start(st, wake);
+            }
         }
         cached.map(|c| c.0)
     }
@@ -241,7 +254,7 @@ impl Availability {
                                 return;
                             };
                             let fresh = st.known.get(&p).is_some_and(|(_, at)| at.elapsed() < RECHECK);
-                            if !fresh && !st.queued.contains(&p) {
+                            if !fresh && !st.queued.contains_key(&p) {
                                 break (p, false);
                             }
                         },
@@ -250,16 +263,14 @@ impl Availability {
                 let ok = probe(&path);
                 let wakes = {
                     let mut st = lock(&state);
-                    if asked {
-                        st.queued.remove(&path);
-                    }
+                    let notify = asked && st.queued.remove(&path).unwrap_or_default();
                     let gone_changed = if ok { st.gone.remove(&path) } else { st.gone.insert(path.clone()) };
                     let prev = st.known.insert(path, (ok, std::time::Instant::now()));
                     let changed = prev.map(|p| p.0) != Some(ok);
                     if gone_changed {
                         st.gone_generation += 1;
                     }
-                    (asked && changed) || gone_changed
+                    if asked { notify && changed } else { gone_changed }
                 };
                 if wakes {
                     wake();

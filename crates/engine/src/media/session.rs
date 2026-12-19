@@ -21,7 +21,12 @@ impl crate::Session {
             return 0;
         }
         let (temp, tint) = p.as_shot_wb.unwrap_or((5500.0, 0.0));
-        Hasher128::new().str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits()).finish().0 as u64 | 1
+        let mut key = Hasher128::new();
+        key.str("smart-preview-wb").u64(temp.to_bits()).u64(tint.to_bits());
+        if p.fitted_look() {
+            key.str("legacy-relative-white-balance");
+        }
+        key.finish().0 as u64 | 1
     }
 
     fn with_smart_wb(ck: Hash128, smart_wb: u64) -> Hash128 {
@@ -103,7 +108,7 @@ impl crate::Session {
         // AI Defringe's correction, when it is on and made: its key is part of the render's
         let ai_defringe = if before { None } else { self.aidefringe_for_render(&p, &settings, false).ok().flatten() };
         let salt = denoise_salt ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
-        let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
+        let profile_salt = self.media.camera_profile_salt(&p, &settings.profile.id);
         let lens = super::quick::lens_key(&p);
         let smart_wb = self.smart_wb_key(&p);
         let key = settings_hash
@@ -141,7 +146,7 @@ impl crate::Session {
             k.finish()
         };
         let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), Self::with_smart_wb(thumb_key(b), smart_wb)));
-        let original_keys = OriginalKeys { cache: thumb_bucket.filter(|_| smart_wb != 0).map(&thumb_key), view: None };
+        let original_keys = OriginalKeys { cache: thumb_bucket.filter(|_| smart_wb != 0).map(thumb_key), view: None };
         // an online-only original is never read for a thumbnail: that would download it, and a grid scrolled through
         // a synced library would download it photo by photo (Build Previews still renders it). Whether it is one is
         // asked where the job runs, whatever source the job holds. What Build Previews kept, the largest size, may
@@ -161,7 +166,7 @@ impl crate::Session {
             level,
             source,
             origin: p.source.clone(),
-            info: source_info(&p),
+            info: self.media.with_profiles_for(&p, source_info(&p)),
             settings,
             request,
             key,
@@ -177,6 +182,7 @@ impl crate::Session {
             ai_defringe,
             curve_input: None,
             cache_only,
+            source_edge: None,
         })
     }
 
@@ -193,7 +199,7 @@ impl crate::Session {
         job.ai_defringe = self.aidefringe_for_render(&p, settings, false).ok().flatten();
         // (the imported camera profile's file is in the key, as in `render_job`'s: a profile file replaced under the
         // same id is a new picture)
-        let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
+        let profile_salt = self.media.camera_profile_salt(&p, &settings.profile.id);
         // (the photo's database lens profile stays part of it: a profile looked up again renders afresh)
         let lens = self.catalog.photo(id).map_or(0, |p| super::quick::lens_key(p));
         let decoder = super::quick::decoder_key(&p);
@@ -265,7 +271,7 @@ impl crate::Session {
         // with AI Defringe's correction when these settings use it and it is made
         let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();
         let base = Self::with_ai_defringe(
-            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
+            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&p, &settings.profile.id)),
             ai_defringe.as_ref(),
         );
         let smart_wb = self.smart_wb_key(&p);
@@ -282,7 +288,7 @@ impl crate::Session {
             level,
             source,
             origin: p.source.clone(),
-            info: source_info(&p),
+            info: self.media.with_profile_for(&p, &settings.profile.id, source_info(&p)),
             settings,
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64) ^ self.denoise.texture_epoch(denoise_salt),
@@ -298,6 +304,7 @@ impl crate::Session {
             ai_defringe,
             curve_input: None,
             cache_only: None,
+            source_edge: None,
         })
     }
 
@@ -335,7 +342,7 @@ impl crate::Session {
         // the photo's own look, so with its AI Defringe correction when it is on and made
         let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();
         let base = Self::with_ai_defringe(
-            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
+            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&p, &settings.profile.id)),
             ai_defringe.as_ref(),
         );
         let smart_wb = self.smart_wb_key(&p);
@@ -351,7 +358,7 @@ impl crate::Session {
             level,
             source,
             origin: p.source.clone(),
-            info: source_info(&p),
+            info: self.media.with_profiles_for(&p, source_info(&p)),
             settings: Arc::new(settings),
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64),
@@ -367,6 +374,7 @@ impl crate::Session {
             ai_defringe,
             curve_input: None,
             cache_only: None,
+            source_edge: None,
         })
     }
 
@@ -410,7 +418,7 @@ impl crate::Session {
     /// correction, wherever it is).
     pub(crate) fn original_view_key(&self, p: &Photo, apply_crop: bool, settings_hash: u64, defringe: u64) -> Hash128 {
         let salt = self.media.denoise_salt(p.id, &p.develop) ^ defringe.rotate_left(11);
-        let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
+        let profile_salt = self.media.camera_profile_salt(p, &p.develop.profile.id);
         let mut k = Hasher128::new();
         k.str(&content_key(p)).str("view").u64(settings_hash).u64(apply_crop as u64).u64(RENDER_CACHE_VERSION);
         with_process(&mut k, &p.develop).u64(crate::camera_profiles::cache_key());
@@ -547,7 +555,7 @@ impl crate::Session {
         let p = self.catalog.photo(id)?.clone();
         let small = self.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1])?;
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
-        let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
+        let profile_salt = self.media.camera_profile_salt(&p, &p.develop.profile.id);
         let (salted, original) = self.view_keys(&p, apply_crop);
         let cached = original.into_iter().chain([salted]).map(|k| (self.media.rendered.clone(), k)).collect();
         // (the photo too: a virtual copy shares the file and, unedited, the settings)
@@ -577,6 +585,7 @@ impl crate::Session {
             minimum_embedded_edge: None,
             small: apply_crop.then(|| Box::new(small)),
             cache_only: None,
+            tone_reference: None,
         })
     }
 
@@ -584,10 +593,34 @@ impl crate::Session {
     /// a camera that stores one), for the loupe zoomed to 100 % while LightCraft renders the window
     /// on screen: a focus check needs the pixels at once, and a 45 MP render of the window takes
     /// seconds. Not kept in any cache (a full-size picture is 180 MB). `None` for other photos.
-    pub fn embedded_full_job(&mut self, id: PhotoId, max_edge: usize) -> Option<QuickJob> {
+    ///
+    /// `match_view = Some(apply_crop)` matches the picture's low-frequency tone and colour to the
+    /// photo's own view render ([`Self::view_keys`] in the rendered cache, where the loupe keeps
+    /// it), so swapping to the camera JPEG and back does not flicker between two exposures (issue
+    /// #5629). Without that view render kept (or with one of another shape) the job fails rather
+    /// than show the camera's own look: ask [`Self::view_render_kept`] first. The match is part of
+    /// the job's key.
+    pub fn embedded_full_job(&mut self, id: PhotoId, max_edge: usize, match_view: Option<bool>) -> Option<QuickJob> {
         let p = self.catalog.photo(id)?.clone();
         let (path, l) = self.embedded_of(&p)?;
-        let key = Hasher128::new().str(&content_key(&p)).str("embedded-full").u64(id.0).u64(max_edge as u64).finish().0 as u64;
+        let tone_reference = match_view.map(|crop| {
+            let (key, original) = self.view_keys(&p, crop);
+            (self.media.rendered.clone(), key, original)
+        });
+        let mut h = Hasher128::new();
+        h.str(&content_key(&p)).str("embedded-full").u64(id.0).u64(max_edge as u64);
+        match &tone_reference {
+            Some((_, key, original)) => {
+                h.str("matched");
+                for k in original.iter().chain([key]) {
+                    h.u64((k.0 >> 64) as u64).u64(k.0 as u64);
+                }
+            }
+            None => {
+                h.str("unmatched");
+            }
+        }
+        let key = h.finish().0 as u64;
         Some(QuickJob {
             request_id: 0,
             photo: id,
@@ -599,6 +632,17 @@ impl crate::Session {
             minimum_embedded_edge: None,
             small: None,
             cache_only: None,
+            tone_reference,
+        })
+    }
+
+    /// Whether the view render a matched [`Self::embedded_full_job`] needs is kept (memory, or a
+    /// file on disk; nothing is loaded or reordered): a memory look-up, at worst a file header
+    /// read, so the loupe can ask each frame instead of sending a job that fails.
+    pub fn view_render_kept(&self, id: PhotoId, apply_crop: bool) -> bool {
+        self.catalog.photo(id).is_some_and(|p| {
+            let (key, original) = self.view_keys(p, apply_crop);
+            original.into_iter().chain([key]).any(|k| self.media.rendered.dims(k).is_some())
         })
     }
 
@@ -628,6 +672,7 @@ impl crate::Session {
                 Source::File { path } => Some(path.clone()),
                 _ => None,
             }),
+            tone_reference: None,
         })
     }
 
@@ -774,7 +819,8 @@ impl crate::Session {
     fn source_info_of(&self, photo: &Photo) -> SourceInfo {
         let profile = self.media.camera_profile_of(photo).map(|(tag, _)| tag);
         let lens = super::cache::chosen_lens(photo);
-        self.media.source_facts(photo.id, source_info(photo), profile.as_deref(), lens.as_deref())
+        let facts = self.media.source_facts(photo.id, source_info(photo), profile.as_deref(), lens.as_deref());
+        self.media.with_profiles_for(photo, facts)
     }
 
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
@@ -802,6 +848,37 @@ impl crate::Session {
         level: SourceLevel,
     ) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
         use rayon::prelude::*;
+        let reads = self.frame_reads(asked, level);
+        let loaded: Vec<Result<super::source::DecodedSource, String>> = reads.par_iter().map(FrameRead::load).collect();
+        loaded
+            .into_iter()
+            .zip(reads)
+            .map(|(r, read)| {
+                let FrameRead { id, photo, learns, stores, .. } = read;
+                let r = r.map(|r| {
+                    let image = r.image.clone();
+                    if learns && let Some(info) = &r.info {
+                        self.learn_as_shot_wb(id, info);
+                    }
+                    // read before the insert: the cache's budget may evict this very entry, and
+                    // the header facts alone lack the decoder's camera colour
+                    let facts = match r.info {
+                        Some(_) => r.info_or(photo.as_deref().map(|p| self.media.with_profiles_for(p, source_info(p))).unwrap_or_default()),
+                        None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
+                    };
+                    if stores {
+                        self.media.insert_source(id, level, r);
+                    }
+                    (image, facts)
+                });
+                (id, r)
+            })
+            .collect()
+    }
+
+    /// How to read each of `asked` at `level`, as [`Session::sources_with`] reads them, without reading any: the
+    /// reads can run on another thread ([`FrameRead::load`]) while the session stays in use.
+    pub(crate) fn frame_reads(&mut self, asked: &[(PhotoId, Option<Arc<DevelopSettings>>)], level: SourceLevel) -> Vec<FrameRead> {
         // (`learns`: whether the decode is of the photo as it is, so what it reads of the file is the file's: a camera
         // profile the photo doesn't have yet changes the as-shot white a decode reads)
         // (`stores`: whether the decode may take the photo's place in the cache. One made with another camera profile or
@@ -827,43 +904,43 @@ impl crate::Session {
             .collect();
         // (a smart preview keeps the file's own colour, no camera profile: a read made with another profile than the
         // photo's isn't served from it, whether it stands in for an offline original or an unreadable file)
-        let refs: Vec<(PhotoId, Option<SourceRef>, bool)> =
-            photos.iter().map(|(id, photo, _, _, profiled)| (*id, photo.as_ref().map(|p| self.media.source_ref(p, level)), *profiled)).collect();
-        let loaded: Vec<(PhotoId, Result<super::source::DecodedSource, String>)> = refs
-            .into_par_iter()
-            .map(|(id, r, other_profile)| {
-                let r = r.ok_or_else(|| "no such photo".to_string()).and_then(|mut r| {
-                    if other_profile {
-                        without_proxy(&mut r)?;
-                    }
-                    r.load_source()
-                });
-                (id, r)
-            })
-            .collect();
-        loaded
+        photos
             .into_iter()
-            .zip(photos)
-            .map(|((id, r), (_, photo, learns, stores, _))| {
-                let r = r.map(|r| {
-                    let image = r.image.clone();
-                    if learns && let Some(info) = &r.info {
-                        self.learn_as_shot_wb(id, info);
-                    }
-                    // read before the insert: the cache's budget may evict this very entry, and
-                    // the header facts alone lack the decoder's camera colour
-                    let facts = match r.info {
-                        Some(_) => r.info_or(photo.as_deref().map(source_info).unwrap_or_default()),
-                        None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
-                    };
-                    if stores {
-                        self.media.insert_source(id, level, r);
-                    }
-                    (image, facts)
-                });
-                (id, r)
+            .map(|(id, photo, learns, stores, other_profile)| {
+                let source = photo.as_ref().map(|p| self.media.source_ref(p, level));
+                FrameRead { id, photo, source, learns, stores, other_profile }
             })
             .collect()
+    }
+
+    /// Record what a worker's reads found of the photos' files that the catalog doesn't have yet (the as-shot white
+    /// balance), as [`Session::sources_with`] does for its own: `(photo, the decoder's facts)` of each read with `learns`.
+    pub(crate) fn learn_from_reads(&mut self, learned: &[(PhotoId, SourceInfo)]) {
+        for (id, info) in learned {
+            self.learn_as_shot_wb(*id, info);
+        }
+    }
+}
+
+/// One photo's read of a source at a level, made ready by [`Session::frame_reads`] to run without the session.
+pub(crate) struct FrameRead {
+    pub id: PhotoId,
+    photo: Option<Arc<Photo>>,
+    source: Option<SourceRef>,
+    /// The decode is of the photo as it is (see [`Session::frame_reads`]).
+    pub learns: bool,
+    stores: bool,
+    other_profile: bool,
+}
+
+impl FrameRead {
+    /// Decode the source.
+    pub fn load(&self) -> Result<super::source::DecodedSource, String> {
+        let mut r = self.source.clone().ok_or_else(|| "no such photo".to_string())?;
+        if self.other_profile {
+            without_proxy(&mut r)?;
+        }
+        r.load_source()
     }
 }
 

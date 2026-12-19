@@ -282,7 +282,11 @@ fn launch_arguments_never_walk_a_drive_or_the_home_folder() {
     assert_eq!(library, None);
     assert_eq!(files, [home.join("Trip").to_string_lossy().to_string()]);
     assert_eq!(notices.len(), 2, "{notices:?}");
-    assert!(notices.iter().all(|n| n.contains("was not imported")), "{notices:?}");
+    // (headed as an import that was refused, not as a library that wasn't opened: CodeRabbit on #5706)
+    assert!(
+        notices.iter().all(|n| n.text.contains("was not imported") && n.heading == lightcraft_ui_egui::panels::notices::NOT_IMPORTED),
+        "{notices:?}"
+    );
     // the working folder is a drive root (a launcher's choice): `.` is never the whole drive
     let root = home.ancestors().last().unwrap().to_path_buf();
     let LaunchArgs { files, notices, .. } = launch_imports_in(&[".".to_string()], Some(&root), None);
@@ -364,6 +368,30 @@ fn asking_at_launch_opens_nothing_and_still_saves_the_settings() {
     w.save(&app).unwrap();
     let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.settings.recent_libraries, ["/gone/b"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review of #3762: a change to the crop tool's aspect list made after the last logic pass is still in the ui.json
+/// written as the app quits.
+#[test]
+fn the_aspect_list_changed_just_before_quitting_is_saved() {
+    let d = dir("exit-aspects");
+    let path = d.join("ui.json");
+    let mut h = lightcraft_ui_egui::headless::Headless::new(LightcraftApp::new(Session::new(), Services::default()), [800.0, 600.0], 1.0);
+    h.step();
+    h.app.run("crop.customAspect.save", serde_json::json!({"name": "Story", "aspect": [9, 16]})).unwrap();
+    let app = std::mem::replace(&mut h.app, LightcraftApp::new(Session::new(), Services::default()));
+    let mut app = App(
+        app,
+        PrefsWriter { path: Some(path.clone()), ..Default::default() },
+        None,
+        NightlyExit::none(),
+        #[cfg(target_os = "macos")]
+        None,
+    );
+    app.save_settings_at_exit();
+    let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.settings.crop_aspects.custom.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Story"]);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -733,6 +761,46 @@ fn gpu_crash_marker_is_reported_once() {
     let notice = gpu_crash_notice(&what);
     assert!(notice.contains("GPU rendering is now off") && notice.contains("Use the GPU for rendering"), "{notice}");
     assert!(!m.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issues #5813, #5951: the first start on a Mac with an older AMD card has GPU rendering off, once,
+/// and says so only when the preference was on; the environment, an earlier start and other cards
+/// leave the preference alone.
+#[test]
+fn the_first_start_on_an_older_amd_card_turns_the_gpu_off_once() {
+    let card = || Some("AMD Radeon Pro 560");
+    let started = older_amd_start(false, false, false, true, card).unwrap();
+    assert!(started.notice.as_deref().is_some_and(|n| n.contains("AMD Radeon Pro 560") && n.contains("Use the GPU for rendering")), "{started:?}");
+    assert_eq!(older_amd_start(false, false, false, false, card).map(|s| s.notice), Some(None), "off already: no notice");
+    assert_eq!(older_amd_start(false, false, true, true, card), None, "the user's checkbox rules after that");
+    assert_eq!(older_amd_start(true, false, false, true, card), None, "LIGHTCRAFT_GPU=0");
+    assert_eq!(older_amd_start(false, true, false, true, card), None, "LIGHTCRAFT_GPU=1");
+    assert_eq!(older_amd_start(false, false, false, true, || None), None, "another card");
+    // the card is not even looked up when the answer does not depend on it
+    let looked_up = std::cell::Cell::new(false);
+    let spy = || {
+        looked_up.set(true);
+        card()
+    };
+    assert_eq!(older_amd_start(true, false, false, true, spy), None);
+    assert!(!looked_up.get());
+}
+
+/// Only an incomplete GPU image is recorded for the next launch (the GPU renders on the CPU
+/// again), and not by a `--memory` session.
+#[test]
+fn an_incomplete_gpu_image_is_recorded_for_the_next_launch() {
+    use crate::gpu_crash::record_incomplete_image;
+    let d = dir("gpu-incomplete");
+    let m = d.join("gpu-lost.marker");
+    let why = "the GPU returned an incomplete image (3 of 100 pixels unwritten)";
+    assert!(!record_incomplete_image(None, Some(&m), false), "nothing incomplete");
+    assert!(!record_incomplete_image(Some(why), Some(&m), true), "--memory writes nothing");
+    assert!(!m.exists());
+    assert!(record_incomplete_image(Some(why), Some(&m), false));
+    let notice = gpu_lost_check_at(Some(&m), false).unwrap();
+    assert!(notice.contains("incomplete image") && notice.contains("GPU rendering is now off"), "{notice}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

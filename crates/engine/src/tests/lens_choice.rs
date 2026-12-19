@@ -338,7 +338,7 @@ fn a_named_photo_needs_no_selection() {
     if let Err(EngineError::BadParams { msg, .. }) = &chose
         && msg.contains("no lens database")
     {
-        assert!(msg.contains("Settings ▸ General ▸ Lens profiles"), "{msg}");
+        assert!(msg.contains("Settings → General → Lens profiles"), "{msg}");
     }
     for (cmd, params) in [("lens.profiles", json!({"id": 9})), ("photo.chooseLensProfile", json!({"ids": [1, 9], "lens": "Testcam 50mm f/1.8"}))] {
         match s.execute(cmd, &params) {
@@ -403,7 +403,13 @@ fn choosing_on_a_virtual_copy_gives_its_original_and_copies_the_profile() {
     // a copy relinked to a file of its own stands alone
     let mut s = session_with_files(Some(18.0));
     s.catalog
-        .apply(Op::Relink { id: PhotoId(3), file_name: "3.cr3".into(), source: Source::File { path: "/photos/3.cr3".into() }, format: None })
+        .apply(Op::Relink {
+            id: PhotoId(3),
+            file_name: "3.cr3".into(),
+            source: Source::File { path: "/photos/3.cr3".into() },
+            format: None,
+            kind: None,
+        })
         .unwrap();
     let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(1)]).unwrap();
     assert_eq!(r["chosen"], serde_json::json!([1]), "{r}");

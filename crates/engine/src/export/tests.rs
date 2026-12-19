@@ -197,6 +197,24 @@ fn hdr_jpeg_size_limit_respected() {
 }
 
 #[test]
+fn clipboard_watermark_survives_removal_of_the_graphic_during_rendering() {
+    let path = std::env::temp_dir().join(format!("lc-copy-mark-{}.png", std::process::id()));
+    let bytes = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&test_image()), &EncodeMeta::default()).unwrap();
+    std::io::Write::write_all(&mut std::fs::File::create_new(&path).unwrap(), &bytes).unwrap();
+    let wm = Watermark { image: path.to_string_lossy().into(), opacity: 1.0, rotation: 90, ..Default::default() };
+    let logo = watermark_logo(&wm.image).unwrap();
+    let photo = test_image();
+    let mut expected = photo.clone();
+    draw_watermark(&mut expected, &wm);
+    std::fs::remove_file(path).unwrap();
+    assert!(photo.data != expected.data);
+    let options = ExportOptions { watermark: Some(wm), ..Default::default() };
+    let mut copy = photo;
+    encoding::finish_8bit_in_place(&mut copy, &options, Some(&logo));
+    assert!(copy.data == expected.data, "the validated logo must still be on the clipboard image");
+}
+
+#[test]
 fn graphic_watermark_honours_exif_orientation() {
     let dir = std::env::temp_dir().join(format!("lc-wm-orientation-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -499,6 +517,88 @@ fn rights_params_are_checked_and_round_trip() {
     // saved presets go through `to_json` / `from_json`
     assert_eq!(ExportOptions::from_json(&o.to_json()).rights, o.rights);
     assert_eq!(ExportOptions::from_json(&ExportOptions::default().to_json()).rights, None);
+}
+
+#[test]
+fn legacy_watermark_text_keeps_braces_literal_after_a_preset_round_trip() {
+    let text = "Proof {caption} · {filename}";
+    let mut p = crate::rename::sample_photo();
+    p.meta.caption = "Unpublished".into();
+    for input in [json!(text), json!({"text": text}), json!({"text":text,"photoTags":null})] {
+        let opts = ExportOptions::from_params(&json!({"watermark":input})).unwrap();
+        let mut wm = ExportOptions::from_params(&opts.to_json()).unwrap().watermark.unwrap();
+        wm.expand_text(&p, None);
+        assert_eq!(wm.text, text);
+    }
+}
+
+#[test]
+fn watermark_rights_can_replace_visible_text_without_embedding_metadata() {
+    let mut params = json!({
+        "format":"png", "metadata":"none", "rights":{"creator":"Studio", "copyright":"© Studio"},
+        "watermark":{"text":"{Creator} · {copyright}", "photoTags":true}
+    });
+    let opts = ExportOptions::from_params(&params).unwrap();
+    let p = crate::rename::sample_photo();
+    assert!(export_metadata(&p, &lightcraft_catalog::Catalog::new(), &opts).is_none());
+    let mut wm = ExportOptions::from_params(&opts.to_json()).unwrap().watermark.unwrap();
+    wm.expand_text(&p, opts.rights.as_deref());
+    assert_eq!(wm.text, "Studio · © Studio");
+
+    params["watermark"]["text"] = json!("{copyright}");
+    assert!(ExportOptions::from_params(&params).is_err(), "creator is unused");
+    params["rights"] = json!({"copyright":"© Studio"});
+    params["watermark"]["image"] = json!("logo.png");
+    assert!(ExportOptions::from_params(&params).is_err(), "graphics hide the text");
+}
+
+#[test]
+fn export_watermark_expands_photo_text_once_and_respects_rights() {
+    let mut p = crate::rename::sample_photo();
+    p.meta.caption = "Dawn / {title}\nPier".into();
+    p.meta.copyright = "Old notice".into();
+    let rights = RightsOverride { copyright: Some("New © / Notice".into()), creator: Some(String::new()), ..Default::default() };
+    let mut wm = Watermark {
+        text: "{caption} | {title} | {date} | {copyright} | {creator} | {filename} | {file} | {unknown}".into(),
+        photo_tags: true,
+        ..Default::default()
+    };
+    wm.expand_text(&p, Some(&rights));
+    // Braces in the resulting caption must never be treated as a second template.
+    wm.expand_text(&p, Some(&rights));
+    assert_eq!(wm.text, "Dawn / {title}\nPier | Harbour | 2026-01-14 | New © / Notice |  | IMG_0042 | IMG_0042.CR3 | {unknown}");
+    let mut graphic = Watermark { image: "logo.png".into(), text: "{caption}".into(), photo_tags: true, ..Default::default() };
+    graphic.expand_text(&p, None);
+    assert_eq!(graphic.text, "{caption}", "the hidden text of a graphic watermark is left alone");
+}
+
+#[test]
+fn batch_watermarks_render_each_caption_even_when_file_metadata_is_omitted() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let captions = ["Sunrise", "Pier"];
+    for (id, caption) in ids.iter().zip(captions) {
+        s.execute("photo.setMeta", &json!({"ids":[id.0], "caption":caption})).unwrap();
+    }
+    let options = |text| {
+        ExportOptions::from_json(&json!({
+            "format":"png", "width":192, "metadata":"none", "watermark":{"text":text, "photoTags":true, "size":0.14, "opacity":1.0}
+        }))
+    };
+    let template = options("{caption}");
+    let jobs = prepare_batch(&mut s, &ids, &template).unwrap();
+    let pixels = |photo: Exported| lightcraft_codecs::decode_thumbnail(&photo.bytes, 512).unwrap().image.data;
+    for (i, job) in jobs.into_iter().enumerate() {
+        let id = job.photo;
+        let rendered = pixels(job.run().unwrap());
+        // Compare with both captions on the same photo. GPU and CPU renders may differ by an LSB.
+        let mut difference = |caption| {
+            let reference = pixels(export_photo(&mut s, id, &options(caption), i + 1).unwrap());
+            rendered.iter().flatten().zip(reference.iter().flatten()).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>()
+        };
+        assert!(difference(captions[i]) < difference(captions[1 - i]));
+    }
+    assert_eq!(template.watermark.unwrap().text, "{caption}", "exporting must keep the preset reusable");
 }
 
 #[test]
@@ -1554,10 +1654,10 @@ fn watermark_params_are_validated() {
     use serde_json::json;
     let err = |w: serde_json::Value| ExportOptions::from_params(&json!({"watermark": w})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err(json!(5)).contains(
-        "`watermark` must be text or an object {text, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}"
+        "`watermark` must be text or an object {text, photoTags, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}"
     ));
     assert!(err(json!({"text": "x", "bogus": 1})).contains(
-        "unknown watermark key `bogus` (one of text, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth)"
+        "unknown watermark key `bogus` (one of text, photoTags, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth)"
     ));
     assert!(err(json!({"text": "x", "sizee": 0.1})).contains("did you mean `size`"));
     for size in [json!(3), json!(0.5001), json!(0), json!("big")] {
@@ -1578,6 +1678,7 @@ fn watermark_params_are_validated() {
     assert!(err(json!({"text": "x", "color": [255, 255]})).contains("`watermark.color` must be [r, g, b]"));
     assert!(err(json!({"text": "x", "color": [255, 255, 256]})).contains("`watermark.color`"));
     assert!(err(json!({"text": "x", "vertical": "yes"})).contains("`watermark.vertical` must be true or false"));
+    assert!(err(json!({"text": "{title}", "photoTags": "false"})).contains("`watermark.photoTags` must be true or false"));
     assert!(err(json!({"text": 7})).contains("`watermark.text` must be a string"));
     // the documented shapes pass and read as before
     let o = ExportOptions::from_params(&json!({"watermark": "© me"})).unwrap();
@@ -2375,4 +2476,96 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
         assert_eq!(on_disk, vec![b"one".to_vec(), b"two".to_vec()], "{first} and {second}, round {round}: both photos, in two files");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What was shot on film is embedded as `lc:` properties. Make, Model and LensModel stay the scanner's unless the
+/// export is told to write the film camera there: then they name the film camera and lens, the scanner is kept in
+/// `lc:scanCamera` and `lc:scanLens`, and reading the file back puts the scanner back as the photo's camera.
+#[test]
+fn film_notes_are_embedded_and_the_film_camera_replaces_the_scanner_only_when_asked() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.lens_make, p.meta.lens) = ("Optik".into(), "Scanner lens".into());
+    (p.meta.film_stock, p.meta.film_camera, p.meta.film_lens) = ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
+    let embedded = |o: &ExportOptions| {
+        let m = export_metadata(&p, &Catalog::new(), o).unwrap();
+        let jpg = encode_with_metadata(&test_image(), o, Some(&m)).unwrap();
+        let xmp = lightcraft_meta::embedded(&jpg).xmp.expect("an XMP packet");
+        (lightcraft_meta::extract(&jpg), lightcraft_meta::parse_xmp(&xmp).unwrap().metadata.film, xmp)
+    };
+
+    let (exif, film, _) = embedded(&ExportOptions::default());
+    assert_eq!((exif.make.as_deref(), exif.model.as_deref(), exif.lens_model.as_deref()), (Some("Epson"), Some("V600"), Some("Scanner lens")));
+    assert_eq!(
+        (film.stock.as_deref(), film.camera.as_deref(), film.lens.as_deref()),
+        (Some("Portra 400"), Some("Pentax K1000"), Some("SMC 50mm f/2"))
+    );
+    assert_eq!((film.scan_camera, film.scan_lens), (None, None));
+
+    let no_camera = ExportOptions { metadata: MetadataPolicy::AllExceptCamera, ..Default::default() };
+    let (_, film, _) = embedded(&no_camera);
+    assert_eq!((film.stock.as_deref(), film.camera, film.lens), (Some("Portra 400"), None, None), "the stock is not camera identity");
+
+    let as_exif = ExportOptions { film_camera_as_exif: true, ..Default::default() };
+    let (exif, film, xmp) = embedded(&as_exif);
+    assert_eq!((exif.make, exif.model.as_deref(), exif.lens_model.as_deref()), (None, Some("Pentax K1000"), Some("SMC 50mm f/2")));
+    assert_eq!((film.scan_camera.as_deref(), film.scan_lens.as_deref()), (Some("Epson V600"), Some("Scanner lens")));
+    // the option does nothing under a policy that leaves the camera out
+    let (exif, _, _) = embedded(&ExportOptions { film_camera_as_exif: true, ..no_camera });
+    assert_eq!(exif.model, None);
+
+    // read back, as an import does: the file's Exif now says Pentax K1000, the packet says what it replaced
+    let mut back = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+    let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+    crate::sidecar::merge_into(&mut back, &sc, &[], "now");
+    assert_eq!((back.meta.make.as_str(), back.meta.camera.as_str()), ("Epson", "Epson V600"), "camera and its make come back as they were");
+    assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), ("Optik", "Scanner lens"));
+    assert_eq!((back.meta.film_camera.as_str(), back.meta.film_stock.as_str()), ("Pentax K1000", "Portra 400"));
+
+    // a scanner field that was blank stays blank on re-import, and a lens maker comes back without a lens name
+    for (camera, lens_make, lens) in [("", "", ""), ("Epson V600", "Optik", "")] {
+        let mut q = p.clone();
+        q.meta.camera = camera.into();
+        q.meta.make = if camera.is_empty() { String::new() } else { "Epson".into() };
+        (q.meta.lens_make, q.meta.lens) = (lens_make.into(), lens.into());
+        let m = export_metadata(&q, &Catalog::new(), &as_exif).unwrap();
+        let jpg = encode_with_metadata(&test_image(), &as_exif, Some(&m)).unwrap();
+        let xmp = lightcraft_meta::embedded(&jpg).xmp.expect("an XMP packet");
+        let mut back = Photo::new(PhotoId(3), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+        (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+        let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+        crate::sidecar::merge_into(&mut back, &sc, &[], "now");
+        assert_eq!((back.meta.camera.as_str(), back.meta.make.as_str()), (camera, q.meta.make.as_str()), "camera {camera:?}");
+        assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), (lens_make, lens), "lens {lens:?}");
+    }
+}
+
+/// `filmCameraAsExif` is a stored export option: off unless given, and refused when it is not a boolean.
+#[test]
+fn film_camera_as_exif_is_an_off_by_default_boolean_option() {
+    assert!(!ExportOptions::from_json(&json!({})).film_camera_as_exif);
+    assert!(ExportOptions::from_json(&json!({"filmCameraAsExif": true})).film_camera_as_exif);
+    assert!(ExportOptions::from_params(&json!({"filmCameraAsExif": "yes"})).is_err());
+}
+
+/// `filmCameraAsExif` replaces the scanner in Exif only where the file keeps it in XMP: an AVIF has no XMP, so its Exif
+/// keeps the scanner's Make and Model, while a JPEG gets the film camera.
+#[test]
+fn film_camera_as_exif_keeps_the_scanner_in_a_format_without_xmp() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.film_camera, p.meta.film_lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+    let exif_of = |format| {
+        let o = ExportOptions { format, film_camera_as_exif: true, ..Default::default() };
+        let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
+        let file = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
+        lightcraft_meta::extract(&file)
+    };
+    let avif = exif_of(ExportFormat::Avif);
+    assert_eq!((avif.make.as_deref(), avif.model.as_deref()), (Some("Epson"), Some("V600")));
+    let jpeg = exif_of(ExportFormat::Jpeg);
+    assert_eq!((jpeg.make, jpeg.model.as_deref()), (None, Some("Pentax K1000")));
 }
