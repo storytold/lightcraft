@@ -144,13 +144,26 @@ pub fn binaries(stdout: &str, packages: &BTreeMap<String, Package>) -> Vec<Binar
 /// line saying what runs `then`. Building with `-p` instead would resolve features per selection:
 /// different artifacts from `ci`'s workspace build, so it would recompile ~130 crates.
 pub fn build(packages: &BTreeMap<String, Package>, then: Option<&str>) -> Result<Vec<Binary>, String> {
-    let what = "cargo test --workspace --no-run --lib --bins --tests";
+    build_scoped(packages, &["--workspace"], then)
+}
+
+/// Build only the test targets of `packages` (`-p` each) and return their test binaries: for a
+/// fresh runner that tests a few packages (`ci --shard -p`), where no workspace build is there to
+/// reuse and building every crate would cost more than the per-selection features do.
+pub fn build_only(packages: &BTreeMap<String, Package>) -> Result<Vec<Binary>, String> {
+    let scope: Vec<&str> = packages.values().flat_map(|p| ["-p", p.name.as_str()]).collect();
+    build_scoped(packages, &scope, None)
+}
+
+fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], then: Option<&str>) -> Result<Vec<Binary>, String> {
+    let what = format!("cargo test {} --no-run --lib --bins --tests", scope.join(" "));
     match then {
         Some(then) => eprintln!("$ {what} (then {then})"),
         None => eprintln!("$ {what}"),
     }
+    let args: Vec<&str> = ["test"].into_iter().chain(scope.iter().copied()).chain(["--no-run", "--message-format=json-render-diagnostics"]).collect();
     let out = super::cargo()
-        .args(crate::ci::with_test_targets(&["test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"]))
+        .args(crate::ci::with_test_targets(&args))
         .stderr(std::process::Stdio::inherit())
         .output()
         .map_err(|e| format!("{what}: failed to spawn: {e}"))?;
