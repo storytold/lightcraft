@@ -427,6 +427,18 @@ fn set_develop_values_and_settings() {
     assert!(call_tool(&mut b, "set_develop", &json!({"values": {"no.such": 1}})).is_error);
 }
 
+/// #5727: when the settings are refused, the slider values given with them are not left applied.
+#[test]
+fn set_develop_refused_settings_leave_the_values_unapplied() {
+    let mut b = Headless::demo();
+    let first = b.session.visible_cloned()[0];
+    let before = b.session.develop_of(first).unwrap().light.exposure;
+    let r =
+        call_tool(&mut b, "set_develop", &json!({"id": first.0, "values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": "much"}}}));
+    assert!(r.is_error, "{r:?}");
+    assert_eq!(b.session.develop_of(first).unwrap().light.exposure, before, "the values stayed applied");
+}
+
 #[test]
 fn crop_needs_a_rect_angle_or_reset() {
     let mut b = Headless::demo();
