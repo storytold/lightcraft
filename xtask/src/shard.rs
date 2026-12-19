@@ -103,7 +103,7 @@ impl Selection {
 
     /// Whether libtest runs `test` under these arguments: a filter (if any) is a substring of its
     /// name and no skip is.
-    fn selects(&self, test: &str) -> bool {
+    pub(crate) fn selects(&self, test: &str) -> bool {
         (self.filters.is_empty() || self.filters.iter().any(|f| test.contains(f.as_str()))) && !self.skips.iter().any(|s| test.contains(s.as_str()))
     }
 }
@@ -150,9 +150,14 @@ fn list(root: &Path, binary: &Binary, args: &[String], skip_log: &Path) -> Resul
 }
 
 /// Run shard `shard`'s tests, checking first that the map was made for this many shards. Prints how
-/// many tests it listed in each test binary (`#[ignore]` ones included), so the shards of one commit
-/// can be added up.
-pub(crate) fn run_shard(root: &Path, shard: Shard, packages: &std::collections::BTreeSet<String>, only: bool, skip_log: &Path) -> Result<(), String> {
+/// many tests it listed in each test binary (`#[ignore]` ones included) and returns the total.
+pub(crate) fn run_shard(
+    root: &Path,
+    shard: Shard,
+    packages: &std::collections::BTreeSet<String>,
+    only: bool,
+    skip_log: &Path,
+) -> Result<usize, String> {
     let map = load_map(root)?;
     if map.shards != shard.n {
         return Err(format!("{MAP_FILE} is for {} shards, not {}: run `cargo xtask shard-map --shards {}`", map.shards, shard.n, shard.n));
@@ -187,8 +192,9 @@ pub(crate) fn run_shard(root: &Path, shard: Shard, packages: &std::collections::
     for (key, count) in &counts {
         println!("  {count:>6}  {key}");
     }
-    println!("  {:>6}  total listed", counts.iter().map(|(_, c)| c).sum::<usize>());
-    if failed.is_empty() { Ok(()) } else { Err(format!("tests failed in {}", failed.join(", "))) }
+    let total = counts.iter().map(|(_, count)| count).sum::<usize>();
+    println!("  {total:>6}  total listed");
+    if failed.is_empty() { Ok(total) } else { Err(format!("tests failed in {}", failed.join(", "))) }
 }
 
 /// Whether `test` is in module path `path`.
