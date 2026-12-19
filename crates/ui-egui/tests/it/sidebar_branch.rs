@@ -191,6 +191,25 @@ fn press_key(h: &mut Headless, key: &str, mods: &[&str]) {
     frames(h);
 }
 
+#[test]
+fn folder_shortcut_keeps_other_shortcuts_in_the_same_input_batch() {
+    let mut h = start(library(&[("/2026/01/RAW/one.jpg", &[], "2026-01-05T10:00:00"), ("/2026/02/two.jpg", &[], "2026-02-01T10:00:00")]));
+    click(&mut h, "source:libfolder:/2026", false);
+    let raw = "source:libfolder:/2026/01/RAW";
+    assert!(!has(&h, raw), "the nested folder starts collapsed");
+    let clipping = h.app.ui.show_clipping;
+
+    let command = egui::Modifiers::COMMAND | if h.view.ctx.os().is_mac() { egui::Modifiers::MAC_CMD } else { egui::Modifiers::CTRL };
+    for pressed in [true, false] {
+        for (key, modifiers) in [(egui::Key::ArrowRight, command), (egui::Key::J, egui::Modifiers::NONE)] {
+            h.app.synthetic.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+        }
+    }
+    frames(&mut h);
+    assert!(has(&h, raw), "the captured arrow expands the branch");
+    assert_ne!(h.app.ui.show_clipping, clipping, "J also toggles clipping");
+}
+
 /// Selecting a folder in the Library pane and pressing Ctrl/Cmd+Right expands the folder and
 /// every nested subfolder; Ctrl/Cmd+Left collapses the folder and all nested subfolders, leaving
 /// unmodified Right Arrow to expand only one level (#3629).
