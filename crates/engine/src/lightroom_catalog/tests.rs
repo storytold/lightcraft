@@ -3671,3 +3671,31 @@ fn an_untouched_catalog_photo_and_a_kept_own_profile() {
     assert_eq!(r["mapping"]["9004"].as_u64(), Some(id.0), "{r}");
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
 }
+
+/// Two catalogue rows for one file that isn't in the library yet (here offline) make one record, as two rows for a
+/// library photo do: the second row composes onto what the first staged and its settings win. Before, the second row
+/// found the first row's record by its path, but not in the library (it was only staged), and added a second record
+/// for the same file, starting from the first one's state.
+#[test]
+fn two_rows_for_a_file_not_in_the_library_make_one_record() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9007, "a-twin-of-a-new-file".into());
+    twin.image = row(json!({"id_local":9007,"rating":2,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    twin.settings = "s = { Exposure2012 = -0.75 }".into();
+    data.photos.push(twin);
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!(s.catalog.len(), 1, "one record for the file: {r}");
+    assert_eq!(r["imported"], 1, "{r}");
+    let id = s.catalog.photos().next().unwrap().id;
+    assert_eq!((r["mapping"]["1"].as_u64(), r["mapping"]["9007"].as_u64()), (Some(id.0), Some(id.0)), "{r}");
+    let photo = s.catalog.photo(id).unwrap();
+    assert_eq!(photo.develop.light.exposure, -0.75, "the last row's settings: {r}");
+    assert_eq!(photo.rating, 2, "the last row's rating: {r}");
+    // (one undo takes the record back out)
+    s.undo_step().unwrap();
+    assert_eq!(s.catalog.len(), 0);
+}

@@ -1576,6 +1576,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         data.photos.iter().map(|p| key(&p.path)).filter(|k| !seen.insert(k.clone())).collect()
     };
     let mut default_denoiser = None;
+    let mut added = AddedRecords::default();
     for src in photos {
         let master = number(&src.image, "masterImage");
         if master == 0 && missing_sources.contains(&key(&src.path)) {
@@ -1606,7 +1607,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // (whether the library's record had edits before this import: an earlier row of it that edited the photo
         // doesn't make this row keep that row's settings as the photo's own)
         let mut stored_edited = false;
-        let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
+        // (a record an earlier row of this import added: it isn't in the library yet, only staged)
+        let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned) {
+            offline = was_offline;
+            staged.clone()
+        } else if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
                 in_trash.insert(id.id);
             }
@@ -1810,11 +1815,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // operations are staged. Keeping every photo here doubled the new-record working set on large catalogs.
         // (an earlier row's staging of the photo, which this row started from: the batch holds it once this row's ops
         // follow its)
-        let earlier = if copy_masters.contains(&src.source_id) || (existing_id.is_some() && repeated_paths.contains(&key(&src.path))) {
-            planned.insert(photo_id, p.clone())
-        } else {
-            None
-        };
+        // (a new record of a file a later row names too is kept as well: that row resolves to it through `by_path`)
+        let repeated = AddedRecords::repeated(&repeated_paths, &src.path, existing_id, master);
+        let earlier = if copy_masters.contains(&src.source_id) || repeated { planned.insert(photo_id, p.clone()) } else { None };
         if let Some(stored) = s.catalog.photo(p.id).cloned() {
             // The photo as the batch has it before this row's ops: what an earlier row of this import staged for it
             // (its ops come before this row's), else the stored record. Every before/after comparison below goes
@@ -1845,8 +1848,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     .then(|| Op::SetSidecarReadProfile { id: p.id, profile: p.sidecar_read_profile.clone() }),
             );
         } else {
-            imported += 1;
-            ops.push(Op::AddPhoto { photo: Box::new(p) });
+            // (a record an earlier row of this import added is replaced, not counted again)
+            imported += usize::from(added.add(&mut ops, p, repeated, offline));
         }
         by_path.entry(key(&src.path)).or_insert(photo_id);
     }
@@ -1864,6 +1867,47 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         report["keptOwnProfile"] = Value::from(kept_own_profile);
     }
     Ok(AppliedImport { report, index: index.clone() })
+}
+
+/// Records a catalogue import adds (not in the library yet) that a later row naming the same file resolves to (through
+/// its path): where in the import's ops each is added, and whether it was made from the catalog's row alone (offline).
+/// The later row composes onto the record as staged and replaces that op, as a library photo's rows compose, instead of
+/// adding another record for the file.
+#[derive(Default)]
+struct AddedRecords(HashMap<PhotoId, (usize, bool)>);
+
+impl AddedRecords {
+    /// Whether a later row may resolve to the photo a row at `path` stages: the row names a file another row names too,
+    /// and is a library photo or a new original (not a virtual copy, found by its catalog identity alone).
+    fn repeated(repeated_paths: &HashSet<String>, path: &str, existing_id: Option<PhotoId>, master: i64) -> bool {
+        repeated_paths.contains(&key(path)) && (existing_id.is_some() || master == 0)
+    }
+
+    /// The record an earlier row added that `existing_id` (a row's lookup) names, as staged in `planned`, and whether it
+    /// was made offline. `None` for a photo in the library, or none.
+    fn staged<'a>(
+        &self,
+        existing_id: Option<PhotoId>,
+        library: &lightcraft_catalog::Catalog,
+        planned: &'a HashMap<PhotoId, Photo>,
+    ) -> Option<(&'a Photo, bool)> {
+        let id = existing_id.filter(|id| library.photo(*id).is_none())?;
+        Some((planned.get(&id)?, self.0.get(&id)?.1))
+    }
+
+    /// Stage the new record `p`: replaces the op that added it when an earlier row did, else adds it (remembered when a
+    /// later row may name its file, `repeated`). Returns whether it is a record of its own.
+    fn add(&mut self, ops: &mut Vec<Op>, p: Photo, repeated: bool, offline: bool) -> bool {
+        if let Some(op) = self.0.get(&p.id).and_then(|(at, _)| ops.get_mut(*at)) {
+            *op = Op::AddPhoto { photo: Box::new(p) };
+            return false;
+        }
+        if repeated {
+            self.0.insert(p.id, (ops.len(), offline));
+        }
+        ops.push(Op::AddPhoto { photo: Box::new(p) });
+        true
+    }
 }
 
 /// The collection set a Lightroom collection's album goes into (`None`: the top level), and whether that isn't its
