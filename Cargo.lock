@@ -6092,6 +6092,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-ocr"
+version = "0.14.0"
+dependencies = [
+ "candle-core",
+ "candle-nn",
+ "lightcraft-fetch",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lightcraft-pipeline"
 version = "0.23.0"
 dependencies = [
