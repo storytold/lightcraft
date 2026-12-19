@@ -2,15 +2,15 @@
 //! faces suggest for each (`faces.unnamed`).
 //!
 //! Both are passes over pairs of faces, so the session never waits for them unless a command asks it to. [`arrange`]
-//! takes what the last run worked out and compares only what changed since: a naming changes one person's faces, so the
-//! unnamed faces are compared with that person again and with nobody else.
+//! takes what the last run worked out and reuses its comparisons with the named people, redoing only those that changed: a
+//! naming changes one person's faces, so the unnamed faces are compared with that person again and with nobody else. The
+//! look-alike order is worked out again in full whenever the set of faces changes.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use lightcraft_faces::matching;
-use rayon::prelude::*;
 
 /// Most faces put in order of likeness (the order is a pass over every pair of them).
 pub(crate) const MAX_ARRANGED: usize = 1500;
@@ -98,7 +98,7 @@ pub(crate) fn arrange(input: &Input, last: &Order) -> Order {
         let known = last.people.get(&person.key).filter(|k| same_faces(&k.faces, &person.faces));
         let gallery: Vec<&[f32]> = person.faces.iter().map(|e| &e[..]).collect();
         let scored: Vec<(Option<f32>, bool)> = faces
-            .par_iter()
+            .iter()
             .zip(&was)
             .map(|(face, was)| match known.zip(*was).and_then(|(known, place)| known.by_place.get(place)) {
                 Some(score) => (*score, false),

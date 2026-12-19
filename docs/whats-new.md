@@ -4,7 +4,7 @@
 
 ### Naming faces no longer makes the window wait
 - In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
-  others stay where they are until the new order is ready. Only the faces the name can matter to are compared again.
+  others stay where they are until the new order is ready. The comparisons with the other named people are reused.
 - While the scan is finding faces, the list is refreshed at most every ten seconds instead of at every photo.
 
 ### Library files are never read or locked through a link

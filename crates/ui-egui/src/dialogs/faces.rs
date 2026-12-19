@@ -828,7 +828,10 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     app.caches.faces_pending = v["pendingPhotos"].as_u64().unwrap_or(0);
     app.caches.faces_orders_done = v["ordersDone"].as_u64().unwrap_or(0);
     app.caches.faces_ordering = v["ordering"] == true;
-    app.caches.faces_scan_revisions = v["scanRevisions"].as_u64().unwrap_or(0);
+    // the inactive answer has no count; the engine's stays where it was, so keep ours (0 would read as an edit)
+    if let Some(n) = v["scanRevisions"].as_u64() {
+        app.caches.faces_scan_revisions = n;
+    }
     let save_error = v["saveError"].as_str().map(str::to_string);
     if save_error != app.caches.faces_save_error {
         if let Some(msg) = &save_error {

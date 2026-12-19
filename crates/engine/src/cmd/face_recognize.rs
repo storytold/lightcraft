@@ -890,12 +890,13 @@ mod imp {
         // an order from before a rename must not offer the old name: the one shown while a newer one is on its way, and
         // the one kept when the run for this state failed
         let older = ordering || s.faces.arrange.is_outdated();
-        let named: std::collections::HashSet<&str> = if older {
-            // (the names of faces: a pet or another region with the old name is not that person)
+        let named: std::collections::HashSet<String> = if older {
+            // (the names of faces: a pet or another region with the old name is not that person; people are the same
+            // ignoring case)
             s.catalog
                 .photos()
                 .filter(|ph| ph.in_library())
-                .flat_map(|ph| ph.meta.regions.iter().filter(|r| r.kind == RegionKind::Face).filter_map(|r| r.name.as_deref()))
+                .flat_map(|ph| ph.meta.regions.iter().filter(|r| r.kind == RegionKind::Face).filter_map(|r| r.name.as_deref()).map(str::to_lowercase))
                 .collect()
         } else {
             Default::default()
@@ -905,7 +906,7 @@ mod imp {
             .take(limit)
             .filter(|((group, _), _)| *group == 0)
             .filter_map(|((_, place), (photo, index, _))| Some(((*photo, *index), last.suggestion(*place)?.clone())))
-            .filter(|(_, (name, _))| !older || named.contains(name.as_str()))
+            .filter(|(_, (name, _))| !older || named.contains(&name.to_lowercase()))
             .collect();
         let ordered = placed.first().is_some_and(|((group, _), _)| *group == 0);
         all.extend(placed.into_iter().map(|(_, face)| face));

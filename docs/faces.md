@@ -312,8 +312,9 @@ one undo step. Selecting names nothing.
 
 The faces are put in order on a thread of their own, so the window never waits for it. After an edit the last finished
 order stays on screen, without the faces just named, until the new one comes in; opening People before there is an order
-says "Putting the faces in order…" until the first one is ready. A run compares only what changed since the last one:
-after a naming, the unnamed faces are compared with that person again and with nobody else. While the scan runs, the list
+says "Putting the faces in order…" until the first one is ready. A run reuses the last one's comparisons with the
+named people and redoes only those that changed: after a naming, the unnamed faces are compared with that person again
+and with nobody else. The look-alike order is worked out again in full whenever the set of unnamed faces changes. While the scan runs, the list
 takes in what the scan found at most every ten seconds, and at once when the scan is done.
 
 Right-click a person's card, or use **Rename Person…** on their page, to rename every face of that person in the library

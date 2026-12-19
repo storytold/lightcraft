@@ -85,6 +85,9 @@ pub struct Asked {
     scanning: bool,
     /// How many times the engine finished putting the faces in order.
     orders_done: u64,
+    /// The ask was made because of an edit (or there was no list yet): the order that comes in for it is shown at once,
+    /// even while the scan holds the list back.
+    after_edit: bool,
     at: f64,
 }
 
@@ -97,6 +100,7 @@ impl Asked {
             indexed: app.caches.faces_indexed,
             scanning: app.caches.faces_pending > 0,
             orders_done: app.caches.faces_orders_done,
+            after_edit: false,
             at,
         }
     }
@@ -106,7 +110,7 @@ impl Asked {
     /// meanwhile waits with it, since asking would start the next one and the scan would have one going all the time.
     fn is_out_of_date(&self, list: &Unnamed, now: &Asked) -> bool {
         let scan_found = self.revision != now.revision || self.indexed != now.indexed;
-        if self.edits != now.edits {
+        if self.edits != now.edits || (self.after_edit && self.orders_done != now.orders_done) {
             true
         } else if scan_found && now.scanning && !list.faces.is_empty() && !list.is_waiting() {
             now.at - self.at >= SCAN_REFRESH
@@ -119,12 +123,13 @@ impl Asked {
 /// The unnamed faces, asked for again only when something changed ([`Asked::is_out_of_date`]). The question never waits for
 /// the faces to be put in order: the last finished order is shown until the next one comes in.
 pub fn faces(app: &mut LightcraftApp, now: f64) -> Arc<Unnamed> {
-    let asked = Asked::now(app, now);
+    let mut asked = Asked::now(app, now);
     if let Some((then, list)) = &app.caches.unnamed
         && !then.is_out_of_date(list, &asked)
     {
         return list.clone();
     }
+    asked.after_edit = app.caches.unnamed.as_ref().is_none_or(|(then, _)| then.edits != asked.edits);
     let v = app.session.execute("faces.unnamed", &json!({"wait": false})).unwrap_or(Value::Null);
     let list = Arc::new(parse(&v));
     if list.ordering {
@@ -391,7 +396,7 @@ mod tests {
     fn the_list_is_asked_for_again_at_once_after_an_edit_and_now_and_then_while_the_scan_finds_faces() {
         let face = UnnamedFace { photo: 1, index: 0, view: lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.3, y1: 0.4 }, suggestion: None };
         let list = Unnamed { total: 1, faces: vec![face], ordered: true, ready: true, ordering: true };
-        let then = Asked { revision: 5, edits: 5, indexed: 10, scanning: true, orders_done: 1, at: 100.0 };
+        let then = Asked { revision: 5, edits: 5, indexed: 10, scanning: true, orders_done: 1, after_edit: false, at: 100.0 };
         let soon = Asked { at: 100.1, ..then };
         assert!(!then.is_out_of_date(&list, &soon), "nothing changed");
         assert!(then.is_out_of_date(&list, &Asked { orders_done: 2, ..soon }), "the order came in");
@@ -402,6 +407,10 @@ mod tests {
         assert!(then.is_out_of_date(&list, &Asked { at: then.at + SCAN_REFRESH, ..found }));
         assert!(then.is_out_of_date(&list, &Asked { scanning: false, ..found }), "the scan is done");
         // someone named a face meanwhile
+        let named = Asked { after_edit: true, ..then };
+        assert!(!named.is_out_of_date(&list, &found), "the scan alone still waits");
+        assert!(named.is_out_of_date(&list, &Asked { orders_done: 2, ..found }), "the order started by the edit is shown at once");
+        assert!(!then.is_out_of_date(&list, &Asked { orders_done: 2, ..found }), "an ask that was not an edit waits");
         assert!(then.is_out_of_date(&list, &Asked { revision: 7, edits: 6, ..found }));
         // with no faces on screen, what the scan finds is shown as it comes
         let first = Unnamed { ordered: false, ..list };
