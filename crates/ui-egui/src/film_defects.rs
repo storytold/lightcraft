@@ -38,7 +38,7 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     }
     check_interaction(app, p)?;
     let plan = engine::plan(&mut app.session, p, ID).map_err(|e| e.to_string())?;
-    let source = photo_source(app, &plan);
+    let file = photo_file(app, &plan);
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let stopped = cancel.clone();
@@ -54,7 +54,7 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
         move |app, ctx, (plan, found)| {
             // a stop that came after the worker finished still stops the apply
             let found = if stopped.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { found };
-            let message = match found.and_then(|found| apply(app, &plan, &source, found)) {
+            let message = match found.and_then(|found| apply(app, &plan, &file, found)) {
                 Ok(0) => crate::i18n::tr("No film defects found").to_string(),
                 Ok(n) => crate::i18n::tr_format!("Healed {n} film defect{}", if n == 1 { "" } else { "s" }, n = n),
                 Err(e) if e == "cancelled" => crate::i18n::tr("Find Film Defects stopped").to_string(),
@@ -66,20 +66,19 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"pending": true}))
 }
 
-fn photo_source(app: &LightcraftApp, plan: &engine::Plan) -> Option<lightcraft_catalog::Source> {
-    app.session.catalog.photo(plan.id).map(|p| p.source.clone())
+/// Where a photo's file is, its size and its content hash: Reload from Disk updates the last two when
+/// the file was replaced.
+type PhotoFile = (lightcraft_catalog::Source, u64, Option<String>);
+
+fn photo_file(app: &LightcraftApp, plan: &engine::Plan) -> Option<PhotoFile> {
+    app.session.catalog.photo(plan.id).map(|p| (p.source.clone(), p.file_size, p.content_hash.clone()))
 }
 
-/// Writes the spots unless the library, the photo's settings or the photo's source moved meanwhile.
+/// Writes the spots unless the library, the photo's settings or the photo's file changed meanwhile.
 /// Other photos' edits do not matter.
-fn apply(
-    app: &mut LightcraftApp,
-    plan: &engine::Plan,
-    source: &Option<lightcraft_catalog::Source>,
-    found: engine::Detected,
-) -> Result<usize, String> {
+fn apply(app: &mut LightcraftApp, plan: &engine::Plan, file: &Option<PhotoFile>, found: engine::Detected) -> Result<usize, String> {
     let moved = app.session.develop_of(plan.id).is_none_or(|now| now != plan.settings);
-    if app.session.library_generation() != plan.library || photo_source(app, plan) != *source || moved {
+    if app.session.library_generation() != plan.library || photo_file(app, plan) != *file || moved {
         return Err(crate::i18n::tr("Find Film Defects was not applied because the photo changed; try again").to_string());
     }
     let added = std::cell::Cell::new(0);
@@ -120,6 +119,30 @@ mod tests {
         assert!(app.session.develop_of(id).unwrap().spots.is_empty());
         assert!(app.ui.toast.is_some());
         assert!(app.session.activity.list().iter().all(|t| t.kind != "filmDefects"), "the row ends with the job");
+    }
+
+    /// A photo whose file was replaced and reloaded meanwhile does not take what the old pixels gave.
+    #[test]
+    fn a_photo_reloaded_meanwhile_takes_nothing() {
+        let mut app = app();
+        let id = app.session.active().unwrap();
+        app.run(ID, json!({"area": {"x0": 0.45, "y0": 0.45, "x1": 0.55, "y1": 0.55}})).unwrap();
+        let p = app.session.catalog.photo(id).unwrap().clone();
+        let reloaded = lightcraft_catalog::Op::SetContent {
+            id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: Some("replaced".into()),
+            preview_only: p.preview_only,
+            preview_checked: p.preview_checked,
+        };
+        app.session.catalog.apply(reloaded).unwrap();
+        let ctx = egui::Context::default();
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        let refused = crate::i18n::tr("Find Film Defects was not applied because the photo changed; try again");
+        assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some(refused));
+        assert!(app.session.develop_of(id).unwrap().spots.is_empty());
     }
 
     /// A named `interaction` is checked as the engine route checks it: an unknown one starts nothing.
