@@ -191,13 +191,23 @@ fn finish_8bit<'a>(img: &'a Rgba8, o: &ExportOptions) -> Cow<'a, Rgba8> {
         return Cow::Borrowed(img);
     }
     let mut img = img.clone();
-    output_sharpen(&mut img, o.sharpen, o.sharpen_amount);
+    finish_8bit_in_place(&mut img, o, None);
+    Cow::Owned(img)
+}
+
+/// Apply the same sharpening and watermark to an owned image. Clipboard renders
+/// supply the graphic they validated before starting the job.
+pub(super) fn finish_8bit_in_place(img: &mut Rgba8, o: &ExportOptions, logo: Option<&Rgba8>) {
+    output_sharpen(img, o.sharpen, o.sharpen_amount);
     let space = o.effective_space();
     if let Some(wm) = &o.watermark {
         let wm = Watermark { color: srgb8_in(space, wm.color), target: Some(space), ..wm.clone() };
-        draw_watermark(&mut img, &wm);
+        if let Some(logo) = logo {
+            super::watermark::draw_logo(img, &wm, logo);
+        } else {
+            draw_watermark(img, &wm);
+        }
     }
-    Cow::Owned(img)
 }
 
 /// Output sharpening and the watermark on a high-bit-depth render (the render itself when there is neither).

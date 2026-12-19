@@ -67,6 +67,11 @@ pub(crate) fn display_label(chip: &FilterChip, filter: &lightcraft_catalog::Filt
     if crate::i18n::language() == crate::i18n::Locale::En {
         return chip.label.clone();
     }
+    if chip.clear.get("missing").is_some()
+        && let Some(label) = filter.missing.as_deref().and_then(|field| lightcraft_catalog::rules::choice_label("missing", field))
+    {
+        return crate::i18n::tr_format!("Missing {field}", field = tr(label));
+    }
     if chip.clear.get("ruleSet").is_some()
         && let Some(rules) = &filter.rule_set
     {
@@ -172,7 +177,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
     let hidden = &chips[shown..];
     if !hidden.is_empty() {
         let more_label = crate::i18n::tr_format!("+{} more", hidden.len());
-        let more = crate::widgets::text_button(&mut child, "chipsMore", &more_label, false);
+        let more = crate::widgets::text_button_outlined(&mut child, "chipsMore", &more_label, false);
         // The framework menu the button opens by its own activation (pointer, long press, keyboard); a pick closes it.
         if !child.is_sizing_pass() && !craft::ui::runtime::measure::active(child.ctx()) {
             use craft::ui::contract::{ShowContainer as _, Trigger};
@@ -194,7 +199,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
             });
         }
     }
-    if crate::widgets::text_button(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
+    if crate::widgets::text_button_quiet(&mut child, "chipsClearAll", crate::i18n::tr("Clear all"), false).clicked() {
         app.ui.search.clear();
         let _ = app.run("library.clearFilter", json!({}));
     }
