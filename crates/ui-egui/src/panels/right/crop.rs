@@ -1,6 +1,7 @@
 use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button, text_button_quiet};
 use crate::widgets::text_button_named;
 
+use crate::icons::Icon;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
 use lightcraft_engine::cmd::crop_aspects::{BUILTIN_ASPECTS as ASPECT_PRESETS, CustomAspect};
@@ -483,6 +484,8 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
 /// Overlay dropdown (with Flip Overlay for Triangle and Spiral) and the Upright dropdown, where
 /// Guided starts drawing guides on the photo and any other mode stops it.
 pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    use crate::widgets::button::Size;
+
     let d = app.session.develop_of(id).unwrap_or_default();
     header(ui, "Crop");
     padded(ui, |ui| {
@@ -490,13 +493,28 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let (w, h) = (p.width.max(1) as f64, p.height.max(1) as f64);
             if d.orientation.swaps_axes() { h / w } else { w / h }
         });
-        // wrapped: the label, the ratio and Lock are wider than a narrow panel, and a row wider than the panel would
-        // widen the whole column (the sliders' values and the buttons below ran past its edge)
+        // Keep the lock next to its menu even at the narrowest panel width.
+        ui.label(crate::i18n::tr("Aspect Ratio"));
         ui.horizontal_wrapped(|ui| {
-            ui.label(crate::i18n::tr("Aspect Ratio"));
             aspect_picker(app, ui, id, original);
             let locked = app.crop_tool_aspect().is_some();
-            if text_button_quiet(ui, "cropLock", if locked { "Locked" } else { "Lock" }, locked).clicked() {
+            let icon = if locked { Icon::LockClosed } else { Icon::LockOpen };
+            // Preserve the old hit area where it fits. The icon needs no extra
+            // line for a long translation of the former button label.
+            let height = Size::Small.height();
+            let width = crate::widgets::text_button_size(ui, "Locked").min(ui.available_size_before_wrap().x.max(height));
+            let size = egui::vec2(width, height);
+            let label = crate::i18n::tr("Lock Aspect Ratio");
+            let tip = match crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "crop.lockAspect") {
+                Some(key) => format!("{label} ({})", crate::menubar::shortcut_text(key, ui.ctx().os() == egui::os::OperatingSystem::Mac)),
+                None => label.to_owned(),
+            };
+            let toggle = crate::widgets::icon_button(ui, "cropLock", icon, size, locked, app.session.active() == Some(id), &tip);
+            if aspect_real(ui) {
+                // Keep the old text-button locator on this same keyboard and pointer target.
+                crate::widgets::register_response("button:cropLock", toggle.rect, &toggle);
+            }
+            if aspect_real(ui) && toggle.clicked() {
                 let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
             }
         });

@@ -1036,6 +1036,8 @@ impl Session {
         static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
         self.catalog = catalog;
+        // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
+        self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
         let dropped = self.activity.library_changed();
         if dropped > 0 {
@@ -1044,6 +1046,8 @@ impl Session {
         // (nothing of the list the last library showed is this one's)
         self.refresh_view();
         self.library_generation = crate::LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.auto_import_seen.clear();
+        self.watched_copies.change_library();
         self.reload_tickets = Default::default();
         for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             self.pending_sidecar_repairs.append(&mut entry.retry_sidecars);
@@ -1094,7 +1098,7 @@ impl Session {
         let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
         self.lut_profiles = luts;
         settings.warnings.extend(refused);
-        crate::cmd::lut_profiles::register_all(self, profiles.as_deref());
+        settings.warnings.extend(crate::cmd::lut_profiles::register_all(self, profiles.as_deref()));
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
         self.keyword_sets = prefs.keyword_sets;

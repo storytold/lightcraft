@@ -187,6 +187,8 @@ pub struct LightcraftApp {
     /// upgraded library…, issues #103 and #5658).
     pub notices: Vec<panels::notices::Notice>,
     pub(crate) updates_rt: updates_ui::Runtime,
+    /// Per-arrival delays after repeated failures to place a watched copy.
+    auto_import_retries: import::AutoRetries,
     /// Quitting was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
     /// Keyboard/focus/input state for the prompt above, including its one-frame creation barrier.

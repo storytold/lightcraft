@@ -12,10 +12,32 @@ use std::sync::{Arc, LazyLock};
 
 use super::LightcraftApp;
 
+/// The embedded sizes, as JSON.
+const SIZES_JSON: &[u8] = br#"{
+    "all": {
+        "size.bar.title": 42,
+        "size.rail.width": 48,
+        "typography.caption.size": 11,
+        "typography.caption.line_height": 14,
+        "typography.label.size": 12,
+        "typography.label.line_height": 16,
+        "typography.body.size": 13,
+        "typography.body.line_height": 18,
+        "typography.body_strong.size": 13,
+        "typography.body_strong.line_height": 18,
+        "typography.mono.size": 12,
+        "typography.mono.line_height": 16,
+        "typography.title.size": 14,
+        "typography.title.line_height": 18,
+        "typography.heading.size": 16,
+        "typography.heading.line_height": 22
+    }
+}"#;
+
 /// Sizes describe existing chrome, not a second persisted layout. Keep one Arc for the SDK's
-/// token cache. Dock widths and resize gestures remain in `UiState::docking`.
-static SIZES: LazyLock<Arc<craft::theme::AppSizes>> =
-    LazyLock::new(|| Arc::new(craft::theme::AppSizes::parse_or_default(br#"{ "all": { "size.bar.title": 42, "size.rail.width": 48 } }"#)));
+/// token cache. Dock widths and resize gestures remain in `UiState::docking`. They also set the
+/// type roles, in whole-point steps, for LightCraft's own text and the framework's controls alike.
+static SIZES: LazyLock<Arc<craft::theme::AppSizes>> = LazyLock::new(|| Arc::new(craft::theme::AppSizes::parse_or_default(SIZES_JSON)));
 
 /// One current derived size set per context. Changes replace it rather than accumulating
 /// width/theme/scale entries, while an unchanged extent retains the SDK token-cache identity.
@@ -106,6 +128,16 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(chrome)).show(ui, |ui| crate::docking::show(app, ui));
         })
         .show(ui, app);
+}
+
+#[cfg(test)]
+mod sizes_tests {
+    /// `parse_or_default` only logs an error and falls back to the defaults, so a bad path in the embedded sizes
+    /// would be easy to miss.
+    #[test]
+    fn embedded_sizes_parse() {
+        assert!(craft::theme::AppSizes::parse(super::SIZES_JSON).is_ok());
+    }
 }
 
 #[cfg(test)]

@@ -167,7 +167,7 @@ fn loupe(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let width = ui.available_width() / MODES.len() as f32;
     let fits = MODES.iter().all(|(label, _)| {
-        let text = ui.painter().layout_no_wrap(tr(label).to_string(), t.semibold(11.5), t.text);
+        let text = ui.painter().layout_no_wrap(tr(label).to_string(), crate::widgets::text_button_font(ui), t.text);
         text.size().x + ui.spacing().button_padding.x * 2.0 <= width
     });
     let per_row = if fits { MODES.len() } else { 1 };

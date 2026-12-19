@@ -134,8 +134,8 @@ fn curve_presets_over_the_limit_are_not_called_unreadable() {
 }
 
 /// A profile written as XMP (`crs:PresetType="Look"`, issue #1001) is a profile, not a preset: the
-/// toast says it was imported and, in one line, that its colour table isn't supported yet (no
-/// field names).
+/// toast says it was imported and, in one line, that its colour table (here not valid) can't be
+/// used (no field names).
 #[test]
 fn a_look_xmp_is_reported_as_a_profile() {
     let dir = temp_dir("look");
@@ -157,7 +157,7 @@ fn a_look_xmp_is_reported_as_a_profile() {
     let r = import(&mut h, &[&xmp]);
     assert_eq!(r["ok"], true, "{r}");
     let t = toast(&h);
-    assert!(t.contains("Imported 1 profile") && t.contains("its colour table isn't supported yet"), "{t}");
+    assert!(t.contains("Imported 1 profile") && t.contains("its colour table can't be used"), "{t}");
     assert!(!t.contains("preset") && !t.contains("Table"), "{t}");
     assert!(h.app.session.presets.iter().all(|p| p.builtin), "no preset was made");
     // the same file again: the profile is there already (updated from it), not "no new presets",
@@ -165,7 +165,7 @@ fn a_look_xmp_is_reported_as_a_profile() {
     let r = import(&mut h, &[&xmp]);
     assert_eq!(r["ok"], true, "{r}");
     let t = toast(&h);
-    assert!(t.contains("1 profile already imported") && t.contains("its colour table isn't supported yet"), "{t}");
+    assert!(t.contains("1 profile already imported") && t.contains("its colour table can't be used"), "{t}");
     assert!(!t.contains("No new presets"), "{t}");
     // in a zip (handed to both halves of the import): reported once, as imported
     let zip = dir.join("pack.zip");

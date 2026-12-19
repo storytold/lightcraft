@@ -144,6 +144,19 @@ fn translation_gaps() {
     }
 }
 
+/// `ci --shard`'s `-p PKG` / `--package PKG` options: the package names and the indexes of their
+/// values in `args`, so the unknown-option check skips them.
+fn package_args(args: &[&str]) -> Result<(std::collections::BTreeSet<String>, Vec<usize>), String> {
+    let mut packages = std::collections::BTreeSet::new();
+    let mut values = Vec::new();
+    for (i, a) in args.iter().enumerate().filter(|(_, a)| matches!(**a, "-p" | "--package")) {
+        let name = args.get(i + 1).ok_or_else(|| format!("ci: {a} needs a package name"))?;
+        packages.insert((*name).to_owned());
+        values.push(i + 1);
+    }
+    Ok((packages, values))
+}
+
 pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let hardware = args.contains(&"--hardware");
     let print_md = args.contains(&"--summary-md");
@@ -154,10 +167,12 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let shard_at = args.iter().position(|a| *a == "--shard");
     let shard =
         shard_at.map(|i| args.get(i + 1).copied().ok_or_else(|| "ci: --shard needs k/N".to_owned()).and_then(shard::parse_shard)).transpose()?;
+    let (packages, package_values) = package_args(args)?;
     let unknown = args.iter().enumerate().find(|(i, a)| {
-        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard")
+        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard" | "-p" | "--package")
             && base_at.is_none_or(|b| *i != b + 1)
             && shard_at.is_none_or(|s| *i != s + 1)
+            && !package_values.contains(i)
     });
     if let Some((_, other)) = unknown {
         return Err(format!("ci: unknown option `{other}`\n\n{USAGE}"));
@@ -165,11 +180,17 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     if base.is_some() && !quick {
         return Err("ci: --base only applies to --quick".into());
     }
+    if !packages.is_empty() && shard.is_none() {
+        return Err("ci: -p only applies to --shard".into());
+    }
     // the gate's lint leg and its test shards each run part of a full ci, never with the other or
     // with --quick's or --hardware's own choice of steps
     let parts = [lint, shard.is_some(), quick, hardware].iter().filter(|p| **p).count();
     if (lint || shard.is_some()) && parts > 1 {
         return Err("ci: --lint and --shard go alone (not with each other, --quick or --hardware)".into());
+    }
+    if !packages.is_empty() && shard.is_some_and(|s| s.k == 1) {
+        eprintln!("note: -p limits the shard to the named packages, so shard 1's doctests, GPU probe and translation gaps report are skipped");
     }
     if shard.is_some() && nextest_requested() {
         eprintln!(
@@ -265,10 +286,11 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
             "test",
             Box::new(|| match &plan {
                 Some(p) if !p.workspace_wide => test::selected(&root, &p.packages, &ci_report::skip_log(&root, "test")),
-                // shard 1 also runs the doctests, as the probe and the translation gaps below
+                // shard 1 also runs the doctests, as the probe and the translation gaps below; -p
+                // limits the shard to the named packages, so the workspace-wide extras don't run
                 _ => match shard {
-                    Some(s) => shard::run_shard(&root, s, &ci_report::skip_log(&root, "test"))
-                        .and_then(|()| if s.k == 1 { test(doctests(), "test") } else { Ok(()) }),
+                    Some(s) => shard::run_shard(&root, s, &packages, &ci_report::skip_log(&root, "test"))
+                        .and_then(|()| if s.k == 1 && packages.is_empty() { test(doctests(), "test") } else { Ok(()) }),
                     None => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
                 },
             }),
@@ -333,7 +355,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         let r = f();
         let status = if r.is_ok() { "ok" } else { "fail" };
         results.push(serde_json::json!({"name": name, "status": status, "seconds": t.elapsed().as_secs_f64()}));
-        if *name == "test" && plan.is_none() && shard.is_none_or(|s| s.k == 1) {
+        if *name == "test" && plan.is_none() && packages.is_empty() && shard.is_none_or(|s| s.k == 1) {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
             translation_gaps();
@@ -346,6 +368,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     if gpu.borrow().is_null() {
         let why = match shard {
             _ if plan.is_some() => "not probed: --quick",
+            Some(_) if !packages.is_empty() => "not probed: ci --shard -p",
             Some(_) => "not probed: shard 1 probes",
             None => "not probed: the test step did not run",
         };
@@ -447,14 +470,21 @@ mod ci_jobs_tests {
     #[test]
     fn caps_cover_build_and_test_threads_and_yield_to_explicit_settings() {
         let caps = crate::ci_caps();
-        let keys: Vec<&str> = caps.iter().map(|(k, _)| *k).collect();
-        assert_eq!(keys, ["CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_JOBS", "RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"]);
-        for (key, value) in caps.iter().filter(|(k, _)| k.ends_with("TEST_THREADS")) {
-            let n: usize = value.parse().unwrap();
-            assert!((1..=4).contains(&n), "{key}={value}");
+        let value = |key: &str| caps.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
+        // the variables cargo, libtest and nextest read (their names, not ours) are each capped
+        assert!(value("CARGO_BUILD_JOBS").is_some(), "build jobs not capped");
+        for key in ["RUST_TEST_THREADS", "NEXTEST_TEST_THREADS"] {
+            let n: usize = value(key).unwrap_or_else(|| panic!("{key} not capped")).parse().unwrap();
+            assert!((1..=4).contains(&n), "{key}={n}");
         }
-        let set = crate::caps_to_set(caps, |key| key == "RUST_TEST_THREADS");
-        assert_eq!(set.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["CARGO_PROFILE_DEV_DEBUG", "CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS"]);
+        // a setting the caller made wins over its cap, and only that cap is left out
+        let all = crate::caps_to_set(caps, |_| false);
+        assert!(caps.iter().all(|(k, v)| all.contains(&(*k, v.as_str()))), "with nothing set, a cap is left out");
+        for (key, _) in caps {
+            let set = crate::caps_to_set(caps, |k| k == *key);
+            assert!(set.iter().all(|(k, _)| k != key), "{key} set by the caller is still capped");
+            assert!(all.iter().filter(|(k, _)| k != key).all(|cap| set.contains(cap)), "setting {key} dropped another cap");
+        }
         assert!(crate::caps_to_set(caps, |_| true).is_empty());
     }
 
