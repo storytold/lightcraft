@@ -280,7 +280,7 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
 
 /// Add Selected Photos (Local photos can't be: the tooltip says why).
 fn add_selected_item(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
-    let local_only = crate::panels::grid::local_only(app, &app.session.selected());
+    let local_only = crate::panels::grid::local_only(app, &app.session.selected_with_stacks());
     let hint = crate::panels::grid::albums_hint();
     let mut item = entry("album", crate::i18n::tr("Add Selected Photos")).enabled(!local_only);
     if local_only {
@@ -680,16 +680,19 @@ fn drop_adds_nothing(app: &mut LightcraftApp, ui: &egui::Ui, a: &Album, local: u
 /// label saying how many photos a release there adds (the ones the album doesn't hold yet). When it
 /// holds them all it says so, and a release does nothing.
 fn drop_target(app: &mut LightcraftApp, ui: &mut egui::Ui, rect: Rect, a: &Album) {
-    let Some(ids) = app.ui.dragging_photos.clone() else { return };
+    let Some(dragged) = &app.ui.dragging_photos else { return };
     // only where the row can be seen: not scrolled out of the sidebar or beneath the pinned header
-    let over = pointer_over_row(ui, rect);
-    if !over {
+    if !pointer_over_row(ui, rect) {
         return;
     }
+    // a collapsed stack, by whichever of its photos the grid showed, brings all its photos, counted and
+    // added (issue #4977)
+    let dragged: Vec<lightcraft_catalog::PhotoId> = dragged.iter().map(|id| lightcraft_catalog::PhotoId(*id)).collect();
+    let photos = app.session.catalog.with_collapsed_stacks(&dragged);
+    let ids: Vec<u64> = photos.iter().map(|p| p.0).collect();
     let released = ui.input(|i| i.pointer.primary_released());
     // albums hold library photos (issue #684): Local ones can't be dropped in; the row doesn't
     // light up, and a release says why
-    let photos: Vec<lightcraft_catalog::PhotoId> = ids.iter().map(|id| lightcraft_catalog::PhotoId(*id)).collect();
     if crate::panels::grid::local_only(app, &photos) {
         crate::panels::grid::refuse_drop(app, ui.ctx(), crate::panels::grid::albums_hint(), &crate::panels::grid::albums_hint(), released);
         return;

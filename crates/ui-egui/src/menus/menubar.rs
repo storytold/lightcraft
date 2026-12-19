@@ -1019,7 +1019,7 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             v
         }
         "Add to Album" => {
-            let targets = app.session.selected();
+            let targets = app.session.selected_with_stacks();
             let sel = !targets.is_empty();
             // albums hold library photos (issue #684): a Local-only selection finds them off, and Add to My
             // Photos is the Photo menu's own item right below this submenu (not repeated in it: one command,
