@@ -909,7 +909,8 @@ mod tests {
         let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
         let mut view = crate::headless::HeadlessView::new();
         let places = (0..500).map(|index| (format!("Folder {index}"), format!("/lightcraft-test/folder-{index:04}"))).collect();
-        let now = super::LocalNow { places: super::LocalPlaces { places, owner: None, browse_root: None }, current: None, hidden: Vec::new() };
+        let now =
+            super::LocalNow { places: super::LocalPlaces { places, owner: None, browse_root: None }, current: None, visit: 0, hidden: Vec::new() };
         for frame in 0..3 {
             let raw = crate::headless::HeadlessView::raw_input(egui::vec2(300.0, 160.0), 1.0, frame as f64 / 60.0, vec![]);
             view.run(raw, |ui| {
@@ -1098,6 +1099,7 @@ mod tests {
         let now = super::LocalNow {
             places: super::LocalPlaces { places: vec![("Pictures".into(), path.into())], owner: None, browse_root: None },
             current: None,
+            visit: 0,
             hidden: Vec::new(),
         };
         let mut widgets = vec![];
@@ -1153,6 +1155,7 @@ mod tests {
         let now = super::LocalNow {
             places: super::LocalPlaces { places: vec![("Root".into(), root_s.clone())], owner: None, browse_root: None },
             current: None,
+            visit: 0,
             hidden: Vec::new(),
         };
         view.ctx.data_mut(|d| d.insert_temp(super::local_expand_admitted_id(), super::LocalExpandAdmitted::with_limit(3)));
