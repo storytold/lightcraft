@@ -822,6 +822,83 @@ fn an_accepted_jpeg_fit_comes_before_the_spectral_matrices() {
     }
 }
 
+/// A fitted chroma gain above 1 is a saturation boost the camera JPEG showed: the starting look
+/// keeps it above unity on the accepted, monochrome and dark paths, gains at or below 1 are
+/// unchanged, and no gain is raised past the fitted one.
+#[test]
+fn fitted_look_keeps_chroma_gains_above_unity() {
+    let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let original = *fitted.tone.chroma();
+    assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
+    assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
+    for case in 0..3 {
+        let mut raw = raw_of(RawFormat::Cr2, "Canon", "Canon EOS 600D", Default::default());
+        let look = match case {
+            0 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (Some(fitted.clone()), false),
+                    |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
+                    |_, _| panic!("no dark tone fit after an accepted fit"),
+                )
+                .2
+            }
+            1 => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, true),
+                    |_, _| Some(fitted.clone()),
+                    |_, _| panic!("no dark tone fit after a monochrome fit"),
+                )
+                .2
+            }
+            _ => {
+                starting_colour_with(
+                    &mut raw,
+                    |_, _| (None, false),
+                    |_, _| panic!("a colour JPEG never takes the black-and-white step"),
+                    |_, _| Some(fitted.clone()),
+                )
+                .2
+            }
+        };
+        let look = look.expect("the fitted look is kept");
+        for (got, want) in look.tone.chroma().iter().zip(&original) {
+            if *want > 1.0 {
+                assert!(*got > 1.0 && *got <= *want, "case {case}: fitted gain {want} became {got}");
+            } else {
+                assert_eq!(got, want, "case {case}: gain at or below unity changed");
+            }
+        }
+    }
+}
+
+/// The DNG branch of `starting_colour_for` keeps the fitted chroma as fitted: gains above 1 stay above
+/// unity, gains at or below 1 are unchanged, and nothing is raised past the fitted value.
+#[test]
+fn dng_tone_fit_keeps_fitted_chroma() {
+    let own = Mat3([[0.6, -0.1, -0.05], [-0.4, 1.3, 0.1], [-0.1, 0.2, 0.7]]);
+    let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(own), None], ..Default::default() };
+    let mut raw = raw_of(RawFormat::Dng, "Make", "Model", color);
+    let fitted = dro_test_look(&std::array::from_fn(|i| 0.006 * 1.13f32.powi(i as i32)), &|x| x.sqrt());
+    let original = *fitted.tone.chroma();
+    assert!(original.iter().any(|k| *k > 1.0), "fixture has a gain above unity: {original:?}");
+    assert!(original.iter().any(|k| *k < 1.0), "fixture has a gain below unity: {original:?}");
+    let fitted_for_dng = fitted.clone();
+    let (_, t, look) = super::colour::starting_colour_for_with(&mut raw, &[], None, None, false, move |_, _, _, _| Some(fitted_for_dng));
+    assert!(!t.matrix_is_fallback, "a DNG with its own matrices is not a fallback");
+    let look = look.expect("the DNG branch returns the fitted look");
+    assert_eq!(look.matrix, fitted.matrix);
+    for (got, want) in look.tone.chroma().iter().zip(&original) {
+        assert!(*got <= *want, "never raised past the fitted gain: {got} > {want}");
+        if *want > 1.0 {
+            assert!(*got > 1.0, "fitted gain {want} kept above unity: {got}");
+        } else {
+            assert_eq!(got, want, "gain at or below unity changed: {got} != {want}");
+        }
+    }
+}
+
 /// Step 4: when the JPEG fit fails (here: no camera JPEG at all), a model with a spectral row takes its matrices,
 /// whether or not it has a camera profile (the ILCE-7M4 has a bundled one).
 #[test]
@@ -1339,8 +1416,11 @@ fn assert_external_dng_vignette_contract(raw: &RawImage, sensor: &Rgb32f, lens: 
     // The JPEG shows the shading correction. Opening the RAW can use it, while exporting a DNG
     // keeps only the corrections represented by its opcodes.
     let mut vignetted = *lens;
-    vignetted.vignette =
-        Some(lightcraft_develop::EmbeddedVignette { k: [0.5, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.45, 0.55), radius: 0.6 });
+    vignetted.vignette = Some(lightcraft_develop::EmbeddedVignette {
+        k: [0.5, 0.0, 0.0, 0.0, 0.0].into(),
+        center: lightcraft_geom::Point::new(0.45, 0.55),
+        radius: 0.6,
+    });
     let mut corrected = sensor.clone();
     correct_vignetting(&mut corrected, Some(&vignetted), raw.orientation);
     let mut jpeg = profile_geometry_target(&corrected, lens, Cr3Framing { scale: 0.95, offset: [0.006, -0.004] });
@@ -1604,8 +1684,11 @@ fn cr3_pooled_warp_must_match_the_unshaded_framing() {
     let sensor = profile_geometry_scene(192, 128);
     let mask = Rgb32f::new(sensor.width, sensor.height);
     let mut lens = synthetic_profile_lens();
-    lens.vignette =
-        Some(lightcraft_develop::EmbeddedVignette { k: [3.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 });
+    lens.vignette = Some(lightcraft_develop::EmbeddedVignette {
+        k: [3.0, 0.0, 0.0, 0.0, 0.0].into(),
+        center: lightcraft_geom::Point::new(0.5, 0.5),
+        radius: 0.6,
+    });
     let mut shaded = sensor.clone();
     correct_vignetting(&mut shaded, Some(&lens), lightcraft_geom::Orientation::Normal);
     // The JPEG corrects only 53% of the profile distortion. The full proposal beats the
@@ -1719,8 +1802,11 @@ fn check_cr3_profile_geometry_orientation(vignetted: bool) {
     // A file-owned vignette is applied in full; a database vignette is measured separately below.
     lens.source = lightcraft_develop::LensSource::File;
     if vignetted {
-        lens.vignette =
-            Some(lightcraft_develop::EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.45, 0.55), radius: 0.6 });
+        lens.vignette = Some(lightcraft_develop::EmbeddedVignette {
+            k: [1.0, 0.0, 0.0, 0.0, 0.0].into(),
+            center: lightcraft_geom::Point::new(0.45, 0.55),
+            radius: 0.6,
+        });
     }
     super::look_fit::correct_vignetting(&mut sensor, Some(&lens), lightcraft_geom::Orientation::Normal);
     sensor.map_in_place(|p| {
@@ -1757,7 +1843,8 @@ fn check_cr3_profile_geometry_orientation(vignetted: bool) {
             let mut database = oriented_lens;
             database.source = lightcraft_develop::LensSource::Database;
             let vignette = database.vignette.as_mut().unwrap();
-            vignette.k[0] *= 2.0;
+            let lightcraft_develop::VignettePolynomial::Gain(k) = &mut vignette.k else { panic!("synthetic DNG gain") };
+            k[0] *= 2.0;
             let vignette = *vignette;
             let warp_only = lightcraft_develop::EmbeddedLens { vignette: None, ..database };
             let (unshaded, jpeg, mask, frame) =
@@ -2092,8 +2179,11 @@ fn cr3_rejected_profile_preserves_accepted_framing_fallback() {
     let plain_samples = profile_samples(&raw, &file, None, None).unwrap();
     assert!(!plain_samples.colour.is_empty() && !plain_samples.tone.is_empty());
     let mut correction = lens;
-    correction.vignette =
-        Some(lightcraft_develop::EmbeddedVignette { k: [0.15, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 });
+    correction.vignette = Some(lightcraft_develop::EmbeddedVignette {
+        k: [0.15, 0.0, 0.0, 0.0, 0.0].into(),
+        center: lightcraft_geom::Point::new(0.5, 0.5),
+        radius: 0.6,
+    });
     correction.source = lightcraft_develop::LensSource::Database;
     let no_warp = lightcraft_develop::EmbeddedLens { warp: None, ..correction };
     let measured = super::look_fit::look_proxies(&raw, &file, &transform, None, Some(&no_warp)).unwrap();
@@ -3525,7 +3615,7 @@ fn monochrome_look_reads_the_files_black_and_white_jpeg() {
 fn the_look_is_fitted_on_the_vignetting_corrected_sensor() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     let (w, h) = (192usize, 128usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3550,7 +3640,7 @@ fn the_look_is_fitted_on_the_vignetting_corrected_sensor() {
 fn the_colour_look_is_fitted_on_the_vignetting_corrected_sensor() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     let (w, h) = (192usize, 128usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3576,7 +3666,7 @@ fn the_colour_look_is_fitted_on_the_vignetting_corrected_sensor() {
 fn a_lens_database_vignetting_reaches_the_fit_as_far_as_the_camera_jpeg_shows_it() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, LensSource};
     let (w, h) = (192usize, 128usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3633,7 +3723,7 @@ fn the_vignetting_correction_is_applied_before_the_lens_warp() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     // twice the 384 px proxy edge: the demosaiced proxy of this linear raw is then the size a warp needs (bins of 2)
     let (w, h) = (768usize, 512usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -3817,7 +3907,7 @@ fn dng_tone_fit_trains_on_dark_pixels() {
 fn dng_sensor_proxy_gets_the_embedded_vignetting_correction() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
     let lens = EmbeddedLens {
-        vignette: Some(EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 }),
         ..Default::default()
     };
     let mut proxy = Rgb32f::new(96, 64);
@@ -3885,7 +3975,7 @@ fn dng_tone_gates_follow_the_files_own_tags() {
 fn dng_tone_fit_takes_a_lens_database_vignetting_as_far_as_the_camera_jpeg_shows_it() {
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, LensSource};
     let (w, h) = (384usize, 256usize);
-    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [1.0, 0.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let gain = |x: usize, y: usize| {
         let point = lightcraft_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5);
         lightcraft_pipeline::optics::embedded_vignette_gain(&vignette, point, w as f64, h as f64) as f32
@@ -4361,7 +4451,7 @@ fn external_profile_vignetting_precedes_geometry_in_every_orientation() {
     assert_eq!((sensor.width, sensor.height), (384, 256));
     let mut lens = synthetic_profile_lens();
     let vignette =
-        lightcraft_develop::EmbeddedVignette { k: [1.15, 0.3, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.34, 0.62), radius: 0.6 };
+        lightcraft_develop::EmbeddedVignette { k: [1.15, 0.3, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.34, 0.62), radius: 0.6 };
     lens.vignette = Some(vignette);
     sensor.map_in_place(|p| {
         transform.matrix.apply_f32(std::array::from_fn(|i| p[i] * transform.wb[i] * 2f32.powf(transform.baseline_exposure as f32)))
@@ -4442,7 +4532,7 @@ fn external_profile_vignetting_precedes_geometry_in_every_orientation() {
 #[test]
 fn camera_vignetting_amount_measures_the_share_the_jpeg_shows() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let gain = |i: usize| {
         lightcraft_pipeline::optics::embedded_vignette_gain(
@@ -4495,7 +4585,7 @@ fn camera_vignetting_amount_measures_the_share_the_jpeg_shows() {
 #[test]
 fn camera_vignetting_amount_is_not_misled_by_hues_gathered_in_the_corners() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let mut seed = 54321u32;
     let mut random = || {
@@ -4524,7 +4614,7 @@ fn camera_vignetting_amount_is_not_misled_by_hues_gathered_in_the_corners() {
 #[test]
 fn the_vignetting_gain_of_a_framed_proxy_is_taken_where_its_pixels_come_from() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let framing = Cr3Framing { scale: 0.92, offset: [0.02, -0.015] };
     let frame = ProxyFrame { orientation: lightcraft_geom::Orientation::Normal, framing: Some(framing), lens: None };
@@ -4549,7 +4639,7 @@ fn the_vignetting_gain_of_a_framed_proxy_is_taken_where_its_pixels_come_from() {
 #[test]
 fn camera_vignetting_amount_falls_back_and_leaves_out_what_it_cannot_measure() {
     use lightcraft_develop::EmbeddedVignette;
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: lightcraft_geom::Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96, 64);
     let gains: Vec<f32> = (0..w * h)
         .map(|i| {
@@ -4623,7 +4713,7 @@ fn camera_vignetting_amount_falls_back_and_leaves_out_what_it_cannot_measure() {
 fn the_vignetting_gain_of_a_turned_proxy_is_taken_in_the_upright_frame() {
     use lightcraft_develop::EmbeddedVignette;
     use lightcraft_geom::{Orientation, Point};
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: Point::new(0.3, 0.6), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.3, 0.6), radius: 0.6 };
     let (w, h) = (96usize, 64usize);
     let (wf, hf) = (w as f64, h as f64);
     let normal = vignetting_gains(&Rgb32f::new(w, h), &vignette, ProxyFrame::new(Orientation::Normal));
@@ -4649,7 +4739,7 @@ fn the_vignetting_gain_of_a_turned_proxy_is_taken_in_the_upright_frame() {
 fn camera_vignetting_amount_follows_a_cr3_proxys_framing() {
     use lightcraft_develop::EmbeddedVignette;
     use lightcraft_geom::{Orientation, Point};
-    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 };
+    let vignette = EmbeddedVignette { k: [2.0, 1.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6 };
     let (w, h) = (96usize, 64usize);
     let framing = Cr3Framing { scale: 0.8, offset: [0.08, -0.06] };
     // a scene of unrelated brightnesses, one per sensor pixel

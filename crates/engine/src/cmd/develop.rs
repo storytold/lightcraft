@@ -45,8 +45,56 @@ fn section_param(p: &Value, c: &str) -> Result<Section> {
 fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     match p.get("groups") {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| bad(c, format!("invalid `groups`: {e}"))),
+        // (the old single Convert Negative group names both of the groups that replaced it)
+        Some(v) => serde_json::from_value::<Vec<SettingsGroup>>(v.clone())
+            .map(|g| Some(SettingsGroup::expanded(&g)))
+            .map_err(|e| bad(c, format!("invalid `groups`: {e}"))),
     }
+}
+
+/// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
+/// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
+/// the photos that could not be measured are returned with the reason.
+fn paste_ops(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
+    // (a profile made for another camera than a photo's stays off it: `source` is the profile of the photo the
+    // settings come from, when known, [`Session::carried_onto`])
+    let mut items: Vec<(PhotoId, DevelopSettings)> =
+        ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, s.carried_onto(*id, source, &d, partial)))).collect();
+    let failed = super::negative::measure_unmeasured(s, &mut items, partial);
+    let keep = crate::LensBlurKeep::of_partial(partial);
+    // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
+    let ops = items.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, keep)).collect();
+    (ops, failed)
+}
+
+/// For a Convert Negative group the preset holds (`conversion`: the film, tone and sliders, `measurement`: the
+/// scan's levels) that `current` has no keys for, because the photo had nothing to state there (its conversion is off,
+/// or it has no measurement): the preset's own values, so a later update from a photo that has them can still bring
+/// them back.
+fn keep_own_negative(current: &mut Value, own_settings: &Value, conversion: bool, measurement: bool) {
+    let is_measurement = |k: &str| lightcraft_develop::presets::MEASUREMENT_KEYS.contains(&k);
+    let own = own_settings.get("negative").and_then(Value::as_object).cloned().unwrap_or_default();
+    for (is_m, held) in [(false, conversion), (true, measurement)] {
+        let stated = current.get("negative").and_then(Value::as_object).is_some_and(|n| n.keys().any(|k| is_measurement(k) == is_m));
+        if !held || stated {
+            continue;
+        }
+        if let Some(o) = current.as_object_mut() {
+            let n = o.entry("negative").or_insert_with(|| Value::Object(Default::default()));
+            if let Some(n) = n.as_object_mut() {
+                n.extend(own.iter().filter(|(k, _)| is_measurement(k) == is_m).map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+    }
+}
+
+/// `{changed}` with the photos that could not be measured, when there are some.
+fn pasted(changed: usize, failed: &[(PhotoId, String)]) -> Value {
+    let mut out = json!({"changed": changed});
+    if !failed.is_empty() {
+        out["notMeasured"] = super::negative::not_measured_json(failed);
+    }
+    out
 }
 
 /// The leaves of `a` that differ from `b` (same shape), as a partial JSON object: `None` when they
@@ -231,7 +279,7 @@ fn numbers(v: Option<&Value>) -> Option<Vec<f64>> {
 
 /// A width × height lock stored as hundredths. Rejects non-finite, non-positive and
 /// extreme (beyond 20:1) shapes, which would give an empty or unusable crop.
-fn aspect_tuple(c: &str, x: f64, y: f64) -> Result<(u32, u32)> {
+pub(crate) fn aspect_tuple(c: &str, x: f64, y: f64) -> Result<(u32, u32)> {
     let ratio = x / y;
     if !(x.is_finite()
         && y.is_finite()
@@ -246,6 +294,10 @@ fn aspect_tuple(c: &str, x: f64, y: f64) -> Result<(u32, u32)> {
     let (a, b) = (to(x), to(y));
     if a < 1.0 || b < 1.0 || a > f64::from(u32::MAX) || b > f64::from(u32::MAX) {
         return Err(bad(c, "aspect numbers are out of range"));
+    }
+    // what is stored is the rounded pair: `[0.0149, 0.297]` is 1:19.9 as given, but 1:30 once it is `(1, 30)`
+    if !(1.0 / lightcraft_geom::MAX_RATIO..=lightcraft_geom::MAX_RATIO).contains(&(a / b)) {
+        return Err(bad(c, "aspect needs two positive numbers with a ratio between 1:20 and 20:1"));
     }
     Ok((a as u32, b as u32))
 }
@@ -292,7 +344,7 @@ fn has_outdated_process(s: &Session) -> std::result::Result<(), String> {
 /// The photos a call names (`ids`, or `id`), each of which must be in the library; `None` when it
 /// names none (the selection applies).
 fn named_photos(s: &Session, p: &Value, c: &str) -> Result<Option<Vec<PhotoId>>> {
-    if !super::names_photos(p) {
+    if !["ids", "id"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null())) {
         return Ok(None);
     }
     let given = match p.get("ids").filter(|v| !v.is_null()) {
@@ -472,8 +524,13 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("develop.merge", "Apply Settings JSON", [], None, "{settings: partial DevelopSettings JSON, label?}", has_active, |s, p| {
             let partial = p.get("settings").cloned().ok_or_else(|| bad("develop.merge", "missing settings"))?;
-            let label = str_param(p, "label").unwrap_or("Edit").to_string();
+            let label = edit_label(p, "develop.merge")?.to_string();
             let id = active(s, "develop.merge")?;
+            // the camera rule `develop.profile` keeps: a profile made for another camera than this photo's is refused,
+            // naming both cameras (it would render as no profile here)
+            if let Some(why) = partial.get("profile").and_then(|g| g.get("id")).and_then(Value::as_str).and_then(|pid| s.profile_misfit(pid, id)) {
+                return Err(bad("develop.merge", why));
+            }
             let info = s.source_info(id);
             let before = s.develop_of(id).unwrap_or_default();
             let mut d = merge_settings_for_photo(&before, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
@@ -992,8 +1049,13 @@ pub fn specs() -> Vec<CommandSpec> {
                     return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
                 }
                 // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
-                if s.lut_profiles.iter().any(|x| x.id == id) && lightcraft_pipeline::lut::get(&id).is_none() {
+                if s.lut_profiles.iter().any(|x| x.id == id && !x.usable(&s.media.imported_profiles)) {
                     return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
+                }
+                // a profile made for one camera (`crs:CameraModelRestriction`) is for that camera's photos only: on
+                // another, it would render as no profile
+                if let Some(why) = s.profile_misfit(&id, active(s, "develop.profile")?) {
+                    return Err(bad("develop.profile", why));
                 }
                 edit(s, "develop.profile", "Profile", |d| {
                     d.profile.id = id.clone();
@@ -1416,29 +1478,27 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the copy groups)} — from the photo that was active before this one",
+            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
                 let prev =
                     s.previous_active.filter(|id| s.catalog.photo(*id).is_some_and(|ph| !ph.deleted)).ok_or_else(|| bad(c, "no previous photo"))?;
                 let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
-                let partial = lightcraft_develop::extract_groups(&s.develop_of(prev).unwrap_or_default(), &groups);
+                let prev_settings = s.develop_of(prev).unwrap_or_default();
+                let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
+                let prev_profile = prev_settings.profile.id.clone();
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let keep = crate::LensBlurKeep::of_partial(&partial);
-                let ops = ids
-                    .iter()
-                    .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| {
-                        s.develop_op_with_lens_blur(id, lightcraft_develop::apply_partial(&d, &partial, 1.0), "Paste from Previous", keep)
-                    })
-                    .collect::<Vec<_>>();
+                let (ops, failed) = paste_ops(s, &ids, Some(&prev_profile), &partial, "Paste from Previous");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
                     s.commit("Paste from Previous", Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n, "from": prev.0}))
+                failed.remember(s);
+                let mut out = pasted(n, &failed.listed);
+                out["from"] = json!(prev.0);
+                Ok(out)
             }
         ),
         cmd!(
@@ -1446,7 +1506,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)}",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed)",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
@@ -1458,18 +1518,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
-                let keep = crate::LensBlurKeep::of_partial(&clip);
-                let ops = ids
-                    .iter()
-                    .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                    .filter_map(|(id, d)| s.develop_op_with_lens_blur(id, lightcraft_develop::apply_partial(&d, &clip, 1.0), "Paste Settings", keep))
-                    .collect::<Vec<_>>();
+                let (ops, failed) = paste_ops(s, &ids, None, &clip, "Paste Settings");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
                     s.commit("Paste Settings", Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n}))
+                failed.remember(s);
+                Ok(pasted(n, &failed.listed))
             }
         ),
         cmd!(
@@ -1477,7 +1533,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sync Settings",
             [],
             None,
-            "{groups?} — copy the active photo's settings to all selected photos",
+            "{groups?} — copy the active photo's settings to all selected photos → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste)",
             has_selection,
             |s, p| {
                 let c = "develop.sync";
@@ -1485,24 +1541,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?.unwrap_or_else(SettingsGroup::default_copy);
                 let d = s.develop_of(id).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&d, &groups);
-                let keep = crate::LensBlurKeep::of_partial(&partial);
-                let ops = s
-                    .selection
-                    .ids
-                    .clone()
-                    .into_iter()
-                    .filter(|x| *x != id)
-                    .filter_map(|x| s.develop_of(x).map(|d| (x, d)))
-                    .filter_map(|(x, dd)| {
-                        s.develop_op_with_lens_blur(x, lightcraft_develop::apply_partial(&dd, &partial, 1.0), "Sync Settings", keep)
-                    })
-                    .collect::<Vec<_>>();
+                let ids: Vec<PhotoId> = s.selection.ids.clone().into_iter().filter(|x| *x != id).collect();
+                let (ops, failed) = paste_ops(s, &ids, Some(&d.profile.id), &partial, "Sync Settings");
                 let n = ops.len();
                 // nothing to change: no empty undo step, which would clear the redo history
                 if n > 0 {
                     s.commit("Sync Settings", Op::Batch { ops })?;
                 }
-                Ok(json!({"changed": n}))
+                failed.remember(s);
+                Ok(pasted(n, &failed.listed))
             }
         ),
         cmd!(
@@ -1600,30 +1647,61 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         // ---- presets
-        cmd!("preset.apply", "Apply Preset", [], None, "{id: presetId, amount?: 0..200 (percent), ids?}", has_selection, |s, p| {
-            let pid = str_param(p, "id").ok_or_else(|| bad("preset.apply", "missing id"))?;
-            let preset = s.presets.iter().find(|x| x.id == pid).cloned().ok_or_else(|| bad("preset.apply", format!("unknown preset `{pid}`")))?;
-            let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
-            // `id` names the preset here: the photos are `ids`, else the selection
-            let ids = s.targets(&json!({"ids": p.get("ids")}))?;
-            let mut ops = Vec::new();
-            for id in ids {
-                let Some(before) = s.develop_of(id) else { continue };
-                // the same composition, white balance preparation and final scale as previews and import
-                // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance out
-                let Some(mut next) = s.preset_composed(id, &preset, amount) else { continue };
-                // (a preset that names only the balance choice measures the scan again)
-                // (a photo whose scan can't be measured keeps its own settings, as its preview shows, and doesn't stop the others)
-                if let Err(e) = super::negative::measure_for_preset_choice(s, id, &before, &mut next, &preset.settings, "preset.apply") {
-                    log::warn!("Measuring photo {} for preset {}: {e}", id.0, preset.id);
-                    continue;
+        cmd!(
+            "preset.apply",
+            "Apply Preset",
+            [],
+            None,
+            "{id: presetId, amount?: 0..200 (percent), ids?} → null, or {keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera}",
+            has_selection,
+            |s, p| {
+                let pid = str_param(p, "id").ok_or_else(|| bad("preset.apply", "missing id"))?;
+                let preset = s.presets.iter().find(|x| x.id == pid).cloned().ok_or_else(|| bad("preset.apply", format!("unknown preset `{pid}`")))?;
+                let amount = f64_or(p, "amount", 100.0).clamp(0.0, 200.0) / 100.0;
+                // `id` names the preset here: the photos are `ids`, else the selection
+                let ids = s.targets(&json!({"ids": p.get("ids")}))?;
+                let (mut ops, mut kept_noop) = (Vec::new(), false);
+                let (mut kept, mut masks_skipped) = (0usize, 0usize);
+                for id in ids {
+                    let Some(before) = s.develop_of(id) else { continue };
+                    // the same composition, white balance preparation and final scale as previews and import
+                    // (`Session::preset_composed`, issues #2159 and #2910); the commit works an Auto white balance out
+                    // (a profile made for another camera than this photo's stays off it, counted for the report)
+                    let Some((mut next, kept_own, fallbacks)) = s.preset_composed_reporting(id, &preset, amount) else { continue };
+                    kept += usize::from(fallbacks.merge_failed);
+                    masks_skipped += fallbacks.masks_skipped;
+                    // (a preset that names only the balance choice measures the scan again)
+                    // (a photo whose scan can't be measured keeps its own settings, as its preview shows, and doesn't stop the others)
+                    if let Err(e) = super::negative::measure_for_preset_choice(s, id, &before, &mut next, &preset.settings, "preset.apply") {
+                        log::warn!("Measuring photo {} for preset {}: {e}", id.0, preset.id);
+                        continue;
+                    }
+                    if kept_own {
+                        s.note_kept_own_profile(id);
+                    }
+                    // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
+                    let keep = crate::LensBlurKeep::of_partial(&preset.settings);
+                    match s.develop_op_carried(id, next, &format!("Preset: {}", preset.name), keep) {
+                        Some(op) => ops.push(op),
+                        None => kept_noop = true,
+                    }
                 }
-                let keep = crate::LensBlurKeep::of_partial(&preset.settings);
-                ops.extend(s.develop_op_with_lens_blur(id, next, &format!("Preset: {}", preset.name), keep));
+                // Reported here, once per apply, never by the previews (the panel composes every visible
+                // row on every frame): fixed categories and counts only, no preset values, names or paths.
+                if kept > 0 {
+                    log::debug!("preset.apply: settings did not merge; {kept} photo(s) kept their current settings");
+                }
+                if masks_skipped > 0 {
+                    log::debug!("preset.apply: {masks_skipped} preset mask(s) did not parse and were skipped");
+                }
+                // the camera rule left every photo as it was: no empty undo step, which would clear the redo history
+                // (otherwise committed as ever, an empty batch included)
+                if !(ops.is_empty() && kept_noop) {
+                    s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
+                }
+                ok()
             }
-            s.commit(&format!("Preset: {}", preset.name), Op::Batch { ops })?;
-            ok()
-        }),
+        ),
         cmd!("preset.create", "Create Preset", ["Photo"], None, "{name, group?, groups?: [settingsGroup]}", has_active, |s, p| {
             let c = "preset.create";
             let id = active(s, c)?;
@@ -1680,6 +1758,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 return Err(bad("preset.delete", "built-in presets can't be deleted"));
             }
             s.presets.remove(i);
+            s.presets.prune_favorite_groups();
             ok()
         }),
         cmd!("preset.favorite", "Favorite Preset", [], None, "{id, favorite?: bool}", always, |s, p| {
@@ -1696,8 +1775,13 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("preset.move", "Move Preset to Group", [], None, "{id, group}", always, |s, p| {
             let c = "preset.move";
-            let group = str_param(p, "group").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing group"))?.to_string();
+            // a group picked from the list, as written: its name can have spaces around it
+            let group = match str_param(p, "group") {
+                Some(g) if super::preset_groups::group_exists(s, g) => g.to_string(),
+                g => g.map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing group"))?.to_string(),
+            };
             user_preset(s, p, c)?.group = group;
+            s.presets.prune_favorite_groups();
             ok()
         }),
         cmd!(
@@ -1705,7 +1789,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Preset with Current Settings",
             [],
             None,
-            "{id, groups?: [settingsGroup] (default: the groups the preset already sets)} — from the active photo",
+            "{id, groups?: [settingsGroup] (default: the groups the preset already sets)} — from the active photo; a Convert Negative group the photo has nothing to state (conversion off, no measurement) keeps the preset's own values",
             has_active,
             |s, p| {
                 let c = "preset.update";
@@ -1716,17 +1800,33 @@ pub fn specs() -> Vec<CommandSpec> {
                 let groups = groups_param(p, c)?;
                 let pr = user_preset(s, p, c)?;
                 pr.settings = match groups {
-                    Some(g) => lightcraft_develop::preset_settings(&d, &g),
+                    Some(g) => {
+                        let mut current = lightcraft_develop::preset_settings(&d, &g);
+                        let g = lightcraft_develop::SettingsGroup::expanded(&g);
+                        let has = |x| g.contains(&x);
+                        keep_own_negative(
+                            &mut current,
+                            &pr.settings,
+                            has(lightcraft_develop::SettingsGroup::ConvertNegative),
+                            has(lightcraft_develop::SettingsGroup::NegativeMeasurement),
+                        );
+                        current
+                    }
                     // the same keys as before, with the current values
                     None => {
                         let mut current = d.to_json_for_merge();
-                        // as `preset_settings`: a conversion that is off is not the preset's to apply
-                        if !d.negative.enabled
-                            && let Some(o) = current.as_object_mut()
-                        {
-                            o.remove("negative");
-                        }
+                        // as `preset_settings`: a conversion that is off, or a measurement the photo has none of, is not the preset's to apply
+                        lightcraft_develop::presets::drop_unstated_negative(&mut current, &d);
                         let keys: Vec<String> = pr.settings.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+                        // (`negative` holds two groups: the preset keeps the one or both it had, not the whole object)
+                        let had: Vec<&String> =
+                            pr.settings.get("negative").and_then(Value::as_object).map(|n| n.keys().collect()).unwrap_or_default();
+                        let is_measurement = |k: &str| lightcraft_develop::presets::MEASUREMENT_KEYS.contains(&k);
+                        let (conversion, measurement) = (had.iter().any(|k| !is_measurement(k)), had.iter().any(|k| is_measurement(k)));
+                        if let Some(n) = current.get_mut("negative").and_then(Value::as_object_mut) {
+                            n.retain(|k, _| if is_measurement(k) { measurement } else { conversion });
+                        }
+                        keep_own_negative(&mut current, &pr.settings, conversion, measurement);
                         Value::Object(keys.into_iter().filter_map(|k| current.get(&k).cloned().map(|v| (k, v))).collect())
                     }
                 };
@@ -1772,7 +1872,8 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("history.clear", "Clear History", [], None, "{} — keeps the current settings as the only step", has_active, |s, _| {
             let id = active(s, "history.clear")?;
             let d = s.develop_of(id).unwrap_or_default();
-            let history = vec![lightcraft_catalog::HistoryStep { label: "Cleared History".into(), settings: d }];
+            // the settings it keeps are where History starts again, kept below the edits after it as the Import step is (#4203)
+            let history = vec![lightcraft_catalog::HistoryStep { label: "Cleared History".into(), settings: d, start: true }];
             s.commit("Clear History", Op::Batch { ops: vec![Op::SetHistory { id, history }, Op::SetHistoryCursor { id, cursor: None }] })?;
             ok()
         }),
@@ -1814,7 +1915,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         // ---- interactions (slider drags, brush strokes)
         cmd!("develop.beginInteraction", "Begin Interaction", [], None, "{label} -> {interaction}", has_active, |s, p| {
-            s.begin_interaction(str_param(p, "label").unwrap_or("Edit"))?;
+            s.begin_interaction(edit_label(p, "develop.beginInteraction")?)?;
             Ok(json!({"interaction": s.interaction_serial()}))
         }),
         cmd!("develop.endInteraction", "End Interaction", [], None, "{interaction?: number}", always, |s, _| {
@@ -1841,6 +1942,16 @@ fn go_to_history_step(s: &mut Session, c: &str, id: PhotoId, i: usize) -> Result
         Op::Batch { ops: vec![Op::SetDevelop { id, settings: st.settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] },
     )?;
     ok()
+}
+
+/// The History label call `c` gives its edit: `label`, else `Edit`. `Import` is refused: History keeps it for the step
+/// a photo's first edit adds below it (#4203), which it adds only once and keeps past the History limit.
+fn edit_label<'a>(p: &'a Value, c: &str) -> Result<&'a str> {
+    let label = str_param(p, "label").unwrap_or("Edit");
+    if label == lightcraft_catalog::IMPORT_STEP {
+        return Err(bad(c, format!("`label` \"{label}\" names a photo's starting point in History: use another label")));
+    }
+    Ok(label)
 }
 
 fn has_history_before(s: &Session) -> std::result::Result<(), String> {

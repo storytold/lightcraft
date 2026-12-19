@@ -36,6 +36,10 @@ pub const CRASH_REPORTING_UNAVAILABLE: &str = "Crash reporting unavailable";
 /// Heading of a notice that the library's saved map source can't be used, so the map shows OpenStreetMap.
 pub const MAP_SOURCE_UNAVAILABLE: &str = "Map source unavailable";
 
+/// Heading of a notice that a macOS setting outside LightCraft keeps a system menu row on, so the
+/// row can show twice in the menu bar.
+pub const SYSTEM_MENU_ROW_SHOWN: &str = "System menu row shown twice";
+
 /// A notice the user must not miss: its heading (an English translation key) and text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -603,8 +607,9 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
     }
     // The prompt is the top of the dialog stack (`STACK_PROMPT`), above a dialog or library window under it, however
     // the layers appeared.
-    craft::ui::runtime::overlay::stack_place(ctx, crate::dialogs::STACK_PROMPT, egui::Id::unique(id), || {
-        crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+    let dialog = egui::Id::unique(id);
+    crate::dialogs::host_ui(ctx, egui::Id::unique((id, "host")), |ui| {
+        craft::ui::runtime::overlay::stack_place(ui, crate::dialogs::STACK_PROMPT, dialog, dialog, |ui| {
             let output = Dialog::new(crate::i18n::tr(title).to_owned())
                 .id(egui::Id::unique(id))
                 .opened(Bind::given(true))
