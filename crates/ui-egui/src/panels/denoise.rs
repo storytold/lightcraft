@@ -841,7 +841,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                                 let label = if dl_state == Some("failed") { "Try again" } else { "Download" };
                                 let tip = tr_format!(
                                     "Shows the model's terms, then downloads {} from {host}, installs it and sets it as the default. Nothing else is sent.",
-                                    mb(m["sizeBytes"].as_u64()),
+                                    mb(m["downloadSizeBytes"].as_u64()),
                                     host = host
                                 );
                                 let r = model_button(ui, &format!("denoise:download:{id}"), label).on_hover_text(tip);
@@ -864,7 +864,7 @@ fn open_download_dialog(app: &mut LightcraftApp, m: &Value) {
         "kind": "known",
         "domain": "denoise",
         "fileName": m["id"],
-        "sizeBytes": m["sizeBytes"],
+        "sizeBytes": m["downloadSizeBytes"],
         "model": m,
         "alreadyInstalled": false,
         "download": m["id"],
