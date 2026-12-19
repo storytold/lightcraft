@@ -87,6 +87,17 @@ pub struct Prepared {
     pub(super) items: Vec<PreparedItem>,
 }
 
+impl Prepared {
+    /// Add the files of a later batch to this one, to commit them together.
+    pub fn absorb(&mut self, other: Prepared) {
+        self.items.extend(other.items);
+        self.scanned += other.scanned;
+        self.cut_short |= other.cut_short;
+        self.skipped.unreadable += other.skipped.unreadable;
+        self.skipped.unsupported += other.skipped.unsupported;
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum PreparedItem {
     /// A Local (browsed) record imported for real; with what its file is now when the file was replaced since it was
@@ -137,6 +148,19 @@ impl ReadyFile {
         }
         crate::import_move::remove_written(&self.written);
     }
+}
+
+/// Take the ready file at `items[i]` out of a batch that a Cancel cut short: what the import wrote for it is removed, and so
+/// is the note right before it that a Move adds the file where it is. The other items keep their places.
+pub(super) fn cancel_file(items: &mut [PreparedItem], i: usize) -> Option<Box<ReadyFile>> {
+    let PreparedItem::Ready(r) = std::mem::replace(items.get_mut(i)?, PreparedItem::Cancelled) else { return None };
+    r.undo_disk();
+    if let Some(note) = i.checked_sub(1).and_then(|j| items.get_mut(j))
+        && matches!(note, PreparedItem::Kept(k) if k.path == r.path)
+    {
+        *note = PreparedItem::Cancelled;
+    }
+    Some(r)
 }
 
 impl Prepared {

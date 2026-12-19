@@ -6826,3 +6826,94 @@ fn a_bare_auto_sidecar_is_read_on_the_profile_of_a_preset_without_white_balance(
         let _ = std::fs::remove_dir_all(src);
     }
 }
+
+/// `develop.wb` returns the temperature and tint it stored: values out of range are clamped before both.
+#[test]
+fn develop_wb_returns_the_clamped_values_it_stored() {
+    let (mut s, dir, [one, _], _) = two_photos_for_auto_wb("auto-wb-clamped");
+    s.execute("library.select", &json!({"ids": [one.0], "active": one.0})).unwrap();
+    let r = s.execute("develop.wb", &json!({"mode": "custom", "temp": 60000.0, "tint": -400.0})).unwrap();
+    let wb = s.develop_of(one).unwrap().wb;
+    assert_eq!((r["temp"].as_f64(), r["tint"].as_f64()), (Some(wb.temp), Some(wb.tint)), "{r}");
+    assert_eq!((wb.temp, wb.tint), (50000.0, -150.0));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An import preset that names a tint only, on top of a default preset on Auto, gives the photo its own Auto with that
+/// tint over it, not the temperature of the photo the default preset was saved from.
+#[test]
+fn an_import_preset_naming_a_tint_goes_over_the_photos_own_auto() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("auto-wb-tint-over-auto");
+    write_png(&src.join("one.png"), 40);
+    let tint_only = lightcraft_develop::Preset {
+        id: "user.1.tint".into(),
+        name: "Tint".into(),
+        settings: json!({"wb": {"tint": 10.0}}),
+        ..auto_foreign_preset()
+    };
+    let mut s = Session::new().with_fs();
+    s.presets.extend([auto_foreign_preset(), tint_only.clone()]);
+    s.import_defaults.other_preset = Some("user.0.auto-foreign".into());
+    let p = import_with_opts(&mut s, &src, "one.png", ImportOptions { preset: Some(tint_only), ..Default::default() });
+    let (stored, look, id) = (p.develop.wb, p.import_look.as_ref().expect("the default preset's look").wb, p.id);
+    let own = own_auto_of(&mut s, id);
+    assert_ne!(own.temp, 3000.0, "the photo's own Auto must differ from the default preset's temperature");
+    assert_eq!((stored.mode, stored.temp, stored.tint), (lightcraft_develop::WbMode::Auto, own.temp, 10.0));
+    assert_eq!((look.temp, look.tint), (own.temp, own.tint), "the look has the photo's own Auto");
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// An import preset that names one white balance number (a temperature with Custom, or a tint alone) on top of a default
+/// preset on Auto takes the other number from the photo's own Auto: the same raw imports alike whichever photo the
+/// default preset was saved from.
+#[test]
+fn an_import_preset_naming_one_number_does_not_keep_the_other_from_the_default_presets_photo() {
+    use crate::import::ImportOptions;
+    let src = temp_dir("auto-wb-one-number-over-default");
+    std::fs::write(src.join("one.dng"), crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    for named in [json!({"mode": "custom", "temp": 5000.0, "scale": "kelvin"}), json!({"tint": 10.0})] {
+        let imported = |temp: f64, tint: f64| {
+            let default = lightcraft_develop::Preset {
+                settings: json!({"wb": {"mode": "auto", "temp": temp, "tint": tint, "scale": "kelvin"}}),
+                ..auto_foreign_preset()
+            };
+            let preset =
+                lightcraft_develop::Preset { id: "user.1.one".into(), name: "One".into(), settings: json!({"wb": named}), ..auto_foreign_preset() };
+            let mut s = Session::new().with_fs();
+            s.import_defaults.raw_preset = Some(default.id.clone());
+            s.presets.push(default);
+            let p = import_with_opts(&mut s, &src, "one.dng", ImportOptions { preset: Some(preset), ..Default::default() });
+            assert!(p.develops_raw() && p.import_look.is_some(), "a raw with the default preset's look");
+            p.develop.wb
+        };
+        assert_eq!(imported(3000.0, 40.0), imported(9000.0, -60.0), "{named}");
+    }
+    let _ = std::fs::remove_dir_all(src);
+}
+
+/// A Move of a file that is already in its place notes that it is added where it is. A Cancel before the file's Auto white
+/// balance or its scan is read drops the note with the file.
+#[test]
+fn a_cancel_before_a_moved_files_reads_drops_the_note_that_it_is_added() {
+    use crate::import::{ImportJob, ImportMode, ImportOptions, commit_prepared};
+    for (tag, preset) in [("auto", auto_foreign_preset()), ("scan", converting_preset("user.2.convert", json!({})))] {
+        let base = temp_dir(&format!("import-cancel-kept-{tag}"));
+        let dest = base.join("out");
+        std::fs::create_dir_all(&dest).unwrap();
+        write_scan_png(&dest.join("one.png"), 40, 200, 140);
+        let mut s = Session::new().with_fs();
+        let destination = Some(dest.to_string_lossy().to_string());
+        let mut job =
+            ImportJob::new(&mut s, ImportOptions { mode: ImportMode::Move, destination, preset: Some(preset), ..Default::default() }).unwrap();
+        let mut prepared = job.prepare(&[dest.join("one.png").to_string_lossy().into_owned()], &std::sync::atomic::AtomicBool::new(false));
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let cut = if tag == "scan" { prepared.read_scans(&job, &cancelled) } else { prepared.read_autos(&job, &cancelled) };
+        assert!(cut, "{tag}: the read was not made");
+        let report = commit_prepared(&mut s, &job.opts, job.now(), prepared).unwrap();
+        assert!(report.imported.is_empty() && report.failed.is_empty(), "{tag}: {:?}", report.failed);
+        assert!(report.kept.is_empty(), "{tag}: no file is reported as added where it is: {:?}", report.kept);
+        assert!(dest.join("one.png").is_file(), "{tag}: the file itself was never touched");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}

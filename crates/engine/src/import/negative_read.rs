@@ -289,8 +289,7 @@ impl ScanReader {
                     None => {
                         cut = true;
                         let what = if a.scan.is_some() { "measured" } else { "read" };
-                        if let PreparedItem::Ready(r) = std::mem::replace(slot, PreparedItem::Cancelled) {
-                            r.undo_disk();
+                        if let Some(r) = super::job::cancel_file(items, a.i) {
                             log::info!("import: {} was not {what}: cancelled", r.stored);
                         }
                     }

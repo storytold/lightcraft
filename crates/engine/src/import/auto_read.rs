@@ -316,9 +316,7 @@ impl AutoReader {
                 }
                 None => {
                     cut = true;
-                    if let PreparedItem::Ready(r) = std::mem::replace(slot, PreparedItem::Cancelled) {
-                        r.undo_disk();
-                    }
+                    super::job::cancel_file(items, i);
                 }
             }
         }
