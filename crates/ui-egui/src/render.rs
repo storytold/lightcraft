@@ -97,8 +97,11 @@ pub struct ScopeFrame {
 /// keeps the last one. [`Renderer::scope_measurements`] keeps the last one of each scope.
 pub struct ScopeMeasurement {
     pub photo: PhotoId,
-    /// The key of the frame it was measured on.
+    /// The frame and the measured area together key the density texture.
     pub key: u64,
+    pub area: Option<lightcraft_engine::scope::ScopeArea>,
+    /// The measured frame's pixel boundaries, for positioning the hover marker.
+    pub(crate) sampled_area: Option<lightcraft_engine::scope::ScopeArea>,
     /// The scope it was measured for.
     pub scope: crate::state::Scope,
     /// The colour space of the frame it was measured in: it is only ever drawn against that space's graticule.
@@ -113,9 +116,14 @@ impl ScopeMeasurement {
         key: u64,
         scope: crate::state::Scope,
         space: lightcraft_engine::pipeline::OutputSpace,
+        area: Option<lightcraft_engine::scope::ScopeArea>,
         image: &lightcraft_raster::Rgba8,
     ) -> Self {
         use lightcraft_raster::scope::{Vectorscope, Waveform};
+        // Crop once on the measurement worker. Pixel Values still reads the whole frame.
+        let cropped = area.map(|a| a.crop_with_bounds(image));
+        let sampled_area = cropped.as_ref().map(|(_, bounds)| *bounds);
+        let image = cropped.as_ref().map_or(image, |(part, _)| part);
         let measured_in = space.scope_space();
         let (mut vectorscopes, mut waveform) = (Vec::new(), None);
         match scope {
@@ -136,7 +144,7 @@ impl ScopeMeasurement {
             }
             crate::state::Scope::Waveform => waveform = Some(Arc::new(Waveform::of(image, &measured_in))),
         }
-        Self { photo, key, scope, space, vectorscopes, waveform }
+        Self { photo, key, area, sampled_area, scope, space, vectorscopes, waveform }
     }
 
     /// The vectorscope at `zoom`; unmagnified for a zoom it was not measured at.
@@ -438,6 +446,9 @@ pub struct Renderer {
     /// (photo, size bucket, job key, whether the request went through an embedded stand-in, and the
     /// priority of the caller that queued it — a stand-in's background render runs below that)
     thumb_inputs: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, usize, u64, bool, u32)>,
+    /// The session's imported profiles as the thumbnail records above were last checked against
+    /// ([`Self::follow_profiles`]): a profile's content changed since makes its photos' records stale.
+    profiles_seen: Option<lightcraft_pipeline::imported::ImportedProfiles>,
     /// Photos whose grid thumbnail is the camera's embedded preview itself (no render behind it).
     embedded_thumbs: HashMap<PhotoId, (std::sync::Weak<lightcraft_catalog::Photo>, usize, u64)>,
     pool: JobPool<Slot, Finished>,
@@ -472,6 +483,7 @@ pub struct Renderer {
     /// The scope in front, so its frames are worth measuring (the pixel readout alone reads
     /// only the frame's pixels, and a scope behind a tab costs nothing); set every frame.
     pub measure_scope: Option<crate::state::Scope>,
+    pub scope_region: crate::state::ScopeRegion,
     /// Last diagnostic job, so idle frames do not clone and hash the full edit again.
     curve_input_request: Option<(u64, lightcraft_engine::pipeline::curve_input::CurveInput, RenderJob)>,
     pub last_main_ms: f64,
@@ -649,6 +661,7 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             woken: None,
             thumb_inputs: HashMap::new(),
+            profiles_seen: None,
             embedded_thumbs: HashMap::new(),
             offload: None,
             queue: Vec::new(),
@@ -664,6 +677,7 @@ impl Renderer {
             scope_measuring: None,
             scope_measure_failed: None,
             measure_scope: None,
+            scope_region: crate::state::ScopeRegion::default(),
             curve_input_request: None,
             last_main_ms: 0.0,
             completed: 0,
@@ -1564,6 +1578,30 @@ impl Renderer {
         self.catalog_rev = rev;
     }
 
+    /// Follow the session's imported profiles (`profiles`): a thumbnail record ([`Self::thumb_current`]) knows its
+    /// photo by its `Arc`, which a profile imported again with other content doesn't change, so the records of photos
+    /// whose profile now renders otherwise are dropped and their thumbnails asked for again (under the new content's
+    /// keys). A profile imported again unchanged keeps its fingerprint: its photos' records, and their thumbnails,
+    /// stay.
+    fn follow_profiles(&mut self, profiles: &lightcraft_pipeline::imported::ImportedProfiles) {
+        let Some(seen) = self.profiles_seen.as_ref() else {
+            self.profiles_seen = Some(profiles.clone());
+            return;
+        };
+        if seen == profiles {
+            // (the same content: keep the newer snapshot, so the next look compares pointers)
+            self.profiles_seen = Some(profiles.clone());
+            return;
+        }
+        let changed = |photo: &lightcraft_catalog::Photo| {
+            let (id, camera) = (photo.develop.profile.id.as_str(), lightcraft_engine::presets::photo_camera(&photo.meta));
+            seen.fingerprint_for(id, camera) != profiles.fingerprint_for(id, camera)
+        };
+        self.thumb_inputs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
+        self.embedded_thumbs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
+        self.profiles_seen = Some(profiles.clone());
+    }
+
     /// Drop the failures of photos whose files were known missing and are now found back.
     fn follow_files(&mut self, catalog: &lightcraft_catalog::Catalog, files: &lightcraft_engine::availability::Availability) {
         let generation = files.gone_generation();
@@ -1688,6 +1726,7 @@ impl Renderer {
         }
         self.preview_generation = Some((Arc::downgrade(cache), generation));
         self.follow_catalog(&session.catalog, &session.media.availability);
+        self.follow_profiles(&session.media.imported_profiles);
         self.frame += 1;
         self.trim_stages();
         // before the results are collected: one that comes later wakes the window
@@ -1802,9 +1841,19 @@ impl Renderer {
         self.scope_measuring.is_some()
     }
 
+    fn scope_key(&self, frame: &ScopeFrame) -> u64 {
+        use std::hash::{Hash, Hasher};
+        // (a plain hash: an egui id would keep a debug-name entry for every area a drag passes through)
+        self.scope_region.for_photo(Some(frame.photo)).area.map_or(frame.key, |area| {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            ("scope-area", frame.key, area.bounds().map(f32::to_bits)).hash(&mut h);
+            h.finish()
+        })
+    }
+
     /// Whether measuring the newest scope frame for the scope in front failed.
     pub fn scope_measure_failed(&self) -> bool {
-        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((f.key, scope)))
+        self.scope_frame.as_ref().zip(self.measure_scope).is_some_and(|(f, scope)| self.scope_measure_failed == Some((self.scope_key(f), scope)))
     }
 
     /// Take a finished scope measurement, and start measuring the newest scope frame when
@@ -1835,12 +1884,15 @@ impl Renderer {
         let Some(scope) = self.measure_scope else { return arrived };
         let Some(frame) = self.scope_frame.as_ref() else { return arrived };
         // (the measurement of this frame for the scope in front: an older frame's plot is shown meanwhile)
-        let measured = self.scope_measurement(scope).is_some_and(|m| m.photo == frame.photo && m.key == frame.key);
-        if measured || self.scope_measure_failed == Some((frame.key, scope)) {
+        let key = self.scope_key(frame);
+        let measured = self.scope_measurement(scope).is_some_and(|m| m.photo == frame.photo && m.key == key);
+        if measured || self.scope_measure_failed == Some((key, scope)) {
             return arrived;
         }
-        let (photo, key, space, image) = (frame.photo, frame.key, frame.space, frame.image.clone());
-        let measure = move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, space, &image));
+        let (photo, space, image) = (frame.photo, frame.space, frame.image.clone());
+        let area = self.scope_region.for_photo(Some(photo)).area;
+        let measure =
+            move || lightcraft_engine::guard::catch("Measuring the scopes", || ScopeMeasurement::of(photo, key, scope, space, area, &image));
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::channel();

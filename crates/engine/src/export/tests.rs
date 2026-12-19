@@ -197,6 +197,24 @@ fn hdr_jpeg_size_limit_respected() {
 }
 
 #[test]
+fn clipboard_watermark_survives_removal_of_the_graphic_during_rendering() {
+    let path = std::env::temp_dir().join(format!("lc-copy-mark-{}.png", std::process::id()));
+    let bytes = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&test_image()), &EncodeMeta::default()).unwrap();
+    std::io::Write::write_all(&mut std::fs::File::create_new(&path).unwrap(), &bytes).unwrap();
+    let wm = Watermark { image: path.to_string_lossy().into(), opacity: 1.0, rotation: 90, ..Default::default() };
+    let logo = watermark_logo(&wm.image).unwrap();
+    let photo = test_image();
+    let mut expected = photo.clone();
+    draw_watermark(&mut expected, &wm);
+    std::fs::remove_file(path).unwrap();
+    assert!(photo.data != expected.data);
+    let options = ExportOptions { watermark: Some(wm), ..Default::default() };
+    let mut copy = photo;
+    encoding::finish_8bit_in_place(&mut copy, &options, Some(&logo));
+    assert!(copy.data == expected.data, "the validated logo must still be on the clipboard image");
+}
+
+#[test]
 fn graphic_watermark_honours_exif_orientation() {
     let dir = std::env::temp_dir().join(format!("lc-wm-orientation-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

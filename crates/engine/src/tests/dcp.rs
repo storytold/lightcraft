@@ -532,7 +532,7 @@ fn a_profile_that_cannot_be_copied_fails_on_its_own() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A file that is neither a `.cube`, a `.dcp` nor a `.zip` is reported as failed instead of being passed over.
+/// A file that is neither a `.cube`, a `.dcp`, an `.xmp` nor a `.zip` is reported as failed instead of being passed over.
 #[test]
 fn importing_an_unsupported_profile_file_reports_it() {
     let dir = temp_dir("unsupported");
@@ -541,7 +541,7 @@ fn importing_an_unsupported_profile_file_reports_it() {
     let mut s = Session::new();
     let r = s.execute("profile.import", &json!({"paths": [notes.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"].as_array().map(Vec::len), Some(0), "{r}");
-    assert_eq!(r["failed"], json!([["notes", "not a .cube, .dcp or .zip file"]]), "{r}");
+    assert_eq!(r["failed"], json!([["notes", "not a .cube, .dcp, .xmp or .zip file"]]), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -620,7 +620,13 @@ fn a_lut_group_named_camera_profiles_joins_the_camera_profiles_group() {
     let dir = temp_dir("group");
     let (mut s, _id, dcp_id) = library_with_profile(&dir);
     for (id, group) in [("lut:a", crate::cmd::dcp_profiles::DCP_GROUP), ("lut:z", "Zebra")] {
-        s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile { id: id.into(), name: id.into(), group: group.into(), file: String::new() });
+        s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile {
+            id: id.into(),
+            name: id.into(),
+            group: group.into(),
+            file: String::new(),
+            look: None,
+        });
     }
     let menu = s.profile_menu();
     let groups: Vec<&str> = menu["groups"].as_array().unwrap().iter().filter_map(|g| g["name"].as_str()).collect();
@@ -652,6 +658,56 @@ fn an_oversized_camera_profile_is_refused_while_it_is_read() {
     let r = s.execute("profile.import", &json!({"paths": [big.to_string_lossy()]})).unwrap();
     assert_eq!(r["imported"], json!([]), "{r}");
     assert_eq!(r["failed"][0][1], json!("the camera profile is larger than 64 MiB"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `.dcp` whose camera model gives no slug (non-ASCII) and whose file is named for a Windows device (`NUL.dcp`):
+/// its id is `dcp:nul`, and its copy in Profiles/ is not named `nul.dcp` (on Windows that writes to the null device,
+/// and the profile is missing the next time the library opens). Every kind of profile names its copy through the one
+/// function that steers clear of those names.
+#[test]
+fn a_copy_never_takes_a_windows_device_name() {
+    let dir = temp_dir("devicename");
+    let (lib, files) = (dir.join("lib"), dir.join("files"));
+    std::fs::create_dir_all(&files).unwrap();
+    let mut p = swapping_profile("");
+    p.camera_model = "日本".into();
+    let f = files.join("NUL.dcp");
+    std::fs::write(&f, write_dcp(&p).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+    assert_eq!(r["failed"], json!([]), "{r}");
+    let copy = std::path::Path::new(&s.dcp_profiles[0].file).to_path_buf();
+    assert!(copy.is_file() && copy.starts_with(&lib), "{}", copy.display());
+    let stem = copy.file_stem().unwrap().to_string_lossy().to_ascii_lowercase();
+    let base = stem.split('.').next().unwrap().to_string();
+    let reserved = ["con", "prn", "aux", "nul"].contains(&base.as_str())
+        || (base.len() == 4 && (base.starts_with("com") || base.starts_with("lpt")) && base.ends_with(|c: char| c.is_ascii_digit()));
+    assert!(!reserved, "{}", copy.display());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A library whose Profiles folder can't be made (a file stands where it goes): each `.cube`, XMP and `.dcp` file is
+/// a `failed` row of its own, as a copy that can't be written is, and the command still succeeds. Before, the `.cube`
+/// and `.dcp` halves failed the whole command.
+#[test]
+fn a_profiles_folder_that_cant_be_made_fails_each_file() {
+    let dir = temp_dir("nofolder");
+    let (lib, files) = (dir.join("lib"), dir.join("files"));
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("cam.dcp"), write_dcp(&swapping_profile("Cam")).unwrap()).unwrap();
+    std::fs::write(files.join("warm.cube"), "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+    let look = crate::tests::look_profiles::look_xmp("No Folder", Some("No Folder Pack"), "AB12", r#"crs:Contrast2012="+30""#, false);
+    std::fs::write(files.join("look.xmp"), look).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let profiles = lib.join("Profiles");
+    let _ = std::fs::remove_dir_all(&profiles);
+    std::fs::write(&profiles, b"in the way").unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [files.to_string_lossy()]})).unwrap();
+    assert_eq!(r["failed"].as_array().unwrap().len(), 3, "one row per file: {r}");
+    assert_eq!(r["imported"], json!([]), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -218,6 +218,11 @@ pub struct AppSettings {
     /// Photoshop moves the box over a still image (the tool's earlier behaviour). An unknown
     /// saved value keeps the Photoshop-style canvas.
     pub crop_interaction_style: String,
+    /// Convert Negative ▸ Film format: the format Crop to Frame is told ("auto", "35mm", "half", "pano",
+    /// "6x4.5", "6x6", "6x7", "6x8" or "6x9").
+    pub film_format: String,
+    /// Convert Negative ▸ Method: the detector Crop to Frame uses ("auto", "holder" or "picture").
+    pub frame_method: String,
     /// File ▸ Import Lightroom Catalog…: ask whether the catalog merges into the open library or
     /// gets a new one, or always merge (issue #2672; the window's "Don't ask again" picks that).
     #[serde(deserialize_with = "lenient")]
@@ -290,6 +295,8 @@ impl Default for AppSettings {
             zoom_to_focus: true,
             loupe_info: LoupeInfo::default(),
             crop_interaction_style: "photoshop".to_string(),
+            film_format: "auto".to_string(),
+            frame_method: "auto".to_string(),
             lightroom_import: LightroomImport::Ask,
             reduce_motion: None,
             lens_database: Default::default(),
