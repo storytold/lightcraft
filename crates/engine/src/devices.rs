@@ -219,6 +219,202 @@ pub fn dcim_in(root: &std::path::Path) -> Option<std::path::PathBuf> {
     std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("DCIM")) && p.is_dir())
 }
 
+/// Collapse `.` and `..` components without touching the filesystem so lexical comparisons don't
+/// mistake `/media/SD/../local/a.jpg` for a file inside `/media/SD`.
+fn normalize_lexical(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(c.as_os_str()),
+            },
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether `path` is equal to or inside `root` by path components (case-insensitive on Windows).
+fn path_within(path: &std::path::Path, root: &std::path::Path) -> bool {
+    if root.as_os_str().is_empty() || path.as_os_str().is_empty() {
+        return false;
+    }
+    if cfg!(windows) {
+        let mut p = path.components();
+        for rc in root.components() {
+            let Some(pc) = p.next() else { return false };
+            if !pc.as_os_str().to_string_lossy().eq_ignore_ascii_case(&rc.as_os_str().to_string_lossy()) {
+                return false;
+            }
+        }
+        true
+    } else {
+        path.starts_with(root)
+    }
+}
+
+/// Canonicalize `path`, caching canonical parent folders for regular files so large batches from
+/// one folder don't repeat parent lookups. Directories (including directory symlinks with a
+/// trailing separator, which Unix `symlink_metadata` follows and reports as directories) are
+/// always canonicalized directly.
+fn canonicalize_cached(
+    path: &std::path::Path,
+    parent_cache: &mut std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>>,
+) -> Option<std::path::PathBuf> {
+    match (path.parent(), path.file_name(), std::fs::symlink_metadata(path)) {
+        (Some(parent), Some(name), Ok(meta)) if !parent.as_os_str().is_empty() && meta.file_type().is_file() => {
+            let entry = parent_cache.entry(parent.to_path_buf()).or_insert_with(|| std::fs::canonicalize(parent).ok());
+            entry.as_ref().map(|p| p.join(name))
+        }
+        _ => std::fs::canonicalize(path).ok(),
+    }
+}
+
+/// Direct child of `parent` along `path` (the volume root `path` belongs to under `parent`), if
+/// `path` lies inside `parent`.
+fn child_under(path: &std::path::Path, parent: &std::path::Path) -> Option<std::path::PathBuf> {
+    if parent.as_os_str().is_empty() || !path_within(path, parent) {
+        return None;
+    }
+    let mut rest = path.components().skip(parent.components().count());
+    let std::path::Component::Normal(child) = rest.next()? else { return None };
+    Some(parent.join(child))
+}
+
+/// Windows drive root (`D:\`–`Z:\`) that `path` belongs to, if any.
+fn windows_card_drive(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let std::path::Component::Prefix(prefix) = path.components().next()? else { return None };
+    let letter = match prefix.kind() {
+        std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => d.to_ascii_uppercase(),
+        _ => return None,
+    };
+    (b'D'..=b'Z').contains(&letter).then(|| std::path::PathBuf::from(format!("{}:\\", letter as char)))
+}
+
+/// Whether `path` lies on (or is the mount point of) any camera or memory card in `devices`.
+///
+/// Resolves canonical paths when both `path` and a device root exist on disk (so symlinks and
+/// aliases like `/var` → `/private/var` match the real volume), falling back to lexical path
+/// normalization otherwise.
+pub fn path_on_device(path: &std::path::Path, devices: &[Device]) -> bool {
+    any_on_device([path], devices)
+}
+
+/// Whether any path in `paths` lies on (or is the mount point of) a camera or memory card in
+/// `devices`.
+pub fn any_on_device<I, P>(paths: I, devices: &[Device]) -> bool
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    let lex_roots: Vec<std::path::PathBuf> =
+        devices.iter().filter(|d| !d.root.is_empty()).map(|d| normalize_lexical(std::path::Path::new(&d.root))).collect();
+    if lex_roots.is_empty() {
+        return false;
+    }
+    let canon_roots: Vec<std::path::PathBuf> =
+        devices.iter().filter(|d| !d.root.is_empty()).filter_map(|d| std::fs::canonicalize(&d.root).ok()).collect();
+    let mut parent_cache: std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>> = std::collections::HashMap::new();
+    for item in paths {
+        let path = item.as_ref();
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        if !canon_roots.is_empty()
+            && let Some(canon) = canonicalize_cached(path, &mut parent_cache)
+        {
+            if canon_roots.iter().any(|r| path_within(&canon, r)) {
+                return true;
+            }
+            continue;
+        }
+        let lex = normalize_lexical(path);
+        if lex_roots.iter().any(|r| path_within(&lex, r)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any path in `paths` lies on a mounted camera or memory card (a volume with a `DCIM`
+/// folder) under `parents`, or on Windows drives `D:`–`Z:` when `check_windows_drives` is set.
+///
+/// Unlike [`devices_now`], this only probes the specific volume(s) referenced by `paths`, never
+/// enumerating unrelated mounts (which may be stalled) and never updating the shared device cache.
+pub fn any_path_on_mounted_device_in<I, P>(paths: I, parents: &[std::path::PathBuf], check_windows_drives: bool) -> bool
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    let mut paths = paths.into_iter().peekable();
+    if paths.peek().is_none() {
+        return false;
+    }
+    let mut norm_parents: Vec<std::path::PathBuf> = Vec::new();
+    for p in parents {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        let lex = normalize_lexical(p);
+        if !norm_parents.contains(&lex) {
+            norm_parents.push(lex);
+        }
+        if let Ok(canon) = std::fs::canonicalize(p)
+            && !norm_parents.contains(&canon)
+        {
+            norm_parents.push(canon);
+        }
+    }
+    let mut parent_cache: std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>> = std::collections::HashMap::new();
+    let mut checked_roots: std::collections::HashMap<std::path::PathBuf, bool> = std::collections::HashMap::new();
+    let mut is_card_root = |root: std::path::PathBuf, skip_symlink: bool| -> bool {
+        *checked_roots.entry(root.clone()).or_insert_with(|| {
+            if skip_symlink && root.is_symlink() {
+                return false;
+            }
+            dcim_in(&root).is_some()
+        })
+    };
+    for item in paths {
+        let path = item.as_ref();
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved = canonicalize_cached(path, &mut parent_cache).unwrap_or_else(|| normalize_lexical(path));
+        for parent in &norm_parents {
+            if let Some(root) = child_under(&resolved, parent)
+                && is_card_root(root, true)
+            {
+                return true;
+            }
+        }
+        if check_windows_drives
+            && let Some(drive) = windows_card_drive(&resolved)
+            && is_card_root(drive, false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether any path in `paths` lies on a mounted camera or memory card on this host, probing only
+/// the volume(s) referenced by `paths`.
+pub fn any_path_on_mounted_device<I, P>(paths: I) -> bool
+where
+    I: IntoIterator<Item = P>,
+    P: AsRef<std::path::Path>,
+{
+    let check_windows = cfg!(windows) && std::env::var_os("LIGHTCRAFT_DEVICE_ROOTS").is_none();
+    any_path_on_mounted_device_in(paths, &mount_parents(), check_windows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,5 +518,118 @@ mod tests {
         gate.store(true, Ordering::SeqCst);
         assert!(until(|| watch.get_scanned().is_some()));
         assert_eq!(watch.get_scanned(), Some(vec![card("NIKON Z 8")]));
+    }
+
+    #[test]
+    fn paths_on_mounted_devices_are_recognized_without_false_matches() {
+        let base = std::env::temp_dir().join(format!("lc-device-match-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let card_root = base.join("EOS_DIGITAL");
+        let dcim_file = card_root.join("DCIM/100CANON/IMG_0001.jpg");
+        let extra_file = card_root.join("PRIVATE/CLIP.jpg");
+        let sibling_file = base.join("EOS_DIGITAL_BACKUP/IMG_0001.jpg");
+        let local_file = base.join("local/IMG_0002.jpg");
+        for f in [&dcim_file, &extra_file, &sibling_file, &local_file] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        let mounted = vec![Device {
+            name: "EOS_DIGITAL".into(),
+            path: card_root.join("DCIM").to_string_lossy().to_string(),
+            root: card_root.to_string_lossy().to_string(),
+        }];
+
+        assert!(path_on_device(&card_root, &mounted), "the card mount point itself");
+        assert!(path_on_device(&dcim_file, &mounted), "a file inside DCIM");
+        assert!(path_on_device(&extra_file, &mounted), "a file elsewhere on the same card");
+        assert!(!path_on_device(&sibling_file, &mounted), "a sibling folder sharing the name prefix");
+        assert!(!path_on_device(&local_file, &mounted), "a local file");
+        assert!(!path_on_device(&dcim_file, &[]), "no mounted devices");
+
+        // Parent-dir traversal escaping the card must not match, while staying inside does.
+        assert!(!path_on_device(&card_root.join("../local/IMG_0002.jpg"), &mounted));
+        assert!(path_on_device(&card_root.join("DCIM/../PRIVATE/CLIP.jpg"), &mounted));
+
+        // Mixed paths: if any file is on a card, the batch counts as on a device.
+        assert!(any_on_device([&local_file, &dcim_file], &mounted));
+        assert!(!any_on_device([&local_file, &sibling_file], &mounted));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_to_card = base.join("shortcut_to_card");
+            let link_to_local = card_root.join("link_outside");
+            symlink(&dcim_file, &link_to_card).unwrap();
+            symlink(&local_file, &link_to_local).unwrap();
+            assert!(path_on_device(&link_to_card, &mounted), "symlink pointing onto a card");
+            assert!(!path_on_device(&link_to_local, &mounted), "symlink on a card pointing off it");
+
+            // Directory symlinks with and without a trailing separator must both resolve to their
+            // real target rather than using the symlink's lexical parent.
+            let link_dir_to_card = base.join("dir_to_card");
+            let link_dir_to_local = card_root.join("dir_to_local");
+            symlink(card_root.join("DCIM"), &link_dir_to_card).unwrap();
+            symlink(base.join("local"), &link_dir_to_local).unwrap();
+            let link_dir_to_card_slash = std::path::PathBuf::from(format!("{}/", link_dir_to_card.display()));
+            let link_dir_to_local_slash = std::path::PathBuf::from(format!("{}/", link_dir_to_local.display()));
+            assert!(path_on_device(&link_dir_to_card, &mounted), "directory symlink onto a card");
+            assert!(path_on_device(&link_dir_to_card_slash, &mounted), "directory symlink onto a card with trailing /");
+            assert!(!path_on_device(&link_dir_to_local, &mounted), "directory symlink off a card");
+            assert!(!path_on_device(&link_dir_to_local_slash, &mounted), "directory symlink off a card with trailing /");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn targeted_device_check_matches_only_referenced_card_volumes() {
+        let base = std::env::temp_dir().join(format!("lc-device-targeted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let media = base.join("media");
+        let user_media = media.join("alice");
+        let card_root = user_media.join("EOS_DIGITAL");
+        let card_file = card_root.join("DCIM/100CANON/IMG_0001.jpg");
+        let card_extra = card_root.join("PRIVATE/CLIP.jpg");
+        let backup_file = user_media.join("Backup/Photos/IMG_0002.jpg");
+        let local_dir = base.join("local");
+        let local_file = local_dir.join("LOCAL_0001.jpg");
+        for f in [&card_file, &card_extra, &backup_file, &local_file] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        // Overlapping mount parents like Linux `/media/$USER` and `/media`.
+        let parents = vec![user_media.clone(), media.clone()];
+
+        assert!(any_path_on_mounted_device_in([&card_file], &parents, false), "file in DCIM on card");
+        assert!(any_path_on_mounted_device_in([&card_extra], &parents, false), "non-DCIM file on card");
+        assert!(any_path_on_mounted_device_in([&card_root], &parents, false), "card mount root");
+        assert!(!any_path_on_mounted_device_in([&backup_file], &parents, false), "mounted drive without DCIM");
+        assert!(!any_path_on_mounted_device_in([&local_file], &parents, false), "local file outside mount parents");
+        assert!(!any_path_on_mounted_device_in([&user_media], &parents, false), "mount parent itself is not a card");
+        assert!(!any_path_on_mounted_device_in(std::iter::empty::<&std::path::Path>(), &parents, false));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link_to_card = base.join("card_dir_link");
+            let link_to_local = card_root.join("local_dir_link");
+            symlink(card_root.join("DCIM"), &link_to_card).unwrap();
+            symlink(&local_dir, &link_to_local).unwrap();
+            let link_to_card_slash = std::path::PathBuf::from(format!("{}/", link_to_card.display()));
+            let link_to_local_slash = std::path::PathBuf::from(format!("{}/", link_to_local.display()));
+            assert!(any_path_on_mounted_device_in([&link_to_card], &parents, false));
+            assert!(any_path_on_mounted_device_in([&link_to_card_slash], &parents, false));
+            assert!(!any_path_on_mounted_device_in([&link_to_local], &parents, false));
+            assert!(!any_path_on_mounted_device_in([&link_to_local_slash], &parents, false));
+
+            // A symlinked volume under a mount parent (like `/Volumes/Macintosh HD -> /`) is skipped.
+            let fake_local_with_dcim = base.join("disk_with_dcim");
+            std::fs::create_dir_all(fake_local_with_dcim.join("DCIM")).unwrap();
+            let vol_symlink = user_media.join("StartupDisk");
+            symlink(&fake_local_with_dcim, &vol_symlink).unwrap();
+            assert!(!any_path_on_mounted_device_in([&vol_symlink], &parents, false));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
