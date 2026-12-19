@@ -65,7 +65,16 @@ fn applied_to(regions: &XmpValue) -> Option<(f64, f64)> {
 }
 
 pub fn parse_xmp(s: &str) -> Result<XmpData, XmpError> {
-    parse_xmp_with(s, LC_NAMESPACES).map(xmp_from_craft)
+    parse_xmp_with(packet_only(s), LC_NAMESPACES).map(xmp_from_craft)
+}
+
+/// The text up to the packet's end marker (`<?xpacket end="w"?>`), which closes the packet (XMP Part 1, 7.3). An app
+/// that writes a shorter packet over a longer sidecar without cutting the file leaves the old packet's tail after the
+/// marker (`…<?xpacket end="w"?>1 0/0 0/0</aux:LensInfo>…`): that is not part of the packet, and reading it made the
+/// whole sidecar unreadable. Text without the marker is read as it is.
+fn packet_only(s: &str) -> &str {
+    let Some(start) = s.find("<?xpacket end=") else { return s };
+    s.get(start..).and_then(|rest| rest.find("?>")).and_then(|close| s.get(..start + close + 2)).unwrap_or(s)
 }
 
 pub fn write_xmp(meta: &Metadata, lc_settings: Option<&str>) -> String {
