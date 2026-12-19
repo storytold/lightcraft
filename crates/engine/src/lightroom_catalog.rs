@@ -1712,7 +1712,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
         let keep_develop = existing_id.is_some() && stored_edited && !update_existing;
-        let previous_develop = (p.develop.clone(), p.edited.clone());
+        // (with the settings, the record of the profile they had when another app's sidecar was read: it describes
+        // the settings the photo has, so it stays as it was when the library's own are kept)
+        let previous_develop = (p.develop.clone(), p.edited.clone(), p.sidecar_read_profile.clone());
         if keep_develop {
             preserved += 1;
         }
@@ -1784,12 +1786,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             }
         }
         if keep_develop {
-            (p.develop, p.edited) = previous_develop;
+            (p.develop, p.edited, p.sidecar_read_profile) = previous_develop;
             // (nothing was carried onto the record's own settings: what it has is what it had, the file step's for a
             // photo that step made)
             kept = from_file_step;
         }
-        profile_after_catalog_read(&mut p, read_xmp);
+        profile_after_catalog_read(&mut p, read_xmp && !keep_develop);
         kept_own_profile.insert(p.id, kept);
         s.pin_import_denoisers(&mut p, &mut default_denoiser);
         // Missing files bypass normal-file preparation, including its Local promotion.

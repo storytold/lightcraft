@@ -3671,3 +3671,31 @@ fn an_untouched_catalog_photo_and_a_kept_own_profile() {
     assert_eq!(r["mapping"]["9004"].as_u64(), Some(id.0), "{r}");
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
 }
+
+/// With `updateExisting` off, a library photo with edits of its own keeps them, and with them the record of the
+/// profile its settings had when another app's sidecar was read: the row's packet (the other app's) is not what the
+/// photo's settings came from. Before, the row's read recorded its profile over the kept settings, so a later save
+/// compared the library's own profile with one no read had given it.
+#[test]
+fn a_kept_library_edit_keeps_its_sidecar_read_profile() {
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.format = "ARW".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        Arc::make_mut(&mut p.develop).light.exposure = 0.3;
+        p.edited = Some("before".into());
+    });
+    assert_eq!(s.catalog.photo(id).unwrap().sidecar_read_profile, None);
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#
+        .into();
+    let r = apply(&mut s, data, false).unwrap();
+    assert_eq!(r["preservedExistingEdits"], 1, "{r}");
+    let photo = s.catalog.photo(id).unwrap();
+    assert_eq!(photo.develop.light.exposure, 0.3, "the library's own edit stays: {r}");
+    assert_eq!(photo.sidecar_read_profile, None, "no read of the row's packet is recorded over the kept edit: {r}");
+}
