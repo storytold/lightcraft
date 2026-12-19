@@ -42,6 +42,7 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("packaging/linux/flatpak/", &["lightcraft-ui-egui"]),
     ("docs/raw/coverage-sweep.tsv", &["lightcraft-raw"]),
     ("docs/raf-corpus.sha256", &["lightcraft-raw"]),
+    ("docs/xmp-interop.md", &["lightcraft-engine"]),
     ("xtask/src/raw_samples.rs", &["lightcraft-raw"]),
     ("crates/ui-egui/src/menus.rs", &["xtask"]),
     ("crates/ui-egui/src/menus/", &["xtask"]),
@@ -296,7 +297,7 @@ mod tests {
                 }
             }
         }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("xtask is in the workspace").to_path_buf();
+        let root = crate::root();
         // `a/b/../c` -> `a/c`, relative to the root; None outside it
         let normalize = |p: &Path| -> Option<String> {
             let mut parts: Vec<String> = Vec::new();

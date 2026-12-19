@@ -114,11 +114,14 @@ fn keyword_filter_is_live_and_escape_restores_without_document_history() {
     let undo = h.app.session.undo.len();
     click(&mut h, KEYWORDS);
     assert!(focused_on(&h, KEYWORDS));
+    // (built before the filter, so that not built after it means filtered away, not out of view)
+    assert!(has(&h, "keywordRow:mountains"));
     h.app.synthetic.push(Event::Text("Seam unique".into()));
     h.step();
     assert_eq!(keyword_filter(&h), "Seam unique", "caller sees input in the input pass");
     assert!(has(&h, "keywordRow:Seam unique keyword"));
     assert!(!has(&h, "keywordRow:mountains"), "same-pass filtering, not Return-only");
+    assert!(!crate::tests::keyword_list::listed(&mut h).contains(&"mountains".to_string()), "filtered away, not out of view");
     assert!(focused_on(&h, KEYWORDS), "typing keeps the actual text owner focused");
     key(&mut h, "Escape", false);
     assert_eq!(keyword_filter(&h), "");

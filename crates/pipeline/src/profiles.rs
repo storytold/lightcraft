@@ -1,20 +1,303 @@
-//! Base rendering profiles, backed by `craft_develop::profiles`.
+//! Base rendering profiles, backed by `craft_develop::profiles`, and the looks of imported profiles
+//! that carry develop settings of their own ([`Look`], resolved through the render's
+//! [`crate::SourceInfo::profiles`]).
 
 use std::borrow::Cow;
 
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::controls::{self, Section};
+use lightcraft_develop::{DevelopSettings, ToneCurve, Treatment, VignetteStyle};
+use lightcraft_geom::Point;
 
 pub use craft_develop::profiles::LOOK_IDS;
 
-/// The settings the pipeline actually renders: user settings plus the profile's look.
-pub fn effective(s: &DevelopSettings) -> Cow<'_, DevelopSettings> {
+/// The develop settings an imported profile applies as part of its look, as differences from the
+/// default settings, so they add to the photo's own sliders (which don't move) in proportion to
+/// the profile's Amount, like the built-in profiles' looks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Look {
+    /// (control id, difference from its default at 100 %).
+    deltas: Vec<(&'static str, f64)>,
+    /// The profile turns the photo black and white (at any Amount above 0).
+    bw: bool,
+    /// Point curves (master, red, green, blue) that aren't the identity.
+    curves: [Option<Vec<Point>>; 4],
+    /// The post-crop vignette's style, when the look has a vignette of its own in a style other
+    /// than the default, or in a style its settings state ([`Look::with_style_stated`]): it applies
+    /// with the look's vignette, at any Amount above 0.
+    vignette_style: Option<VignetteStyle>,
+    /// Whether the Amount scales the look; a profile that doesn't support it always applies fully.
+    supports_amount: bool,
+}
+
+/// A [`Look`]'s content as plain data ([`Look::parts`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LookParts {
+    deltas: Vec<(String, f64)>,
+    bw: bool,
+    curves: [Option<Vec<Point>>; 4],
+    vignette_style: Option<VignetteStyle>,
+    supports_amount: bool,
+}
+
+/// The sections whose sliders a profile's look may move: not white balance, the photo's framing,
+/// lens corrections, the profile itself or per-photo retouching.
+fn look_section(c: &controls::ControlSpec) -> bool {
+    !c.id.starts_with("wb.")
+        && !matches!(c.section, Section::Optics | Section::Geometry | Section::Profile | Section::PointColor | Section::RedEye | Section::LensBlur)
+}
+
+/// Whether point curve `c` changes nothing: the renderer's own test ([`ToneCurve::point_curve_is_identity`]), so a
+/// curve the render treats as the identity (any number of points on the diagonal) is one here too, both for the look's
+/// curves and for the photo's own, which a look's curve replaces only when it is the identity.
+fn identity(c: &[Point]) -> bool {
+    ToneCurve::point_curve_is_identity(c)
+}
+
+impl Look {
+    /// The look of a profile whose settings are `look` (its partial settings over the defaults).
+    pub fn new(look: &DevelopSettings, supports_amount: bool) -> Look {
+        Look::with_style_stated(look, supports_amount, false)
+    }
+
+    /// [`Look::new`] for a profile whose settings state their vignette's style (`style_stated`): with a vignette of
+    /// its own, the look then puts that style on the photo even when it is the default one, as it does any other.
+    pub fn with_style_stated(look: &DevelopSettings, supports_amount: bool, style_stated: bool) -> Look {
+        let base = DevelopSettings::default();
+        let deltas = controls::CONTROLS
+            .iter()
+            .filter(|c| look_section(c))
+            .filter_map(|c| {
+                let d = controls::get(look, c.id)? - controls::get(&base, c.id)?;
+                (d.is_finite() && d != 0.0).then_some((c.id, d))
+            })
+            .collect();
+        let curve = |c: &Vec<Point>| (!identity(c)).then(|| c.clone());
+        let v = &look.vignette;
+        let vignette_style = ((style_stated || v.style != VignetteStyle::default()) && v.amount != 0.0).then_some(v.style);
+        Look {
+            deltas,
+            bw: look.treatment == Treatment::Bw,
+            curves: [curve(&look.curve.master), curve(&look.curve.red), curve(&look.curve.green), curve(&look.curve.blue)],
+            vignette_style,
+            supports_amount,
+        }
+    }
+
+    /// Its content as plain data ([`LookParts`]): what crosses to a render worker, which has no session to build it
+    /// from. [`Look::from_parts`] gives the same look back.
+    pub fn parts(&self) -> LookParts {
+        LookParts {
+            deltas: self.deltas.iter().map(|(id, d)| ((*id).to_string(), *d)).collect(),
+            bw: self.bw,
+            curves: self.curves.clone(),
+            vignette_style: self.vignette_style,
+            supports_amount: self.supports_amount,
+        }
+    }
+
+    /// The look [`Look::parts`] was taken from (a control id this build doesn't know is left out).
+    pub fn from_parts(p: LookParts) -> Look {
+        let deltas = p
+            .deltas
+            .iter()
+            .filter_map(|(id, d)| controls::CONTROLS.iter().find(|c| c.id == id.as_str() && look_section(c)).map(|c| (c.id, *d)))
+            .collect();
+        Look { deltas, bw: p.bw, curves: p.curves, vignette_style: p.vignette_style, supports_amount: p.supports_amount }
+    }
+
+    /// Whether the look changes a render at profile Amount `amount` (0–200 %): it has something to apply, and the
+    /// Amount applies it ([`effective`]: a look without an Amount applies fully at any).
+    pub fn applies_at(&self, amount: f64) -> bool {
+        !self.is_empty() && (!self.supports_amount || (amount / 100.0).clamp(0.0, 2.0) > 0.0)
+    }
+
+    /// Whether the Amount scales the look (a profile that doesn't support it always applies fully).
+    pub fn supports_amount(&self) -> bool {
+        self.supports_amount
+    }
+
+    /// Whether the look changed `effective` (the settings [`effective`] gave, the look applied) at strength `k` (the
+    /// fraction its profile applies it at: [`crate::imported::ImportedProfile::look_strength`]): `k` is above 0 and
+    /// something of it is in them. A look whose only part is a point curve the photo has one of its own of (which
+    /// stays: [`Self::apply`]) applied nothing. That is what the resolution step recorded
+    /// ([`DevelopSettings::profile_look_applied`]), not what the resolved curve looks like: the photo's own curve can
+    /// equal the look's, and the look then still changed nothing.
+    pub fn applied_to(&self, effective: &DevelopSettings, k: f64) -> bool {
+        if self.is_empty() || k.is_nan() || k <= 0.0 {
+            return false;
+        }
+        !self.deltas.is_empty() || self.bw || self.vignette_style.is_some() || effective.profile_look_applied
+    }
+
+    /// Whether the look changes anything.
+    pub fn is_empty(&self) -> bool {
+        self.deltas.is_empty() && !self.bw && self.curves.iter().all(Option::is_none) && self.vignette_style.is_none()
+    }
+
+    /// The look at full strength over the default settings: what of a profile's settings it
+    /// carries (compare with them to find what it leaves out).
+    pub fn at_full(&self) -> DevelopSettings {
+        let mut d = DevelopSettings::default();
+        let _ = self.apply(&mut d, 1.0);
+        d
+    }
+
+    /// A fingerprint of the look's content (stable across runs: the same look gives the same
+    /// number), for render cache keys.
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = crate::imported::Fnv::new();
+        h.str("look");
+        for (id, d) in &self.deltas {
+            h.str(id).f64(*d);
+        }
+        h.u64(u64::from(self.bw));
+        for c in &self.curves {
+            match c {
+                Some(c) => {
+                    h.u64(c.len() as u64);
+                    for p in c {
+                        h.f64(p.x).f64(p.y);
+                    }
+                }
+                None => {
+                    h.u64(u64::MAX);
+                }
+            }
+        }
+        h.u64(self.vignette_style.map_or(0, |s| s as u64 + 1)).u64(u64::from(self.supports_amount));
+        h.finish()
+    }
+
+    /// `s` with this look applied at `k` (the Amount as a fraction, 0–2). Returns whether it put anything in them: a
+    /// slider, black and white, a vignette style, or a point curve where the photo had none of its own.
+    fn apply(&self, s: &mut DevelopSettings, k: f64) -> bool {
+        let mut applied = !self.deltas.is_empty() || self.bw || self.vignette_style.is_some();
+        for (id, d) in &self.deltas {
+            if let Some(v) = controls::get(s, id) {
+                controls::set(s, id, v + d * k);
+            }
+        }
+        if self.bw {
+            s.treatment = Treatment::Bw;
+        }
+        if let Some(style) = self.vignette_style {
+            s.vignette.style = style;
+        }
+        // a curve the photo has of its own stays: two point curves don't add up
+        let mine = [&mut s.curve.master, &mut s.curve.red, &mut s.curve.green, &mut s.curve.blue];
+        for (theirs, mine) in self.curves.iter().zip(mine) {
+            if let Some(c) = theirs
+                && identity(mine)
+            {
+                *mine = scaled(c, k);
+                applied = true;
+            }
+        }
+        applied
+    }
+}
+
+/// A look's point curve `c` at `k` (the Amount as a fraction, 0–2): each point moved that far from the diagonal.
+fn scaled(c: &[Point], k: f64) -> Vec<Point> {
+    c.iter().map(|p| Point::new(p.x, (p.x + (p.y - p.x) * k).clamp(0.0, 1.0))).collect()
+}
+
+/// The settings the pipeline actually renders: user settings plus the profile's look (an imported
+/// profile's from `info`'s snapshot of the session's imported profiles).
+pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a, DevelopSettings> {
     let craft = crate::bridge::to_craft_settings(s);
-    match craft_develop::profiles::effective(&craft) {
+    let mut out = match craft_develop::profiles::effective(&craft) {
         Cow::Borrowed(_) => Cow::Borrowed(s),
         Cow::Owned(modified) => {
             let mut out = s.clone();
             crate::bridge::apply_craft_profile_fields(&mut out, &modified);
             Cow::Owned(out)
         }
+    };
+    // The flag describes this resolution only: settings already resolved once (and so carrying the flag) start over
+    // without it, and only a look this resolution applies below sets it again.
+    if out.profile_look_applied {
+        out.to_mut().profile_look_applied = false;
+    }
+    let Some(p) = info.profiles.get(&s.profile.id) else {
+        return out;
+    };
+    // (the strength whether the profile changes a render is judged by too: [`crate::imported::ImportedProfile::applies_at`])
+    let k = p.look_strength(s.profile.amount);
+    let Some(look) = p.look.as_ref().filter(|_| k > 0.0) else {
+        return out;
+    };
+    let mut out = out.into_owned();
+    // (what the look put in, recorded where it is applied: see `Look::applied_to`)
+    out.profile_look_applied = look.apply(&mut out, k);
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The look flag describes the resolution that returns it: resolving settings that already carry it, with a
+    /// profile whose look doesn't apply (Amount 0, or no look at all), gives settings without it. Before, the input's
+    /// flag passed through whenever no look applied, so settings resolved twice kept a stale `true`.
+    #[test]
+    fn a_resolution_where_no_look_applies_clears_the_look_flag() {
+        let mut l = DevelopSettings::default();
+        l.light.contrast = 30.0;
+        let mut info = crate::SourceInfo::default();
+        info.profiles.set("test:look-flag", crate::imported::Registration { look: Some(Look::new(&l, true)), ..Default::default() });
+        let mut s = DevelopSettings::default();
+        s.profile.id = "test:look-flag".into();
+        s.profile.amount = 100.0;
+        let once = effective(&s, &info).into_owned();
+        assert!(once.profile_look_applied, "the look applies at 100");
+        let mut stale = once.clone();
+        stale.profile.amount = 0.0;
+        assert!(!effective(&stale, &info).profile_look_applied, "Amount 0: no look applies");
+        stale.profile.id = "lc.color".into();
+        stale.profile.amount = 100.0;
+        assert!(!effective(&stale, &info).profile_look_applied, "a profile without a look");
+        // (and a look that applies again sets it again)
+        assert!(effective(&once, &info).profile_look_applied);
+    }
+
+    #[test]
+    fn a_registered_look_adds_to_the_sliders_at_the_amount() {
+        let mut l = DevelopSettings::default();
+        l.light.contrast = 30.0;
+        l.color.saturation = -40.0;
+        l.wb.temp = 3000.0; // never part of a look
+        l.curve.master = vec![Point::new(0.0, 0.1), Point::new(1.0, 1.0)];
+        let info = |look: Look| {
+            let mut info = crate::SourceInfo::default();
+            info.profiles.set("test:look-amount", crate::imported::Registration { look: Some(look), ..Default::default() });
+            info
+        };
+        let with = info(Look::new(&l, true));
+        let mut s = DevelopSettings::default();
+        s.profile.id = "test:look-amount".into();
+        s.light.contrast = 80.0;
+        for (amount, contrast, sat, y0) in [(0.0, 80.0, 0.0, None), (50.0, 95.0, -20.0, Some(0.05)), (200.0, 100.0, -80.0, Some(0.2))] {
+            s.profile.amount = amount;
+            let e = effective(&s, &with);
+            assert_eq!((e.light.contrast, e.color.saturation, e.wb.temp), (contrast, sat, s.wb.temp), "{amount}");
+            let y = e.curve.master.first().map(|p| p.y);
+            assert!(y.zip(y0).map_or(y0.is_none() && identity(&e.curve.master), |(a, b)| (a - b).abs() < 1e-9), "{amount}: {y:?}");
+        }
+        // a photo curve of three points on the diagonal is the identity to the renderer, and so to the look: the look's
+        // curve applies (before, only two points counted, and the photo's do-nothing curve kept the look's off)
+        s.profile.amount = 100.0;
+        s.curve.master = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.5), Point::new(1.0, 1.0)];
+        assert_eq!(effective(&s, &with).curve.master.first().map(|p| p.y), Some(0.1), "the look's curve applies");
+        s.curve.master.clear();
+        // and a look whose curve is three points on the diagonal has no curve of its own
+        let mut flat = l.clone();
+        flat.curve.master = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.5), Point::new(1.0, 1.0)];
+        assert_eq!(Look::new(&flat, true).curves[0], None);
+        // a look without Amount applies fully
+        let fixed = info(Look::new(&l, false));
+        s.profile.amount = 0.0;
+        assert_eq!(effective(&s, &fixed).color.saturation, -40.0);
+        assert!(matches!(effective(&s, &crate::SourceInfo::default()), Cow::Borrowed(_)), "a render without it: nothing");
     }
 }

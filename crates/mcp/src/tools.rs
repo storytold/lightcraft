@@ -91,7 +91,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
     // in the export schema's second object: one `json!` with every key passes the macro recursion limit
     let rights_schema = json!({
         "type": "object",
-        "description": "Rights metadata written into the exported files instead of the photos' own values; the library is not changed. A field left out keeps the photo's value, an empty text leaves it out of the file.",
+        "description": "Override rights in exported files without changing the library. Omitted fields keep their values. Empty text clears a field. With metadata none on a rendered export, include only overrides for creator or copyright tags used in the watermark.",
         "properties": {
             "creator": {"type": "string"},
             "copyright": {"type": "string"},
@@ -167,7 +167,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             "Query photos",
             "List photos (id, file name, size, rating, flag, edited…). Without filter/sort: the current library view.",
             json!({
-                "filter": {"type": "object", "description": "Catalog Filter JSON (e.g. {\"minRating\": 3})", "additionalProperties": true},
+                "filter": {"type": "object", "description": "Catalog Filter JSON (e.g. {\"rating\": 3, \"missing\": \"caption\"} for photos with at least three stars and no caption; {\"text\": \"-keyword:Travel\"} excludes Travel and its subkeywords). Unknown filter fields are errors.", "additionalProperties": true},
                 "sort": {"type": "object", "additionalProperties": true},
                 "offset": {"type": "integer"},
                 "limit": {"type": "integer", "description": "Default 200"}
@@ -271,6 +271,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "startNumber": {"type": "integer", "description": "First {seq} value (default 1)"},
                     "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "none"]},
                     "removeLocation": {"type": "boolean"},
+                    "filmCameraAsExif": {"type": "boolean", "description": "Write the photo's film camera and film lens as the file's camera Model and LensModel (default false: they stay the scanner's); the replaced device is kept in the file's lc:scanCamera and lc:scanLens. Only with metadata all and a rendered format: not for original or dng, which copy the source file's own Exif, and not for avif, which has no XMP to keep them in (its Model and LensModel stay the scanner's); rendereddng is rendered"},
                     "colorSpace": {"type": "string", "enum": ["srgb", "displayP3", "adobeRgb", "proPhoto", "rec2020"], "description": "Output colour space (default sRGB; AVIF is always sRGB; lossy JPEG XL writes adobeRgb/proPhoto as rec2020). adobeRgb = Adobe RGB (1998) compatible; the embedded ICC profile is generated from the published primaries"},
                     // the values in words, not an `enum`: the Gemini API refuses a tool list with a non-string enum (issue #4496)
                     "bitDepth": {"type": "integer", "description": "Bits per channel (8, 10, 16 or 32): PNG 8|16 (default 8), TIFF 8|16|32 (default 16; 32 = linear float with a linear profile), PSD 8|16 (default 16), AVIF 8|10, JPEG XL 8|16; JPEG/WebP are 8-bit"},
@@ -278,7 +279,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "hdrTransfer": {"type": "string", "enum": ["pq", "hlg"], "description": "Transfer curve of HDR AVIF output (default pq): pq = SMPTE ST 2084, hlg = ITU-R BT.2100 hybrid log-gamma"},
                     "addToPhotos": {"type": "boolean", "description": "macOS: after writing the files, add them to Apple Photos (Apple Events to Photos' import; the first time, macOS asks the user to allow LightCraft to control Photos). The outcome is `applePhotos` in the result, the import job: {job, running, requested, album, imported?, ids?, warning?, error?}; headless waits for Photos, the desktop app returns the running job (outcome: command export.photosImports {job}). The files are written either way. An error before exporting on other platforms, or while another import is reserved or running"},
                     "photosAlbum": {"type": "string", "description": "With addToPhotos: the album to add them to, a top-level Photos album of exactly this name, made when missing (several of that name: nothing is added); default none"},
-                    "watermark": {"description": "Text, or {text, vertical (boolean; defaults to false: upright columns right to left), size (text height as a fraction of the short edge, 0.005..0.5; default 0.035), opacity (0..1; default 0.7), anchor (topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight), insetX (margin from the left or right edge as a fraction of the short edge, 0..0.4; default 0.025), insetY (margin from the top or bottom edge, same units), inset (sets both), rotation (degrees clockwise: 0|90|180|270; default 0; the watermark is sized before it is turned), color [r,g,b] (sRGB 0..255), shadow (boolean), image (path of a graphic drawn instead of the text), imageWidth (fraction of the photo's width, 0.01..1; default 0.2)}. Unknown keys and out-of-range sizes are errors"}
+                    "watermark": {"description": "Literal text or {text, photoTags (boolean, default false, expands {caption}, {title}, {date}, {copyright}, {creator}, {filename} without extension and {file} with extension even if metadata is omitted), vertical (boolean; defaults to false: upright columns right to left), size (text height as a fraction of the short edge, 0.005..0.5; default 0.035), opacity (0..1; default 0.7), anchor (topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight), insetX (margin from the left or right edge as a fraction of the short edge, 0..0.4; default 0.025), insetY (margin from the top or bottom edge, same units), inset (sets both), rotation (degrees clockwise: 0|90|180|270; default 0; the watermark is sized before it is turned), color [r,g,b] (sRGB 0..255), shadow (boolean), image (path of a graphic drawn instead of the text), imageWidth (fraction of the photo's width, 0.01..1; default 0.2)}. Unknown keys and out-of-range sizes are errors"}
                 }),
                 json!({
                     "tiffCompression": {"type": "string", "enum": ["none", "lzw", "zip"], "description": "zip (default); lzw is usually larger and slower than zip, and at 16 bit often larger than none: use it only when other software needs LZW"},
@@ -315,6 +316,13 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                 "On-screen widgets by automation id with rects [x, y, w, h] in screen points.",
                 json!({"filter": {"type": "string"}}),
                 &[],
+            ),
+            tool(
+                "reveal_widget",
+                "Reveal widget",
+                "Scroll a Keyword List row into view by automation id (`keywordRow:<keyword>`, or its `keywordRowToggle:`, `keywordCheck:` or `keywordShow:` control), opening the levels above it. Only the rows near the view are built and listed, so reveal a far row before clicking it.",
+                json!({"widget": {"type": "string"}}),
+                &["widget"],
             ),
             tool(
                 "click",
@@ -625,7 +633,19 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
 }
 
 fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
-    b.call("engine.execute", json!({"command": command, "params": params}))
+    use serde::Deserialize;
+    let needs_confirmation = if command == "catalog.query"
+        && let Some(filter) = params.get("filter").filter(|f| f.get("missing").is_some() || f.get("ruleSet").is_some())
+    {
+        lightcraft_engine::catalog::Filter::deserialize(filter).map_err(|e| format!("catalog.query: {e}"))?.tests_missing_metadata()
+    } else {
+        false
+    };
+    let result = b.call("engine.execute", json!({"command": command, "params": params}))?;
+    if needs_confirmation && result.get("missingMetadataApplied").and_then(Value::as_bool) != Some(true) {
+        return Err("The connected app did not confirm the missing metadata filter. Update the app before using this filter.".into());
+    }
+    Ok(result)
 }
 
 /// Make `args.id` (if any) the active photo.
@@ -1019,6 +1039,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                         "startNumber",
                         "metadata",
                         "removeLocation",
+                        "filmCameraAsExif",
                         "rights",
                         "watermark",
                         "colorSpace",
@@ -1044,6 +1065,10 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         "ui_inspect" => ToolResult::from(b.call("ui.inspect", json!({}))),
         "set_ui" => ToolResult::from(b.call("ui.set", args.get("state").cloned().unwrap_or(json!({})))),
         "list_widgets" => ToolResult::from(b.call("ui.widgets", obj(args, &["filter"]))),
+        "reveal_widget" => match s("widget") {
+            Some(w) => ToolResult::from(b.call("ui.revealWidget", json!({"id": w}))),
+            None => ToolResult::error("give `widget`"),
+        },
         "click" => {
             let mut p = obj(args, &["x", "y", "count", "button"]);
             match s("widget") {
