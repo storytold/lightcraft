@@ -2581,6 +2581,26 @@ fn fitted_tone_smooth_curve_is_unchanged() {
     }
 }
 
+/// One wide segment (over two stops, as between sparse knots at a toe or shoulder) that is steeper than its
+/// neighbours by more than a narrow spike would be is the curve's own shape, not the posterisation band: it keeps
+/// its knots in the render.
+#[test]
+fn fitted_tone_wide_steeper_segment_is_unchanged() {
+    // elasticity 0.4 everywhere but 1.6 over the wide segment 15 (1.6 in natural-log input)
+    let mut u = [0.0f64; 32];
+    let mut v = [0.005f64.ln(); 32];
+    u[0] = 0.004f64.ln();
+    for i in 1..32 {
+        let (du, elasticity) = if i == 16 { (1.6, 1.6) } else { (0.2, 0.4) };
+        u[i] = u[i - 1] + du;
+        v[i] = v[i - 1] + elasticity * du;
+    }
+    let knots: [[f32; 2]; 32] = std::array::from_fn(|i| [u[i].exp() as f32, (v[i].exp() - ELASTICITY_BLACK) as f32]);
+    let fitted = CameraTone::new(knots).unwrap();
+    let (rendered, _) = rendered_and_tagged(fitted);
+    assert_eq!(rendered, fitted, "a wide segment under the bound passes unchanged");
+}
+
 /// The merged DNG declares the white balance its source shows, also when the look's matrix doesn't keep white
 /// neutral, as fitted looks often don't, and renders at As Shot as the source does. Real ARW merges declared their
 /// colour matrix from the look: As Shot about 7000 K / +115 where the ARWs show 4800 K / +8.

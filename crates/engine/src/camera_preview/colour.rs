@@ -215,12 +215,12 @@ fn smoothed_tone(tone: &CameraTone) -> CameraTone {
 /// 2.2, flanked by segments under 1): it amplifies the noise of the tones in the band and compresses those next to
 /// it, so a smooth gradient splits into two levels.
 const MAX_SPIKE_ELASTICITY: f64 = 1.0;
-/// Widest a spike made of several segments may be, in natural-log input (one stop). The knots of a quantile fit bunch
-/// where the image has content, so a narrow band can hold several; a wider rise is the curve's own shape. A spike of
-/// a single segment has no such limit.
+/// Widest a spike may be, in natural-log input (one stop), whether it is one segment or several. The knots of a
+/// quantile fit bunch where the image has content, so a narrow band can hold several; a wider rise, a single wide
+/// segment included, is the curve's own shape (an ordinary toe or shoulder) and is left as it is.
 const MAX_SPIKE_WIDTH: f64 = std::f64::consts::LN_2;
 
-/// `knots` with each elasticity spike spread: a run of segments, narrow ([`MAX_SPIKE_WIDTH`]) or single, whose
+/// `knots` with each elasticity spike spread: a run of one or more segments no wider than [`MAX_SPIKE_WIDTH`], whose
 /// end-to-end elasticity is more than [`MAX_SPIKE_ELASTICITY`] above that of the segment before it and of the one after
 /// it. The knots of the run move onto the straight log-log line between the unchanged outer ends of the run and its two
 /// neighbouring segments, so the band's slope is spread over them and monotonicity is kept. Knots away from a spike do
@@ -237,7 +237,7 @@ fn flatten_spikes(knots: [[f32; 2]; 32]) -> [[f32; 2]; 32] {
         // the run of segments from knot a to knot b, between the segment before it and the one after it
         let spike = (1..30)
             .flat_map(|a| (a + 1..31).map(move |b| (a, b)))
-            .filter(|&(a, b)| b == a + 1 || u[b] - u[a] <= MAX_SPIKE_WIDTH)
+            .filter(|&(a, b)| u[b] - u[a] <= MAX_SPIKE_WIDTH)
             .map(|(a, b)| (a, b, slope(a, b) - slope(a - 1, a).max(slope(b, b + 1))))
             .filter(|&(_, _, excess)| excess > MAX_SPIKE_ELASTICITY)
             .max_by(|x, y| x.2.total_cmp(&y.2));
