@@ -719,10 +719,7 @@ impl Ord for NameKey {
                 (None, None) => return zeros_tie,
                 (None, Some(_)) => return Less,
                 (Some(_), None) => return Greater,
-                (
-                    Some(NamePart::Num { digits: da, zeros: za }),
-                    Some(NamePart::Num { digits: db, zeros: zb }),
-                ) => {
+                (Some(NamePart::Num { digits: da, zeros: za }), Some(NamePart::Num { digits: db, zeros: zb })) => {
                     let by_val = da.len().cmp(&db.len()).then_with(|| da.cmp(db));
                     if by_val != Equal {
                         return by_val;
@@ -730,7 +727,7 @@ impl Ord for NameKey {
                     zeros_tie = zeros_tie.then(za.cmp(zb));
                 }
                 _ => {
-                    let (Some(ca), Some(cb)) = (self.first_char(i), other.first_char(i)) else { continue; };
+                    let (Some(ca), Some(cb)) = (self.first_char(i), other.first_char(i)) else { continue };
                     if ca != cb {
                         return ca.cmp(&cb);
                     }
