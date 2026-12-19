@@ -353,10 +353,15 @@ pub(super) fn focused_target(ctx: &egui::Context, place: String, path: String, o
     if at_disclosure_limit(&place, &path) {
         return FocusedFolder::Failure(disclosure_limit_message(&path));
     }
+    // An accepted expansion can be canceled even if an ancestor is folded and the
+    // target's listing is now pending or has failed.
+    if !open && requested_branch(ctx, &path, Some(&place)).is_some() {
+        return FocusedFolder::Local { place, path };
+    }
     match command_listing(ctx, &path, lookup) {
         Ok(listed) => match &listed.error {
             Some(error) if open || !branch_is_open(ctx, &place, &path) => FocusedFolder::Failure(error.clone()),
-            None if listed.children.is_empty() && (open || requested_branch(ctx, &path, Some(&place)).is_none()) => FocusedFolder::Leaf,
+            None if listed.children.is_empty() => FocusedFolder::Leaf,
             _ => FocusedFolder::Local { place, path },
         },
         _ if !open && branch_is_open(ctx, &place, &path) => FocusedFolder::Local { place, path },
@@ -1766,6 +1771,37 @@ mod tests {
             }
         }
         assert!(super::requested_branch(&ctx, &path, Some(&place)).is_some(), "the other occurrence remains untouched");
+    }
+
+    #[test]
+    fn a_hidden_saved_expansion_can_be_canceled_after_its_listing_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = dir.path().to_string_lossy().into_owned();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let path = child.to_string_lossy().into_owned();
+        let ctx = egui::Context::default();
+        let app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        super::super::rows::set_tree_open_at(&ctx, super::open_key(&place, &place), true, false);
+        super::set_branch_open(&app, &ctx, &place, &path, true);
+        super::super::rows::set_tree_open_at(&ctx, super::open_key(&place, &place), false, false);
+        std::fs::remove_dir(&child).unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match super::require_listing(&ctx, &path, super::Lookup::Named) {
+                Err(super::RowLookupError::Pending(_)) => {
+                    assert!(std::time::Instant::now() < deadline, "listing should finish");
+                    std::thread::yield_now();
+                }
+                Err(super::RowLookupError::Failure(_)) => break,
+                _ => panic!("the removed folder's listing should fail"),
+            }
+        }
+        assert!(
+            matches!(super::focused_target(&ctx, place, path, false, super::Lookup::Named), super::super::FocusedFolder::Local { .. }),
+            "the saved expansion remains cancellable despite its failed listing"
+        );
     }
 
     #[test]
