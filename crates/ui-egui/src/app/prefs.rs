@@ -149,6 +149,15 @@ impl LightcraftApp {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(remaining));
             }
         }
+        // A windowed report only ends the old fullscreen session once there is no native
+        // enter request still awaiting acknowledgment. A queued preview entry can still own
+        // its next fullscreen session, but it starts with the host's current placement.
+        if fullscreen == Some(false) && !self.window_fullscreen_request_outstanding.is_some_and(|(target, _)| target) {
+            self.window_maximized_before_fullscreen = false;
+            if self.ui.window_fullscreen != Some(true) {
+                self.fullscreen_preview_entered_window = false;
+            }
+        }
         self.sync_window_fullscreen_transition(ctx);
         // A preview that borrowed existing or pending fullscreen gets one chance to acquire
         // it if the host reports windowed after the borrowed request has expired.

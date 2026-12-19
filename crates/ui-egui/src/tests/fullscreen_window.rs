@@ -564,3 +564,43 @@ fn active_preview_retries_after_borrowed_manual_request_expires() {
     assert!(!h.app.ui.fullscreen && !h.window_fullscreen);
     assert_eq!(h.window_commands.last(), Some(&ViewportCommand::Fullscreen(false)));
 }
+
+#[test]
+fn preview_does_not_own_fullscreen_after_an_external_exit_and_reentry() {
+    let (_lib, mut h) = demo_app("fullscreen-window-external-reentry");
+    key(&mut h, Key::F);
+    assert!(h.app.ui.fullscreen && h.window_fullscreen);
+    h.window_commands.clear();
+
+    h.window_fullscreen = false;
+    h.step();
+    assert!(h.app.ui.fullscreen);
+    h.window_fullscreen = true;
+    h.step();
+
+    key(&mut h, Key::Escape);
+    assert!(!h.app.ui.fullscreen && h.window_fullscreen);
+    assert!(h.window_commands.is_empty());
+}
+
+#[test]
+fn windows_failed_manual_entry_does_not_leak_maximize_restore() {
+    let (_lib, mut h) = demo_app("fullscreen-window-win-entry-expires");
+    h.view.ctx.set_os(egui::os::OperatingSystem::Windows);
+    h.window_maximized = true;
+    h.step();
+    assert!(h.app.run("view.enterFullScreen", json!({"on": true})).is_ok());
+    h.step();
+
+    // Windows applied unmaximize but did not enter fullscreen.
+    h.window_fullscreen = false;
+    assert!(!h.window_maximized);
+    h.time += 3.0;
+    h.step();
+    h.window_commands.clear();
+
+    key(&mut h, Key::F);
+    key(&mut h, Key::Escape);
+    assert_eq!(h.window_commands, vec![ViewportCommand::Fullscreen(true), ViewportCommand::Fullscreen(false)]);
+    assert!(!h.window_fullscreen && !h.window_maximized);
+}
