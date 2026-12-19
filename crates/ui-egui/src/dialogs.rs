@@ -1189,24 +1189,6 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         }
         // a one-line prompt that is refused stays open with its text, so the name can be fixed
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),
-        // a folder made on disk says so (the new folder holds no photos yet)
-        Ok(r) if matches!(&dlg, Dialog::TextPrompt { command, .. } if command == "folder.create") => {
-            toast_created_folder(app, ctx, dlg, &r);
-            closed = true;
-        }
-        Ok(r) if matches!(dlg, Dialog::NewAlbum { .. }) && r.get("skipped").and_then(serde_json::Value::as_u64).is_some_and(|n| n > 0) => {
-            // albums hold library photos (issue #684): say which part of the selection stayed out
-            crate::panels::grid::toast_skipped(app, ctx, &r);
-            closed = true;
-        }
-        // a move says how it went, or why nothing moved
-        Ok(r) if matches!(dlg, Dialog::MovePhotos { .. }) => {
-            if let Dialog::MovePhotos { name, .. } = dlg {
-                let text = crate::panels::left::moved_text(r["moved"].as_u64().unwrap_or(0), name);
-                app.toast(ctx, text);
-            }
-            closed = true;
-        }
         // (nor is a refusal to empty Recently Deleted, or to delete a preset group, dropped in silence: another
         // library opened, the group changed)
         Err(e) if matches!(dlg, Dialog::MovePhotos { .. } | Dialog::EmptyRecentlyDeleted { .. } | Dialog::DeletePresetGroup { .. }) => {
@@ -1224,15 +1206,36 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             closed = !crate::lightroom_destination::keeps_open_on_error(app, dlg);
             app.toast(ctx, e);
         }
-        Ok(_) if keeps_open(app, dlg) => {
-            if let Dialog::SamModel { error, .. } = dlg {
-                *error = None;
-            }
-        }
+        Ok(result) => closed = successful_confirmation(app, ctx, dlg, &result),
         _ => closed = true,
     }
 
     closed
+}
+
+/// Show feedback for a successful confirmation and return whether the dialog closes.
+fn successful_confirmation(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog, result: &serde_json::Value) -> bool {
+    match dlg {
+        // a folder made on disk says so (the new folder holds no photos yet)
+        Dialog::TextPrompt { command, .. } if command.as_str() == "folder.create" => toast_created_folder(app, ctx, dlg, result),
+        // albums hold library photos (issue #684): say which part of the selection stayed out
+        Dialog::NewAlbum { .. } if result.get("skipped").and_then(serde_json::Value::as_u64).is_some_and(|n| n > 0) => {
+            crate::panels::grid::toast_skipped(app, ctx, result);
+        }
+        // a move says how it went, or why nothing moved
+        Dialog::MovePhotos { name, .. } => {
+            let text = crate::panels::left::moved_text(result["moved"].as_u64().unwrap_or(0), name);
+            app.toast(ctx, text);
+        }
+        _ if keeps_open(app, dlg) => {
+            if let Dialog::SamModel { error, .. } = dlg {
+                *error = None;
+            }
+            return false;
+        }
+        _ => {}
+    }
+    true
 }
 
 /// The last frame a dialog was drawn and stayed open, for [`clicked_backdrop`].
