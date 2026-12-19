@@ -5,6 +5,8 @@ use std::path::Path;
 
 use lightcraft_engine::Session;
 use lightcraft_engine::catalog::PhotoId;
+use lightcraft_engine::import::is_supported;
+use lightcraft_engine::walk::{self, Limits};
 use lightcraft_raster::Rgba8;
 use serde_json::{Value, json};
 
@@ -199,20 +201,64 @@ pub(crate) fn needs_window(method: &str) -> bool {
 /// and make paths absolute. Folders take the extensions `library.import` takes
 /// (`lightcraft_engine::import::EXTENSIONS`), so the two can't drift apart (issue #1080).
 pub fn expand_paths(paths: &[String]) -> Vec<String> {
-    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().to_string();
     let mut out = Vec::new();
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
-            let w =
-                lightcraft_engine::walk::files_in(path, None, lightcraft_engine::walk::Limits::default(), lightcraft_engine::import::is_supported);
-            out.extend(w.files.iter().map(|f| absolute(f)));
+            out.extend(walk::files_in(path, None, Limits::default(), is_supported).files.iter().map(|f| absolute(f)));
         } else {
             // Explicit files are kept even with unknown extensions (the probe decides).
             out.push(absolute(path));
         }
     }
     out
+}
+
+/// Expand MCP startup inputs, returning the files and warnings for partial folder scans.
+/// An unreadable input folder, or an incomplete scan that found no files, prevents startup.
+pub fn expand_startup_paths(paths: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    for input in paths {
+        let path = Path::new(input);
+        let is_dir = match path.metadata() {
+            Ok(metadata) => metadata.is_dir(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(format!("cannot access {input}: {e}")),
+        };
+        if !is_dir {
+            files.push(absolute(path));
+            continue;
+        }
+        let mut root_readable = false;
+        let mut incomplete = false;
+        let walked = walk::files_in_noting(path, None, Limits::default(), is_supported, &mut |folder, entries, complete, _| {
+            root_readable |= folder == path && (complete || !entries.is_empty());
+            incomplete |= !complete;
+            true
+        });
+        // A complete empty listing is readable; a refused or wholly failed listing is not.
+        if !root_readable {
+            return Err(format!("cannot read folder {input}"));
+        }
+        if walked.unreadable != 0 {
+            warnings.push(format!("could not read {} subfolder(s) in {input}", walked.unreadable));
+        }
+        if walked.truncated {
+            warnings.push(format!("folder scan reached its limit in {input}"));
+        } else if incomplete {
+            warnings.push(format!("could not read every directory entry in {input}"));
+        }
+        files.extend(walked.files.iter().map(|f| absolute(f)));
+    }
+    if files.is_empty() && !warnings.is_empty() {
+        return Err(format!("folder scan was incomplete and found no photos ({})", warnings.join(". ")));
+    }
+    Ok((files, warnings))
+}
+
+fn absolute(path: &Path) -> String {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned()
 }
 
 /// Encode by extension: `.png` (default), `.jpg`/`.jpeg` (quality), `.tif`/`.tiff`, `.webp` (lossless),
