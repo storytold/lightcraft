@@ -493,6 +493,15 @@ fn element_form_bw_and_incremental_wb() {
 }
 
 #[test]
+fn incremental_temperature_minus_15_gives_5000k() {
+    // One incremental step is 100 K, so -15 from 6500 K is 5000 K.
+    let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+             crs:IncrementalTemperature="-15"/>"#;
+    let rendered = apply_partial(&DevelopSettings::default(), &to_partial(&props(x), Target::Rendered), 1.0);
+    assert!((rendered.wb.temp - 5000.0).abs() < 50.0, "{}", rendered.wb.temp);
+}
+
+#[test]
 fn named_wb_and_already_applied() {
     let x = r#"<rdf:Description xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
              crs:WhiteBalance="Daylight" crs:Temperature="5500" crs:Tint="10" crs:AlreadyApplied="True"/>"#;
@@ -775,6 +784,19 @@ fn lightroom_profile_bookkeeping_is_not_reported() {
     // a lens profile's strength away from 100 % is an adjustment we don't carry over
     let scaled = preset_packet(r#"crs:LensProfileDistortionScale="60""#, "");
     assert_eq!(unmapped(&scaled), ["LensProfileDistortionScale"]);
+}
+
+/// Only outright digests of LightCraft's own state are non-rendering: a dropped local
+/// correction changes the render whatever its component is named (#3050).
+#[test]
+fn only_outright_digests_are_non_rendering() {
+    assert!(non_rendering("AutoToneDigest"));
+    // Lightroom writes these beside their digests: checksums too, just not suffix-shaped
+    assert!(non_rendering("AutoToneDigestNoSat"));
+    assert!(non_rendering("InputDigestVersion"));
+    assert!(!non_rendering("ColorVariance"), "the Variance slider is an adjustment");
+    assert!(!non_rendering("Spot: FutureDigest"), "a dropped spot changes the render");
+    assert!(!non_rendering("Mask: FutureDigest"), "so does a dropped mask");
 }
 
 #[test]

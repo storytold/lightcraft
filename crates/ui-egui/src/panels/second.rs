@@ -1,14 +1,24 @@
-//! The second window (Window ▸ Second Window): a selected, previewed or locked photo, fitted, in its own window —
-//! for a second display while the main window shows the grid or the tools.
+//! Window ▸ Second Window has its own view and shares the main selection and sort order.
+
+mod views;
 
 use egui::{Color32, Rect, pos2, vec2};
 
 use crate::LightcraftApp;
 use crate::i18n::tr;
 use crate::render::Slot;
-use crate::state::SecondFollow;
+use crate::state::{SecondFollow, SecondView};
 use lightcraft_catalog::PhotoId;
 use serde_json::{Value, json};
+
+pub(crate) const PHOTO_WIDGET_PREFIX: &str = "secondPhoto:";
+
+fn parse_view(p: &Value) -> Result<Option<SecondView>, String> {
+    p.get("view")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value(v.clone()).map_err(|_| "view.secondWindow: view must be loupe, grid, compare or survey".to_owned()))
+        .transpose()
+}
 
 /// Prefer a pointed-at cell over a keyboard-focused one, independent of paint order.
 pub(crate) fn thumbnail(app: &mut LightcraftApp, id: PhotoId, response: &egui::Response) {
@@ -40,10 +50,11 @@ fn choice(mode: SecondFollow) -> usize {
 }
 
 pub(crate) fn inspect(app: &LightcraftApp) -> Value {
-    json!({"show": app.ui.second_window, "mode": MODES[choice(app.ui.second_follow)].1, "id":target(app)})
+    json!({"show": app.ui.second_window, "view": app.ui.second_view, "mode": MODES[choice(app.ui.second_follow)].1, "id":target(app)})
 }
 
 pub(crate) fn configure(app: &mut LightcraftApp, p: &Value, show: Option<bool>) -> Result<Value, String> {
+    let view = parse_view(p)?;
     let mode = p.get("mode").filter(|v| !v.is_null());
     let reference = p.get("id").filter(|v| !v.is_null());
     if reference.is_some() && mode.and_then(Value::as_str) != Some("locked") {
@@ -66,15 +77,27 @@ pub(crate) fn configure(app: &mut LightcraftApp, p: &Value, show: Option<bool>) 
             _ => return Err("view.secondWindow: mode must be normal, live or locked".into()),
         };
     }
-    app.ui.second_window = show.unwrap_or(mode.is_some() || !app.ui.second_window);
+    if let Some(view) = view.or_else(|| mode.map(|_| SecondView::Loupe)) {
+        app.ui.second_view = view;
+    }
+    app.ui.second_window = show.unwrap_or(view.is_some() || mode.is_some() || !app.ui.second_window);
+    if !app.ui.second_window || app.ui.second_view != SecondView::Compare {
+        app.ui.second_compare = None;
+    }
     Ok(inspect(app))
 }
 
 /// Show the optional second window: an immediate viewport titled "LightCraft — Second Window"
-/// whose body draws the chosen photo fitted. Closing a real window turns the option off;
+/// with an independent view selector. Closing a real window turns the option off;
 /// embedded web and headless hosts get a floating window instead.
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // The main grid has already kept last frame's other visible cells.
+    app.renderer.second_grid.clear();
     if !app.ui.second_window {
+        app.renderer.release_second_tiles();
+        if app.renderer.wanted(Slot::Second).is_some() {
+            app.renderer.forget(Slot::Second);
+        }
         return;
     }
     let vid = egui::ViewportId::from_hash_of("lightcraft-second-window");
@@ -86,17 +109,65 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(t.chrome)).show(ui, |ui| body(app, ui));
         if class != egui::ViewportClass::EmbeddedWindow && ui.ctx().input(|i| i.viewport().close_requested()) {
             app.ui.second_window = false;
+            app.ui.second_compare = None;
         }
     });
 }
 
-/// Draw the second window's content: register `view:secondWindow`, request a loupe render sized
-/// for the window and fit the chosen photo to it.
 fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    const VIEWS: [(&str, &str, SecondView); 4] = [
+        ("Loupe", "loupe", SecondView::Loupe),
+        ("Grid", "grid", SecondView::Grid),
+        ("Compare", "compare", SecondView::Compare),
+        ("Survey", "survey", SecondView::Survey),
+    ];
+    let choices = VIEWS.map(|(label, key, _)| (label, key));
+    let selected = VIEWS.iter().position(|v| v.2 == app.ui.second_view);
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let widest = choices
+        .iter()
+        .map(|(label, _)| ui.painter().layout_no_wrap(crate::i18n::tr(label).to_owned(), t.semibold(11.5), t.text).size().x)
+        .fold(0.0, f32::max)
+        + 2.0 * ui.spacing().button_padding.x;
+    let per_row = if ui.available_width() >= 4.0 * widest {
+        4
+    } else if ui.available_width() >= 2.0 * widest {
+        2
+    } else {
+        1
+    };
+    if let Some(i) = crate::widgets::segmented(ui, "secondView", &choices, selected, per_row)
+        && let Err(e) = app.run("view.secondWindow", json!({"view": VIEWS[i].2}))
+    {
+        app.toast(ui.ctx(), e);
+    }
+    if app.ui.second_view == SecondView::Loupe {
+        loupe(app, ui);
+        app.renderer.release_second_tiles();
+        return;
+    }
+    let area = ui.available_rect_before_wrap();
+    if !area.is_positive() || !super::detail::host::live(ui) {
+        return;
+    }
+    crate::widgets::register(ui, "view:secondWindow", area);
+    ui.painter().rect_filled(area, 0.0, t.canvas);
+    if app.renderer.wanted(Slot::Second).is_some() {
+        app.renderer.forget(Slot::Second);
+    }
+    if app.ui.second_view == SecondView::Grid {
+        views::grid(app, ui);
+        app.renderer.release_second_tiles();
+    } else {
+        views::tiles(app, ui);
+    }
+}
+
+fn loupe(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let width = ui.available_width() / MODES.len() as f32;
     let fits = MODES.iter().all(|(label, _)| {
-        let text = ui.painter().layout_no_wrap(tr(label).to_string(), t.semibold(11.5), t.text);
+        let text = ui.painter().layout_no_wrap(tr(label).to_string(), crate::widgets::text_button_font(ui), t.text);
         text.size().x + ui.spacing().button_padding.x * 2.0 <= width
     });
     let per_row = if fits { MODES.len() } else { 1 };
@@ -116,34 +187,70 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let label = ui.add(egui::Label::new(&status).truncate());
     crate::widgets::announce_live(&label);
     let area = ui.available_rect_before_wrap();
-    if !area.is_positive() {
+    if !area.is_positive() || !super::detail::host::live(ui) {
         return;
     }
     crate::widgets::register(ui, "view:secondWindow", area);
     let response = ui.allocate_rect(area, egui::Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &status));
     ui.painter().rect_filled(area, 0.0, t.canvas);
-    let Some(id) = photo else { return };
+    if let Some(id) = photo {
+        let _ = fit_photo(app, ui, id, area, Slot::Second);
+    } else if app.renderer.wanted(Slot::Second).is_some() {
+        app.renderer.forget(Slot::Second);
+    }
+}
+
+/// Draw a fitted render specific to this window, without disturbing another
+/// view's zoom, pan, or work in progress for the same photo. Return the drawn
+/// rectangle and the key we need, even when drawing an older texture.
+fn fit_photo(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId, area: Rect, slot: Slot) -> (Option<Rect>, Option<u64>) {
     // a render sized for this window
     let ppp = ui.ctx().pixels_per_point();
     let side = super::detail::texture_side(ui.ctx()).clamp(64, 4096);
     let (w, h) = (((area.width() * ppp) as usize).clamp(64, side), ((area.height() * ppp) as usize).clamp(64, side));
-    if let Some(job) = app.session.loupe_job(id, w, h, true).map(|j| app.renderer.job_for(Slot::Second, j))
-        && app.renderer.textures.get(&Slot::Second).is_none_or(|t| t.key != job.key)
-        && !app.renderer.is_pending(Slot::Second)
+    let job = app.session.loupe_job(id, w, h, true).map(|j| app.renderer.job_for(slot, j));
+    let requested = job.as_ref().map(|j| j.key);
+    if let Some(job) = job
+        && app.renderer.textures.get(&slot).is_none_or(|t| t.key != job.key)
+        && !app.renderer.is_pending(slot)
     {
-        app.renderer.request(Slot::Second, job, 95);
+        // tiles queue as the main window's Compare and Survey tiles do
+        let priority = if matches!(slot, Slot::SecondTile(_)) { 60 } else { 95 };
+        app.renderer.request(slot, job, priority);
     }
     let mine = |s: Slot| app.renderer.textures.get(&s).filter(|t| t.photo == id);
     // Main can be explicitly zoomed while this automatic Fit view is open. Do not borrow
     // its nearest sampler: use the smooth thumbnail until this window's render is ready.
-    let tex =
-        mine(Slot::Second).or_else(|| app.renderer.main_for_fit(id, [area.width() * ppp, area.height() * ppp])).or_else(|| app.renderer.thumb(id));
-    if let Some(t) = tex {
+    let tex = mine(slot).or_else(|| app.renderer.main_for_fit(id, [area.width() * ppp, area.height() * ppp])).or_else(|| app.renderer.thumb(id));
+    let drawn = tex.map(|t| {
         // (the frame's size: a GPU-resident render's `tex` is only a placeholder)
         let [tw, th] = t.size.map(|n| n.max(1));
         let s = (area.width() / tw as f32).min(area.height() / th as f32);
         let r = Rect::from_center_size(area.center(), vec2(tw as f32 * s, th as f32 * s));
         ui.painter().image(t.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-    }
+        r
+    });
+    (drawn, requested)
+}
+
+#[test]
+fn a_second_window_in_another_viewport_cannot_queue_a_click_in_the_main_window() {
+    let photos = crate::tests_fixtures::SyntheticLibrary::new("second-native-click");
+    let mut app = photos.app();
+    let photo = app.session.active().unwrap();
+    app.ui.second_window = true;
+    app.ui.second_view = SecondView::Grid;
+    let ctx = egui::Context::default();
+    app.install_framework(&ctx);
+    let child = egui::ViewportId::from_hash_of("second");
+    let mut input = crate::headless::HeadlessView::raw_input(vec2(800.0, 600.0), 1.0, 0.0, Vec::new());
+    input.viewport_id = child;
+    input.viewports.entry(child).or_default().parent = Some(egui::ViewportId::ROOT);
+    ctx.run_ui(input, |ui| body(&mut app, ui)).drop_without_applying_deltas();
+    (app.widgets, app.widget_hits) = crate::widgets::take_registries(&ctx);
+    assert!(app.renderer.second_grid.contains(&photo));
+    let click = json!({"id": format!("secondPhoto:{}", photo.0)});
+    assert!(crate::control::gesture_events(&mut app, &ctx, "ui.clickWidget", &click).is_err());
+    assert!(app.synthetic.is_empty());
 }
