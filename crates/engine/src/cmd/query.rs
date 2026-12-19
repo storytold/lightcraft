@@ -477,19 +477,14 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(read "presets.list", "List Presets", [], None, "{}", always, |s, _| {
             Ok(Value::Array(s.presets.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": p.favorite, "builtin": p.builtin})).collect()))
         }),
-        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then imported LUTs and XMP profiles marked `imported`; colorTable: notSupported | missing when an XMP profile's colour table can't be used) with its group and favourite flag", always, |s, _| {
+        cmd!(read "profiles.list", "List Profiles", [], None, "{} — every profile (built-in, then imported LUTs and XMP profiles marked `imported`; colorTable: supported | notSupported | missing | unreadable for an XMP profile with a colour table, tableError, curveAssumed, cameraModel, and all of it in words as note) with its group and favourite flag", always, |s, _| {
             let favorite = |id: &str| s.profile_favorites.iter().any(|f| f == id);
             let builtin = crate::presets::PROFILES.iter().map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(p.id)}));
             // imported LUT profiles too (#618), marked as in `profiles.menu`
-            // (a profile read from XMP whose colour table can't be used says so: `colorTable`)
+            // (a profile read from XMP with a colour table says whether it is used: `colorTable`)
             let imported = s.lut_profiles.iter().map(|p| {
                 let mut v = json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(&p.id), "imported": true});
-                if let Some(t) = p.missing_table() {
-                    v["colorTable"] = json!(t);
-                }
-                if let Some(m) = p.camera_model() {
-                    v["cameraModel"] = json!(m);
-                }
+                p.report_fields_in(&mut v, &s.media.imported_profiles);
                 v
             });
             Ok(Value::Array(builtin.chain(imported).collect()))
@@ -561,6 +556,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if crate::files::set_hot_pixel_limit(share) {
                     // decoded with the old limit, and their render keys change
                     s.media.clear_sources();
+                    // and so do the names of the denoised pictures of photos that remove hot pixels (#5650)
+                    s.denoise_hot_pixel_limit_changed();
                     // (and the preset previews' Auto white balance worked out on those pixels)
                     s.auto_wb_memo.clear();
                 }

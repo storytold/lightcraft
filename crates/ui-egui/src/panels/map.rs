@@ -1884,6 +1884,7 @@ fn drop_indicator(p: &Painter, t: &Tokens, at: Pos2, n: usize) {
 }
 
 fn render_top_filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, map_ui: &mut crate::state::MapUi, center: LatLon) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     let bar_rect = filter_bar_box(canvas);
     crate::widgets::register(ui, "map:filterBar", bar_rect);
@@ -1903,9 +1904,9 @@ fn render_top_filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let mut chosen = None;
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
     bar_ui.horizontal_centered(|ui| {
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         ui.label(egui::RichText::new(crate::i18n::tr("Location Filter:")).strong().color(t.text));
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
 
         let filters = [
             (LocationFilter::VisibleOnMap, "Visible On Map", count("visible")),
@@ -1924,7 +1925,7 @@ fn render_top_filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(10.0);
+            ui.add_space(gap.item);
             ui.label(egui::RichText::new(format!("{:.4}°, {:.4}°", center.lat, center.lon)).small().color(t.text_dim));
         });
     });
@@ -1943,6 +1944,7 @@ pub const TOOLBAR_ITEMS: [(&str, &str); 6] =
     [("style", "Map Style"), ("tracklog", "Tracklog"), ("fit", "Fit to Photos"), ("zoom", "Zoom"), ("pins", "Hide Pins"), ("lock", "Lock Markers")];
 
 fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, map_ui: &mut crate::state::MapUi, zoom: &mut f64) -> bool {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let mut fit_clicked = false;
     let hidden = map_ui.toolbar_hidden.clone();
     let shown = |key: &str| !hidden.iter().any(|h| h == key);
@@ -1956,7 +1958,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
     bar_ui.horizontal_centered(|ui| {
         // first, so it stays reachable when the bar is wider than the map: what the bar shows
-        ui.add_space(6.0);
+        ui.add_space(gap.item);
         // the navigator panel folds and unfolds as the Library's side panel does (its sidebar button)
         let nav = "Show/hide the Navigator and Saved Locations panel (O)";
         if crate::widgets::icon_button(ui, "map:navigator:toggle", Icon::Sidebar, vec2(24.0, 24.0), map_ui.navigator_open, true, nav).clicked() {
@@ -1976,7 +1978,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
         let current = app.session.map.effective_source();
         let max_zoom = f64::from(current.max_zoom());
         if shown("style") {
-            ui.add_space(12.0);
+            ui.add_space(gap.section);
             ui.label(egui::RichText::new(crate::i18n::tr("Map Style:")).small().color(t.text_dim));
             // only the sources usable now: the Esri layers are not offered (docs/map.md)
             let offered = app.session.map.offered();
@@ -1993,7 +1995,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
             }
         }
         if shown("tracklog") {
-            ui.add_space(12.0);
+            ui.add_space(gap.section);
             // the menu's Recent Tracklogs (Clear, and on the web a load) change app.ui.map, which this
             // frame's map_ui overwrites at its end: run it on the frame's list and keep what it leaves
             app.ui.map.recent_tracks = map_ui.recent_tracks.clone();
@@ -2001,13 +2003,13 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
             map_ui.recent_tracks = app.ui.map.recent_tracks.clone();
         }
         if shown("fit") {
-            ui.add_space(6.0);
+            ui.add_space(gap.item);
             let fit = ui.add(egui::Button::new(crate::i18n::tr("Fit to Photos")).frame_when_inactive(false));
             crate::widgets::register(ui, "map:fit", fit.rect);
             fit_clicked = fit.clicked();
         }
         if shown("zoom") {
-            ui.add_space(12.0);
+            ui.add_space(gap.section);
             if ui.add(egui::Button::new("-").frame_when_inactive(false)).clicked() {
                 *zoom = (*zoom - 1.0).max(min_zoom(max_zoom));
             }
@@ -2018,7 +2020,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
             }
         }
         if shown("pins") {
-            ui.add_space(12.0);
+            ui.add_space(gap.section);
             let pins_btn = ui.selectable_label(!map_ui.show_pins, crate::i18n::tr("Hide Pins"));
             crate::widgets::register(ui, "map:hidePins", pins_btn.rect);
             if pins_btn.on_hover_text(crate::i18n::tr("Hide the photo pins (H); saved locations and the track log stay")).clicked() {
@@ -2026,7 +2028,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
             }
         }
         if shown("lock") {
-            ui.add_space(6.0);
+            ui.add_space(gap.item);
             let lock_btn = ui.selectable_label(map_ui.locked, crate::i18n::tr("Lock Markers"));
             crate::widgets::register(ui, "map:lockMarkers", lock_btn.rect);
             if lock_btn.on_hover_text(crate::i18n::tr("Pins can't be dragged to move photos")).clicked() {
@@ -2129,6 +2131,7 @@ fn render_legend_overlay(ui: &mut egui::Ui, canvas: Rect, _map_ui: &mut crate::s
 }
 
 fn render_loupe_popover(app: &mut LightcraftApp, ui: &mut egui::Ui, pin_pos: Pos2, photo_id: PhotoId, map_ui: &mut crate::state::MapUi) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     let card_w = 230.0;
     let card_h = 100.0;
@@ -2142,29 +2145,29 @@ fn render_loupe_popover(app: &mut LightcraftApp, ui: &mut egui::Ui, pin_pos: Pos
     let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_rect));
 
     card_ui.vertical(|ui| {
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             ui.label(egui::RichText::new(&ph.file_name).strong().color(t.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
+                ui.add_space(gap.item);
                 if ui.add(egui::Button::new("X").frame_when_inactive(false)).clicked() {
                     map_ui.active_pin_photo = None;
                 }
             });
         });
 
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         if let Some(ref cap) = ph.captured {
             ui.horizontal(|ui| {
-                ui.add_space(8.0);
+                ui.add_space(gap.item);
                 ui.label(egui::RichText::new(cap).small().color(t.text_dim));
             });
         }
 
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             if ui.button(crate::i18n::tr("Open in Detail")).clicked() {
                 app.ui.view = ViewMode::Detail;
             }
@@ -2191,6 +2194,7 @@ fn render_left_navigator(
     let (rect, canvas_rect) = rects;
     let (left_w, nav_h) = nav_dims;
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let left_rect = Rect::from_min_size(rect.min, vec2(left_w, rect.height()));
 
     ui.painter().rect_filled(left_rect, 0.0, t.chrome);
@@ -2225,15 +2229,16 @@ fn render_left_navigator(
     panel_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
     panel_ui.vertical(|ui| {
         // Navigator mini-map header
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             ui.label(egui::RichText::new(crate::i18n::tr("Navigator")).strong().color(t.text));
         });
 
-        ui.add_space(4.0);
-        let mini_w = left_w - 16.0;
-        let mini_rect = Rect::from_min_size(pos2(left_rect.left() + 8.0, ui.cursor().top()), vec2(mini_w, nav_h));
+        ui.add_space(gap.row);
+        // the mini-map lines up with the header's title, inset by the same gap on both sides
+        let mini_w = left_w - 2.0 * gap.item;
+        let mini_rect = Rect::from_min_size(pos2(left_rect.left() + gap.item, ui.cursor().top()), vec2(mini_w, nav_h));
         let nav_resp = ui.allocate_rect(mini_rect, Sense::click_and_drag());
 
         let nav_max = f64::from(app.session.map.effective_source().max_zoom().saturating_sub(2).max(1));
@@ -2281,7 +2286,7 @@ fn render_left_navigator(
         // Frame
         ui.painter().rect_stroke(mini_rect, 4.0, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
 
-        ui.add_space(14.0);
+        ui.add_space(gap.section);
         // the saved locations above, the albums below (open: about half the space left), so the
         // source can change without leaving the map; only the space below the mini-map is shared,
         // and when it is short the saved locations give way first (down to none), never overlapping
@@ -2312,6 +2317,7 @@ const ALBUMS_HEADER_H: f32 = 28.0;
 /// sidebar does for its list: it follows an album drag, scrolls while one is held near its edge, offers the
 /// top level as a drop target and opens the folders down to an album just made.
 fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state::MapUi) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     use crate::panels::left;
     let t = Tokens::get(ui.ctx());
     // (with the sidebar drawn, it adopts the drag and takes the reveal: its list is the one that shows them)
@@ -2324,9 +2330,9 @@ fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state:
         map_ui.albums_open = true;
     }
     ui.painter().line_segment([ui.max_rect().left_top(), ui.max_rect().right_top()], Stroke::new(1.0, t.button_border));
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     let header = ui.horizontal(|ui| {
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         let open = map_ui.albums_open;
         let name = crate::i18n::tr("Albums");
         let toggle = crate::widgets::icon_button(

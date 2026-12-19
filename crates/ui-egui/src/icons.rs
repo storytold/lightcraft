@@ -16,6 +16,8 @@ pub enum Icon {
     Cloud,
     Sliders,
     Crop,
+    LockClosed,
+    LockOpen,
     Eraser,
     Mask,
     Eye,
@@ -315,6 +317,18 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(6.0, 2.5), (6.0, 14.0), (17.5, 14.0)]);
             pen.line(&[(2.5, 6.0), (14.0, 6.0), (14.0, 17.5)]);
             pen.line(&[(15.5, 2.0), (17.5, 4.0), (15.5, 6.0)]);
+        }
+        LockClosed | LockOpen => {
+            pen.rect(3.5, 9.0, 16.5, 17.5, 1.8);
+            pen.dot(10.0, 12.5, 1.1);
+            pen.line(&[(10.0, 12.5), (10.0, 14.5)]);
+            let closed = icon == LockClosed;
+            let x = if closed { 10.0 } else { 6.0 };
+            pen.arc(x, 5.5, 3.5, 180.0, 360.0);
+            pen.line(&[(x + 3.5, 5.5), (x + 3.5, 9.0)]);
+            if closed {
+                pen.line(&[(x - 3.5, 5.5), (x - 3.5, 9.0)]);
+            }
         }
         Eraser => {
             pen.closed(&[(3.0, 12.0), (10.0, 5.0), (16.0, 11.0), (11.0, 16.0), (7.0, 16.0)]);

@@ -329,7 +329,7 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let pad = crate::widgets::panel_margin(0.0, gap.row);
     let note = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
-        ui.add(egui::Label::new(RichText::new(crate::i18n::tr(text)).size(11.0).color(color)).wrap());
+        ui.add(egui::Label::new(RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, craft::theme::TypeRole::Caption)).color(color)).wrap());
     };
     match state {
         PhotoState::NotApplicable | PhotoState::Ready => {}

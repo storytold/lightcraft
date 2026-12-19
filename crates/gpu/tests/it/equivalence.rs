@@ -1801,6 +1801,45 @@ fn lut_profiles_match() {
     }
 }
 
+/// Profiles with a colour table render on the GPU as on the CPU, the table baked for the render's output: in SDR into
+/// the output space and into a display's, and in HDR into the output space (the float HDR render doesn't go into a
+/// display's space, so there is no display case for it; `lut_profiles_match` covers `.cube` LUTs only). Tables that clip
+/// to their space (sRGB, and Rec. 2020: wider than the output, baked past SDR white in HDR) and one that extends it,
+/// at Amounts within and past full strength.
+#[test]
+fn colour_table_profiles_match() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 900, 600);
+    let mut info = SourceInfo { raw: true, ..Default::default() };
+    let curved = |c: [f64; 3]| [c[0].powf(1.3), (0.7 * c[1] + 0.3 * c[2]).sqrt(), c[2] * (0.6 + 0.4 * c[0])];
+    let tables = [("lut:gpu-test-table-clip", 0, 0), ("lut:gpu-test-table-extend", 0, 1), ("lut:gpu-test-table-clip-2020", 4, 0)];
+    for (id, primaries, gamut) in tables {
+        let text = lightcraft_pipeline::color_table::decode::encode::table(17, curved, (primaries, 1, gamut, 0.0, 2.0));
+        let table = lightcraft_pipeline::color_table::decode(&text).unwrap();
+        info.profiles.set(id, lightcraft_pipeline::imported::Registration { table: Some(table), ..Default::default() });
+    }
+    let req = RenderRequest::fit(640, 640);
+    let display = RenderRequest { display: lightcraft_pipeline::DisplaySpace::of(lightcraft_pipeline::OutputSpace::DisplayP3, 7), ..req };
+    assert!(display.display.is_some());
+    for (id, ..) in tables {
+        for amount in [60.0, 100.0, 150.0] {
+            let mut s = DevelopSettings::default();
+            saturated(&mut s);
+            s.profile.id = id.into();
+            s.profile.amount = amount;
+            check(&format!("{id} {amount} SDR"), &src, &info, &s, &req);
+            check(&format!("{id} {amount} SDR on a display"), &src, &info, &s, &display);
+            s.hdr.enabled = true;
+            s.hdr.max_ev = 3.0;
+            s.light.exposure = 1.5;
+            let over = !id.ends_with("-clip");
+            check_hdr(&format!("{id} {amount} HDR"), &src, &info, &s, &req, over);
+        }
+    }
+}
+
 /// [`check`] for the float HDR render, compared on the sRGB curve (unbounded above SDR white) in
 /// 8-bit steps. `over`: the samples must leave SDR.
 fn check_hdr(name: &str, src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest, over: bool) {
@@ -1861,31 +1900,104 @@ fn hdr_float_render_matches() {
     }
     let mut with_lut = raw.clone();
     with_lut.profiles.set("lut:gpu-test-hdr", lightcraft_pipeline::imported::Registration { lut: Some(look_lut(17, 1.0)), ..Default::default() });
-    let cases: [(&str, Edit); 7] = [
-        ("HDR vignette out", |s| s.vignette.amount = -40.0),
-        ("HDR vignette lighten", |s| s.vignette.amount = 40.0),
-        ("HDR saturated", saturated),
-        ("HDR curves", |s| {
-            s.curve.master = vec![Point::new(0.0, 0.05), Point::new(0.5, 0.55), Point::new(1.0, 0.95)];
-            s.curve.blue = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.45), Point::new(1.0, 1.0)];
-            s.curve.refine_saturation = 20.0;
-        }),
-        ("HDR grain", |s| {
-            s.grain.amount = 50.0;
-            s.grain.size = 40.0;
-            s.grain.roughness = 60.0;
-        }),
-        ("HDR LUT", |s| {
-            s.profile.id = "lut:gpu-test-hdr".into();
-            s.profile.amount = 80.0;
-        }),
-        ("HDR peak 1 stop", |s| s.hdr.max_ev = 1.0),
+    // profiles' colour tables: one that clips to its space (sRGB: nothing above SDR white is
+    // inside it), one that extends it, and one that clips to a wider space than the output's
+    // (Rec. 2020: an HDR colour inside it keeps its headroom, baked past SDR white)
+    let swap = |c: [f64; 3]| [c[1], c[0], c[2]];
+    for (id, primaries, gamut) in [("lut:gpu-test-hdr-clip", 0, 0), ("lut:gpu-test-hdr-extend", 0, 1), ("lut:gpu-test-hdr-clip-2020", 4, 0)] {
+        let text = lightcraft_pipeline::color_table::decode::encode::table(9, swap, (primaries, 1, gamut, 0.0, 2.0));
+        let table = lightcraft_pipeline::color_table::decode(&text).unwrap();
+        with_lut.profiles.set(id, lightcraft_pipeline::imported::Registration { table: Some(table), ..Default::default() });
+    }
+    // (name, edit, whether samples leave SDR)
+    let cases: [(&str, Edit, bool); 11] = [
+        ("HDR vignette out", |s| s.vignette.amount = -40.0, true),
+        ("HDR vignette lighten", |s| s.vignette.amount = 40.0, true),
+        ("HDR saturated", saturated, true),
+        (
+            "HDR curves",
+            |s| {
+                s.curve.master = vec![Point::new(0.0, 0.05), Point::new(0.5, 0.55), Point::new(1.0, 0.95)];
+                s.curve.blue = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.45), Point::new(1.0, 1.0)];
+                s.curve.refine_saturation = 20.0;
+            },
+            true,
+        ),
+        (
+            "HDR grain",
+            |s| {
+                s.grain.amount = 50.0;
+                s.grain.size = 40.0;
+                s.grain.roughness = 60.0;
+            },
+            true,
+        ),
+        (
+            "HDR LUT",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr".into();
+                s.profile.amount = 80.0;
+            },
+            true,
+        ),
+        (
+            "HDR colour table that clips",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr-clip".into();
+                s.profile.amount = 100.0;
+            },
+            false,
+        ),
+        // a Rec. 2020 table that clips, in sRGB output: colours inside its space keep their headroom
+        (
+            "HDR colour table that clips to a wider space",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
+                s.profile.amount = 100.0;
+            },
+            true,
+        ),
+        // saturated colours of that space have negative sRGB components: the bake reaches below 0 for them too
+        (
+            "HDR saturated colour table that clips to a wider space",
+            |s| {
+                saturated(s);
+                s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
+                s.profile.amount = 100.0;
+            },
+            true,
+        ),
+        (
+            "HDR colour table that extends",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr-extend".into();
+                s.profile.amount = 100.0;
+            },
+            true,
+        ),
+        ("HDR peak 1 stop", |s| s.hdr.max_ev = 1.0, true),
     ];
-    for (name, edit) in cases {
+    for (name, edit, over) in cases {
         let mut s = hdr(Process::LATEST);
         edit(&mut s);
-        check_hdr(name, &src, &with_lut, &s, &req, true);
+        check_hdr(name, &src, &with_lut, &s, &req, over);
     }
+    // colours outside the Rec. 2020 table's space (bright, saturated: past what its space reaches in the sRGB output,
+    // so outside its bake's domain) are held to the table's space where the table clips them (`lut_hold`), as the CPU
+    // holds them (`ClipSpace::hold`), never to the bake's domain channel by channel first
+    let vivid = Arc::new(Rgb32f::from_fn(96, 64, |x, y| {
+        let k = 0.5 + 6.0 * x as f32 / 95.0;
+        match y / 16 {
+            0 => [k, 0.0, 0.0],
+            1 => [0.02, k, 0.05],
+            2 => [0.1 * k, 0.0, k],
+            _ => [k, 0.6 * k, 0.0],
+        }
+    }));
+    let mut s = hdr(Process::LATEST);
+    s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
+    s.profile.amount = 100.0;
+    check_hdr("HDR colours outside a clipping table's space", &vivid, &with_lut, &s, &req, true);
     // a profile made for SDR only: the photo's darkening vignette darkens the range up to SDR white and keeps the
     // headroom above it (`VIG_KEEP`), in each style
     // (a look that changes the photo, at Amount 100: an empty one, or one at 0 %, isn't in the render at all, and being
