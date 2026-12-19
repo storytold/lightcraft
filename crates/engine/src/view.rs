@@ -1,6 +1,6 @@
 //! Library view state: what the grid shows and what is selected.
 
-use lightcraft_catalog::{AlbumId, Catalog, Filter, PhotoId};
+use lightcraft_catalog::{AlbumId, Catalog, Filter, PhotoId, SortKey};
 use serde::{Deserialize, Serialize};
 
 /// The "My Photos" source in the left panel.
@@ -36,6 +36,16 @@ pub struct Browse {
 pub const RECENT_DAYS: i64 = 30;
 
 impl LibrarySource {
+    /// The date the grid's headings (and `library.groups`) go by in this source when the view is sorted by `sort`; `None` = no headings.
+    pub fn group_key(&self, sort: SortKey) -> Option<SortKey> {
+        match self {
+            LibrarySource::RecentlyDeleted => None,
+            // always listed by import, whatever the sort
+            LibrarySource::RecentlyAdded => Some(SortKey::ImportDate),
+            _ => Some(sort),
+        }
+    }
+
     pub fn to_filter(&self, f: &Filter, cat: &Catalog) -> Filter {
         let mut f = f.clone();
         match self {
@@ -212,6 +222,11 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     }
     if let Some(c) = f.virtual_copy {
         add(if c { "Virtual copies".into() } else { "Originals".into() }, json!({"virtualCopy": Null}));
+    }
+    if let Some(field) = &f.missing
+        && let Some(label) = lightcraft_catalog::rules::choice_label("missing", field)
+    {
+        add(format!("Missing {label}"), json!({"missing": Null}));
     }
     for (name, key, val) in
         [("Camera", "camera", &f.camera), ("Lens", "lens", &f.lens), ("Keyword", "keyword", &f.keyword), ("Person", "person", &f.person)]
