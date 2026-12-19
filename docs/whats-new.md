@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Smart album dialogs count their photos in the background
+- With the New Smart Album, Edit Smart Album or Create Smart Album dialog open while photos are imported or synchronized,
+  the dialog no longer counts the whole library on the main thread for each change the library makes. How many photos
+  match is counted in the background: the dialog shows "Counting…" until the first count is made, keeps showing the
+  last count with an "updating…" mark under it while the library changes, and shows the new count once it is made. If
+  a count fails, the dialog says "Couldn't count the photos". This holds for the desktop app whenever it can start a
+  background thread; the web version, and a desktop app that can't start one, still count on the main thread. The
+  Edit Smart Album view of an album saved to match nothing ("Allow saved rules to match photos") also still counts on
+  the main thread.
+
 ### Adding a curve point no longer bends the curve toward the pointer
 - Clicking the Tone Curve graph to add a point now puts it on the curve at the clicked spot's input value, as in
   Lightroom Classic, so a click no longer bends the curve toward the pointer (LightCraft Classic issue #340). The point
