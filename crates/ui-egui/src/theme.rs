@@ -499,7 +499,7 @@ pub fn font_definitions_with_chinese(craft: &'static [lightcraft_engine::CraftFo
 pub fn font_credits(chinese_loaded: bool) -> String {
     let mut families = vec!["Inter"];
     if !lightcraft_engine::CRAFT_FONTS.is_empty() {
-        families.push("the craft-fonts families");
+        families.push(crate::i18n::tr("the craft-fonts families"));
     }
     if chinese_loaded && !lightcraft_engine::CRAFT_FONTS.iter().any(|f| f.family == "Noto Sans CJK SC") {
         families.push("Noto Sans CJK SC");
