@@ -882,8 +882,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gain != 1.0) {
         c = c * gain;
     }
-    // (the shoulder's factor is read here, off the plain gain's pixel, and applied after Dehaze)
-    let shoulder = exposure_scale(c, gain, pf(F_EXPO_KNEE));
+    // (the shoulder's factor is read here, off the plain gain's pixel, and applied after Dehaze; a negative Dehaze
+    // adds its haze after it)
+    var shoulder = exposure_scale(c, gain, pf(F_EXPO_KNEE));
     let l_pre = log_l[i];
     let l0 = l_pre + ev;
 
@@ -949,7 +950,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             c = max((c - air * (1.0 - t)) / t, vec3<f32>(0.0));
         } else {
             let k = min(-dz, 1.0) * 0.7 * (0.35 + 0.65 * d);
-            c = c + (air * 0.9 - c) * k;
+            // the haze goes on after the compression, towards the airlight compressed the same way, so a darker
+            // pixel's larger factor can't lift it past a brighter neighbour (`adjust_scene_pixel`)
+            let air_c = air * exposure_scale(vec3<f32>(air), gain, pf(F_EXPO_KNEE));
+            c = c * shoulder;
+            shoulder = 1.0;
+            c = c + (air_c * 0.9 - c) * k;
         }
     }
     c = c * shoulder;
@@ -1113,7 +1119,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     f += (1.0 - f) * pf(F_VIG_HL) * sstep(0.4, 1.0, lum);
                 }
                 if (style == 2u) {
-                    d = d * (1.0 - (-amount) * t) + 0.0;
+                    f = 1.0 - (-amount) * t;
+                }
+                if (pu(F_VIG_KEEP) != 0u) {
+                    // the part up to SDR white darkens, the excess above it stays (an SDR-only profile in HDR)
+                    d = min(d, vec3<f32>(1.0)) * f + max(d - 1.0, vec3<f32>(0.0));
                 } else {
                     d = d * f;
                 }

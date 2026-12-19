@@ -2855,3 +2855,139 @@ fn a_thumbnail_error_after_an_online_only_quick_answer_replaces_it() {
     finish(&mut app, &work, &ctx, slot, result);
     assert_eq!(app.renderer.thumb_failure(id), Some("bad header"));
 }
+
+/// A profile imported again keeps the photo's `Arc` (only the session's profiles change), which is how a thumbnail
+/// record knows its photo: a profile whose content changed makes the records of the photos that use it stale, so the
+/// grid and filmstrip ask for their thumbnails again, while one imported again unchanged, or another profile
+/// changing, keeps them (and their cached pictures).
+#[test]
+fn a_profile_reimported_with_other_content_refreshes_its_photos_thumbnails() {
+    use lightcraft_pipeline::imported::{ImportedProfiles, Registration};
+    let look = |contrast: f64| {
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.light.contrast = contrast;
+        Registration { look: Some(lightcraft_pipeline::profiles::Look::new(&d, true)), ..Default::default() }
+    };
+    let mut catalog = Catalog::default();
+    let mut p = (*photo()).clone();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:thumb-refresh".into();
+    p.develop = Arc::new(d);
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut profiles = ImportedProfiles::default();
+    profiles.set("lut:thumb-refresh", look(20.0));
+    profiles.set("lut:thumb-other", look(10.0));
+    let mut r = Renderer::default();
+    r.follow_profiles(&profiles);
+    let remember = |r: &mut Renderer| {
+        r.remember_thumb(&ph, 384, 77, false, 10);
+        r.pending.insert(Slot::Thumb(PhotoId(1)), (77, 10));
+    };
+    remember(&mut r);
+    assert!(r.thumb_current(&ph, 384, 10));
+    // imported again unchanged (a new registration, the same content): still current
+    let mut again = profiles.clone();
+    again.set("lut:thumb-refresh", look(20.0));
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10), "an unchanged import keeps the thumbnail");
+    // another profile's content changed: still current
+    again.set("lut:thumb-other", look(-30.0));
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10), "another profile's change keeps it");
+    // this photo's profile changed: asked for again
+    again.set("lut:thumb-refresh", look(60.0));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the photo's profile changed: its thumbnail is stale");
+    // and once asked for again, it is current until the next change
+    remember(&mut r);
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10));
+    // deleted: stale too
+    again.remove("lut:thumb-refresh");
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the photo's profile was deleted");
+}
+
+/// A profile imported again with only its camera restriction changed renders otherwise for the photos it now fits or
+/// no longer fits: their thumbnail records are stale, as their render keys changed; imported again unchanged, they
+/// stay. (Before, the catalogues compared equal, so the grid kept the old thumbnails under the old keys.)
+#[test]
+fn a_profile_reimported_with_only_another_camera_refreshes_its_photos_thumbnails() {
+    use lightcraft_pipeline::imported::{ImportedProfiles, Registration};
+    let made_for = |camera: &str| Registration {
+        look: Some(lightcraft_pipeline::profiles::Look::new(&lightcraft_develop::DevelopSettings::default(), true)),
+        camera: Some(camera.to_string()),
+        ..Default::default()
+    };
+    let mut catalog = Catalog::default();
+    let mut p = (*photo()).clone();
+    p.meta.camera = "Synthetic S1".into();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:thumb-recamera".into();
+    p.develop = Arc::new(d);
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut profiles = ImportedProfiles::default();
+    profiles.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    let mut r = Renderer::default();
+    r.follow_profiles(&profiles);
+    let remember = |r: &mut Renderer| {
+        r.remember_thumb(&ph, 384, 77, false, 10);
+        r.pending.insert(Slot::Thumb(PhotoId(1)), (77, 10));
+    };
+    remember(&mut r);
+    let mut again = profiles.clone();
+    again.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    r.follow_profiles(&again);
+    assert!(r.thumb_current(&ph, 384, 10), "an unchanged import keeps the thumbnail");
+    // now made for this photo's camera: it renders with it from here on
+    again.set("lut:thumb-recamera", made_for("Synthetic S1"));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the profile now fits this photo: its thumbnail is stale");
+    remember(&mut r);
+    // and back to another camera: it renders without it again
+    again.set("lut:thumb-recamera", made_for("Synthetic X2"));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_current(&ph, 384, 10), "the profile no longer fits this photo");
+}
+
+/// The grid (and filmstrip, which asks the same way) after a profile is imported again: unchanged, the thumbnail it
+/// shows stays and no job is built; with other content, it is asked for again under a new key.
+#[test]
+fn the_grid_asks_again_only_when_its_photos_profile_content_changes() {
+    use lightcraft_pipeline::imported::Registration;
+    let look = |contrast: f64| {
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.light.contrast = contrast;
+        Registration { look: Some(lightcraft_pipeline::profiles::Look::new(&d, true)), ..Default::default() }
+    };
+    let mut s = Session::new();
+    s.media.imported_profiles.set("lut:grid-refresh", look(20.0));
+    let mut p = (*photo()).clone();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:grid-refresh".into();
+    p.develop = Arc::new(d);
+    let (mut app, work, ctx) = fixture_with(s, p);
+    request(&mut app);
+    let (slot, job) = take_job(&work);
+    let first = job.key;
+    finish(&mut app, &work, &ctx, slot, job.run());
+    request(&mut app);
+    assert_eq!(app.renderer.thumb_jobs_built, 1);
+    // imported again, the same content
+    app.session.media.imported_profiles.set("lut:grid-refresh", look(20.0));
+    app.renderer.poll(&ctx, &mut app.session);
+    for _ in 0..10 {
+        request(&mut app);
+    }
+    assert_eq!(app.renderer.thumb_jobs_built, 1, "an unchanged import keeps the thumbnail");
+    assert!(work.borrow().jobs.is_empty());
+    // imported again with other content
+    app.session.media.imported_profiles.set("lut:grid-refresh", look(60.0));
+    app.renderer.poll(&ctx, &mut app.session);
+    request(&mut app);
+    assert_eq!(app.renderer.thumb_jobs_built, 2, "the changed profile's thumbnail is asked for again");
+    let (_, job) = take_job(&work);
+    assert_ne!(job.key, first, "under the new content's key");
+}
