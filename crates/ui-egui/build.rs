@@ -109,7 +109,7 @@ mod credits {
     /// warning) when missing or malformed. Names come only from people.toml entries the JSON marks
     /// verified (`people_entry`).
     pub fn load() -> (Value, toml::Table) {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contributors");
+        let dir = std::path::Path::new("../../contributors");
         let json = read(&dir.join("contributors.json"), "the About window shows no contributors", |t| {
             serde_json::from_str::<Value>(t).map_err(|e| e.to_string())
         })
