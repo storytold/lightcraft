@@ -303,6 +303,10 @@
   which library is opening until it is open (issue #2718). A large library used to open with the menu still on
   screen and no sign of what was happening, so the app looked hung. An error opening it shows as a message.
 
+### Colour labels from a Lightroom in another language
+- Import Lightroom Catalog… and XMP sidecars now keep the colour labels of a Lightroom Classic used in German, French,
+  Spanish or Italian, whose default label set names the colours in that language (`Rot`, `Jaune`, `Verde`, `Viola`…).
+  Before, those photos came in with no label (issue #4560).
 ## 0.23.0 (2026-12-13)
 
 ### Profile XMP files import as profiles
