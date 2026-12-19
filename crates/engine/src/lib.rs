@@ -1222,10 +1222,16 @@ impl Session {
                         replaced.push(*id);
                     }
                 }
+                // (Remove Hot Pixels changes which denoised picture the photo has: #5650)
                 Op::SetDevelop { id, settings, .. } => {
                     if let Some(p) = self.catalog.photo(*id) {
-                        if p.develop.enhance.denoise_model != settings.enhance.denoise_model {
-                            denoise_changed.push(*id);
+                        let model_changed = p.develop.enhance.denoise_model != settings.enhance.denoise_model;
+                        if model_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels() {
+                            // (once for a photo a batch changes twice: a model change among them counts for all)
+                            match denoise_changed.iter_mut().find(|(changed, _)| changed == id) {
+                                Some((_, model)) => *model |= model_changed,
+                                None => denoise_changed.push((*id, model_changed)),
+                            }
                         }
                         // A batch can leave a failed measurement without a preview to
                         // check against the next raw decode. Invalidate it on a change
@@ -1291,8 +1297,8 @@ impl Session {
         for id in detector_regions_changed {
             *self.detector_region_edits.entry(id).or_default() += 1;
         }
-        for id in denoise_changed {
-            self.denoise_photo_changed(id);
+        for (id, model_changed) in denoise_changed {
+            self.denoise_photo_changed(id, model_changed);
         }
         for id in forget_measurements {
             self.media.forget_unmeasurable(id);

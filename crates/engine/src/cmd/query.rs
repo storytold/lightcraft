@@ -556,6 +556,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if crate::files::set_hot_pixel_limit(share) {
                     // decoded with the old limit, and their render keys change
                     s.media.clear_sources();
+                    // and so do the names of the denoised pictures of photos that remove hot pixels (#5650)
+                    s.denoise_hot_pixel_limit_changed();
                     // (and the preset previews' Auto white balance worked out on those pixels)
                     s.auto_wb_memo.clear();
                 }
