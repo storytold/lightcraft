@@ -275,7 +275,7 @@ impl LightcraftApp {
     /// `synthetic`, needs the next visible frame even when an earlier stall left the synthetic
     /// queue empty.
     pub(crate) fn queued_input_needs_repaint(&self) -> bool {
-        !self.synthetic.is_empty() || self.pointer_cleanup
+        !self.synthetic.is_empty() || !self.after_folder_shortcut.is_empty() || self.pointer_cleanup
     }
 
     /// Input, layout and setup for a known UI phase: at most once per host frame, and never from a
@@ -285,6 +285,7 @@ impl LightcraftApp {
         if ctx.current_pass_index() != 0 {
             return;
         }
+        self.folder_shortcut_prefix_len = None;
         // A prompt owns the keyboard and focus. A notice may have been added by this frame's logic
         // after `raw_input_hook`; capture its Tab/Enter/Space/Escape and drop everything else
         // before any panel, focused control or shortcut reads the input. A new prompt gets a

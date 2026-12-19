@@ -645,8 +645,11 @@ fn to_craft_chord(ctx: &egui::Context, m: Modifiers, k: Key) -> Option<craft::ke
 }
 
 fn folder_branch_shortcuts_live(app: &LightcraftApp, ctx: &egui::Context) -> bool {
-    crate::panels::left::library_visible(app)
-        && app.ui.dialog.is_none()
+    crate::panels::left::library_visible(app) && folder_branch_keyboard_available(app, ctx)
+}
+
+fn folder_branch_keyboard_available(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    app.ui.dialog.is_none()
         && app.ui.name_edit.is_none()
         && app.recording_shortcut.is_none()
         && !crate::panels::notices::blocks_input(app)
@@ -658,6 +661,47 @@ fn folder_branch_shortcuts_live(app: &LightcraftApp, ctx: &egui::Context) -> boo
         && !crate::panels::map::locations::row_has_focus(ctx)
         && !crate::widgets::slider_has_focus(ctx)
         && !crate::canvas_keys::has_focus(ctx)
+}
+
+/// End a pass before a branch shortcut if earlier input could affect its target, or after it
+/// before another action can do so. The sidebar applies navigation while drawing, so the next
+/// action needs a new pass to see the result of the preceding one. Return an index into the
+/// combined stream: native input first, followed by the synthetic events eligible this frame.
+pub(crate) fn folder_branch_batch_end<'a>(app: &LightcraftApp, ctx: &egui::Context, events: impl Iterator<Item = &'a egui::Event>) -> Option<usize> {
+    // An earlier shortcut can show the Library. Split its input even if a branch chord
+    // could not currently fire, so the reveal and draw happen first.
+    if !folder_branch_keyboard_available(app, ctx) || crate::library_open::blocks_input(app) {
+        return None;
+    }
+    let bindings = FOLDER_BRANCH_COMMANDS.map(|id| {
+        let shortcut = shortcut_of(&app.ui.settings.keymap, id)?;
+        (!app.native_shortcuts.contains(shortcut)).then(|| parse(shortcut)).flatten()
+    });
+    let mut previous = None;
+    let mut modifiers_at = None;
+    for (index, event) in events.enumerate() {
+        let branch = match event {
+            egui::Event::ModifiersChanged(_) => {
+                modifiers_at.get_or_insert(index);
+                continue;
+            }
+            egui::Event::Key { pressed: false, .. } | egui::Event::Text(_) => {
+                // Keep releases and the text paired with a press together with that press.
+                modifiers_at = None;
+                continue;
+            }
+            egui::Event::Key { key, physical_key, modifiers, .. } => {
+                bindings.iter().flatten().any(|&(m, k)| key_matches(*key, *physical_key, *modifiers, m, k))
+            }
+            _ => false,
+        };
+        if previous.is_some_and(|prior_branch| prior_branch || branch) {
+            return Some(modifiers_at.unwrap_or(index));
+        }
+        previous = Some(branch);
+        modifiers_at = None;
+    }
+    None
 }
 
 /// Holds the active shortcuts for `folder.expandAll` and `folder.collapseAll` so the
@@ -782,25 +826,12 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     {
         return;
     }
-    // The sidebar applies navigation as it draws. A chord with no navigation or pointer press before it in this
-    // input batch acts on the focus the last pass recorded, so it runs now, in input order. One that follows
-    // navigation is resolved after the sidebar drew, so the lead move in this batch updates the branch target; so
-    // is every chord after it, which keeps the chords in input order.
+    // Raw input separates branch shortcuts from other actions. Resolve after drawing so the
+    // target reflects the sidebar laid out for this pass, including any pending panel changes.
     if !claimed_branch.is_empty() {
-        let chords: Vec<usize> = claimed_branch.iter().filter_map(|(place, _)| *place).collect();
-        let moves = navigation_places(ctx, &chords);
-        let mut later = Vec::new();
-        for (place, (id, _, _)) in claimed_branch {
-            let after_move = !later.is_empty() || place.is_none_or(|place| moves.iter().any(|at| *at < place));
-            if after_move {
-                later.push(id);
-            } else {
-                fire_command(app, ctx, id, false);
-            }
-        }
-        if !later.is_empty() {
-            ctx.data_mut(|data| data.get_temp_mut_or_default::<Vec<&'static str>>(deferred_branch_key()).extend(later));
-        }
+        ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<Vec<&'static str>>(deferred_branch_key()).extend(claimed_branch.into_iter().map(|(_, (id, _, _))| id));
+        });
     }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
         return;
@@ -835,18 +866,6 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     for f in fire {
         fire_command(app, ctx, &f, rotate_fires);
     }
-}
-
-/// The places among this pass's events of the key and pointer presses that can move the sidebar's focus or lead, apart
-/// from the folder-branch chords at `chords` (expanding a branch leaves the lead where it was).
-fn navigation_places(ctx: &egui::Context, chords: &[usize]) -> Vec<usize> {
-    craft::ui::runtime::keys::pass_events(ctx)
-        .into_iter()
-        .filter(|(place, event)| {
-            !chords.contains(place) && matches!(event, egui::Event::Key { pressed: true, .. } | egui::Event::PointerButton { pressed: true, .. })
-        })
-        .map(|(place, _)| place)
-        .collect()
 }
 
 /// Left/Right presses the pointer over a Develop value readout took from the sliders, kept for after the panels drew

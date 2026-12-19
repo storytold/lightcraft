@@ -125,6 +125,8 @@ impl LightcraftApp {
             synthetic_edits: false,
             synthetic_input_len: 0,
             held_input: Vec::new(),
+            after_folder_shortcut: Vec::new(),
+            folder_shortcut_prefix_len: None,
             host_clipboard: false,
             client_pastes_asked: 0,
             host_pastes: 0,
@@ -1163,10 +1165,11 @@ impl LightcraftApp {
         }
         self.sync_theme(&ctx);
         crate::shortcuts::hold_alt_digits(self, &ctx);
-        crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
         self.ui_pass(&ctx);
         self.draw_window(ui);
         crate::shortcuts::finish_deferred(self, &ctx);
+        // Capture for the next input pass using the sidebar visibility and focus just drawn.
+        crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
         self.capture_ui_completion(&ctx);
     }
 }

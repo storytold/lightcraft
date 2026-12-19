@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use lightcraft_catalog::{Op, Photo, PhotoId, Source};
 use lightcraft_engine::Session;
-use lightcraft_ui_egui::headless::Headless;
+use lightcraft_ui_egui::headless::{Headless, HeadlessView};
 use lightcraft_ui_egui::{LightcraftApp, Services};
 use serde_json::{Value, json};
 
@@ -228,6 +228,75 @@ fn folder_shortcut_keeps_other_shortcuts_in_the_same_input_batch() {
         frames(&mut h);
         assert!(has(&h, raw), "{shortcut} runs after the preceding collapse command");
     }
+}
+
+#[test]
+fn folder_shortcut_runs_before_later_navigation_and_panel_shortcut() {
+    for host_input in [true, false] {
+        let mut h = start(library(&[("/2025/01/RAW/one.jpg", &[], "2025-01-05T10:00:00"), ("/2026/01/RAW/two.jpg", &[], "2026-01-05T10:00:00")]));
+        click(&mut h, "source:libfolder:/2025", false);
+        let first_child = "source:libfolder:/2025/01";
+        let first_raw = "source:libfolder:/2025/01/RAW";
+        let other_child = "source:libfolder:/2026/01";
+        // A single-child folder may already be open after the library starts. Make both
+        // branches closed while keeping keyboard focus on the first.
+        for path in ["/2025", "/2026"] {
+            h.app.run("folder.collapseAll", json!({"path": path, "kind": "libraryFolder"})).unwrap();
+        }
+        frames(&mut h);
+        assert!(!has(&h, first_child) && !has(&h, other_child), "both branches start closed (host input: {host_input})");
+        let command = egui::Modifiers::COMMAND | if h.view.ctx.os().is_mac() { egui::Modifiers::MAC_CMD } else { egui::Modifiers::CTRL };
+        let mut events = Vec::new();
+        for pressed in [true, false] {
+            for (key, modifiers) in [
+                (egui::Key::ArrowRight, command),
+                (egui::Key::ArrowDown, egui::Modifiers::NONE),
+                (egui::Key::ArrowLeft, command),
+                (egui::Key::F7, egui::Modifiers::NONE),
+            ] {
+                events.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+            }
+        }
+        if host_input {
+            let mut raw = HeadlessView::raw_input(h.size, h.pixels_per_point, h.time(), events);
+            h.app.raw_input_hook(&h.view.ctx, &mut raw);
+            h.view.run(raw, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            });
+        } else {
+            h.app.synthetic.extend(events);
+        }
+        assert!(h.step_until(T, |h| !h.app.ui.left_panel), "the later shortcut hides the panel");
+        press_key(&mut h, "F7", &[]);
+        assert!(has(&h, first_child), "Right expanded the original lead before Down reached its child");
+        assert!(!has(&h, first_raw), "Left then collapsed the newly focused child");
+        assert!(!has(&h, other_child), "the other branch was never opened (host input: {host_input})");
+    }
+}
+
+#[test]
+fn folder_shortcut_can_expand_after_an_earlier_shortcut_reveals_the_panel() {
+    let mut h = start(library(&[("/2025/01/one.jpg", &[], "2025-01-05T10:00:00"), ("/2025/02/two.jpg", &[], "2025-02-01T10:00:00")]));
+    click(&mut h, "source:libfolder:/2025", false);
+    h.app.run("folder.collapseAll", json!({"path": "/2025", "kind": "libraryFolder"})).unwrap();
+    let child = "source:libfolder:/2025/01";
+    frames(&mut h);
+    assert!(!has(&h, child), "the branch starts closed");
+    press_key(&mut h, "F7", &[]);
+    assert!(!h.app.ui.left_panel, "the Library sidebar starts hidden");
+
+    let command = egui::Modifiers::COMMAND | if h.view.ctx.os().is_mac() { egui::Modifiers::MAC_CMD } else { egui::Modifiers::CTRL };
+    for pressed in [true, false] {
+        for (key, modifiers) in [(egui::Key::F7, egui::Modifiers::NONE), (egui::Key::ArrowRight, command)] {
+            h.app.synthetic.push(egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+        }
+    }
+    h.step();
+    assert!(h.app.ui.left_panel, "F7 reveals the Library first");
+    assert!(!has(&h, child), "the newly revealed branch is still closed");
+    frames(&mut h);
+    assert!(has(&h, child), "the later chord expands the selected folder after the reveal");
 }
 
 /// Selecting a folder in the Library pane and pressing Ctrl/Cmd+Right expands the folder and
