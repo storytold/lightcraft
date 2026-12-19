@@ -372,7 +372,13 @@ fn open_refusal(native: bool) {
     f.assert_request("app.openLibrary");
     let path = f.scratch.0.join("not-a-folder");
     f.answer(vec![path.to_string_lossy().into_owned()]);
-    assert!(f.app.ui.toast.is_some(), "real command refusal is surfaced by picker poll");
+    // the open waits for its message (#2718); this fixture draws no window, so show it the frames it counts
+    assert!(f.app.opening_library.is_some(), "the chosen library waits to open");
+    if let Some(waiting) = f.app.opening_library.as_mut() {
+        waiting.painted = u8::MAX;
+    }
+    crate::library_open::run_pending(&mut f.app, &f.ctx);
+    assert!(f.app.ui.toast.is_some(), "real command refusal is surfaced by the open that was waiting");
 }
 fn new_escape(native: bool) {
     let mut f = Fixture::new(native);

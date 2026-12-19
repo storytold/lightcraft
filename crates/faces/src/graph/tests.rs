@@ -85,6 +85,28 @@ fn external_sparse_duplicate_custom_domain_and_wrong_dtype_are_errors() {
     len_field(7, &g, &mut bad);
     assert!(load(&bad).is_err());
 }
+/// #5995: attribute lists are capped one by one, so many near-limit lists in one graph are refused as a whole.
+#[test]
+fn attribute_lists_are_capped_together() {
+    let attr = |name: &str, n: usize| {
+        let mut packed = Vec::new();
+        packed.resize(n, 1u8); // one varint byte each
+        let mut a = Vec::new();
+        len_field(1, name.as_bytes(), &mut a);
+        len_field(8, &packed, &mut a);
+        varint_field(20, 7, &mut a);
+        a
+    };
+    let with = |count: usize| {
+        let mut n = node();
+        for i in 0..count {
+            len_field(5, &attr(&format!("a{i}"), 1_000_000), &mut n);
+        }
+        load(&model(&n, &[]))
+    };
+    assert!(with(3).is_ok(), "a few long lists are fine");
+    assert!(with(6).is_err(), "six lists of a million numbers hold more than the graph may");
+}
 #[test]
 fn overflowing_and_cross_boundary_varints_long_strings_and_bad_shapes_are_errors() {
     assert!(load(&[0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02]).is_err());

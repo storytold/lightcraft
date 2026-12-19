@@ -282,7 +282,11 @@ fn launch_arguments_never_walk_a_drive_or_the_home_folder() {
     assert_eq!(library, None);
     assert_eq!(files, [home.join("Trip").to_string_lossy().to_string()]);
     assert_eq!(notices.len(), 2, "{notices:?}");
-    assert!(notices.iter().all(|n| n.contains("was not imported")), "{notices:?}");
+    // (headed as an import that was refused, not as a library that wasn't opened: CodeRabbit on #5706)
+    assert!(
+        notices.iter().all(|n| n.text.contains("was not imported") && n.heading == lightcraft_ui_egui::panels::notices::NOT_IMPORTED),
+        "{notices:?}"
+    );
     // the working folder is a drive root (a launcher's choice): `.` is never the whole drive
     let root = home.ancestors().last().unwrap().to_path_buf();
     let LaunchArgs { files, notices, .. } = launch_imports_in(&[".".to_string()], Some(&root), None);
@@ -364,6 +368,30 @@ fn asking_at_launch_opens_nothing_and_still_saves_the_settings() {
     w.save(&app).unwrap();
     let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(saved.settings.recent_libraries, ["/gone/b"]);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Review of #3762: a change to the crop tool's aspect list made after the last logic pass is still in the ui.json
+/// written as the app quits.
+#[test]
+fn the_aspect_list_changed_just_before_quitting_is_saved() {
+    let d = dir("exit-aspects");
+    let path = d.join("ui.json");
+    let mut h = lightcraft_ui_egui::headless::Headless::new(LightcraftApp::new(Session::new(), Services::default()), [800.0, 600.0], 1.0);
+    h.step();
+    h.app.run("crop.customAspect.save", serde_json::json!({"name": "Story", "aspect": [9, 16]})).unwrap();
+    let app = std::mem::replace(&mut h.app, LightcraftApp::new(Session::new(), Services::default()));
+    let mut app = App(
+        app,
+        PrefsWriter { path: Some(path.clone()), ..Default::default() },
+        None,
+        NightlyExit::none(),
+        #[cfg(target_os = "macos")]
+        None,
+    );
+    app.save_settings_at_exit();
+    let saved: UiState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved.settings.crop_aspects.custom.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Story"]);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -654,17 +682,29 @@ fn a_gpu_lost_while_running_turns_the_gpu_off_next_time() {
 #[test]
 fn a_lost_window_device_is_recognised_from_the_panic() {
     let payload: Box<dyn std::any::Any + Send> = Box::new("called `Result::unwrap()` on an `Err` value: Lost".to_string());
-    assert_eq!(lost_device_panic(payload.as_ref()).as_deref(), Some("the window's GPU device was lost"));
+    assert_eq!(lost_device_panic(payload.as_ref(), false).as_deref(), Some("the window's GPU device was lost"));
     let payload: Box<dyn std::any::Any + Send> = Box::new("Validation Error\n\nCaused by:\n  Parent device is lost");
-    assert!(lost_device_panic(payload.as_ref()).is_some());
+    assert!(lost_device_panic(payload.as_ref(), false).is_some());
     let payload: Box<dyn std::any::Any + Send> = Box::new("device lost (Unknown): Device is lost".to_string());
-    assert!(lost_device_panic(payload.as_ref()).is_some());
+    assert!(lost_device_panic(payload.as_ref(), false).is_some());
     for other in ["index out of bounds: the len is 3 but the index is 7", "called `Result::unwrap()` on an `Err` value: Lost connection to peer"] {
         let payload: Box<dyn std::any::Any + Send> = Box::new(other.to_string());
-        assert_eq!(lost_device_panic(payload.as_ref()), None, "{other}");
+        assert_eq!(lost_device_panic(payload.as_ref(), false), None, "{other}");
     }
     let payload: Box<dyn std::any::Any + Send> = Box::new(42u32);
-    assert_eq!(lost_device_panic(payload.as_ref()), None, "not a message");
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None, "not a message");
+}
+
+/// Issue #5566: on Linux/Vulkan the window shares its device with the GPU renderer, which got the
+/// device-lost callback; egui-wgpu then panicked with a message that does not name the loss. With
+/// the shared device reported lost the panic is a lost window device; on a healthy device the same
+/// panic is not mistaken for one.
+#[test]
+fn a_renderer_panic_after_the_shared_device_was_lost_is_a_lost_window_device() {
+    let msg = "Failed to create staging buffer for index data. Index count: 70338. Required index buffer size: 281352. Actual size 434064 and capacity: 434064 (bytes)";
+    let payload: Box<dyn std::any::Any + Send> = Box::new(msg.to_string());
+    assert!(lost_device_panic(payload.as_ref(), true).is_some());
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None);
 }
 
 /// Issue #1337: the restart keeps the options and the library the launch chose (also one named
@@ -721,6 +761,46 @@ fn gpu_crash_marker_is_reported_once() {
     let notice = gpu_crash_notice(&what);
     assert!(notice.contains("GPU rendering is now off") && notice.contains("Use the GPU for rendering"), "{notice}");
     assert!(!m.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Issues #5813, #5951: the first start on a Mac with an older AMD card has GPU rendering off, once,
+/// and says so only when the preference was on; the environment, an earlier start and other cards
+/// leave the preference alone.
+#[test]
+fn the_first_start_on_an_older_amd_card_turns_the_gpu_off_once() {
+    let card = || Some("AMD Radeon Pro 560");
+    let started = older_amd_start(false, false, false, true, card).unwrap();
+    assert!(started.notice.as_deref().is_some_and(|n| n.contains("AMD Radeon Pro 560") && n.contains("Use the GPU for rendering")), "{started:?}");
+    assert_eq!(older_amd_start(false, false, false, false, card).map(|s| s.notice), Some(None), "off already: no notice");
+    assert_eq!(older_amd_start(false, false, true, true, card), None, "the user's checkbox rules after that");
+    assert_eq!(older_amd_start(true, false, false, true, card), None, "LIGHTCRAFT_GPU=0");
+    assert_eq!(older_amd_start(false, true, false, true, card), None, "LIGHTCRAFT_GPU=1");
+    assert_eq!(older_amd_start(false, false, false, true, || None), None, "another card");
+    // the card is not even looked up when the answer does not depend on it
+    let looked_up = std::cell::Cell::new(false);
+    let spy = || {
+        looked_up.set(true);
+        card()
+    };
+    assert_eq!(older_amd_start(true, false, false, true, spy), None);
+    assert!(!looked_up.get());
+}
+
+/// Only an incomplete GPU image is recorded for the next launch (the GPU renders on the CPU
+/// again), and not by a `--memory` session.
+#[test]
+fn an_incomplete_gpu_image_is_recorded_for_the_next_launch() {
+    use crate::gpu_crash::record_incomplete_image;
+    let d = dir("gpu-incomplete");
+    let m = d.join("gpu-lost.marker");
+    let why = "the GPU returned an incomplete image (3 of 100 pixels unwritten)";
+    assert!(!record_incomplete_image(None, Some(&m), false), "nothing incomplete");
+    assert!(!record_incomplete_image(Some(why), Some(&m), true), "--memory writes nothing");
+    assert!(!m.exists());
+    assert!(record_incomplete_image(Some(why), Some(&m), false));
+    let notice = gpu_lost_check_at(Some(&m), false).unwrap();
+    assert!(notice.contains("incomplete image") && notice.contains("GPU rendering is now off"), "{notice}");
     let _ = std::fs::remove_dir_all(&d);
 }
 
