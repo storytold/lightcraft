@@ -67,6 +67,11 @@ pub struct ImportOptions {
     pub metadata_preset: Option<String>,
     /// Copy: raws are copied as DNG (Copy as DNG).
     pub convert_dng: bool,
+    /// Copy or Move: a backup folder. Each file the import copies or moves into the destination is
+    /// copied here too, with the same folders and name as in the destination (a mirror of it, not a
+    /// folder of its own), and verified as the main copy is. A file the import adds where it is
+    /// gets none, and is reported ([`ImportReport::backup_failed`]). `None` (the default): no backup.
+    pub backup: Option<String>,
     /// A duplicate by content is read as a new file is, its XMP sidecar included: the Lightroom
     /// import makes a record of its own from it ([`Duplicate::file`], #2589). Any other import
     /// skips it without looking up its sidecar (a round trip per name on a network share, #2954).
@@ -189,8 +194,13 @@ pub struct FileFacts {
     /// The file's own orientation, when it states one ([`crate::media::ProbeInfo::orientation`]): it turns what its
     /// sidecar's regions were drawn on, the photo as stored, upright (#2674).
     pub orientation: Option<lightcraft_geom::Orientation>,
+    /// The part of `orientation` the photo is shown by ([`crate::media::ProbeInfo::stated_orientation`]): regions read
+    /// as drawn on the photo as stored turn by this alone.
+    pub stated_orientation: Option<lightcraft_geom::Orientation>,
     /// Its XMP sidecar (or a raw's embedded XMP), which a file import merges into the record.
     pub sidecar: Option<crate::sidecar::SidecarData>,
+    /// An Apple ProRAW carrying its local tone map ([`crate::media::ProbeInfo::proraw_local_tone`]).
+    pub proraw_local_tone: bool,
 }
 
 /// Files an import's folder walk left out ([`super::Expansion::unreadable`], [`super::Expansion::unsupported`]).
@@ -218,6 +228,13 @@ pub struct ImportReport {
     pub kept: Vec<Kept>,
     /// (path, error)
     pub failed: Vec<(String, String)>,
+    /// [`ImportOptions::backup`]: the backup copies made.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub backups: Vec<BackupCopy>,
+    /// [`ImportOptions::backup`]: imported photos with no backup copy, and why. A Move keeps such a
+    /// photo's original at the source ([`ImportReport::kept`]).
+    #[serde(rename = "backupFailed", skip_serializing_if = "Vec::is_empty")]
+    pub backup_failed: Vec<Kept>,
     /// Files found after expanding folders.
     pub scanned: usize,
     /// Photos whose metadata/develop settings were read from an XMP sidecar (or embedded XMP).
@@ -227,6 +244,19 @@ pub struct ImportReport {
     /// Per-photo diagnostics from foreign XMP develop settings that could not be fully carried over.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ImportWarning>,
+    /// Photos that kept their own profile because the import's preset (or default preset, or sidecar) names one made
+    /// for another camera, as commands report `keptOwnProfile`.
+    #[serde(rename = "keptOwnProfile", skip_serializing_if = "is_zero")]
+    pub kept_own_profile: usize,
+    /// Which photos those are (ids; [`Self::kept_own_profile`] counts them): a catalogue import goes on from what its
+    /// file step gave each new photo, so a photo that kept its own profile there and isn't given another by the
+    /// catalogue is still reported.
+    #[serde(skip)]
+    pub kept_own_profile_photos: std::collections::BTreeSet<u64>,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// A structured diagnostic from foreign XMP develop settings.
@@ -239,6 +269,9 @@ pub enum ImportWarningCode {
     UprightGeometry,
     /// One or more other XMP develop fields have no LightCraft mapping.
     UnmappedXmp,
+    /// Non-rendering XMP bookkeeping (a digest of state LightCraft does not reuse) was skipped:
+    /// unlike an adjustment it cannot make the photo differ from Lightroom (#3050).
+    SkippedXmpMetadata,
 }
 
 /// The saved Lightroom Upright mode associated with a foreign geometry transform.
@@ -276,6 +309,15 @@ pub struct Moved {
     /// Its sidecars' new paths.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sidecars: Vec<String>,
+}
+
+/// A backup copy an import made ([`ImportOptions::backup`]).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct BackupCopy {
+    /// The imported file: the copy in the destination, which the library uses.
+    pub path: String,
+    /// Its backup.
+    pub to: String,
 }
 
 /// A source a Move left where it was.

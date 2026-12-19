@@ -2,7 +2,7 @@
 //! on the CPU otherwise (per-stage hybrid). Stage results stay on the device and are cached per
 //! view exactly like [`lightcraft_pipeline::StageCache`] (same keys, see [`lightcraft_pipeline::Plan`]).
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use lightcraft_develop::DevelopSettings;
 use lightcraft_geom::Orientation;
@@ -23,19 +23,22 @@ use crate::params::{DEEP_WRITTEN, Present, finish_block};
 pub struct GpuStages {
     entries: Mutex<Vec<Entry>>,
     /// The uploaded source (a view renders one photo at several sizes).
-    source: Mutex<Option<(Arc<Rgb32f>, Arc<Buf>)>>,
+    source: Mutex<Option<(Weak<Rgb32f>, Arc<Buf>)>>,
 }
 
 const CAPACITY: usize = 2;
 
 #[derive(Clone)]
 struct Entry {
-    src: Arc<Rgb32f>,
+    /// Identifies the source without keeping it alive (a source its owner evicted is freed, and its entries go the next time the cache is looked at).
+    src: Weak<Rgb32f>,
     geo: u64,
     sampled: Arc<Buf>,
     lin: Option<(u64, Arc<Buf>)>,
     /// The joint colour NR's noise model of the whole frame, keyed by `Plan::noise_key`.
     colour_noise: Option<(u64, JointNoise)>,
+    /// The noise at black the signed spot heal works in (`lightcraft_pipeline::black_noise`), keyed by `Plan::black_key`.
+    black_noise: Option<(u64, Option<f32>)>,
     planes: Planes,
 }
 
@@ -54,12 +57,12 @@ struct Planes {
 
 impl GpuStages {
     fn get(&self, src: &Arc<Rgb32f>, geo: u64) -> Option<Entry> {
-        self.lock().iter().find(|e| e.geo == geo && Arc::ptr_eq(&e.src, src)).cloned()
+        self.lock().iter().find(|e| e.geo == geo && std::ptr::eq(e.src.as_ptr(), Arc::as_ptr(src))).cloned()
     }
 
     fn put(&self, e: Entry) {
         let mut v = self.lock();
-        v.retain(|o| !(o.geo == e.geo && Arc::ptr_eq(&o.src, &e.src)));
+        v.retain(|o| !(o.geo == e.geo && std::ptr::eq(o.src.as_ptr(), e.src.as_ptr())));
         v.push(e);
         while v.len() > CAPACITY {
             v.remove(0);
@@ -69,18 +72,25 @@ impl GpuStages {
     fn source(&self, src: &Arc<Rgb32f>, upload: impl FnOnce() -> Buf) -> Arc<Buf> {
         let mut g = self.source.lock().unwrap_or_else(|e| e.into_inner());
         match &*g {
-            Some((s, b)) if Arc::ptr_eq(s, src) => b.clone(),
+            Some((s, b)) if std::ptr::eq(s.as_ptr(), Arc::as_ptr(src)) => b.clone(),
             _ => {
                 *g = None; // free the previous photo's buffer first
                 let b = Arc::new(upload());
-                *g = Some((src.clone(), b.clone()));
+                *g = Some((Arc::downgrade(src), b.clone()));
                 b
             }
         }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+        let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|e| e.src.strong_count() > 0); // entries of a freed source can never hit
+        let mut s = self.source.lock().unwrap_or_else(|e| e.into_inner());
+        if s.as_ref().is_some_and(|(w, _)| w.strong_count() == 0) {
+            *s = None; // free the dead source's device upload
+        }
+        drop(s);
+        g
     }
 
     /// Number of cached output sizes.
@@ -111,6 +121,7 @@ impl GpuStages {
             p.texture.iter().for_each(|(_, b)| add(b));
             p.sharpen.iter().for_each(|(_, b)| add(b));
             p.dark.iter().for_each(|(_, b, _)| add(b));
+            p.chroma.iter().for_each(|(_, b)| add(b));
         }
         if let Some((_, b)) = &*self.source.lock().unwrap_or_else(|e| e.into_inner()) {
             add(b);
@@ -136,6 +147,10 @@ pub(crate) struct Cx<'a> {
     enc: Option<wgpu::CommandEncoder>,
     /// Kernel invocations recorded since the last submit.
     pending: u64,
+    /// Geometry and resampling workgroups expected, and the counter they update on the device.
+    grid_groups: u32,
+    completed: Option<Buf>,
+    partial_crop: bool,
     /// Buffers shared with other renders that recorded commands read from (the resident grain
     /// tables): kept until those commands are submitted. Declared after `enc`, so an unsubmitted
     /// encoder is dropped before them.
@@ -146,23 +161,71 @@ pub(crate) struct Cx<'a> {
 /// 24 MP export, several passes over a preview): no single submission runs long.
 const FLUSH_INVOCATIONS: u64 = 16 << 20;
 
-/// Pixels per dispatch of the per-pixel stage (the heaviest kernel).
+/// Target pixels per dispatch of the resampling and finish stages.
 const BAND_PIXELS: usize = 4 << 20;
 
 impl<'a> Cx<'a> {
     pub fn new(gpu: &'a Gpu) -> Cx<'a> {
-        Cx { gpu, enc: Some(gpu.encoder()), pending: 0, held: Vec::new() }
+        Cx { gpu, enc: Some(gpu.encoder()), pending: 0, grid_groups: 0, completed: None, partial_crop: false, held: Vec::new() }
     }
 
     /// Record kernel `name` (see [`Gpu::run`]).
     pub fn run(&mut self, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
+        // A thin image can fit the buffer limit and still need more groups along
+        // one axis than the device supports. A validation error would disable
+        // the GPU for every later photo, even those well inside the limits.
+        let limit = self.gpu.device.limits().max_compute_workgroups_per_dimension;
+        if groups.iter().any(|&n| n > limit) {
+            fail(FailKind::Limit, format!("{name} dispatch {groups:?} exceeds the device limit of {limit} groups per axis"));
+            return;
+        }
+        let invocations = groups.iter().map(|g| *g as u64).product::<u64>() * 256;
+        if self.pending > 0 && self.pending + invocations > FLUSH_INVOCATIONS {
+            self.flush();
+        }
         let enc = self.enc.get_or_insert_with(|| self.gpu.encoder());
-        self.gpu.run(enc, name, p, bufs, groups);
+        let completed = self.completed.as_ref().filter(|_| name == "main");
+        self.gpu.run(enc, name, p, bufs, groups, completed);
         // every kernel runs 256 invocations per workgroup
-        self.pending += groups.iter().map(|g| *g as u64).product::<u64>() * 256;
+        self.pending += invocations;
         if self.pending >= FLUSH_INVOCATIONS {
             self.flush();
         }
+    }
+
+    /// Issue #3037: a single full-resolution resample can exceed the submission budget
+    /// before `run` gets a chance to flush. Keep each dispatch short and count its tiles:
+    /// the finish pass alone cannot tell missing RGB rows from real black pixels.
+    fn grid(&mut self, name: &str, params: &[u32], inputs: [Option<&Buf>; 3], (w, h): (usize, usize)) {
+        let completed = self.completed.take().unwrap_or_else(|| self.zeroed(1));
+        let [nx, ny, _] = groups2(w, h, [16, 16]);
+        self.grid_groups += nx * ny;
+        let rows = (BAND_PIXELS as u32 / 256 / nx).max(1);
+        let mut p = params.to_vec();
+        p.push(0);
+        // Fault injection: the tail of the dispatch silently disappears.
+        let end = if self.partial_crop && name == "sample_affine" { ny * 2 / 3 } else { ny };
+        for y in (0..end).step_by(rows as usize) {
+            p[params.len()] = y * 16;
+            self.run(name, &p, &[inputs[0], inputs[1], inputs[2], Some(&completed)], [nx, rows.min(end - y), 1]);
+        }
+        self.completed = Some(completed);
+    }
+
+    // White balance has no neighbours. Keep each workgroup on 256 contiguous
+    // pixels, including across row boundaries, and count it like a grid tile.
+    fn white_balance(&mut self, n: usize, matrix: Option<[[f32; 3]; 3]>, signed: bool, src: &Buf, dst: &Buf) {
+        let completed = self.completed.take().unwrap_or_else(|| self.zeroed(1));
+        self.grid_groups += n.div_ceil(256) as u32;
+        let mut p = vec![n as u32, matrix.is_some() as u32];
+        p.extend(matrix.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
+        p.push(u32::from(signed));
+        for start in (0..n).step_by(BAND_PIXELS) {
+            p.push(start as u32);
+            self.run("wb_k", &p, &[Some(src), Some(dst), None, Some(&completed)], groups1(BAND_PIXELS.min(n - start)));
+            p.pop();
+        }
+        self.completed = Some(completed);
     }
 
     /// The finish kernel's `aux` buffer: `aux`, then the crystal grain's tables when it has them
@@ -254,6 +317,30 @@ impl<'a> Cx<'a> {
         );
     }
 
+    /// The rectangle `r` ([x0, y0, x1, y1), in pixels) of `b`, an interleaved RGB image `img_w` pixels
+    /// wide, read back (one row copy recorded per row, into a buffer of just the rectangle).
+    pub fn read_rect(&mut self, b: &Buf, img_w: usize, r: [usize; 4]) -> Rgb32f {
+        let (cw, ch) = (r[2] - r[0], r[3] - r[1]);
+        let out = self.gpu.buffer(cw * ch * 3);
+        let enc = self.enc.get_or_insert_with(|| self.gpu.encoder());
+        for y in 0..ch {
+            let from = (((r[1] + y) * img_w + r[0]) * 3 * 4) as u64;
+            enc.copy_buffer_to_buffer(b.raw(), from, out.raw(), (y * cw * 3 * 4) as u64, (cw * 3 * 4) as u64);
+        }
+        self.read_rgb(&out, cw, ch)
+    }
+
+    /// `src`, a compact image of the rectangle `r`, written into `dst`, an interleaved RGB image
+    /// `img_w` pixels wide (one row copy recorded per row).
+    pub fn write_rect(&mut self, src: &Buf, dst: &Buf, img_w: usize, r: [usize; 4]) {
+        let (cw, ch) = (r[2] - r[0], r[3] - r[1]);
+        let enc = self.enc.get_or_insert_with(|| self.gpu.encoder());
+        for y in 0..ch {
+            let to = (((r[1] + y) * img_w + r[0]) * 3 * 4) as u64;
+            enc.copy_buffer_to_buffer(src.raw(), (y * cw * 3 * 4) as u64, dst.raw(), to, (cw * 3 * 4) as u64);
+        }
+    }
+
     pub fn read_rgb(&mut self, b: &Buf, w: usize, h: usize) -> Rgb32f {
         Rgb32f { width: w, height: h, data: self.read(b, w * h * 3) }
     }
@@ -270,36 +357,72 @@ pub(crate) fn rgb_words(img: &Rgb32f) -> &[f32] {
 // ---------------------------------------------------------------------------------------------
 // Filters (twins of `lightcraft_raster::blur` / `resample` and `lightcraft_pipeline::local`)
 
-/// Rows each `box_v` thread slides its running sum over (at least; longer for large radii, so the
-/// priming sum stays a small share of the work).
+/// Rows each `box_v` thread slides its running sum over (at least; longer for large radii, up to
+/// the image height, so the priming sum stays a small share of the work).
 const CHUNK: usize = 16;
+
+/// Horizontal radius from which the horizontal passes of [`gaussian`] run as vertical passes on the
+/// transposed image: two transposes, then O(1) work per pixel per pass instead of `box_h`'s 2r + 1
+/// reads per pixel, which at Dehaze's radii runs seconds on an iGPU (long enough for a GPU reset).
+/// From `bench_kernels` on 6000 × 4000: at sigma 8 (radii 7–8) the transposed blur takes half the
+/// time on an Intel iGPU (Raptor Lake, 222 → 108 ms for one channel) and about the same on an
+/// RTX 4060 (one channel 7.9 → 7.1 ms, three 31 → 38 ms); below it `box_h` is as fast.
+const TRANSPOSE_FROM: usize = 8;
 
 /// One box pass of radius `r` (clamped edges) over a `w × h` image of `nc` interleaved channels,
 /// `src → dst`: horizontal or vertical.
 fn box_pass(cx: &mut Cx<'_>, horizontal: bool, src: &Buf, dst: &Buf, (w, h): (usize, usize), nc: usize, r: usize) {
-    let chunk = (2 * r + 1).clamp(CHUNK, 128);
+    // Not capped: priming reads at most one pixel per output row (`box_v` primes over the window
+    // clamped to the image), so the work per pixel stays bounded at any radius.
+    let chunk = (2 * r + 1).max(CHUNK).min(h.max(CHUNK));
     let p = [w as u32, h as u32, nc as u32, r as u32, chunk as u32];
     let (k, groups) = if horizontal { ("box_h", groups2(w, h, [64, 4])) } else { ("box_v", groups2(w, h.div_ceil(chunk), [64, 4])) };
     cx.run(k, &p, &[Some(src), Some(dst)], groups);
 }
 
+/// Transpose of a `w × h` image of `nc` interleaved channels, `src → dst` (an `h × w` image).
+fn transpose(cx: &mut Cx<'_>, src: &Buf, dst: &Buf, (w, h): (usize, usize), nc: usize) {
+    cx.run("transpose", &[w as u32, h as u32, nc as u32], &[Some(src), Some(dst)], groups2(w, h, [16, 16]));
+}
+
+/// A step of [`gaussian`]: a box pass over an image of the given dimensions (horizontal or
+/// vertical), or a transpose of it.
+enum Step {
+    Box { horizontal: bool, r: usize, dims: (usize, usize) },
+    Transpose((usize, usize)),
+}
+
 /// Gaussian blur of a `w × h` image of `nc` interleaved channels: three box passes each way
-/// (`lightcraft_raster::blur::gaussian`).
+/// (`lightcraft_raster::blur::gaussian`). Wide horizontal radii run as vertical passes on the
+/// transposed image (see [`TRANSPOSE_FROM`]).
 pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
     let Some(radii) = lightcraft_raster::blur::radii_for(sigma, w, h) else {
         return cx.copy(src);
     };
-    let passes: Vec<(bool, usize)> = radii.iter().map(|r| (true, *r)).chain(radii.iter().map(|r| (false, *r))).filter(|p| p.1 > 0).collect();
-    if passes.is_empty() {
+    let nonzero = || radii.iter().copied().filter(|r| *r > 0);
+    let mut steps: Vec<Step> = Vec::new();
+    if nonzero().any(|r| r >= TRANSPOSE_FROM) {
+        steps.push(Step::Transpose((w, h)));
+        steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (h, w) }));
+        steps.push(Step::Transpose((h, w)));
+    } else {
+        steps.extend(nonzero().map(|r| Step::Box { horizontal: true, r, dims: (w, h) }));
+    }
+    steps.extend(nonzero().map(|r| Step::Box { horizontal: false, r, dims: (w, h) }));
+    if steps.is_empty() {
         return cx.copy(src);
     }
-    // ping-pong between two buffers
+    // ping-pong between two buffers (a transposed image has the same size)
     let mut bufs = [cx.gpu.buffer(w * h * nc), cx.gpu.buffer(w * h * nc)];
-    for (i, (horizontal, r)) in passes.iter().enumerate() {
+    for (i, step) in steps.iter().enumerate() {
         let (out, prev) = (&bufs[i % 2], &bufs[(i + 1) % 2]);
-        box_pass(cx, *horizontal, if i == 0 { src } else { prev }, out, (w, h), nc, *r);
+        let from = if i == 0 { src } else { prev };
+        match *step {
+            Step::Box { horizontal, r, dims } => box_pass(cx, horizontal, from, out, dims, nc, r),
+            Step::Transpose(dims) => transpose(cx, from, out, dims, nc),
+        }
     }
-    let last = (passes.len() - 1) % 2;
+    let last = (steps.len() - 1) % 2;
     let [a, b] = std::mem::replace(&mut bufs, [cx.gpu.buffer(0), cx.gpu.buffer(0)]);
     if last == 0 { a } else { b }
 }
@@ -338,10 +461,10 @@ pub(crate) fn resize(cx: &mut Cx<'_>, src: &Buf, (sw, sh): (usize, usize), (dw, 
     }
     let tx = cx.gpu.upload(&taps(sw, dw, filter));
     let tmp = cx.gpu.buffer(dw * sh * nc);
-    cx.run("resize_h", &[sw as u32, sh as u32, dw as u32, nc as u32], &[Some(src), Some(&tx), Some(&tmp)], groups2(dw, sh, [16, 16]));
+    cx.grid("resize_h", &[sw as u32, sh as u32, dw as u32, nc as u32], [Some(src), Some(&tx), Some(&tmp)], (dw, sh));
     let ty = cx.gpu.upload(&taps(sh, dh, filter));
     let out = cx.gpu.buffer(dw * dh * nc);
-    cx.run("resize_v", &[dw as u32, sh as u32, dh as u32, nc as u32], &[Some(&tmp), Some(&ty), Some(&out)], groups2(dw, dh, [16, 16]));
+    cx.grid("resize_v", &[dw as u32, sh as u32, dh as u32, nc as u32], [Some(&tmp), Some(&ty), Some(&out)], (dw, dh));
     out
 }
 
@@ -501,9 +624,13 @@ fn warp_params(
     p.extend([f(w.center.x), f(w.center.y), f(w.radius)]);
     p.extend([f(wp.vig_stops), f(wp.vig_power), f(wp.lens_vig)]);
     let vig = wp.lens.and_then(|l| l.vignette);
-    p.push(vig.is_some() as u32);
+    p.push(match vig.map(|v| v.k) {
+        None => 0,
+        Some(lightcraft_develop::VignettePolynomial::Gain(_)) => 1,
+        Some(lightcraft_develop::VignettePolynomial::Attenuation { .. }) => 2,
+    });
     let v = vig.unwrap_or_default();
-    p.extend(v.k.map(f));
+    p.extend(v.k.coefficients().map(f));
     p.extend([f(v.center.x), f(v.center.y), f(v.radius)]);
     p.push(wp.per_channel() as u32);
     p.push(wp.has_gain() as u32);
@@ -605,7 +732,7 @@ fn sample(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, plan: &Plan<'_>
         let out = cx.gpu.buffer(sp.ow * sp.oh * 3);
         let mut p = vec![src.width as u32, src.height as u32, sp.ow as u32, sp.oh as u32];
         p.extend(orient_map(fr.orient, src.width, src.height).map(|v| v as u32));
-        cx.run("orient", &p, &[Some(&src_buf), Some(&out), None], groups2(sp.ow, sp.oh, [16, 16]));
+        cx.grid("orient", &p, [Some(&src_buf), Some(&out), None], (sp.ow, sp.oh));
         Arc::new(out)
     };
     let (base, (bw, bh)) = match sp.prefilter {
@@ -613,10 +740,10 @@ fn sample(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, plan: &Plan<'_>
         None => (oriented, (sp.ow, sp.oh)),
     };
     let mut affine = |xf: &lightcraft_geom::Affine| {
-        let out = cx.gpu.buffer(w * h * 3);
+        let out = if cx.partial_crop { cx.zeroed(w * h * 3) } else { cx.gpu.buffer(w * h * 3) };
         let mut p = vec![bw as u32, bh as u32, w as u32, h as u32];
         p.extend(affine_bits(xf));
-        cx.run("sample_affine", &p, &[Some(&base), Some(&out), None], groups2(w, h, [16, 16]));
+        cx.grid("sample_affine", &p, [Some(&base), Some(&out), None], (w, h));
         Arc::new(out)
     };
     match (&sp.mode, fr.warp.as_ref()) {
@@ -630,7 +757,7 @@ fn sample(cx: &mut Cx<'_>, src: &Arc<Rgb32f>, src_buf: Arc<Buf>, plan: &Plan<'_>
             // f32 rounding can cross a source edge. Keep the reference f64
             // framing decision in a bit mask; color sampling stays on the GPU.
             let coverage = cx.gpu.upload(&coverage_mask(wp, o2t, w, h));
-            cx.run("sample_warp", &p, &[Some(&base), Some(&out), Some(&coverage)], groups2(w, h, [16, 16]));
+            cx.grid("sample_warp", &p, [Some(&base), Some(&out), Some(&coverage)], (w, h));
             Arc::new(out)
         }
     }
@@ -703,6 +830,13 @@ pub fn render(
         }
         None => cx.flush(),
     };
+    // A complete dispatch cannot detect missing source rows: out-of-bounds
+    // storage reads can return zeros. Validate the raster before planning,
+    // which can itself sample the image on the CPU.
+    if src.width == 0 || src.height == 0 || src.width.checked_mul(src.height) != Some(src.data.len()) {
+        fail(FailKind::Limit, format!("invalid {}×{} source with {} pixels", src.width, src.height, src.data.len()));
+        return None;
+    }
     let plan = lightcraft_pipeline::plan(src, info, s, req);
     let (w, h) = (plan.w, plan.h);
     let Some(n) = w.checked_mul(h).filter(|n| n.checked_mul(12).is_some()) else {
@@ -724,6 +858,7 @@ pub fn render(
     let cached = stages.and_then(|c| c.get(src, plan.geo));
     let mut host = Host::default();
     let mut cx = Cx::new(gpu);
+    cx.partial_crop = fault == Some(crate::Fault::PartialCrop);
     lap("plan", &mut t, &mut cx);
 
     // 1. geometry (on the CPU when the source exceeds the device's buffer limit)
@@ -752,13 +887,15 @@ pub fn render(
 
     // 2. white balance, defringe, spots, noise reduction
     let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
+    let mut black_noise = cached.as_ref().and_then(|e| e.black_noise).filter(|(k, _)| *k == plan.black_key);
     let lin = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == plan.lin_key) {
         Some((_, b)) => b,
         None => {
             if colour_noise.is_none() {
                 colour_noise = lightcraft_pipeline::colour_noise(src, info, &plan).map(|n| (plan.noise_key, n));
             }
-            Arc::new(linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1)))
+            let (_, black) = *black_noise.get_or_insert_with(|| (plan.black_key, lightcraft_pipeline::black_noise(src, info, &plan)));
+            Arc::new(linear(&mut cx, &sampled, info, &plan, &mut host, colour_noise.as_ref().map(|c| &c.1), black))
         }
     };
     lap("wb/nr", &mut t, &mut cx);
@@ -774,9 +911,16 @@ pub fn render(
         prep.air = a;
     }
     lap("planes", &mut t, &mut cx);
-    if let Some(c) = stages {
-        c.put(Entry { src: src.clone(), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), colour_noise, planes });
-    }
+    // A concurrent view must not reuse these stages before finish verifies their workgroup count.
+    let entry = stages.map(|c| {
+        (c, Entry { src: Arc::downgrade(src), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), colour_noise, black_noise, planes })
+    });
+    let verified = |output| {
+        if let Some((cache, entry)) = entry {
+            cache.put(entry);
+        }
+        output
+    };
 
     // 4. masks
     let (masks, terms) = masks(&mut cx, &lin, &prep, &plan, &mut host);
@@ -790,6 +934,7 @@ pub fn render(
         image_size: (w, h),
         px_per_long: plan.px_per_long,
         air_pre: prep.air,
+        hs_range: plan.hs_range,
         space: req.space,
         draft: req.quality == lightcraft_pipeline::Quality::Draft,
     });
@@ -819,7 +964,7 @@ pub fn render(
         (Some(b), None) | (None, Some(b)) => Some(b.clone()),
         (None, None) => None,
     };
-    let (p, aux) = finish_block(&fp, &terms, &present, deep);
+    let (p, aux) = finish_block(&fp, &terms, &present, deep, cx.grid_groups);
     if crate::ctx::failed() {
         return None; // a malformed parameter block failed the render: the CPU fallback redoes it
     }
@@ -827,8 +972,10 @@ pub fn render(
     // cleared, so that work which never ran cannot pass for an image (see the check below)
     let out = cx.zeroed(if deep { 3 * n } else { n });
     if fault == Some(crate::Fault::Validation) {
-        // a dispatch the device rejects (too many workgroups)
-        cx.run("box_h", &[0; 5], &[Some(&aux), Some(&out)], [gpu.device.limits().max_compute_workgroups_per_dimension + 1, 1, 1]);
+        // Bypass the dispatch preflight to exercise the device error scope.
+        let enc = cx.enc.get_or_insert_with(|| gpu.encoder());
+        let groups = [gpu.device.limits().max_compute_workgroups_per_dimension + 1, 1, 1];
+        gpu.run(enc, "box_h", &[0; 5], &[Some(&aux), Some(&out)], groups, None);
     }
     // in bands of rows: each dispatch (and submission) stays short on a slow GPU
     let rows = (BAND_PIXELS / w.max(1) / 16 * 16).max(16); // whole workgroups: bands never overlap
@@ -856,14 +1003,14 @@ pub fn render(
     if deep {
         let rendered = read_deep(&mut cx, &out, &plan, req);
         lap("finish + readback (deep)", &mut t, &mut cx);
-        return rendered.map(Output::Image);
+        return rendered.map(Output::Image).map(verified);
     }
     if display && can_display(gpu, &plan, req) {
-        return to_texture(&mut cx, &out, w, h).map(|(frame, histogram)| Output::Display { frame, histogram });
+        return to_texture(&mut cx, &out, w, h).map(|(frame, histogram)| Output::Display { frame, histogram }).map(verified);
     }
     // the alpha a mask overlay shows: copied out before the readback below submits
     let overlay_mask = req.overlay.mask(s).map(|m| {
-        let list = s.masks.iter().filter(|m| m.visible && !m.components.is_empty());
+        let list = lightcraft_pipeline::masks::evaluated(&s.masks, &plan.frame, w, h);
         match (list.map(|m| m.id).position(|id| id == m.id), masks.as_ref()) {
             (Some(mi), Some(all)) => Ok(cx.slice(all, mi * n, n)),
             _ => Err(m),
@@ -875,7 +1022,7 @@ pub fn render(
     // on the CPU, instead of one synchronous readback per mask (which stalls the pipeline N times).
     let all_overlay_alphas: Option<Vec<Plane>> = if matches!(req.overlay, lightcraft_pipeline::Overlay::AllMasks { .. }) {
         masks.as_ref().map(|all| {
-            let list: Vec<_> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).collect();
+            let list: Vec<_> = lightcraft_pipeline::masks::evaluated(&s.masks, &plan.frame, w, h).collect();
             if list.is_empty() {
                 return Vec::new();
             }
@@ -901,7 +1048,7 @@ pub fn render(
     // without reporting it — issue #78's all-black exports).
     let unwritten = unwritten(&image.data);
     if unwritten > 0 {
-        fail(FailKind::Fatal, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
+        fail(FailKind::Incomplete, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
         return None;
     }
     let region = plan.keep.map_or((0, 0, w, h), |k| (k.x, k.y, k.w, k.h));
@@ -937,7 +1084,7 @@ pub fn render(
     if let Some(k) = plan.keep {
         image = image.crop(k.x, k.y, k.w, k.h);
     }
-    Some(Output::Image(Rendered { image, histogram, deep: None }))
+    Some(verified(Output::Image(Rendered { image, histogram, deep: None })))
 }
 
 /// The finished float output `out` (three words per pixel) read back as the CPU's float render
@@ -952,7 +1099,7 @@ fn read_deep(cx: &mut Cx<'_>, out: &Buf, plan: &Plan<'_>, req: &RenderRequest) -
     }
     let unwritten = words.as_chunks::<3>().0.iter().filter(|p| p.iter().any(|v| v & DEEP_WRITTEN == 0)).count();
     if unwritten > 0 {
-        fail(FailKind::Fatal, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
+        fail(FailKind::Incomplete, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
         return None;
     }
     let samples = words.into_iter().map(|v| f32::from_bits(v & !DEEP_WRITTEN)).collect();
@@ -983,7 +1130,7 @@ fn to_texture(cx: &mut Cx<'_>, out: &Buf, w: usize, h: usize) -> Option<(Display
         return None;
     }
     if left > 0 {
-        fail(FailKind::Fatal, format!("the GPU returned an incomplete image ({left} of {n} pixels unwritten)"));
+        fail(FailKind::Incomplete, format!("the GPU returned an incomplete image ({left} of {n} pixels unwritten)"));
         return None;
     }
     if n >= 4096 && [&histogram.r, &histogram.g, &histogram.b].iter().all(|c| c.first() == Some(&histogram.total)) {
@@ -1021,29 +1168,36 @@ fn unwritten(data: &[[u8; 4]]) -> usize {
     data.chunks(4096).filter(|c| c.iter().fold(255u8, |a, p| a & p[3]) != 255).map(|c| c.iter().filter(|p| p[3] != 255).count()).sum()
 }
 
-/// The white-balanced, retouched, denoised image (`colour_noise`: see `denoise`).
-fn linear(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, host: &mut Host, colour_noise: Option<&JointNoise>) -> Buf {
+/// The white-balanced, retouched, denoised image (`colour_noise`: see `denoise`; `black`: see
+/// `lightcraft_pipeline::black_noise`).
+fn linear(
+    cx: &mut Cx<'_>,
+    sampled: &Buf,
+    info: &SourceInfo,
+    plan: &Plan<'_>,
+    host: &mut Host,
+    colour_noise: Option<&JointNoise>,
+    black: Option<f32>,
+) -> Buf {
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
     let s = &*plan.settings;
-    let img = if lightcraft_pipeline::local_tone::enabled(info, s) {
-        // the camera's local tone mapping (ProRAW gain table, off by default): the whole
-        // scene-linear stage on the CPU
+    let img = if lightcraft_pipeline::lin_needs_cpu_stage(info, s) {
+        // the camera's local tone mapping (ProRAW gain table, off by default) or Convert Negative:
+        // the whole scene-linear stage on the CPU
         let mut img = match host.sampled.take() {
             Some(i) => i,
             None => cx.read_rgb(sampled, w, h),
         };
-        lightcraft_pipeline::lin_cpu(&mut img, info, plan);
+        lightcraft_pipeline::lin_cpu(&mut img, info, plan, black);
         cx.gpu.upload(rgb_words(&img))
     } else {
         // `lin_cpu`'s order: white balance, defringe, spots, red eye
         let m = local::wb_matrix_for(info, s);
-        let mut p = vec![m.is_some() as u32];
-        p.extend(m.unwrap_or_default().iter().flatten().map(|v| v.to_bits()));
         let out = cx.gpu.buffer(n * 3);
-        map(cx, "wb_k", n, &p, [Some(sampled), None, None], &out);
+        cx.white_balance(n, m, plan.signed_nr, sampled, &out);
         let out = defringe(cx, out, plan);
-        let out = spots(cx, out, plan);
+        let out = spots(cx, out, plan, black);
         if plan.eyes.is_empty() {
             out
         } else {
@@ -1055,7 +1209,14 @@ fn linear(cx: &mut Cx<'_>, sampled: &Buf, info: &SourceInfo, plan: &Plan<'_>, ho
         }
     };
     let img = denoise(cx, img, plan, colour_noise);
-    if !lightcraft_pipeline::lens_blur::renders(s) {
+    let img = if plan.signed_nr {
+        let out = cx.gpu.buffer(n * 3);
+        map(cx, "clamp_rgb_k", n, &[], [Some(&img), None, None], &out);
+        out
+    } else {
+        img
+    };
+    if !lightcraft_pipeline::lens_blur::renders(s, lightcraft_pipeline::masks::max_masks(&plan.frame, w, h)) {
         return img;
     }
     // Lens Blur (global or a mask's): on the CPU, like the CPU renderer's (`lens_blur::apply`)
@@ -1092,25 +1253,48 @@ fn defringe(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
     out
 }
 
-/// Spot removal (`spots::apply`), spot by spot on `img` in place: each spot reads the image as
-/// the earlier ones left it.
-fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
+/// Spot removal (`spots::apply`), spot by spot written to `img` in place: each spot reads its
+/// source, target tone and automatic source from a copy of the image as it was before any spot,
+/// and blends against the pixel as the earlier spots left it. Process V14's heal (a membrane solve
+/// per spot) has no kernel yet: each of its spots runs on the CPU on the rectangle it reads, the
+/// only part of the image that crosses to the host and back; the rest of the render stays on the
+/// device.
+fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, black: Option<f32>) -> Buf {
     use lightcraft_pipeline::spots;
     let (w, h) = (plan.w, plan.h);
     let method = spots::HealMethod::of(&plan.settings);
-    if method == spots::HealMethod::Pinned && !plan.settings.spots.is_empty() {
-        // process V14's heal (a membrane solve per spot) has no kernel yet: the spots run on the CPU
-        // between the device stages, the rest of the render stays on the device
-        let mut host = cx.read_rgb(&img, w, h);
-        spots::apply(&mut host, &plan.settings.spots, &plan.frame, plan.px_per_long, method);
-        return cx.gpu.upload(rgb_words(&host));
+    // (as `lin_cpu`: a plan that keeps signed samples heals them signed)
+    let black = black.filter(|_| plan.signed_nr);
+    let layouts: Vec<_> =
+        plan.settings.spots.iter().filter_map(|spot| spots::layout(spot, &plan.frame, w, h, plan.px_per_long)).filter(|l| l.opacity > 0.0).collect();
+    if layouts.is_empty() {
+        return img;
     }
-    for spot in &plan.settings.spots {
-        let Some(l) = spots::layout(spot, &plan.frame, w, h, plan.px_per_long) else { continue };
+    let orig = cx.copy(&img);
+    if method == spots::HealMethod::Pinned {
+        for l in layouts {
+            let Some(&first) = l.pts.first() else { continue };
+            let offset = match l.offset {
+                Some(o) => o,
+                None => auto_source(cx, &orig, w, h, first, l.r),
+            };
+            let r = spots::spot_reads(&l, offset, method, w, h);
+            let crop = cx.read_rect(&orig, w, r);
+            let patches = spots::read_patches(&crop, (r[0], r[1]), &l, offset, method);
+            // only the spot's box changes: it is blended against the box as the earlier spots left it
+            let bx = [l.bx, l.by, l.bx + l.bw, l.by + l.bh];
+            let mut cur = cx.read_rect(&img, w, bx);
+            spots::write_spot(&mut cur, (bx[0], bx[1]), l, patches, method, black);
+            let up = cx.gpu.upload(rgb_words(&cur));
+            cx.write_rect(&up, &img, w, bx);
+        }
+        return img;
+    }
+    for l in layouts {
         let Some(&first) = l.pts.first() else { continue };
         let offset = match l.offset {
             Some(o) => o,
-            None => auto_source(cx, &img, w, h, first, l.r),
+            None => auto_source(cx, &orig, w, h, first, l.r),
         };
         let pts = cx.gpu.upload(&l.pts.iter().flat_map(|p| [p.0, p.1]).collect::<Vec<f32>>());
         let nb = l.bw * l.bh;
@@ -1119,20 +1303,20 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
         p.extend([l.r, l.inner, l.opacity, offset.0, offset.1].map(f32::to_bits));
         p.push(l.heal as u32);
         let groups = groups2(l.bw, l.bh, [16, 16]);
-        cx.run("spot_prep", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(&df), Some(&wt)], groups);
+        cx.run("spot_prep", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(&df), Some(&wt), Some(&orig)], groups);
         // Heal: the tone correction is the masked difference's normalized blur
         let blurred = l.heal.then(|| {
             let sigma = (l.r * 0.6).max(1.0);
             (gaussian(cx, &df, l.bw, l.bh, 3, sigma), gaussian(cx, &wt, l.bw, l.bh, 1, sigma))
         });
         let (bd, bm) = blurred.as_ref().map_or((&df, &wt), |(d, m)| (d, m));
-        cx.run("spot_apply", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(bd), Some(bm)], groups);
+        cx.run("spot_apply", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(bd), Some(bm), Some(&orig)], groups);
     }
     img
 }
 
-/// `spots::auto_source` on the device: every candidate scored at once, the 48 scores read back.
-fn auto_source(cx: &mut Cx<'_>, img: &Buf, w: usize, h: usize, target: (f32, f32), r: f32) -> (f32, f32) {
+/// `spots::auto_source` on the device, on `orig` (the image before any spot): every candidate scored at once, the 48 scores read back.
+fn auto_source(cx: &mut Cx<'_>, orig: &Buf, w: usize, h: usize, target: (f32, f32), r: f32) -> (f32, f32) {
     use lightcraft_pipeline::spots;
     let cands = spots::candidates(r);
     let mut data: Vec<f32> = cands.iter().flat_map(|d| [d.0, d.1]).collect();
@@ -1142,7 +1326,7 @@ fn auto_source(cx: &mut Cx<'_>, img: &Buf, w: usize, h: usize, target: (f32, f32
     let mut p = vec![w as u32, h as u32];
     p.extend([target.0, target.1].iter().chain(&around).chain(&within).map(|v| v.to_bits()));
     let scores = cx.gpu.buffer(cands.len());
-    cx.run("spot_score", &p, &[Some(img), Some(&pts), Some(&scores), None, None, None], [cands.len().div_ceil(64) as u32, 1, 1]);
+    cx.run("spot_score", &p, &[None, Some(&pts), Some(&scores), None, None, None, Some(orig)], [cands.len().div_ceil(64) as u32, 1, 1]);
     let scores: Vec<f32> = cx.read(&scores, cands.len());
     spots::rank(&cands, &scores).first().copied().unwrap_or_else(|| spots::fallback_source(r))
 }
@@ -1159,7 +1343,15 @@ fn histogram(cx: &mut Cx<'_>, out: &Buf, w: usize, region: (usize, usize, usize,
     let v: Vec<u32> = cx.read(&bins, 4 * Histogram::BINS + 1);
     let part = |k: usize| v.get(k * Histogram::BINS..(k + 1) * Histogram::BINS).map_or_else(|| vec![0; Histogram::BINS], <[u32]>::to_vec);
     // (SDR bins: an HDR edit's histogram is made after the render, `media::develop`)
-    Histogram { r: part(0), g: part(1), b: part(2), luma: part(3), total: v.get(4 * Histogram::BINS).copied().unwrap_or(0), hdr: None }
+    Histogram {
+        r: part(0),
+        g: part(1),
+        b: part(2),
+        luma: part(3),
+        total: v.get(4 * Histogram::BINS).copied().unwrap_or(0),
+        hdr: None,
+        hdr_union: None,
+    }
 }
 
 /// Noise reduction (`local::denoise`). `colour_noise`: the whole frame's noise model for the joint colour
@@ -1171,10 +1363,12 @@ fn denoise(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Option<&Joi
     let mut img = img;
     if let Some(nr) = lum {
         let l = cx.gpu.buffer(n);
-        map(cx, "log_lum_k", n, &[], [Some(&img), None, None], &l);
+        // (the guide of the clamped pixel: `local::apply_luminance`)
+        map(cx, "log_lum_pos_k", n, &[], [Some(&img), None, None], &l);
         let f = guided(cx, &l, w, h, nr.sigma, nr.eps);
         let out = cx.gpu.buffer(n * 3);
-        map(cx, "nr_lum", n, &[nr.k.to_bits()], [Some(&img), Some(&l), Some(&f)], &out);
+        let contrast = local::nr_contrast_weight(&plan.settings);
+        map(cx, "nr_lum", n, &[nr.k.to_bits(), contrast.to_bits()], [Some(&img), Some(&l), Some(&f)], &out);
         img = out;
     }
     if col.is_some() && local::joint_colour_nr(&plan.settings) {
@@ -1439,7 +1633,7 @@ struct Prep {
 fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, planes: &mut Planes) -> Prep {
     let (w, h) = (plan.w, plan.h);
     let n = w * h;
-    let sig = local::plane_sigmas(&plan.settings, plan.px_per_long, plan.native_long as f64, req.quality);
+    let sig = local::plane_sigmas(&plan.settings, plan.px_per_long, plan.native_long as f64, req.quality, plan.lr_tone);
     let log_l = match &planes.log_l {
         Some(b) => b.clone(),
         None => {
@@ -1450,12 +1644,15 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
             b
         }
     };
-    let base = match sig.base {
-        Some(sg) => {
-            let key = local::base_key(&plan.settings, sg, sig.base_detail);
+    // a window on Apple ProRAW reads Highlights / Shadows' neighbourhood from the whole frame
+    let whole = plan.frame_context.as_ref().zip(plan.frame.view).filter(|_| sig.base_gaussian);
+    let base = match (sig.base.zip(sig.base_key(&plan.settings)), whole) {
+        (Some((_, key)), Some((ctx, view))) => plane_at(&mut planes.base, key, || cx.gpu.upload(&local::context_window(ctx, view, w, h).data)),
+        (Some((sg, key)), None) if sig.base_gaussian => plane_at(&mut planes.base, key, || gaussian(cx, &log_l, w, h, 1, sg)),
+        (Some((sg, key)), None) => {
             plane_at(&mut planes.base, key, || tone_base(cx, &log_l, w, h, sg, sig.base_detail, local::base_keeps_gaps(&plan.settings)))
         }
-        None => log_l.clone(),
+        (None, _) => log_l.clone(),
     };
     let clarity = sig.clarity.map(|sg| plane_at(&mut planes.clarity, sg.to_bits(), || guided_fast(cx, &log_l, w, h, sg, local::CLARITY_EPS)));
     let texture = sig.texture.map(|sg| plane_at(&mut planes.texture, sg.to_bits(), || gaussian(cx, &log_l, w, h, 1, sg)));
@@ -1493,11 +1690,13 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
 /// Most brush dabs the mask kernel evaluates per pixel (more: the CPU rasterizes the brush).
 const MAX_DABS: usize = 4096;
 
-/// The `shape` kernel's brush data for `dabs`: stroke records (12 words: dab offset, dab count,
-/// r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto) then the dab centres.
+/// The `shape` kernel's brush data for `dabs`: stroke records (13 words: dab offset, dab count,
+/// r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto, the edge feathered by stroke (process
+/// V16, [`lightcraft_pipeline::masks::stroke_feather`])) then each dab's centre and the flow it
+/// adds (3 words; the stroke's flow before process V15, [`lightcraft_pipeline::masks::BrushDabs::dab`]).
 fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Vec<f32> {
     let mut aux = Vec::new();
-    let mut off = 12 * dabs.len();
+    let mut off = 13 * dabs.len();
     for d in dabs {
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for q in &d.dabs {
@@ -1506,10 +1705,11 @@ fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Ve
         aux.extend([off as f32, d.dabs.len() as f32, d.r as f32, d.hard as f32, d.flow, d.density, (erase && d.erase) as u8 as f32]);
         aux.extend([x0, y0, x1, y1].map(|v| v as f32));
         aux.push(d.auto as u8 as f32);
-        off += 2 * d.dabs.len();
+        aux.push(d.feather_by_stroke as u8 as f32);
+        off += 3 * d.dabs.len();
     }
     for d in dabs {
-        aux.extend(d.dabs.iter().flat_map(|q| [q.x as f32, q.y as f32]));
+        aux.extend(d.dabs.iter().enumerate().flat_map(|(i, q)| [q.x as f32, q.y as f32, d.dab(i).2]));
     }
     aux
 }
@@ -1549,7 +1749,7 @@ fn guided_cross(cx: &mut Cx<'_>, guide: &Buf, p: &Buf, w: usize, h: usize, sigma
 fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Host) -> (Option<Buf>, Vec<[f32; MASK_TERMS]>) {
     use lightcraft_develop::{MaskOp, MaskShape};
     let s = &*plan.settings;
-    let list: Vec<_> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).collect();
+    let list: Vec<_> = lightcraft_pipeline::masks::evaluated(&s.masks, &plan.frame, plan.w, plan.h).collect();
     if list.is_empty() {
         return (None, Vec::new());
     }
@@ -1805,7 +2005,8 @@ mod tests {
     }
 
     /// The blur against `lightcraft_raster::blur::gaussian`: widths that do and don't fill the last
-    /// workgroup, windows wider than the image, and 1, 2 (as two planes) and 3 channels.
+    /// workgroup, windows wider than the image, 1, 2 (as two planes) and 3 channels, and the transposed
+    /// path of wide radii (sizes that don't fill the 16×16 transpose tiles, tall and wide).
     #[test]
     fn gaussian_matches_cpu() {
         // (creating the device writes the crash sentinel another test swaps out)
@@ -1814,7 +2015,7 @@ mod tests {
         let Some(gpu) = crate::device() else { return };
         let _scope = crate::ctx::RenderScope::new(gpu);
         let v = |x: usize, y: usize, c: usize| ((x * 7 + y * 13 + c * 5) % 17) as f32 / 16.0 + if x % 61 < 3 { 2.0 } else { 0.0 };
-        for (w, h) in [(1000, 5), (257, 3), (5, 4), (1, 9)] {
+        for (w, h) in [(1000, 5), (257, 3), (5, 4), (1, 9), (300, 70), (70, 300)] {
             for sigma in [0.8f32, 2.0, 4.5, 30.0, 250.0, 1000.0] {
                 let planes: Vec<Plane> = (0..3).map(|c| Plane::from_fn(w, h, |x, y| v(x, y, c))).collect();
                 let want: Vec<Plane> = planes.iter().map(|p| blur::gaussian(p, sigma)).collect();
@@ -1854,20 +2055,36 @@ mod tests {
                 cx.sync();
                 best = best.min(t.elapsed().as_secs_f64() * 1e3);
             }
-            eprintln!("{name:<40} {best:.1} ms");
+            // a failed render records no more work (and the failure sticks to this thread): a
+            // timing after one would measure nothing
+            match crate::ctx::take_failure() {
+                Some(f) => eprintln!("{name:<40} failed: {}", f.reason),
+                None => eprintln!("{name:<40} {best:.1} ms"),
+            }
         };
         for nc in [1, 2, 3] {
             let out = gpu.buffer(w * h * nc);
             // noise reduction's radii, Texture's and Dehaze's at 6000 px
-            for r in [2, 11, 120] {
+            for r in [2, 8, 16, 32, 64, 120, 500, 2000] {
                 for (k, horizontal) in [("box_h", true), ("box_v", false)] {
+                    // (a wider `box_h` alone runs seconds on an iGPU, long enough for the driver to
+                    // reset the device: what `gaussian`'s transposed passes avoid)
+                    if horizontal && r > 120 {
+                        continue;
+                    }
                     time(&format!("{k} nc={nc} r={r}"), &mut |cx| box_pass(cx, horizontal, &src, &out, (w, h), nc, r));
                 }
             }
+            let t = gpu.buffer(w * h * nc);
+            time(&format!("transpose nc={nc}"), &mut |cx| transpose(cx, &src, &t, (w, h), nc));
         }
-        for nc in [1, 2, 3] {
-            time(&format!("gaussian nc={nc} sigma=2"), &mut |cx| drop(gaussian(cx, &src, w, h, nc, 2.0)));
+        // sigma 120 is Dehaze at 6000 px
+        for nc in [1, 3] {
+            for sigma in [2.0f32, 8.0, 16.0, 32.0, 120.0, 500.0] {
+                time(&format!("gaussian nc={nc} sigma={sigma}"), &mut |cx| drop(gaussian(cx, &src, w, h, nc, sigma)));
+            }
         }
+        time("gaussian nc=2 sigma=2", &mut |cx| drop(gaussian(cx, &src, w, h, 2, 2.0)));
         time("gaussian nc=3 sigma=4.5 (colour NR)", &mut |cx| drop(gaussian(cx, &src, w, h, 3, 4.5)));
         time("map log_lum", &mut |cx| {
             let o = cx.gpu.buffer(w * h);

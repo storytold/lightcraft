@@ -226,6 +226,113 @@ pub fn language() -> Locale {
     LOCALE.with(std::cell::Cell::get)
 }
 
+/// The craft framework's own words (its dialogs' titles and buttons, menus, tooltips, table headers, common actions)
+/// in LightCraft's language, for the whole window: the framework reads them from the `Host` the app gives each frame
+/// (`FrameInput::host`), through craft-i18n catalogs. These are LightCraft's own catalogs, keyed by English text as
+/// the framework asks for its words ([`framework_catalogs`]). One host per language, kept: a new host is a new
+/// generation to the framework, which builds every view again. English has none, so its words stay the framework's
+/// own as before.
+pub(crate) fn framework_host(language: Locale) -> Option<std::sync::Arc<craft::host::Host>> {
+    use std::sync::{Arc, Mutex, PoisonError};
+    static HOSTS: Mutex<BTreeMap<Locale, Option<Arc<craft::host::Host>>>> = Mutex::new(BTreeMap::new());
+    if language.catalog().is_empty() {
+        return None;
+    }
+    let mut hosts = HOSTS.lock().unwrap_or_else(PoisonError::into_inner);
+    hosts
+        .entry(language)
+        .or_insert_with(|| {
+            let (i18n, lang) = (framework_catalogs(), framework_lang(language)?);
+            let app = craft::host::AppInfo { id: "lightcraft", name: APP_NAME, version: env!("CARGO_PKG_VERSION") };
+            Some(Arc::new(craft::host::Host::builder(app).i18n(Arc::clone(i18n)).lang(lang).build()))
+        })
+        .clone()
+}
+
+/// The host English frames get: no catalogs, so the framework's words stay its own, but it names the app, so the
+/// framework's `{app}` words (Settings › AI Agents: "When LightCraft is closed") don't come out blank. Kept, as
+/// [`framework_host`]'s are: a new host is a new generation.
+pub(crate) fn english_host() -> std::sync::Arc<craft::host::Host> {
+    static HOST: std::sync::OnceLock<std::sync::Arc<craft::host::Host>> = std::sync::OnceLock::new();
+    let app = craft::host::AppInfo { id: "lightcraft", name: APP_NAME, version: env!("CARGO_PKG_VERSION") };
+    std::sync::Arc::clone(HOST.get_or_init(|| std::sync::Arc::new(craft::host::Host::builder(app).build())))
+}
+
+/// The application name the framework's `{app}` words stand for.
+const APP_NAME: &str = "LightCraft";
+
+/// `language` in [`framework_catalogs`].
+pub(crate) fn framework_lang(language: Locale) -> Option<craft::i18n::Lang> {
+    framework_catalogs().from_code(language.code())
+}
+
+/// LightCraft's catalogs as craft-i18n catalogs, built once: a row per translated message (a `"<context>|<source>"`
+/// key is a row of that context), and for a message that names the app ("About LightCraft") the same row with
+/// `{app}` in its place, as the framework's words write it ("About {app}"). Rows craft-i18n would refuse (different
+/// placeholders, a trailing … on one side only, control characters) are left out, so they stay English rather than
+/// being logged as broken.
+pub(crate) fn framework_catalogs() -> &'static std::sync::Arc<craft::i18n::I18n> {
+    static CATALOGS: OnceLock<std::sync::Arc<craft::i18n::I18n>> = OnceLock::new();
+    CATALOGS.get_or_init(|| {
+        let offered: Vec<&str> = Locale::ALL.iter().filter(|language| !language.catalog().is_empty()).map(|language| language.code()).collect();
+        let catalogs = offered
+            .iter()
+            .filter_map(|code| Locale::parse(code))
+            .map(|language| (language.code().to_owned(), String::new(), craft_catalog(language)));
+        let (i18n, problems) = craft::i18n::I18n::from_owned(catalogs.collect::<Vec<_>>(), &offered);
+        for problem in problems {
+            log::debug!("framework words: {problem}");
+        }
+        std::sync::Arc::new(i18n)
+    })
+}
+
+/// One language's catalog in craft-i18n's row format: `context<TAB>source<TAB>translation`, escaped.
+fn craft_catalog(language: Locale) -> String {
+    fn escape(text: &str) -> String {
+        text.replace('\\', "\\\\").replace('\n', "\\n").replace('\t', "\\t")
+    }
+    /// `{name}` placeholders, sorted, as craft-i18n compares them.
+    fn placeholders(text: &str) -> Vec<&str> {
+        let mut names = Vec::new();
+        let mut rest = text;
+        while let Some((_, after)) = rest.split_once('{') {
+            let Some((name, after)) = after.split_once('}') else { break };
+            names.push(name);
+            rest = after;
+        }
+        names.sort_unstable();
+        names
+    }
+    let mut rows = String::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut add = |context: &str, source: &str, translation: &str| {
+        let hidden = |text: &str| text.chars().any(|c| c != '\n' && c != '\t' && (c.is_control() || c == '\u{feff}'));
+        let fits = !source.is_empty()
+            && !translation.is_empty()
+            && !context.starts_with(['@', '#'])
+            && ![context, source, translation].into_iter().any(hidden)
+            && placeholders(source) == placeholders(translation)
+            && source.ends_with('…') == translation.ends_with('…');
+        if fits && seen.insert((context.to_owned(), source.to_owned())) {
+            rows.push_str(&format!("{}\t{}\t{}\n", escape(context), escape(source), escape(translation)));
+        }
+    };
+    for (key, translation) in language.catalog() {
+        // a contextual message (`tr_ctx`): its context is a plain word before the bar
+        match key.split_once('|') {
+            Some((context, source)) if !context.is_empty() && context.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') => {
+                add(context, source, translation);
+            }
+            _ => add("", key, translation),
+        }
+        if key.contains(APP_NAME) && translation.contains(APP_NAME) && !key.contains("{app}") {
+            add("", &key.replace(APP_NAME, "{app}"), &translation.replace(APP_NAME, "{app}"));
+        }
+    }
+    rows
+}
+
 /// Translate a built-in display label, preserving unknown labels verbatim.
 /// Never call this on editable user text, filenames or command identifiers.
 pub fn tr(source: &str) -> &str {
@@ -271,6 +378,11 @@ pub(crate) fn plural_s(n: usize) -> &'static str {
 // `tr_format!` (one arm per message, one `format!` per language) is generated by `build.rs` from
 // `locales/*-formats.json`.
 include!(concat!(env!("OUT_DIR"), "/tr-formats.rs"));
+
+/// Feedback after the browser confirms a clipboard write.
+pub(crate) fn copied_file_paths(count: usize) -> String {
+    if count == 1 { tr("Copied one file path").to_owned() } else { tr_format!("Copied {count} file paths", count = count) }
+}
 
 /// The web build's notice for a dropped file the browser could not read.
 pub fn dropped_file_unreadable(name: &str, error: &str) -> String {
@@ -388,12 +500,14 @@ pub fn source_label(source: lightcraft_engine::LibrarySource, catalog: &lightcra
     if matches!(source, lightcraft_engine::LibrarySource::Album(id) if catalog.album(id).is_some()) { label } else { tr(&label).to_string() }
 }
 
-/// What the grid is titled for the session's source: [`source_label`], or a library folder's last
-/// two names (`photos/travel`; the folder's name is the user's and stays verbatim).
+/// What the grid is titled for the session's source: [`source_label`], or a library or browsed
+/// folder's last two names (`photos/travel`; the folder's name is the user's and stays verbatim).
 pub fn source_title(session: &lightcraft_engine::Session) -> String {
-    match (session.source, session.library_folder.as_deref()) {
-        (lightcraft_engine::LibrarySource::LibraryFolder, Some(path)) => lightcraft_catalog::folders::folder_label(path),
-        (source, _) => source_label(source, &session.catalog),
+    use lightcraft_engine::LibrarySource;
+    match (session.source, session.library_folder.as_deref(), session.browse.as_ref()) {
+        (LibrarySource::LibraryFolder, Some(path), _) => lightcraft_catalog::folders::folder_label(path),
+        (LibrarySource::Folder, _, Some(b)) if !b.path.is_empty() => lightcraft_catalog::folders::folder_label(&b.path),
+        (source, _, _) => source_label(source, &session.catalog),
     }
 }
 
@@ -412,7 +526,9 @@ pub fn album_loop_note(catalog: &lightcraft_catalog::Catalog, id: lightcraft_cat
 }
 
 /// A date group heading (`2026-09-20`, `2026-09`, `2026`) in the UI language: the grid's full
-/// form, or the date sidebar's `short` one ("Sunday, 20" / "September" / "2026"). English keeps the
+/// form, or the date sidebar's `short` one ("Sunday, 20" / "September" / "2026"; a fold of days
+/// such as `2026-09-01/2026-09-18` reads "September 2026, 1–18" in English, with the month in the
+/// language's own words elsewhere). English keeps the
 /// catalog's own wording; every other language formats it with its `*-formats.json` date
 /// patterns and weekday names. The grouping keys themselves never change.
 pub fn date_group_label(key: &str, short: bool) -> String {
@@ -429,6 +545,15 @@ pub fn date_group_label(key: &str, short: bool) -> String {
         } else {
             label
         };
+    }
+    // a fold of sparse days of one month (`2026-09-01/2026-09-18`): the month in this language, then the days
+    if key.len() == 21
+        && label != key
+        && let (Some(month), Some(from), Some(to)) =
+            (key.get(..7), key.get(8..10).and_then(|d| d.parse::<u32>().ok()), key.get(19..21).and_then(|d| d.parse::<u32>().ok()))
+    {
+        let month = date_group_label(month, short);
+        return tr_format!("{month}, {from}–{to}", month = month, from = from, to = to);
     }
     let Some(year) = key.get(..4).and_then(|y| y.parse::<u32>().ok()) else { return tr(&label).to_string() };
     if key.len() == 4 {
@@ -474,6 +599,9 @@ pub fn color_label(catalog: &lightcraft_catalog::Catalog, label: lightcraft_cata
 
 /// A legacy smart-album filter summary, using the same display labels as filter chips.
 pub fn filter_label(filter: &lightcraft_catalog::Filter, catalog: &lightcraft_catalog::Catalog) -> String {
+    if filter.only_none {
+        return tr("Only 0 photos").to_string();
+    }
     if language() == Locale::En {
         filter.describe_with(catalog)
     } else {
@@ -561,6 +689,18 @@ pub fn rules_label(rules: &lightcraft_catalog::RuleSet, catalog: &lightcraft_cat
                         Kind::Album => lightcraft_catalog::rules::album_name(value, Some(catalog)),
                         Kind::Choice(_) => value.as_str().map_or_else(|| value.to_string(), |id| choice_text(field, id).to_string()),
                         Kind::Bool => lightcraft_catalog::rules::bool_value(value).map_or_else(|| value.to_string(), |b| bool_text(b).to_string()),
+                        Kind::Area => lightcraft_catalog::rules::GpsArea::parse(value).map_or_else(|_| value.to_string(), |a| a.describe()),
+                        Kind::Circle => lightcraft_catalog::rules::GpsCircle::parse(value).map_or_else(
+                            |_| value.to_string(),
+                            |c| {
+                                tr_format!(
+                                    "within {d} of {lat}, {lon}",
+                                    d = lightcraft_catalog::rules::format_distance(c.radius),
+                                    lat = c.lat,
+                                    lon = c.lon
+                                )
+                            },
+                        ),
                         _ if matches!(op.as_str(), "inLast" | "notInLast") => format!(
                             "{} {}",
                             value.get("n").unwrap_or(&serde_json::Value::Null),

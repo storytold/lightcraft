@@ -19,12 +19,12 @@ fn export_dialog() -> Headless {
     let services = Services { png: None, ..Default::default() };
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
     let mut h = Headless::new(app, [1600.0, 1200.0], 1.0);
+    h.settle(T);
     let r = h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    if let Some(Dialog::Export { full_size, .. }) = &mut h.app.ui.dialog {
-        *full_size = false;
-    }
-    h.step();
+    let Some(Dialog::Export { full_size, .. }) = &mut h.app.ui.dialog else { panic!("the Export dialog is open") };
+    *full_size = false;
+    h.settle(T);
     h
 }
 
@@ -48,9 +48,11 @@ fn click(h: &mut Headless, id: &str) {
 fn choose(h: &mut Headless, opener: &str, id: &str, key: &str) {
     click(h, &format!("{opener}:{id}"));
     h.step();
-    click(h, &format!("{id}:{key}"));
+    let item = format!("{id}:{key}");
+    assert!(crate::control::widget_hit(&h.app, &item).is_some(), "{item}: the live menu row owns a real hit");
+    click(h, &item);
     h.step();
-    assert!(!has_widget(h, &format!("{id}:{key}")), "{id}: the menu closed");
+    assert!(!has_widget(h, &format!("{id}:")), "{id}: the closed menu publishes no item hits");
 }
 
 /// Each row is a dropdown, with no row of buttons left, and choosing an item sets the option the
@@ -79,8 +81,10 @@ fn export_choices_are_dropdowns() {
     assert_eq!(opts(&h).sharpen, S::Matte);
     choose(&mut h, "dropdown", "exportSharpenAmount", "high");
     assert_eq!(opts(&h).sharpen_amount, A::High);
+    assert!(has_widget(&h, "check:exportRemoveLocation"), "metadata can contain location information");
     choose(&mut h, "dropdown", "exportMetadata", "copyright");
     assert_eq!(opts(&h).metadata, M::Copyright);
+    assert!(!has_widget(&h, "check:exportRemoveLocation"), "copyright-only metadata has no location to remove");
     choose(&mut h, "dropdown", "exportFormat", "original");
     assert_eq!(opts(&h).format, F::Original);
     assert!(!has_widget(&h, "combo:exportSharpen"), "original files have no output options");
@@ -109,5 +113,6 @@ fn resize_mode_still_resets_the_value_for_a_new_unit() {
     assert!(resize.value <= 100.0, "a percentage, not a pixel count: {}", resize.value);
     choose(&mut h, "combo", "exportResizeMode", "longEdge");
     let Some(Dialog::Export { resize, .. }) = &h.app.ui.dialog else { panic!("dialog") };
+    assert_eq!(resize.mode, R::LongEdge);
     assert!(resize.value > 100.0, "back to pixels: {}", resize.value);
 }

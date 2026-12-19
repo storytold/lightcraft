@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::headless::Headless;
 use crate::state::Zoom;
+use crate::tests_fixtures::SyntheticLibrary;
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -14,6 +15,18 @@ const SETTLE: Duration = Duration::from_secs(120);
 fn demo() -> Headless {
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     Headless::new(app, [1400.0, 900.0], 1.0)
+}
+
+#[test]
+fn survey_photos_keep_visible_order_then_hidden_selection_order() {
+    let library = SyntheticLibrary::with_photos("survey-order", 4);
+    let mut app = library.app();
+    let ids = app.session.visible_cloned();
+    let name = &app.session.catalog.photo(ids[1]).unwrap().file_name;
+    app.run("library.filter", json!({"text": name})).unwrap();
+    assert_eq!(app.session.visible(), &ids[1..2]);
+    app.session.selection = lightcraft_engine::Selection { ids: vec![ids[3], ids[1], ids[0]], active: Some(ids[3]) };
+    assert_eq!(crate::panels::compare::survey_photos(&mut app), [ids[1], ids[3], ids[0]]);
 }
 
 /// In Compare, the photo the Edit panel and the rating keys act on is always one of the two on
@@ -164,14 +177,26 @@ fn modified_filmstrip_clicks_in_compare_change_the_selection_not_the_pair() {
 /// says "Rendering…" once it has lasted a moment, and stops when the render lands.
 #[test]
 fn a_compare_pane_says_rendering_while_its_edit_renders() {
+    use crate::render::Slot;
     use std::{cell::Cell, rc::Rc};
+
     let pill = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w.starts_with("compare:rendering:"));
-    let mut h = demo();
+    // Real decoded photos, but the pill only depends on the render's lifecycle, not its size.
+    let fixture = SyntheticLibrary::with_photos("compare-rendering-pill", 2);
+    let mut h = Headless::new(fixture.app(), [1400.0, 900.0], 1.0);
     let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
     let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
+    let pair = h.app.ui.compare.expect("a pair to compare");
+    let ready = |h: &Headless| {
+        let renderer = &h.app.renderer;
+        [(Slot::Compare(0), pair.0), (Slot::Compare(1), pair.1)].into_iter().all(|(slot, id)| {
+            renderer.textures.get(&slot).is_some_and(|texture| texture.photo.0 == id && Some(texture.key) == renderer.wanted(slot))
+                && !renderer.is_pending(slot)
+        })
+    };
+    assert!(h.step_until(SETTLE, ready), "the two Compare pane renders arrive: {:?}", h.app.renderer.pending_slots());
     assert!(!pill(&h), "finished renders");
     let open = Rc::new(Cell::new(false));
     h.app.renderer.set_offload(Box::new(crate::headless::RenderGate::new(open.clone())));
@@ -184,8 +209,13 @@ fn a_compare_pane_says_rendering_while_its_edit_renders() {
         h.step();
     }
     assert!(pill(&h), "the edited pane's render is on its way");
+    let edited = Slot::Compare(1);
+    let renderer = &h.app.renderer;
+    assert!(renderer.is_pending(edited), "the candidate's edit is still held");
+    let edited_key = renderer.wanted(edited).expect("the held edit has a render key");
+    assert_ne!(renderer.textures[&edited].key, edited_key, "the pane still shows the pre-edit render");
     open.set(true);
-    assert!(h.step_until(SETTLE, |h| !pill(h)), "gone once the render lands");
+    assert!(h.step_until(SETTLE, |h| ready(h) && h.app.renderer.textures[&edited].key == edited_key && !pill(h)), "gone once the render lands");
 }
 
 /// A pane whose render fails behind its thumbnail says so, as the loupe does, instead of showing
@@ -292,14 +322,31 @@ fn deleting_the_pinned_reference_stops_drawing_it_and_reentry_uses_a_live_photo(
 #[test]
 fn compare_zoom_window_tracks_the_zoomed_pane() {
     use crate::render::Slot;
-    let mut h = demo();
+    // At 1:1 this exceeds 1.25× the whole-frame cap (2560 px), so Compare requests a real region.
+    let library = SyntheticLibrary::with_dimensions("compare-zoom-window", 2, [3600, 2400]);
+    let mut h = Headless::new(library.app(), [1400.0, 900.0], 1.0);
     let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
     let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.app.ui.zoom = Zoom::Percent(100.0);
-    h.settle(super::ui_settle_timeout());
     let candidate = vis[1];
+    // exactly what is read below: the candidate pane's window, and its window and whole-frame
+    // textures, rendered for the current request (thumbnails elsewhere may still be rendering)
+    let ready = |h: &Headless| {
+        let id = lightcraft_catalog::PhotoId(candidate);
+        let current = |slot: Slot| {
+            h.app.renderer.textures.get(&slot).is_some_and(|t| t.photo == id && Some(t.key) == h.app.renderer.wanted(slot))
+                && !h.app.renderer.is_pending(slot)
+        };
+        h.app.compare_windows[1].is_some_and(|w| w.photo == id) && current(Slot::CompareRegion(1)) && current(Slot::Compare(1))
+    };
+    assert!(
+        h.step_until(SETTLE, ready),
+        "the candidate pane's zoom window and whole-frame render arrive: window {:?}, pending {:?}",
+        h.app.compare_windows[1],
+        h.app.renderer.pending_slots()
+    );
     let photo = h.app.session.catalog.photo(lightcraft_catalog::PhotoId(candidate)).cloned().expect("photo");
     let frame = lightcraft_pipeline::geometry::Frame::with_lens(
         photo.width.max(1) as usize,
@@ -632,6 +679,324 @@ fn survey_command_click_on_the_active_photo_activates_the_last_one() {
     click_tile(&mut h, a, egui::Modifiers::COMMAND);
     let sel: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
     assert_eq!((sel, h.app.session.selection.active.map(|p| p.0)), (vec![b, c], Some(c)));
+}
+
+/// A context menu is open: the photo menus are the framework's, a layer that takes keys (an egui popup too).
+fn menu_open(h: &Headless) -> bool {
+    egui::Popup::is_any_open(&h.view.ctx) || craft::ui::runtime::overlay::any_open(&h.view.ctx, craft::ui::runtime::overlay::OpenFilter::Keys)
+}
+
+/// Right-click photo `id`'s Compare / Survey tile (its grid cell in the grid) and choose `item` in its menu's `submenu`
+/// (the registered `button:` ids).
+fn context_choice(h: &mut Headless, id: u64, submenu: &str, item: &str) {
+    let name = if crate::panels::compare::culling(&h.app) { format!("cull:{id}") } else { format!("thumb:{id}") };
+    context_choice_on(h, &name, submenu, item);
+}
+
+/// Right-click the registered widget `name` (a tile, a grid cell, a filmstrip thumbnail) and choose `item` in the
+/// menu's `submenu`.
+fn context_choice_on(h: &mut Headless, name: &str, submenu: &str, item: &str) {
+    let Some(pos) = h.app.widgets.iter().find(|(w, _)| w == name).map(|(_, r)| r.center()) else {
+        let laid_out: Vec<&String> = h.app.widgets.iter().map(|(w, _)| w).filter(|w| w.starts_with("thumb:") || w.starts_with("cull:")).collect();
+        panic!("{name} is not laid out in {:?}: {laid_out:?}", h.app.ui.view);
+    };
+    h.app.synthetic.push(egui::Event::PointerMoved(pos));
+    h.settle(SETTLE);
+    let modifiers = egui::Modifiers::NONE;
+    let button = egui::PointerButton::Secondary;
+    h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: true, modifiers });
+    h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed: false, modifiers });
+    h.settle(SETTLE);
+    assert!(menu_open(h), "the tile's menu is open");
+    for widget in [submenu, item] {
+        let r = h.request("ui.clickWidget", json!({"id": widget}), T);
+        assert_eq!(r["ok"], true, "{widget}: {r}");
+        h.settle(SETTLE);
+    }
+}
+
+/// Give every selected photo no stars, no flag and no color label, so a change to any of them shows.
+fn blank_selection(h: &mut Headless) {
+    let blank = [("photo.rate", json!({"rating": 0})), ("photo.flag", json!({"flag": "none"})), ("photo.label", json!({"label": "none"}))];
+    for (command, params) in blank {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+}
+
+/// What a right-click menu did in Compare / Survey: the photo that was clicked, and only it, got the rating or the
+/// flag and became the active one; the other photos of the selection kept theirs and the selection stayed. With Auto
+/// Advance on the view then moves on once, as after a key.
+#[test]
+fn compare_context_menu_rates_and_flags_only_the_right_clicked_photo() {
+    use lightcraft_catalog::Flag;
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b, c) = (vis[0], vis[1], vis[2]);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b, c]}}), T);
+    blank_selection(&mut h);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b], "active": a}}), T);
+    let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let photo = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| (p.rating, p.flag)).unwrap();
+    let selection =
+        |h: &Headless| (h.app.session.selection.active.map(|p| p.0), h.app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<u64>>());
+    // the candidate (b) is active; right-click the select (a) instead
+    assert_eq!(selection(&h).0, Some(b));
+    context_choice(&mut h, a, "button:contextSetRating", "button:contextRate:4");
+    assert_eq!((photo(&h, a), photo(&h, b)), ((4, Flag::None), (0, Flag::None)), "only the right-clicked photo is rated");
+    assert_eq!(selection(&h), (Some(a), vec![a, b]), "it became active, both stay selected");
+    context_choice(&mut h, b, "button:contextSetFlag", "button:contextFlag:pick");
+    assert_eq!((photo(&h, a), photo(&h, b)), ((4, Flag::None), (0, Flag::Pick)), "only the right-clicked photo is flagged");
+    assert_eq!(selection(&h), (Some(b), vec![a, b]), "it became active, both stay selected");
+    // Auto Advance: the next candidate takes the place of the one just rated, once
+    h.app.ui.auto_advance = true;
+    context_choice(&mut h, b, "button:contextSetRating", "button:contextRate:2");
+    assert_eq!((photo(&h, a), photo(&h, b), photo(&h, c)), ((4, Flag::None), (2, Flag::Pick), (0, Flag::None)), "only photo b is rated");
+    assert_eq!(selection(&h), (Some(c), vec![a, c]), "the next candidate is active, once");
+}
+
+/// A selection that still holds a photo gone from the library (an import that was undone) does not send a menu row to
+/// the photo that was active before: `library.select` refuses any id that is gone, so the right-clicked photo is made
+/// active with the live ids alone, and the row rates it.
+#[test]
+fn compare_context_menu_with_a_stale_selected_id_rates_the_right_clicked_photo() {
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b) = (vis[0], vis[1]);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b]}}), T);
+    blank_selection(&mut h);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b], "active": a}}), T);
+    let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(b), "the candidate is active");
+    let gone = lightcraft_catalog::PhotoId(u64::MAX - 7);
+    assert!(h.app.session.catalog.photo(gone).is_none());
+    h.app.session.selection.ids.push(gone);
+    let rating = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| p.rating).unwrap();
+    context_choice(&mut h, a, "button:contextSetRating", "button:contextRate:4");
+    assert_eq!((rating(&h, a), rating(&h, b)), (4, 0), "the right-clicked photo is rated, not the one active before");
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(a), "it became active");
+}
+
+/// The same in Survey, where every tile can be right-clicked.
+#[test]
+fn survey_context_menu_rates_and_flags_only_the_right_clicked_photo() {
+    use lightcraft_catalog::Flag;
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1], vis[2]]}}), T);
+    blank_selection(&mut h);
+    let [a, b, c] = survey_of_three(&mut h);
+    let photo = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| (p.rating, p.flag)).unwrap();
+    let all = |h: &Headless| [photo(h, a), photo(h, b), photo(h, c)];
+    context_choice(&mut h, c, "button:contextSetRating", "button:contextRate:5");
+    assert_eq!(all(&h), [(0, Flag::None), (0, Flag::None), (5, Flag::None)], "only the right-clicked photo is rated");
+    context_choice(&mut h, a, "button:contextSetFlag", "button:contextFlag:reject");
+    assert_eq!(all(&h), [(0, Flag::Reject), (0, Flag::None), (5, Flag::None)], "only it is flagged");
+    assert_eq!(h.app.session.selection.ids.len(), 3, "all three stay in the survey");
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(a), "the right-clicked photo is the active one");
+    // Auto Advance: the next tile of the survey, once
+    h.app.ui.auto_advance = true;
+    context_choice(&mut h, a, "button:contextSetRating", "button:contextRate:3");
+    assert_eq!(all(&h), [(3, Flag::Reject), (0, Flag::None), (5, Flag::None)], "only photo a is rated");
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(b), "the next tile is active, once");
+}
+
+/// In the grid the menu's rating changes every selected photo, as before: only Compare and Survey judge one photo.
+#[test]
+fn grid_context_menu_rates_the_whole_selection() {
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b, c) = (vis[0], vis[1], vis[2]);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b, c]}}), T);
+    blank_selection(&mut h);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b], "active": a}}), T);
+    h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+    h.settle(SETTLE);
+    context_choice(&mut h, a, "button:contextSetRating", "button:contextRate:3");
+    let rating = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| p.rating).unwrap();
+    assert_eq!([rating(&h, a), rating(&h, b), rating(&h, c)], [3, 3, 0], "both selected photos, not the third");
+    assert_eq!(h.app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<u64>>(), vec![a, b], "the selection stays");
+    // Auto Advance moves on once from the active photo, as after a key
+    h.app.ui.auto_advance = true;
+    context_choice(&mut h, a, "button:contextSetRating", "button:contextRate:5");
+    assert_eq!([rating(&h, a), rating(&h, b), rating(&h, c)], [5, 5, 0], "the whole selection again");
+    assert_eq!(h.app.session.active().map(|p| p.0), Some(b), "one step on");
+}
+
+/// A right-click on a grid cell outside the selection selects that photo as its menu opens, and only then: after a row
+/// with Auto Advance has moved the selection on, the closing menu does not select the right-clicked photo again.
+#[test]
+fn grid_context_menu_selects_an_unselected_photo_only_as_it_opens() {
+    use lightcraft_catalog::Flag;
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b, c) = (vis[0], vis[1], vis[2]);
+    blank_selection(&mut h);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b], "active": a}}), T);
+    h.app.ui.view = crate::state::ViewMode::PhotoGrid;
+    h.app.ui.auto_advance = true;
+    h.settle(SETTLE);
+    context_choice(&mut h, c, "button:contextSetFlag", "button:contextFlag:pick");
+    let flag = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| p.flag).unwrap();
+    assert_eq!([flag(&h, a), flag(&h, b), flag(&h, c)], [Flag::None, Flag::None, Flag::Pick], "the right-clicked photo alone");
+    h.settle(SETTLE);
+    assert_ne!(h.app.session.active().map(|p| p.0), Some(c), "Auto Advance moved on and the closed menu left it there");
+}
+
+/// The filmstrip's menu in Compare and Survey judges the right-clicked thumbnail's photo too, as the tiles' menus do.
+#[test]
+fn filmstrip_context_menu_rates_only_the_right_clicked_photo() {
+    use lightcraft_catalog::Flag;
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b, c) = (vis[0], vis[1], vis[2]);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b, c]}}), T);
+    blank_selection(&mut h);
+    let photo = |h: &Headless, id: u64| h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).map(|p| (p.rating, p.flag)).unwrap();
+    let all = |h: &Headless| [photo(h, a), photo(h, b), photo(h, c)];
+    // Compare on a and b with b (the candidate) active: right-click a's thumbnail
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b], "active": a}}), T);
+    let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(b));
+    context_choice_on(&mut h, &format!("film:{a}"), "button:contextSetRating", "button:contextRate:4");
+    assert_eq!(all(&h), [(4, Flag::None), (0, Flag::None), (0, Flag::None)], "Compare: only the thumbnail's photo is rated");
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(a), "it became active");
+    // Survey of a, b and c with the first active: right-click c's thumbnail
+    survey_of_three(&mut h);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b, c], "active": a}}), T);
+    h.settle(SETTLE);
+    context_choice_on(&mut h, &format!("film:{c}"), "button:contextSetFlag", "button:contextFlag:reject");
+    assert_eq!(all(&h), [(4, Flag::None), (0, Flag::None), (0, Flag::Reject)], "Survey: only the thumbnail's photo is flagged");
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(c), "it became active");
+}
+
+/// A right-click that makes another photo active drops the old photo's selected mask and spot, as a click does (a
+/// mask id of one photo would otherwise name another photo's mask); one on the active photo leaves them.
+#[test]
+fn right_click_on_another_compare_photo_drops_the_active_mask_and_spot() {
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b) = (vis[0], vis[1]);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b], "active": a}}), T);
+    let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(b), "the candidate is active");
+    h.app.session.active_mask = Some(1);
+    h.app.session.active_spot = Some(0);
+    context_choice(&mut h, b, "button:contextSetRating", "button:contextRate:1");
+    assert_eq!((h.app.session.active_mask, h.app.session.active_spot), (Some(1), Some(0)), "the active photo keeps them");
+    context_choice(&mut h, a, "button:contextSetRating", "button:contextRate:1");
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(a));
+    assert_eq!((h.app.session.active_mask, h.app.session.active_spot), (None, None), "another photo's mask and spot are gone");
+}
+
+fn label_of(h: &Headless, id: u64) -> Option<lightcraft_catalog::ColorLabel> {
+    h.app.session.catalog.photo(lightcraft_catalog::PhotoId(id)).and_then(|p| p.label)
+}
+
+/// Set Color Label in the menu of a Compare tile labels the right-clicked photo only, and with Auto Advance on the
+/// view moves on once, as after a rating or flag row (the label row used to skip the advance).
+#[test]
+fn compare_context_menu_labels_only_the_right_clicked_photo() {
+    use lightcraft_catalog::ColorLabel::{Green, Red};
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b, c) = (vis[0], vis[1], vis[2]);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b, c]}}), T);
+    blank_selection(&mut h);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b], "active": a}}), T);
+    let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let selection =
+        |h: &Headless| (h.app.session.selection.active.map(|p| p.0), h.app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<u64>>());
+    // the candidate (b) is active; right-click the select (a) instead
+    assert_eq!(selection(&h).0, Some(b));
+    context_choice(&mut h, a, "button:contextSetLabel", "photoLabel:red");
+    assert_eq!([label_of(&h, a), label_of(&h, b), label_of(&h, c)], [Some(Red), None, None], "only the right-clicked photo is labeled");
+    assert_eq!(selection(&h), (Some(a), vec![a, b]), "it became active, both stay selected, no advance without Auto Advance");
+    // Auto Advance: the next candidate takes the place of the one just labeled, once
+    h.app.ui.auto_advance = true;
+    context_choice(&mut h, b, "button:contextSetLabel", "photoLabel:green");
+    assert_eq!([label_of(&h, a), label_of(&h, b), label_of(&h, c)], [Some(Red), Some(Green), None], "only photo b is labeled");
+    assert_eq!(selection(&h), (Some(c), vec![a, c]), "the next candidate is active, once");
+}
+
+/// The same in Survey, where every tile can be right-clicked.
+#[test]
+fn survey_context_menu_labels_only_the_right_clicked_photo() {
+    use lightcraft_catalog::ColorLabel::{Blue, Yellow};
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1], vis[2]]}}), T);
+    blank_selection(&mut h);
+    let [a, b, c] = survey_of_three(&mut h);
+    let all = |h: &Headless| [label_of(h, a), label_of(h, b), label_of(h, c)];
+    context_choice(&mut h, c, "button:contextSetLabel", "photoLabel:blue");
+    assert_eq!(all(&h), [None, None, Some(Blue)], "only the right-clicked photo is labeled");
+    assert_eq!(h.app.session.selection.ids.len(), 3, "all three stay in the survey");
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(c), "it became active");
+    // Auto Advance: the next tile of the survey, once
+    h.app.ui.auto_advance = true;
+    context_choice(&mut h, a, "button:contextSetLabel", "photoLabel:yellow");
+    assert_eq!(all(&h), [Some(Yellow), None, Some(Blue)], "only photo a is labeled");
+    assert_eq!(h.app.session.selection.active.map(|p| p.0), Some(b), "the next tile is active, once");
+}
+
+/// Move the pointer to `pos`, then press or release `button` there, one frame each, as a person does.
+fn press(h: &mut Headless, pos: egui::Pos2, button: egui::PointerButton, pressed: bool) {
+    h.app.synthetic.push(egui::Event::PointerMoved(pos));
+    h.step();
+    h.app.synthetic.push(egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE });
+    h.step();
+}
+
+/// While photos are carried (dragged from the filmstrip, the primary button held) a right-click on a Compare tile
+/// opens no menu and makes no photo active; once they are dropped the same right-click does both.
+#[test]
+fn right_click_on_a_compare_tile_while_carrying_photos_activates_nothing() {
+    use egui::PointerButton::{Primary, Secondary};
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let (a, b) = (vis[0], vis[1]);
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [a, b], "active": a}}), T);
+    let r = h.request("engine.execute", json!({"command": "view.compare"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let active = |h: &Headless| h.app.session.selection.active.map(|p| p.0);
+    assert_eq!(active(&h), Some(b), "the candidate is active");
+    let centre = |h: &Headless, name: String| h.app.widgets.iter().find(|(w, _)| *w == name).map(|(_, r)| r.center()).expect("laid out");
+    let (from, over) = (centre(&h, format!("film:{a}")), centre(&h, format!("cull:{a}")));
+    // carry the selection from the filmstrip over the select's tile
+    press(&mut h, from, Primary, true);
+    for i in 1..=8 {
+        h.app.synthetic.push(egui::Event::PointerMoved(from + (over - from) * (i as f32 / 8.0)));
+        h.step();
+    }
+    h.step();
+    assert_eq!(h.app.ui.dragging_photos, Some(vec![a, b]), "carrying the selection");
+    press(&mut h, over, Secondary, true);
+    press(&mut h, over, Secondary, false);
+    h.step();
+    assert!(!menu_open(&h), "no menu opens while photos are carried");
+    assert_eq!(active(&h), Some(b), "the right-clicked photo did not become active");
+    // drop them: the same right-click now opens the menu on the photo; opening it is not an action, so the active
+    // photo stays until a row is chosen
+    press(&mut h, over, Primary, false);
+    h.step();
+    assert_eq!(h.app.ui.dragging_photos, None, "dropped");
+    press(&mut h, over, Secondary, true);
+    press(&mut h, over, Secondary, false);
+    h.step();
+    assert!(menu_open(&h), "the menu opens");
+    assert_eq!(active(&h), Some(b), "opening the menu does not make the right-clicked photo active");
 }
 
 /// Issue #3640: ↑ / ↓ in Survey step through its photos like → / ←; they used to run the grid's

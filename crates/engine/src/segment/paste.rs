@@ -6,6 +6,7 @@ use lightcraft_catalog::{Op, PhotoId};
 use lightcraft_develop::{DevelopSettings, MaskShape};
 use serde_json::{Value, json};
 
+use crate::cmd::develop::{paste_ops, pasted};
 use crate::{Result, Session};
 
 const MAX_SELECTIONS: usize = 10_000;
@@ -36,7 +37,9 @@ fn prepare_paste_partial(partial: &mut Value) -> Result<usize> {
 }
 
 impl Session {
-    pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], mut partial: Value, label: &str) -> Result<Value> {
+    /// Paste `partial` onto `ids`. `source` is the profile of the photo the settings come from, when known
+    /// ([`Session::carried_onto`]).
+    pub(crate) fn paste_settings(&mut self, ids: &[PhotoId], mut partial: Value, label: &str, source: Option<&str>) -> Result<Value> {
         if ids.is_empty() {
             return Ok(json!({"changed": 0}));
         }
@@ -51,19 +54,31 @@ impl Session {
         if copied_ai > 0 {
             self.check_paste_queue(ids, copied_ai)?;
         }
-        let targets: Vec<_> =
-            ids.iter().filter_map(|id| self.develop_of(*id).map(|before| (*id, lightcraft_develop::apply_partial(&before, &partial, 1.0)))).collect();
         // Settings that did not include Masking must not recompute or discard existing masks.
-        if copied_ai == 0 || targets.is_empty() {
-            let ops: Vec<_> = targets.into_iter().filter_map(|(id, d)| self.develop_op(id, d, label)).collect();
-            let changed = ops.len();
-            self.commit(label, Op::Batch { ops })?;
-            return Ok(json!({"changed": changed}));
+        if copied_ai == 0 {
+            let (ops, failed) = paste_ops(self, ids, source, &partial, label);
+            let n = ops.len();
+            // nothing to change: no empty undo step, which would clear the redo history
+            if n > 0 {
+                self.commit(label, Op::Batch { ops })?;
+            }
+            failed.remember(self);
+            return Ok(pasted(n, &failed.listed));
         }
         self.segmenter.require_model()?;
         #[cfg(feature = "sam")]
         {
+            // (a profile made for another camera than a photo's stays off it, and a conversion that comes without its
+            // measurement is measured on the photo's own scan: as for any other paste)
+            let mut targets: Vec<(PhotoId, DevelopSettings)> =
+                ids.iter().filter_map(|id| self.develop_of(*id).map(|d| (*id, self.carried_onto(*id, source, &d, &partial)))).collect();
+            if targets.is_empty() {
+                return Ok(json!({"changed": 0}));
+            }
+            let failed = crate::cmd::negative::measure_unmeasured(self, &mut targets, &partial);
             let mut pending = Pending::new(self, targets, label).map_err(crate::EngineError::Other)?;
+            pending.keep = crate::LensBlurKeep::of_partial(&partial);
+            pending.failed = failed;
             let changed = pending.targets.len();
             if self.segmenter.background {
                 let task = pending.task.id();
@@ -79,6 +94,7 @@ impl Session {
                 return Ok(json!({"pending": true, "changed": 0, "targets": changed, "queued": queued, "task": task}));
             }
             pending.submit_next(self).map_err(crate::EngineError::Other)?;
+            let listed = pending.failed.listed.clone();
             while let Some(flight) = pending.flight.take() {
                 let outcome =
                     flight.rx.recv_timeout(super::WAIT).map_err(|_| crate::EngineError::Other("the AI model took too long; try again".into()))?;
@@ -87,7 +103,7 @@ impl Session {
                 pending.submit_next(self).map_err(crate::EngineError::Other)?;
             }
             pending.finish(self)?;
-            Ok(json!({"changed": changed}))
+            Ok(pasted(changed, &listed))
         }
         #[cfg(not(feature = "sam"))]
         Err(crate::EngineError::Other("AI masks are not available in this build".into()))
@@ -212,6 +228,10 @@ pub(super) struct Pending {
     done: u64,
     library: Arc<()>,
     validated_revision: Option<u64>,
+    /// The Lens Blur fields the paste supplied ([`Session::develop_op_carried`]).
+    keep: crate::LensBlurKeep,
+    /// The photos a conversion could not be measured on; remembered once the paste is committed.
+    failed: crate::cmd::negative::NotMeasured,
     #[cfg(test)]
     targets_checked: std::cell::Cell<usize>,
 }
@@ -278,6 +298,8 @@ impl Pending {
             done: 0,
             library: s.library_identity.clone(),
             validated_revision: None,
+            keep: Default::default(),
+            failed: Default::default(),
             #[cfg(test)]
             targets_checked: std::cell::Cell::new(0),
         })
@@ -392,8 +414,14 @@ impl Pending {
         }
         // Always revalidate the whole batch just before changing any settings.
         self.check_current(s, &self.targets)?;
-        let ops = self.targets.into_iter().filter_map(|t| s.develop_op(t.id, t.settings, &self.label)).collect();
-        s.commit(&self.label, Op::Batch { ops })
+        let keep = self.keep;
+        let ops: Vec<Op> = self.targets.into_iter().filter_map(|t| s.develop_op_carried(t.id, t.settings, &self.label, keep)).collect();
+        // nothing to change: no empty undo step, which would clear the redo history
+        if !ops.is_empty() {
+            s.commit(&self.label, Op::Batch { ops })?;
+        }
+        self.failed.remember(s);
+        Ok(())
     }
 
     fn check_current(&self, s: &Session, targets: &[Target]) -> Result<()> {

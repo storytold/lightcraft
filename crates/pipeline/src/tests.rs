@@ -1,4 +1,4 @@
-use lightcraft_develop::{DevelopSettings, controls};
+use lightcraft_develop::{DevelopSettings, Process, controls};
 use lightcraft_raster::Rgb32f;
 
 use crate::{RenderRequest, SourceInfo, render};
@@ -298,6 +298,45 @@ fn stage_cache_matches_uncached_render_through_a_slider_session() {
 }
 
 #[test]
+fn stage_cache_does_not_keep_its_source_alive() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let src = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    let req = RenderRequest::fit(200, 200);
+    render_cached(&src, &info, &typical_edits(), &req, &cache);
+    assert_eq!(cache.len(), 1);
+    let weak = Arc::downgrade(&src);
+    drop(src);
+    assert!(weak.upgrade().is_none(), "the stage cache kept an evicted source alive");
+    assert!(cache.is_empty(), "the dead source's stages waited for the next put");
+    // a new photo is cached on its own
+    let other = Arc::new(Rgb32f::filled(64, 48, [0.3, 0.3, 0.3]));
+    render_cached(&other, &info, &typical_edits(), &req, &cache);
+    assert_eq!(cache.len(), 1);
+}
+
+#[test]
+fn a_kept_source_keeps_its_stages_between_renders() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let derived = Arc::new(scene());
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let cache = StageCache::default();
+    cache.keep_source(Some(derived.clone()));
+    let req = RenderRequest::fit(200, 200);
+    render_cached(&derived, &info, &typical_edits(), &req, &cache);
+    let weak = Arc::downgrade(&derived);
+    drop(derived);
+    assert!(weak.upgrade().is_some(), "the view let go of the source it was asked to keep");
+    assert_eq!(cache.len(), 1, "the kept source's stages went, so the next render would miss them");
+    cache.keep_source(None);
+    assert!(cache.is_empty(), "the stages outlived their source");
+    assert!(weak.upgrade().is_none(), "the source outlived the view's hold on it");
+}
+
+#[test]
 fn drafts_keep_wide_planes_across_a_noise_reduction_change_and_full_renders_do_not() {
     use crate::{Quality, StageCache, render_cached};
     use std::sync::Arc;
@@ -474,13 +513,23 @@ fn refine_saturation_tames_a_contrast_curve() {
         lightcraft_geom::Point::new(0.7, 0.85),
         lightcraft_geom::Point::new(1.0, 1.0),
     ];
-    let full = render(&src, &info, &s, &req).image.data[0];
+    let curved = s.clone();
     s.curve.refine_saturation = 0.0;
-    let refined = render(&src, &info, &s, &req).image.data[0];
-    assert!(sat(full) > sat(refined), "{flat:?} {full:?} {refined:?}");
-    // the curve's tone change stays
-    let y = |p: [u8; 4]| 0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32;
-    assert!((y(full) - y(refined)).abs() < 2.0);
+    let y = |p: [u8; 4], lin: bool| {
+        let c = |v: u8| if lin { lightcraft_color::transfer::srgb_to_linear(v as f32 / 255.0) } else { v as f32 };
+        0.2126 * c(p[0]) + 0.7152 * c(p[1]) + 0.0722 * c(p[2])
+    };
+    for process in [Process::V7, Process::V18] {
+        let on = |s: &DevelopSettings| render(&src, &info, &DevelopSettings { process: process.version(), ..s.clone() }, &req).image.data[0];
+        let (full, refined) = (on(&curved), on(&s));
+        assert!(sat(full) > sat(refined), "{process:?}: {flat:?} {full:?} {refined:?}");
+        // the curve's tone change stays: up to V17 the encoded luma, from V18 the luminance
+        if process < Process::V18 {
+            assert!((y(full, false) - y(refined, false)).abs() < 2.0, "{process:?}: {full:?} {refined:?}");
+        } else {
+            assert!((y(full, true) / y(refined, true) - 1.0).abs() < 0.03, "{process:?}: {full:?} {refined:?}");
+        }
+    }
 }
 
 #[test]
@@ -748,7 +797,7 @@ fn normalize_wb_marks_kelvin_raws_and_converts_relative_values_once() {
 }
 
 /// A dual-illuminant (A / D65) camera colour model, its pixels developed for `temp` / `tint`.
-fn camera_color(temp: f64, tint: f64) -> std::sync::Arc<crate::CameraColor> {
+pub(super) fn camera_color(temp: f64, tint: f64) -> std::sync::Arc<crate::CameraColor> {
     use lightcraft_color::Mat3;
     let tags = lightcraft_raw::ColorData {
         illuminant: [17, 21],
@@ -971,6 +1020,145 @@ fn stored_process_numbers_render_with_a_known_process() {
     }
 }
 
+/// Paint diverges from Color (and from Highlight) in both vignette directions: when darkening it
+/// lifts the black point and lowers corner contrast and saturation; when lightening it lifts
+/// channels below `1 - PAINT_LEVEL` and leaves the rest alone; amount 0 is a no-op.
+#[test]
+fn vignette_paint_style_differs_from_color() {
+    use lightcraft_develop::VignetteStyle;
+    // A 16x16 frame with a gradient, so the vignette actually covers it. Pixel (0, 0) is the
+    // corner furthest from the frame centre in the vignette's radial distance, hence the most
+    // strongly vignetted pixel; that is the one the assertions below read.
+    let src = Rgb32f::from_fn(16, 16, |x, _| {
+        let g = 0.5 + 0.4 * (x as f32 / 15.0);
+        [g, g * 0.5, g * 0.25]
+    });
+
+    let corner = |img: &lightcraft_raster::Rgba8| img.data[0];
+
+    let sat = |p: [u8; 4]| {
+        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        if mx <= 0.0 { 0.0 } else { (mx - mn) / mx }
+    };
+    let contrast = |p: [u8; 4]| {
+        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
+        r.max(g).max(b) - r.min(g).min(b)
+    };
+
+    for &amount in &[-60.0_f64, 60.0] {
+        let mut color = DevelopSettings::default();
+        color.vignette.amount = amount;
+        color.vignette.style = VignetteStyle::ColorPriority;
+        color.vignette.midpoint = 0.0;
+        color.vignette.highlights = 0.0;
+        let mut paint = color.clone();
+        paint.vignette.style = VignetteStyle::PaintOverlay;
+        let mut high = color.clone();
+        high.vignette.style = VignetteStyle::HighlightPriority;
+
+        let rc = render(&src, &SourceInfo::default(), &color, &RenderRequest::fit(16, 16));
+        let rp = render(&src, &SourceInfo::default(), &paint, &RenderRequest::fit(16, 16));
+        let rh = render(&src, &SourceInfo::default(), &high, &RenderRequest::fit(16, 16));
+
+        // (1) Paint is not the same as Color
+        let diff_paint_color = rc.image.data.iter().zip(&rp.image.data).filter(|(a, b)| a != b).count();
+        assert!(diff_paint_color > 0, "amount {amount}: Paint identical to Color ({diff_paint_color} differing pixels)");
+        // (2) Paint is not the same as HighlightPriority either
+        let diff_paint_high = rh.image.data.iter().zip(&rp.image.data).filter(|(a, b)| a != b).count();
+        assert!(diff_paint_high > 0, "amount {amount}: Paint identical to HighlightPriority ({diff_paint_high} differing pixels)");
+
+        let pc = corner(&rp.image);
+        let cc = corner(&rc.image);
+
+        // (5) every channel in range
+        for p in rp.image.data.iter().chain(rc.image.data.iter()).chain(rh.image.data.iter()) {
+            for &v in &p[..3] {
+                assert!((0..=255).contains(&v), "channel out of range: {v}");
+            }
+        }
+
+        if amount < 0.0 {
+            // (3) the black point is lifted: Paint's corner is lighter than Color's
+            let pc_sum = pc[0] as i32 + pc[1] as i32 + pc[2] as i32;
+            let cc_sum = cc[0] as i32 + cc[1] as i32 + cc[2] as i32;
+            assert!(pc_sum > cc_sum, "amount {amount}: Paint corner {pc:?} not lighter than Color {cc:?}");
+            // (4) contrast and saturation fall
+            assert!(sat(pc) < sat(cc), "amount {amount}: Paint saturation {} not < Color {}", sat(pc), sat(cc));
+            assert!(contrast(pc) < contrast(cc), "amount {amount}: Paint contrast {} not < Color {}", contrast(pc), contrast(cc));
+        }
+    }
+
+    // (6) amount = 0 is a no-op for Paint
+    let mut s = DevelopSettings::default();
+    s.vignette.amount = 0.0;
+    s.vignette.style = VignetteStyle::PaintOverlay;
+    s.vignette.midpoint = 0.0;
+    let src2 = Rgb32f::from_fn(16, 16, |x, _| [0.3 + 0.4 * (x as f32 / 15.0), 0.2, 0.1]);
+    let r_paint = render(&src2, &SourceInfo::default(), &s, &RenderRequest::fit(16, 16));
+    let mut s2 = s.clone();
+    s2.vignette.style = VignetteStyle::ColorPriority;
+    let r_color = render(&src2, &SourceInfo::default(), &s2, &RenderRequest::fit(16, 16));
+    assert_eq!(r_paint.image.data, r_color.image.data, "Paint at amount 0 differs from Color");
+
+    // (7) positive Paint lifts channels below 1 - PAINT_LEVEL and leaves the rest alone
+    let paint_corner = |src: &Rgb32f, amount: f64| {
+        let mut s = DevelopSettings::default();
+        s.vignette.amount = amount;
+        s.vignette.style = VignetteStyle::PaintOverlay;
+        s.vignette.midpoint = 0.0;
+        render(src, &SourceInfo::default(), &s, &RenderRequest::fit(16, 16)).image.data[0]
+    };
+    let dark = Rgb32f::from_fn(16, 16, |_, _| [0.05, 0.025, 0.0125]);
+    let dark0 = paint_corner(&dark, 0.0);
+    let dark60 = paint_corner(&dark, 60.0);
+    for c in 0..3 {
+        assert!(dark60[c] > dark0[c], "channel {c}: positive Paint did not lift the dark corner");
+    }
+    let bright = Rgb32f::from_fn(16, 16, |_, _| [0.98, 0.96, 0.99]);
+    let bright0 = paint_corner(&bright, 0.0);
+    let bright60 = paint_corner(&bright, 60.0);
+    assert_eq!(bright60, bright0, "positive Paint moved a channel above the paint level");
+}
+
+/// Paint is a process change: a photo saved on V19 or earlier keeps rendering it like Color, in both
+/// vignette directions; V24 renders it as its own flat paint.
+#[test]
+fn vignette_paint_style_follows_the_process() {
+    use lightcraft_develop::{Process, VignetteStyle};
+    let src = Rgb32f::from_fn(16, 16, |x, _| {
+        let g = 0.5 + 0.4 * (x as f32 / 15.0);
+        [g, g * 0.5, g * 0.25]
+    });
+    let data = |process: Process, style: VignetteStyle, amount: f64| {
+        let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+        s.vignette.amount = amount;
+        s.vignette.style = style;
+        s.vignette.midpoint = 0.0;
+        render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(16, 16)).image.data
+    };
+    for amount in [-60.0, 60.0] {
+        for process in Process::ALL.into_iter().filter(|p| *p < Process::V24) {
+            assert_eq!(
+                data(process, VignetteStyle::PaintOverlay, amount),
+                data(process, VignetteStyle::ColorPriority, amount),
+                "{process:?} amount {amount}: Paint renders like Color before V24"
+            );
+        }
+        assert_ne!(
+            data(Process::V24, VignetteStyle::PaintOverlay, amount),
+            data(Process::V24, VignetteStyle::ColorPriority, amount),
+            "V24 amount {amount}: Paint differs from Color"
+        );
+        assert_ne!(
+            data(Process::V24, VignetteStyle::PaintOverlay, amount),
+            data(Process::V23, VignetteStyle::PaintOverlay, amount),
+            "amount {amount}: V24's Paint differs from V23's"
+        );
+    }
+}
+
 /// A crop a hair wide (or of no size, as a command or a sidecar can set) shown to fit made the
 /// tone, clarity and dehaze stages blur with sigmas of millions of pixels (infinite for no size):
 /// the box width's square overflowed (a panic in debug builds, a radius of billions of pixels and
@@ -1117,4 +1305,63 @@ fn zero_width_crop_with_grain_renders_finite_pixels() {
     {
         assert!(v.iter().all(|x| x.is_finite()), "non-finite sample in a zero-width crop with grain");
     }
+}
+
+#[test]
+fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
+    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+    use lightcraft_geom::Point;
+    use lightcraft_raster::{Plane, Rgba8};
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    let src = Rgb32f::from_fn(4, 4, |_, _| [0.2; 3]);
+    let info = SourceInfo::default();
+    let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+    let mut s = DevelopSettings::default();
+    s.masks.push(Mask {
+        id: 100,
+        visible: false,
+        components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+        ..Default::default()
+    });
+    s.masks.push(Mask { id: 101, visible: true, components: Vec::new(), ..Default::default() });
+    for id in 1..=18u32 {
+        s.masks.push(Mask {
+            id,
+            visible: true,
+            components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: shape.clone() }],
+            ..Default::default()
+        });
+    }
+    let req = RenderRequest { window: Some(crate::PixelWindow { x: 0, y: 0, w: 4, h: 4 }), ..RenderRequest::fit(13_000, 13_000) };
+    let p = crate::plan(&src, &info, &s, &req);
+    let sampled = Arc::new(p.frame.sample(&src, p.w, p.h));
+    let mut planes = crate::local::Planes::default();
+    let mut prep = crate::local::prepare(sampled, &p, req.quality, &mut planes);
+    assert_eq!(prep.masks.len(), 3);
+    assert!(crate::overlay_alphas_all(crate::Overlay::None, &p, &prep).is_none());
+
+    let o = crate::Overlay::AllMasks { view: crate::MaskView::WhiteOnBlack, color: [255, 0, 0], opacity: 100 };
+    let alphas = crate::overlay_alphas_all(o, &p, &prep).unwrap();
+    assert_eq!(alphas.len(), 3);
+    assert!(alphas.iter().all(|a| matches!(a, Cow::Borrowed(_))));
+
+    // Removing one prepared mask exercises the owned fallback evaluation path.
+    prep.masks.pop();
+    let mixed = crate::overlay_alphas_all(o, &p, &prep).unwrap();
+    assert_eq!(mixed.len(), 3);
+    assert!(matches!(mixed[0], Cow::Borrowed(_)));
+    assert!(matches!(mixed[2], Cow::Owned(_)));
+
+    // Exercise the owned-slice `visualize::apply` wrapper as well as `apply_borrowed`.
+    let mut img = Rgba8 { width: 4, height: 4, data: vec![[0, 0, 0, 255]; 16] };
+    let mut a = Plane::new(4, 4);
+    a.data[0] = 1.0;
+    let mut b = Plane::new(4, 4);
+    b.data[15] = 1.0;
+    crate::visualize::apply(&mut img, o, &p, None, Some(&[a, b]));
+    assert_eq!(img.data[0], [255; 4]);
+    assert_eq!(img.data[15], [255; 4]);
+    assert_eq!(img.data[5], [0, 0, 0, 255]);
 }
