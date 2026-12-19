@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Lens profile for photos browsed under Local
+- A lens profile can now be chosen by hand for raws you are only browsing under Local, not just those in the library.
+- When a lens profile can't be applied, a message now says why.
+
 ### Stacks added to albums keep all their photos
 - A collapsed stack added to an album now brings every photo in the stack: dragged onto an album, with Add to Album,
   with B (Add to Target Album, the Quick Collection unless another album is the target) and with New Album's Include
