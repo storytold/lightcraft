@@ -464,6 +464,10 @@ pub(super) fn sidebar_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(hr).layout(egui::Layout::top_down(egui::Align::Min)));
     let out = side_list(&mut child, SideSpec::new("sidebar-title", crate::i18n::tr("My Photos"), false).flat().keep_focus(), vec![row]);
     if !measuring(ui) && ui.is_enabled() {
+        if out.focused_key.is_some() {
+            // The title is no branch: a folder shortcut refuses instead of acting on the selected folder.
+            super::set_focused_folder(ui.ctx(), super::FocusedFolder::Leaf);
+        }
         register(ui, "sidebarTitle", hr);
         if library.is_some() {
             register(ui, "label:libraryName", hr);
