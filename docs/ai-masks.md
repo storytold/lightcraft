@@ -1,4 +1,4 @@
-# AI masks (Object and Describe)
+# AI masks (Sky, Subject, Background, Object and Describe)
 
 LightCraft selects objects with **SAM 3** (Segment Anything with Concepts, Meta 2025), run in
 pure Rust by `crates/segment` on [candle](https://github.com/huggingface/candle): on the GPU
@@ -8,8 +8,8 @@ decoder, and the rest on the CPU, falling back to the CPU when there is no usabl
 ([Where it runs](#where-it-runs)).
 
 **The model is optional.** It is not part of LightCraft, and nothing requires it: without it,
-Object, Describe and Lens Blur's **Find Subject** offer to download it, every other feature (and
-every existing mask, see below) works, and no render, export or command ever waits for it.
+Object, Describe and Lens Blur's **Find Subject** offer to download it; Sky, Subject and
+Background use the legacy detectors. Every other feature (and every existing mask, see below) works, and no render, export or command ever waits for it.
 
 Lens Blur reuses this same optional SAM 3 model for **Find Subject**; it does not add or download a
 separate model. The automatic subject estimate used before Find Subject finishes (or when **Auto**
@@ -20,6 +20,28 @@ that fallback does not require SAM 3.
 
 In the Masking panel (M):
 
+- **Subject** and **Background**: with SAM 3, select the photo's subject as Lens Blur's **Find
+  Subject** does: the people and animals at the camera's recorded focus point, or at the likeliest
+  subject in the photo (`lens_blur::subject_point`), else the object there. The mask starts as an
+  Object waiting for that selection and becomes a Describe selection of `person, animal` (shown as
+  Subject); the selection is stored with the mask. **Background** is the same selection as one
+  inverted component, so its edge is the subject's. Both also work as Add / Subtract / Intersect
+  components, and `mask.add` reports `{pending, subject: "camera" | "photo"}`. Adding the mask and
+  filling it are two undo steps, as with Find Subject. Without the model they keep the legacy
+  estimate (the photo's person mattes when present, else the saliency heuristic): `mask.add` /
+  `mask.addComponent` report `legacySubject: true`, and the app says so once per session, as for
+  Sky. Saved Subject and Background masks keep their legacy rendering.
+- **Sky**: selects the sky using SAM 3 with the fixed prompt `sky`, including when adding,
+  subtracting or intersecting a component. It uses the same background worker, stored mask,
+  edge controls and detail refinement as Describe. If no sky is found, no mask is created.
+  Without the model (including builds without SAM support), Sky automatically uses the legacy
+  detector: an embedded DNG sky matte when present, otherwise the sky heuristic. It does not
+  open model setup or start a download: `mask.add` / `mask.addComponent` report `legacySky: true`,
+  and in a build with SAM support the app says so in a toast once per session. While the model is
+  downloading, Sky uses the legacy detector without that toast. A configured remote SAM worker takes precedence over
+  that fallback; errors from an installed model or remote worker remain visible.
+  Existing saved Sky shapes keep their original DNG semantic matte / heuristic rendering;
+  create a new Sky mask to replace one with SAM 3.
 - **Object**: click the thing you want; every click refines the selection. ⌥-click (Alt) a part
   to leave it out. Clicks show as green (include) and red (leave out) dots.
 - **Describe**: type what to select — `sky`, `trees`, `the red car` — and press Return. Every
@@ -49,7 +71,7 @@ In the Masking panel (M):
   in the background); the result is kept as a high-resolution patch (at most 4 per selection),
   so small objects get 5–10× finer edges than one pass over the whole photo gives.
 
-The first Object or Describe on a photo analyzes it (the image encoder runs once per photo and
+The first Sky, Object or Describe on a photo analyzes it (the image encoder runs once per photo and
 look: ~3 s on an Apple M4 Pro, plus a one-time ~6 s for compiling GPU kernels and loading the
 model after launch; ~0.6 s on an RTX 5070 under Linux, of which 0.45 s is the image encoder and
 0.12 s the click features, plus ~1–2 s once for loading the model onto the GPU; ~11 s with all of
@@ -281,9 +303,10 @@ Therefore:
 
 | Command | Params | |
 |---|---|---|
+| `mask.add` | `{kind: "sky", seg?}` | SAM 3 with the fixed text `sky` when available, stored as a Prompt shape; otherwise legacy Sky detection |
 | `mask.add` | `{kind: "object", points?: [[x,y],…], exclude?: [[x,y],…], seg?}` | an Object mask (empty until clicked) |
 | `mask.add` | `{kind: "prompt", text, seg?}` | a Describe mask |
-| `mask.addComponent` | `{op: add\|subtract\|intersect, kind: "object"\|"prompt", …}` | the same as a component |
+| `mask.addComponent` | `{op: add\|subtract\|intersect, kind: "sky"\|"object"\|"prompt", …}` | the same as a component |
 | `mask.objectPoint` | `{x, y, exclude?: bool, id?}` | one click on the selected mask's Object selection (≤ 64 clicks) |
 | `mask.refineDetail` | `{id?, component?}` | the zoomed-in detail pass → `{started}` |
 | `segment.prepare` | `{}` | load the model and analyze the active photo → `{busy}` |
@@ -308,7 +331,7 @@ installed" that says how to get it.
 
 In the desktop app the commands don't wait for the model: `mask.objectPoint` returns
 `{pending: true}` and the selection is applied when it's computed (one undo step per settled
-selection); `mask.add {kind: "prompt"}` returns `{pending: true}` and the mask appears when
+selection); `mask.add {kind: "prompt"}` (and `kind: "sky"` when SAM 3 is available) returns `{pending: true}` and the mask appears when
 something is found (or a message says nothing was). `lightcraft-cli` and the headless MCP server
 wait and return the result (when built with the `sam` feature; the default CLI has no AI masks).
 

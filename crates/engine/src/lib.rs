@@ -1035,6 +1035,11 @@ impl Session {
             }
         }
         self.depth -= 1;
+        // (a command that removed a waiting Subject / Background mask or component, Reset Edits or a paste
+        // included, must not leave its request to fill a later mask that takes the same id)
+        if self.depth == 0 {
+            self.forget_stale_subject_requests();
+        }
         // an Auto white balance that stayed as it was (its photo's pixels didn't load) is told, not only logged
         if self.depth == 0 && !self.auto_wb_kept.is_empty() {
             let mut kept: Vec<u64> = std::mem::take(&mut self.auto_wb_kept).iter().map(|p| p.0).collect();
@@ -1619,6 +1624,7 @@ impl Session {
         };
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         self.show_undone(&e.op);
+        self.forget_stale_subject_requests();
         self.pending_log.push(e.op);
         self.redo.push(UndoEntry {
             label: e.label.clone(),
@@ -1688,6 +1694,7 @@ impl Session {
         // white balance from before the redo back)
         self.follow_edit_in_interaction(&e.op);
         self.show_undone(&e.op);
+        self.forget_stale_subject_requests();
         self.pending_log.push(e.op);
         self.undo.push(UndoEntry {
             label: e.label.clone(),

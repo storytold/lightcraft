@@ -2530,5 +2530,6 @@
   "Export time (HHMM)": "Час експорту (HHMM)",
   "Insert variable": "Вставити змінну",
   "Insert…": "Вставити…",
-  "none  ({album}, {date}, {hour})": "немає  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "немає  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Об’єкт вибрано простим розпізнаванням. Установіть модель SAM 3 для кращих результатів."
 }
