@@ -2903,13 +2903,46 @@ fn hdr_display_jobs_add_the_hdr_rendition_for_hdr_edits_only() {
     let disabled = off.with_hdr_display(true).with_hdr_display(true).with_hdr_display(false);
     assert_eq!(disabled.key, k);
     assert!(disabled.run().rendered.unwrap().deep.is_none());
-    // a drag's draft: the SDR rendition only (the CPU HDR render would slow every draft 3–5×),
-    // whichever way round the job is built
+    // a drag's draft: HDR where the GPU renders it, else the SDR rendition only (the CPU HDR render
+    // would slow every draft 3–5×), whichever way round the job is built
+    let gpu = lightcraft_gpu::available();
     for draft in [
         s.loupe_job(id, 160, 160, true).unwrap().draft().with_hdr_display(true),
         s.loupe_job(id, 160, 160, true).unwrap().with_hdr_display(true).draft(),
     ] {
-        assert!(draft.run().rendered.unwrap().deep.is_none(), "drafts carry no HDR rendition");
+        let r = draft.run().rendered.unwrap();
+        assert_eq!(r.deep.is_some(), gpu, "a draft's HDR rendition comes from the GPU or not at all");
+        if let Some(lightcraft_pipeline::DeepSamples::F32(v)) = r.deep.map(|d| d.samples) {
+            assert!(v.iter().any(|v| *v > 1.0), "the draft keeps the highlights above SDR white");
+        }
+    }
+}
+
+/// A drag on an HDR display must not change the photo's brightness or colour until it ends: the draft's
+/// HDR rendition is the settled one at every Exposure, apart from the draft's cheaper resampling.
+#[test]
+fn hdr_drafts_look_like_the_settled_hdr_render() {
+    if !lightcraft_gpu::available() {
+        lightcraft_testkit::skip!(Gpu, "only the GPU renders HDR drafts");
+        return;
+    }
+    let mut s = demo();
+    let id = s.active().unwrap();
+    s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 3})).unwrap();
+    let mean = |r: lightcraft_pipeline::Rendered| {
+        let Some(lightcraft_pipeline::DeepSamples::F32(v)) = r.deep.map(|d| d.samples) else { panic!("no HDR rendition") };
+        let px = v.as_chunks::<3>().0;
+        [0, 1, 2].map(|c| px.iter().map(|p| f64::from(p[c])).sum::<f64>() / px.len() as f64)
+    };
+    for ev in [-1.0, 0.0, 1.0, 2.0, 3.0] {
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": ev})).unwrap();
+        let job = |s: &mut Session| s.loupe_job(id, 320, 320, true).unwrap().with_hdr_display(true);
+        let settled = mean(job(&mut s).run().rendered.unwrap());
+        let draft = mean(job(&mut s).draft().run().rendered.unwrap());
+        eprintln!("exposure {ev}: settled {settled:.4?} draft {draft:.4?}");
+        for (a, b) in settled.iter().zip(draft) {
+            assert!((a - b).abs() <= 0.03 * a.max(0.01), "exposure {ev}: settled {settled:?}, draft {draft:?}");
+        }
     }
 }
 

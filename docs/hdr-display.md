@@ -43,12 +43,15 @@ Windows uses scRGB when the current monitor reports HDR headroom. With HDR displ
 a window can start on SDR and switch to HDR when it moves. Linux needs a compositor that reports output
 luminance. On Wayland with Windows-scRGB, each linear unit represents 80 nits. LightCraft scales the scene to the compositor’s reported reference white.
 A Wayland compositor can also use a packed 10-bit PQ surface with the same floating-point scene. Where the Vulkan driver supports HDR metadata, the renderer sends the peak to each
-new swapchain. For PQ, the final pass converts the complete frame to BT.2020 and encodes the
+new swapchain. On extended linear sRGB that peak is relative: the surface's 1.0 is the output's white and stands
+for 80 nits, so the metadata gives 80 nits times the headroom. A driver that presents the surface as Windows-scRGB
+(Mesa from 27.0, where the compositor offers it) gets absolute nits instead. For PQ, the final pass converts the complete frame to BT.2020 and encodes the
 luminance with ST 2084.
 
 ## Photo Rendition
 
-The engine renders the HDR photo as floating-point RGB on the GPU when available. A worker packs
+The engine renders the HDR photo as floating-point RGB on the GPU when available. A slider drag stays in HDR
+where the GPU renders it; on the CPU the drag shows SDR until it ends. A worker packs
 the result into a half-float texture for upload. The presenter compresses highlights near the display’s peak. It keeps the SDR rendition for soft
 proofs, diagnostic overlays, and CPU screenshots. The system manages the color profile of an HDR
 window. Use Fit in Develop to see the whole photo in HDR. At high zoom, both Before and After show sharp SDR tiles.

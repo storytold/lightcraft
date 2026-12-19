@@ -13,8 +13,9 @@ impl RenderJob {
     /// For an HDR display: an HDR edit's job also renders its HDR rendition into
     /// [`Rendered::deep`](lightcraft_pipeline::Rendered::deep). Gets its own result key and never
     /// comes from the rendered-thumbnail cache (which has no HDR). Left alone for SDR edits,
-    /// overlays, proofs, windows and high-bit-depth requests (those draw the 8-bit image); a
-    /// [draft](Self::draft) renders no HDR rendition (a drag shows SDR until it ends).
+    /// overlays, proofs, windows and high-bit-depth requests (those draw the 8-bit image). A
+    /// [draft](Self::draft) carries one only where the GPU renders it: on the CPU it would slow
+    /// every draft 3–5×, so there a drag shows SDR until it ends.
     pub fn with_hdr_display(mut self, on: bool) -> Self {
         let enabled = on && self.supports_hdr_display();
         if self.hdr_display != enabled {
@@ -41,6 +42,31 @@ pub fn view_paints_hdr(settings: &DevelopSettings, overlay: lightcraft_pipeline:
     settings.hdr.enabled && overlay == lightcraft_pipeline::Overlay::None && proof.is_none()
 }
 
+/// The HDR rendition of a drag's draft: on the GPU or not at all (see [`RenderJob::with_hdr_display`]).
+pub(super) fn draft_rendition(
+    src: &Arc<Rgb32f>,
+    info: &SourceInfo,
+    settings: &DevelopSettings,
+    req: &RenderRequest,
+    stages: Option<&StageCache>,
+) -> Option<DeepImage> {
+    if !lightcraft_gpu::ready() {
+        return None;
+    }
+    lightcraft_gpu::try_render(src, info, settings, &hdr_request(req), stages).ok()?.deep
+}
+
+fn hdr_request(req: &RenderRequest) -> RenderRequest {
+    RenderRequest {
+        depth: OutputDepth::F32Hdr,
+        space: lightcraft_pipeline::OutputSpace::Srgb,
+        overlay: lightcraft_pipeline::Overlay::None,
+        proof: None,
+        display: None,
+        ..*req
+    }
+}
+
 /// Render the HDR edit with the same GPU policy as its SDR rendition. Each has its own
 /// exposure settings. Only the SDR pass needs the preview histogram.
 pub(super) fn rendition(
@@ -52,14 +78,7 @@ pub(super) fn rendition(
     fit: Option<(usize, usize)>,
     gpu: bool,
 ) -> (Option<DeepImage>, Option<String>) {
-    let request = RenderRequest {
-        depth: OutputDepth::F32Hdr,
-        space: lightcraft_pipeline::OutputSpace::Srgb,
-        overlay: lightcraft_pipeline::Overlay::None,
-        proof: None,
-        display: None,
-        ..*req
-    };
+    let request = hdr_request(req);
     let (rendered, fallback) = develop_reporting(src, info, settings, &request, stages, gpu);
     let deep = rendered.deep.map(|deep| match fit {
         Some((fw, fh)) if deep.width > fw.max(1) || deep.height > fh.max(1) => fit_deep(deep, fw, fh, settings.hdr.peak()),

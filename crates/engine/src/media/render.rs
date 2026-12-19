@@ -453,7 +453,8 @@ impl RenderJob {
                 }
                 let src = corrected.as_ref().unwrap_or(src);
                 let full = self.request.quality == Quality::Full;
-                let render_hdr = full && self.hdr_display && self.supports_hdr_display();
+                let hdr_view = self.hdr_display && self.supports_hdr_display();
+                let render_hdr = full && hdr_view;
                 let info = source.info_or(self.info);
                 if let Some(input) = self.curve_input {
                     // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
@@ -504,17 +505,16 @@ impl RenderJob {
                     .then(|| develop_on_screen(src, &info, &self.settings, &request, self.stages.as_deref()));
                 let (mut rendered, mut gpu_fallback) = match frame {
                     Some(OnScreen::Frame(frame, histogram)) => {
+                        let deep = (hdr_view && !full && !lightcraft_gpu::shutting_down())
+                            .then(|| super::hdr_display::draft_rendition(src, &info, &self.settings, &request, self.stages.as_deref()))
+                            .flatten();
                         return RenderResult {
                             request_id: self.request_id,
                             source_key: self.source_key,
                             photo: self.photo,
                             level: self.level,
                             key: self.key,
-                            rendered: Ok(Rendered {
-                                image: lightcraft_raster::Rgba8 { width: 0, height: 0, data: Vec::new() },
-                                histogram,
-                                deep: None,
-                            }),
+                            rendered: Ok(Rendered { image: lightcraft_raster::Rgba8 { width: 0, height: 0, data: Vec::new() }, histogram, deep }),
                             gpu_fallback: None,
                             loaded: (!was_loaded).then_some(source),
                             quick: None,
@@ -532,6 +532,8 @@ impl RenderJob {
                         super::hdr_display::rendition(src, &info, &self.settings, &request, self.stages.as_deref(), self.display_fit, gpu);
                     rendered.deep = deep;
                     gpu_fallback = gpu_fallback.or(fallback);
+                } else if hdr_view && gpu && !lightcraft_gpu::shutting_down() {
+                    rendered.deep = super::hdr_display::draft_rendition(src, &info, &self.settings, &request, self.stages.as_deref());
                 }
                 // for a display profile: the image goes to the display's values, the histogram
                 // and the cached view preview stay sRGB

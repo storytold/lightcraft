@@ -93,12 +93,20 @@ fn params_bytes(headroom: f32, rect: egui::Rect, pixels_per_point: f32) -> Vec<u
     [h, 0.0, 0.0, 0.0, r[0], r[1], r[2], r[3]].iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+/// The photo on the GPU: the render it holds, and its texture, which later renders of the same
+/// size (a slider drag's drafts) are written into.
+struct Photo {
+    key: u64,
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
 /// The pipeline and the current HDR texture, kept in egui-wgpu's callback resources.
 struct Resources {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    current: Option<(u64, wgpu::TextureView)>,
+    current: Option<Photo>,
     prepared: Option<(Vec<u8>, wgpu::BindGroup)>,
 }
 
@@ -154,7 +162,12 @@ impl Resources {
 
     /// Upload the validated photo unless it is already on the GPU.
     fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, px: &HdrPixels, size: wgpu::Extent3d) {
-        if self.current.as_ref().is_some_and(|(k, _)| *k == px.key) {
+        if self.current.as_ref().is_some_and(|p| p.key == px.key) {
+            return;
+        }
+        if let Some(photo) = self.current.as_mut().filter(|p| p.texture.size() == size) {
+            write_pixels(queue, &photo.texture, px, size);
+            photo.key = px.key;
             return;
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -167,14 +180,9 @@ impl Resources {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            texture.as_image_copy(),
-            px.rgba_f16(),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.width * 8), rows_per_image: Some(size.height) },
-            size,
-        );
+        write_pixels(queue, &texture, px, size);
         let view = texture.create_view(&Default::default());
-        self.current = Some((px.key, view));
+        self.current = Some(Photo { key: px.key, texture, view });
         self.prepared = None;
     }
 
@@ -185,7 +193,7 @@ impl Resources {
         {
             return Some(bind.clone());
         }
-        let (_, view) = self.current.as_ref()?;
+        let view = &self.current.as_ref()?.view;
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("hdr_display"),
             contents: &bytes,
@@ -203,6 +211,15 @@ impl Resources {
         self.prepared = Some((bytes, bind.clone()));
         Some(bind)
     }
+}
+
+fn write_pixels(queue: &wgpu::Queue, texture: &wgpu::Texture, px: &HdrPixels, size: wgpu::Extent3d) {
+    queue.write_texture(
+        texture.as_image_copy(),
+        px.rgba_f16(),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size.width * 8), rows_per_image: Some(size.height) },
+        size,
+    );
 }
 
 struct Callback {
