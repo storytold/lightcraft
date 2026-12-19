@@ -163,6 +163,7 @@ impl GrainModel {
             | Process::V18
             | Process::V19
             | Process::V22
+            | Process::V23
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -177,7 +178,8 @@ impl GrainModel {
             | Process::V17
             | Process::V18
             | Process::V19
-            | Process::V22 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V22
+            | Process::V23 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -290,8 +292,9 @@ pub struct FinishParams {
     /// sampling, curve input) don't bake one they don't use.
     baked: std::sync::OnceLock<Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>>,
     pub tone: ToneMap,
-    /// Process V18 with the fitted default curve ([`crate::default_tone`]): the tone map applies hue preserving
-    /// on linear ProPhoto channels ([`crate::default_tone::rgb_tone`]) instead of scaling by luminance.
+    /// The tone map applies hue preserving on linear ProPhoto channels ([`crate::default_tone::rgb_tone`]) instead
+    /// of scaling by luminance: process V18 with the fitted default curve ([`crate::default_tone`]), or process V23
+    /// with an imported profile's own curve ([`SourceInfo::camera_tone_rgb`]), which Adobe applies that way (#5147).
     pub rgb_tone: bool,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
@@ -413,13 +416,15 @@ impl FinishParams {
         let cube = info.profiles.lut(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32));
         let table = if cube.is_some() { None } else { table_at(s, info) };
         let to_out = space.from_working();
+        // from V23; `base_tone` takes the camera curve exactly when the source is a raw with one
+        let profile_rgb = s.process.process() >= Process::V23 && info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
         FinishParams {
             peak,
             // the channel mixer and the calibration primaries, composed (each only when its section is on)
             calib: crate::colorops::scene_colour_matrix(s),
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
             tone: base_tone(s, info, peak),
-            rgb_tone: crate::default_tone::for_source(s, info).is_some(),
+            rgb_tone: profile_rgb || crate::default_tone::for_source(s, info).is_some(),
             light: crate::light_v3::LightOps::new(s, info),
             cube,
             table,
@@ -615,7 +620,8 @@ pub fn compress_exposed(c: [f32; 3], gain: f32, knee: f32) -> [f32; 3] {
 ///
 /// The scene stage reads it off the pixel right after the plain gain and applies it after Dehaze, which divides out
 /// an airlight scaled by the plain gain ([`FinishParams::air`]): Dehaze on a compressed pixel would take the gap
-/// between the two for veil and darken the image as Exposure rises. The factor comes from the source's level, so
+/// between the two for veil and darken the image as Exposure rises. A negative Dehaze, which adds haze, comes after
+/// it instead, towards the airlight compressed the same way, so it can't swap two tones it brings close. The factor comes from the source's level, so
 /// the source's white lands on white without Dehaze, and with Dehaze when the airlight is white (`air_pre` 1).
 /// Otherwise Dehaze lifts white above 1, to `(1 − air_pre·(1 − t)) / t` for a transmission `t`. Dehaze (whose result
 /// grows with the gain) keeps raising Exposure from darkening a pixel.
@@ -678,11 +684,13 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
-        Process::V18 | Process::V19 | Process::V22 => match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
-            Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
-            None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
-            None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
-        },
+        Process::V18 | Process::V19 | Process::V22 | Process::V23 => {
+            match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
+                Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
+                None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
+                None => ToneMap::display_hdr(l.contrast, 0.0, l.blacks, peak),
+            }
+        }
     }
 }
 
@@ -792,6 +800,22 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     stop: Stop,
     store: impl Fn(usize, usize, [f32; 3]) -> T + Sync + Send,
 ) -> Vec<T> {
+    if p.masks.is_empty() && fp.grain.is_none() && fp.light.is_none() && fp.ops.is_identity() {
+        finish_pixels::<true, _>(p, fp, exact, stop, store)
+    } else {
+        finish_pixels::<false, _>(p, fp, exact, stop, store)
+    }
+}
+
+// Resolve the common global-only case once. The same arithmetic runs for every
+// enabled adjustment, with zero local terms visible to the optimizer.
+fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
+    p: &Prepared,
+    fp: &FinishParams,
+    exact: bool,
+    stop: Stop,
+    store: impl Fn(usize, usize, [f32; 3]) -> T + Sync + Send,
+) -> Vec<T> {
     let (w, h) = (p.img.width, p.img.height);
     // (only a render to the output applies the LUT: curve samples and colour probes stop before it, so they never
     // decode or bake a profile's colour table they don't use)
@@ -808,6 +832,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     // the vignette belongs to the whole output frame, not to the window being drawn
     let aspect = vw / vh;
 
+    let highlight_curve = fp.hs_range.map(|range| range.highlight_curve());
     let srgb = srgb_lut();
     let preview_light = if exact { None } else { light.as_ref().and_then(|lo| crate::light_v3::PreviewOps::new(lo, &|v| encode_srgb(srgb, v))) };
     let peak = fp.peak;
@@ -821,11 +846,11 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
     for_rows(&mut out, w, |y, row| {
         let vig_row = vig_fall.as_ref().map_or(0.0, |f| f.axis((vy + y as f32 + 0.5) / vh * 2.0 - 1.0, false));
         // the crystal grain of the whole row at once when its pixels are axis-aligned
-        let crystal_row = crystal_row(fp, y, row.len());
+        let crystal_row = if GLOBAL_ONLY { Vec::new() } else { crystal_row(fp, y, row.len()) };
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
             let raw = p.img.data[i];
-            let local = pixel_local_terms(p, &terms, i);
+            let local = if GLOBAL_ONLY { PixelLocalTerms { values: [0.0; MASK_SUMS], tint: None } } else { pixel_local_terms(p, &terms, i) };
             let l_sat = local.values[11];
             let l_hue = local.values[12];
             let l_pre = p.log_l.data[i];
@@ -835,7 +860,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // --- local tone in log luminance
             let shift = l1 - l0;
             let base = p.base.data[i] + fp.ev + shift;
-            let delta = local_tone_delta(p, fp, i, base, l1, &local, fp.hs_range.as_ref());
+            let delta = local_tone_delta(p, fp, i, base, l1, &local, highlight_curve.as_ref());
             if delta != 0.0 {
                 let g = delta.exp2();
                 c = c.map(|v| v * g);
@@ -854,7 +879,9 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
-            d = apply_light(d, light.as_ref(), preview_light.as_ref(), exact, srgb);
+            if !GLOBAL_ONLY {
+                d = apply_light(d, light.as_ref(), preview_light.as_ref(), exact, srgb);
+            }
 
             // --- the colour mixer's own input, ahead of V18's mixer stage and curves (a picker's sample)
             if stop == Stop::Color(crate::colorops::ColorInput::Mixer) {
@@ -885,7 +912,9 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 *px = store(vx_u + x, vy_u + y, value);
                 continue;
             }
-            d = fp.ops.apply(d, l_sat, l_hue);
+            if !GLOBAL_ONLY {
+                d = fp.ops.apply(d, l_sat, l_hue);
+            }
             if let Some((dir, amt)) = local.tint {
                 let lab = lightcraft_color::perceptual::oklab_from_2020(d);
                 d = lightcraft_color::perceptual::oklab_to_2020([lab[0], lab[1] + dir[0] * 0.08 * amt, lab[2] + dir[1] * 0.08 * amt]);
@@ -894,27 +923,7 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
             // --- vignette (display linear, post-crop)
             if let (Some(v), Some(f)) = (vig, &vig_fall) {
                 let t = f.falloff(vig_cols.get(x).copied().unwrap_or(0.0) + vig_row);
-                if t > 0.0 {
-                    let lum = luminance_2020(d).clamp(0.0, 1.0);
-                    if v.amount < 0.0 {
-                        let mut f = 1.0 + v.amount * t;
-                        if v.style == VignetteStyle::HighlightPriority {
-                            f += (1.0 - f) * v.highlights * smooth(0.4, 1.0, lum);
-                        }
-                        let f = if v.style == VignetteStyle::PaintOverlay { 1.0 - (-v.amount) * t } else { f };
-                        d = if v.keep_headroom {
-                            // the part up to SDR white darkens, the excess above it stays
-                            d.map(|c| c.min(1.0) * f + (c - 1.0).max(0.0))
-                        } else {
-                            d.map(|c| c * f)
-                        };
-                    } else if hdr {
-                        // lighten towards SDR white; never pull HDR highlights down to it
-                        d = d.map(|c| c + (1.0 - c).max(0.0) * v.amount * t * 0.85);
-                    } else {
-                        d = d.map(|c| c + (1.0 - c) * v.amount * t * 0.85);
-                    }
-                }
+                d = apply_vignette(d, v, t, hdr);
             }
 
             // --- gamut map to the output space (desaturate towards luminance until in range);
@@ -979,7 +988,9 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
                 *px = store(vx_u + x, vy_u + y, e);
                 continue;
             }
-            e = add_grain(fp, &crystal_row, x, y, e, hdr);
+            if !GLOBAL_ONLY {
+                e = add_grain(fp, &crystal_row, x, y, e, hdr);
+            }
             let e = match &p_lut {
                 Some((l, k)) if hdr => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
                 Some((l, k)) => {
@@ -1027,6 +1038,32 @@ pub(crate) fn lut_hdr(l: &crate::lut::Lut3d, k: f32, e: [f32; 3], clip: Option<&
 }
 
 #[inline]
+fn apply_vignette(mut d: [f32; 3], v: &Vig, t: f32, hdr: bool) -> [f32; 3] {
+    if t > 0.0 {
+        let lum = luminance_2020(d).clamp(0.0, 1.0);
+        if v.amount < 0.0 {
+            let mut f = 1.0 + v.amount * t;
+            if v.style == VignetteStyle::HighlightPriority {
+                f += (1.0 - f) * v.highlights * smooth(0.4, 1.0, lum);
+            }
+            let f = if v.style == VignetteStyle::PaintOverlay { 1.0 - (-v.amount) * t } else { f };
+            d = if v.keep_headroom {
+                // the part up to SDR white darkens, the excess above it stays
+                d.map(|c| c.min(1.0) * f + (c - 1.0).max(0.0))
+            } else {
+                d.map(|c| c * f)
+            };
+        } else if hdr {
+            // lighten towards SDR white; never pull HDR highlights down to it
+            d = d.map(|c| c + (1.0 - c).max(0.0) * v.amount * t * 0.85);
+        } else {
+            d = d.map(|c| c + (1.0 - c) * v.amount * t * 0.85);
+        }
+    }
+    d
+}
+
+#[inline]
 fn apply_light(
     color: [f32; 3],
     light: Option<&crate::light_v3::LightOps>,
@@ -1066,14 +1103,16 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
     PixelLocalTerms { values, tint }
 }
 
+#[inline(always)]
 fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 3], local: &PixelLocalTerms) -> ([f32; 3], f32) {
     let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe] = local.values;
     // The plain gain here. Process V22's compression towards white is read off this pixel (`exposure_scale`, so the
     // source's white lands on white also with Dehaze on) and applied after Dehaze, so Moiré, Defringe and Dehaze see
-    // the plain gain's pixel exactly as V19's, and V22 is V19's result compressed instead of clipped. A brush or
-    // mask's local Exposure takes the same shoulder on its own gain, after it.
+    // the plain gain's pixel exactly as V19's, and V22 is V19's result compressed instead of clipped. A negative
+    // Dehaze is the exception: it adds its haze after the compression. A brush or mask's local Exposure takes the
+    // same shoulder on its own gain, after it.
     let mut color = if fp.gain == 1.0 { raw } else { raw.map(|value| value * fp.gain) };
-    let shoulder = exposure_scale(color, fp.gain, fp.expo_knee);
+    let mut shoulder = exposure_scale(color, fp.gain, fp.expo_knee);
 
     let moire = (l_moire + 0.5 * l_noise.max(0.0)).clamp(-1.0, 1.0);
     if moire != 0.0
@@ -1108,7 +1147,13 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
             color = color.map(|value| ((value - fp.air * (1.0 - transmission)) / transmission).max(0.0));
         } else {
             let amount = (-dehaze).min(1.0) * 0.7 * (0.35 + 0.65 * veil);
-            color = color.map(|value| value + (fp.air * 0.9 - value) * amount);
+            // Adding haze pulls every pixel towards one level, so it comes after the compression, towards the airlight
+            // compressed the same way: the factor read before it is larger for a darker pixel, and applied after it
+            // would lift that pixel past a brighter neighbour the haze had brought close.
+            let air = fp.air * exposure_scale([fp.air; 3], fp.gain, fp.expo_knee);
+            color = color.map(|value| value * shoulder);
+            shoulder = 1.0;
+            color = color.map(|value| value + (air * 0.9 - value) * amount);
         }
     }
     if shoulder != 1.0 {
@@ -1137,8 +1182,8 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
 fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32, rgb: bool) -> [f32; 3] {
     let yl = luminance_2020(c);
     let o = tone.apply(yl);
-    // from process V18 the fitted default curve applies hue preserving on linear ProPhoto channels
-    // ([`FinishParams::rgb_tone`]) instead of scaling by the luminance change
+    // V18's fitted default curve and V23's imported profile curve apply hue preserving on linear ProPhoto
+    // channels ([`FinishParams::rgb_tone`]) instead of scaling by the luminance change
     let mut d = if rgb {
         crate::default_tone::rgb_tone(c, |v| tone.apply(v))
     } else if yl > 1e-9 {
@@ -1180,6 +1225,7 @@ fn proraw_tone(map: &crate::proraw::ProRawMap, lr_hs: Option<&crate::proraw::LrH
     map.apply_hdr(c, map.apply_contrast_rgb(d))
 }
 
+#[inline(always)]
 fn local_tone_delta(
     p: &Prepared,
     fp: &FinishParams,
@@ -1187,7 +1233,7 @@ fn local_tone_delta(
     base: f32,
     l1: f32,
     local: &PixelLocalTerms,
-    range: Option<&crate::hs_range::FrameRange>,
+    range: Option<&crate::hs_range::HighlightCurve>,
 ) -> f32 {
     let [_, _, _, l_con, l_hl, l_sh, l_wh, l_bl, l_tex, l_clar, _, _, _, l_sharp, l_noise, _, _] = local.values;
     let mut delta = 0.0;
@@ -1197,7 +1243,7 @@ fn local_tone_delta(
         let highlight_weight = smooth(-1.0, 2.8, base);
         delta += shadows * 1.7 * shadow_weight * shadow_weight.sqrt();
         delta += match range {
-            Some(r) => r.highlights(highlights, base),
+            Some(r) => r.apply(highlights, base),
             None => highlights * 1.7 * highlight_weight,
         };
     }
@@ -1356,6 +1402,56 @@ mod tests {
     use super::*;
     use lightcraft_develop::Process;
 
+    #[test]
+    fn neutral_mask_keeps_global_render_float_bits() {
+        let src = lightcraft_raster::Rgb32f::from_fn(83, 17, |x, y| [x as f32 / 69.0, y as f32 / 13.0, (x + y) as f32 / 97.0]);
+        let mut settings = DevelopSettings::default();
+        settings.light.highlights = -30.0;
+        settings.light.exposure = 0.3;
+        settings.effects.clarity = 15.0;
+        let req = crate::RenderRequest { depth: crate::OutputDepth::F32Linear, ..crate::RenderRequest::fit(83, 17) };
+        let plain = crate::render(&src, &SourceInfo::default(), &settings, &req);
+        use lightcraft_develop::{Mask, MaskComponent, MaskShape};
+        let shape = MaskShape::Linear { start: lightcraft_geom::Point::new(0.1, 0.5), end: lightcraft_geom::Point::new(0.9, 0.5) };
+        settings
+            .masks
+            .push(Mask { components: vec![MaskComponent { name: None, op: Default::default(), invert: false, shape }], ..Default::default() });
+        let masked = crate::render(&src, &SourceInfo::default(), &settings, &req);
+        assert_eq!(plain.image, masked.image);
+        let bits = |deep: Option<crate::DeepImage>| match deep.map(|image| image.samples) {
+            Some(crate::DeepSamples::F32(values)) => values.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            _ => panic!("expected linear float samples"),
+        };
+        assert_eq!(bits(plain.deep), bits(masked.deep));
+    }
+
+    /// Issue #5147: from V23 an imported profile's curve runs per channel in linear ProPhoto, as Adobe applies it
+    /// (`RefBaselineRGBTone`), not on luminance: under an S-shaped curve a saturated red comes out more saturated.
+    /// V1 to V22 keep it on luminance.
+    #[test]
+    fn an_imported_profile_curve_runs_per_channel() {
+        // an S-shaped curve with a toe, like a camera profile's `ProfileToneCurve`
+        let s = |x: f32| x.powf(1.6) / (x.powf(1.6) + 0.25f32.powf(1.6));
+        let curve = crate::tone::CameraTone::new(std::array::from_fn(|i| {
+            let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
+            [x, (s(x) / s(1.0)).min(0.9995)]
+        }))
+        .unwrap();
+        let src = lightcraft_raster::Rgb32f::from_fn(8, 8, |_, _| [0.30, 0.06, 0.03]);
+        let red = |process: Process, per_channel| {
+            let info = SourceInfo { raw: true, camera_tone: Some(curve), camera_tone_rgb: per_channel, ..Default::default() };
+            let s = DevelopSettings { process: process.version(), ..Default::default() };
+            crate::render(&src, &info, &s, &crate::RenderRequest::fit(8, 8)).image.get(4, 4)
+        };
+        let saturation = |p: [u8; 4]| {
+            let (max, min) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+            f32::from(max - min) / f32::from(max.max(1))
+        };
+        let (rgb, lum) = (red(Process::V23, true), red(Process::V23, false));
+        assert!(saturation(rgb) > saturation(lum) + 0.02, "per channel {rgb:?}, on luminance {lum:?}");
+        assert_eq!(red(Process::V22, true), red(Process::V22, false), "V22 keeps the curve on luminance");
+    }
+
     /// Raising Exposure never darkens a pixel: below white, at white and above it (a channel a warm white balance
     /// lifted past 1), at every gain.
     #[test]
@@ -1390,6 +1486,36 @@ mod tests {
                 assert!((0..3).all(|c| u16::from(b[c]) + 2 >= u16::from(a[c])), "x {x} at +{ev} EV: {b:?} after {a:?}");
             }
             last = next;
+        }
+    }
+
+    /// A negative Dehaze pulls the tones together, and with Exposure raised on a JPEG it still keeps them in order: a
+    /// darker patch stays darker than the brighter frame around it, as on V19.
+    #[test]
+    fn negative_dehaze_keeps_the_tones_in_order_with_exposure_raised() {
+        let inside = |x: usize, y: usize| (26..38).contains(&x) && (26..38).contains(&y);
+        let src = lightcraft_raster::Rgb32f::from_fn(64, 64, |x, y| [if inside(x, y) { 0.45 } else { 0.5 }; 3]);
+        let mean = |r: &crate::Rendered, patch: bool| {
+            let (mut sum, mut n) = (0.0, 0.0);
+            for y in 0..64 {
+                for x in 0..64 {
+                    let core = (29..35).contains(&x) && (29..35).contains(&y);
+                    let far = !(18..46).contains(&x) || !(18..46).contains(&y);
+                    if (patch && core) || (!patch && far) {
+                        sum += f64::from(r.image.get(x, y)[1]);
+                        n += 1.0;
+                    }
+                }
+            }
+            sum / n
+        };
+        for process in [Process::V19, Process::V22] {
+            let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+            s.light.exposure = 1.0;
+            s.effects.dehaze = -100.0;
+            let r = crate::render(&src, &SourceInfo::default(), &s, &crate::RenderRequest::fit(64, 64));
+            let (patch, around) = (mean(&r, true), mean(&r, false));
+            assert!(patch < around, "{process:?}: the darker patch renders at {patch:.1}, its brighter frame at {around:.1}");
         }
     }
 

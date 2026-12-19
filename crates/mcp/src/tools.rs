@@ -167,7 +167,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
             "Query photos",
             "List photos (id, file name, size, rating, flag, edited…). Without filter/sort: the current library view.",
             json!({
-                "filter": {"type": "object", "description": "Catalog Filter JSON (e.g. {\"rating\": 3, \"text\": \"-keyword:Travel\"} excludes Travel and its subkeywords). Unknown filter fields are errors.", "additionalProperties": true},
+                "filter": {"type": "object", "description": "Catalog Filter JSON (e.g. {\"rating\": 3, \"missing\": \"caption\"} for photos with at least three stars and no caption; {\"text\": \"-keyword:Travel\"} excludes Travel and its subkeywords). Unknown filter fields are errors.", "additionalProperties": true},
                 "sort": {"type": "object", "additionalProperties": true},
                 "offset": {"type": "integer"},
                 "limit": {"type": "integer", "description": "Default 200"}
@@ -632,7 +632,19 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
 }
 
 fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
-    b.call("engine.execute", json!({"command": command, "params": params}))
+    use serde::Deserialize;
+    let needs_confirmation = if command == "catalog.query"
+        && let Some(filter) = params.get("filter").filter(|f| f.get("missing").is_some() || f.get("ruleSet").is_some())
+    {
+        lightcraft_engine::catalog::Filter::deserialize(filter).map_err(|e| format!("catalog.query: {e}"))?.tests_missing_metadata()
+    } else {
+        false
+    };
+    let result = b.call("engine.execute", json!({"command": command, "params": params}))?;
+    if needs_confirmation && result.get("missingMetadataApplied").and_then(Value::as_bool) != Some(true) {
+        return Err("The connected app did not confirm the missing metadata filter. Update the app before using this filter.".into());
+    }
+    Ok(result)
 }
 
 /// Make `args.id` (if any) the active photo.

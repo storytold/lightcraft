@@ -13,8 +13,8 @@
 //! and a library can keep its own (its `prefs.json`): a timelapse library prepares nothing while a
 //! wedding library prepares everything.
 //!
-//! The whole-view build is the preview build ([`crate::cmd::previews`]) in its background form: two
-//! lanes, waiting whenever the photo on screen is being made ([`foreground`]), nearest photos to the
+//! The whole-view build is the preview build ([`crate::cmd::previews`]) in its background form: up to two
+//! lanes sharing a bounded pool, waiting while the photo on screen is being made ([`foreground`]), nearest photos to the
 //! user first and re-aimed as they move ([`crate::cmd::previews::PreviewBuild::focus_on`]), photos
 //! with previews skipped, one row in the activity stack that can be cancelled. It starts once the
 //! user is culling (a few photos stepped through in the loupe), never just because a library was
@@ -211,6 +211,8 @@ pub struct PrepState {
     pub app: PrepSettings,
     /// This library's own (`None`: it uses the app-wide ones).
     pub library: Option<PrepSettings>,
+    /// Shared with the running build so a change of pace reaches it between photos.
+    pub(crate) light: Arc<AtomicBool>,
     /// The background build this preparation started.
     build: Option<Arc<PreviewBuild>>,
     /// The view (its signature) whose build was started, or that the user stopped.
@@ -306,6 +308,12 @@ impl std::fmt::Debug for PrepState {
 pub const MAX_PREPARED: usize = 8;
 
 impl PrepState {
+    /// Keep background rendering light while the user is working here or in another app.
+    /// Hosts without an input loop use the normal, still bounded, pace.
+    pub fn set_light(&self, light: bool) {
+        self.light.store(light, Ordering::Relaxed);
+    }
+
     /// Whether previews at least `marker.edge` large were left all there for `marker.view`.
     pub(crate) fn is_prepared(&self, marker: Prepared) -> bool {
         self.prepared.iter().any(|p| p.view == marker.view && p.edge >= marker.edge)
@@ -390,11 +398,44 @@ pub fn wait_for_foreground(cancel: &AtomicBool) -> bool {
     cancel.load(Ordering::Relaxed)
 }
 
-/// Photos the background build renders side by side: each render spreads over the cores already,
-/// so two keep the machine busy while leaving room for the photo on screen.
+/// Photos the background build holds at once. Both lanes share the same render threads.
 pub fn background_lanes() -> usize {
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
     if cores >= 8 { 2 } else { 1 }
+}
+
+/// One worker while the user is busy, half the machine at rest. The lanes and sessions share
+/// each pool. Only hold the lock while getting the pool, and retry a failed start on a later build.
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
+pub(crate) fn render_pool(light: bool) -> Result<Arc<rayon::ThreadPool>, String> {
+    use std::sync::Mutex;
+    static LIGHT: Mutex<Option<Arc<rayon::ThreadPool>>> = Mutex::new(None);
+    static NORMAL: Mutex<Option<Arc<rayon::ThreadPool>>> = Mutex::new(None);
+    let slot = if light { &LIGHT } else { &NORMAL };
+    let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(pool) = &*slot {
+        return Ok(pool.clone());
+    }
+    let pool = new_render_pool(light)?;
+    *slot = Some(pool.clone());
+    Ok(pool)
+}
+
+/// A new pool of the size the process-wide one has: one worker while the user is busy, else half the machine.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn new_render_pool(light: bool) -> Result<Arc<rayon::ThreadPool>, String> {
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let threads = if light { 1 } else { (cores / 2).clamp(1, 32) };
+    // (tests: every build has pools of its own, and many builds run at once: a few workers each show
+    // that the pace changes, as a wide pool per build would only make them crowd each other out)
+    #[cfg(test)]
+    let threads = threads.min(4);
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |i| format!("lc-previews-{threads}-{i}"))
+        .build()
+        .map(Arc::new)
+        .map_err(|e| format!("could not start background preview workers: {e}"))
 }
 
 /// A cheap identity of the photos a build prepares: a build is started once per view. `scope`
@@ -602,6 +643,14 @@ impl Session {
                     // replaced by a build that was asked for, or switched off: may start again later
                     self.prep.started_for = None;
                 }
+            } else if mine
+                && wanted
+                && b.error().is_some()
+                && let Some(sig) = self.prep.started_for.take()
+            {
+                // the build started but its render workers could not (the error is shown): this view
+                // tries again after a while, as one whose build could not start
+                self.prep.retry_at = web_time::Instant::now().checked_add(RETRY_AFTER).map(|at| (sig, at));
             }
         }
         if !wanted {

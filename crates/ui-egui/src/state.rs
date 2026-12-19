@@ -128,6 +128,63 @@ pub const SCOPE_SPACES: [lightcraft_engine::pipeline::OutputSpace; 4] = {
     [OutputSpace::Srgb, OutputSpace::DisplayP3, OutputSpace::AdobeRgb, OutputSpace::Rec2020]
 };
 
+/// The scopes share a rectangle on one photo. Never carry it to another photo or save it in preferences.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScopeRegion {
+    /// Two libraries can assign the same photo id.
+    pub library: u64,
+    pub photo: Option<lightcraft_catalog::PhotoId>,
+    pub area: Option<lightcraft_engine::scope::ScopeArea>,
+    pub selecting: bool,
+    /// A key of the photo's frame (crop, rotation, flips, orientation) the area is measured in; 0 until seen.
+    pub frame: u64,
+}
+
+impl ScopeRegion {
+    /// Validate the selection between commands as well as between frames. Ordinary
+    /// adjustments keep the same bounds, but a change of crop or perspective does not.
+    pub(crate) fn for_session(self, session: &lightcraft_engine::Session) -> Self {
+        if self.library != session.library_generation() || self.photo != session.active() {
+            return Self::default();
+        }
+        if self.area.is_some()
+            && let Some(settings) = self.photo.and_then(|id| session.develop_of(id))
+        {
+            return self.in_frame(Self::frame_key(&settings));
+        }
+        self
+    }
+
+    pub fn for_photo(self, photo: Option<lightcraft_catalog::PhotoId>) -> Self {
+        if self.photo == photo { self } else { Self::default() }
+    }
+
+    /// A key of what shapes the frame of the photo with these settings (never 0).
+    pub fn frame_key(settings: &lightcraft_develop::DevelopSettings) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        // Disabled geometry renders as the identity regardless of its stored sliders.
+        let neutral = Default::default();
+        let geometry = if settings.section_enabled("geometry") { &settings.geometry } else { &neutral };
+        // The aspect lock constrains the next crop edit. Only the resulting
+        // rectangle, rotation and flips change the pixels under the selection.
+        let crop = &settings.crop;
+        let shape = serde_json::to_string(&(geometry, &crop.geometry, crop.flip_h, crop.flip_v, &settings.orientation)).unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        shape.hash(&mut hasher);
+        hasher.finish() | 1
+    }
+
+    /// The area is fractions of the cropped, rotated frame: when that frame (`key`) changes it covers other
+    /// pixels, so it is cleared (the controls stay as they are).
+    pub fn in_frame(mut self, key: u64) -> Self {
+        if self.frame != 0 && self.frame != key {
+            self.area = None;
+        }
+        self.frame = key;
+        self
+    }
+}
+
 /// The orientation of the vectorscope's chroma axes. The underlying measurement stays the same.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -285,6 +342,14 @@ impl PixelFormat {
     }
 }
 
+/// The aspect ratio picked from the crop menu, by what the user picked: a saved ratio by its name, or a built-in by its
+/// key (`4x5`). Two of them can be the same shape, and the menu shows and ticks the one picked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PickedAspect {
+    Saved(String),
+    Builtin(String),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -399,6 +464,8 @@ pub struct UiState {
     /// The scopes on under the histogram in the Edit panel, and the one in front (Window ▸ Vectorscope,
     /// Waveform); with two or more on they are tabs.
     pub scopes: ScopeStack,
+    #[serde(skip)]
+    pub scope_region: ScopeRegion,
     /// Legacy: the one scope an older settings file saved. Only read: [`UiState::sanitized`] turns it on and in
     /// front in `scopes` when it loads, and it is never written.
     #[serde(rename = "scope", skip_serializing)]
@@ -461,6 +528,16 @@ pub struct UiState {
     /// Last explicitly chosen aspect, retained across photos and app launches; `None` (nothing
     /// chosen yet) crops locked to the photo's own shape, as Lightroom starts (#991).
     pub crop_default_aspect: Option<serde_json::Value>,
+    /// The saved or built-in aspect ratio picked in the aspect menu, for each photo it was picked on: a saved ratio and
+    /// another saved one or a built-in can be the same shape (or the photo's own), and the menu shows the one picked
+    /// while that photo's crop is locked to its shape (review of #3762). Another photo's crop of the same shape is not
+    /// named by it.
+    #[serde(skip)]
+    pub crop_aspect_picked: std::collections::HashMap<lightcraft_catalog::PhotoId, PickedAspect>,
+    /// The ratio picked with the remembered ratio ([`Self::crop_default_aspect`]): an untouched photo, which shows that
+    /// ratio, shows this one, and a photo cropped to the remembered ratio is named by it.
+    #[serde(skip)]
+    pub crop_aspect_picked_last: Option<PickedAspect>,
     pub show_filenames: bool,
     /// What the square grid's caption shows: `filename`, `exposure` (shutter · aperture · ISO ·
     /// focal length) or `date`.
@@ -665,6 +742,8 @@ pub struct UiState {
     pub spots_threshold: f32,
     /// The library filter bar above the grid.
     pub filter_bar: bool,
+    /// The optional capture-date chart. Auto drills down as the date filter narrows.
+    pub timeline: Option<lightcraft_catalog::GroupBy>,
     /// Folders kept in Local (Browse Folder…, Keep in Local / Add to Local; `local.addRoot`):
     /// listed after the built-in locations, across restarts, whatever is browsed.
     pub local_roots: Vec<String>,
@@ -702,6 +781,14 @@ pub struct UiState {
     /// `keywordList`); the others are open.
     #[serde(deserialize_with = "lenient_ids")]
     pub folded_sections: Vec<String>,
+    /// The photo the Masking panel's New Mask tiles were opened for (the New Mask button): they show although the
+    /// photo has masks, and only for that photo. Choosing a tile closes them. Not kept between sessions.
+    #[serde(skip)]
+    pub mask_create_open: Option<lightcraft_catalog::PhotoId>,
+    /// The groups of a mask's sliders that are open in the Masking panel (`maskLight`, `maskColor`,
+    /// `maskEffectsGroup`, `maskDetail`); the others are folded. Only Light is open at first.
+    #[serde(deserialize_with = "lenient_ids")]
+    pub mask_open_groups: Vec<String>,
     /// The Keyword List's open levels (lower-case paths).
     pub keyword_list_open: Vec<String>,
     /// The keyword picked in the Keyword List (− deletes it, Edit edits it).
@@ -727,7 +814,7 @@ pub struct UiState {
     pub navigator: bool,
     /// App preferences (Settings dialog).
     pub settings: AppSettings,
-    /// Window full screen requested (⇧⌘F); the host applies it (`None` = no change pending).
+    /// Window full screen requested (⇧⌘F, ⌃⌘F on macOS); the host applies it (`None` = no change pending).
     #[serde(skip)]
     pub window_fullscreen: Option<bool>,
     /// Compare view: (select, candidate) photo ids.
@@ -963,6 +1050,7 @@ impl Default for UiState {
             vectorscope: VectorscopeSettings::default(),
             waveform: WaveformSettings::default(),
             scope_space: lightcraft_engine::pipeline::OutputSpace::Srgb,
+            scope_region: ScopeRegion::default(),
             pixel_values: true,
             pixel_format: PixelFormat::default(),
             soft_proof: false,
@@ -983,6 +1071,8 @@ impl Default for UiState {
             mask_overlay_all: false,
             crop_overlay: CropOverlay::Thirds,
             crop_default_aspect: None,
+            crop_aspect_picked: Default::default(),
+            crop_aspect_picked_last: None,
             crop_overlay_orient: 0,
             show_filenames: true,
             grid_info: "filename".into(),
@@ -1069,6 +1159,8 @@ impl Default for UiState {
             keywording_view: KeywordingView::default(),
             keyword_chips_all: None,
             folded_sections: Vec::new(),
+            mask_create_open: None,
+            mask_open_groups: vec!["maskLight".into()],
             keyword_list_open: Vec::new(),
             keyword_list_selected: None,
             keyword_list_reveal: None,
@@ -1080,6 +1172,7 @@ impl Default for UiState {
             settings: AppSettings::default(),
             window_fullscreen: None,
             filter_bar: false,
+            timeline: None,
             local_roots: Vec::new(),
             local_browse_root: None,
             compare: None,
@@ -1170,6 +1263,18 @@ impl UiState {
         }
     }
 
+    /// Whether a group of the Masking panel's sliders is open.
+    pub fn mask_group_open(&self, id: &str) -> bool {
+        self.mask_open_groups.iter().any(|s| s == id)
+    }
+    pub fn toggle_mask_group(&mut self, id: &str) {
+        if self.mask_group_open(id) {
+            self.mask_open_groups.retain(|s| s != id);
+        } else {
+            self.mask_open_groups.push(id.to_string());
+        }
+    }
+
     pub fn section_open(&self, id: &str) -> bool {
         self.open_sections.iter().any(|s| s == id)
     }
@@ -1209,6 +1314,16 @@ impl UiState {
             self.open_flyouts.push(id.to_string());
         }
     }
+    /// Carry over from `now`, the state a `ui.set` replaces, the saved or built-in ratio picked by name in the aspect
+    /// menu (runtime only): two ratios of one shape are told apart only by it. The one picked with the remembered
+    /// ratio goes with that ratio, so it stays only while the call leaves the remembered ratio as it is.
+    pub(crate) fn keep_picked_aspect(&mut self, now: &Self) {
+        self.crop_aspect_picked = now.crop_aspect_picked.clone();
+        if self.crop_default_aspect == now.crop_default_aspect {
+            self.crop_aspect_picked_last = now.crop_aspect_picked_last.clone();
+        }
+    }
+
     /// `ui.set`'s older `scope` key (what scripts from before several scopes send), given in the params `p`: the scope it
     /// names is the only one on and in front, `null` turns every scope off. Giving it with `scopes` is an error.
     pub(crate) fn fold_legacy_scope_key(&mut self, p: &serde_json::Value) -> Result<(), String> {
@@ -1236,6 +1351,14 @@ impl UiState {
         self.brush_size = self.brush_size.clamp(0.002, 0.5);
         // (a settings file from before Density has none: the default fills it in)
         self.brush_density = if self.brush_density.is_finite() { self.brush_density.clamp(1.0, 100.0) } else { 100.0 };
+        // (a hand-edited settings file may name a group the Masking panel doesn't have, or one twice)
+        let mut groups: Vec<String> = Vec::new();
+        for id in std::mem::take(&mut self.mask_open_groups) {
+            if crate::panels::masking::is_mask_group(&id) && !groups.contains(&id) {
+                groups.push(id);
+            }
+        }
+        self.mask_open_groups = groups;
         self.sidebar.adopt_collapsed(&std::mem::take(&mut self.collapsed_sidebar));
         self.sidebar.adopt_order_version(self.sidebar_order_version);
         self.sidebar_order_version = self.sidebar_order_version.max(crate::sidebar::ORDER_VERSION);
@@ -1410,6 +1533,31 @@ mod tests {
 #[cfg(test)]
 mod scope_stack_tests {
     use super::{Scope, ScopeStack};
+
+    #[test]
+    fn unlocking_the_crop_keeps_the_scope_area_until_the_frame_changes() {
+        use super::ScopeRegion;
+        use serde_json::json;
+
+        let mut session = lightcraft_engine::Session::with_demo();
+        let photo = session.active().unwrap();
+        session.execute("crop.aspect", &json!({"aspect": [1, 1]})).unwrap();
+        let settings = session.develop_of(photo).unwrap();
+        let region = ScopeRegion {
+            library: session.library_generation(),
+            photo: Some(photo),
+            area: lightcraft_engine::scope::ScopeArea::new([0.1, 0.2, 0.5, 0.9]),
+            frame: ScopeRegion::frame_key(&settings),
+            selecting: false,
+        };
+        session.execute("crop.aspect", &json!({"aspect": "toggle"})).unwrap();
+        let unlocked = session.develop_of(photo).unwrap();
+        assert!(unlocked.crop.aspect.is_none());
+        assert_eq!(unlocked.crop.geometry, settings.crop.geometry);
+        assert!(region.for_session(&session).area.is_some());
+        session.execute("crop.aspect", &json!({"aspect": [3, 2]})).unwrap();
+        assert!(region.for_session(&session).area.is_none());
+    }
 
     /// Hiding the front scope brings the next one in order forward, else the previous; hiding another leaves it.
     #[test]
