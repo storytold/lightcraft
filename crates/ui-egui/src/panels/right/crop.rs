@@ -954,12 +954,12 @@ fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interac
             }
             ui.add_space(4.0);
             let running = app.tasks.is_running(crate::film_defects::LABEL);
-            if text_button(ui, "findFilmDefects", crate::i18n::tr("Find Film Defects"), false)
-                .on_hover_text(crate::i18n::tr("Heal the dust, hairs and scratches that are dark on a film scan, before conversion"))
-                .clicked()
-                && interactive
-                && !running
-            {
+            let button = ui.add_enabled_ui(!running, |ui| {
+                text_button(ui, "findFilmDefects", crate::i18n::tr("Find Film Defects"), false)
+                    .on_hover_text(crate::i18n::tr("Heal the dust, hairs and scratches that are dark on a film scan, before conversion"))
+                    .clicked()
+            });
+            if button.inner && interactive {
                 let mut params = json!({"sensitivity": f64::from(app.ui.film_defect_sensitivity)});
                 if app.ui.film_defect_crop {
                     params["area"] = json!("crop");

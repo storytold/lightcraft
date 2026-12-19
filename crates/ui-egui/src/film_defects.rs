@@ -10,13 +10,15 @@ use std::sync::{
 
 pub(crate) const LABEL: &str = "Finding film defects";
 const ID: &str = "spot.findFilmDefects";
+const RUNNING: &str = "Find Film Defects is already running";
 
 /// `spot.findFilmDefects` from the app: start reading and searching → `{pending: true}`. `None`
 /// hands the command to the engine, which runs it in place: `wait: true`, and `add: false` (a report
-/// of the findings has nothing to apply later, so it answers with them).
+/// of the findings has nothing to apply later, so it answers with them). Both are refused while a search
+/// runs: they would hold the UI thread and read the same scan a second time.
 pub(crate) fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, String>> {
     if p.get("wait").and_then(Value::as_bool) == Some(true) || p.get("add").and_then(Value::as_bool) == Some(false) {
-        return None;
+        return app.tasks.is_running(LABEL).then(|| Err(RUNNING.into()));
     }
     Some(start(app, p))
 }
@@ -34,7 +36,7 @@ fn check_interaction(app: &LightcraftApp, p: &Value) -> Result<(), String> {
 
 fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if app.tasks.is_running(LABEL) {
-        return Err("Find Film Defects is already running".into());
+        return Err(RUNNING.into());
     }
     check_interaction(app, p)?;
     let plan = engine::plan(&mut app.session, p, ID).map_err(|e| e.to_string())?;
@@ -196,6 +198,19 @@ mod tests {
         let reply = app.run(ID, json!({"add": false})).unwrap();
         assert!(reply.get("pending").is_none() && reply["added"] == 0 && reply["spots"].is_array(), "{reply}");
         assert!(!app.tasks.is_running(LABEL));
+    }
+
+    /// A run in place is refused while a search runs in the background.
+    #[test]
+    fn a_run_in_place_is_refused_during_a_search() {
+        let mut app = app();
+        app.run(ID, json!({"area": {"x0": 0.45, "y0": 0.45, "x1": 0.55, "y1": 0.55}})).unwrap();
+        for p in [json!({"wait": true}), json!({"add": false})] {
+            assert_eq!(app.run(ID, p).unwrap_err(), RUNNING);
+        }
+        let ctx = egui::Context::default();
+        assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, std::time::Duration::from_secs(60)));
+        assert!(app.run(ID, json!({"add": false})).is_ok());
     }
 
     /// `wait: true` runs the engine's command in place.

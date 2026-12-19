@@ -52,7 +52,7 @@ the crop's straighten angle applies), **Find Film Defects** and **Sensitivity**.
 a row in the activity stack ("Finding film defects", with its ✕ and a tile count) and nothing changes
 while it runs. When it ends the spots are added as one undo step and a toast states the count, or that
 none were found, or that the photo changed meanwhile and nothing was added. `wait: true` on the command
-runs it in place.
+runs it in place, which is refused while a search runs.
 
 ## The command
 

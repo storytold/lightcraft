@@ -658,7 +658,12 @@ fn remove_find_film_defects_is_for_converted_negatives_and_runs_in_the_backgroun
     f.click("button:findFilmDefects");
     assert!(f.app.tasks.is_running(crate::film_defects::LABEL), "the click starts the background search");
     assert_eq!(f.app.session.journal.len(), journal, "the worker edits nothing");
+    let enabled = |f: &Fixture| f.ctx.read_response(f.hit("button:findFilmDefects").id).unwrap().enabled();
+    f.frame(vec![]);
+    assert!(!enabled(&f), "the button is disabled while the search runs");
     assert!(crate::tasks::wait_for(&mut f.app, &f.ctx, crate::film_defects::LABEL, std::time::Duration::from_secs(60)));
+    f.frame(vec![]);
+    assert!(enabled(&f), "and enabled again when it ends");
     assert_eq!(f.app.ui.toast.as_ref().map(|toast| toast.0.as_str()), Some(crate::i18n::tr("No film defects found")));
     assert_eq!(f.develop().spots, before.spots);
     assert_eq!(f.app.session.undo.len(), undo, "nothing found, no undo step");
