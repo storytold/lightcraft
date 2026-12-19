@@ -473,6 +473,63 @@ fn a_stated_border_measures_again() {
     assert_eq!(negative(&s).measured, none);
 }
 
+/// Stating the border (the panel's Border slider on release) measures again in one undo step, and
+/// undoing it brings back both the border and the measurement.
+#[test]
+fn the_border_slider_measures_again_in_one_undo_step() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({})).unwrap();
+    let before = negative(&s);
+    assert_eq!(before.measure_border, 0.08);
+    s.execute("develop.negative", &json!({"border": 30})).unwrap();
+    let after = negative(&s);
+    assert_eq!(after.measure_border, 0.3);
+    assert_ne!(after.measured, before.measured);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(negative(&s), before);
+}
+
+/// The toning controls are develop controls, kept in range, and in Simple they change nothing the
+/// conversion reads (Auto white balance is not worked out again), in Advanced they do.
+#[test]
+fn the_toning_controls_are_develop_controls_that_only_advanced_reads() {
+    let mut s = Session::with_demo();
+    s.execute("develop.negative", &json!({"advanced": false})).unwrap();
+    for (id, v, stored) in [
+        ("negative.separation", 99.0, 50.0),
+        ("negative.highlightHue", 400.0, 40.0),
+        ("negative.shadowHue", -30.0, 330.0),
+        ("negative.highlightAmount", 40.0, 40.0),
+        ("negative.highlightReach", 80.0, 80.0),
+        ("negative.shadowHue", 210.0, 210.0),
+        ("negative.shadowAmount", 30.0, 30.0),
+        ("negative.shadowReach", -5.0, 0.0),
+        ("negative.midHue", 90.0, 90.0),
+        ("negative.midAmount", 20.0, 20.0),
+        ("negative.highlightRolloff", 50.0, 50.0),
+        ("negative.shadowRolloff", 60.0, 60.0),
+    ] {
+        s.execute("develop.set", &json!({"control": id, "value": v})).unwrap();
+        let got = lightcraft_develop::controls::get(&s.develop_of(s.active().unwrap()).unwrap(), id);
+        assert_eq!(got, Some(stored), "{id}");
+    }
+    let simple = crate::cmd::converts_alike;
+    let d = s.develop_of(s.active().unwrap()).unwrap();
+    let mut plain = (*d).clone();
+    plain.negative = lightcraft_develop::Negative { advanced: false, ..lightcraft_develop::Negative::default() };
+    plain.negative.enabled = true;
+    plain.negative.measured = d.negative.measured;
+    let mut with = plain.clone();
+    with.negative = lightcraft_develop::Negative { advanced: false, ..d.negative.clone() };
+    assert!(simple(&plain, &with), "Simple ignores them");
+    with.negative.advanced = true;
+    assert!(!simple(&plain, &with), "Advanced reads them");
+    // at their defaults Advanced converts as Simple does
+    let mut defaults = plain.clone();
+    defaults.negative.advanced = true;
+    assert!(simple(&plain, &defaults));
+}
+
 /// An Auto white balance is worked out again by every edit that changes the conversion, whatever
 /// command makes it, and the refreshed value is in the edit's own undo step.
 mod auto_wb_follows {
@@ -973,7 +1030,7 @@ mod auto_wb_follows {
         d.wb.tint = 9.0;
         let auto = d.wb;
         let settings = std::sync::Arc::new(d);
-        let step = lightcraft_catalog::HistoryStep { label: "Auto step".into(), settings: settings.clone() };
+        let step = lightcraft_catalog::HistoryStep { label: "Auto step".into(), settings: settings.clone(), start: false };
         let ops = vec![
             lightcraft_catalog::Op::SetDevelop { id, settings, label: "Auto step".into(), edited: None },
             lightcraft_catalog::Op::PushHistory { id, step },
@@ -1578,6 +1635,288 @@ fn a_merge_measures_the_crop_it_stores() {
         .execute("develop.merge", &settings(json!({"measure_neutral": false, "measured": m}), json!({"scale": 50, "constrain_crop": true})))
         .unwrap();
     assert_eq!(measured(&given), m);
+}
+
+/// The film preset is a look, not a record of what was shot: choosing "Portra 400" leaves the photo's film
+/// stock, film camera and film lens as the photographer set them (empty when none was).
+#[test]
+fn a_film_preset_does_not_fill_the_film_fields() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let film = |s: &Session| {
+        let m = &s.catalog.photo(id).unwrap().meta;
+        (m.film_stock.clone(), m.film_camera.clone(), m.film_lens.clone())
+    };
+    s.execute("develop.negative", &json!({"preset": "portra400"})).unwrap();
+    assert_eq!(film(&s), Default::default());
+    s.execute("photo.setMeta", &json!({"filmStock": "Ilford HP5 Plus"})).unwrap();
+    s.execute("develop.negative", &json!({"preset": "portra160"})).unwrap();
+    assert_eq!(film(&s), ("Ilford HP5 Plus".to_string(), String::new(), String::new()));
+}
+
+/// A film scan with a holder, a film base border, sprocket holes and an exposed frame `[x0, y0, x1,
+/// y1]` (normalized in the straightened frame), turned by `angle` degrees as a crop turns it.
+fn insert_film_scan(s: &mut Session, frame: Option<[f32; 4]>, angle: f32) {
+    use crate::media::SourceLevel;
+    let (w, h) = (360usize, 240usize);
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let mut img = lightcraft_raster::Rgb32f::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32 + 0.5 - w as f32 / 2.0, (i / w) as f32 + 0.5 - h as f32 / 2.0);
+        let (u, v) = ((x * cos - y * sin) / w as f32 + 0.5, (x * sin + y * cos) / h as f32 + 0.5);
+        let ripple = 0.02 * (((i * 7919) % 1000) as f32 / 500.0 - 1.0);
+        *px = match frame {
+            None => [0.5 + ripple; 3],
+            Some(_) if !(0.04..0.96).contains(&u) || !(0.08..0.92).contains(&v) => [0.004; 3],
+            Some(f) if u >= f[0] && u < f[2] && v >= f[1] && v < f[3] => {
+                let k = 0.3 + 0.2 * ((u * 40.0).sin() + (v * 50.0).cos()) + ripple;
+                [0.8 * k, 0.45 * k, 0.2 * k]
+            }
+            Some(_) if (u * 22.0).fract() > 0.3 && (u * 22.0).fract() < 0.7 && ((0.1..0.15).contains(&v) || (0.85..0.9).contains(&v)) => [0.95; 3],
+            Some(_) => [0.8 + ripple, 0.45 + ripple, 0.2 + ripple],
+        };
+    }
+    let id = s.active().unwrap();
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    s.media.insert_with_info(id, SourceLevel::Preview, std::sync::Arc::new(img), info);
+}
+
+fn crop_of(s: &Session) -> lightcraft_geom::CropGeometry {
+    s.develop_of(s.active().unwrap()).unwrap().crop.geometry
+}
+
+const FRAME: [f32; 4] = [0.15, 0.2, 0.85, 0.8];
+
+fn inside_frame(g: &lightcraft_geom::CropGeometry, angle: f32) -> bool {
+    // the crop's corners, turned back to the scan and into the true straightened frame, lie in the frame
+    let (w, h) = (360.0, 240.0);
+    let (sin, cos) = (angle as f64).to_radians().sin_cos();
+    let (sg, cg) = g.angle.to_radians().sin_cos();
+    g.rect.corners().iter().all(|p| {
+        let (dx, dy) = (p.x * w - w / 2.0, p.y * h - h / 2.0);
+        let (sx, sy) = (dx * cg + dy * sg, -dx * sg + dy * cg);
+        let (u, v) = ((sx * cos - sy * sin) / w + 0.5, (sx * sin + sy * cos) / h + 0.5);
+        u >= FRAME[0] as f64 - 0.01 && u <= FRAME[2] as f64 + 0.01 && v >= FRAME[1] as f64 - 0.01 && v <= FRAME[3] as f64 + 0.01
+    })
+}
+
+#[test]
+fn crop_to_frame_crops_inside_the_frame_and_measures_again() {
+    for angle in [0.0f32, -4.0, 6.0] {
+        let mut s = Session::with_demo();
+        insert_film_scan(&mut s, Some(FRAME), angle);
+        s.execute("develop.negative", &json!({})).unwrap();
+        let before = negative(&s).measured.expect("measured when switched on");
+        let r = s.execute("crop.toFilmFrame", &json!({})).unwrap();
+        assert_eq!(r["measured"], true, "{r}");
+        let g = crop_of(&s);
+        assert!(inside_frame(&g, angle), "angle {angle}: crop {g:?}");
+        assert!(g.rect.width() * g.rect.height() > 0.9 * 0.6 * 0.7, "angle {angle}: crop {g:?} covers most of the frame");
+        assert!((g.angle - angle as f64).abs() < 0.5, "angle {angle}: {}", g.angle);
+        assert!((r["angle"].as_f64().unwrap() - g.angle).abs() < 1e-9, "{r}");
+        let after = negative(&s).measured.expect("still measured");
+        assert_ne!(after, before, "the measurement reads the frame, not the holder");
+        // one step takes back the crop and the measurement
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(crop_of(&s), lightcraft_geom::CropGeometry::default());
+        assert_eq!(negative(&s).measured, Some(before));
+    }
+}
+
+/// Crop to Frame measures the new crop with the border the photo keeps, as Measure Again does.
+#[test]
+fn crop_to_frame_measures_with_the_photos_border() {
+    let mut s = Session::with_demo();
+    insert_film_scan(&mut s, Some(FRAME), 2.0);
+    s.execute("develop.negative", &json!({"border": 20})).unwrap();
+    s.execute("crop.toFilmFrame", &json!({})).unwrap();
+    let n = negative(&s);
+    assert_eq!(n.measure_border, 0.2, "the border stays the photo's");
+    let cropped = n.measured.expect("measured");
+    s.execute("develop.negative", &json!({"measure": true})).unwrap();
+    assert_eq!(negative(&s).measured, Some(cropped), "the same crop, measured again with the photo's border");
+    s.execute("develop.negative", &json!({"border": 8, "measure": true})).unwrap();
+    assert_ne!(negative(&s).measured, Some(cropped), "the border changes this measurement");
+}
+
+#[test]
+fn crop_to_frame_only_crops_when_the_conversion_is_off() {
+    let mut s = Session::with_demo();
+    insert_film_scan(&mut s, Some(FRAME), 2.0);
+    let r = s.execute("crop.toFilmFrame", &json!({"margin": 3})).unwrap();
+    assert_eq!(r["measured"], false, "{r}");
+    let n = negative(&s);
+    assert!(!n.enabled && n.measured.is_none());
+    let wide = crop_of(&s);
+    assert!(inside_frame(&wide, 2.0), "{wide:?}");
+    s.execute("crop.toFilmFrame", &json!({"margin": 0})).unwrap();
+    let tight = crop_of(&s);
+    assert!(tight.rect.width() > wide.rect.width(), "a smaller margin crops closer: {tight:?} vs {wide:?}");
+}
+
+/// A detected frame belongs to the scan it was found on: Auto Sync does not carry it to the other selected photos.
+#[test]
+fn crop_to_frame_does_not_sync_the_crop_to_the_selection() {
+    let mut s = Session::with_demo();
+    insert_film_scan(&mut s, Some(FRAME), 2.0);
+    let a = s.active().unwrap();
+    let b = s.visible_cloned().into_iter().map(|p| p.0).find(|id| *id != a.0).map(crate::PhotoId).unwrap();
+    let own = s.develop_of(b).unwrap().crop.geometry;
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("crop.toFilmFrame", &json!({})).unwrap();
+    assert_ne!(crop_of(&s), lightcraft_geom::CropGeometry::default(), "the active photo is cropped");
+    assert_eq!(s.develop_of(b).unwrap().crop.geometry, own, "the other photo keeps its crop");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(crop_of(&s), lightcraft_geom::CropGeometry::default());
+}
+
+/// With a slider drag open on the photo the crop would be committed from the settings that carry the drag's preview, so Cancel
+/// and Undo could not take the preview back: the command refuses and touches nothing.
+#[test]
+fn crop_to_frame_refuses_while_a_slider_drag_is_open_on_the_photo() {
+    let mut s = Session::with_demo();
+    insert_film_scan(&mut s, Some(FRAME), 2.0);
+    let id = s.active().unwrap();
+    let start = s.develop_of(id).unwrap();
+    let depth = s.undo.len();
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
+    let previewed = s.develop_of(id).unwrap();
+    assert_ne!(previewed, start);
+    let e = s.execute("crop.toFilmFrame", &json!({})).unwrap_err();
+    assert!(e.to_string().contains("slider drag in progress"), "{e}");
+    assert_eq!(s.develop_of(id).unwrap(), previewed);
+    assert_eq!(s.undo.len(), depth);
+    s.execute("develop.cancelInteraction", &json!({})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap(), start);
+}
+
+#[test]
+fn crop_to_frame_without_a_frame_changes_nothing() {
+    let mut s = Session::with_demo();
+    insert_film_scan(&mut s, None, 0.0);
+    s.execute("develop.negative", &json!({})).unwrap();
+    let id = s.active().unwrap();
+    let before = s.develop_of(id).unwrap();
+    let e = s.execute("crop.toFilmFrame", &json!({})).unwrap_err();
+    assert!(e.to_string().contains("no frame"), "{e}");
+    assert_eq!(s.develop_of(id).unwrap(), before);
+    for p in [json!({"margin": -1}), json!({"margin": 11}), json!({"margin": "x"})] {
+        assert!(s.execute("crop.toFilmFrame", &p).is_err(), "{p}");
+    }
+    assert_eq!(s.develop_of(id).unwrap(), before);
+}
+
+/// A frame on a plain film base with no holder and no sprocket holes, as a flatbed scan of one
+/// frame shows it.
+fn insert_flatbed_scan(s: &mut Session) {
+    use crate::media::SourceLevel;
+    let (w, h) = (360usize, 240usize);
+    let mut img = lightcraft_raster::Rgb32f::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (u, v) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+        let ripple = 0.02 * (((i * 7919) % 1000) as f32 / 500.0 - 1.0);
+        *px = if (FRAME[0]..FRAME[2]).contains(&u) && (FRAME[1]..FRAME[3]).contains(&v) {
+            let k = 0.3 + 0.2 * ((u * 40.0).sin() + (v * 50.0).cos()) + ripple;
+            [0.8 * k, 0.45 * k, 0.2 * k]
+        } else {
+            [0.8 + ripple, 0.45 + ripple, 0.2 + ripple]
+        };
+    }
+    let id = s.active().unwrap();
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    s.media.insert_with_info(id, SourceLevel::Preview, std::sync::Arc::new(img), info);
+}
+
+/// A 35 mm strip to scale (6.5 px per mm): the holder on both long edges, holes every 4.75 mm 2 mm
+/// from the film's edges, and a 36 x 24 mm frame with a neighbor at each end.
+fn insert_35mm_scan(s: &mut Session) {
+    use crate::media::SourceLevel;
+    let (w, h, k) = (480usize, 320usize, 6.5f32);
+    let (centre, start, pitch) = (165.0f32, 130.0f32, 38.0 * 6.5);
+    let mut img = lightcraft_raster::Rgb32f::new(w, h);
+    for (i, px) in img.data.iter_mut().enumerate() {
+        let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+        let t = y - centre;
+        let ripple = 0.01 * (((i * 7919) % 1000) as f32 / 500.0 - 1.0);
+        let from_edge = 17.5 * k - t.abs();
+        let rel = (x - start).rem_euclid(pitch);
+        *px = if from_edge < 0.0 {
+            [0.004; 3]
+        } else if from_edge > 2.0 * k
+            && from_edge < 4.0 * k
+            && (x - 3.0).rem_euclid(4.75 * k) > 0.975 * k
+            && (x - 3.0).rem_euclid(4.75 * k) < 3.775 * k
+        {
+            [1.4, 1.2, 1.1]
+        } else if rel < 36.0 * k && t.abs() < 12.0 * k {
+            let q = 0.3 + 0.2 * ((x * 0.1).sin() + (y * 0.07).cos()) + ripple;
+            [0.8 * q, 0.45 * q, 0.2 * q]
+        } else {
+            [0.8 + ripple, 0.45 + ripple, 0.2 + ripple]
+        };
+    }
+    let id = s.active().unwrap();
+    let info = lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() };
+    s.media.insert_with_info(id, SourceLevel::Preview, std::sync::Arc::new(img), info);
+}
+
+#[test]
+fn crop_to_frame_holder_declines_where_only_the_picture_method_finds_a_frame() {
+    let mut s = Session::with_demo();
+    insert_flatbed_scan(&mut s);
+    let id = s.active().unwrap();
+    let before = s.develop_of(id).unwrap();
+    let e = s.execute("crop.toFilmFrame", &json!({"method": "holder"})).unwrap_err().to_string();
+    assert!(e.contains("film holder") && e.contains("method tried: holder"), "{e}");
+    assert_eq!(s.develop_of(id).unwrap(), before, "a declined frame changes nothing");
+    let r = s.execute("crop.toFilmFrame", &json!({"method": "picture"})).unwrap();
+    assert_eq!(r["method"], "picture", "{r}");
+    assert!(r.get("format").is_none() && r.get("confidence").is_none(), "{r}");
+    // auto tries the holder, finds no film structure and reports the picture method
+    s.execute("edit.undo", &json!({})).unwrap();
+    let r = s.execute("crop.toFilmFrame", &json!({})).unwrap();
+    assert_eq!(r["method"], "picture", "{r}");
+}
+
+#[test]
+fn crop_to_frame_reports_the_holder_method_and_the_picture_method_ignores_the_geometry() {
+    let mut s = Session::with_demo();
+    insert_35mm_scan(&mut s);
+    let r = s.execute("crop.toFilmFrame", &json!({"margin": 0})).unwrap();
+    assert_eq!(r["method"], "holder", "{r}");
+    assert_eq!(r["format"], "35mm", "{r}");
+    assert!(r["confidence"].as_f64().unwrap() >= 0.55, "{r}");
+    let g = crop_of(&s);
+    // 36 x 24 mm at 6.5 px per mm on a 480 x 320 scan: 0.49 x 0.49 of it
+    assert!((g.rect.width() - 234.0 / 480.0).abs() < 0.02 && (g.rect.height() - 156.0 / 320.0).abs() < 0.02, "{g:?}");
+    // a format that does not fit is declined by the holder detector
+    let e = s.execute("crop.toFilmFrame", &json!({"format": "6x6"})).unwrap_err().to_string();
+    assert!(e.contains("format"), "{e}");
+    // the picture method does not read the format or the geometry
+    // (on this scan the frame is under 30 % of it, which the picture method refuses, whatever the format says)
+    let with = s.execute("crop.toFilmFrame", &json!({"method": "picture", "format": "6x6"})).unwrap_err().to_string();
+    let without = s.execute("crop.toFilmFrame", &json!({"method": "picture"})).unwrap_err().to_string();
+    assert!(with.contains("method tried: picture") && !with.contains("film holder"), "{with}");
+    assert_eq!(with, without, "the format is read by the holder method only");
+}
+
+#[test]
+fn crop_to_frame_takes_a_format_and_a_method_and_validates_them() {
+    let mut s = Session::with_demo();
+    insert_35mm_scan(&mut s);
+    let id = s.active().unwrap();
+    let before = s.develop_of(id).unwrap();
+    for p in [json!({"format": "8x10"}), json!({"format": 3}), json!({"method": "magic"}), json!({"method": 1})] {
+        assert!(s.execute("crop.toFilmFrame", &p).is_err(), "{p}");
+    }
+    assert_eq!(s.develop_of(id).unwrap(), before);
+    for f in ["auto", "35mm"] {
+        let r = s.execute("crop.toFilmFrame", &json!({"format": f, "method": "holder"})).unwrap();
+        assert_eq!(r["format"], "35mm", "{f}: {r}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
 }
 
 /// A blank frame of film base: one colour all over, so the scan has no tonal range to measure.
@@ -2208,4 +2547,228 @@ fn a_planned_roll_and_a_planned_conversion_apply_only_to_the_selection_they_read
     assert_eq!(a.commits(), steps + 1);
     assert_eq!(progress.lock().unwrap().last(), Some(&(2, 2)));
     assert!(ids.iter().all(|id| negative_of(&a, *id).enabled && negative_of(&a, *id).measured.is_some()));
+}
+
+#[test]
+fn committing_a_negative_interaction_keeps_the_failed_measurement_for_its_preview() {
+    let mut s = flat_frame();
+    s.execute("develop.beginInteraction", &json!({"label": "Convert"})).unwrap();
+    let first = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(first["notMeasured"].is_string(), "{first}");
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    let next = s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    assert!(next.get("notMeasured").is_none(), "{next}");
+    assert_eq!(negative(&s).preset, "Gold 200");
+    // Undo of the preset and the conversion really turns it off. A new
+    // conversion must try again even on the same preview.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!negative(&s).enabled);
+    let retry = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(retry["notMeasured"].is_string(), "{retry}");
+}
+
+#[test]
+fn a_flat_frame_reports_the_missing_measurement_once_across_edits_and_picks() {
+    let mut s = flat_frame();
+    let first = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(first["notMeasured"].is_string());
+    for (command, params) in [
+        ("develop.negative", json!({"preset": "Gold 200"})),
+        ("develop.negativePick", json!({"x": 0.2, "y": 0.3})),
+        ("develop.negativePick", json!({"x": 0.6, "y": 0.7, "target": "gray"})),
+    ] {
+        let r = s.execute(command, &params).unwrap();
+        assert!(r.get("notMeasured").is_none() && r.get("border").is_none(), "{command}: {r}");
+    }
+    let n = negative(&s);
+    assert!(n.base.is_some() && n.gray.is_some() && n.measured.is_none(), "{n:?}");
+    assert_eq!(n.preset, "Gold 200");
+}
+
+#[test]
+fn enabling_a_hidden_negative_retries_a_failed_measurement_once() {
+    let mut s = flat_frame();
+    s.execute("develop.negative", &json!({})).unwrap();
+    for (command, params) in [("develop.negative", json!({})), ("develop.negativePick", json!({"x": 0.4, "y": 0.3}))] {
+        s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": false})).unwrap();
+        let retry = s.execute(command, &params).unwrap();
+        assert!(retry["notMeasured"].is_string(), "{command} re-enables the conversion: {retry}");
+        let again = s.execute(command, &params).unwrap();
+        assert!(again.get("notMeasured").is_none(), "{command} left the conversion on: {again}");
+    }
+}
+
+#[test]
+fn a_flat_pick_does_not_prevent_measuring_a_different_crop_or_source() {
+    use crate::media::SourceLevel;
+    let mut s = flat_frame();
+    s.execute("develop.negativePick", &json!({"x": 0.5, "y": 0.5})).unwrap();
+    let edit = s.execute("develop.negative", &json!({"clearBase": true})).unwrap();
+    assert!(edit.get("notMeasured").is_none() && negative(&s).base.is_none(), "{edit}");
+    s.execute("crop.set", &json!({"rect": [0.0, 0.0, 0.5, 1.0]})).unwrap();
+    let changed = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(changed["notMeasured"].is_string(), "{changed}");
+    let id = s.active().unwrap();
+    let scan = std::sync::Arc::new(lightcraft_raster::Rgb32f::from_fn(48, 32, |_, y| [0.1 + y as f32 / 40.0; 3]));
+    s.media.insert(id, SourceLevel::Preview, scan);
+    s.execute("develop.negative", &json!({})).unwrap();
+    assert!(negative(&s).measured.is_some(), "the replacement scan has a tonal range");
+}
+
+#[test]
+fn decoding_the_same_flat_scan_again_keeps_the_failed_measurement() {
+    use crate::media::SourceLevel;
+    let mut s = flat_frame();
+    let first = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(first["notMeasured"].is_string(), "{first}");
+    let id = s.active().unwrap();
+    // a decode of the same pixels in a new allocation (a render job's, a smart preview's)
+    let same = s.media.get(id, SourceLevel::Preview).map(|a| std::sync::Arc::new((*a).clone())).unwrap();
+    s.media.insert(id, SourceLevel::Preview, same);
+    let edit = s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    assert!(edit.get("notMeasured").is_none(), "{edit}");
+}
+
+#[test]
+fn switching_the_conversion_on_again_by_the_eye_or_undo_retries_a_failed_measurement() {
+    let section = |s: &mut Session, enabled: bool| s.execute("develop.sectionEnabled", &json!({"section": "negative", "enabled": enabled})).unwrap();
+    // the eye
+    let mut s = flat_frame();
+    s.execute("develop.negative", &json!({})).unwrap();
+    section(&mut s, false);
+    section(&mut s, true);
+    let retry = s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    assert!(retry["notMeasured"].is_string(), "{retry}");
+    let again = s.execute("develop.negative", &json!({"preset": "Portra 400"})).unwrap();
+    assert!(again.get("notMeasured").is_none(), "{again}");
+    // Undo of a switch off
+    let mut s = flat_frame();
+    s.execute("develop.negative", &json!({})).unwrap();
+    s.execute("develop.negative", &json!({"on": false})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let retry = s.execute("develop.negative", &json!({"preset": "Gold 200"})).unwrap();
+    assert!(retry["notMeasured"].is_string(), "{retry}");
+}
+
+/// A batch reads its frames without caching them, so the failure it remembers must not need a cached preview.
+#[test]
+fn a_batch_retries_a_failed_measurement_when_the_raw_decode_would_change() {
+    let flat = lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![flat]);
+    let p = json!({"photos": ids});
+    let first = s.execute("develop.negative", &json!({})).unwrap();
+    assert!(first["notMeasured"].is_string(), "{first}");
+    assert_eq!(crate::cmd::negative::ConvertPlan::new(&mut s, &p).unwrap().frames(), 0, "reuse the current raw preview");
+    s.execute("develop.merge", &json!({"settings":{"detail":{"nr_outliers":true}}})).unwrap();
+    assert!(s.develop_of(crate::PhotoId(ids[0])).unwrap().removes_hot_pixels());
+    assert_eq!(crate::cmd::negative::ConvertPlan::new(&mut s, &p).unwrap().frames(), 1, "the old preview no longer represents the scan");
+}
+
+#[test]
+fn an_uncached_batch_retries_a_changed_raw_decode() {
+    use crate::media::{RawDecode, SourceLevel};
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let id = PhotoId(1);
+    let mut photo = Photo::new(id, Source::File { path: "scan.dng".into() }, "scan.dng", "DNG", 96, 64, "2026-01-01T00:00:00");
+    photo.kind = MediaKind::Raw;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.media.file_loader = Some(std::sync::Arc::new(|_: &str, _: usize, decode: RawDecode<'_>| {
+        let pixels = if decode.outliers { roll_frame(0.0) } else { lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]) };
+        Ok((pixels, lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() }))
+    }));
+    s.execute("library.select", &json!({"ids":[id]})).unwrap();
+    let p = json!({"photos":[id]});
+    let first = s.execute("develop.negative", &p).unwrap();
+    assert!(first["notMeasured"].is_string(), "{first}");
+    assert!(!s.media.has_source(id, SourceLevel::Preview));
+    assert_eq!(crate::cmd::negative::ConvertPlan::new(&mut s, &p).unwrap().frames(), 0, "reuse the current scan");
+    s.execute("develop.merge", &json!({"settings":{"detail":{"nr_outliers":true}}})).unwrap();
+    s.execute("develop.negative", &p).unwrap();
+    assert!(negative_of(&s, id.0).measured.is_some(), "the new decode has a tonal range");
+}
+
+#[test]
+fn a_detached_flat_scan_still_has_to_be_readable_for_a_listed_edit() {
+    use crate::media::{RawDecode, SourceLevel};
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let mut s = Session::new();
+    let id = PhotoId(1);
+    let photo = Photo::new(id, Source::File { path: "scan.png".into() }, "scan.png", "PNG", 96, 64, "2026-01-01T00:00:00");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.media.file_loader = Some(std::sync::Arc::new(|_: &str, _: usize, _: RawDecode<'_>| {
+        Ok((lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]), Default::default()))
+    }));
+    let params = json!({"photos":[id]});
+    let first = s.execute("develop.negative", &params).unwrap();
+    assert!(first["notMeasured"].is_string(), "{first}");
+    assert!(!s.media.has_source(id, SourceLevel::Preview));
+    let same = s.execute("develop.negative", &params).unwrap();
+    assert!(same.get("notMeasured").is_none() && same.get("border").is_none(), "{same}");
+
+    s.media.file_loader = Some(std::sync::Arc::new(|_: &str, _: usize, _: RawDecode<'_>| Err("scan unavailable".into())));
+    let edit = json!({"photos":[id],"preset":"Gold 200"});
+    let before = s.develop_of(id).unwrap();
+    let err = s.execute("develop.negative", &edit).unwrap_err();
+    assert!(err.to_string().contains("scan unavailable"), "{err}");
+    assert_eq!(s.develop_of(id).unwrap(), before);
+
+    s.media.file_loader = Some(std::sync::Arc::new(|_: &str, _: usize, _: RawDecode<'_>| Ok((roll_frame(0.0), Default::default()))));
+    s.execute("develop.negative", &edit).unwrap();
+    assert!(negative_of(&s, id.0).measured.is_some(), "measure the replacement scan");
+}
+
+#[test]
+fn a_late_batch_result_does_not_label_a_replacement_preview_as_flat() {
+    let flat = lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![flat]);
+    let id = crate::PhotoId(ids[0]);
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let p = json!({"photos": ids});
+    let run = crate::cmd::negative::ConvertPlan::new(&mut s, &p).unwrap().run(&never, &|_, _| {}).unwrap();
+    s.media.insert(id, crate::media::SourceLevel::Preview, std::sync::Arc::new(roll_frame(0.0)));
+    run.apply(&mut s).unwrap();
+    s.execute("develop.negative", &p).unwrap();
+    assert!(negative_of(&s, ids[0]).measured.is_some(), "measure the replacement, which has a tonal range");
+}
+
+#[test]
+fn converting_listed_flat_scans_without_a_cached_preview_reports_them_once() {
+    use crate::media::SourceLevel;
+    let flat = || lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![flat(), flat()]);
+    let params = json!({"photos": ids});
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let run = crate::cmd::negative::ConvertPlan::new(&mut s, &params).unwrap().run(&never, &|_, _| {}).unwrap();
+    for id in &ids {
+        s.media.forget(crate::PhotoId(*id));
+    }
+    let first = run.apply(&mut s).unwrap();
+    assert_eq!(first["notMeasured"].as_array().map(Vec::len), Some(2), "{first}");
+    assert!(ids.iter().all(|id| !s.media.has_source(crate::PhotoId(*id), SourceLevel::Preview)));
+    let plan = crate::cmd::negative::ConvertPlan::new(&mut s, &params).unwrap();
+    assert_eq!(plan.frames(), 0, "neither frame is read again");
+    let again = plan.run(&never, &|_, _| {}).unwrap().apply(&mut s).unwrap();
+    assert!(again.get("notMeasured").is_none(), "{again}");
+    // the same pixels decoded later are still the failed scan; other pixels are not
+    let id = crate::PhotoId(ids[0]);
+    s.media.insert(id, SourceLevel::Preview, std::sync::Arc::new(flat()));
+    let edit = s.execute("develop.negative", &json!({"photos": [ids[0]], "preset": "Gold 200"})).unwrap();
+    assert!(edit.get("notMeasured").is_none(), "{edit}");
+    s.media.insert(id, SourceLevel::Preview, std::sync::Arc::new(roll_frame(0.0)));
+    s.execute("develop.negative", &json!({"photos": [ids[0]]})).unwrap();
+    assert!(negative_of(&s, ids[0]).measured.is_some(), "the replacement scan is measured");
+}
+
+#[test]
+fn a_paste_that_cannot_measure_a_flat_scan_reports_it_once() {
+    let flat = lightcraft_raster::Rgb32f::from_fn(96, 64, |_, _| [0.8, 0.5, 0.3]);
+    let (mut s, ids) = roll(vec![roll_frame(0.0), flat]);
+    copy_from(&mut s, ids[0], json!(["convertNegative"]));
+    s.execute("library.select", &json!({"ids": [ids[1]], "active": ids[1]})).unwrap();
+    let pasted = s.execute("develop.paste", &json!({})).unwrap();
+    assert_eq!(pasted["notMeasured"][0]["id"], json!(ids[1]), "{pasted}");
+    let edit = s.execute("develop.negative", &json!({"preset": "Portra 400"})).unwrap();
+    assert!(edit.get("notMeasured").is_none(), "{edit}");
 }

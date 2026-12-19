@@ -282,7 +282,7 @@ fn export_format_rows(ui: &mut egui::Ui, t: &Tokens, opts: &mut ExportOptions) {
         } else {
             "The original files, unchanged, each with an XMP sidecar holding its edits."
         };
-        ui.label(egui::RichText::new(note).color(t.text_dim));
+        ui.label(egui::RichText::new(crate::i18n::tr(note)).color(t.text_dim));
     }
     if opts.format != before {
         // each format starts at its own default depth (TIFF 16-bit, others 8-bit)
@@ -405,9 +405,17 @@ fn export_output_rows(
         &[(M::All, "All", "all"), (M::AllExceptCamera, "No camera", "noCamera"), (M::Copyright, "Copyright", "copyright"), (M::None, "None", "none")],
         &mut opts.metadata,
     );
-    if !matches!(opts.metadata, M::None | M::Copyright) {
-        check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
-    }
+    // (on one row: the dialog's height is the room it has)
+    ui.horizontal_wrapped(|ui| {
+        if !matches!(opts.metadata, M::None | M::Copyright) {
+            check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
+        }
+        // the camera's Model and LensModel name the device that made the file unless this is on; only the `All` policy writes
+        // them, and only a format with XMP keeps the device they replace (this block is for rendered formats only)
+        if opts.metadata == M::All && opts.format.carries_xmp() {
+            check(ui, "check:exportFilmCameraAsExif", "Film camera and lens in Exif", &mut opts.film_camera_as_exif);
+        }
+    });
     export_watermark(app, ui, opts, resize, photos);
 }
 
@@ -844,6 +852,26 @@ mod sdk_export_tests {
         ask(h, "ui.clickWidget", json!({"id": id}));
     }
 
+    /// Wheel the dialog in steps until the widget lies inside its window, settling after each step, as the
+    /// import dialog's tests do. One wheel gesture of the dialog's height is not relied on to land.
+    fn reveal(h: &mut Headless, id: &str) {
+        for _ in 0..30 {
+            let widget = h.app.widgets.iter().find(|(key, _)| key == id).unwrap_or_else(|| panic!("missing {id}")).1;
+            let window = h.app.widgets.iter().find(|(key, _)| key == "dialog:window").unwrap().1;
+            let dy = if widget.bottom() > window.bottom() - 30.0 {
+                -300.0
+            } else if widget.top() < window.top() + 30.0 {
+                300.0
+            } else {
+                return;
+            };
+            ask(h, "ui.move", json!({"x": window.center().x, "y": window.center().y}));
+            ask(h, "ui.scroll", json!({"dy": dy}));
+            assert!(h.settle(T), "the dialog settles after a scroll step");
+        }
+        panic!("{id} could not be scrolled into its window");
+    }
+
     fn choose_format(h: &mut Headless, key: &str) {
         click(h, "dropdown:exportFormat");
         click(h, &format!("exportFormat:{key}"));
@@ -934,10 +962,7 @@ mod sdk_export_tests {
         // Loading the preview pushes the template into the scrollable part of the dialog.
         assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(id, _)| id == "image:exportWatermarkPreview")));
         h.settle(T);
-        let dialog = h.app.widgets.iter().find(|(id, _)| id == "dialog:window").unwrap().1;
-        ask(&mut h, "ui.move", json!({"x":dialog.center().x, "y":dialog.center().y}));
-        ask(&mut h, "ui.scroll", json!({"dy": -dialog.height()}));
-        h.settle(T);
+        reveal(&mut h, "field:exportWmText");
         // The single-line edit helper commits with Enter, which here would insert a line break.
         click(&mut h, "field:exportWmText");
         ask(&mut h, "ui.key", json!({"key":"A", "cmd":true, "ctrl":true}));

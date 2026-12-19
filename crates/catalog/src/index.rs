@@ -233,7 +233,7 @@ fn addr(p: &Photo) -> usize {
 }
 
 /// What the free-text search looks through for one photo, lower-cased as `str::to_lowercase` does
-/// for each field alone: file name, title, caption, camera, lens, location, format, then each
+/// for each field alone: file name, title, caption, camera, lens, location, format, film stock, film camera, film lens, then each
 /// keyword, then the name of each person (a named face), separated by NUL. A search word may hold
 /// white space (a quoted phrase); one that holds NUL is read from the fields one by one
 /// ([`PhotoText::field_contains`]), so no word runs over a field.
@@ -245,8 +245,9 @@ pub(crate) struct PhotoText {
 
 impl PhotoText {
     /// The fields of `p` that the text joins before its keywords and people.
-    fn fields(p: &Photo) -> [&String; 7] {
-        [&p.file_name, &p.meta.title, &p.meta.caption, &p.meta.camera, &p.meta.lens, &p.meta.location, &p.format]
+    fn fields(p: &Photo) -> [&String; 10] {
+        let m = &p.meta;
+        [&p.file_name, &m.title, &m.caption, &m.camera, &m.lens, &m.location, &p.format, &m.film_stock, &m.film_camera, &m.film_lens]
     }
 
     pub(crate) fn of(p: &Photo) -> PhotoText {
@@ -275,7 +276,7 @@ impl PhotoText {
     }
 
     /// Whether the lower-cased word `t` is in the file name, title, caption, camera, lens,
-    /// location, format, a keyword or the name of a person.
+    /// location, format, film notes, a keyword or the name of a person.
     pub(crate) fn contains(&self, t: &str) -> bool {
         self.text.contains(t)
     }

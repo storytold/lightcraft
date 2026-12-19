@@ -82,7 +82,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     paint_graticule(&p, plot, &t, reach, set, &space);
     // the colour under the pointer, while it is over the photo (of a frame in the space being shown: a frame of
     // another one is never put on this graticule)
-    if let Some((rgb, _)) = super::hovered_color(app, ui.ctx(), id).filter(|(_, of)| *of == app.ui.scope_space) {
+    if let Some((rgb, _)) = super::marker(app, ui.ctx(), id, &state) {
         paint_marker(&p, plot, reach, rgb, &t, &space);
     }
     // with nothing to plot yet, why, in its place

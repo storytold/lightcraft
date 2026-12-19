@@ -24,11 +24,12 @@ fn photos_whose_metadata_cannot_be_read_are_counted_with_the_first_reason() {
 
     let read = app.run("photo.readMetadataFromFile", json!({"ids": [3]})).unwrap();
     assert_eq!(read["failed"], json!([]), "{read}");
-    assert!(app.ui.toast.is_none(), "nothing failed: {:?}", app.ui.toast);
+    assert!(app.ui.toast.is_none() && app.ui.metadata_failed_toast.is_none(), "nothing failed: {:?}", app.ui.toast);
 
     let read = app.run("photo.readMetadataFromFile", json!({"ids": [1, 2, 3]})).unwrap();
     let reason = read["failed"][0]["error"].as_str().unwrap();
-    let toast = app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+    // (the failure has its own toast line, under any notice the same read gave)
+    let toast = crate::panels::shown_toast(&app.ui, app.tick_now()).map(|t| t.0).unwrap_or_default();
     assert!(toast.contains("2 photos") && toast.contains(reason), "{toast:?} / {read}");
     let _ = std::fs::remove_dir_all(&dir);
 }
