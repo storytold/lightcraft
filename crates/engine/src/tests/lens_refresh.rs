@@ -43,6 +43,8 @@ fn carried(s: &Session, id: PhotoId) {
 
 #[test]
 fn copy_paste_carries_the_switch_and_amounts_never_the_profile() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut s, a, b) = two_lenses();
     s.execute("develop.copy", &json!({})).unwrap();
     s.execute("develop.paste", &json!({"ids": [b.0]})).unwrap();
@@ -53,6 +55,8 @@ fn copy_paste_carries_the_switch_and_amounts_never_the_profile() {
 
 #[test]
 fn sync_and_presets_keep_each_photos_own_profile() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (mut s, a, b) = two_lenses();
     s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
     s.execute("develop.sync", &json!({})).unwrap();
@@ -72,6 +76,8 @@ fn sync_and_presets_keep_each_photos_own_profile() {
 /// copies of a photo that wasn't probed.
 #[test]
 fn each_result_reaches_its_photos_virtual_copies_and_no_others() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     for p in [raw(1, "50mm F1.8", false), raw(2, "50mm F1.8", false), raw(3, "50mm F1.8", false)] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
@@ -128,6 +134,8 @@ const DB: &str = r#"<lensdatabase>
 /// correction switched on as import would, edited ones keep their settings; lenses it doesn't know are not probed.
 #[test]
 fn photos_get_their_profile_when_the_database_arrives() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     for p in [raw(1, "50mm F1.8", false), raw(2, "50mm F1.8", true), raw(3, "300mm F4", false), raw(4, "", false)] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
@@ -197,6 +205,8 @@ fn photos_get_their_profile_when_the_database_arrives() {
 /// Corrections (the photo asked for by id) and an agent's `all` still do.
 #[test]
 fn a_lookup_that_found_nothing_is_not_repeated_until_the_database_changes() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use lightcraft_geom::Orientation;
     let spec = [50.0, 50.0, 1.8, 1.8];
     let name = lightcraft_meta::lens_spec_name(spec).unwrap();
@@ -258,6 +268,8 @@ fn a_lookup_that_found_nothing_is_not_repeated_until_the_database_changes() {
 /// A probe that fell back to the embedded preview ran no lookup, so it sets no stamp and drops an existing one.
 #[test]
 fn a_preview_only_result_is_not_remembered_as_a_lookup() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     for p in [raw(1, "50mm F1.8", false), raw(2, "50mm F1.8", false), raw(3, "50mm F1.8", false)] {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
@@ -291,6 +303,8 @@ fn reload_file_ops(s: &mut Session, id: PhotoId, info: &crate::media::ProbeInfo,
 /// Reload from Disk (and the preview-only recheck) clears the stamp only when what a lookup reads of the file changed.
 #[test]
 fn reload_clears_the_lens_miss_stamp_only_when_the_file_changed() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     let mut copy = raw(2, "50mm F1.8", false);
     copy.copy_of = Some(PhotoId(1));
@@ -327,6 +341,8 @@ fn reload_clears_the_lens_miss_stamp_only_when_the_file_changed() {
 /// A reload clears the stamp when it fills in camera/lens fields a lookup keys on, even with the file's content unchanged.
 #[test]
 fn reload_clears_the_lens_miss_stamp_when_lookup_metadata_arrives_without_a_content_change() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     let mut ph0 = raw(1, "", false);
     ph0.meta.camera = String::new();
@@ -356,6 +372,8 @@ fn reload_clears_the_lens_miss_stamp_when_lookup_metadata_arrives_without_a_cont
 /// A reload of the original that brings the file's lens data clears its virtual copy's stamp too.
 #[test]
 fn a_reload_that_brings_lens_data_clears_a_virtual_copys_stamp_too() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     let mut master = raw(1, "50mm F1.8", false);
     master.embedded_lens = Some(Box::new(lens(-0.01)));
@@ -394,6 +412,8 @@ fn a_reload_that_brings_lens_data_clears_a_virtual_copys_stamp_too() {
 /// shares the file, a second copy included, not only the copy read and the original.
 #[test]
 fn a_copy_reload_that_changes_lookup_inputs_clears_a_second_copys_stamp_too() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     let master = raw(1, "50mm F1.8", false);
     let (mut first, mut second) = (raw(2, "50mm F1.8", false), raw(3, "50mm F1.8", false));
@@ -428,6 +448,8 @@ fn a_copy_reload_that_changes_lookup_inputs_clears_a_second_copys_stamp_too() {
 /// Relinking to a different file clears the stamp of the photo's virtual copies too.
 #[test]
 fn relinking_to_a_changed_file_drops_the_miss_stamp_of_its_copies() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("relink-copies");
     let (a, b) = (dir.join("a.png"), dir.join("b.png"));
     write_png(&a, 1);
@@ -454,6 +476,8 @@ fn relinking_to_a_changed_file_drops_the_miss_stamp_of_its_copies() {
 /// A sweep stamps only the photos whose own file it read: a copy relinked to another file keeps its stamp as it was.
 #[test]
 fn a_sweep_does_not_stamp_a_copy_relinked_to_another_file() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     let mut copy = raw(2, "50mm F1.8", false);
     copy.copy_of = Some(PhotoId(1));
@@ -473,6 +497,8 @@ fn a_sweep_does_not_stamp_a_copy_relinked_to_another_file() {
 /// A metadata-only reload (content unchanged) also clears a virtual copy's stamp, since the copy shares the file the lookup keys on.
 #[test]
 fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     let mut master = raw(1, "", false);
     master.meta.camera = String::new();
@@ -511,6 +537,8 @@ fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {
 /// remembered lens miss of the photo and of its virtual copy stays, so the next start doesn't read them again.
 #[test]
 fn an_app_version_only_recheck_keeps_the_lens_miss_stamp() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     let orf = |id: u64| {
         let mut p = raw(id, "50mm F1.8", false);
@@ -552,6 +580,8 @@ fn an_app_version_only_recheck_keeps_the_lens_miss_stamp() {
 /// the original and of a copy that still shares the original's file, and relinking the original leaves its stamp.
 #[test]
 fn a_copy_with_its_own_file_keeps_its_stamp_apart_from_the_originals() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("own-file");
     let target = dir.join("replacement.cr3");
     std::fs::write(&target, b"another file").unwrap();
@@ -603,6 +633,8 @@ fn a_copy_with_its_own_file_keeps_its_stamp_apart_from_the_originals() {
 /// it for a photo found by name and size alone (not known to be the same file).
 #[test]
 fn find_missing_drops_the_stamp_of_a_file_it_could_not_confirm() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("find-missing");
     std::fs::create_dir_all(dir.join("found")).unwrap();
     let (a, b) = (b"the confirmed photo".as_slice(), b"a look-alike by name".as_slice());
@@ -648,6 +680,8 @@ fn write_png(path: &std::path::Path, seed: u8) {
 /// Relinking to a file with the same content keeps the stamp (and the skip it buys).
 #[test]
 fn relinking_to_the_same_content_keeps_the_miss_stamp() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = temp_dir("relink-same");
     let (a, b) = (dir.join("a.png"), dir.join("b.png"));
     write_png(&a, 1);
@@ -677,6 +711,8 @@ fn relinking_to_the_same_content_keeps_the_miss_stamp() {
 /// photos listed are the ones each photo's own search would list.
 #[test]
 fn a_sweep_searches_each_camera_and_lens_triple_once() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     // 40 raws: two known pairs (one on another body), one unknown lens, and each raw with a virtual copy
     let lenses = ["50mm F1.8", "50mm F1.8", "300mm F4", "50mm F1.8"];
@@ -717,6 +753,8 @@ fn a_sweep_searches_each_camera_and_lens_triple_once() {
 /// A virtual copy asked for on its own uses its original's pair, searched once for both.
 #[test]
 fn virtual_copies_share_their_originals_search() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     s.catalog.apply(Op::AddPhoto { photo: Box::new(raw(1, "50mm F1.8", false)) }).unwrap();
     for id in [2, 3, 4] {
@@ -763,6 +801,8 @@ fn compact(id: u64) -> Photo {
 /// file's lens specification picks one when it is read, so the photo is listed.
 #[test]
 fn an_unnamed_lens_is_looked_up_when_the_camera_has_a_built_in_lens() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let db = compacts();
     let mut s = Session::new();
     for p in [compact(1), raw(2, "", false), with_lens(compact(3), Some(lens(-0.03)), true)] {
@@ -782,6 +822,8 @@ fn an_unnamed_lens_is_looked_up_when_the_camera_has_a_built_in_lens() {
 /// doesn't read it again, while the user asking, `all` and a changed database do.
 #[test]
 fn an_unnamed_compact_read_in_vain_is_not_read_at_every_start() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::{Missing, apply, missing};
     let ids = |v: &[Missing]| v.iter().map(|m| m.id.0).collect::<Vec<_>>();
     let db = compacts();
@@ -808,6 +850,8 @@ fn an_unnamed_compact_read_in_vain_is_not_read_at_every_start() {
 /// panel names that profile.
 #[test]
 fn a_compact_that_records_only_its_lens_specification_is_looked_up() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut db = compacts();
     let alone = db.lenses.iter_mut().find(|l| l.models.iter().any(|m| m == "Testcam Compact C1 & compatibles")).unwrap();
     alone.models = vec!["Testcam C1 8.8-36.8 mm f/1.8-2.8".into()];
@@ -849,6 +893,8 @@ fn db_with_shading() -> lightcraft_lensdb::LensDb {
 
 #[test]
 fn partial_database_profiles_are_completed_once_without_replacing_other_profiles() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::{apply, missing};
     use crate::media::ProbeInfo;
     use lightcraft_develop::EmbeddedVignette;
@@ -897,6 +943,8 @@ fn partial_database_profiles_are_completed_once_without_replacing_other_profiles
 
 #[test]
 fn a_partial_retry_rejects_stale_results_and_leaves_relinked_copies_alone() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::{apply, missing};
     use crate::media::ProbeInfo;
     let db = db_with_shading();
@@ -927,6 +975,8 @@ fn a_partial_retry_rejects_stale_results_and_leaves_relinked_copies_alone() {
 /// A partial profile whose file changed on disk can't take the read, but the read is remembered: later sweeps don't open the raw again.
 #[test]
 fn a_partial_profile_whose_file_changed_is_not_read_at_every_sweep() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::{apply, missing};
     use crate::media::ProbeInfo;
     let db = db_with_shading();
@@ -949,6 +999,8 @@ fn a_partial_profile_whose_file_changed_is_not_read_at_every_sweep() {
 /// they were imported. A profile from the file itself is left alone, and none of these are read at an ordinary start.
 #[test]
 fn a_replaced_database_looks_up_database_profiles_and_unnamed_photos_again() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     let file_lens = EmbeddedLens { source: LensSource::File, ..lens(-0.04) };
     for p in [
@@ -990,6 +1042,8 @@ fn a_replaced_database_looks_up_database_profiles_and_unnamed_photos_again() {
 /// correction, part of the file, still comes from the decode.
 #[test]
 fn a_decode_never_overrides_the_photos_database_profile() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::media::DecodedSource;
     let img = Arc::new(lightcraft_raster::Rgb32f::new(4, 4));
     let decoded = |l: EmbeddedLens| DecodedSource::new(img.clone(), Some(lightcraft_pipeline::SourceInfo { lens: Some(l), ..Default::default() }));
@@ -1010,6 +1064,8 @@ fn a_decode_never_overrides_the_photos_database_profile() {
 /// they change too: the decode fits the raw's starting colour through the profile's vignetting either way.
 #[test]
 fn a_new_database_profile_changes_the_render_and_cache_keys() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     s.catalog.apply(Op::AddPhoto { photo: Box::new(with_lens(raw(1, "50mm F1.8", false), Some(lens(-0.01)), true)) }).unwrap();
     let id = PhotoId(1);
@@ -1047,6 +1103,8 @@ fn a_new_database_profile_changes_the_render_and_cache_keys() {
 /// that change that database do.
 #[test]
 fn the_downloaded_database_is_selected_and_read_only_when_whole() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::{lens_profiles, lensfun_download};
     const CHILD: &str = "LIGHTCRAFT_TEST_LENS_SELECT_CHILD";
     if std::env::var_os(CHILD).is_none() {
@@ -1094,6 +1152,8 @@ fn the_downloaded_database_is_selected_and_read_only_when_whole() {
 /// A sweep result read before a reload changed the lookup inputs (here through a virtual copy) stamps nothing; one read after stamps as usual.
 #[test]
 fn a_sweep_result_read_before_a_reload_changed_the_lookup_inputs_stamps_nothing() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     let mut copy = raw(2, "50mm F1.8", false);
     copy.copy_of = Some(PhotoId(1));
@@ -1134,6 +1194,8 @@ fn a_sweep_result_read_before_a_reload_changed_the_lookup_inputs_stamps_nothing(
 /// judged against the one of its own maker, not the other.
 #[test]
 fn the_sweep_judges_a_partial_profile_against_its_lens_makers_profile() {
+    // the stamps include what is remembered ([`crate::lens_memory`]), which other tests change
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::missing;
     let db = lightcraft_lensdb::LensDb::parse(
         r#"<lensdatabase>

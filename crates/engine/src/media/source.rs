@@ -472,6 +472,10 @@ pub struct ProbeInfo {
     /// A raw variant that can't be decoded yet: why. The file is described (and will be shown and
     /// edited) from its embedded preview; see [`lightcraft_catalog::Photo::preview_only`].
     pub preview_only: Option<String>,
+    /// The file names its lens only by specification (a Nikon DSLR's "24-70mm f/2.8"), no lens model: a profile
+    /// chosen by hand for it is remembered ([`crate::lens_memory`]). `false` for a file that names its lens, even
+    /// when the name looks like a specification.
+    pub lens_by_spec: bool,
 }
 
 impl ProbeInfo {

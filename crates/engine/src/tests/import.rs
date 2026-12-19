@@ -3660,10 +3660,13 @@ struct SmartLookCase {
     new: lightcraft_pipeline::tone::CameraTone,
     calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     plain_loader: crate::media::FileLoader,
+    /// The marker of a checked folder includes what the lens lookups depend on, which the lens memory tests change.
+    _memory: std::sync::MutexGuard<'static, ()>,
 }
 
 impl SmartLookCase {
     fn new(format: &str) -> Self {
+        let memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let src = temp_dir(&format!("smartlook-src-{format}"));
         let lib = temp_dir(&format!("smartlook-lib-{format}"));
         write_png(&src.join("a.png"), 3);
@@ -3689,7 +3692,7 @@ impl SmartLookCase {
         let calls = std::sync::Arc::new(AtomicUsize::new(0));
         let plain_loader = session.media.file_loader.clone().unwrap();
         session.media.file_loader = Some(look_loader(plain_loader.clone(), old, calls.clone()));
-        Self { src, lib, session, id, dir, file, png_file, old, new, calls, plain_loader }
+        Self { src, lib, session, id, dir, file, png_file, old, new, calls, plain_loader, _memory: memory }
     }
 }
 
