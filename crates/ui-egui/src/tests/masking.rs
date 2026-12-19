@@ -4655,6 +4655,102 @@ fn the_wheel_scrolls_the_mask_settings_to_the_lens_blur_sliders() {
     assert!(panel.contains_rect(last), "the Transition slider {last:?} is out of the right panel {panel:?}");
 }
 
+#[test]
+fn crop_suggestions_follow_the_remembered_ratio_before_the_first_edit() {
+    let mut h = detail("panel.crop");
+    h.settle(SETTLE);
+    let before = develop(&h);
+    h.app.ui.crop_default_aspect = Some(json!([1.0, 1.0]));
+    h.step();
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    assert_eq!(develop(&h), before);
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let p = h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap();
+    let edited = develop(&h);
+    assert!(edited.crop.aspect.is_some());
+    let ratio = edited.crop.geometry.rect_px(f64::from(p.width), f64::from(p.height)).aspect();
+    assert!((ratio - 1.0).abs() < 1e-6);
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h), before);
+    h.settle(SETTLE);
+}
+
+#[test]
+fn crop_suggestions_refresh_when_denoising_finishes_without_replacing_the_photo() {
+    let mut h = detail("panel.crop");
+    let id = h.app.session.active().unwrap();
+    let mut settings = develop(&h);
+    assert!(lightcraft_develop::controls::set(&mut settings, "enhance.denoise", 60.0));
+    h.app
+        .session
+        .commit("Denoise", lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(settings), label: "Denoise".into(), edited: None })
+        .unwrap();
+    let first = "button:cropSuggestion1";
+    let visible = |h: &Headless| h.app.widgets.iter().any(|(key, _)| key == first);
+    assert!(h.step_until(SETTLE, |h| visible(h)));
+    let owner = h.app.session.catalog.photo(id).unwrap().clone();
+    let before = develop(&h);
+    h.app
+        .session
+        .media
+        .denoise
+        .set(id, lightcraft_engine::media::DenoiseSpec { product: "finished".into(), key: "new correction".into(), make: None });
+    h.step();
+    assert!(h.step_until(SETTLE, |h| visible(h)));
+    assert!(std::sync::Arc::ptr_eq(&owner, h.app.session.catalog.photo(id).unwrap()));
+    assert_eq!(develop(&h), before);
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(develop(&h).crop.geometry.rect.area() < before.crop.geometry.rect.area(), "the refreshed choice can be applied");
+    h.settle(SETTLE);
+}
+
+#[test]
+fn crop_suggestions_do_not_commit_to_an_auto_sync_selection() {
+    let mut h = detail("panel.crop");
+    let id = h.app.session.active().unwrap();
+    let other = h.app.session.catalog.photos().find(|p| p.id != id).unwrap().id;
+    exec(&mut h, "library.select", json!({"ids":[id.0,other.0],"active":id.0}));
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    let before = [id, other].map(|p| h.app.session.develop_of(p).unwrap());
+    h.app.session.auto_sync = true;
+    let r = h.request("ui.clickWidget", json!({"id":first}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(h.app.session.interaction.is_none());
+    assert_eq!([id, other].map(|p| h.app.session.develop_of(p).unwrap()), before);
+    h.settle(SETTLE);
+}
+
+#[test]
+fn crop_suggestions_are_accessible_and_only_apply_the_chosen_rectangle() {
+    let mut h = detail("panel.crop");
+    h.view.ctx.enable_accesskit();
+    let before = develop(&h);
+    let first = "button:cropSuggestion1";
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(key, _)| key == first)));
+    h.step();
+    assert_eq!(develop(&h), before);
+    let tree = h.view.accesskit.as_ref().unwrap();
+    assert!(tree.nodes.iter().any(|(_, node)| node.role() == egui::accesskit::Role::Button && node.label().is_some_and(|s| s.starts_with("Crop 1"))));
+    let target = h.app.widget_hits.iter().find(|(key, _)| key == first).unwrap().1.id;
+    use craft::ui::runtime::focus::{self, FocusTarget};
+    assert!(focus::request(&h.view.ctx, FocusTarget::Id(target)));
+    h.step();
+    let result = h.request("ui.key", json!({"key":"Enter"}), T);
+    assert_eq!(result["ok"], true, "{result}");
+    h.step();
+    assert!(develop(&h).crop.geometry.rect.area() < before.crop.geometry.rect.area());
+    exec(&mut h, "edit.undo", json!({}));
+    assert_eq!(develop(&h), before);
+    h.settle(SETTLE);
+}
+
 fn on_screen(h: &Headless, id: &str) -> usize {
     h.app.widgets.iter().filter(|(w, _)| w == id).count()
 }

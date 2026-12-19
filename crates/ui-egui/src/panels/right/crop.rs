@@ -711,6 +711,8 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
     divider(ui);
+    padded(ui, |ui| crate::crop_suggestions::show(app, ui, id));
+    divider(ui);
     header(ui, "Geometry");
     padded(ui, |ui| {
         use lightcraft_develop::Upright;

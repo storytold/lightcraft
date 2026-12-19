@@ -28,6 +28,7 @@ pub mod cloud_files;
 pub mod cmd;
 pub mod config;
 pub mod contact_sheet;
+pub mod crop_suggest;
 pub mod crs;
 pub mod crs_masks;
 pub mod demo;
@@ -104,6 +105,7 @@ mod view;
 pub mod walk;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
@@ -425,6 +427,8 @@ pub(crate) enum AutoWb {
 
 pub struct Session {
     library_generation: u64,
+    /// Opaque crop choices can outlive the process, whose library counter restarts.
+    crop_session: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
@@ -749,6 +753,7 @@ impl Session {
     pub fn new() -> Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
             names_wb: false,
