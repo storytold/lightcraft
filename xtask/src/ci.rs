@@ -368,7 +368,12 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         eprintln!("\n=== ci: {name} ===");
         let t = std::time::Instant::now();
         let r = f();
-        let status = if r.is_ok() { "ok" } else { "fail" };
+        // an affected shard with nothing to test succeeds, but the report must not call it a pass
+        let status = match (&r, *name == "test" && none_affected) {
+            (Err(_), _) => "fail",
+            (Ok(()), true) => "nothing to run",
+            (Ok(()), false) => "ok",
+        };
         results.push(serde_json::json!({"name": name, "status": status, "seconds": t.elapsed().as_secs_f64()}));
         if *name == "test" && plan.is_none() && packages.is_empty() && !none_affected && shard.is_none_or(|s| s.k == 1) {
             // right after the workspace tests, before parity and wasm build other feature sets

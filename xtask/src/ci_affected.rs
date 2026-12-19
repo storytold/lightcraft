@@ -2,6 +2,8 @@
 //! the change can affect. The changed packages ([`ci_quick::plan`], embedded files included) plus
 //! every workspace package that depends on them, transitively. A change to anything that can alter
 //! how every package builds (the toolchain, a manifest, CI itself, xtask) keeps the full shard.
+//! xtask's own tests read other crates' sources at runtime (embedded-file maps, the parity checks),
+//! yet xtask depends on no workspace package, so any change at all also tests xtask.
 
 use super::{ci_quick, metadata};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +34,25 @@ pub(crate) fn with_dependents(seed: &BTreeSet<String>, deps: &BTreeMap<String, B
     }
 }
 
+/// The packages to test for `seed`: it and its dependents, plus xtask when anything changed (its
+/// tests check workspace-wide invariants against other crates' sources, and it depends on none of
+/// them), limited to `only` when that isn't empty.
+fn affected_set(
+    seed: &BTreeSet<String>,
+    deps: &BTreeMap<String, BTreeSet<String>>,
+    changed_files: usize,
+    only: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut affected = with_dependents(seed, deps);
+    if changed_files > 0 {
+        affected.insert("xtask".to_owned());
+    }
+    if !only.is_empty() {
+        affected.retain(|p| only.contains(p));
+    }
+    affected
+}
+
 /// Each workspace package's path dependencies, from `cargo metadata --no-deps`.
 fn workspace_deps(metadata: &serde_json::Value) -> BTreeMap<String, BTreeSet<String>> {
     let packages = metadata["packages"].as_array().into_iter().flatten();
@@ -45,11 +66,18 @@ fn workspace_deps(metadata: &serde_json::Value) -> BTreeMap<String, BTreeSet<Str
 }
 
 /// The packages this shard tests: `None` for the full shard (a change that keeps the full gate),
-/// else the affected packages, limited to `only` (`-p`) when it isn't empty. The set can be
-/// empty: nothing this change affects has tests here. Prints the base and what was chosen.
+/// else the affected packages (and xtask, whose tests read other crates' sources), limited to
+/// `only` (`-p`) when it isn't empty; a `-p` name that isn't a workspace package is an error. The
+/// set can be empty: nothing this change affects has tests here. Prints the base and what was chosen.
 pub(crate) fn scope(root: &Path, base: Option<&str>, only: &BTreeSet<String>) -> Result<Option<BTreeSet<String>>, String> {
     let (base, files) = ci_quick::tracked_changes(root, base)?;
     let metadata = metadata()?;
+    let deps = workspace_deps(&metadata);
+    let unknown: Vec<&str> = only.iter().map(String::as_str).filter(|p| !deps.contains_key(*p)).collect();
+    if !unknown.is_empty() {
+        let names: Vec<&str> = deps.keys().map(String::as_str).collect();
+        return Err(format!("ci --affected: not a workspace package: {} (packages: {})", unknown.join(", "), names.join(", ")));
+    }
     let plan = ci_quick::plan(&files, &ci_quick::packages(root, &metadata), base);
     let wide = files.iter().find(|f| full_gate_path(&f.path)).map(|f| f.path.as_str());
     eprintln!("ci --affected: {} changed file(s) since {}", plan.files, plan.base);
@@ -57,10 +85,7 @@ pub(crate) fn scope(root: &Path, base: Option<&str>, only: &BTreeSet<String>) ->
         eprintln!("  full gate: {} changed", wide.unwrap_or("a workspace-wide file"));
         return Ok(None);
     }
-    let mut affected = with_dependents(&plan.packages, &workspace_deps(&metadata));
-    if !only.is_empty() {
-        affected.retain(|p| only.contains(p));
-    }
+    let affected = affected_set(&plan.packages, &deps, plan.files, only);
     let names: Vec<&str> = affected.iter().map(String::as_str).collect();
     eprintln!(
         "  affected packages{}: {}",
@@ -90,6 +115,16 @@ mod tests {
         assert_eq!(with_dependents(&set(&["c"]), &deps), set(&["a", "b", "c"]));
         assert_eq!(with_dependents(&set(&["a"]), &deps), set(&["a"]), "nothing depends on a");
         assert!(with_dependents(&set(&[]), &deps).is_empty());
+    }
+
+    #[test]
+    fn xtask_is_tested_with_any_change_unless_p_leaves_it_out() {
+        let deps: BTreeMap<String, BTreeSet<String>> =
+            [("a", &["b"][..]), ("b", &[]), ("xtask", &[])].into_iter().map(|(p, ds)| (p.to_owned(), set(ds))).collect();
+        assert_eq!(affected_set(&set(&["b"]), &deps, 1, &set(&[])), set(&["a", "b", "xtask"]));
+        assert_eq!(affected_set(&set(&["b"]), &deps, 1, &set(&["a", "b"])), set(&["a", "b"]));
+        assert_eq!(affected_set(&set(&["b"]), &deps, 1, &set(&["xtask"])), set(&["xtask"]));
+        assert!(affected_set(&set(&[]), &deps, 0, &set(&[])).is_empty(), "no change, nothing to test");
     }
 
     #[test]

@@ -11,6 +11,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # `labeled` so adding `full-ci` reruns the gate in full; the job skips other labels.
+    types: [opened, synchronize, reopened, labeled]
   schedule:
     - cron: "37 3 * * *"
   workflow_dispatch:
