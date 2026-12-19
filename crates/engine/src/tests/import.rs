@@ -2506,6 +2506,15 @@ fn cube_luts_become_profiles() {
     assert_eq!(s.profile_info(&id), Some(("Warm Test", "Film Looks")));
     assert!(s.media.imported_profiles.lut(&id).is_some(), "registered again on open");
     assert!(listed(&mut s).is_some_and(|p| p["favorite"] == true), "listed after reopen");
+    // renamed: same id (photos keep it), new name, kept across a reopen; a blank name is refused
+    assert!(s.execute("profile.renameImported", &json!({"id": id, "name": "  "})).is_err());
+    assert!(s.execute("profile.renameImported", &json!({"id": "lc.color", "name": "x"})).is_err(), "built-in profiles can't be renamed");
+    s.execute("profile.renameImported", &json!({"id": id, "name": " Cooler Test "})).unwrap();
+    assert_eq!(s.profile_info(&id), Some(("Cooler Test", "Film Looks")));
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.profile_info(&id), Some(("Cooler Test", "Film Looks")), "the new name is saved");
     s.execute("profile.deleteImported", &json!({"id": id})).unwrap();
     assert!(s.media.imported_profiles.lut(&id).is_none());
     assert_eq!(listed(&mut s), None, "a deleted profile is no longer listed");
@@ -6359,6 +6368,89 @@ fn reload_refreshes_a_copy_created_during_the_probe() {
     let out = reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
     assert!(out.reloaded.contains(&copy));
     assert_eq!(s.catalog.photo(copy).unwrap().content_hash, hash);
+}
+
+#[test]
+fn imported_lut_profiles_change_group_and_groups_rename_and_delete() {
+    use crate::cmd::lut_profiles::LutProfile;
+    let mut s = Session::new();
+    let lut = |id: &str, group: &str| LutProfile { id: format!("lut:{id}"), name: id.into(), group: group.into(), file: String::new(), look: None };
+    s.lut_profiles = vec![lut("a", "Films"), lut("b", "Films"), lut("c", "Imported")];
+    let group_of = |s: &Session, id: &str| s.lut_profiles.iter().find(|p| p.id == id).map(|p| p.group.clone());
+
+    // a new name makes the group; the others stay
+    s.execute("profile.moveImported", &json!({"id": "lut:c", "group": " Mine "})).unwrap();
+    assert_eq!(group_of(&s, "lut:c").as_deref(), Some("Mine"));
+    assert_eq!(group_of(&s, "lut:a").as_deref(), Some("Films"));
+    // nothing else can move: not blank, not the camera group, not built-in or camera profiles, not unknown ones
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:c", "group": "  "})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:c", "group": "Camera Profiles"})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:c", "group": "camera profiles"})).is_err());
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Films", "name": "CAMERA PROFILES"})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": "lc.color", "group": "Mine"})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": "dcp:x", "group": "Mine"})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:zzz", "group": "Mine"})).is_err());
+
+    // renaming a group renames every profile in it, and may join another group
+    s.execute("profile.renameGroup", &json!({"group": "Films", "name": "Negatives"})).unwrap();
+    assert_eq!((group_of(&s, "lut:a").as_deref(), group_of(&s, "lut:b").as_deref()), (Some("Negatives"), Some("Negatives")));
+    s.execute("profile.renameGroup", &json!({"group": "Mine", "name": "Negatives"})).unwrap();
+    assert_eq!(group_of(&s, "lut:c").as_deref(), Some("Negatives"));
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Nope", "name": "X"})).is_err());
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Negatives", "name": ""})).is_err());
+
+    // group names match ignoring case; the spelling already there wins, and a lone profile may change its own
+    s.lut_profiles.push(lut("e", "Solo"));
+    s.execute("profile.moveImported", &json!({"id": "lut:e", "group": "negatives"})).unwrap();
+    assert_eq!(group_of(&s, "lut:e").as_deref(), Some("Negatives"));
+    s.lut_profiles.retain(|p| p.id != "lut:e");
+    s.lut_profiles.push(lut("f", "Solo"));
+    s.execute("profile.moveImported", &json!({"id": "lut:f", "group": "SOLO"})).unwrap();
+    assert_eq!(group_of(&s, "lut:f").as_deref(), Some("SOLO"));
+    s.lut_profiles.retain(|p| p.id != "lut:f");
+
+    // a profile can't take the name another profile of its group has; another group may
+    s.lut_profiles.push(lut("g", "Negatives"));
+    s.lut_profiles.push(lut("h", "Other"));
+    assert!(s.execute("profile.renameImported", &json!({"id": "lut:g", "name": " A "})).is_err());
+    s.execute("profile.renameImported", &json!({"id": "lut:h", "name": "a"})).unwrap();
+    s.lut_profiles.retain(|p| p.id != "lut:g" && p.id != "lut:h");
+    // names the presets' resolver can't tell apart collide too (case, spaces between words)
+    s.lut_profiles.push(LutProfile { name: "Warm Film".into(), ..lut("w1", "Negatives") });
+    s.lut_profiles.push(lut("w2", "Negatives"));
+    assert!(s.execute("profile.renameImported", &json!({"id": "lut:w2", "name": "warm  film"})).is_err());
+    s.lut_profiles.retain(|p| !p.id.starts_with("lut:w"));
+
+    // moving or joining a group must not put two profiles of one name in it
+    s.lut_profiles.push(LutProfile { name: "Warm Film".into(), ..lut("m1", "Negatives") });
+    s.lut_profiles.push(LutProfile { name: "warm film".into(), ..lut("m2", "Clash") });
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:m2", "group": "Negatives"})).is_err());
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Clash", "name": "negatives"})).is_err());
+    assert_eq!(group_of(&s, "lut:m2").as_deref(), Some("Clash"));
+    s.lut_profiles.retain(|p| !p.id.starts_with("lut:m"));
+
+    // a group is found by its name as it is stored, spaces at the edges and all
+    s.lut_profiles.push(lut("p1", " Padded "));
+    s.lut_profiles.push(lut("p2", "Padded"));
+    // moving into a group whose stored name has spaces at its edges joins it, not a trimmed twin
+    s.lut_profiles.push(lut("p3", "Other"));
+    s.execute("profile.moveImported", &json!({"id": "lut:p3", "group": " Padded "})).unwrap();
+    assert_eq!(group_of(&s, "lut:p3").as_deref(), Some(" Padded "));
+    s.lut_profiles.retain(|p| p.id != "lut:p3");
+    s.execute("profile.renameGroup", &json!({"group": " Padded ", "name": "Spaced"})).unwrap();
+    assert_eq!((group_of(&s, "lut:p1").as_deref(), group_of(&s, "lut:p2").as_deref()), (Some("Spaced"), Some("Padded")));
+    s.execute("profile.deleteGroup", &json!({"group": "Padded"})).unwrap();
+    assert!(group_of(&s, "lut:p2").is_none() && group_of(&s, "lut:p1").is_some());
+    s.lut_profiles.retain(|p| !p.id.starts_with("lut:p"));
+
+    // deleting a group deletes its profiles and nothing else, and drops them from favourites and recents
+    s.profile_favorites = vec!["lut:a".into(), "lut:d".into()];
+    s.profile_recent = vec!["lut:b".into()];
+    s.lut_profiles.push(lut("d", "Keep"));
+    s.execute("profile.deleteGroup", &json!({"group": "Negatives"})).unwrap();
+    assert_eq!(s.lut_profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["lut:d"]);
+    assert!(s.execute("profile.deleteGroup", &json!({"group": "Negatives"})).is_err(), "already gone");
+    assert_eq!((s.profile_favorites.clone(), s.profile_recent.clone()), (vec!["lut:d".to_string()], Vec::<String>::new()));
 }
 
 #[test]
