@@ -85,6 +85,8 @@ impl LightcraftApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let now = self.tick_now();
+        // Commands can arrive before the first task poll. They must write to this host's context.
+        self.tasks.repaint = Some(ctx.clone());
         self.drain_control(ctx);
         // a panel shown since Hide All Panels drops its snapshot (commands do it as they run)
         self.ui.forget_hidden_panels_once_shown();
@@ -274,7 +276,7 @@ impl LightcraftApp {
     /// `synthetic`, needs the next visible frame even when an earlier stall left the synthetic
     /// queue empty.
     pub(crate) fn queued_input_needs_repaint(&self) -> bool {
-        !self.synthetic.is_empty() || self.pointer_cleanup
+        !self.synthetic.is_empty() || !self.after_folder_shortcut.is_empty() || self.pointer_cleanup
     }
 
     /// Input, layout and setup for a known UI phase: at most once per host frame, and never from a
@@ -284,6 +286,7 @@ impl LightcraftApp {
         if ctx.current_pass_index() != 0 {
             return;
         }
+        self.folder_shortcut_prefix_len = None;
         // A prompt owns the keyboard and focus. A notice may have been added by this frame's logic
         // after `raw_input_hook`; capture its Tab/Enter/Space/Escape and drop everything else
         // before any panel, focused control or shortcut reads the input. A new prompt gets a

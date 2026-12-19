@@ -285,6 +285,9 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
         side_list(&mut header, SideSpec::new(&salt, crate::i18n::tr("Sidebar section"), false).keep_focus().section_drag(section, pinned), vec![row]);
     let live = !measuring(ui) && ui.is_enabled();
     if live {
+        if out.response.as_ref().is_some_and(egui::Response::has_focus) {
+            super::set_focused_folder(ui.ctx(), super::FocusedFolder::Header(section));
+        }
         register(ui, format!("{widget}:{id}"), r);
         if let Some(count) = out.shown.first().and_then(|row| row.count) {
             register(ui, format!("{widget}Count:{id}"), count);
@@ -537,7 +540,15 @@ pub(super) fn sidebar_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(hr).layout(egui::Layout::top_down(egui::Align::Min)));
     let out = side_list(&mut child, SideSpec::new("sidebar-title", crate::i18n::tr("My Photos"), false).flat().keep_focus(), vec![row]);
     if !measuring(ui) && ui.is_enabled() {
-        register(ui, "sidebarTitle", hr);
+        if out.focused_key.is_some() {
+            // The title is no branch: a folder shortcut refuses instead of acting on the selected folder.
+            super::set_focused_folder(ui.ctx(), super::FocusedFolder::Leaf);
+        }
+        if let Some(response) = &out.response {
+            crate::widgets::register_response("sidebarTitle", hr, response);
+        } else {
+            register(ui, "sidebarTitle", hr);
+        }
         if library.is_some() {
             register(ui, "label:libraryName", hr);
         }

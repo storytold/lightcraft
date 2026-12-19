@@ -432,6 +432,7 @@ impl Headless {
         let app = &mut self.app;
         let mut cursor = egui::CursorIcon::Default;
         let commands = self.view.run(raw, |ui| {
+            crate::panels::left::reset_local_listing_pending(ui.ctx());
             app.logic(ui.ctx());
             app.ui(ui);
             cursor = ui.ctx().output(|output| output.cursor_icon);
@@ -471,6 +472,7 @@ impl Headless {
         self.app.renderer.in_flight() > 0
             || self.app.renderer.measuring_scopes()
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
+            || crate::panels::left::local_listing_pending(&self.view.ctx)
             || self.app.caches.album_recount_running()
             || self.app.caches.timeline_pending
             || self.app.merge.busy()
@@ -485,6 +487,7 @@ impl Headless {
             || self.app.survey_motion.moving(self.time)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
+            || !self.app.after_folder_shortcut.is_empty()
             || !self.app.pending_gestures.is_empty()
             || !self.events.is_empty()
     }
@@ -608,7 +611,7 @@ impl Headless {
         };
         // let injected input (clicks, keys, drags) play out before the next request
         let t1 = Instant::now();
-        while (!self.app.synthetic.is_empty() || !self.events.is_empty()) && t1.elapsed() < timeout {
+        while (!self.app.synthetic.is_empty() || !self.app.after_folder_shortcut.is_empty() || !self.events.is_empty()) && t1.elapsed() < timeout {
             self.step();
         }
         self.step();

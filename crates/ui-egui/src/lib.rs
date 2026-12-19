@@ -248,6 +248,10 @@ pub struct LightcraftApp {
     /// The user's input held back from a pass a batch a hidden logic tick took goes into
     /// ([`LightcraftApp::raw_input_hook`]).
     held_input: Vec<egui::Event>,
+    /// Later host events separated from a folder shortcut until the sidebar draws.
+    after_folder_shortcut: Vec<egui::Event>,
+    /// A hidden logic tick's host requeues its delivered prefix before newly arrived input.
+    folder_shortcut_prefix_len: Option<usize>,
     /// The host's input for this pass cuts or pastes (the framework takes those events before a
     /// field's caller sees them).
     host_clipboard: bool,

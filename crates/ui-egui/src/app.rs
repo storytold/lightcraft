@@ -126,6 +126,8 @@ impl LightcraftApp {
             synthetic_edits: false,
             synthetic_input_len: 0,
             held_input: Vec::new(),
+            after_folder_shortcut: Vec::new(),
+            folder_shortcut_prefix_len: None,
             host_clipboard: false,
             client_pastes_asked: 0,
             host_pastes: 0,
@@ -1062,6 +1064,8 @@ impl LightcraftApp {
         // (also here, for a view changed without a command)
         self.forget_person_from_outside_loupe();
         self.logic_background(ctx);
+        // A Local browse visit can change even while the Library panel is hidden.
+        crate::panels::left::observe_browse(self, ctx);
         self.perf.logic_ms = monotonic_ms() - t0;
     }
 
@@ -1167,6 +1171,8 @@ impl LightcraftApp {
         self.ui_pass(&ctx);
         self.draw_window(ui);
         crate::shortcuts::finish_deferred(self, &ctx);
+        // Capture for the next input pass using the sidebar visibility and focus just drawn.
+        crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
         self.capture_ui_completion(&ctx);
     }
 }
