@@ -3844,10 +3844,10 @@ fn an_untouched_later_row_of_a_staged_record_gives_it_the_rows_own_develop_state
 }
 
 /// An edited later catalogue row of a file not in the library, after an untouched row of it that added the record
-/// (offline here), gives the record the develop state the edited row alone gives it: not the untouched row's import
-/// look (the default preset's sharpening stayed under the edited row's settings) nor what it kept over the preset's
-/// profile. Its metadata still composes from both rows. Every combination of a packet, a default preset and
-/// `updateExisting`, as [`an_untouched_later_row_of_a_staged_record_gives_it_the_rows_own_develop_state`] does.
+/// (offline here), composes onto what that row gave the record, the default preset's import look included, as the rows
+/// of a library photo do; importing the same catalogue again with `updateExisting` then leaves the record as it was. Its
+/// metadata composes from both rows. Every combination of a packet, a default preset and `updateExisting`, as
+/// [`an_untouched_later_row_of_a_staged_record_gives_it_the_rows_own_develop_state`] does.
 #[test]
 fn an_edited_later_row_after_an_untouched_one_gives_the_record_the_rows_own_develop_state() {
     let restricted = crate::cmd::lut_profiles::LutProfile {
@@ -3924,48 +3924,100 @@ fn an_edited_later_row_after_an_untouched_one_gives_the_record_the_rows_own_deve
         data.photos.push(twin);
         data
     };
-    // (the edit time is the import's clock: whether there is one)
-    let state = |s: &crate::Session, r: &Value| {
-        let (d, look, edited, read, kept) = develop_state(s, r, 9010);
-        (d, look, edited.is_some(), read, kept)
-    };
     let mut failures = Vec::new();
     for (ours, preset, update_existing) in (0..8).map(|i| (i & 4 != 0, i & 2 != 0, i & 1 != 0)) {
         let case = format!("our packet {ours}, default preset {preset}, updateExisting {update_existing}");
-        // the edited row alone
-        let mut alone = session(preset);
-        let mut data = rows(&alone, ours);
-        data.photos.remove(0);
-        let r = apply(&mut alone, data, update_existing).unwrap();
-        let expected = state(&alone, &r);
-        assert!(!expected.1, "{case}: an edited row alone has no import look: {r}");
-        assert!(expected.2, "{case}: an edited row alone is edited: {r}");
-        assert_eq!(expected.0.light.exposure, -0.75, "{case}: {r}");
-        // the untouched row alone: the default preset's import look, sharpening included
-        let mut first = session(preset);
-        let mut data = rows(&first, ours);
-        data.photos.pop();
-        let r = apply(&mut first, data, update_existing).unwrap();
-        let untouched = develop_state(&first, &r, 1);
-        assert_eq!(untouched.1, preset, "{case}: the untouched row alone has the preset's import look: {r}");
-        if preset {
-            assert_eq!(untouched.0.detail.sharpen_amount, 61.0, "{case}: {r}");
-            assert_ne!(expected.0.detail.sharpen_amount, 61.0, "{case}: {r}");
-        }
-        // both rows: one record, as the edited row alone leaves it, with both rows' metadata
+        // both rows: one record, the edited row's settings on what the untouched row gave it (the default preset's
+        // import look included), as the rows of a library photo compose
         let mut s = session(preset);
         let data = rows(&s, ours);
-        let r = apply(&mut s, data, update_existing).unwrap();
+        let mut index = ImportIndex::default();
+        let missing_sources = HashSet::new();
+        let mut run = |s: &mut crate::Session, update_existing: bool| {
+            let undo0 = s.undo.len();
+            let files = crate::import::ImportReport::default();
+            let context = ApplyPrepared { update_existing, files, index: &mut index, archive_path: None, missing_sources: &missing_sources, undo0 };
+            apply_prepared(s, data.clone(), context).unwrap().report
+        };
+        let r = run(&mut s, update_existing);
         assert_eq!(s.catalog.len(), 1, "{case}: {r}");
-        let got = state(&s, &r);
-        if got != expected {
-            failures.push(format!("{case}: {:?} != {:?}", got, expected));
+        let got = develop_state(&s, &r, 9010);
+        assert_eq!(got.0.light.exposure, -0.75, "{case}: the edited row's settings: {r}");
+        assert!(got.2.is_some(), "{case}: the edited row edits the record: {r}");
+        // (our packet of the edited row states every setting, sharpening included: it gives its own)
+        if preset && !ours {
+            assert_eq!(got.0.detail.sharpen_amount, 61.0, "{case}: the untouched row's import look stays under the edited row: {r}");
         }
         let p = s.catalog.photo(PhotoId(r["mapping"]["9010"].as_u64().unwrap())).unwrap();
         assert_eq!(p.meta.keywords, vec!["First".to_string()], "{case}: the first row's keywords stay: {r}");
         assert_eq!(p.rating, 2, "{case}: the last row's rating: {r}");
+        // the same catalogue again with `updateExisting`: the record is as the first import left it
+        let r = run(&mut s, true);
+        assert_eq!(s.catalog.len(), 1, "{case}: {r}");
+        let again = develop_state(&s, &r, 9010);
+        if again != got {
+            failures.push(format!("{case}: the reimport changed the record: {again:?} != {got:?}"));
+        }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A catalogue's later edited row of a file not in the library composes onto the earlier row's settings, as the rows of
+/// a library photo do, so importing the same catalogue again with `updateExisting` gives the record it already has.
+#[test]
+fn a_reimport_of_two_edited_rows_of_one_new_file_leaves_the_record_as_it_was() {
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    // A: contrast +17 (and exposure); B: exposure only
+    data.photos[0].settings = "s = { Exposure2012 = 1.25, Contrast2012 = 17 }".into();
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9013, "an-exposure-only-twin".into());
+    twin.image = row(json!({"id_local":9013,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    twin.settings = "s = { Exposure2012 = -0.75 }".into();
+    data.photos.push(twin);
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let missing_sources = HashSet::new();
+    let mut run = |s: &mut crate::Session, update_existing: bool| {
+        let undo0 = s.undo.len();
+        let files = crate::import::ImportReport::default();
+        let context = ApplyPrepared { update_existing, files, index: &mut index, archive_path: None, missing_sources: &missing_sources, undo0 };
+        apply_prepared(s, data.clone(), context).unwrap().report
+    };
+    let r = run(&mut s, false);
+    assert_eq!(s.catalog.len(), 1, "{r}");
+    let first = develop_state(&s, &r, 9013);
+    assert_eq!(first.0.light.exposure, -0.75, "the last row's exposure: {r}");
+    assert_eq!(first.0.light.contrast, 17.0, "the earlier row's contrast stays under it, as for a library photo: {r}");
+    let r = run(&mut s, true);
+    assert_eq!(s.catalog.len(), 1, "{r}");
+    assert_eq!(develop_state(&s, &r, 9013), first, "{r}");
+}
+
+/// Two master rows of one file not in the library make one record, but a virtual copy of the first row's master
+/// starts from that row's own settings, not from the last master row's.
+#[test]
+fn a_virtual_copy_of_the_first_of_two_master_rows_of_a_new_file_keeps_that_rows_settings() {
+    let mut data = sample();
+    // A (source 1): contrast +17; B (source 9014): contrast -30; the copy (source 2) of A sets exposure only
+    data.photos.iter_mut().find(|p| p.source_id == 1).unwrap().settings = "s = { Contrast2012 = 17 }".into();
+    data.photos.iter_mut().find(|p| p.source_id == 2).unwrap().settings = "s = { Exposure2012 = -0.5 }".into();
+    let mut twin = data.photos.iter().find(|p| p.source_id == 1).unwrap().clone();
+    (twin.source_id, twin.uuid) = (9014, "a-second-master-row".into());
+    twin.image = row(json!({"id_local":9014,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    twin.settings = "s = { Contrast2012 = -30 }".into();
+    data.photos.push(twin);
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!(s.catalog.len(), 2, "one record for the file and the copy: {r}");
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert_eq!(r["mapping"]["9014"], r["mapping"]["1"], "{r}");
+    assert_eq!(master.develop.light.contrast, -30.0, "the last master row wins: {r}");
+    let copy = s.catalog.photo(PhotoId(r["mapping"]["2"].as_u64().unwrap())).unwrap();
+    assert_eq!(copy.copy_of, Some(master.id), "{r}");
+    assert_eq!(copy.develop.light.contrast, 17.0, "the copy keeps its master row's contrast: {r}");
+    assert_eq!(copy.develop.light.exposure, -0.5, "{r}");
 }
 
 /// Two catalogue rows of one file are one photo, and an album lists it once (in collection order): a new album, and

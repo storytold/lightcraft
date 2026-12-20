@@ -1574,6 +1574,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let copy_masters: HashSet<_> = data.photos.iter().map(|p| number(&p.image, "masterImage")).filter(|id| *id != 0).collect();
     let refused: HashSet<_> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
     let mut planned: HashMap<PhotoId, Photo> = HashMap::new();
+    // What each virtual-copy master's own row gave it, by the master's catalogue id: two master rows of one file that
+    // isn't in the library make one record, so a copy of the first can't take its master's state from `planned`.
+    let mut copy_master_states: HashMap<i64, Photo> = HashMap::new();
     // Files more than one row names: only those rows can resolve to the same library photo (a library photo is found
     // by its file's path, see `existing_id`), so only their photos are kept staged in `planned` for the next row.
     let repeated_paths: HashSet<_> = {
@@ -1613,10 +1616,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // doesn't make this row keep that row's settings as the photo's own)
         let mut stored_edited = false;
         // (a record an earlier row of this import added: it isn't in the library yet, only staged)
-        // (a later row of it gives it the develop state it was made with, as that row alone would: not the settings,
-        // import look, edit time, kept profile or packet read an earlier row gave it)
+        // (a later untouched row of it gives it the develop state it was made with, as that row alone would: not the
+        // settings, import look, edit time, kept profile or packet read an earlier row gave it. A later edited row
+        // composes onto what the earlier rows gave it, as a library photo's rows do)
         let mut staged_record = false;
-        let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, &mut kept) {
+        let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, src.untouched, &mut kept) {
             offline = was_offline;
             staged_record = true;
             staged
@@ -1631,8 +1635,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             planned.get(&id.id).cloned().unwrap_or_else(|| (**id).clone())
         } else if master != 0 {
             let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
-            let mut p = planned
-                .get(&master_id)
+            // (the master's own row: two master rows of one new file share a record, and `planned` holds the last row's)
+            let mut p = copy_master_states
+                .get(&master)
+                .or(planned.get(&master_id))
                 .cloned()
                 .or_else(|| s.catalog.photo(master_id).map(|p| (**p).clone()))
                 .ok_or_else(|| error("virtual copy master is unavailable"))?;
@@ -1830,6 +1836,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // follow its)
         // (a new record of a file a later row names too is kept as well: that row resolves to it through `by_path`)
         let repeated = AddedRecords::repeated(&repeated_paths, &src.path, existing_id, master);
+        keep_copy_master(&mut copy_master_states, &copy_masters, src.source_id, &p);
         let earlier = if copy_masters.contains(&src.source_id) || repeated { planned.insert(photo_id, p.clone()) } else { None };
         if let Some(stored) = s.catalog.photo(p.id).cloned() {
             // The photo as the batch has it before this row's ops: what an earlier row of this import staged for it
@@ -1882,6 +1889,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     Ok(AppliedImport { report, index: index.clone() })
 }
 
+/// Keeps `p`, the state the row `source_id` gave its record, when virtual copies name that row as their master.
+fn keep_copy_master(states: &mut HashMap<i64, Photo>, copy_masters: &HashSet<i64>, source_id: i64, p: &Photo) {
+    if copy_masters.contains(&source_id) {
+        states.insert(source_id, p.clone());
+    }
+}
+
 /// Records a catalogue import adds (not in the library yet) that a later row naming the same file resolves to (through
 /// its path): where in the import's ops each is added, whether it was made from the catalog's row alone (offline), and
 /// the develop state it was made with ([`StartState`]). The later row composes onto the record as staged and replaces
@@ -1899,8 +1913,8 @@ struct Added {
 /// The develop state of a record a catalogue import adds as it is made, before any row's import look, settings or
 /// packet go on it: its settings, import look, edit time, the profile a sidecar read recorded
 /// ([`Photo::sidecar_read_profile`]) and whether it kept its own profile over one made for another camera. Every later
-/// row of the same file starts from it, as a record made from that row alone would, and that row's own untouched mark
-/// decides whether the import look goes on; not from what an earlier row gave the record (that row's edit time would
+/// untouched row of the same file starts from it, as a record made from that row alone would, and that row's own
+/// untouched mark decides whether the import look goes on (an edited later row composes onto the record as staged); not from what an earlier row gave the record (that row's edit time would
 /// make a later import skip the catalogue's settings, its kept profile would be counted for a record that no longer has
 /// it, and an untouched earlier row's import look would stay under an edited later row's settings).
 #[derive(Clone)]
@@ -1945,12 +1959,17 @@ impl AddedRecords {
         existing_id: Option<PhotoId>,
         library: &lightcraft_catalog::Catalog,
         planned: &HashMap<PhotoId, Photo>,
+        untouched: bool,
         kept: &mut bool,
     ) -> Option<(Photo, bool)> {
         let id = existing_id.filter(|id| library.photo(*id).is_none())?;
         let added = self.0.get(&id)?;
         let mut p = planned.get(&id)?.clone();
-        added.start.clone().restore(&mut p, kept);
+        // (an edited row composes onto what the earlier rows gave the record, as one of a library photo does, so a
+        // reimport of the same catalogue gives the same record; an untouched row's develop state is its own)
+        if untouched {
+            added.start.clone().restore(&mut p, kept);
+        }
         Some((p, added.offline))
     }
 
