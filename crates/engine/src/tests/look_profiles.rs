@@ -2722,6 +2722,44 @@ fn a_large_batch_of_profiles_groups_in_linear_time() {
     eprintln!("{N} files, three batches: {took:?}");
 }
 
+/// The batches a large pack can make that leave files out with a reason: thousands of versions of one UUID whose names
+/// are those of as many different profiles of the library without a UUID (none of them the one), and thousands of files
+/// without a UUID that share a name and group with thousands of UUIDs. Each file has exactly one row, and each reason
+/// names a short sample and the count, worked out once for its group. Before, each row listed every candidate (and the
+/// group's targets were sorted and copied for every member): rows times candidates, gigabytes at 10 000 each.
+#[test]
+fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
+    const N: usize = 3_000;
+    let bound = |rows: &[Value]| {
+        let longest = rows.iter().filter_map(|r| r[1].as_str()).map(str::len).max().unwrap_or(0);
+        assert!(longest < 600, "a reason stays short: {longest} bytes");
+    };
+    let mut s = Session::with_demo();
+    s.lut_profiles.extend((0..N).map(|i| crate::cmd::lut_profiles::LutProfile {
+        id: format!("lut:lib-{i}"),
+        name: format!("Lib {i}"),
+        group: "Big Pack".into(),
+        file: String::new(),
+        look: Some(batch_file(i, "", "").info),
+    }));
+    let started = std::time::Instant::now();
+    let versions: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Lib {i}"), "5768")).collect();
+    let r = crate::look_profiles::add(&mut s, versions, true).unwrap();
+    assert_eq!((r.rows.len(), r.skipped.len()), (0, N), "one row per file");
+    bound(&r.skipped);
+    let why = r.skipped[0][1].as_str().unwrap();
+    assert!(why.contains(&format!("replace {N} different profiles")) && why.contains("Big Pack / Lib 0") && why.contains("more"), "{why}");
+    let mut s = Session::with_demo();
+    let namesakes: Vec<_> =
+        (0..2 * N).map(|i| if i < N { batch_file(i, "Shared", &format!("{i:032x}")) } else { batch_file(i, "Shared", "") }).collect();
+    let r = crate::look_profiles::add(&mut s, namesakes, true).unwrap();
+    assert_eq!((r.rows.len(), r.skipped.len()), (N, N), "one row per file");
+    bound(&r.skipped);
+    let why = r.skipped[0][1].as_str().unwrap();
+    assert!(why.starts_with(&format!("not imported: {N} profiles with different UUIDs")) && why.contains("more"), "{why}");
+    eprintln!("{N} files, two batches: {:?}", started.elapsed());
+}
+
 /// A profile browser tile (a variant job: settings that can't change, naming one profile) holds just that profile in
 /// its snapshot, looked up, even with a profile made for another camera in the library. Before, each tile built the
 /// photo's whole catalogue without the other camera's profiles: a pass over every profile per tile.
