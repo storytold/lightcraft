@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Naming faces no longer makes the window wait
+- In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
+  others stay where they are until the new order is ready. The comparisons with the other named people are reused.
+- While the scan is finding faces, the list is refreshed at most every ten seconds instead of at every photo.
+
 ### Views that follow the library
 - The grid goes back to All Photos whenever the album or smart album it shows goes away, by whatever way:
   deleting it did already; undoing its creation, redoing its deletion or opening a library whose last view was of an
