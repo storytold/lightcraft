@@ -515,9 +515,14 @@ pub(crate) fn announce_disclosure(resp: &egui::Response, enabled: bool, expanded
     resp.ctx.accesskit_node_builder(resp.id, |node| node.set_expanded(expanded));
 }
 
+/// Radius of the dot after the title of a section that holds changes.
+const EDITED_DOT_RADIUS: f32 = 3.0;
+
 /// Collapsible section header ("› Light"). Returns the header's output (a click toggles) and, when its eye was
-/// clicked, the new state of the section's switch.
-pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>) -> (HitAreaOutput, Option<bool>) {
+/// clicked, the new state of the section's switch. `edited`: the section holds changes, shown as a dot after the title
+/// (issue #5674) that is also the header's accessible description ("Changed") and the automation widget
+/// `sectionEdited:<id>`.
+pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, edited: bool) -> (HitAreaOutput, Option<bool>) {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let font = Tokens::role(ui, TypeRole::Title);
@@ -530,9 +535,23 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
     }
     let chev = Rect::from_center_size(pos2(r.left() + 30.0, r.center().y), vec2(16.0, 16.0));
     paint(p, chev, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.text_label);
-    p.text(pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, title, font, t.text);
+    let title_rect = p.text(pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, title, font, t.text);
     // the face fills the leaf's focus ring: it goes under it, not over it
     resp.face_under_ring();
+    if edited {
+        // colour alone says nothing to a screen reader: the header itself carries the word
+        let changed = crate::i18n::tr("Changed").to_string();
+        resp.ctx.accesskit_node_builder(resp.id, |node| node.set_description(changed));
+        let inline = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
+        let dot = Rect::from_center_size(
+            pos2(title_rect.right() + inline + EDITED_DOT_RADIUS, r.center().y),
+            vec2(2.0 * EDITED_DOT_RADIUS, 2.0 * EDITED_DOT_RADIUS),
+        );
+        ui.painter().circle_filled(dot.center(), EDITED_DOT_RADIUS, t.focus);
+        if !measuring(ui) {
+            register(ui, format!("sectionEdited:{id}"), dot);
+        }
+    }
     let mut toggled = None;
     // shown while the pointer is anywhere on the header: `resp.hovered()` turns false as soon as the
     // pointer is over the eye itself (the eye is on top), which hid the eye before it could be

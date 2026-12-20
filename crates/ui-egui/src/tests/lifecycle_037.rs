@@ -2207,7 +2207,7 @@ fn disclosure_rows_publish_expanded_not_toggled() {
         let mut expanded = None;
         for _ in 0..3 {
             let mut output = ctx.run_ui(raw(egui::vec2(400.0, 300.0)), |ui| {
-                let _ = crate::widgets::section_header(ui, "test-section", "Light", open, None);
+                let _ = crate::widgets::section_header(ui, "test-section", "Light", open, None, false);
             });
             output.textures_delta.clear();
             if let Some(update) = output.platform_output.accesskit_update.take() {
