@@ -135,4 +135,4 @@ bullet, without the `- ` or `### `) is looked up like any message, so a catalog 
 line by line (German does). A line that is re-wrapped or edited no longer matches its translation and
 shows in English until the catalog is updated; the translation gaps report counts the untranslated
 lines. The notes may write menu paths with ▸ like the other docs: the dialog shows it as → (and the
-activity stack's ✕ as ×, the sidebar's ＋ as +), since Inter has none of them.
+activity stack's ✕ as ×, the sidebar's ＋ as +, the Presets panel's ⋯ as …), since Inter has none of them.
