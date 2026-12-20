@@ -389,6 +389,30 @@ fn choosing_reads_the_file_and_changes_only_the_photos_named() {
     assert!(!is_chosen(&s, 2));
 }
 
+/// A photo only browsed under Local is edited in place, so it gets the profile too (issue #5950); a deleted one doesn't.
+#[test]
+fn choosing_reaches_a_local_photo_but_not_a_deleted_one() {
+    let db = db();
+    let mut s = session_with_files(Some(18.0));
+    let local = Photo { local: true, ..raw(4, "") };
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(local) }).unwrap();
+    s.catalog.apply(Op::SetDeleted { id: PhotoId(2), deleted: true }).unwrap();
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(4), PhotoId(2)]).unwrap();
+    assert_eq!(r["chosen"], serde_json::json!([4]), "{r}");
+    assert!(is_chosen(&s, 4) && !is_chosen(&s, 2), "{r}");
+    assert!(s.catalog.photo(PhotoId(4)).unwrap().local, "it stays a Local photo");
+    assert_eq!(r["skipped"][0]["id"], 2, "{r}");
+    // a deleted virtual copy of a live photo gets nothing, and naming it doesn't edit its original
+    s.catalog.apply(Op::SetDeleted { id: PhotoId(3), deleted: true }).unwrap();
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(3)]).unwrap();
+    assert_eq!(r["chosen"], serde_json::json!([]), "{r}");
+    assert_eq!(r["skipped"][0]["id"], 3, "{r}");
+    assert!(!is_chosen(&s, 1) && !is_chosen(&s, 3), "{r}");
+    let r = crate::cmd::lens_choice::choose_from(&mut s, &db, "Testcam 18-55mm f/3.5-5.6", &[PhotoId(1)]).unwrap();
+    assert_eq!(r["chosen"], serde_json::json!([1]), "{r}");
+    assert!(is_chosen(&s, 1) && !is_chosen(&s, 3), "{r}");
+}
+
 /// A virtual copy shares its original's file and lens: choosing on the copy (the Optics panel showing it) gives the
 /// original and every copy the profile, and a call naming both does so once each.
 #[test]

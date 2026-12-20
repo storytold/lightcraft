@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DevelopSettings, EmbeddedLens, LensSource};
 
 use crate::*;
 
@@ -104,7 +104,7 @@ fn any_user_change_keeps_a_record() {
         (
             "history only",
             Box::new(|c, id| {
-                let step = HistoryStep { label: "Reset".into(), settings: Arc::new(DevelopSettings::default()) };
+                let step = HistoryStep { label: "Reset".into(), settings: Arc::new(DevelopSettings::default()), start: false };
                 drop(c.apply(Op::PushHistory { id, step }).unwrap())
             }),
         ),
@@ -222,6 +222,20 @@ fn remove_hot_pixels_on_or_off_leaves_a_legacy_raw_untouched() {
         p.develop = Arc::new(edited);
         assert!(!p.untouched_local(), "{what}: an edit is kept");
     }
+}
+
+/// Choosing a lens profile with lens corrections already on changes no setting and sets no edit time:
+/// the chosen profile alone keeps a baseline-less record.
+#[test]
+fn a_chosen_lens_profile_keeps_a_legacy_record() {
+    let mut p = Photo::new(PhotoId(1), Source::File { path: "/pics/a/L.ARW".into() }, "L.ARW", "ARW", 6, 4, OLD);
+    p.local = true;
+    p.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Database, ..Default::default() }));
+    // (with a lens the defaults have its corrections on)
+    p.develop = Arc::new(p.import_defaults());
+    assert!(p.untouched_local(), "a looked-up profile isn't the person's");
+    p.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() }));
+    assert!(!p.untouched_local(), "a chosen one is");
 }
 
 #[test]

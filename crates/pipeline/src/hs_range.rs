@@ -68,13 +68,25 @@ impl FrameRange {
 
     /// The change in log₂ luminance that Highlights (−1..1) makes at base-layer value `base`.
     pub fn highlights(&self, highlights: f32, base: f32) -> f32 {
-        if highlights == 0.0 {
-            return 0.0;
-        }
+        self.highlight_curve().apply(highlights, base)
+    }
+
+    pub(crate) fn highlight_curve(&self) -> HighlightCurve {
         let span = (self.hi - self.lo).clamp(0.1, H_SPAN_MAX);
-        let amp = (H_AMP * (span / H_SPAN).powf(H_POW)).max(H_AMP_MIN);
-        let low = -1.0 - H_REACH * (span - H_SPAN).max(0.0);
-        highlights * amp * smooth(low, 2.8, base)
+        HighlightCurve { amp: (H_AMP * (span / H_SPAN).powf(H_POW)).max(H_AMP_MIN), low: -1.0 - H_REACH * (span - H_SPAN).max(0.0) }
+    }
+}
+
+/// Frame-dependent part of the highlight weight, shared by all pixels.
+pub(crate) struct HighlightCurve {
+    amp: f32,
+    low: f32,
+}
+
+impl HighlightCurve {
+    #[inline]
+    pub(crate) fn apply(&self, highlights: f32, base: f32) -> f32 {
+        if highlights == 0.0 { 0.0 } else { highlights * self.amp * smooth(self.low, 2.8, base) }
     }
 }
 

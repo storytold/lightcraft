@@ -49,11 +49,20 @@ pub enum SettingsGroup {
     /// an infrared photo leaves that photo's red/blue swap and picked gains alone (issue #2158).
     ChannelMixer,
     Calibration,
+    /// Everything in a negative conversion but its measurement: the film, tone, sliders and picks.
+    ConvertNegative,
+    /// What the scan measured: the levels, how they balance colour and the border they were measured inside.
+    NegativeMeasurement,
+    /// The one group Convert Negative was before the two above: a saved selection or a command that names
+    /// it means both. Not in [`SettingsGroup::ALL`]; [`SettingsGroup::expanded`] turns it into them.
     Negative,
 }
 
+/// The keys of `negative` that hold a scan's measurement.
+pub const MEASUREMENT_KEYS: [&str; 3] = ["measured", "measure_neutral", "measure_border"];
+
 impl SettingsGroup {
-    pub const ALL: [SettingsGroup; 22] = [
+    pub const ALL: [SettingsGroup; 23] = [
         SettingsGroup::Profile,
         SettingsGroup::Treatment,
         SettingsGroup::WhiteBalance,
@@ -75,8 +84,24 @@ impl SettingsGroup {
         SettingsGroup::LensBlur,
         SettingsGroup::ChannelMixer,
         SettingsGroup::Calibration,
-        SettingsGroup::Negative,
+        SettingsGroup::ConvertNegative,
+        SettingsGroup::NegativeMeasurement,
     ];
+
+    /// `groups` with the old single Convert Negative group replaced by the two that came out of it, each once.
+    pub fn expanded(groups: &[SettingsGroup]) -> Vec<SettingsGroup> {
+        let mut out: Vec<SettingsGroup> = Vec::with_capacity(groups.len() + 1);
+        for g in groups {
+            let parts: &[SettingsGroup] =
+                if *g == SettingsGroup::Negative { &[SettingsGroup::ConvertNegative, SettingsGroup::NegativeMeasurement] } else { &[*g] };
+            for p in parts {
+                if !out.contains(p) {
+                    out.push(*p);
+                }
+            }
+        }
+        out
+    }
 
     /// Groups included by default when copying (Lightroom excludes crop, masks and spots by default). Lens Blur is
     /// left out too: its focus area, brushes and focus mask belong to the photo they were set on.
@@ -112,7 +137,8 @@ impl SettingsGroup {
             SettingsGroup::LensBlur => "Lens Blur",
             SettingsGroup::ChannelMixer => "Channel Mixer",
             SettingsGroup::Calibration => "Calibration",
-            SettingsGroup::Negative => "Convert Negative",
+            SettingsGroup::ConvertNegative | SettingsGroup::Negative => "Convert Negative",
+            SettingsGroup::NegativeMeasurement => "Negative Measurement",
         }
     }
 
@@ -140,7 +166,7 @@ impl SettingsGroup {
             SettingsGroup::LensBlur => &["lens_blur"],
             SettingsGroup::ChannelMixer => &["channel_mixer"],
             SettingsGroup::Calibration => &["calibration"],
-            SettingsGroup::Negative => &["negative"],
+            SettingsGroup::ConvertNegative | SettingsGroup::NegativeMeasurement | SettingsGroup::Negative => &["negative"],
         }
     }
 }
@@ -148,27 +174,52 @@ impl SettingsGroup {
 /// The subset of `s` covering `groups`, as a partial JSON object.
 pub fn extract_groups(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     let full = s.to_json_for_merge();
+    let groups = SettingsGroup::expanded(groups);
     let mut out = Map::new();
-    for g in groups {
+    for g in &groups {
         for k in g.keys() {
-            if let Some(v) = full.get(*k) {
+            // (`negative` is shared by two groups: each takes its own keys, below)
+            if *k != "negative"
+                && let Some(v) = full.get(*k)
+            {
                 out.insert((*k).to_string(), v.clone());
             }
+        }
+    }
+    let (conversion, measurement) = (groups.contains(&SettingsGroup::ConvertNegative), groups.contains(&SettingsGroup::NegativeMeasurement));
+    if let Some(Value::Object(n)) = full.get("negative").filter(|_| conversion || measurement) {
+        let part: Map<String, Value> = n
+            .iter()
+            .filter(|(k, _)| if MEASUREMENT_KEYS.contains(&k.as_str()) { measurement } else { conversion })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !part.is_empty() {
+            out.insert("negative".to_string(), Value::Object(part));
         }
     }
     Value::Object(out)
 }
 
-/// [`extract_groups`] for a preset made from a photo: without the negative conversion when the
-/// photo's is switched off, so applying the preset to a negative leaves its conversion alone.
-/// Copy / paste and sync still state the whole conversion.
+/// Take from `settings` (the settings of a photo `s` as JSON, or a part of them) what a preset made from `s` can't
+/// state: the conversion keys of `negative` when its conversion is off, and the measurement keys when `s` has no
+/// measurement, whether or not the conversion is on (an unset measurement would clear the one of the photo the preset
+/// is applied to, or the preset's own). The object goes when nothing is left.
+pub fn drop_unstated_negative(settings: &mut Value, s: &DevelopSettings) {
+    let Some(o) = settings.as_object_mut() else { return };
+    if let Some(Value::Object(n)) = o.get_mut("negative") {
+        n.retain(|k, _| if MEASUREMENT_KEYS.contains(&k.as_str()) { s.negative.measured.is_some() } else { s.negative.enabled });
+        if n.is_empty() {
+            o.remove("negative");
+        }
+    }
+}
+
+/// [`extract_groups`] for a preset made from a photo: without the negative conversion when the photo's is switched off
+/// and without the measurement when it has none, so applying the preset to a negative leaves what the photo does not
+/// state alone. Copy / paste and sync still state the whole conversion.
 pub fn preset_settings(s: &DevelopSettings, groups: &[SettingsGroup]) -> Value {
     let mut out = extract_groups(s, groups);
-    if !s.negative.enabled
-        && let Some(o) = out.as_object_mut()
-    {
-        o.remove("negative");
-    }
+    drop_unstated_negative(&mut out, s);
     out
 }
 
@@ -201,7 +252,7 @@ pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Devel
         Cow::Borrowed(partial)
     } else {
         let base = blend_base(s);
-        Cow::Owned(Value::Object(partial.as_object().map(|p| interpolate_object(base.as_object(), p, amount)).unwrap_or_default()))
+        Cow::Owned(Value::Object(partial.as_object().map(|p| interpolate_object(base.as_object(), p, amount, "")).unwrap_or_default()))
     };
     // (a white balance without a scale keeps its old meaning: `DevelopSettings::merged`)
     s.merged(&patch).unwrap_or_else(|_| s.clone())
@@ -257,7 +308,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
         }
     }
     let composed = match settings.as_object() {
-        Some(patch) => Value::Object(interpolate_object(base.as_object(), patch, amount)),
+        Some(patch) => Value::Object(interpolate_object(base.as_object(), patch, amount, "")),
         None => Value::Object(Map::new()),
     };
     // `merged` deep-merges: the named settings replace, everything else stays as `current` has it
@@ -275,7 +326,7 @@ fn merged_or_keep(current: &DevelopSettings, patch: &Value) -> (DevelopSettings,
 
 /// `settings` with the border its negative's measurement was made with: a measurement made at the default
 /// border leaves the border out of the JSON, and the photo's own border must not stay with another measurement.
-fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
+pub(crate) fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
     let needs = settings
         .get("negative")
         .and_then(Value::as_object)
@@ -304,7 +355,7 @@ fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, Value> {
 ///   relative one, as [`DevelopSettings::merged`] reads it) are in other units and are never
 ///   blended: below half amount the base's numbers and scale apply, from half amount up the
 ///   preset's, as for any other choice.
-fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Value>, t: f64) -> Map<String, Value> {
+fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Value>, t: f64, path: &str) -> Map<String, Value> {
     let get = |k: &str| base.and_then(|b| b.get(k));
     let choice_changed = patch.iter().any(|(k, pv)| (pv.is_string() || (k == "enabled" && pv.is_boolean())) && get(k) != Some(pv));
     let scale_of = |o: Option<&Map<String, Value>>| o.and_then(|o| o.get("scale")).and_then(Value::as_str).unwrap_or("legacy").to_string();
@@ -330,7 +381,16 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
             // A model's id, version and digest are one discrete choice, and so is a negative's
             // measurement (a half-blended one would be a measurement nobody made).
             Value::Object(_) if k == "denoise_model" || k == "measured" => interpolate_leaf(bv, pv, t),
-            Value::Object(p) => Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t))),
+            Value::Object(p) => {
+                let child = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t, &child)))
+            }
+            Value::Number(p) if hue_weight_key(path, k).is_some() => {
+                let w = hue_weight_key(path, k).unwrap_or_default();
+                let num = |m: Option<&Map<String, Value>>, k: &str| m.and_then(|m| m.get(k)).and_then(Value::as_f64);
+                let b = bv.and_then(Value::as_f64);
+                blend_hue(b, p.as_f64().unwrap_or(0.0), t, num(base, &w), num(Some(patch), &w))
+            }
             _ => interpolate_leaf(bv, pv, t),
         };
         if let Some(v) = v {
@@ -363,6 +423,37 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
         out.insert("scale".to_string(), Value::from(scale_of(side)));
     }
     out
+}
+
+/// The sibling field that says whether the hue `key` in the object at `path` shows at all: the
+/// tint amount of the negative's three tints, the saturation of a colour grading wheel. `None`
+/// for any other field. These are the circular (degrees, 0..360) hue settings; the mixer's `hue`
+/// and the local adjustments' `hue` are linear shifts.
+fn hue_weight_key(path: &str, key: &str) -> Option<String> {
+    match (path, key) {
+        ("negative", "highlight_hue") => Some("highlight_amount".into()),
+        ("negative", "shadow_hue") => Some("shadow_amount".into()),
+        ("negative", "mid_hue") => Some("mid_amount".into()),
+        ("grading.shadows" | "grading.midtones" | "grading.highlights" | "grading.global", "hue") => Some("sat".into()),
+        _ => None,
+    }
+}
+
+/// A hue (degrees) at `t` from `base` to `patch` along the shorter arc, wrapped into 0..360. A hue
+/// whose weight (amount or saturation) is 0 shows nothing, so the other side's hue is taken whole:
+/// a photo without a tint blends toward the preset's hue, not through the hues in between.
+fn blend_hue(base: Option<f64>, patch: f64, t: f64, base_weight: Option<f64>, patch_weight: Option<f64>) -> Option<Value> {
+    let base_shows = base.is_some() && base_weight.is_some_and(|w| w != 0.0);
+    let patch_shows = patch_weight.is_none_or(|w| w != 0.0);
+    let hue = match base {
+        Some(b) if base_shows && patch_shows => {
+            let d = (patch - b + 540.0).rem_euclid(360.0) - 180.0;
+            b + d * t
+        }
+        Some(b) if !patch_shows => b,
+        _ => patch,
+    };
+    serde_json::Number::from_f64(hue.rem_euclid(360.0)).map(Value::Number)
 }
 
 /// One leaf at `t`. Numbers move from `base` towards `patch`. Point curves (lists of `{x, y}`
@@ -644,6 +735,37 @@ mod tests {
         // clamped through specs
         let lots = apply_partial(&base, &json!({"light": {"exposure": 4.0}}), 2.0);
         assert_eq!(lots.light.exposure, 5.0);
+    }
+
+    /// Hues blend along the shorter arc, and a hue that shows nothing (amount or saturation 0) gives
+    /// way to the other side's: a blue shadow tint at half strength is blue at half the amount.
+    #[test]
+    fn amount_blends_a_hue_to_the_preset_hue_when_the_photo_has_no_tint() {
+        let base = DevelopSettings::default();
+        let out = apply_partial(&base, &json!({"negative": {"shadow_hue": 240.0, "shadow_amount": 40.0}}), 0.5);
+        assert!((out.negative.shadow_hue - 240.0).abs() < 1e-9, "{}", out.negative.shadow_hue);
+        assert!((out.negative.shadow_amount - 20.0).abs() < 1e-9);
+        let out = apply_partial(&base, &json!({"grading": {"shadows": {"hue": 240.0, "sat": 40.0}}}), 0.5);
+        assert!((out.grading.shadows.hue - 240.0).abs() < 1e-9, "{}", out.grading.shadows.hue);
+    }
+
+    #[test]
+    fn amount_blends_a_hue_across_zero_degrees() {
+        let mut base = DevelopSettings::default();
+        base.negative.mid_hue = 350.0;
+        base.negative.mid_amount = 30.0;
+        base.grading.highlights.hue = 350.0;
+        base.grading.highlights.sat = 30.0;
+        let partial = json!({"negative": {"mid_hue": 10.0, "mid_amount": 30.0}, "grading": {"highlights": {"hue": 10.0, "sat": 30.0}}});
+        let out = apply_partial(&base, &partial, 0.5);
+        for h in [out.negative.mid_hue, out.grading.highlights.hue] {
+            assert!(h < 1e-9 || (360.0 - h) < 1e-9, "{h}");
+        }
+        let quarter = apply_partial(&base, &partial, 0.25);
+        assert!((quarter.negative.mid_hue - 355.0).abs() < 1e-9, "{}", quarter.negative.mid_hue);
+        // a 100 % blend is still in range, and a mixer hue (a linear shift) is not wrapped
+        let mixer = apply_partial(&base, &json!({"mixer": {"red": {"hue": -40.0}}}), 0.5);
+        assert!((mixer.mixer.red.hue + 20.0).abs() < 1e-9);
     }
 
     /// A preset with the Grain group (its seed is an integer) used to do nothing at any amount
