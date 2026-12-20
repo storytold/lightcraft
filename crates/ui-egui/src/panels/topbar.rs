@@ -8,17 +8,15 @@ use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
+/// The id the top bar's whole rectangle is registered under (`LightcraftApp::widgets`); the desktop
+/// host reads it to size the macOS window buttons to the bar.
+pub const TITLEBAR_REGION: &str = "region:titlebar";
+
 /// The bar doubles as the window's title bar: dragging its empty space moves the window and a
 /// double-click acts as the system setting says. Made before the bar's widgets so they win the click.
 fn window_handle(ui: &mut egui::Ui, bar: Rect) {
-    register(ui, "region:titlebar", bar);
-    let resp = craft_window::title_bar::empty_area(ui, bar);
-    // A floating dock panel lying over the bar takes the press there, so the window may not move from under it (the
-    // empty area asks egui's layers, which do not hold the framework's floating windows).
-    if ui.ctx().pointer_hover_pos().is_some_and(|p| bar.contains(p) && crate::docking::floating_window_at(ui.ctx(), p)) {
-        let pass = ui.ctx().cumulative_pass_nr();
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("title_bar_window_movable"), (pass, false)));
-    }
+    register(ui, TITLEBAR_REGION, bar);
+    let resp = crate::title_bar::empty_area(ui, bar);
     crate::widgets::announce(&resp, crate::i18n::tr("Title bar"));
 }
 
@@ -81,8 +79,9 @@ fn nav_buttons(app: &mut LightcraftApp, ui: &mut egui::Ui, search_left: f32) {
         ui.spacing_mut().item_spacing.x = 4.0;
         if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), app.ui.left_panel, true, crate::i18n::tr("Show/hide My Photos panel"))
             .clicked()
+            && let Err(error) = app.run("view.leftPanel", json!({}))
         {
-            let _ = app.run("view.leftPanel", json!({}));
+            app.toast_error(ui.ctx(), error);
         }
         ui.add_space(8.0);
         if icon_button(ui, "back", Icon::Back, vec2(30.0, 30.0), false, true, crate::i18n::tr("Back")).clicked() {
@@ -111,6 +110,7 @@ fn search_field(app: &mut LightcraftApp, ui: &mut egui::Ui, _t: &Tokens, sr: Rec
         let mut field = craft::ui::text::TextField::search(crate::i18n::tr("Search Photos"), Bind::bound(&mut app.ui.search))
             .id(crate::text_field::id("field:search"))
             .placeholder(crate::i18n::tr("Search Photos"))
+            .tooltip(crate::i18n::tr("Use keyword:Travel to find Travel and its subkeywords, or -keyword:Travel to exclude them.").to_owned())
             .limit(None);
         // A right-click while photos are carried (the primary button held) opens no Cut / Copy / Paste menu: the
         // field's own menu is asked for and none is given.

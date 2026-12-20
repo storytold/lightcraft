@@ -16,6 +16,9 @@ mod color;
 mod constrain_crop;
 mod crop_angle;
 mod crop_aspect;
+mod crop_aspects;
+mod cube_browser_bench;
+mod cube_profiles;
 mod dcp;
 mod dcp_corpus;
 mod denoise;
@@ -28,6 +31,8 @@ mod face_tiles;
 mod filesystem_history;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod focus_scan;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod folder_metadata;
 mod folders;
 mod forget_local;
 mod history_cursor;
@@ -35,23 +40,28 @@ mod hold_view;
 mod ids_params;
 mod import;
 mod import_move;
+mod interaction;
 mod keyword_list;
+mod lens_choice;
 mod lens_refresh;
 mod libops;
 mod library;
 mod lightroom_folder;
 mod lightroom_history;
 mod location;
+mod look_profiles;
 mod map;
 mod mask_effects;
 mod mask_geometry;
 mod merge;
 mod move_to_share;
+mod negative;
 #[cfg(unix)]
 mod opened_folder;
 mod organize;
 mod persist;
 mod prefs;
+mod preset_groups;
 mod preset_ids;
 mod presets_scale;
 mod preview_prep;
@@ -75,6 +85,37 @@ mod vectorscope;
 mod view_follow;
 mod waveform;
 pub(super) mod xmp;
+
+pub(crate) struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    pub(crate) fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("lc-{tag}-{}-{serial}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("could not create test directory {}: {e}", dir.display()),
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn demo() -> Session {
     Session::with_demo()
@@ -382,6 +423,36 @@ fn deleting_explicit_targets_keeps_the_surviving_selection() {
     assert_eq!(s.selection, before, "deleting an unselected photo doesn't change selection");
     s.execute("photo.delete", &json!({"ids": [visible[9]]})).unwrap();
     assert_eq!(s.selection, Selection::single(visible[8]), "partial deletion retains a selected survivor");
+}
+
+#[test]
+fn photo_commands_accept_named_ids_without_a_selection() {
+    use lightcraft_catalog::Flag;
+
+    let mut s = demo();
+    let ids = s.visible_cloned();
+    let rated = ids[0];
+    let edited = ids[1];
+    let restored = ids[2];
+    let picked = ids[3];
+    let rotated = ids[4];
+    s.selection = Selection::default();
+
+    assert!(matches!(s.execute("photo.rate", &json!({"rating": 3})), Err(crate::EngineError::Disabled(..))));
+    s.execute("photo.rate", &json!({"ids": [rated.0], "rating": 3})).unwrap();
+    assert_eq!(s.catalog.photo(rated).unwrap().rating, 3);
+    s.execute("photo.setMeta", &json!({"ids": [edited.0], "title": "Named target"})).unwrap();
+    assert_eq!(s.catalog.photo(edited).unwrap().meta.title, "Named target");
+    s.execute("photo.pick", &json!({"ids": [picked.0]})).unwrap();
+    assert_eq!(s.catalog.photo(picked).unwrap().flag, Flag::Pick);
+    let orientation = s.develop_of(rotated).unwrap().orientation;
+    s.execute("photo.rotateLeft", &json!({"ids": [rotated.0]})).unwrap();
+    assert_ne!(s.develop_of(rotated).unwrap().orientation, orientation);
+
+    s.execute("photo.delete", &json!({"ids": [restored.0]})).unwrap();
+    s.selection = Selection::default();
+    s.execute("photo.restore", &json!({"ids": [restored.0]})).unwrap();
+    assert!(!s.catalog.photo(restored).unwrap().deleted);
 }
 
 #[test]
@@ -1138,6 +1209,39 @@ fn auto_applies_to_every_selected_photo() {
     }
 }
 
+/// Auto Fix applies to the whole selection in one undo step, skips what it can't read and refuses
+/// a wrong id (#4856).
+#[test]
+fn auto_fix_applies_to_the_selection_in_one_undo_step() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let missing = s.catalog.alloc_photo_id();
+    let photo = Photo::new(missing, Source::File { path: "/lightcraft-test/missing.jpg".into() }, "missing.jpg", "JPEG", 100, 100, "");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let before: Vec<_> = ids.iter().map(|id| (*s.develop_of(PhotoId(*id)).unwrap()).clone()).collect();
+    let mut selected = ids.clone();
+    selected.push(missing.0);
+    s.execute("library.select", &json!({"ids": selected, "active": ids[0]})).unwrap();
+    let reply = s.execute("develop.autoFix", &json!({})).unwrap();
+    assert_eq!((reply["fixed"].as_u64(), reply["skipped"].as_u64()), (Some(2), Some(1)), "{reply}");
+    for (id, b) in ids.iter().zip(&before) {
+        assert_ne!(*s.develop_of(PhotoId(*id)).unwrap(), *b, "photo {id} was fixed");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (id, b) in ids.iter().zip(&before) {
+        assert_eq!(*s.develop_of(PhotoId(*id)).unwrap(), *b, "one undo restores photo {id}");
+    }
+    assert!(s.execute("develop.autoFix", &json!({"ids": [ids[0], 999_999]})).is_err(), "a wrong id is refused, not skipped");
+    // a call that names its photo needs no selection (CLI, MCP)
+    s.execute("library.select", &json!({"ids": []})).unwrap();
+    let named = s.execute("develop.autoFix", &json!({"ids": [ids[1]]})).unwrap();
+    assert_eq!(named["fixed"].as_u64(), Some(1), "{named}");
+    for junk in [json!({"ids": "junk"}), json!({"ids": [-1, 1.5, null]}), json!({"ids": [u64::MAX]}), json!([1, 2])] {
+        let _ = s.execute("develop.autoFix", &junk); // an error or nothing, never a panic
+    }
+}
+
 /// A photo that can't be read is left out: the rest of the selection still gets Auto.
 #[test]
 fn auto_skips_a_selected_photo_it_cannot_read() {
@@ -1471,6 +1575,34 @@ fn before_is_the_import_state_and_can_be_set_copied_and_swapped() {
     s.execute("beforeAfter.resetBefore", &json!({})).unwrap();
     let k2 = s.render_job(id, 64, 64, true, true).unwrap().key;
     assert_ne!(k1, k2);
+}
+
+/// A preset made or updated from a photo that is not a negative leaves a negative converted;
+/// Sync states the whole conversion, so it switches it off.
+#[test]
+fn presets_from_a_plain_photo_keep_a_negative_converted() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let (negative, plain) = (ids[0], ids[1]);
+    let converts = |s: &Session| s.develop_of(negative).unwrap().negative.enabled;
+    s.execute("library.select", &json!({"ids": [negative], "active": negative})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true}}})).unwrap();
+    let from_negative = s.execute("preset.create", &json!({"name": "Film"})).unwrap()["id"].as_str().unwrap().to_string();
+
+    s.execute("library.select", &json!({"ids": [plain], "active": plain})).unwrap();
+    let from_plain = s.execute("preset.create", &json!({"name": "Plain"})).unwrap()["id"].as_str().unwrap().to_string();
+    s.execute("preset.apply", &json!({"id": from_plain, "ids": [negative]})).unwrap();
+    assert!(converts(&s), "a preset made from a plain photo");
+
+    for update in [json!({"id": from_negative}), json!({"id": from_negative, "groups": ["negative", "light"]})] {
+        s.execute("preset.update", &update).unwrap();
+        s.execute("preset.apply", &json!({"id": from_negative, "ids": [negative]})).unwrap();
+        assert!(converts(&s), "a preset updated from a plain photo: {update}");
+    }
+
+    s.execute("library.select", &json!({"ids": [plain, negative], "active": plain})).unwrap();
+    s.execute("develop.sync", &json!({})).unwrap();
+    assert!(!converts(&s), "sync");
 }
 
 #[test]
@@ -1881,6 +2013,21 @@ fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
 #[test]
 fn the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels() {
     use lightcraft_catalog::PhotoId;
+    // The limit is process-wide, and the render keys and denoised pictures of the tests running beside this one
+    // depend on it: it is changed in a child process only.
+    const CHILD: &str = "LIGHTCRAFT_TEST_HOT_PIXEL_LIMIT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "{out}\n{err}");
+        // (a filter that matches no test, after a rename or a move, succeeds too)
+        assert!(out.contains("1 passed"), "the child ran no test:\n{out}\n{err}");
+        return;
+    }
     let mut s = demo();
     let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
     let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
@@ -1893,7 +2040,6 @@ fn the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels() {
     assert!(s.execute("app.hotPixelLimit", &json!({"percent": "1"})).is_err());
     let r = s.execute("app.hotPixelLimit", &json!({"percent": 1.5}));
     let after = keys(&mut s);
-    // (process-wide: back to the default before anything can fail)
     s.execute("app.hotPixelLimit", &json!({"percent": 0.2f32})).unwrap();
     assert_eq!(r.unwrap()["percent"], 1.5);
     assert_ne!(after[0], before[0], "a photo that removes hot pixels renders with the new limit");
@@ -2164,6 +2310,31 @@ fn auto_sync_carries_the_whole_channel_mixer() {
     s.execute("develop.mixerSwapRB", &json!({})).unwrap();
     let active = s.develop_of(a).unwrap().channel_mixer;
     assert_eq!(s.develop_of(b).unwrap().channel_mixer, active);
+}
+
+/// Auto Sync carries a negative's measurement whole: the delta between two measurements is
+/// leaf-wise, and a merge takes a partial one as the whole measurement.
+#[test]
+fn auto_sync_carries_the_whole_negative_measurement() {
+    use lightcraft_catalog::PhotoId;
+    use lightcraft_develop::NegativeMeasurement;
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let (a, b) = (PhotoId(ids[0]), PhotoId(ids[1]));
+    s.execute("library.select", &json!({"ids": [a.0, b.0], "active": a.0})).unwrap();
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+
+    let m1 = NegativeMeasurement { base: [0.6, 0.5, 0.4], black: [0.5; 3], white: [0.1; 3], balance: [1.0; 3] };
+    s.execute("develop.merge", &json!({"settings": {"negative": {"enabled": true, "measured": m1}}})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().negative.measured, Some(m1));
+
+    // only the balance changes on the active photo
+    let m2 = NegativeMeasurement { balance: [1.2, 1.0, 0.9], ..m1 };
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measured": m2}}})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().negative.measured, Some(m2));
+
+    s.execute("develop.merge", &json!({"settings": {"negative": {"measured": null}}})).unwrap();
+    assert_eq!(s.develop_of(b).unwrap().negative.measured, None);
 }
 
 #[test]

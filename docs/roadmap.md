@@ -68,7 +68,7 @@ calibration: M0–M13 took ≈ 25 active hours against an estimate of ≈ 110–
 | M4 | Crop, geometry, optics | crop tool + overlays, straighten, Upright (auto/level/vertical/full/guided), manual transforms, CA, defringe, manual lens corrections | 6–10 | ✅ |
 | M5 | Performance | source pyramids, wgpu compute pipeline (CPU oracle), draft/full renders, prefetch, budgets (16 ms slider updates on 24 MP) | 10–15 | 🚧 (stage cache, source pyramid, wgpu pipeline, prefetch, memory budget ✅; colour NR at half resolution, GPU histogram ⬜) |
 | M6 | Masking | brush, linear/radial gradients, colour/luminance/depth range, add/subtract/intersect/invert, all local adjustments, masks panel | 8–12 | 🚧 (brush/linear/radial/colour/luminance range, add/subtract/intersect, masks panel ✅; depth range, AI masks ⬜) |
-| M7 | Detail | sharpening + masking preview, luminance/colour NR, Denoise, Raw Details, Super Resolution | 6–10 | 🚧 (sharpening, luminance/colour NR ✅; AI Denoise 🟡 (Bayer, optional weights; policy/fidelity open); Raw Details, Super Resolution ⬜) |
+| M7 | Detail | sharpening + masking preview, luminance/colour NR, Denoise, Raw Details, Super Resolution | 6–10 | 🚧 (sharpening, luminance/colour NR ✅; AI Denoise 🟡 (Bayer, RawNIND weights offered as a download under CC BY 4.0; fidelity open); Raw Details, Super Resolution ⬜) |
 | M8 | Heal / Remove | content-aware remove (PatchMatch), heal, clone, brush spots, visualize spots, red/pet eye | 6–10 | 🚧 (heal, clone, auto source, visualize spots, red/pet eye ✅; PatchMatch remove ⬜) |
 | M9 | Presets, profiles, versions, sync | preset browser + amount, create/import presets, profile browser, versions, history, copy/paste/sync settings | 5–8 | ✅ |
 | M10 | Export & share | export dialog (JPEG/PNG/TIFF/DNG/AVIF/JXL/original), sizing, sharpening, metadata, watermark, naming, batch jobs, XMP sidecars, HDR export | 6–10 | 🚧 (all formats incl. DNG/original, sizing, presets, background jobs, HDR gain map JPEG / PQ AVIF ✅; JXL encode ⬜) |
@@ -82,8 +82,9 @@ calibration: M0–M13 took ≈ 25 active hours against an estimate of ≈ 110–
 ## Risks that coding hours alone don't retire
 
 - **AI features** (subject / sky / people masks, generative remove) need model weights with
-  licences we can ship; classical fallbacks first. No permissively licensed sky-segmentation or
-  raw-denoise model was found; we may need to train our own.
+  licences we can ship; classical fallbacks first. No permissively licensed sky-segmentation
+  model was found; we may need to train our own. For raw denoise, RawNIND's author licenses its
+  weights under CC BY 4.0 as well as GPL-3.0 (#1760), so the Bayer model can be offered with credit.
 - **Camera colour and lens data** is a data problem: we never use Adobe's matrices, DCPs or LCPs (users may import their own `.dcp` camera profiles).
   DNG-embedded data first, then our own calibration; long-tail coverage grows over time and needs
   people with cameras, lenses and charts.
@@ -109,6 +110,7 @@ calibration: M0–M13 took ≈ 25 active hours against an estimate of ≈ 110–
 | Date | Change | Summary |
 |---|---|---|
 | 2026-10-24 | patch | Item 8 (gap 9): Linux dropped from "Tests in CI" and "the GPU tests in CI" added, because the CI gate has run the tests there since #2667; hours unchanged |
+| 2026-10-16 | patch | AI risks: a raw-denoise model with a licence we can ship exists (RawNIND, CC BY 4.0 as well as GPL-3.0, #1760); sky segmentation still has none |
 | 2026-10-12 | minor | LR-PROF-IMPORT: the user's own DNG camera profiles (`.dcp`) import as camera profiles; none ship |
 | 2026-10-10 | minor | Beta hours 340–600; full ready ~59% in the gate note |
 | 2026-10-10 | minor | Added the Alpha gate table (core-workflow gate from the revised standard): passes, stays alpha |

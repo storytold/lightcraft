@@ -217,6 +217,15 @@ pub struct Meta {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub copyright_url: String,
     pub creator: String,
+    /// What was shot on a film photo, as the photographer records it: the film stock, the camera that
+    /// exposed it and that camera's lens. They are not the Exif `camera` and `lens`, which name the device
+    /// that made the file (a scanner, or the camera that copied the negative).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub film_stock: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub film_camera: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub film_lens: String,
     pub keywords: Vec<String>,
     /// Face/pet/focus regions read from XMP (MWG-RS), on the upright (EXIF-oriented) photo.
     /// Removing or resizing one edits the catalog only; LightCraft never writes regions to XMP.
@@ -331,6 +340,11 @@ pub struct HistoryStep {
     pub label: String,
     #[serde(deserialize_with = "crate::shared::deserialize")]
     pub settings: Arc<DevelopSettings>,
+    /// Whether History added this step below a photo's first edit, holding the photo's settings before it (the
+    /// [`IMPORT_STEP`](crate::IMPORT_STEP), #4203). Older catalogs have no such step: an edit they labelled Import is
+    /// an ordinary step, trimmed like the others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -383,6 +397,9 @@ pub struct Photo {
     /// Raw files: the camera's as-shot white balance (Kelvin, tint).
     #[serde(default)]
     pub as_shot_wb: Option<(f64, f64)>,
+    /// The probed file's white-balance scale when it differs from the catalog's camera metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_relative_wb: Option<bool>,
     /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
@@ -390,10 +407,8 @@ pub struct Photo {
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
-    /// The lens database (its content hash, the engine's `lens_profiles::stamp`) a lens-profile lookup (the library-wide
-    /// one, or one asked for by photo) last read this raw's file against and found no profile in; empty when it never
-    /// did. The lookup that runs when a library opens skips the photo while the database is the same (issue #3767: a lens the database knows by
-    /// name may still give no profile for this file, which was read again at every start).
+    /// Database and lookup rules last used to read this raw without finding a profile or completing a partial one.
+    /// Empty until such a read. Opening the library skips that retry until the database or rules change (#3767).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lens_checked: String,
     /// An Apple ProRAW carrying its camera's local tone mapping (DNG `ProfileGainTableMap`): new
@@ -413,6 +428,13 @@ pub struct Photo {
     /// unedited, and Reset returns to them.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::shared::deserialize_optional")]
     pub import_look: Option<Arc<DevelopSettings>>,
+    /// The photo's profile id when another app's XMP sidecar (one without LightCraft's develop settings, `lc:settings`)
+    /// was last read into it: an import, Read Metadata from File, a re-read. LightCraft's read never applies that
+    /// sidecar's profile reference (`crs:Look`), so its first save beside it keeps the reference while the photo still
+    /// has this profile, and removes it once the profile changed (the engine's sidecar save). `None` when no such
+    /// sidecar was read, or a save has since written LightCraft's settings beside the reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_read_profile: Option<String>,
     /// Assisted culling scores (`None` until analysed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<Analysis>,
@@ -467,7 +489,7 @@ impl Analysis {
 /// file's white balance is edited relative to its as-shot look or in Kelvin depends on the camera:
 /// [`relative_wb_camera`].
 pub fn relative_wb_format(format: &str) -> bool {
-    ["ARW", "NEF", "NRW", "RW2", "RWL", "RAW", "RAF", "CR3", "CR2", "PEF", "SRW", "ORF", "ERF", "MRW", "CRW"]
+    ["ARW", "SR2", "NEF", "NRW", "RW2", "RWL", "RAW", "RAF", "CR3", "CR2", "PEF", "SRW", "ORF", "ERF", "MRW", "CRW"]
         .iter()
         .any(|f| format.eq_ignore_ascii_case(f))
 }
@@ -493,14 +515,23 @@ pub fn preview_stamp(preview_only: &Option<String>) -> String {
     if preview_only.is_some() { APP_VERSION.to_string() } else { String::new() }
 }
 
+/// A fresh probe's stamp using the format it actually found, including supported ORFs.
+pub fn preview_stamp_for(format: &str, preview_only: &Option<String>) -> String {
+    if format.eq_ignore_ascii_case("orf") { APP_VERSION.to_string() } else { preview_stamp(preview_only) }
+}
+
 impl Photo {
-    /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps; the cursor moves with
-    /// its step, or to the oldest step kept when its own is dropped. Returns how many were dropped.
+    /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps, plus an Import step
+    /// ([`HistoryStep::start`]) at the bottom; the cursor moves with its step, or to the oldest step
+    /// kept after the Import step when its own is dropped. Returns how many were dropped.
     pub fn trim_history(&mut self) -> usize {
-        let n = self.history.len().saturating_sub(crate::HISTORY_LIMIT);
+        let drop = crate::history_overflow(&self.history);
+        let (from, n) = (drop.start, drop.len());
         if n > 0 {
-            self.history.drain(..n);
-            self.history_cursor = self.history_cursor.map(|c| c.saturating_sub(n));
+            self.history.drain(drop);
+            // a cursor after the dropped steps moves with its step; one on a dropped step goes to the oldest kept
+            // after the Import step (or the Import step itself, if that was where it was)
+            self.history_cursor = self.history_cursor.map(|c| if c < from { c } else { c.saturating_sub(n).max(from) });
         }
         n
     }
@@ -536,6 +567,7 @@ impl Photo {
             local: false,
             duration: None,
             as_shot_wb: None,
+            source_relative_wb: None,
             content_hash: None,
             embedded_lens: None,
             lens_checked: String::new(),
@@ -543,6 +575,7 @@ impl Photo {
             copy_of: None,
             copy_name: None,
             import_look: None,
+            sidecar_read_profile: None,
             analysis: None,
             preview_only: None,
             preview_checked: String::new(),
@@ -557,7 +590,7 @@ impl Photo {
     /// The stamp for a fresh probe. Supported ORFs keep it too, so the support-withdrawal
     /// recheck runs once, without repeatedly probing uncompressed ORFs on every library open.
     pub fn preview_stamp(&self, preview_only: &Option<String>) -> String {
-        if self.format.eq_ignore_ascii_case("orf") { APP_VERSION.to_string() } else { preview_stamp(preview_only) }
+        preview_stamp_for(&self.format, preview_only)
     }
     /// A preview-only photo or ORF whose support was checked by another app version (or before
     /// stamps existed), so this build should probe its file again (issues #662 and #3775).
@@ -577,9 +610,11 @@ impl Photo {
     }
     /// White balance relative to the camera's as-shot look, as for rendered photographs: a
     /// [`Photo::fitted_look`] raw whose camera has no colour matrices measured either
-    /// ([`relative_wb_camera`]). Other raws edit white balance in Kelvin.
+    /// ([`relative_wb_camera`]). Other raws edit white balance in Kelvin. A scale stored from a verified
+    /// read of the file ([`Photo::source_relative_wb`], set by Reload and Relink) overrides that
+    /// rule of format and camera.
     pub fn relative_wb(&self) -> bool {
-        self.develops_raw() && relative_wb_camera(&self.format, &self.meta.camera)
+        self.develops_raw() && self.source_relative_wb.unwrap_or_else(|| relative_wb_camera(&self.format, &self.meta.camera))
     }
     /// Every settings holder of this photo that can carry segmentation grids: the develop
     /// settings, the versions', the history steps' and the import look. A snapshot's shared grid
@@ -921,6 +956,7 @@ mod edited_tests {
     fn supported_raws_use_relative_white_balance() {
         for (name, format, relative) in [
             ("a.arw", "ARW", true),
+            ("a.sr2", "sR2", true),
             ("a.nef", "NEF", true),
             ("a.nrw", "nrw", true),
             ("a.rw2", "RW2", true),
@@ -938,7 +974,7 @@ mod edited_tests {
         ] {
             let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, name, format, 10, 10, "2026-10-01T00:00:00");
             p.kind = MediaKind::Raw;
-            p.meta.camera = "Pentax K-1".into();
+            p.meta.camera = "Acme X-1".into();
             p.as_shot_wb = Some((5200.0, 4.0));
             assert_eq!(p.relative_wb(), relative, "{format}");
             assert_eq!(p.fitted_look(), relative, "{format}");
@@ -968,13 +1004,18 @@ mod edited_tests {
             ("Canon Canon EOS 5D Mark III", "CR2", false),
             ("Canon Canon EOS R6m2", "CR3", false),
             ("Canon Canon EOS R6 Mark II", "CR3", false),
-            ("Canon Canon EOS R7", "CR3", true),
+            ("Canon Canon EOS R7", "CR3", false),
+            ("Canon Canon EOS 20D", "CR2", true),
+            ("Panasonic DMC-GX85", "RW2", false),
+            ("LEICA CAMERA AG D-LUX 7", "RWL", false),
+            ("RICOH PENTAX K-3 Mark III", "PEF", false),
+            ("SONY DSC-R1", "SR2", true),
             ("FUJIFILM X-T4", "RAF", false),
             ("ILCE-7M3", "ARW", false),
-            ("SONY ILCE-7M2", "ARW", true),
+            ("SONY ILCE-7M2", "ARW", false),
             ("SONY ILCA-99M2", "ARW", false),
             ("SONY SLT-A33", "ARW", false),
-            ("SONY ILCE-1", "ARW", true),
+            ("SONY ILCE-1", "ARW", false),
             ("", "ARW", true),
             ("SONY ILCE-7M3", "DNG", false),
             ("NIKON CORPORATION NIKON Z5_2", "NEF", false),
@@ -985,11 +1026,7 @@ mod edited_tests {
             p.as_shot_wb = Some((4986.0, -2.0));
             assert_eq!(p.relative_wb(), relative, "{camera} {format}");
             assert_eq!(relative_wb_camera(format, camera), relative, "{camera} {format}");
-            assert_eq!(
-                p.fitted_look(),
-                format == "ARW" || format == "NEF" || format == "CR2" || format == "CR3" || format == "RAF",
-                "{camera} {format}"
-            );
+            assert_eq!(p.fitted_look(), ["ARW", "SR2", "NEF", "CR2", "CR3", "RAF", "RW2", "RWL", "PEF"].contains(&format), "{camera} {format}");
             let wb = p.camera_defaults().wb;
             assert_eq!((wb.temp, wb.tint), if relative { (6500.0, 0.0) } else { (4986.0, -2.0) }, "{camera} {format}");
             assert_eq!(wb.scale, if relative { WbScale::Legacy } else { WbScale::Kelvin }, "{camera} {format}");

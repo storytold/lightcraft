@@ -2,11 +2,11 @@ use super::clock::{AppClock, monotonic_ms};
 use super::services::Services;
 use super::state::{GestureFrame, InjectedDrop, InjectedPress};
 use super::{
-    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp, MAX_PENDING_GESTURES,
-    MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver, SCREEN_PROFILE,
-    SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session, ShotGeometry,
-    TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import, lightroom_import, menus,
-    merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
+    AiModel, Caches, CommandError, ControlRequest, ControlResponse, ERROR_TOAST_SECONDS, ErrorKind, GESTURE_TIMEOUT_MS, LightcraftApp,
+    MAX_PENDING_GESTURES, MAX_PENDING_SHOTS, MAX_SHOT_BYTES, MAX_SHOT_TOTAL_BYTES, MAX_TEXTURE_SIDE, PendingGesture, PendingShot, Perf, Receiver,
+    SCREEN_PROFILE, SCREENSHOT_FALLBACK_MS, SCREENSHOT_SETTLE_MS, SHOT_FORCE_BUSY_MS, SHOT_SETTLE_FRAMES, SHOT_SETTLE_MS, Sender, Session,
+    ShotGeometry, TOAST_SECONDS, UiState, Value, docking, drop_overlay, export_task, focus_scan, frame_rate, headless, i18n, import,
+    lightroom_import, menus, merge, panels, pick, recheck, render, shortcuts, slideshow_export, state, sync, tasks, theme, updates_ui, widgets,
 };
 use craft::host::target::{Caps, ShellInfo};
 
@@ -18,10 +18,14 @@ mod prefs;
 mod screenshot;
 mod shell;
 
+pub(crate) use frame::FullscreenCursor;
 #[cfg(test)]
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
+
+/// How long the Sky fallback notice stays up, in seconds.
+const LEGACY_SKY_NOTICE_SECONDS: f64 = 6.0;
 
 /// Installs the framework runtime for a context without a native menu service, such as a headless view.
 pub(crate) fn install_runtime(ctx: &egui::Context) -> Result<(), String> {
@@ -60,7 +64,16 @@ impl LightcraftApp {
     /// A host must not report successful startup with an unsensed SDK shell or About dialog.
     /// Set `native_menu` to the host's choice before the first installation on this context.
     pub fn try_install_framework(&self, ctx: &egui::Context) -> Result<(), String> {
-        install_runtime_for_host(ctx, ShellInfo::default(), self.native_menu)?;
+        let shell = ShellInfo::default();
+        // Match the desktop launcher's XWayland preference. On native Wayland the runtime
+        // must know to avoid misaligned bitmap cursors under display scaling.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let shell = if std::env::var_os("DISPLAY").is_some() && std::env::var_os("LIGHTCRAFT_WAYLAND").is_none() {
+            shell
+        } else {
+            shell.backend(craft::host::target::Backend::from_env())
+        };
+        install_runtime_for_host(ctx, shell, self.native_menu)?;
         // (before LightCraft's own fonts reach the context in its first pass)
         theme::tell_framework_fonts(ctx);
         completion::install(ctx);
@@ -89,6 +102,7 @@ impl LightcraftApp {
             headless_host: false,
             notices: vec![],
             updates_rt: Default::default(),
+            auto_import_retries: Default::default(),
             quit_prompt: None,
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
@@ -112,6 +126,14 @@ impl LightcraftApp {
             dropped_files: vec![],
             deferred_dropped_file_count: 0,
             synthetic_in_flight: false,
+            synthetic_edits: false,
+            synthetic_input_len: 0,
+            held_input: Vec::new(),
+            after_folder_shortcut: Vec::new(),
+            folder_shortcut_prefix_len: None,
+            host_clipboard: false,
+            client_pastes_asked: 0,
+            host_pastes: 0,
             ui_passes: 0,
             #[cfg(test)]
             library_passes: vec![],
@@ -121,13 +143,17 @@ impl LightcraftApp {
             missing_count_test_delay: None,
             shadow: None,
             drawing_offscreen: false,
+            fullscreen_cursor: Default::default(),
             drop_cancel_requested: false,
             synthetic: vec![],
+            side_button_presses: vec![],
             pointer_cleanup: false,
             drop_hover: vec![],
             drop_pending: vec![],
             copied: None,
+            clipboard_photo: None,
             pending_picks: vec![],
+            opening_library: None,
             missing: Default::default(),
             synthetic_mods: egui::Modifiers::NONE,
             synthetic_mods_release: false,
@@ -144,6 +170,7 @@ impl LightcraftApp {
             after_pane: None,
             grid_scroll: None,
             film_scroll: None,
+            film_hover: None,
             map_drawn: Default::default(),
             map_points: Default::default(),
             mini_map: None,
@@ -181,12 +208,16 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
+            other_drives_waiting: Vec::new(),
+            other_drives_waiting_in: 0,
+            lightroom_waiting: Vec::new(),
             lightroom_queue: None,
             lightroom_results: Vec::new(),
             review_pending: None,
             review_pending_listed: None,
             shown_library: None,
             export: None,
+            export_queue: Default::default(),
             tasks: Default::default(),
             last_export_result: None,
             slideshow_export_reported: true,
@@ -283,8 +314,24 @@ impl LightcraftApp {
         self.gesture = None;
         self.brush_live = None;
         if went_live {
-            let _ = self.session.execute("develop.endInteraction", &serde_json::json!({}));
+            self.end_drag();
         }
+    }
+
+    /// Finish the drag in progress (a panel or tool that is left ends it first). It goes through the command, so an
+    /// Auto white balance the commit kept for a photo that did not load is toasted as it is after a slider release.
+    /// (`run_command`, not `run`: the command this is part of notes the panels and the selection once, at its end)
+    pub(crate) fn end_drag(&mut self) {
+        let _ = self.try_end_drag();
+    }
+
+    /// A command that ends a drag must report a failed write to its caller.
+    pub(crate) fn try_end_drag(&mut self) -> Result<(), String> {
+        // (with none open the command would do nothing but add an entry to the command journal)
+        if self.session.interaction.is_none() {
+            return Ok(());
+        }
+        self.run_command("develop.endInteraction", serde_json::json!({})).map(|_| ()).map_err(|e| e.message)
     }
 
     /// Run a UI or engine command by id. The single entry point for every frontend path.
@@ -305,12 +352,44 @@ impl LightcraftApp {
         // (seen before and after each command, so a selection changed and changed back between two
         // UI passes still counts as changed)
         self.selection_changes();
+        self.check_face_editor();
+        let mask = self.session.active_mask;
         let r = self.run_command(id, params);
+        self.check_face_editor();
+        // A fixed perspective shortcut can leave Guided while its drawing tool is still open.
+        if self.ui.tool == "guidedUpright"
+            && (id == "geometry.upright" || id.starts_with("geometry.upright."))
+            && r.as_ref().is_ok_and(|v| v["mode"] != "guided")
+        {
+            self.ui.tool.clear();
+        }
+        // a gradient picked to draw a component goes into the mask selected when it was picked: selecting another
+        // mask (or another photo) puts it down, so the drag can't add it to a mask nobody chose it for
+        if self.session.active_mask != mask && crate::panels::detail::gradient_tool(&self.ui.tool).is_some_and(|(_, op)| op.is_some()) {
+            self.ui.tool.clear();
+        }
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
         self.selection_changes();
+        // A script can move to another photo and back before a single frame is drawn.
+        self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
+        self.end_stale_mask_preview();
+        // after each command, not at the next frame: the next command of the same frame (a script) must not find
+        // a way back left over from a loupe since left
+        self.forget_person_from_outside_loupe();
         r
+    }
+
+    /// The way back to a person's page lasts while the loupe (or a comparison opened from it) is on show; any other
+    /// view forgets it (People does so itself), so a later Escape doesn't jump to People.
+    fn forget_person_from_outside_loupe(&mut self) {
+        if !matches!(
+            self.ui.view,
+            state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference | state::ViewMode::People
+        ) {
+            self.ui.person_from = None;
+        }
     }
 
     /// How many times the selection has been seen to change, counting a change to other photos and
@@ -322,6 +401,80 @@ impl LightcraftApp {
             self.selection_seen = (key, self.selection_seen.1.wrapping_add(1));
         }
         self.selection_seen.1
+    }
+
+    // Two commands between frames can remove a face and put an identical
+    // one in its slot. Observe each change while the editor owns focus.
+    fn check_face_editor(&mut self) {
+        if let Some(editor) = &mut self.ui.name_edit {
+            let photo = self.session.catalog.photo(lightcraft_catalog::PhotoId(editor.photo));
+            editor.check_target(photo.map(AsRef::as_ref));
+        }
+    }
+
+    /// The notices a command's result `r` carries for photos it left partly as they were (`after_command`).
+    fn toast_kept_notices(&mut self, r: Option<&Value>) {
+        // an edit carried to photos (Sync, Paste, Auto Sync, a preset) that some of them couldn't take whole: their
+        // profile is made for another camera, so they kept their own. Said, not passed over as a full success (the
+        // warning that a photo's pixels couldn't be read shows apart from it, on its own line)
+        if let Some(text) = r.and_then(|v| kept_own_profile_text(kept_own_profile_count(v))) {
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.ui.toast = Some((text, until, None));
+        }
+        // photos whose Auto white balance stayed as it was, their pixels not loading: said, not only logged (shown
+        // apart from the toast, so the same command's kept-profile notice stays with it)
+        let kept = r.and_then(|v| v.get("autoWbKept")).and_then(Value::as_array).map_or(0, Vec::len);
+        if kept > 0 {
+            let message =
+                i18n::tr_format!("Auto white balance kept on {count} photo{}: the pixels could not be read.", i18n::plural_s(kept), count = kept);
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.ui.kept_wb_toast = Some((message, until));
+        }
+    }
+
+    /// The toast for a command that measured several frames: how many could not be measured (a conversion of a
+    /// selection, a paste or a sync), or how many a roll measurement used.
+    fn toast_measurements(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        // several frames, some of which could not be measured (a conversion of a selection, a paste or a sync)
+        if matches!(id, "develop.negative" | "develop.paste" | "develop.pastePrevious" | "develop.sync")
+            && let Some(list) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).filter(|l| !l.is_empty())
+        {
+            // one frame: the reason, as a conversion of one photo says it
+            let why = if let [one] = list.as_slice() { one.get("reason").and_then(Value::as_str) } else { None };
+            let message = match why {
+                Some(why) => i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why),
+                None => i18n::tr_format!(
+                    "{count} frame{} could not be measured, so the film preset's levels are used.",
+                    i18n::plural_s(list.len()),
+                    count = list.len()
+                ),
+            };
+            // (the kept-profile notice of the same command stays with it, joined, not replaced)
+            let message = match r.as_ref().ok().and_then(|v| kept_own_profile_text(kept_own_profile_count(v))) {
+                Some(kept) => format!("{message} {kept}"),
+                None => message,
+            };
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
+        if id == "develop.negativeRoll"
+            && let Some(v) = r.as_ref().ok()
+        {
+            let measured = v.get("measured").and_then(Value::as_array).map_or(0, Vec::len);
+            let skipped = v.get("skipped").and_then(Value::as_array).map_or(0, Vec::len);
+            let message = if skipped == 0 {
+                i18n::tr_format!("Measured {count} frame{} as a roll.", i18n::plural_s(measured), count = measured)
+            } else {
+                i18n::tr_format!(
+                    "Measured {count} frame{} as a roll. {skipped} could not be measured.",
+                    i18n::plural_s(measured),
+                    count = measured,
+                    skipped = skipped
+                )
+            };
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
     }
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, CommandError> {
@@ -344,6 +497,32 @@ impl LightcraftApp {
             params
         };
         let r = self.session.execute(id, &params).map_err(CommandError::from);
+        self.after_command(id, &params, &r);
+        r
+    }
+
+    /// After `id` succeeded with `params`: a `crop.aspect` that chose a ratio updates the one picked in the menu ([`Self::set_picked_aspect`]).
+    fn picked_aspect_after(&mut self, id: &str, params: &Value) {
+        if id != "crop.aspect" || matches!(params.get("aspect").and_then(Value::as_str), Some("toggle" | "current")) {
+            return;
+        }
+        // a ratio chosen anywhere is no longer the saved one picked by name; the menu names it again after this. A
+        // built-in's key names only that built-in, from the menu or from automation alike, so it is the one picked
+        // and a saved ratio of the same shape does not take its place (Free and Original need no pick)
+        let builtin = params
+            .get("aspect")
+            .and_then(Value::as_str)
+            .filter(|k| !matches!(*k, "free" | "original") && lightcraft_engine::cmd::crop_aspects::BUILTIN_ASPECTS.iter().any(|(_, b)| b == k))
+            .map(|k| crate::state::PickedAspect::Builtin(k.to_owned()));
+        self.set_picked_aspect(builtin);
+    }
+
+    /// Brings the UI in line with a command's result: crop/filter/mask controls, completion toasts, the
+    /// kept Auto white balance warning, the unmeasured-negative notice, and status or follow-up on errors.
+    pub(crate) fn after_command(&mut self, id: &str, params: &Value, r: &Result<Value, CommandError>) {
+        if r.is_ok() {
+            self.picked_aspect_after(id, params);
+        }
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
                 Some(serde_json::json!("original"))
@@ -373,6 +552,7 @@ impl LightcraftApp {
                 self.ui.tool.clear();
             }
         }
+        self.legacy_mask_notice(id, r);
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
         // switch it on: one rule decides when it shows, see `panels::detail::overlay_mask`)
         if r.is_ok() && !self.ui.mask_overlay_hidden.is_empty() {
@@ -390,10 +570,20 @@ impl LightcraftApp {
                 _ => None,
             };
             if let Some(message) = completed {
-                let now = self.tick_now();
-                self.ui.toast = Some((message, now + TOAST_SECONDS, None));
+                let until = self.tick_now() + TOAST_SECONDS;
+                self.ui.toast = Some((message, until, None));
             }
         }
+        self.toast_kept_notices(r.as_ref().ok());
+        // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
+        if matches!(id, "develop.negative" | "develop.negativePick")
+            && let Some(why) = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_str)
+        {
+            let message = i18n::tr_format!("The scan could not be measured, so the film preset's levels are used: {why}", why = why);
+            let until = self.tick_now() + 6.0;
+            self.ui.toast = Some((message, until, None));
+        }
+        self.toast_measurements(id, r);
         if r.is_ok() && matches!(id, "photo.label" | "photo.clearLabel") {
             // Clear Color Label takes no colour: whatever `label` it is given, the photo's label is cleared
             let label = params.get("label").and_then(Value::as_str).and_then(lightcraft_catalog::ColorLabel::parse).filter(|_| id == "photo.label");
@@ -408,7 +598,7 @@ impl LightcraftApp {
             let now = self.tick_now();
             self.ui.toast = Some((text, now + TOAST_SECONDS, label));
         }
-        match &r {
+        match r {
             Err(e) => {
                 log::warn!("{id}: {e}");
                 self.ui.status = e.message.clone();
@@ -418,6 +608,11 @@ impl LightcraftApp {
                 }
             }
             Ok(v) if id == "faces.detect" => self.ui.status = detect_summary(v),
+            // (a read with no failures clears an earlier read's: it would otherwise stay beside the new result)
+            Ok(v) if id == "photo.readMetadataFromFile" => {
+                let until = self.tick_now() + ERROR_TOAST_SECONDS;
+                self.ui.metadata_failed_toast = metadata_read_failures(v).map(|message| (message, until));
+            }
             Ok(v) if id == "faces.renamePerson" => {
                 let to = v["to"].as_str().unwrap_or("").to_string();
                 let from = params.get("from").and_then(Value::as_str).unwrap_or("");
@@ -427,7 +622,6 @@ impl LightcraftApp {
             }
             Ok(_) => {}
         }
-        r
     }
 
     /// The remembered ratio belongs to the tool until the user starts editing the crop.
@@ -478,10 +672,35 @@ impl LightcraftApp {
     pub(crate) fn apply_crop_preview(&mut self) {
         if self.crop_tool_preview().is_some()
             && let Some(aspect) = self.ui.crop_default_aspect.clone()
-            && let Err(e) = self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"}))
         {
-            self.ui.status = e.to_string();
+            match self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"})) {
+                Ok(_) => self.picked_aspect_follows_to_active(),
+                Err(e) => self.ui.status = e.to_string(),
+            }
         }
+    }
+
+    /// The remembered ratio was just applied to the active photo: the ratio picked with it in the menu names that
+    /// photo's crop too, and with none a ratio picked there earlier goes. The photos it was picked on keep it.
+    fn picked_aspect_follows_to_active(&mut self) {
+        if let Some(active) = self.session.active() {
+            match self.ui.crop_aspect_picked_last.clone() {
+                Some(picked) => self.ui.crop_aspect_picked.insert(active, picked),
+                None => self.ui.crop_aspect_picked.remove(&active),
+            };
+        }
+    }
+
+    /// The saved or built-in ratio picked in the menu on the active photo, or none (Custom or a ratio chosen outside the
+    /// menu): it names that photo's crop and goes with the remembered ratio.
+    pub(crate) fn set_picked_aspect(&mut self, picked: Option<crate::state::PickedAspect>) {
+        if let Some(active) = self.session.active() {
+            match &picked {
+                Some(picked) => self.ui.crop_aspect_picked.insert(active, picked.clone()),
+                None => self.ui.crop_aspect_picked.remove(&active),
+            };
+        }
+        self.ui.crop_aspect_picked_last = picked;
     }
 
     /// Called only after a crop gesture begins, inside its undo transaction.
@@ -491,13 +710,17 @@ impl LightcraftApp {
         if self.session.interaction.is_some()
             && self.session.active().and_then(|id| self.session.develop_of(id)).is_some_and(|d| d.crop == lightcraft_develop::Crop::default())
             && aspect != serde_json::json!("free")
-            // the remembered ratio, turned like the new photo's crop (as a named ratio is)
-            && let Err(e) = self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"}))
         {
-            // A remembered value the command refuses (a hand-edited settings file) would refuse
-            // every crop drag on an untouched photo: forget it and let this drag go ahead.
-            self.ui.crop_default_aspect = None;
-            self.ui.status = e.to_string();
+            // the remembered ratio, turned like the new photo's crop (as a named ratio is)
+            match self.session.execute("crop.aspect", &serde_json::json!({"aspect": aspect, "orientation": "crop"})) {
+                Ok(_) => self.picked_aspect_follows_to_active(),
+                Err(e) => {
+                    // A remembered value the command refuses (a hand-edited settings file) would refuse
+                    // every crop drag on an untouched photo: forget it and let this drag go ahead.
+                    self.ui.crop_default_aspect = None;
+                    self.ui.status = e.to_string();
+                }
+            }
         }
         Ok(())
     }
@@ -610,6 +833,44 @@ impl LightcraftApp {
         self.toast_for(ctx, text, TOAST_SECONDS);
     }
 
+    /// Says once per session when a mask selection fell back to legacy detection.
+    fn legacy_mask_notice(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        if !matches!(id, "mask.add" | "mask.addComponent") {
+            return;
+        }
+        let legacy = |key: &str| r.as_ref().is_ok_and(|v| v.get(key) == Some(&Value::Bool(true)));
+        if legacy("legacySky") {
+            self.legacy_sky_notice();
+        }
+        if legacy("legacySubject") {
+            self.legacy_subject_notice();
+        }
+    }
+
+    /// Say once per session that Sky ran without SAM 3: nothing else tells a legacy selection from
+    /// a SAM one. Not in a build that can't use the model, or while it is already downloading.
+    fn legacy_sky_notice(&mut self) {
+        use lightcraft_engine::segment::Segmenter;
+        if self.ui.legacy_sky_noticed || !Segmenter::AVAILABLE || self.session.segmenter.download_status().running {
+            return;
+        }
+        self.ui.legacy_sky_noticed = true;
+        // long enough to read: a sentence with something to do, unlike a one-word confirmation
+        let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
+        self.ui.toast = Some((i18n::tr("Sky used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
+    }
+
+    /// As [`Self::legacy_sky_notice`], for Subject and Background (once per session).
+    fn legacy_subject_notice(&mut self) {
+        use lightcraft_engine::segment::Segmenter;
+        if self.ui.legacy_subject_noticed || !Segmenter::AVAILABLE || self.session.segmenter.download_status().running {
+            return;
+        }
+        self.ui.legacy_subject_noticed = true;
+        let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
+        self.ui.toast = Some((i18n::tr("Subject used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
+    }
+
     /// Auto straighten (the crop panel's Auto, a double-click with the Straighten tool), saying so
     /// when it finds nothing to level by instead of leaving the photo as it is without a word.
     pub fn auto_straighten(&mut self, ctx: &egui::Context) {
@@ -624,8 +885,8 @@ impl LightcraftApp {
 
     /// A toast that stays `secs` seconds (messages that say where to look or what to do next).
     pub fn toast_for(&mut self, _ctx: &egui::Context, text: impl Into<String>, secs: f64) {
-        let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + secs, None));
+        let until = self.tick_now() + secs;
+        self.ui.toast = Some((text.into(), until, None));
     }
 
     /// Reverse geocoding: say how a place-names download ended (a failure stays readable, with what to do).
@@ -640,6 +901,15 @@ impl LightcraftApp {
         }
     }
 
+    /// As the app quits, before the app settings are written: a change the session made to the app-wide settings it keeps
+    /// (the crop tool's aspect list, background preparation) since the last logic pass is copied to them, or the last
+    /// change would be lost. Before the first pass the session hasn't taken the settings yet, and nothing is copied.
+    pub fn sync_settings_at_exit(&mut self) {
+        if self.prep_synced {
+            self.sync_prep_settings();
+        }
+    }
+
     /// The app-wide background preparation settings live with the app settings (`ui.json`): taken
     /// into the session once, then a change made through `prefs.setBackgroundPrep` is saved with
     /// them. Run at the start of every logic pass, before any command of that pass (also before
@@ -647,10 +917,24 @@ impl LightcraftApp {
     fn sync_prep_settings(&mut self) {
         if !self.prep_synced {
             self.session.prep.app = self.ui.settings.background_prep.sanitized();
+            // the crop tool's aspect list too: app-wide, the same in every library (#1854)
+            self.session.crop_aspects = self.ui.settings.crop_aspects.clone().sanitized();
             self.prep_synced = true;
-        } else if self.session.prep.app != self.ui.settings.background_prep {
-            self.ui.settings.background_prep = self.session.prep.app;
+        } else {
+            if self.session.prep.app != self.ui.settings.background_prep {
+                self.ui.settings.background_prep = self.session.prep.app;
+            }
+            if self.session.crop_aspects != self.ui.settings.crop_aspects {
+                self.ui.settings.crop_aspects.clone_from(&self.session.crop_aspects);
+            }
         }
+    }
+
+    /// Keep preparing at the light pace when the user works in another app too. The logic pass
+    /// catches hidden windows and the return to idle, the UI pass catches fresh input.
+    fn pace_previews(&self, ctx: &egui::Context) {
+        let focused = ctx.input(|i| i.raw.focused && i.viewport().focused != Some(false));
+        self.session.prep.set_light(!focused || panels::faces::background_pace(self, ctx, self.tick_now()) != "normal");
     }
 
     /// Preparing photos in the background ([`lightcraft_engine::prep`]): the whole view's previews
@@ -665,9 +949,14 @@ impl LightcraftApp {
         let loupe = self.ui.fullscreen || self.ui.view == state::ViewMode::Detail;
         let at = if loupe { self.session.active() } else { None };
         let backward = self.look_ahead.backward();
+        self.pace_previews(ctx);
         self.session.prep_tick(mode, at, backward);
         if self.session.preview_build.as_ref().is_some_and(|b| b.running()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        }
+        // the build's photos are planned a slice a frame: the next frame goes on with them
+        if self.session.prep_planning() {
+            ctx.request_repaint();
         }
         // a build that couldn't start tries again at its time, also when nothing else draws a frame
         if let Some(wait) = self.session.prep_retry_in() {
@@ -753,10 +1042,15 @@ impl LightcraftApp {
         }
     }
 
-    /// A toast for an error the user has to read and act on (stays 6 s).
+    /// A toast for an error the user has to read and act on (stays [`ERROR_TOAST_SECONDS`]).
     pub fn toast_error(&mut self, _ctx: &egui::Context, text: impl Into<String>) {
-        let t = self.tick_now();
-        self.ui.toast = Some((text.into(), t + 6.0, None));
+        self.toast_error_now(text);
+    }
+
+    /// [`Self::toast_error`] for a caller without an egui context (a native menu command).
+    pub fn toast_error_now(&mut self, text: impl Into<String>) {
+        let until = self.tick_now() + ERROR_TOAST_SECONDS;
+        self.ui.toast = Some((text.into(), until, None));
     }
 
     /// The process is about to end (settings and library are saved by then): make sure nothing is
@@ -800,6 +1094,7 @@ impl LightcraftApp {
             self.accesskit_language = Some(language.to_owned());
         }
         let t0 = monotonic_ms();
+        crate::library_open::run_pending(self, ctx);
         self.note_max_texture_side(ctx);
         self.note_shot_geometry(ctx);
         self.ensure_fonts(ctx);
@@ -808,7 +1103,11 @@ impl LightcraftApp {
         // then draws with the new visuals. `ui` keeps its own call for a settings change made by
         // a command during the same pass; it is a no-op when the theme already matches.
         self.sync_theme(ctx);
+        // (also here, for a view changed without a command)
+        self.forget_person_from_outside_loupe();
         self.logic_background(ctx);
+        // A Local browse visit can change even while the Library panel is hidden.
+        crate::panels::left::observe_browse(self, ctx);
         self.perf.logic_ms = monotonic_ms() - t0;
     }
 
@@ -828,9 +1127,45 @@ impl LightcraftApp {
                 }
             }
         });
+        self.open_requested_links(ctx);
         self.perf.frame_ms = monotonic_ms() - t0;
         self.perf.update_ms = self.perf.logic_ms + self.perf.frame_ms;
         self.perf.max_update_ms = self.perf.max_update_ms.max(self.perf.update_ms);
+    }
+
+    /// Links opened this pass go to the host's `open_url`, as LightCraft's own links do: those asked of
+    /// the framework (its `Link`s, such as the update prompt's What's New), which waits for the app to
+    /// open them, and those asked of egui (`Context::open_url`, such as the prompt's Download): the
+    /// desktop build leaves out egui's own link opener (eframe without default features), so egui
+    /// drops them (issue #3689). A host without `open_url` keeps them for its own integration.
+    fn open_requested_links(&mut self, ctx: &egui::Context) {
+        use craft::ui::runtime::{frame, open};
+
+        if self.services.open_url.is_none() {
+            return;
+        }
+        let mut urls = Vec::new();
+        for request in frame::take_output(ctx).opened {
+            if let open::OpenRequest::Url { url, .. } = request {
+                urls.push(url);
+            } else if let Err(e) = open::run(ctx, &request) {
+                self.toast_error(ctx, e);
+            }
+        }
+        ctx.output_mut(|o| {
+            o.commands.retain(|c| match c {
+                egui::OutputCommand::OpenUrl(open) => {
+                    urls.push(open.url.clone());
+                    false
+                }
+                _ => true,
+            });
+        });
+        for url in urls {
+            if let Err(e) = crate::links::open(self, &url) {
+                self.toast_error(ctx, crate::i18n::tr_format!("Couldn't open {url}: {e}", url = url, e = e));
+            }
+        }
     }
 
     /// Ends drags that must not go on, before any panel or dialog sees the frame: Esc gives up a
@@ -878,6 +1213,8 @@ impl LightcraftApp {
         self.ui_pass(&ctx);
         self.draw_window(ui);
         crate::shortcuts::finish_deferred(self, &ctx);
+        // Capture for the next input pass using the sidebar visibility and focus just drawn.
+        crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
         self.capture_ui_completion(&ctx);
     }
 }
@@ -902,6 +1239,27 @@ impl Drop for LightcraftApp {
 #[cfg(not(target_arch = "wasm32"))]
 const WARM_UP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// The photos a command's result says kept their own profile (`keptOwnProfile`, at its top or in its `report`, as a
+/// catalog import gives it): 0 when none did.
+pub(crate) fn kept_own_profile_count(v: &Value) -> usize {
+    let n = v.get("keptOwnProfile").or_else(|| v.get("report")?.get("keptOwnProfile")).and_then(Value::as_u64).unwrap_or(0);
+    usize::try_from(n).unwrap_or(usize::MAX)
+}
+
+/// The photos that kept their own profile, as every result the app shows says it (`None` when none did): what they
+/// were given names a profile made for another camera, so they didn't take all of it. The one wording for command
+/// toasts, the file import's summary and the catalog import's result.
+pub(crate) fn kept_own_profile_text(n: usize) -> Option<String> {
+    (n > 0).then(|| {
+        i18n::tr_format!(
+            "{n} photo{} kept {} own profile: the profile is made for another camera",
+            i18n::plural_s(n),
+            if n == 1 { "its" } else { "their" },
+            n = n
+        )
+    })
+}
+
 /// "Found 3 faces in 2 photos" for a `faces.detect` result.
 pub(crate) fn detect_summary(v: &Value) -> String {
     let photos = v["photos"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -914,6 +1272,17 @@ pub(crate) fn detect_summary(v: &Value) -> String {
         (f, 1) => format!("Found {}", plural(f, "face")),
         (f, _) => format!("Found {} in {}", plural(f, "face"), plural(with, "photo")),
     }
+}
+
+/// The error toast of a Read Metadata from File whose result names photos it couldn't read (`None` when it read them
+/// all): how many it couldn't read, and the first one's reason. It shows on its own line
+/// ([`crate::state::UiState::metadata_failed_toast`]), so a mixed result keeps the profile notice
+/// [`LightcraftApp::toast_kept_notices`] gave for the same read beside it.
+pub(crate) fn metadata_read_failures(v: &Value) -> Option<String> {
+    let failed = v["failed"].as_array()?;
+    let reason = failed.first()?["error"].as_str().unwrap_or_default();
+    let n = failed.len();
+    Some(i18n::tr_format!("Couldn't read metadata for {n} photo{}: {reason}", i18n::plural_s(n), n = n, reason = reason))
 }
 
 /// What to say when a SAM 3 download ended while its dialog was closed: the text, and whether it is
