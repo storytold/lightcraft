@@ -98,11 +98,12 @@
   In Recently Deleted you can choose **Move All Files in Recently Deleted to Trash…**.
   Both options skip photos you only browsed in Local.
 - Stop the operation from the activity stack. Photos it hasn’t reached stay in the library.
-  Undo restores files still in the Trash when their original paths are free.
+  Undo restores files from the Trash when it can do so without replacing another file. If the disk
+  can’t guarantee that, the files stay in the Trash for you to restore manually.
 - If a disk has no Trash, the app asks separately before erasing files. Cancel to keep those photos and files.
   Undo can restore the library entries for erased files, but the files themselves are gone.
 - Scripts can use `photo.trashFiles` or `library.emptyRecentlyDeleted {files: "trash"}`.
-  MCP clients need the server startup option `--allow-trash-files` to use these commands.
+  MCP clients need the server startup option `--allow-trash-files` to use these commands or redo a Trash move.
   Files on disks without a Trash stay in place unless you pass `noTrash: "delete"`.
   Ordinary Delete, Delete Permanently and Empty Recently Deleted still leave files on disk.
 
