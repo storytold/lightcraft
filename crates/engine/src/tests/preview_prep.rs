@@ -1187,6 +1187,61 @@ fn hiding_an_active_build_stops_it_and_honors_cancellation_while_it_drains() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn explicit_takeover_preserves_grid_resume_and_earlier_user_stops_when_hidden() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for (hide_first, user_cancel) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut s, root, ids) = library("prep-hidden-takeover", 4);
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1), "an admitted photo keeps the worker running through takeover");
+
+        let scan = if hide_first {
+            s.defer_prep(mode);
+            assert!(build.deferred_for_visibility() && !build.cancel.load(Ordering::Relaxed));
+            None
+        } else {
+            let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+            s.prep_tick(mode, None, false);
+            assert!(build.scan_hold_requested());
+            Some(scan)
+        };
+        if user_cancel {
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+            assert!(build.cancel.load(Ordering::Relaxed));
+        }
+        s.execute("library.buildPreviews", &json!({"ids": [ids[0].0], "edge": 256})).unwrap();
+        let explicit = s.preview_build.clone().expect("the requested build started");
+        assert!(!same_build(&s, &build) && !explicit.background);
+        assert!(build.cancel.load(Ordering::Relaxed), "takeover interrupts admitted renders");
+        if !hide_first {
+            s.defer_prep(mode);
+            assert!(!build.deferred_for_visibility(), "hiding leaves a displaced build's stop in place");
+        }
+
+        drop(scan);
+        drop(gate);
+        assert!(wait_finished(&build) && wait_finished(&explicit));
+        assert_eq!(build.done.load(Ordering::Relaxed), 0, "the displaced worker left its admitted photos unfinished");
+        s.defer_prep(mode);
+        s.prep_tick(mode, None, false);
+        if user_cancel {
+            step_through(&mut s, &ids, mode);
+            assert!(same_build(&s, &explicit), "a user stop before takeover still declines the view");
+        } else {
+            let resumed = s.preview_build.clone().filter(|b| b.background).expect("the grid resumes interrupted preparation");
+            assert!(wait_finished(&resumed) && all_built(&mut s, &ids));
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn an_explicit_background_build_keeps_running_while_hidden() {
     use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
 

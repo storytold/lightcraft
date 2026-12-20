@@ -655,7 +655,7 @@ impl Session {
             if !b.finished.load(Ordering::Acquire) {
                 if hidden {
                     // Already admitted photos can finish. The task's row wakes the app when it goes away.
-                    if !b.deferred_for_visibility.swap(true, Ordering::Relaxed) && wanted && !b.cancel.load(Ordering::Relaxed) {
+                    if !b.cancel.load(Ordering::Relaxed) && !b.deferred_for_visibility.swap(true, Ordering::Relaxed) && wanted {
                         self.prep.deferred = self.prep.started_for.zip(self.prep.started_view).map(|((sig, _), view)| Deferred { sig, view });
                     }
                 } else if !b.deferred_for_visibility() {
@@ -831,17 +831,11 @@ impl Session {
             }
         }
         if b.cancel.load(Ordering::Relaxed) {
-            if deferred {
+            // Prep clears `started_for` when it wins cancellation. An earlier user stop stays with its view.
+            if wanted && let Some((sig, _)) = self.prep.started_for {
                 self.prep.deferred = None;
-            }
-            if wanted && (mine || deferred) {
-                // An internal cancellation for another view or size clears `started_for`.
-                // Keep any earlier user cancellation in that case.
-                if let Some((sig, _)) = self.prep.started_for {
-                    self.prep.declined_for = Some(sig);
-                }
+                self.prep.declined_for = Some(sig);
             } else {
-                // replaced by a build that was asked for, or switched off: may start again later
                 self.prep.started_for = None;
             }
         } else if mine
@@ -863,7 +857,9 @@ impl Session {
 
     fn update_prep_build(&mut self, build: &Arc<PreviewBuild>, wanted: bool, scope: Scope, at: Option<PhotoId>, backward: bool) {
         if !wanted {
-            build.cancel.store(true, Ordering::Relaxed);
+            if !build.cancel.swap(true, Ordering::Relaxed) {
+                self.prep.started_for = None;
+            }
             return;
         }
         // Hold before checking the view, and only release a worker whose jobs are still current.
@@ -878,7 +874,6 @@ impl Session {
             sig != self.view_signature(scope).0 || (!covers(edge, self.prep.edge) && !build.cancel.load(Ordering::Relaxed))
         }) {
             self.yield_preview_build(build);
-            self.prep.started_for = None;
             return;
         }
         if let Some(id) = at {
@@ -1001,15 +996,15 @@ impl Session {
         self.drop_plan();
     }
 
-    /// Stop a build displaced by a new view or a successful explicit request. An automatic build with a scan hold
-    /// requested keeps its chance to finish the view from the grid, even if the scan ends before the next tick.
+    /// Stop a build displaced by a new view or a successful explicit request. A scan hold or visibility deferral
+    /// keeps the interrupted view eligible to finish from the grid.
     pub(crate) fn yield_preview_build(&mut self, build: &Arc<PreviewBuild>) {
-        if build.deferred_for_visibility() {
-            return;
-        }
         let hold_requested = build.running() && build.scan_hold_requested();
-        if !build.cancel.swap(true, Ordering::Relaxed) && hold_requested && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(b, build)) {
-            self.prep.deferred = self.prep.started_for.zip(self.prep.started_view).map(|((sig, _), view)| Deferred { sig, view });
+        if !build.cancel.swap(true, Ordering::Relaxed) && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(b, build)) {
+            let started_for = self.prep.started_for.take();
+            if hold_requested && !build.deferred_for_visibility() {
+                self.prep.deferred = started_for.zip(self.prep.started_view).map(|((sig, _), view)| Deferred { sig, view });
+            }
         }
     }
 

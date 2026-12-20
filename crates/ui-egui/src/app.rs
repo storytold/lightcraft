@@ -766,38 +766,49 @@ impl LightcraftApp {
         self.preview_build_status(ctx);
     }
 
-    /// Announce the end of a Build Previews run, and of those a build waiting in line replaced before it was announced
-    /// (in one toast, oldest first). A build is announced once: its `reported` flag says so, not where it lives.
+    /// Refresh thumbnails and report the results of newly finished preview builds, oldest first.
     fn preview_build_status(&mut self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering;
         let mut ended = self.session.take_unreported_builds();
-        match self.session.preview_build.clone() {
-            Some(b) if b.finished.load(Ordering::Relaxed) => ended.push(b),
-            Some(b) if !b.deferred_for_visibility() => {
-                // The activity stack shows the run while it works; poll for the end.
+        if let Some(b) = &self.session.preview_build {
+            if b.finished.load(Ordering::Acquire) {
+                if !b.reported.load(Ordering::Relaxed) {
+                    ended.push(b.clone());
+                }
+            } else if !b.deferred_for_visibility() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
-            _ => {}
         }
-        let msgs: Vec<String> = ended
-            .iter()
-            .filter(|b| !b.reported.swap(true, Ordering::Relaxed) && (!b.deferred_for_visibility() || b.error().is_some()))
-            .map(|b| Self::build_message(b))
-            .collect();
+        ended.retain(|b| !b.reported.swap(true, Ordering::Relaxed));
+        if ended.is_empty() {
+            return;
+        }
+        // A thumbnail saved before the build stopped can replace a cell's cloud icon.
+        self.renderer.retry_online_only(None);
+        let msgs: Vec<_> = ended.iter().filter_map(|b| Self::build_message(b)).collect();
         if !msgs.is_empty() {
-            // (what the build kept may be the thumbnail of a cell that showed the cloud)
-            self.renderer.retry_online_only(None);
             self.toast(ctx, msgs.join("; "));
         }
     }
 
-    /// How a finished Build Previews run ended, as the toast words it.
-    fn build_message(b: &lightcraft_engine::cmd::previews::PreviewBuild) -> String {
+    /// A visibility-deferred build only reports failures.
+    fn build_message(b: &lightcraft_engine::cmd::previews::PreviewBuild) -> Option<String> {
         use std::sync::atomic::Ordering;
-        let (done, failed) = (b.done.load(Ordering::Relaxed), b.failed.load(Ordering::Relaxed));
-        let plural = if done == 1 { "" } else { "s" };
-        let mut msg = match (b.error(), b.what) {
-            (Some(e), what) => format!("{}: {e}", if what.is_empty() { "previews" } else { what }),
+        let failed = b.failed.load(Ordering::Relaxed);
+        let error = b.error();
+        if b.deferred_for_visibility() && error.is_none() {
+            return (failed > 0).then(|| {
+                let plural = crate::i18n::plural_s(failed);
+                crate::i18n::tr_format!("Couldn't render previews for {failed} photo{plural}", failed = failed, plural = plural)
+            });
+        }
+        let done = b.done.load(Ordering::Relaxed);
+        let plural = crate::i18n::plural_s(done);
+        let mut msg = match (error, b.what) {
+            (Some(e), what) => {
+                let what = crate::i18n::tr(if what.is_empty() { "previews" } else { what });
+                crate::i18n::tr_format!("{what}: {e}", what = what, e = e)
+            }
             (None, "") => crate::i18n::tr_format!("Previews ready for {done} photo{plural}", done = done, plural = plural),
             (None, what) => {
                 crate::i18n::tr_format!("Done ({what}): {done} photo{plural}", done = done, plural = plural, what = crate::i18n::tr(what))
@@ -806,7 +817,7 @@ impl LightcraftApp {
         if failed > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
         }
-        msg
+        Some(msg)
     }
 
     /// Announce when saving the library starts failing (changes then live only in memory and are
