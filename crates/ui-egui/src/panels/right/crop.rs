@@ -890,7 +890,7 @@ fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_dev
         ui.add_space(8.0);
         let mut c = d.geometry.constrain_crop;
         if crop_checkbox(ui, "check:crop.constrain", "Constrain Crop", &mut c) {
-            let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
+            let _ = app.run("geometry.constrainCrop", json!({"enabled": c}));
         }
     });
 }
