@@ -223,7 +223,7 @@ impl LutProfile {
     ///
     /// A profile saved before profiles kept their file's digest ([`LutProfile::digest`]), or whose saved digest
     /// isn't one, gets it from the copy here, so its copy is read even without a table (once: the list keeps it from
-    /// its next save). Only a file in the library's profiles folder (`in_library`) is read for it.
+    /// its next save). Only a regular file in the library's profiles folder (`in_library`), not a link, is read for it.
     fn reload_table(&mut self, in_library: bool) -> Option<lightcraft_pipeline::color_table::ColorTable> {
         let wants_table = self.look.as_ref().is_some_and(|l| l.color_table != ColorTable::None);
         let wants_digest = in_library && self.digest.is_none();
@@ -489,7 +489,9 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
     let mut catalogue = lightcraft_pipeline::imported::ImportedProfiles::default();
     let mut warnings = Vec::new();
     for p in &mut s.lut_profiles {
-        let in_library = profiles.is_some_and(|d| Path::new(&p.file).parent() == Some(d));
+        // (a link there could name a file elsewhere: only a regular file of its own is fingerprinted)
+        let in_library = profiles.is_some_and(|d| Path::new(&p.file).parent() == Some(d))
+            && std::fs::symlink_metadata(&p.file).is_ok_and(|m| m.file_type().is_file());
         if p.look.is_some() {
             // its settings are in the list; its colour table is read again from its file
             let table = p.reload_table(in_library);

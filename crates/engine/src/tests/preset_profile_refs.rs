@@ -176,14 +176,24 @@ fn a_profile_files_fingerprint_is_the_same_after_a_restart_and_in_another_librar
     assert!(std::fs::read_to_string(lib.join("prefs.json")).unwrap().contains(&hex), "saved");
     // a list saved before profiles kept their file's digest, or with one that isn't a digest: made from the library's
     // copy
-    // (and a saved path outside the library is not read for a digest)
-    for (kept, file, expected) in [(None, None, imported), (Some(json!("not a digest")), None, imported), (None, Some(&f), None)] {
+    // (and a saved path outside the library, or a link in its profiles folder to a file elsewhere, is not read for a
+    // digest)
+    #[cfg(unix)]
+    let linked = {
+        let link = lib.join("Profiles").join("linked.xmp");
+        std::os::unix::fs::symlink(&f, &link).unwrap();
+        Some((None, Some(link.to_string_lossy().to_string()), None))
+    };
+    #[cfg(not(unix))]
+    let linked = None;
+    let cases = [(None, None, imported), (Some(json!("not a digest")), None, imported), (None, Some(f.clone()), None)];
+    for (kept, file, expected) in cases.into_iter().chain(linked) {
         s.close_library().unwrap();
         drop(s);
         let prefs = lib.join("prefs.json");
         let mut saved: Value = serde_json::from_str(&std::fs::read_to_string(&prefs).unwrap()).unwrap();
         set_digest(&mut saved, &id, kept.clone());
-        if let Some(file) = file {
+        if let Some(file) = &file {
             let list = saved["lutProfiles"].as_array_mut().unwrap();
             list.iter_mut().find(|p| p["id"] == id.as_str()).unwrap()["file"] = json!(file);
         }
