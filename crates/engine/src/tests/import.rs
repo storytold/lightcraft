@@ -2739,6 +2739,58 @@ fn cube_of_another_pack_with_the_same_table_is_its_own_profile() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Two LUTs of one pack with the same table, one renamed since: importing the pack again finds each its own profile
+/// (the one a file matches exactly is never taken by the other's fallback), whichever of them was renamed.
+#[test]
+fn renamed_twin_of_a_pack_imported_again_keeps_both_profiles() {
+    let src = temp_dir("cubetwins");
+    let table = "LUT_3D_SIZE 2\n0 0 0\n0.8 0 0\n0 1 0\n0.8 1 0\n0 0 1\n0.8 0 1\n0 1 1\n0.8 1 1\n";
+    for title in ["A", "B"] {
+        std::fs::write(src.join(format!("{title}.cube")), format!("TITLE \"{title}\"\n{table}")).unwrap();
+    }
+    for renamed in [0, 1] {
+        let mut s = Session::new();
+        let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+        let first = import(&mut s);
+        let ids: Vec<String> = first["imported"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ids.len(), 2, "{first}");
+        s.execute("profile.renameImported", &json!({"id": ids[renamed], "name": "C"})).unwrap();
+        let again = import(&mut s);
+        let found: std::collections::BTreeSet<&str> = again["imported"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(found, ids.iter().map(String::as_str).collect(), "renamed {renamed}: {again}");
+        assert_eq!(s.lut_profiles.len(), 2, "{:?}", s.lut_profiles);
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A renamed LUT whose copy was missing when the library opened (nothing registered for it), restored since:
+/// importing it again is the profile there is, not a second one.
+#[test]
+fn renamed_cube_missing_at_open_and_restored_imported_again_is_the_profile_there_is() {
+    let dir = temp_dir("cuberestored");
+    let (lib, file) = (dir.join("lib"), dir.join("Warm.cube"));
+    std::fs::write(&file, "TITLE \"Warm\"\nLUT_3D_SIZE 2\n0 0 0\n0.8 0 0\n0 1 0\n0.8 1 0\n0 0 1\n0.8 0 1\n0 1 1\n0.8 1 1\n").unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = import(&mut s)["imported"][0]["id"].as_str().unwrap().to_string();
+    s.execute("profile.renameImported", &json!({"id": id, "name": "Mine"})).unwrap();
+    let copy = std::path::PathBuf::from(&s.lut_profiles[0].file);
+    s.close_library().unwrap();
+    drop(s);
+    let aside = dir.join("aside.cube");
+    std::fs::rename(&copy, &aside).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.media.imported_profiles.lut(&id).is_none(), "missing at open: nothing registered");
+    std::fs::rename(&aside, &copy).unwrap();
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(s.lut_profiles.len(), 1, "{:?}", s.lut_profiles);
+    assert!(s.media.imported_profiles.lut(&id).is_some(), "renders again without reopening the library");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Folder rename / move on disk: files and sidecars go along, the photos are relinked and
 /// still render; clashes and moving into itself are refused.
 #[test]

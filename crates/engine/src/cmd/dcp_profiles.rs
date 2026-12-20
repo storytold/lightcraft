@@ -126,13 +126,17 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         let name = if profile.name.trim().is_empty() { stem.clone() } else { profile.name.trim().to_string() };
         // the same profile imported again: keep the one there is, also when it was renamed since (the camera and
         // the file's bytes tell, not the name the user can change; the loaded fingerprint rules out the others before
-        // a copy is read)
-        let loaded_same = |p: &DcpEntry| s.media.camera_profiles.get(&p.id).is_some_and(|c| c.fingerprint == loaded.fingerprint);
+        // a copy is read; one not loaded, its file missing when the library opened and restored since, is compared by
+        // its bytes alone)
+        let loaded_same = |p: &DcpEntry| s.media.camera_profiles.get(&p.id).is_none_or(|c| c.fingerprint == loaded.fingerprint);
         let same = s.dcp_profiles.iter().find(|p| {
             p.camera_model == profile.camera_model && loaded_same(p) && lightcraft_raw::dcp::read_dcp(Path::new(&p.file)).is_ok_and(|b| b == bytes)
         });
         if let Some(p) = same {
             imported.push(json!({"id": p.id, "name": p.name, "cameraModel": p.camera_model, "existing": true}));
+            // one not loaded (its file restored since the library opened) can be used from now on
+            let id = p.id.clone();
+            s.media.camera_profiles.entry(id).or_insert(loaded);
             continue;
         }
         // (the file name keeps profiles with the same ProfileName apart, e.g. per-body copies)

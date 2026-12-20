@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use lightcraft_pipeline::lut::Lut3d;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
@@ -546,6 +547,23 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
     (out, failed, failed_zips)
 }
 
+/// Whether imported profile `p` holds the table `lut`: with a library on disk (`on_disk`) its copy in Profiles/ (a
+/// deleted copy is no match, so the file is imported again), else the session's catalogue.
+fn same_copy(s: &Session, on_disk: bool, p: &LutProfile, lut: &Lut3d) -> bool {
+    let same_table = |l: &Lut3d| l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max;
+    if on_disk {
+        read_cube(Path::new(&p.file)).ok().and_then(|t| Lut3d::parse_cube(&t).ok()).is_some_and(|l| same_table(&l))
+    } else {
+        s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l))
+    }
+}
+
+/// The same LUT imported again (name, group and table): the name already stands for the title, so a file without a
+/// TITLE line, named like it, is the same LUT.
+fn is_exact(s: &Session, on_disk: bool, p: &LutProfile, display: &str, group: &str, lut: &Lut3d) -> bool {
+    p.look.is_none() && p.name == display && p.group == group && same_copy(s, on_disk, p, lut)
+}
+
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profile.import";
     let paths: Vec<String> =
@@ -564,49 +582,56 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut next_suffix: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     // the profiles there were before this batch: one of them renamed or moved since is still found by its table
     let before = s.lut_profiles.len();
+    let on_disk = dir.is_some();
+    let mut parsed = Vec::with_capacity(files.len());
     for (name, text, group) in files {
-        let lut = match lightcraft_pipeline::lut::Lut3d::parse_cube(&text) {
-            Ok(l) => l,
-            Err(e) => {
-                failed.push(json!([name, e]));
-                continue;
+        match Lut3d::parse_cube(&text) {
+            Ok(lut) => {
+                let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
+                let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
+                // the library's profile this file is exactly, found before any file's fallback runs
+                let exact = s.lut_profiles.iter().find(|p| is_exact(s, on_disk, p, &display, &group, &lut)).map(|p| p.id.clone());
+                parsed.push((name, text, display, group, lut, exact));
             }
-        };
-        let display = lut.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| name.clone());
-        let group = super::super::preset_import::group_from_dir(&group.unwrap_or_default()).unwrap_or_else(|| "Imported".into());
-        // the same LUT imported again (name, group and table): keep the one there is. The name already
-        // stands for the title, so a file without a TITLE line, named like it, is the same LUT. With a
-        // library on disk the copy in Profiles/ counts (a deleted one is imported again), else the catalogue
-        let same_table = |l: &lightcraft_pipeline::lut::Lut3d| {
-            l.size == lut.size && l.data == lut.data && l.domain_min == lut.domain_min && l.domain_max == lut.domain_max
-        };
-        let same_copy = |p: &LutProfile| {
-            if dir.is_some() {
-                std::fs::read_to_string(&p.file)
-                    .ok()
-                    .and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok())
-                    .is_some_and(|l| same_table(&l))
-            } else {
-                s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l))
-            }
-        };
-        let same = s.lut_profiles.iter().find(|p| p.look.is_none() && p.name == display && p.group == group && same_copy(p)).or_else(|| {
+            Err(e) => failed.push(json!([name, e])),
+        }
+    }
+    // which file of the batch each profile is kept for (by name and group): one a file matches exactly is reserved
+    // for it, and a fallback takes no profile another file already has
+    let mut kept_for: std::collections::HashMap<String, (String, String)> =
+        parsed.iter().filter_map(|(_, _, display, group, _, exact)| Some((exact.clone()?, (display.clone(), group.clone())))).collect();
+    for (name, text, display, group, lut, exact) in parsed {
+        let key = (display.clone(), group.clone());
+        // exactly one of the library's, or of the profiles this batch added (a folder and its zip)
+        let same = match exact {
+            Some(id) => s.lut_profiles.iter().find(|p| p.id == id),
+            None => s.lut_profiles[before..].iter().find(|p| is_exact(s, on_disk, p, &display, &group, &lut)),
+        }
+        .or_else(|| {
             // else one of the library's renamed (same group) or moved since or its group renamed (same name); a LUT of
             // another pack that only shares the table is its own profile, as its presets name it. The registered
-            // fingerprint rules out the others before a copy is read
+            // fingerprint rules out the others before a copy is read; one with nothing registered (its copy missing
+            // when the library opened, restored since) is compared by its copy alone
             let reg = lightcraft_pipeline::imported::Registration { lut: Some(lut.clone()), look: None, table: None, camera: None, sdr_only: false };
             let fingerprint = reg.fingerprint();
             s.lut_profiles[..before].iter().find(|p| {
                 p.look.is_none()
                     && (p.name == display || p.group == group)
-                    && s.media.imported_profiles.fingerprint(&p.id) == fingerprint
-                    && same_copy(p)
+                    && kept_for.get(&p.id).is_none_or(|k| *k == key)
+                    && [0, fingerprint].contains(&s.media.imported_profiles.fingerprint(&p.id))
+                    && same_copy(s, on_disk, p, &lut)
             })
         });
         if let Some(p) = same {
+            kept_for.insert(p.id.clone(), key);
             // twice in one batch (a folder and its zip): one entry
             if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
                 imported.push(json!({"id": p.id, "name": p.name, "group": p.group, "existing": true}));
+            }
+            // one with nothing registered (its copy restored since the library opened) renders from now on
+            if s.media.imported_profiles.fingerprint(&p.id) == 0 {
+                let p = p.clone();
+                p.publish(&mut s.media.imported_profiles, Some(lut), None);
             }
             continue;
         }
