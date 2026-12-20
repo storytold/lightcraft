@@ -2,6 +2,8 @@
 //! on the CPU otherwise (per-stage hybrid). Stage results stay on the device and are cached per
 //! view exactly like [`lightcraft_pipeline::StageCache`] (same keys, see [`lightcraft_pipeline::Plan`]).
 
+mod lens_blur;
+
 use std::sync::{Arc, Mutex, Weak};
 
 use lightcraft_develop::DevelopSettings;
@@ -1220,8 +1222,26 @@ fn linear(
     if !lightcraft_pipeline::lens_blur::renders(s, lightcraft_pipeline::masks::max_masks(&plan.frame, w, h)) {
         return img;
     }
-    // Lens Blur (global or a mask's): on the CPU, like the CPU renderer's (`lens_blur::apply`)
-    let mut host_img = cx.read_rgb(&img, w, h);
+    // Keep the original until every mask succeeds. A later image-dependent mask
+    // must see the earlier passes exactly once when we replay the stack on the CPU.
+    device_lens_blur(cx, img, plan).unwrap_or_else(|original| host_lens_blur(cx, &original, plan))
+}
+
+/// A supported stack can still be a no-op at preview scale (all radii below half a pixel).
+fn device_lens_blur(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Result<Buf, Buf> {
+    let (w, h) = (plan.w, plan.h);
+    let mut result = None;
+    let supported = lightcraft_pipeline::lens_blur::for_each_blur(plan, |coc, radius, boost, origin| {
+        result = lens_blur::blur(cx, result.as_ref().unwrap_or(&img), (w, h), coc, radius, boost, origin);
+        result.is_some()
+    });
+    if supported { Ok(result.unwrap_or(img)) } else { Err(img) }
+}
+
+fn host_lens_blur(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> Buf {
+    let (w, h) = (plan.w, plan.h);
+    let s = &*plan.settings;
+    let mut host_img = cx.read_rgb(img, w, h);
     lightcraft_pipeline::lens_blur::apply_with(&mut host_img, s, &plan.frame, plan.px_per_long, plan.mattes.as_deref(), plan.lens_subject.as_deref());
     cx.gpu.upload(rgb_words(&host_img))
 }
@@ -1915,6 +1935,53 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Comparing whole renders alone would also pass if every edit fell back to the CPU.
+    #[test]
+    fn lens_blur_keeps_rgb_on_device_and_replays_unsupported_masks_from_the_original() {
+        use lightcraft_develop::{FocusShape, Mask, MaskComponent, MaskOp, MaskShape};
+        let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gpu) = crate::device() else {
+            lightcraft_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
+        let _scope = crate::ctx::RenderScope::new(gpu);
+        let mut cx = Cx::new(gpu);
+        // At this width the coarsest cells need the cooperative gather kernel.
+        let (w, h) = (2061, 91);
+        let src = Rgb32f::from_fn(w, h, |x, y| if (x + y) % 2 == 0 { [0.8; 3] } else { [0.1; 3] });
+        let mut s = DevelopSettings::default();
+        s.lens_blur.enabled = true;
+        s.lens_blur.shape = FocusShape::Round;
+        s.lens_blur.amount = 100.0;
+        let run = |cx: &mut Cx<'_>, s: &DevelopSettings| {
+            let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), s, &RenderRequest::fit(w, h));
+            device_lens_blur(cx, gpu.upload(rgb_words(&src)), &plan)
+        };
+        let blurred = run(&mut cx, &s).ok().expect("fixed focus runs on the GPU");
+        let actual = cx.read_rgb(&blurred, w, h);
+        let mut expected = src.clone();
+        let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
+        lightcraft_pipeline::lens_blur::apply(&mut expected, &s, &plan.frame, plan.px_per_long, None);
+        assert_ne!(expected.data, src.data);
+        let max_error = rgb_words(&actual).iter().zip(rgb_words(&expected)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(max_error < 1e-4, "linear RGB error {max_error}");
+
+        // At a small radius RGB fits this limit, but the four-channel cell sums do not.
+        s.lens_blur.amount = 5.0;
+        {
+            let _limit = crate::ctx::LimitOverride::new((w * h * 12) as u64);
+            assert!(run(&mut cx, &s).is_err());
+            assert!(!crate::ctx::failed(), "preflight should leave the device usable");
+        }
+
+        let shape = MaskShape::LuminanceRange { lo: 0.2, hi: 0.8, lo_feather: 0.1, hi_feather: 0.1 };
+        let mut mask = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Mask::default() };
+        mask.adjust.lens_blur = 50.0;
+        s.masks.push(mask);
+        let original = run(&mut cx, &s).err().expect("the range mask needs the blurred RGB");
+        assert_eq!(cx.read_rgb(&original, w, h).data, src.data);
+    }
 
     /// Two exports side by side: each band plan leaves room for the other render, so the two together
     /// stay within the free memory they both measured.
