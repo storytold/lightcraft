@@ -10,6 +10,49 @@
   compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Naming faces no longer makes the window wait
+- In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
+  others stay where they are until the new order is ready. The comparisons with the other named people are reused.
+- While the scan is finding faces, the list is refreshed at most every ten seconds instead of at every photo.
+
+### Views that follow the library
+- The grid goes back to All Photos whenever the album or smart album it shows goes away, by whatever way:
+  deleting it did already; undoing its creation, redoing its deletion or opening a library whose last view was of an
+  album since removed left an empty grid titled "Album". A filter that names such an album lets go of it (and does not
+  take it up again if the album comes back), a saved filter naming an album since deleted applies without it, and
+  `library.filter` refuses an album that doesn't exist. Opening another library starts with no filter, no target
+  album and no "previous photo", as after a restart: they named albums and photos of the library before.
+- When an undo takes selected photos away, commands on the selection act on the photos that are left; when none is
+  left they are not available, so nothing is recorded and redo still brings the photos back. Rating the selection
+  used to fail for all of it when one photo was gone.
+- A smart album saved from the view of an album is marked ⚠ when that album is deleted, instead of being
+  quietly empty. OK in Edit Smart Album, or Update Rules from Current Filter, saves its rules without the album that
+  is gone and clears the mark.
+
+### Smart album dialogs count their photos in the background
+- With the New Smart Album, Edit Smart Album or Create Smart Album dialog open while photos are imported or synchronized,
+  the dialog no longer counts the whole library on the main thread for each change the library makes. How many photos
+  match is counted in the background: the dialog shows "Counting…" until the first count is made, keeps showing the
+  last count with an "updating…" mark under it while the library changes, and shows the new count once it is made. If
+  a count fails, the dialog says "Couldn't count the photos". This holds for the desktop app whenever it can start a
+  background thread; the web version, and a desktop app that can't start one, still count on the main thread. The
+  Edit Smart Album view of an album saved to match nothing ("Allow saved rules to match photos") also still counts on
+  the main thread.
+
+### Adding a curve point no longer bends the curve toward the pointer
+- Clicking the Tone Curve graph to add a point now puts it on the curve at the clicked spot's input value, as in
+  Lightroom Classic, so a click no longer bends the curve toward the pointer (LightCraft Classic issue #340). The point
+  used to land at the pointer's height, so a click a pixel off the line already bent the curve.
+
+### Sorting a big library by file name is faster
+- Every comparison of two file names went through the Unicode lower-casing tables, even for a plain camera name such
+  as `IMG_1234.CR3`. The start that two names share in plain ASCII characters is now skipped byte by byte, and the
+  rest is compared in ASCII lower case too; only a rest with a non-ASCII character goes through the tables. Numbers in
+  names still sort by value, and the order is the same for every name. In a library of 1.66 million photos, measured
+  before numbers sorted by value, sorting every photo by file name took about 3.8 s and then about 0.9 s (a view's sort
+  of its own photos: 3.9 s and 1.6 s); a sort by capture date, which reaches the names only for photos that tie, went
+  from 0.83 s to 0.76 s.
+
 ### Auto Fix: light and colour in one click
 - Photo ▸ Auto Fix (Alt+Shift+A, also in the grid's right-click menu) does what Auto Settings does and also removes a
   clear colour cast with the automatic white balance, in one undo step, on every selected photo it can read: a photo
@@ -72,6 +115,9 @@
 - A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
   that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
   (issue #5622). Spots already saved without a source look as they did.
+- A Heal or Remove stroke brushed along a long thin feature, such as a cable, could pick a source further along the same
+  feature and copy it back. The automatic source now keeps off the stroke's own path and is matched along the whole
+  stroke (issue #5832).
 
 ### Saturated colours keep their depth with imported camera profiles (process 23)
 - A camera profile you import (a `.dcp` file) that brings its own tone curve now applies that curve to each colour
@@ -311,6 +357,11 @@
   which library is opening until it is open (issue #2718). A large library used to open with the menu still on
   screen and no sign of what was happening, so the app looked hung. An error opening it shows as a message.
 
+### Colour labels from a Lightroom in another language
+- Import Lightroom Catalog… and XMP sidecars now keep the colour labels of a Lightroom Classic used in German, French,
+  Spanish or Italian, whose default label set names the colours in that language (`Rot`, `Jaune`, `Verde`, `Viola`…).
+  Before, those photos came in with no label (issue #4560).
+
 ## 0.23.0 (2026-12-13)
 
 ### Profile XMP files import as profiles
@@ -543,10 +594,34 @@
   three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).
   New photos (and Reset) get it; photos you already edited keep their brushes until Photo ▸ Update to Current Process.
 
+### The rating and label keys can be remapped
+- The rating keys 0–5 and the color-label keys 6–9 are now rows of Help ▸ Keyboard Shortcuts: Clear rating, Rate ★ to
+  Rate ★★★★★, and the Red, Yellow, Green and Blue labels. Each starts on its digit and can be given another key like any
+  command, and Photo ▸ Set Rating and Set Color Label show the key each row has. A rating or label moved to another key
+  answers to that key alone; a digit given to another command is taken from its rating or label, and ↺ gives it back.
+  The new key does what the digit did: it rates or labels the selected photos (the active photo in Compare and Survey)
+  and moves on with Auto Advance. Shift with a digit still rates or labels and moves on, and stays a fixed key, listed
+  under Fixed keys.
+
+### The digit row of French AZERTY keyboards
+- On a French AZERTY keyboard the 4 key types `'` (the 8 key of the macOS French layout types `!`), and pressing it
+  without Shift did nothing: the digit shortcuts only knew the digit. These keys now rate and label like the digits,
+  without Shift and without moving on. `-` (the 6 key of a French PC keyboard) stays Decrease Grid Thumbnail Size and
+  `+` (the 1 key of Czech and Slovak keyboards) stays Increase Grid Thumbnail Size; on those layouts give the label or
+  rating another key in Help ▸ Keyboard Shortcuts.
+
 ### The White Balance Selector picks the spot you click on a corrected photo
 - With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
+### Screen readers name filmstrip thumbnails like the grid's and read thumbnails as selectable items
+- A thumbnail in the filmstrip is now named as the grid's cell for the same photo is: the file name, then its rating,
+  flag and color label ("LC01207.JPG, rating 3 of 5, picked"), and it says whether it is selected. It was named with
+  the file name only, so VoiceOver told you less in Detail than in the grid.
+- A thumbnail, in the grid and in the filmstrip, is also a selectable item now, not a check box: on macOS VoiceOver
+  used to say "checked" or "unchecked" for it; it now reports the photos you have selected as selected and the
+  others as not selected.
 
 ### Rating and flagging from the right-click menu, and P / U in the Crop panel, follow the culling rules
 - In Compare and Survey, choosing Set Rating or Set Flag from a photo's right-click menu changed every selected
@@ -572,6 +647,15 @@
   doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses that fit your camera's mount, and typing
   narrows the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read
   again (issue #1049).
+
+### Truer colour for hard-to-match raws from cameras with measured colour
+- Some raws, often night shots under coloured LED or neon light, are too hard for LightCraft to match to the camera's
+  own JPEG. Until now they opened with generic colour and could look washed out and shifted in hue: on a Canon EOS
+  R50, a wall lit magenta came out blue-violet. When the camera model has measured colour matrices and no camera profile
+  (the EOS R50 and dozens of other Canon, Nikon, Sony and Fujifilm bodies), these photos can now start from that
+  measured colour, with the brightness and contrast matched to the camera's JPEG when that fit succeeds. Photos whose
+  full colour match to the camera's JPEG already worked are unchanged. Thumbnails and smart previews of affected raws
+  are redrawn.
 
 ## 2026-12-02
 
@@ -722,6 +806,12 @@
   folders like any other, and so do importing a folder and browsing it in Local. LightCraft's own folders there
   (`thumbs/`, `Originals/`, `Smart Previews/`, `Profiles/`, `Interop/`, `denoise/`) are still never read as photos,
   nor is the library reached through a link to it.
+
+### Shorter names in Open Recent Library
+- File ▸ Open Recent Library lists each library by its name instead of its whole folder path, so the menu stays
+  narrow. Two libraries with the same name show just the folders that tell them apart, written like the grid's
+  folder titles (`2025/work`, `2026/work`; `~` for your home folder). The full path is still shown in the launch
+  window's list of recent libraries (issue #4000).
 
 ### Flatpak updates
 - Help ▸ Check for Updates can now reach the release service and update standalone Flatpak bundles.

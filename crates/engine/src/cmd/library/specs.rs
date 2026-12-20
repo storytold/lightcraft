@@ -254,6 +254,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 if let Some(problems) = f.rule_set.as_ref().filter(|_| sets_rules).map(|rs| rs.check(&s.catalog)).filter(|p| !p.is_empty()) {
                     return Err(bad("library.filter", problems.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")));
                 }
+                // an album this call names is one the library has (one named before and since
+                // deleted is let go of, `Session::reconcile_view`)
+                if p.get("album").is_some_and(|a| !a.is_null()) && f.album.is_some_and(|a| s.catalog.album(a).is_none()) {
+                    return Err(bad("library.filter", "no such album"));
+                }
                 s.filter = f;
                 s.shelved_filter = None;
                 Ok(json!({"count": s.visible().len()}))
@@ -1202,9 +1207,10 @@ pub fn specs() -> Vec<CommandSpec> {
                         r.library_folder = folder;
                     }
                     // nor one for the album or folder of albums a saved view is limited to
-                    // (`album: null` drops it)
+                    // (`album: null` drops it). One that is gone is let go of: this is where
+                    // the mark on such an album sends the person
                     if replace && p.get("rules").and_then(|r| r.get("album")).is_none() {
-                        r.album = album;
+                        r.album = album.filter(|a| s.catalog.album(*a).is_some());
                     }
                     // Keep a saved missing field unless the editor explicitly
                     // removes it with `missing: null`.
@@ -1291,10 +1297,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     (1, false) => "Delete Album".to_string(),
                     (n, _) => format!("Delete {n} Albums"),
                 };
+                // a deleted album that was being shown gives way to All Photos, as after any
+                // other way it goes (`Session::reconcile_view`)
                 s.commit(&label, Op::Batch { ops })?;
-                if matches!(s.source, LibrarySource::Album(current) if removed.contains(&current)) {
-                    s.source = LibrarySource::All;
-                }
                 if several { Ok(json!({"deleted": ids.len()})) } else { ok() }
             }
         ),
@@ -1409,6 +1414,10 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Err(bad("album.addPhotos", "smart albums and folders can't hold photos"));
                     }
                     let (targets, skipped) = album_targets_or_err(s, "album.addPhotos", targets)?;
+                    // nothing left to add: the album is unchanged, so no undo step
+                    if targets.is_empty() {
+                        return Ok(json!({"added": 0, "skipped": skipped}));
+                    }
                     let mut photos = al.photos.clone();
                     let before = photos.len();
                     // looked up, not searched for: adding thousands to a big album stays linear

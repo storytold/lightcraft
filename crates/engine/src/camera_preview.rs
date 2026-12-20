@@ -40,7 +40,8 @@ pub(crate) use look_fit::fit_preview;
 #[cfg(test)]
 use look_fit::{
     FIT_PREVIEW_MAX_PIXELS, ProxyFrame, SENSOR_CLIP, at_most, camera_vignetting_amount, clips_more, correct_vignetting, fit_dng_tone, fit_look,
-    fit_look_with, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour, without_clipped,
+    fit_look_with, fit_preview_with, measured_colour, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour,
+    without_clipped,
 };
 #[cfg(test)]
 use mono::{fit_dark_tone, fit_tone_only, monochrome, monochrome_look, to_prophoto};
@@ -112,7 +113,9 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 36: highly saturated camera JPEG pixels can be left out of the per-photo tone fit (#4898).
 /// 37: retry the partial look with unclipped bright pairs (#631). Check clipping in the decoded JPEG's colour space
 /// and keep the retry's holdouts out of chroma training.
-pub const LOOK_VERSION: u32 = 37;
+/// 38: a partial look of a model with measured spectral matrices and no camera profile takes their colour instead of
+/// the generic one, and keeps the generic partial look when that misses the gates.
+pub const LOOK_VERSION: u32 = 38;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

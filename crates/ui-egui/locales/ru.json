@@ -2739,5 +2739,6 @@
   "Export time (HHMM)": "Время экспорта (HHMM)",
   "Insert variable": "Вставить переменную",
   "Insert…": "Вставить…",
-  "none  ({album}, {date}, {hour})": "нет  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "нет  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Объект выбран простым распознаванием. Установите модель SAM 3 для лучших результатов."
 }

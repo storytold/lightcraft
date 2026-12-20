@@ -188,7 +188,8 @@ fn mask_coverage(h: &Headless, mask: usize, x: usize, y: usize) -> f32 {
 #[test]
 fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     let mut h = detail("panel.masking");
-    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[8.0; 16]);
+    exec(&mut h, "mask.add", json!({"kind": "sky", "seg": seg}));
     let r = h.request("ui.set", json!({"brushSize": 0.15, "brushFeather": 0.0, "brushFlow": 100.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     click(&mut h, "button:maskSubComp");
@@ -311,7 +312,8 @@ fn restored_brush_density_is_kept_in_range() {
 #[test]
 fn new_brush_starts_a_separate_mask_in_paint_mode() {
     let mut h = detail("panel.masking");
-    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[8.0; 16]);
+    exec(&mut h, "mask.add", json!({"kind": "sky", "seg": seg}));
     let original = develop(&h).masks[0].clone();
     h.app.ui.brush_erase = true;
     h.app.ui.mask_overlay = false;
@@ -971,6 +973,55 @@ fn brush_strokes_carry_auto_mask() {
     assert!(strokes[1].erase, "⌥ erases");
     assert!(!h.app.ui.brush_erase, "the brush mode is unchanged");
     h.settle(SETTLE);
+}
+
+/// On a photo cropped to its middle half each way, the brush and Remove cursors are drawn at the radius
+/// the render paints with, measured on the uncropped photo's long edge (#3957), not on the
+/// cropped frame's.
+#[test]
+fn cursors_on_a_cropped_photo_are_the_size_the_render_paints() {
+    // crop to the middle half each way, rest the pointer on the photo, and read the white circles drawn
+    let measure = |h: &mut Headless| {
+        exec(h, "crop.set", json!({"rect": [0.25, 0.25, 0.75, 0.75]}));
+        h.settle(SETTLE);
+        let img = h.app.widgets.iter().find(|(w, _)| w == "canvas:image").map(|(_, r)| *r).expect("the photo on screen");
+        h.app.synthetic.push(egui::Event::PointerMoved(img.center()));
+        h.step();
+        h.step();
+        let radii: Vec<f32> = h
+            .view
+            .painted_shapes()
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::Circle(c) if c.stroke.color == egui::Color32::WHITE => Some(c.radius),
+                _ => None,
+            })
+            .collect();
+        // the crop shows half of each edge: the uncropped long edge is twice the shown one
+        (2.0 * img.width().max(img.height()), radii)
+    };
+    for panel in ["panel.masking", "panel.remove"] {
+        let mut h = detail(panel);
+        if panel == "panel.masking" {
+            exec(&mut h, "tool.brush", json!({}));
+        }
+        let (long, radii) = measure(&mut h);
+        let size = if panel == "panel.masking" { h.app.ui.brush_size } else { h.app.ui.remove_size };
+        // (the Remove brush draws its outline 3 points outside its edge, `retouch::OUTLINE_GAP`)
+        let want = size * long + if panel == "panel.remove" { 3.0 } else { 0.0 };
+        assert!(radii.iter().any(|r| (r - want).abs() < 0.5), "{panel}: cursor radius {want} not among {radii:?}");
+    }
+    // the Lens Blur Focus brush on the Edit panel, whose strokes render the same way
+    let mut h = detail("panel.masking");
+    assert_eq!(h.request("ui.resize", json!({"width": 1200, "height": 1400}), T)["ok"], true);
+    let r = h.request("ui.set", json!({"right": "edit", "openSections": ["lensBlur"], "histogram": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "check:lensBlur.enabled");
+    click(&mut h, "button:lensBlurFocus");
+    assert_eq!(h.app.ui.tool, "lensBlurFocus");
+    let (long, radii) = measure(&mut h);
+    let want = h.app.ui.brush_size * long;
+    assert!(radii.iter().any(|r| (r - want).abs() < 0.5), "Lens Blur: cursor radius {want} not among {radii:?}");
 }
 
 #[test]
@@ -3034,6 +3085,33 @@ fn ai_masks_without_the_model_offer_the_download() {
     assert!(t.elapsed() < SETTLE, "{:?}", t.elapsed());
 }
 
+#[test]
+fn sky_without_the_model_uses_legacy_detection_without_a_setup_dialog() {
+    let mut h = detail("panel.masking");
+    if let Some(remote) = h.app.session.segmenter.remote_endpoint() {
+        lightcraft_testkit::skip!(Model, "LIGHTCRAFT_SAM3_REMOTE is set ({remote}), so Sky uses the remote SAM 3 worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sky-missing-{}", std::process::id())));
+    click(&mut h, "maskNew:sky");
+    assert_eq!(h.app.ui.dialog, None);
+    assert_eq!(develop(&h).masks[0].components[0].shape, MaskShape::Sky);
+    for (button, op) in [("button:maskAddComp", "add"), ("button:maskSubComp", "subtract")] {
+        h.step();
+        click(&mut h, button);
+        click(&mut h, &format!("maskComp:{op}:sky"));
+        assert_eq!(h.app.ui.dialog, None);
+        let d = develop(&h);
+        let c = d.masks[0].components.last().unwrap();
+        assert_eq!(c.shape, MaskShape::Sky);
+        assert_eq!(serde_json::to_value(c.op).unwrap(), json!(op));
+    }
+    assert_eq!(develop(&h).masks[0].components.len(), 3);
+    assert!(!h.app.session.segmenter.busy());
+    assert!(!h.app.session.segmenter.download_status().running);
+    assert_eq!(h.app.ui.describe, None);
+}
+
 fn color_samples(h: &Headless) -> serde_json::Value {
     let d = develop(h);
     let m = d.masks.last().expect("a mask");
@@ -3567,6 +3645,62 @@ fn effect_dropdown_applies_saves_and_shows_the_matching_effect() {
     let a = develop(&h).masks.last().expect("a mask").adjust;
     assert_eq!((a.exposure, a.shadows, a.clarity, a.amount), (0.7, 25.0, 0.0, 50.0));
     assert_eq!(exec(&mut h, "mask.effects", json!({}))["current"], "Lift");
+}
+
+#[test]
+fn legacy_sky_says_so_once_per_session() {
+    let mut h = detail("panel.masking");
+    if h.app.session.segmenter.remote_endpoint().is_some() || !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        lightcraft_testkit::skip!(Feature, "Sky only falls back with a notice in a SAM build with no remote worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sky-notice-{}", std::process::id())));
+    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|t| t.0.clone());
+    // a stored SAM sky mask used no fallback, and doesn't use up the notice
+    let seg = lightcraft_develop::SegMask::from_logits(4, &[8.0; 16]);
+    h.app.ui.toast = None; // opening the Masking panel says so
+    exec(&mut h, "mask.add", json!({"kind": "sky", "seg": seg}));
+    assert_eq!(toast(&h), None);
+    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    assert!(toast(&h).is_some_and(|t| t.contains("SAM 3")), "{:?}", toast(&h));
+    h.app.ui.toast = None;
+    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    exec(&mut h, "mask.addComponent", json!({"kind": "sky", "op": "add"}));
+    assert_eq!(toast(&h), None, "said once per session");
+    assert_eq!(develop(&h).masks.last().unwrap().components[1].shape, MaskShape::Sky);
+    // a new session says it again
+    h.app.ui.legacy_sky_noticed = false;
+    exec(&mut h, "mask.add", json!({"kind": "sky"}));
+    assert!(toast(&h).is_some());
+}
+
+#[test]
+fn the_sky_button_shows_the_legacy_notice_long_enough_to_read() {
+    let mut h = detail("panel.masking");
+    if h.app.session.segmenter.remote_endpoint().is_some() || !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        lightcraft_testkit::skip!(Feature, "Sky only falls back with a notice in a SAM build with no remote worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-sky-button-{}", std::process::id())));
+    h.app.ui.toast = None;
+    click(&mut h, "maskNew:sky");
+    h.step();
+    let (text, until, _) = h.app.ui.toast.clone().expect("the click left a notice");
+    assert!(text.contains("SAM 3"), "{text}");
+    assert!(until - h.app.tick_now() > 4.0, "{}", until - h.app.tick_now());
+}
+
+#[test]
+fn sam_sky_component_rows_read_sky_like_legacy_ones() {
+    use crate::panels::masking::component_label;
+    use lightcraft_develop::{MaskComponent, MaskOp};
+    let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let prompt = |text: &str| MaskShape::Prompt { text: text.into(), seg: None, detail: vec![], edge: 0.0 };
+    assert_eq!(component_label(&comp(MaskShape::Sky)), "Sky");
+    assert_eq!(component_label(&comp(prompt("sky"))), "Sky");
+    assert_eq!(component_label(&comp(prompt("red car"))), "“red car”");
+    let named = MaskComponent { name: Some("Clouds".into()), ..comp(prompt("sky")) };
+    assert_eq!(component_label(&named), "Clouds");
 }
 
 /// #2311: picking Linear or Radial Gradient creates nothing; a drag on the photo draws the mask, as in Lightroom.
@@ -4258,6 +4392,41 @@ fn a_masks_lens_blur_block_picks_the_side_and_switches_off() {
     click(&mut h, "section:maskLensBlur");
     assert!(!h.app.ui.section_folded("maskLensBlur"));
     h.settle(SETTLE);
+}
+
+#[test]
+fn legacy_subject_says_so_once_per_session() {
+    let mut h = detail("panel.masking");
+    if h.app.session.segmenter.remote_endpoint().is_some() || !lightcraft_engine::segment::Segmenter::AVAILABLE {
+        lightcraft_testkit::skip!(Feature, "Subject only falls back with a notice in a SAM build with no remote worker");
+        return;
+    }
+    h.app.session.segmenter.dir = Some(std::env::temp_dir().join(format!("lc-subject-notice-{}", std::process::id())));
+    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|t| t.0.clone());
+    h.app.ui.toast = None;
+    exec(&mut h, "mask.add", json!({"kind": "subject"}));
+    assert!(toast(&h).is_some_and(|t| t.contains("Subject") && t.contains("SAM 3")), "{:?}", toast(&h));
+    assert_eq!(develop(&h).masks[0].components[0].shape, MaskShape::Subject);
+    h.app.ui.toast = None;
+    // a ui.set (a script, the control channel) doesn't make the session forget it said so
+    let r = h.request("ui.set", json!({"brushSize": 0.05}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "mask.add", json!({"kind": "background"}));
+    assert_eq!(toast(&h), None, "said once per session");
+    assert_eq!(develop(&h).masks[1].components[0].shape, MaskShape::Background);
+}
+
+#[test]
+fn a_sam_subject_reads_subject_and_inverted_background() {
+    use lightcraft_develop::{MaskComponent, MaskOp};
+    let c = |invert| MaskComponent {
+        name: None,
+        op: MaskOp::Add,
+        invert,
+        shape: MaskShape::Prompt { text: lightcraft_engine::segment::SUBJECT_PROMPT.into(), seg: None, detail: vec![], edge: 0.0 },
+    };
+    assert_eq!(crate::panels::masking::component_label(&c(false)), "Subject");
+    assert_eq!(crate::panels::masking::component_label(&c(true)), "Background");
 }
 
 /// Review of #3988: a drag whose press, move and release arrive in one host frame still draws the gradient, from the

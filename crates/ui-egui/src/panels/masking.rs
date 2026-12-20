@@ -75,6 +75,20 @@ pub fn local_get(a: &LocalAdjustments, key: &str) -> f64 {
     serde_json::to_value(a).ok().and_then(|v| v.get(key).and_then(|x| x.as_f64())).unwrap_or(0.0)
 }
 
+/// A component's row text: its name, else a Describe component's prompt in quotes, else the
+/// tool's label (a SAM sky selection reads "Sky", and a SAM subject "Subject" or, inverted,
+/// "Background", like legacy ones).
+pub(crate) fn component_label(c: &lightcraft_develop::MaskComponent) -> String {
+    c.name.clone().unwrap_or_else(|| match &c.shape {
+        // a Subject / Background selection (Find Subject's people and animals; Background inverted)
+        MaskShape::Prompt { text, .. } if text == lightcraft_engine::segment::SUBJECT_PROMPT => {
+            menu_label(if c.invert { "Background" } else { "Subject" }).to_string()
+        }
+        MaskShape::Prompt { text, .. } if text != "sky" => format!("“{text}”"),
+        shape => menu_label(kind_label(shape).0).to_string(),
+    })
+}
+
 fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
     match s {
         MaskShape::Brush { .. } => ("Brush", Icon::Brush),
@@ -87,6 +101,7 @@ fn kind_label(s: &MaskShape) -> (&'static str, Icon) {
         MaskShape::Sky => ("Sky", Icon::Sky),
         MaskShape::Background => ("Background", Icon::Subject),
         MaskShape::Object { .. } => ("Object", Icon::Subject),
+        MaskShape::Prompt { text, .. } if text == "sky" => ("Sky", Icon::Sky),
         MaskShape::Prompt { .. } => ("Describe", Icon::Subject),
         MaskShape::People { .. } => ("People", Icon::Subject),
         MaskShape::Landscape { .. } => ("Landscape", Icon::Sky),
@@ -451,11 +466,8 @@ fn nested_parts(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_devel
 fn component_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_develop::Mask) {
     let t = Tokens::get(ui.ctx());
     for (i, c) in m.components.iter().enumerate() {
-        let (kind, icon) = kind_label(&c.shape);
-        let label = c.name.clone().unwrap_or_else(|| match &c.shape {
-            MaskShape::Prompt { text, .. } => format!("“{text}”"),
-            _ => menu_label(kind).to_string(),
-        });
+        let (_, icon) = kind_label(&c.shape);
+        let label = component_label(c);
         let row = ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
             paint(ui.painter(), r, icon, t.text_label);
@@ -492,7 +504,10 @@ fn component_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_dev
                 return;
             }
             // a long name is cut short (with …) before the options button, not past the panel
-            let text = format!("{op}{label}{}", if c.invert { crate::i18n::tr(" (inverted)") } else { "" });
+            // (a SAM Background's label already says it is inverted)
+            let named_inverted =
+                c.name.is_none() && matches!(&c.shape, MaskShape::Prompt { text, .. } if text == lightcraft_engine::segment::SUBJECT_PROMPT);
+            let text = format!("{op}{label}{}", if c.invert && !named_inverted { crate::i18n::tr(" (inverted)") } else { "" });
             let room = (ui.available_width() - crate::widgets::text_button_size(ui, "…") - ui.spacing().item_spacing.x).max(0.0);
             let ink = ui.visuals().text_color();
             let galley = one_line(ui.painter(), &text, egui::TextStyle::Body.resolve(ui.style()), ink, room);
