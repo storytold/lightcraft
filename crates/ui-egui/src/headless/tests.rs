@@ -1647,6 +1647,7 @@ fn profile_browser_search_narrows_the_list() {
     let filtered = cells(&h);
     assert!(filtered.iter().any(|w| w.contains("pack-007")), "the match is listed: {filtered:?}");
     assert!(!filtered.iter().any(|w| w.contains("pack-008")), "non-matches are hidden: {filtered:?}");
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "profileGroup:Basic"), "non-matching group headers are hidden");
     // Escape clears the field, so the built-ins (above the pack) are listed again
     let r = h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
     assert_eq!(r["ok"], true, "{r}");
@@ -1655,6 +1656,19 @@ fn profile_browser_search_narrows_the_list() {
     h.step();
     let cleared = cells(&h);
     assert!(cleared.iter().any(|w| w.contains("lc.color") || w.contains("lc.vivid")), "cleared search shows the built-ins again: {cleared:?}");
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "profileGroup:Basic"), "cleared search brings group headers back");
+    // searching by group name narrows to that group too
+    h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
+    h.settle(SETTLE);
+    h.request("ui.text", json!({"text": "Film Pack"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let by_group = cells(&h);
+    assert!(by_group.iter().any(|w| w.contains("pack-007")), "group search lists the pack: {by_group:?}");
+    assert!(!h.app.widgets.iter().any(|(w, _)| w == "profileGroup:Basic"), "group search hides other groups");
+    h.request("ui.key", json!({"key": "esc"}), t);
+    h.settle(SETTLE);
+    h.step();
     h.settle(SETTLE);
 }
 
@@ -1683,8 +1697,28 @@ fn profile_browser_escape_clears_a_committed_query() {
     h.request("ui.text", json!({"text": "Look 007"}), t);
     h.settle(SETTLE);
     h.step();
-    assert!(cells(&h).iter().any(|w| w.contains("pack-007")), "committed query filters to the match");
-    // refocus and type over it, then Escape: the field restores "Look 007" but Escape must clear
+    assert!(cells(&h).iter().any(|w| w.contains("pack-007")), "typed query filters to the match");
+    // Return commits the edit; refocusing and pressing Escape without typing must still clear it
+    h.request("ui.key", json!({"key": "enter"}), t);
+    h.settle(SETTLE);
+    h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
+    h.settle(SETTLE);
+    h.request("ui.key", json!({"key": "esc"}), t);
+    h.settle(SETTLE);
+    h.step();
+    let after = cells(&h);
+    assert!(
+        after.iter().any(|w| w.contains("lc.color") || w.contains("lc.vivid")),
+        "Escape clears a committed query with no new edit, so the built-ins are listed again: {after:?}"
+    );
+    // Commit another query, type over it, then Escape: the field restores the pre-edit string but
+    // Escape must clear that committed query too.
+    h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
+    h.settle(SETTLE);
+    h.request("ui.text", json!({"text": "Look 007"}), t);
+    h.settle(SETTLE);
+    h.request("ui.key", json!({"key": "enter"}), t);
+    h.settle(SETTLE);
     h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
     h.settle(SETTLE);
     h.request("ui.text", json!({"text": "Look 008"}), t);
@@ -1695,7 +1729,7 @@ fn profile_browser_escape_clears_a_committed_query() {
     let after = cells(&h);
     assert!(
         after.iter().any(|w| w.contains("lc.color") || w.contains("lc.vivid")),
-        "Escape clears the committed query, so the built-ins are listed again: {after:?}"
+        "Escape clears the edited committed query, so the built-ins are listed again: {after:?}"
     );
     // a stuck "Look 007" filter would show only pack-007 once the pack scrolls into view; a
     // cleared query shows the whole pack. The pack is below the fold (virtualized) and the
@@ -1723,7 +1757,7 @@ fn profile_browser_escape_clears_a_committed_query() {
 fn profile_browser_search_stays_pinned_while_scrolled() {
     let mut h = demo([1400.0, 700.0]);
     let t = Duration::from_secs(10);
-    // enough rows to scroll past the chrome; keep the pack small so every cell still builds
+    // enough rows to scroll past the chrome; keep the pack small so the search field and cells settle quickly
     for i in 0..24 {
         h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
             id: format!("lut:pack-{i:03}"),

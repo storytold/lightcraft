@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Profile Browser search
+- The Profile Browser has a search box pinned above its scrolling grid. It filters groups and cells by
+  the profile name or group shown, and Escape clears the filter (issue #5607).
+
 ### Naming faces no longer makes the window wait
 - In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
   others stay where they are until the new order is ready. The comparisons with the other named people are reused.

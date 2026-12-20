@@ -20,14 +20,28 @@ const COLUMNS: usize = 2;
 /// Widget id of the search field (registered for tests and the control channel).
 const SEARCH: &str = "profileSearch";
 
-/// The browser's search text, kept while the panel is open.
+/// The browser's search text, kept from one pass of the open panel to the next.
 #[derive(Clone, Default)]
 struct ProfileSearch {
     query: String,
+    /// The last pass in which the field drew, so closing the panel forgets the filter.
+    pass: u64,
 }
 
 fn search_state_id() -> egui::Id {
     egui::Id::unique("profileBrowserSearch")
+}
+
+/// The browser's search state for this pass: kept only across adjacent passes, so closing the
+/// panel for a pass forgets the filter; its pass is stamped to the current one.
+fn search_state(ui: &egui::Ui) -> ProfileSearch {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mut search = ui
+        .data(|m| m.get_temp::<ProfileSearch>(search_state_id()))
+        .filter(|search| search.pass == pass || search.pass.checked_add(1) == Some(pass))
+        .unwrap_or_default();
+    search.pass = pass;
+    search
 }
 
 /// Texture long edge (px) for a `cw` × `th`-point cell at `ppp`, for the photo's **shown** size
@@ -113,29 +127,37 @@ pub fn chrome(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     search_field(ui);
 }
 
-/// The search field alone (also usable without the rest of the chrome).
+/// The search field inside the browser chrome.
 fn search_field(ui: &mut egui::Ui) {
-    let mut search = ui.data(|m| m.get_temp::<ProfileSearch>(search_state_id())).unwrap_or_default();
-    let search_width = (ui.available_width() - 48.0).max(80.0);
-    let response = crate::text_field::TextField::singleline(SEARCH, &mut search.query)
-        .hint(crate::i18n::tr("Search Profiles"))
-        .width(search_width)
-        .select_on_focus(true)
-        .show(ui);
+    let field_id = crate::text_field::id(SEARCH);
+    let mut search = search_state(ui);
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-    if real {
-        // Escape clears the filter (issue #5607), not only the in-progress edit: TextField
-        // restores the pre-edit string, so a committed query would otherwise survive Esc.
-        if response.cancelled() {
-            search.query.clear();
+    ui.horizontal(|ui| {
+        ui.add_space(crate::widgets::PANEL_LEFT);
+        let search_width = (ui.available_width() - crate::widgets::PANEL_RIGHT).max(80.0);
+        let response = crate::text_field::TextField::singleline(SEARCH, &mut search.query)
+            .hint(crate::i18n::tr("Search Profiles"))
+            .width(search_width)
+            .select_on_focus(true)
+            .show(ui);
+        if real {
+            // Escape clears the filter (issue #5607), not only the in-progress edit: TextField
+            // restores the pre-edit string, and a committed query with no edit left reports no
+            // ending at all (the Cancel intent stays with the focused stop), so accept both.
+            let escaped =
+                response.cancelled() || crate::shortcuts::take_focused_cancel(ui.ctx(), |rec| rec.stop.id == field_id || rec.stop.root == field_id);
+            if escaped {
+                search.query.clear();
+                crate::text_field::blur(ui.ctx(), SEARCH);
+            }
+            ui.data_mut(|m| m.insert_temp(search_state_id(), search.clone()));
         }
-        ui.data_mut(|m| m.insert_temp(search_state_id(), search.clone()));
-    }
+    });
     ui.add_space(6.0);
 }
 
 fn query_from(ui: &egui::Ui) -> String {
-    ui.data(|m| m.get_temp::<ProfileSearch>(search_state_id())).unwrap_or_default().query.trim().to_lowercase()
+    search_state(ui).query.trim().to_lowercase()
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {

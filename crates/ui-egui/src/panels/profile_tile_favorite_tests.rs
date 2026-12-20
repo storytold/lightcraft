@@ -436,6 +436,7 @@ fn browser_frame(f: &mut Frames, events: Vec<Event>) {
     let mut registry = Default::default();
     let mut out = f.ctx.run_ui(raw, |ui| {
         let _ = take_registries(ui.ctx());
+        crate::panels::profiles::chrome(app, ui, id);
         super::show_with_thumbnail(app, ui, id, |_, _, _, _, _, _| {});
         registry = take_registries(ui.ctx());
     });
