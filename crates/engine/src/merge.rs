@@ -137,9 +137,13 @@ pub(crate) struct Memory {
     pub(crate) limit: Limit,
 }
 
+/// Which figure set a merge's memory ([`merge_room`]), so a refusal can say what would raise it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Limit {
+    /// The share of this computer's memory ([`merge_memory`]): closing other apps doesn't raise it.
     Total,
+    /// Three quarters of the memory available when the merge started (issue #6237): closing
+    /// other apps does.
     Free,
 }
 
@@ -564,7 +568,7 @@ fn reaches_floor(r: &lightcraft_merge::PanoResult, floor: &PanoOptions, areas: &
         return Ok(());
     }
     Err(format!(
-        "not enough memory for this panorama: its photos had to be decoded smaller to fit the merge's memory budget, and the panorama of them has {canvas:.1} MP, under the {} MP it is made at the least; {}",
+        "not enough memory for this panorama: its photos had to be decoded smaller to fit the merge's memory, and the panorama of them has {canvas:.1} MP, under the {} MP it is made at the least; {}",
         round_megapixels(floor),
         memory.refusal(&pano_remedy(floor, canvas))
     ))
@@ -607,8 +611,10 @@ fn merge_memory(ram: Option<usize>, budget: usize) -> f64 {
     (ram * 0.75 - budget as f64).max(0.0)
 }
 
-/// Leave a quarter of the memory available at the start for other work. The cache
-/// budget is already accounted for in the total-based ceiling.
+/// The memory a merge may use: [`merge_memory`] of the total, held to three quarters of the memory
+/// available when it starts ([`crate::memory::available_ram`]) when that is known and smaller
+/// (issue #6237: a computer whose other apps hold most of its memory). The quarter left over is
+/// for the app's caches, the system and the other apps, so the cache budget isn't subtracted again.
 fn merge_room(total: Option<usize>, available: Option<u64>, budget: usize) -> (f64, Limit) {
     let ceiling = merge_memory(total, budget);
     if let Some(free) = available.map(|bytes| bytes as f64 * 0.75)
