@@ -45,7 +45,9 @@ impl Workspace {
     }
 
     fn xtask(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_xtask"));
+        // The runtime path wins where the binary runs on another machine than the one that built it
+        // (the Windows gate's prebuilt tests), as in apps/lightcraft-cli's tests.
+        let mut command = Command::new(std::env::var_os("NEXTEST_BIN_EXE_xtask").unwrap_or_else(|| env!("CARGO_BIN_EXE_xtask").into()));
         command
             .args(args)
             .current_dir(&self.0)

@@ -891,6 +891,36 @@ fn cpu_white_balance_stages_redevelop_the_dual_illuminant_card() {
 }
 
 #[test]
+fn warm_raw_tint_stays_bright_across_the_bradford_boundary() {
+    use lightcraft_develop::{WbMode, WbScale};
+
+    // A fitted RAW camera look uses Bradford adaptation. At 2945 K the blue cone response
+    // crosses zero between +80 and +81, and a warm patch with little blue exposes the dip (#5615).
+    let info = SourceInfo { raw: true, as_shot_temp: 5500.0, legacy_relative_wb: true, ..Default::default() };
+    let src = std::sync::Arc::new(Rgb32f::filled(16, 16, [0.28, 0.20, 0.01]));
+    let req = RenderRequest::fit(16, 16);
+    let mut s = DevelopSettings::default();
+    let as_shot = mean_luma(&render(&src, &info, &s, &req).image);
+    (s.wb.mode, s.wb.temp, s.wb.scale) = (WbMode::Custom, 2945.0, WbScale::Kelvin);
+    let [before, at, after] = [79.0, 80.0, 81.0].map(|tint| {
+        s.wb.tint = tint;
+        mean_luma(&render(&src, &info, &s, &req).image)
+    });
+    assert!(before.min(at).min(after) > as_shot * 0.5, "tint +79/+80/+81: {before}, {at}, {after}, as shot: {as_shot}");
+    assert!((before - at).abs().max((at - after).abs()) < as_shot * 0.15, "tint +79/+80/+81: {before}, {at}, {after}");
+
+    // Updating a saved edit must also replace the cached white balance at the same slider position.
+    let cache = crate::StageCache::default();
+    s.wb.tint = 80.0;
+    s.process = Process::V24.version();
+    let saved = mean_luma(&crate::render_cached(&src, &info, &s, &req, &cache).image);
+    s.process = Process::LATEST.version();
+    let updated = mean_luma(&crate::render_cached(&src, &info, &s, &req, &cache).image);
+    assert!(updated > saved);
+    assert_eq!(updated, at);
+}
+
+#[test]
 fn saved_warm_green_wb_preserves_legacy_bradford_while_v10_uses_checked_fallback() {
     use crate::local::wb_matrix_for;
     use lightcraft_color::REC2020;
@@ -928,7 +958,7 @@ fn saved_warm_green_wb_preserves_legacy_bradford_while_v10_uses_checked_fallback
     }))
     .unwrap();
     let legacy_m = wb_matrix_for(&info, &saved).unwrap();
-    let mut v10 = DevelopSettings::default();
+    let mut v10 = DevelopSettings { process: Process::V10.version(), ..Default::default() };
     (v10.wb.mode, v10.wb.temp, v10.wb.tint) = (WbMode::Custom, 2000.0, 30.0);
     let v10_m = wb_matrix_for(&info, &v10).unwrap();
 
