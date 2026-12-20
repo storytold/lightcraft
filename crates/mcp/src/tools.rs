@@ -193,7 +193,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
         tool(
             "get_develop",
             "Get develop settings",
-            "The full develop settings JSON of a photo (white balance, light, color, curves, mixer, grading, effects, crop, masks, spots…).",
+            "The full develop settings JSON of a photo (white balance, light, color, curves, mixer, grading, effects, crop, masks, spots…). `profile.missing: true` means the profile it names can't be rendered with (deleted, or its file missing or damaged): the photo renders without it.",
             json!({"id": {"type": "integer", "description": "Photo id (default: the active photo). Reads without changing the selection."}}),
             &[],
         ),
