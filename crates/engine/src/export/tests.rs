@@ -10,6 +10,112 @@ fn test_image() -> Rgba8 {
     img
 }
 
+#[test]
+fn export_subfolders_keep_literal_components_and_sanitize_expanded_values() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "Client/Proof".into();
+    let literal = ExportOptions::from_json(&json!({"subfolder": ".archive/{draft}"}));
+    assert_eq!(literal.subfolder_for(&photo, 1, None, None), ".archive/{draft}");
+
+    let mixed = ExportOptions::from_json(&json!({"subfolder": ".archive/{draft}/{TITLE}/{N:02}"}));
+    assert_eq!(mixed.subfolder_for(&photo, 7, None, None), ".archive/{draft}/Client-Proof/07");
+
+    let date = ExportOptions::from_json(&json!({"subfolder": "Exports/{date:%Y/%m}/{N:02}"}));
+    assert_eq!(date.subfolder_for(&photo, 7, None, None), "Exports/2026-01/07");
+
+    let braces = ExportOptions::from_json(&json!({"subfolder": "{date:%Y{Q}}/{DATE:%m{M}}"}));
+    assert_eq!(braces.subfolder_for(&photo, 1, None, None), "2026{Q}/01{M}");
+    let nested = ExportOptions::from_json(&json!({"subfolder": "{date:%Y{{Q}}}"}));
+    assert_eq!(nested.subfolder_for(&photo, 1, None, None), "2026{{Q}}");
+
+    let unclosed = ExportOptions::from_json(&json!({"subfolder": ".archive{draft/{date:%Y}"}));
+    assert_eq!(unclosed.subfolder_for(&photo, 1, None, None), ".archive{draft/2026");
+
+    let adjacent = ExportOptions::from_json(&json!({"subfolder": ".archive{draft{date:%Y}"}));
+    assert_eq!(adjacent.subfolder_for(&photo, 1, None, None), ".archive{draft2026");
+}
+
+#[test]
+fn export_subfolder_literal_text_keeps_its_folder_rules_beside_tokens() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "A:B".into();
+    let o = ExportOptions::from_json(&json!({"subfolder": "Client: {album}*/{title}"}));
+    assert_eq!(o.subfolder_for(&photo, 1, Some("Vacation"), None), "Client_ Vacation*/A-B");
+}
+
+#[test]
+fn export_subfolder_metadata_makes_portable_levels() {
+    let mut photo = crate::rename::sample_photo();
+    let o = ExportOptions::from_json(&json!({"subfolder": ".archive/{title}/Proofs"}));
+    for (title, expected) in
+        [("CON", "CON_"), ("con.notes", "con_.notes"), ("LPT¹", "LPT¹_"), (".hidden", "hidden"), (" Trip. ", "Trip"), ("...and then", "and then")]
+    {
+        photo.meta.title = title.into();
+        assert_eq!(o.subfolder_for(&photo, 1, None, None), format!(".archive/{expected}/Proofs"));
+    }
+    photo.meta.title = ".proofs".into();
+    let literal = ExportOptions::from_json(&json!({"subfolder": ".archive-{date:%Y}/{title}"}));
+    assert_eq!(literal.subfolder_for(&photo, 1, None, None), ".archive-2026/proofs");
+    photo.meta.title = "ON".into();
+    let combined = ExportOptions::from_json(&json!({"subfolder": "C{title}.notes"}));
+    assert_eq!(combined.subfolder_for(&photo, 1, None, None), "CON_.notes");
+    photo.meta.title = "..".into();
+    assert_eq!(o.subfolder_for(&photo, 1, None, None), ".archive/Proofs");
+}
+
+#[test]
+fn export_subfolder_limits_the_whole_level_at_a_character_boundary() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.title = "é".repeat(100);
+    let o = ExportOptions::from_json(&json!({"subfolder": "AB{title}{title}/Next"}));
+    let folder = o.subfolder_for(&photo, 1, None, None);
+    let first = folder.strip_suffix("/Next").unwrap();
+    assert!(first.len() <= 255 && first.len() + 'é'.len_utf8() > 255);
+    assert!(format!("AB{0}{0}", photo.meta.title).starts_with(first));
+    photo.meta.title = format!("aux.{}", "a".repeat(300));
+    let device = ExportOptions::from_json(&json!({"subfolder": "{title}"})).subfolder_for(&photo, 1, None, None);
+    assert!(device.starts_with("aux_.") && device.len() <= 255);
+    photo.meta.title = format!("{}.next", "a".repeat(254));
+    let truncated = ExportOptions::from_json(&json!({"subfolder": "{title}/Next"})).subfolder_for(&photo, 1, None, None);
+    let first = truncated.strip_suffix("/Next").unwrap();
+    assert!(first.len() <= 255 && !first.ends_with('.'));
+}
+
+#[test]
+fn export_subfolder_distinguishes_export_clock_and_photo_date() {
+    let photo = crate::rename::sample_photo();
+    let now = chrono::NaiveDate::from_ymd_opt(2027, 12, 31).unwrap().and_hms_opt(23, 59, 59);
+    let o = ExportOptions::from_json(&json!({"subfolder": "{date}_{hour}/{date:%Y%m%d}"}));
+    assert_eq!(o.subfolder_for(&photo, 1, None, now), "20271231_2359/20260114");
+    let broken = ExportOptions::from_json(&json!({"subfolder": "{date:%Y/{title}"}));
+    assert_eq!(broken.subfolder_for(&photo, 1, None, now), "{date_%Y/Harbour");
+}
+
+#[test]
+fn export_subfolder_expansion_shares_one_byte_budget_across_levels() {
+    let mut photo = crate::rename::sample_photo();
+    let budget = craft_naming::MAX_EXPANDED_BYTES;
+    photo.meta.title = "é".repeat(60);
+    let level = photo.meta.title.repeat(2);
+    let repeats = budget / (level.len() + 1) + 2;
+    let options = ExportOptions::from_json(&json!({"subfolder": "start/".to_owned() + &"{title}{title}/".repeat(repeats) + "tail"}));
+    let folder = options.subfolder_for(&photo, 1, None, None);
+    assert!(folder.starts_with(&format!("start/{level}/")));
+    assert!(folder.len() <= budget && folder.len() + 'é'.len_utf8() >= budget);
+    assert!(folder.split('/').skip(1).all(|part| level.starts_with(part)));
+    assert!(!folder.contains("tail"));
+}
+
+#[test]
+fn export_subfolder_creator_token_uses_the_creator_override() {
+    let mut photo = crate::rename::sample_photo();
+    photo.meta.creator = "Catalog Ann".into();
+    let plain = ExportOptions::from_json(&json!({"subfolder": "{creator}/{date:%Y}"}));
+    assert_eq!(plain.subfolder_for(&photo, 1, None, None), "Catalog Ann/2026");
+    let over = ExportOptions { rights: Some(Box::new(RightsOverride { creator: Some("Studio|X".into()), ..Default::default() })), ..plain };
+    assert_eq!(over.subfolder_for(&photo, 1, None, None), "Studio-X/2026");
+}
+
 /// Issue #1670: removing a redundant alpha channel preserves samples and metadata.
 #[test]
 fn opaque_eight_bit_exports_are_rgb() {
@@ -88,6 +194,24 @@ fn hdr_jpeg_size_limit_respected() {
     assert!(decoded.meta.alternate_headroom > 1.0, "the gain map must survive size limiting");
     let impossible = encode_gain_map_jpeg(&img, &hdr, &ExportOptions { limit_kb: Some(1), ..opts }, None);
     assert!(impossible.is_err_and(|e| e.contains("cannot fit within 1 KB")));
+}
+
+#[test]
+fn clipboard_watermark_survives_removal_of_the_graphic_during_rendering() {
+    let path = std::env::temp_dir().join(format!("lc-copy-mark-{}.png", std::process::id()));
+    let bytes = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&test_image()), &EncodeMeta::default()).unwrap();
+    std::io::Write::write_all(&mut std::fs::File::create_new(&path).unwrap(), &bytes).unwrap();
+    let wm = Watermark { image: path.to_string_lossy().into(), opacity: 1.0, rotation: 90, ..Default::default() };
+    let logo = watermark_logo(&wm.image).unwrap();
+    let photo = test_image();
+    let mut expected = photo.clone();
+    draw_watermark(&mut expected, &wm);
+    std::fs::remove_file(path).unwrap();
+    assert!(photo.data != expected.data);
+    let options = ExportOptions { watermark: Some(wm), ..Default::default() };
+    let mut copy = photo;
+    encoding::finish_8bit_in_place(&mut copy, &options, Some(&logo));
+    assert!(copy.data == expected.data, "the validated logo must still be on the clipboard image");
 }
 
 #[test]
@@ -347,6 +471,134 @@ fn metadata_policies() {
     assert_eq!((back.copyright_marked, back.usage_terms.as_deref()), (Some(true), Some("Editorial use only")));
     assert_eq!(back.copyright_url.as_deref(), Some("https://example.com/rights"));
     assert!(back.gps.is_some());
+}
+
+#[test]
+fn rights_override_replaces_rights_in_the_file_only() {
+    use lightcraft_catalog::{Catalog, CopyrightStatus, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    p.meta.creator = "Ann Lee".into();
+    p.meta.copyright = "(c) Me".into();
+    p.meta.copyright_status = CopyrightStatus::Copyrighted;
+    p.meta.usage_terms = "Editorial use only".into();
+    p.meta.copyright_url = "https://example.com/rights".into();
+    let before = p.meta.clone();
+    let rights = RightsOverride {
+        creator: Some("Studio X".into()),
+        copyright_url: Some(String::new()),
+        copyright_status: Some(CopyrightStatus::PublicDomain),
+        ..Default::default()
+    };
+    for policy in [MetadataPolicy::Copyright, MetadataPolicy::All] {
+        let o = ExportOptions { metadata: policy, rights: Some(Box::new(rights.clone())), ..Default::default() };
+        let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
+        let jpg = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
+        let back = lightcraft_meta::extract(&jpg);
+        assert_eq!(back.artist.as_deref(), Some("Studio X"));
+        assert_eq!(back.copyright_url, None);
+        assert_eq!(back.copyright_marked, Some(false));
+        // fields the override leaves out keep the catalogue's values
+        assert_eq!((back.copyright.as_deref(), back.usage_terms.as_deref()), (Some("(c) Me"), Some("Editorial use only")));
+    }
+    assert_eq!(p.meta, before, "the catalogue record is not changed");
+    // no `metadata` to embed: nothing to override
+    let none = ExportOptions { metadata: MetadataPolicy::None, rights: Some(Box::new(rights)), ..Default::default() };
+    assert!(export_metadata(&p, &Catalog::new(), &none).is_none());
+}
+
+#[test]
+fn rights_params_are_checked_and_round_trip() {
+    let err = |v: serde_json::Value| ExportOptions::from_params(&v).unwrap_err().to_string();
+    assert!(err(json!({"rights": {"creater": "x"}})).contains("creater"));
+    assert!(err(json!({"rights": {"copyrightStatus": "maybe"}})).contains("copyrightStatus"));
+    assert!(err(json!({"metadata": "none", "rights": {"creator": "x"}})).contains("no effect"));
+    let o = ExportOptions::from_params(&json!({"rights": {"creator": "x", "copyrightStatus": "publicDomain"}})).unwrap();
+    assert_eq!(o.rights.as_ref().and_then(|r| r.creator.as_deref()), Some("x"));
+    // saved presets go through `to_json` / `from_json`
+    assert_eq!(ExportOptions::from_json(&o.to_json()).rights, o.rights);
+    assert_eq!(ExportOptions::from_json(&ExportOptions::default().to_json()).rights, None);
+}
+
+#[test]
+fn legacy_watermark_text_keeps_braces_literal_after_a_preset_round_trip() {
+    let text = "Proof {caption} · {filename}";
+    let mut p = crate::rename::sample_photo();
+    p.meta.caption = "Unpublished".into();
+    for input in [json!(text), json!({"text": text}), json!({"text":text,"photoTags":null})] {
+        let opts = ExportOptions::from_params(&json!({"watermark":input})).unwrap();
+        let mut wm = ExportOptions::from_params(&opts.to_json()).unwrap().watermark.unwrap();
+        wm.expand_text(&p, None);
+        assert_eq!(wm.text, text);
+    }
+}
+
+#[test]
+fn watermark_rights_can_replace_visible_text_without_embedding_metadata() {
+    let mut params = json!({
+        "format":"png", "metadata":"none", "rights":{"creator":"Studio", "copyright":"© Studio"},
+        "watermark":{"text":"{Creator} · {copyright}", "photoTags":true}
+    });
+    let opts = ExportOptions::from_params(&params).unwrap();
+    let p = crate::rename::sample_photo();
+    assert!(export_metadata(&p, &lightcraft_catalog::Catalog::new(), &opts).is_none());
+    let mut wm = ExportOptions::from_params(&opts.to_json()).unwrap().watermark.unwrap();
+    wm.expand_text(&p, opts.rights.as_deref());
+    assert_eq!(wm.text, "Studio · © Studio");
+
+    params["watermark"]["text"] = json!("{copyright}");
+    assert!(ExportOptions::from_params(&params).is_err(), "creator is unused");
+    params["rights"] = json!({"copyright":"© Studio"});
+    params["watermark"]["image"] = json!("logo.png");
+    assert!(ExportOptions::from_params(&params).is_err(), "graphics hide the text");
+}
+
+#[test]
+fn export_watermark_expands_photo_text_once_and_respects_rights() {
+    let mut p = crate::rename::sample_photo();
+    p.meta.caption = "Dawn / {title}\nPier".into();
+    p.meta.copyright = "Old notice".into();
+    let rights = RightsOverride { copyright: Some("New © / Notice".into()), creator: Some(String::new()), ..Default::default() };
+    let mut wm = Watermark {
+        text: "{caption} | {title} | {date} | {copyright} | {creator} | {filename} | {file} | {unknown}".into(),
+        photo_tags: true,
+        ..Default::default()
+    };
+    wm.expand_text(&p, Some(&rights));
+    // Braces in the resulting caption must never be treated as a second template.
+    wm.expand_text(&p, Some(&rights));
+    assert_eq!(wm.text, "Dawn / {title}\nPier | Harbour | 2026-01-14 | New © / Notice |  | IMG_0042 | IMG_0042.CR3 | {unknown}");
+    let mut graphic = Watermark { image: "logo.png".into(), text: "{caption}".into(), photo_tags: true, ..Default::default() };
+    graphic.expand_text(&p, None);
+    assert_eq!(graphic.text, "{caption}", "the hidden text of a graphic watermark is left alone");
+}
+
+#[test]
+fn batch_watermarks_render_each_caption_even_when_file_metadata_is_omitted() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(2).collect();
+    let captions = ["Sunrise", "Pier"];
+    for (id, caption) in ids.iter().zip(captions) {
+        s.execute("photo.setMeta", &json!({"ids":[id.0], "caption":caption})).unwrap();
+    }
+    let options = |text| {
+        ExportOptions::from_json(&json!({
+            "format":"png", "width":192, "metadata":"none", "watermark":{"text":text, "photoTags":true, "size":0.14, "opacity":1.0}
+        }))
+    };
+    let template = options("{caption}");
+    let jobs = prepare_batch(&mut s, &ids, &template).unwrap();
+    let pixels = |photo: Exported| lightcraft_codecs::decode_thumbnail(&photo.bytes, 512).unwrap().image.data;
+    for (i, job) in jobs.into_iter().enumerate() {
+        let id = job.photo;
+        let rendered = pixels(job.run().unwrap());
+        // Compare with both captions on the same photo. GPU and CPU renders may differ by an LSB.
+        let mut difference = |caption| {
+            let reference = pixels(export_photo(&mut s, id, &options(caption), i + 1).unwrap());
+            rendered.iter().flatten().zip(reference.iter().flatten()).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>()
+        };
+        assert!(difference(captions[i]) < difference(captions[1 - i]));
+    }
+    assert_eq!(template.watermark.unwrap().text, "{caption}", "exporting must keep the preset reusable");
 }
 
 #[test]
@@ -1012,6 +1264,36 @@ fn sixteen_bit_zip_tiff_is_never_larger_than_uncompressed() {
     }
 }
 
+/// Issue #5068: PNG Best is smaller than Fast and decodes to the same pixels, at 8 and 16 bit.
+#[test]
+fn png_best_compression_is_smaller_with_identical_pixels() {
+    assert_eq!(ExportOptions::default().png_compression, PngCompression::Fast, "Fast is the default");
+    let pixels = |bytes: &[u8]| {
+        let d = lightcraft_codecs::decode(bytes, Default::default()).expect("decodes");
+        let v: Vec<u32> = (0..d.image.height)
+            .flat_map(|y| (0..d.image.width).map(move |x| (x, y)))
+            .flat_map(|(x, y)| d.image.get(x, y).iter().map(|c| c.to_bits()).collect::<Vec<_>>())
+            .collect();
+        (d.bit_depth, v)
+    };
+    let r = noisy_render(0.01);
+    let opts = |bit_depth, png_compression| ExportOptions { format: ExportFormat::Png, bit_depth, png_compression, ..Default::default() };
+    let eight = |c| encode_image(&r.image, &opts(Some(8), c)).unwrap();
+    let sixteen = |c| {
+        assert!(matches!(r.deep.as_ref().unwrap().samples, DeepSamples::U16(_)));
+        encode_rendered(&r, &opts(Some(16), c), None).unwrap()
+    };
+    for (name, fast, best) in [
+        ("8-bit", eight(PngCompression::Fast), eight(PngCompression::Best)),
+        ("16-bit", sixteen(PngCompression::Fast), sixteen(PngCompression::Best)),
+    ] {
+        assert!(best.len() < fast.len(), "{name}: Best {} B is not smaller than Fast {} B", best.len(), fast.len());
+        assert_eq!(pixels(&best), pixels(&fast), "{name}: compression must not change pixels");
+    }
+    let o = opts(None, PngCompression::Best);
+    assert_eq!(ExportOptions::from_json(&o.to_json()).png_compression, PngCompression::Best, "presets keep the PNG compression");
+}
+
 #[test]
 fn sixteen_bit_tiff_and_png_have_no_banding() {
     let tiff = |bit_depth| ExportOptions { format: ExportFormat::Tiff, bit_depth, ..Default::default() };
@@ -1372,10 +1654,10 @@ fn watermark_params_are_validated() {
     use serde_json::json;
     let err = |w: serde_json::Value| ExportOptions::from_params(&json!({"watermark": w})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(err(json!(5)).contains(
-        "`watermark` must be text or an object {text, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}"
+        "`watermark` must be text or an object {text, photoTags, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth}"
     ));
     assert!(err(json!({"text": "x", "bogus": 1})).contains(
-        "unknown watermark key `bogus` (one of text, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth)"
+        "unknown watermark key `bogus` (one of text, photoTags, vertical, size, opacity, anchor, insetX, insetY, inset, rotation, color, shadow, image, imageWidth)"
     ));
     assert!(err(json!({"text": "x", "sizee": 0.1})).contains("did you mean `size`"));
     for size in [json!(3), json!(0.5001), json!(0), json!("big")] {
@@ -1396,6 +1678,7 @@ fn watermark_params_are_validated() {
     assert!(err(json!({"text": "x", "color": [255, 255]})).contains("`watermark.color` must be [r, g, b]"));
     assert!(err(json!({"text": "x", "color": [255, 255, 256]})).contains("`watermark.color`"));
     assert!(err(json!({"text": "x", "vertical": "yes"})).contains("`watermark.vertical` must be true or false"));
+    assert!(err(json!({"text": "{title}", "photoTags": "false"})).contains("`watermark.photoTags` must be true or false"));
     assert!(err(json!({"text": 7})).contains("`watermark.text` must be a string"));
     // the documented shapes pass and read as before
     let o = ExportOptions::from_params(&json!({"watermark": "© me"})).unwrap();
@@ -1432,7 +1715,7 @@ fn lanes_batch(
         seen.push((i, name.to_string()));
         i < cancel_at
     };
-    let files = run_batch_with(items, &mut Placer::new(o, &to, &mut write, &|_| false, stop_on_error), &mut progress, lanes);
+    let files = run_batch_with(items, &mut Placer::new(o, &to, &mut write, Disk::with_exists(&|_| false), stop_on_error), &mut progress, lanes);
     (files, written, seen)
 }
 
@@ -1527,8 +1810,9 @@ fn a_panic_in_progress_does_not_hang_the_lanes() {
             assert!(calls < 2, "progress panics on its second call");
             true
         };
-        let r =
-            crate::guard::catch("test batch", || run_batch_with(items, &mut Placer::new(&o, &to, &mut write, &|_| false, true), &mut progress, 2));
+        let r = crate::guard::catch("test batch", || {
+            run_batch_with(items, &mut Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), true), &mut progress, 2)
+        });
         tx.send(r.and_then(|r| r)).ok();
     });
     let r = rx.recv_timeout(std::time::Duration::from_secs(60));
@@ -1696,6 +1980,117 @@ fn file_name_fallback_and_extension_are_one_path_component() {
     assert_eq!(empty(ExportFormat::Jpeg).file_name_for(&named("IMG_1.jpg"), 1), "IMG_1.jpg");
 }
 
+/// A creator override also feeds the `{creator}` file-name token.
+#[test]
+fn rights_creator_override_feeds_the_creator_file_name_token() {
+    let mut p = named("IMG_1.jpg");
+    p.meta.creator = "Catalogue Person".into();
+    let plain = ExportOptions { naming: "{creator}-{name}".into(), ..Default::default() };
+    let over = ExportOptions { rights: Some(Box::new(RightsOverride { creator: Some("Studio X".into()), ..Default::default() })), ..plain.clone() };
+    let (a, b) = (plain.file_name_for(&p, 1), over.file_name_for(&p, 1));
+    assert!(b.starts_with("Studio X"), "{b}");
+    assert_ne!(a, b);
+}
+
+/// A creator override holding characters Windows cannot put in a file name still gives a creatable name.
+#[test]
+fn creator_override_with_reserved_characters_gives_a_creatable_file_name() {
+    let p = named("IMG_1.jpg");
+    let o = ExportOptions {
+        naming: "{creator}-{name}".into(),
+        rights: Some(Box::new(RightsOverride { creator: Some("Studio|X?".into()), ..Default::default() })),
+        ..Default::default()
+    };
+    let name = o.file_name_for(&p, 1);
+    assert!(name.contains("Studio"), "{name}");
+    assert!(!name.chars().any(|c| "<>:\"/\\|?*".contains(c) || c.is_control()), "{name}");
+}
+
+/// A creator override keeps its dots, like the catalogue creator does: "Dr." names the file the same either way.
+#[test]
+fn creator_override_keeps_its_dots_in_the_file_name() {
+    let mut cat = named("IMG_1.jpg");
+    cat.meta.creator = "Dr.".into();
+    let plain = ExportOptions { naming: "{creator}-{name}".into(), ..Default::default() };
+    let over = ExportOptions {
+        naming: "{creator}-{name}".into(),
+        rights: Some(Box::new(RightsOverride { creator: Some("Dr.".into()), ..Default::default() })),
+        ..Default::default()
+    };
+    assert_eq!(over.file_name_for(&named("IMG_1.jpg"), 1), plain.file_name_for(&cat, 1));
+}
+
+/// A name made only of dots (a creator of `.` or `..` under `{creator}`) never becomes a hidden file: the original stem is used.
+#[test]
+fn a_dots_only_creator_does_not_make_a_hidden_file_name() {
+    for format in [ExportFormat::Jpeg, ExportFormat::Original] {
+        for dots in [".", "..", " . "] {
+            let o = ExportOptions {
+                format,
+                naming: "{creator}".into(),
+                rights: Some(Box::new(RightsOverride { creator: Some(dots.into()), ..Default::default() })),
+                ..Default::default()
+            };
+            let name = o.file_name_for(&named("IMG_1.cr2"), 1);
+            assert!(name.starts_with("IMG_1"), "{dots:?} gave {name}");
+        }
+    }
+}
+
+/// A name that starts with a dot (a title `...and then` or `.22 calibre` under `{title}`) never becomes a hidden
+/// file: the leading dots are dropped, as Rename Photos and import naming drop them.
+#[test]
+fn a_name_starting_with_a_dot_does_not_make_a_hidden_file() {
+    for format in [ExportFormat::Jpeg, ExportFormat::Original] {
+        for title in ["...and then", ".22 calibre"] {
+            let o = ExportOptions { format, naming: "{title}".into(), ..Default::default() };
+            let mut p = named("IMG_1.cr2");
+            p.meta.title = title.into();
+            let name = o.file_name_for(&p, 1);
+            assert!(!name.starts_with('.'), "{title:?} gave the hidden file name {name:?}");
+            assert!(name.contains(title.trim_start_matches('.')), "{title:?} gave {name:?}");
+        }
+    }
+}
+
+/// A name Windows takes for a device (`CON`, `aux`, `LPT¹`, also before a further extension: `CON.notes.jpg` is
+/// `CON` there) gets a `_` after it, as slideshow template names do: Windows can't create that file in any folder.
+/// A title `.CON` came out as the hidden but creatable `.CON.jpg` before the leading dots were dropped.
+#[test]
+fn a_name_windows_takes_for_a_device_gets_an_underscore() {
+    for (format, title, want) in [
+        (ExportFormat::Jpeg, ".CON", "CON_.jpg"),
+        (ExportFormat::Jpeg, "CON", "CON_.jpg"),
+        (ExportFormat::Jpeg, "con.notes", "con_.notes.jpg"),
+        (ExportFormat::Jpeg, "LPT\u{b9}", "LPT\u{b9}_.jpg"),
+        (ExportFormat::Jpeg, "...com7", "com7_.jpg"),
+        (ExportFormat::Original, "aux", "aux_.cr2"),
+        (ExportFormat::Jpeg, "CONSOLE", "CONSOLE.jpg"),
+        (ExportFormat::Jpeg, "COM10", "COM10.jpg"),
+    ] {
+        let o = ExportOptions { format, naming: "{title}".into(), ..Default::default() };
+        let mut p = named("IMG_1.cr2");
+        p.meta.title = title.into();
+        assert_eq!(o.file_name_for(&p, 1), want, "{title:?}");
+    }
+}
+
+/// A name holding a character Windows doesn't allow in a file name (a title `Why?` or `"Hi"` under `{title}`) or a
+/// control character (a line break in a title) is written with `_` there, as `/ \ :` are: Windows refuses the
+/// file, and so do the exFAT and SMB volumes macOS writes to.
+#[test]
+fn a_name_never_holds_a_character_a_file_name_cannot() {
+    for format in [ExportFormat::Jpeg, ExportFormat::Original] {
+        for title in ["Why?", "\"Hi\"", "a*b<c>d|e", "two\nlines\tand a tab"] {
+            let o = ExportOptions { format, naming: "{title}".into(), ..Default::default() };
+            let mut p = named("IMG_1.cr2");
+            p.meta.title = title.into();
+            let name = o.file_name_for(&p, 1);
+            assert!(!name.chars().any(|c| matches!(c, '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()), "{title:?} gave {name:?}");
+        }
+    }
+}
+
 /// A graphic is read within 8192 x 8192 pixels: a PNG header declaring more is refused before any pixel is allocated.
 #[test]
 fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
@@ -1728,4 +2123,336 @@ fn a_graphic_past_the_pixel_cap_is_refused_before_it_is_decoded() {
     let e = read_graphic(&path.to_string_lossy()).unwrap_err();
     assert!(e.contains("too large") || e.contains("10000"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two photos of one batch that get the same export name (a raw and the JPEG beside it, naming
+/// `{name}`) both reach the folder whatever the conflict policy: Overwrite and Skip are about files
+/// already on disk, not about a name an earlier photo of the same batch took.
+#[test]
+fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
+    let guard = crate::originals::OriginalGuard::default();
+    let exported = |bytes: &[u8]| Exported {
+        file_name: "IMG_0001.jpg".into(),
+        bytes: bytes.to_vec(),
+        width: 1,
+        height: 1,
+        sidecars: vec![("xmp", bytes.to_vec())],
+        gpu_fallback: None,
+        location_removed: None,
+    };
+    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |p: &str, b: &[u8]| {
+            written.push((p.to_string(), b.to_vec()));
+            Ok(())
+        };
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&|_| false), false);
+        for (i, bytes) in [b"raw", b"jpg"].into_iter().enumerate() {
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), "IMG_0001.jpg".into(), None, None, &guard, Ok(exported(bytes))).unwrap();
+        }
+        let out = std::mem::take(&mut placer.out);
+        drop(placer);
+        assert!(out.iter().all(|f| f.get("skipped").is_none() && f.get("error").is_none()), "{conflict:?}: {out:?}");
+        let paths: std::collections::HashSet<_> = written.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths.len(), written.len(), "{conflict:?}: a file of the batch was written over: {written:?}");
+        assert_eq!(written.len(), 4, "{conflict:?}: both photos and both sidecars: {written:?}");
+    }
+}
+
+/// With Overwrite, a name already on disk is still written over, and with Skip it is still
+/// skipped: the batch's own names don't change the policy for files that were there before.
+#[test]
+fn the_conflict_policy_still_applies_to_files_already_on_disk() {
+    let guard = crate::originals::OriginalGuard::default();
+    let exported = || Exported {
+        file_name: "a.jpg".into(),
+        bytes: b"new".to_vec(),
+        width: 1,
+        height: 1,
+        sidecars: Vec::new(),
+        gpu_fallback: None,
+        location_removed: None,
+    };
+    for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
+        let o = ExportOptions { conflict, ..Default::default() };
+        let to = Destination { dir: "out".into(), exact: None };
+        let mut written = Vec::new();
+        let mut write = |p: &str, _: &[u8]| {
+            written.push(p.to_string());
+            Ok(())
+        };
+        let exists = |p: &str| p == "out/a.jpg";
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::with_exists(&exists), false);
+        placer.place(lightcraft_catalog::PhotoId(1), "a.jpg".into(), None, None, &guard, Ok(exported())).unwrap();
+        drop(placer);
+        assert_eq!(written.first().map(String::as_str), want, "{conflict:?}");
+    }
+}
+
+/// Export `batch` (name, bytes) into `out` on a fake disk that holds `before` and tells letter case and Unicode forms
+/// apart or not (`blind`, as APFS: `Café` composed and decomposed are one name); the disk afterwards, sorted, and
+/// whether any photo was skipped or failed.
+fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])], conflict: Conflict) -> (Vec<(String, Vec<u8>)>, bool) {
+    use unicode_normalization::UnicodeNormalization;
+    let guard = crate::originals::OriginalGuard::default();
+    let fold = |a: &str| a.nfd().collect::<String>().to_lowercase();
+    let same = |a: &str, b: &str| if blind { fold(a) == fold(b) } else { a == b };
+    let o = ExportOptions { conflict, ..Default::default() };
+    let to = Destination { dir: "out".into(), exact: None };
+    let disk = std::cell::RefCell::new(before.iter().map(|(p, b)| (p.to_string(), b.to_vec())).collect::<Vec<_>>());
+    let mut write = |p: &str, b: &[u8]| {
+        let mut d = disk.borrow_mut();
+        d.retain(|(q, _)| !same(q, p));
+        d.push((p.to_string(), b.to_vec()));
+        Ok(())
+    };
+    let exists = |p: &str| disk.borrow().iter().any(|(q, _)| same(q, p));
+    let same_file = |a: &str, b: &str| same(a, b) && exists(a);
+    let mut placer = Placer::new(&o, &to, &mut write, Disk { exists: &exists, same_file: &same_file }, false);
+    for (i, (name, bytes)) in batch.iter().enumerate() {
+        let e = Exported {
+            file_name: name.to_string(),
+            bytes: bytes.to_vec(),
+            width: 1,
+            height: 1,
+            sidecars: Vec::new(),
+            gpu_fallback: None,
+            location_removed: None,
+        };
+        placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
+    }
+    let missed = placer.out.iter().any(|f| f.get("skipped").is_some() || f.get("error").is_some());
+    drop(placer);
+    let mut d = disk.into_inner();
+    d.sort();
+    (d, missed)
+}
+
+/// On a disk that doesn't tell letter case apart (macOS, Windows), two photos of one batch whose names differ only
+/// in case (titles `Sunset` and `sunset` named `{title}`) are one file: the second gets a number whatever the policy,
+/// as for the same name, instead of writing over the first (Overwrite) or being skipped because of it (Skip). Also
+/// when the folder already holds the file from an earlier export.
+#[test]
+fn photos_of_one_batch_whose_names_differ_only_in_case_never_replace_or_skip_each_other() {
+    // (also letters that are upper case already and fold to another one: the Kelvin sign, `ϴ`, `ẞ`)
+    for (first, second) in [("Sunset.jpg", "sunset.jpg"), ("\u{212a}.jpg", "k.jpg"), ("\u{3f4}.jpg", "\u{3b8}.jpg"), ("\u{1e9e}.jpg", "\u{df}.jpg")] {
+        let at = format!("out/{first}");
+        for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+            for before in [&[][..], &[(at.as_str(), &b"old"[..])][..]] {
+                // (Skip keeps the file that was there, and the second photo's name in another case is that file)
+                if conflict == Conflict::Skip && !before.is_empty() {
+                    continue;
+                }
+                let (disk, missed) = export_on_disk(true, before, &[(first, b"one"), (second, b"two")], conflict);
+                let ours = disk.iter().filter(|(_, b)| b.as_slice() != b"old").count();
+                assert!(!missed, "{first:?} {conflict:?} {before:?}: {disk:?}");
+                assert_eq!(ours, 2, "{first:?} {conflict:?} {before:?}: both photos are on disk: {disk:?}");
+            }
+        }
+    }
+}
+
+/// On a disk that tells letter case apart, `Sunset.jpg` and `sunset.jpg` (or `IMG_0001.JPG` and `img_0001.jpg`) are
+/// two files: one already in the folder is still overwritten (Overwrite) or kept (Skip), as any file on disk is, and
+/// no photo gets a number.
+#[test]
+fn on_a_case_sensitive_disk_names_that_differ_only_in_case_stay_two_files() {
+    for (first, second) in [("Sunset.jpg", "sunset.jpg"), ("IMG_0001.JPG", "img_0001.jpg")] {
+        let at = |n: &str| format!("out/{n}");
+        for conflict in [Conflict::Overwrite, Conflict::Skip] {
+            for before in [&[][..], &[(at(second).as_str(), &b"old"[..])][..]] {
+                let (disk, _) = export_on_disk(false, before, &[(first, b"one"), (second, b"two")], conflict);
+                let kept = if conflict == Conflict::Skip && !before.is_empty() { b"old".to_vec() } else { b"two".to_vec() };
+                let mut want = vec![(at(first), b"one".to_vec()), (at(second), kept)];
+                want.sort();
+                assert_eq!(disk, want, "{conflict:?} {before:?}");
+            }
+        }
+    }
+}
+
+/// A name with an accent comes composed (`é`, U+00E9) or decomposed (`e` and U+0301): names read from macOS often are
+/// decomposed, typed titles composed. On a disk that doesn't tell the two forms apart (APFS, HFS+), two photos of one
+/// batch whose names differ only so are one file: the second gets a number whatever the policy, as for the same name.
+/// Also when the folder already holds the file from an earlier export.
+#[test]
+fn photos_of_one_batch_whose_names_differ_only_in_unicode_form_never_replace_or_skip_each_other() {
+    for (first, second) in [("Caf\u{e9}.jpg", "Cafe\u{301}.jpg"), ("\u{d55c}\u{ac15}.jpg", "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1161}\u{11bc}.jpg")] {
+        for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
+            let at = format!("out/{first}");
+            for before in [&[][..], &[(at.as_str(), &b"old"[..])][..]] {
+                // (Skip keeps the file that was there, and the second photo's name in another form is that file)
+                if conflict == Conflict::Skip && !before.is_empty() {
+                    continue;
+                }
+                let (disk, missed) = export_on_disk(true, before, &[(first, b"one"), (second, b"two")], conflict);
+                let ours = disk.iter().filter(|(_, b)| b.as_slice() != b"old").count();
+                assert!(!missed, "{first:?} {conflict:?} {before:?}: {disk:?}");
+                assert_eq!(ours, 2, "{first:?} {conflict:?} {before:?}: both photos are on disk: {disk:?}");
+            }
+        }
+    }
+}
+
+/// On a disk that tells Unicode forms apart (most Linux file systems, NTFS), a composed and a decomposed `Café.jpg`
+/// are two files: no photo gets a number, and one already in the folder is still overwritten (Overwrite) or kept
+/// (Skip).
+#[test]
+fn on_a_disk_that_tells_unicode_forms_apart_composed_and_decomposed_names_stay_two_files() {
+    let (first, second) = ("Caf\u{e9}.jpg", "Cafe\u{301}.jpg");
+    let at = |n: &str| format!("out/{n}");
+    for conflict in [Conflict::Overwrite, Conflict::Skip] {
+        for before in [&[][..], &[(at(second).as_str(), &b"old"[..])][..]] {
+            let (disk, _) = export_on_disk(false, before, &[(first, b"one"), (second, b"two")], conflict);
+            let kept = if conflict == Conflict::Skip && !before.is_empty() { b"old".to_vec() } else { b"two".to_vec() };
+            let mut want = vec![(at(first), b"one".to_vec()), (at(second), kept)];
+            want.sort();
+            assert_eq!(disk, want, "{conflict:?} {before:?}");
+        }
+    }
+}
+
+/// The same on the disk the tests run on: a composed and a decomposed `Café.jpg` exported twice with Overwrite keep
+/// both photos, in two files (APFS on macOS takes the names for one file: fails without the batch telling them
+/// apart; a Linux disk that tells them apart: passes either way).
+#[test]
+fn names_that_differ_only_in_unicode_form_keep_both_photos_on_the_real_disk() {
+    names_keep_both_photos_on_the_real_disk("unicode-form", "Caf\u{e9}.jpg", "Cafe\u{301}.jpg");
+}
+
+/// The same on the disk the tests run on, whichever kind it is (APFS on macOS doesn't tell case apart, most Linux
+/// file systems do): two exports of `Sunset.jpg` and `sunset.jpg` (or Greek `Φως.jpg` and `ΦΩΣ.jpg`, whose lower
+/// case differs in the final sigma, or the Kelvin sign and `k`, whose upper case differs) with Overwrite keep both
+/// photos, in two files.
+#[test]
+fn names_that_differ_only_in_case_keep_both_photos_on_the_real_disk() {
+    let folds = [("kelvin", "\u{212a}.jpg", "k.jpg"), ("theta", "\u{3f4}.jpg", "\u{3b8}.jpg"), ("sharp-s", "\u{1e9e}.jpg", "\u{df}.jpg")];
+    for (tag, first, second) in [("latin", "Sunset.jpg", "sunset.jpg"), ("greek", "Φως.jpg", "ΦΩΣ.jpg")].into_iter().chain(folds) {
+        names_keep_both_photos_on_the_real_disk(tag, first, second);
+    }
+}
+
+fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str) {
+    let dir = std::env::temp_dir().join(format!("lc-export-case-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = crate::originals::OriginalGuard::default();
+    let o = ExportOptions { conflict: Conflict::Overwrite, ..Default::default() };
+    let to = Destination { dir: dir.to_string_lossy().into_owned(), exact: None };
+    for round in 0..2 {
+        let mut write = crate::export::write_file;
+        let mut placer = Placer::new(&o, &to, &mut write, Disk::native(), false);
+        for (i, (name, bytes)) in [(first, b"one"), (second, b"two")].into_iter().enumerate() {
+            let e = Exported {
+                file_name: name.into(),
+                bytes: bytes.to_vec(),
+                width: 1,
+                height: 1,
+                sidecars: Vec::new(),
+                gpu_fallback: None,
+                location_removed: None,
+            };
+            placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
+        }
+        assert!(placer.out.iter().all(|f| f.get("path").is_some()), "round {round}: {:?}", placer.out);
+        drop(placer);
+        let mut on_disk: Vec<Vec<u8>> = std::fs::read_dir(&dir).unwrap().map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect();
+        on_disk.sort();
+        assert_eq!(on_disk, vec![b"one".to_vec(), b"two".to_vec()], "{first} and {second}, round {round}: both photos, in two files");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What was shot on film is embedded as `lc:` properties. Make, Model and LensModel stay the scanner's unless the
+/// export is told to write the film camera there: then they name the film camera and lens, the scanner is kept in
+/// `lc:scanCamera` and `lc:scanLens`, and reading the file back puts the scanner back as the photo's camera.
+#[test]
+fn film_notes_are_embedded_and_the_film_camera_replaces_the_scanner_only_when_asked() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.lens_make, p.meta.lens) = ("Optik".into(), "Scanner lens".into());
+    (p.meta.film_stock, p.meta.film_camera, p.meta.film_lens) = ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
+    let embedded = |o: &ExportOptions| {
+        let m = export_metadata(&p, &Catalog::new(), o).unwrap();
+        let jpg = encode_with_metadata(&test_image(), o, Some(&m)).unwrap();
+        let xmp = lightcraft_meta::embedded(&jpg).xmp.expect("an XMP packet");
+        (lightcraft_meta::extract(&jpg), lightcraft_meta::parse_xmp(&xmp).unwrap().metadata.film, xmp)
+    };
+
+    let (exif, film, _) = embedded(&ExportOptions::default());
+    assert_eq!((exif.make.as_deref(), exif.model.as_deref(), exif.lens_model.as_deref()), (Some("Epson"), Some("V600"), Some("Scanner lens")));
+    assert_eq!(
+        (film.stock.as_deref(), film.camera.as_deref(), film.lens.as_deref()),
+        (Some("Portra 400"), Some("Pentax K1000"), Some("SMC 50mm f/2"))
+    );
+    assert_eq!((film.scan_camera, film.scan_lens), (None, None));
+
+    let no_camera = ExportOptions { metadata: MetadataPolicy::AllExceptCamera, ..Default::default() };
+    let (_, film, _) = embedded(&no_camera);
+    assert_eq!((film.stock.as_deref(), film.camera, film.lens), (Some("Portra 400"), None, None), "the stock is not camera identity");
+
+    let as_exif = ExportOptions { film_camera_as_exif: true, ..Default::default() };
+    let (exif, film, xmp) = embedded(&as_exif);
+    assert_eq!((exif.make, exif.model.as_deref(), exif.lens_model.as_deref()), (None, Some("Pentax K1000"), Some("SMC 50mm f/2")));
+    assert_eq!((film.scan_camera.as_deref(), film.scan_lens.as_deref()), (Some("Epson V600"), Some("Scanner lens")));
+    // the option does nothing under a policy that leaves the camera out
+    let (exif, _, _) = embedded(&ExportOptions { film_camera_as_exif: true, ..no_camera });
+    assert_eq!(exif.model, None);
+
+    // read back, as an import does: the file's Exif now says Pentax K1000, the packet says what it replaced
+    let mut back = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+    let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+    crate::sidecar::merge_into(&mut back, &sc, &[], "now");
+    assert_eq!((back.meta.make.as_str(), back.meta.camera.as_str()), ("Epson", "Epson V600"), "camera and its make come back as they were");
+    assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), ("Optik", "Scanner lens"));
+    assert_eq!((back.meta.film_camera.as_str(), back.meta.film_stock.as_str()), ("Pentax K1000", "Portra 400"));
+
+    // a scanner field that was blank stays blank on re-import, and a lens maker comes back without a lens name
+    for (camera, lens_make, lens) in [("", "", ""), ("Epson V600", "Optik", "")] {
+        let mut q = p.clone();
+        q.meta.camera = camera.into();
+        q.meta.make = if camera.is_empty() { String::new() } else { "Epson".into() };
+        (q.meta.lens_make, q.meta.lens) = (lens_make.into(), lens.into());
+        let m = export_metadata(&q, &Catalog::new(), &as_exif).unwrap();
+        let jpg = encode_with_metadata(&test_image(), &as_exif, Some(&m)).unwrap();
+        let xmp = lightcraft_meta::embedded(&jpg).xmp.expect("an XMP packet");
+        let mut back = Photo::new(PhotoId(3), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+        (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+        let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+        crate::sidecar::merge_into(&mut back, &sc, &[], "now");
+        assert_eq!((back.meta.camera.as_str(), back.meta.make.as_str()), (camera, q.meta.make.as_str()), "camera {camera:?}");
+        assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), (lens_make, lens), "lens {lens:?}");
+    }
+}
+
+/// `filmCameraAsExif` is a stored export option: off unless given, and refused when it is not a boolean.
+#[test]
+fn film_camera_as_exif_is_an_off_by_default_boolean_option() {
+    assert!(!ExportOptions::from_json(&json!({})).film_camera_as_exif);
+    assert!(ExportOptions::from_json(&json!({"filmCameraAsExif": true})).film_camera_as_exif);
+    assert!(ExportOptions::from_params(&json!({"filmCameraAsExif": "yes"})).is_err());
+}
+
+/// `filmCameraAsExif` replaces the scanner in Exif only where the file keeps it in XMP: an AVIF has no XMP, so its Exif
+/// keeps the scanner's Make and Model, while a JPEG gets the film camera.
+#[test]
+fn film_camera_as_exif_keeps_the_scanner_in_a_format_without_xmp() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.film_camera, p.meta.film_lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+    let exif_of = |format| {
+        let o = ExportOptions { format, film_camera_as_exif: true, ..Default::default() };
+        let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
+        let file = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
+        lightcraft_meta::extract(&file)
+    };
+    let avif = exif_of(ExportFormat::Avif);
+    assert_eq!((avif.make.as_deref(), avif.model.as_deref()), (Some("Epson"), Some("V600")));
+    let jpeg = exif_of(ExportFormat::Jpeg);
+    assert_eq!((jpeg.make, jpeg.model.as_deref()), (None, Some("Pentax K1000")));
 }

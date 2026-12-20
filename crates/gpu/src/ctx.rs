@@ -38,8 +38,8 @@ const MODULES: &[Module] = &[
         entries: &["gauss_h", "gauss_v"],
     },
     Module {
-        src: include_str!("wgsl/resize.wgsl"),
-        bindings: &[("src", false, "f32"), ("table", false, "u32"), ("dst", true, "f32")],
+        src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/resize.wgsl")),
+        bindings: &[("src", false, "f32"), ("table", false, "u32"), ("dst", true, "f32"), ("completed", true, "atomic<u32>")],
         entries: &["resize_h", "resize_v"],
     },
     Module {
@@ -47,12 +47,13 @@ const MODULES: &[Module] = &[
         bindings: &[("a", false, "f32"), ("b", false, "f32"), ("c", false, "f32"), ("dst", true, "f32")],
         entries: &[
             "log_lum_k",
+            "log_lum_pos_k",
             "dark_k",
             "guided_pre",
             "guided_ab",
             "guided_apply",
             "clamp_between_k",
-            "wb_k",
+            "clamp_rgb_k",
             "nr_lum",
             "chroma_k",
             "nr_col",
@@ -84,7 +85,15 @@ const MODULES: &[Module] = &[
     },
     Module {
         src: include_str!("wgsl/spot.wgsl"),
-        bindings: &[("img", true, "f32"), ("pts", false, "f32"), ("al", true, "f32"), ("sp", true, "f32"), ("df", true, "f32"), ("wt", true, "f32")],
+        bindings: &[
+            ("img", true, "f32"),
+            ("pts", false, "f32"),
+            ("al", true, "f32"),
+            ("sp", true, "f32"),
+            ("df", true, "f32"),
+            ("wt", true, "f32"),
+            ("orig", false, "f32"),
+        ],
         entries: &["spot_prep", "spot_apply", "spot_score"],
     },
     Module { src: include_str!("wgsl/hist.wgsl"), bindings: &[("px", false, "u32"), ("bins", true, "atomic<u32>")], entries: &["histogram"] },
@@ -99,9 +108,9 @@ const MODULES: &[Module] = &[
         entries: &["unwritten", "pad_rows"],
     },
     Module {
-        src: include_str!("wgsl/geom.wgsl"),
-        bindings: &[("src", false, "f32"), ("dst", true, "f32"), ("coverage", false, "u32")],
-        entries: &["orient", "sample_affine", "sample_warp"],
+        src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/geom.wgsl")),
+        bindings: &[("src", false, "f32"), ("dst", true, "f32"), ("coverage", false, "u32"), ("completed", true, "atomic<u32>")],
+        entries: &["orient", "sample_affine", "sample_warp", "wb_k"],
     },
 ];
 
@@ -368,6 +377,10 @@ static RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The render device is lost: wgpu's `poll` panics from then on, so [`Gpu::poll`] stops calling it.
 /// Other failures that retire the GPU leave the device usable for releasing its buffers.
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+/// Whether wgpu reported the render device lost.
+pub(crate) fn device_lost() -> bool {
+    DEVICE_LOST.load(Ordering::Relaxed)
+}
 /// Bytes in the free pool.
 static POOLED: AtomicU64 = AtomicU64::new(0);
 /// Most bytes kept in the free pool (see [`crate::set_pool_limit`]).
@@ -428,6 +441,18 @@ fn constants() -> String {
         let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
         s += &format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "));
     }
+    {
+        use lightcraft_pipeline::hs_range as hr;
+        s += &format!(
+            "const HS_H_AMP: f32 = {:?};\nconst HS_H_SPAN: f32 = {:?};\nconst HS_H_POW: f32 = {:?};\nconst HS_H_REACH: f32 = {:?};\nconst HS_H_AMP_MIN: f32 = {:?};\nconst HS_H_SPAN_MAX: f32 = {:?};\n",
+            hr::H_AMP,
+            hr::H_SPAN,
+            hr::H_POW,
+            hr::H_REACH,
+            hr::H_AMP_MIN,
+            hr::H_SPAN_MAX
+        );
+    }
     s += &format!(
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\n"
     );
@@ -484,14 +509,8 @@ impl Gpu {
     /// Create a device on the best available adapter (no software adapter unless
     /// `LIGHTCRAFT_GPU_ALLOW_SOFTWARE`), or why there is none.
     pub fn new(backends: wgpu::Backends) -> Result<Gpu, String> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         // only these drivers are loaded (`crate::backend`: never Vulkan on Windows unless asked)
-        desc.backends = backends;
-        // DX12 shaders compile with FXC (issue #471)
-        desc.backend_options = crate::backend::backend_options();
-        // no indirect-call validation pipeline: Intel Metal fails to compile it (#250)
-        desc.flags = crate::backend::instance_flags_from_env(desc.flags);
-        let instance = wgpu::Instance::new(desc);
+        let instance = crate::backend::compute_instance(backends);
         // the card LIGHTCRAFT_GPU_ADAPTER names, else the high-performance one
         let adapter = crate::backend::pick_adapter(&instance, backends)?;
         let info = adapter.get_info();
@@ -695,17 +714,16 @@ impl Gpu {
         }
         let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
         if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64).filter(|s| s.get() % wgpu::COPY_BUFFER_ALIGNMENT == 0) {
-            // through the queue: the bytes are copied once, into a staging buffer the next submission copies from, in
-            // parallel parts (`create_buffer_init` zeroes a staging buffer first and copies over that, two passes on
-            // one thread over a full-size photo's ~290 MB)
+            // through the queue: the bytes are copied once, into a staging buffer the next submission copies from, on
+            // the calling thread when small and over a few threads when large (`create_buffer_init` zeroes a staging
+            // buffer first and copies over that, two passes on one thread over a full-size photo's ~290 MB)
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size.get(), usage, mapped_at_creation: false });
             if let Some(mut view) = self.queue.write_buffer_with(&buf, 0, size) {
-                const PART: usize = 1 << 20;
                 {
                     let (whole, mut tail) = view.slice(..).into_chunks::<PART>();
                     let (src, src_tail) = bytes.as_chunks::<PART>();
                     let mut parts: Vec<_> = whole.into_iter().zip(src).map(Some).collect();
-                    lightcraft_raster::par_rows(&mut parts, 1, |_, part| {
+                    lightcraft_raster::par_rows(&mut parts, copy_chunks_per_task(bytes.len()), |_, part| {
                         for (d, s) in part.iter_mut().filter_map(Option::take) {
                             wgpu::WriteOnly::<[u8]>::from(d).copy_from_slice(s);
                         }
@@ -820,7 +838,7 @@ impl Gpu {
     }
 
     /// Record kernel `name` with parameters `p` over buffers `bufs` (None = unused binding).
-    pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
+    pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3], completed: Option<&Buf>) {
         if failed() {
             return; // the render is redone on the CPU: don't spend the GPU on it
         }
@@ -836,6 +854,13 @@ impl Gpu {
             return;
         }
         let params = self.init_buffer(bytemuck::cast_slice(if p.is_empty() { &[0u32] } else { p }), wgpu::BufferUsages::STORAGE);
+        // Finish checks the count on the device. No mid-render CPU readback or extra
+        // storage binding (finish already uses all ten on some adapters).
+        if let Some(count) = completed
+            && let Some(i) = crate::params::index("GRID_DONE")
+        {
+            enc.copy_buffer_to_buffer(count.raw(), 0, &params, i as u64 * 4, 4);
+        }
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }];
         for (i, b) in bufs.iter().enumerate() {
             let buf = b.map(|b| b.raw()).unwrap_or(&self.dummy);
@@ -913,14 +938,15 @@ impl Gpu {
             Ok(d) => d,
             Err(e) => return failed(format!("{e:?}")),
         };
-        // copied out in parallel parts: one thread reads mapped memory slowly (~2 GB/s, so ~45 ms for a 24 MP
-        // export's pixels), and the new vector's pages are first touched there too
+        // one thread reads mapped memory slowly (~2 GB/s, so ~45 ms for a 24 MP export's pixels), and the new
+        // vector's pages are first touched there too: a large copy is split over a few threads, a small one runs
+        // on the calling thread
         let src: &[u8] = &data;
         // (`len` counts 32-bit words: as many `T` as they fill)
         let mut out = vec![<T as bytemuck::Zeroable>::zeroed(); src.len() / std::mem::size_of::<T>().max(1)];
-        const PART: usize = 1 << 20;
-        lightcraft_raster::par_rows(bytemuck::cast_slice_mut::<T, u8>(&mut out), PART, |k, part| {
-            if let Some(s) = src.get(k * PART..k * PART + part.len()) {
+        let part_size = PART * copy_chunks_per_task(src.len());
+        lightcraft_raster::par_rows(bytemuck::cast_slice_mut::<T, u8>(&mut out), part_size, |k, part| {
+            if let Some(s) = src.get(k * part_size..k * part_size + part.len()) {
                 part.copy_from_slice(s);
             }
         });
@@ -931,6 +957,22 @@ impl Gpu {
         self.pool([staging]);
         out
     }
+}
+
+/// Chunk size of the copies into and out of mapped staging memory.
+const PART: usize = 1 << 20;
+/// A copy below this many bytes runs as one task, and a parallel task copies at least this much where it can. Mapped
+/// memory (PCIe) is the limit, not the CPU: spreading a small copy over the whole pool only turns waiting into CPU
+/// time (#5289).
+const COPY_TASK_MIN: usize = 16 << 20;
+/// Most tasks one copy is split into: large exports still go parallel, over a few threads.
+const COPY_TASKS_MAX: usize = 4;
+
+/// How many consecutive `PART` chunks one parallel task copies for a copy of `bytes`.
+fn copy_chunks_per_task(bytes: usize) -> usize {
+    let chunks = bytes.div_ceil(PART).max(1);
+    let tasks = (bytes / COPY_TASK_MIN).clamp(1, COPY_TASKS_MAX);
+    chunks.div_ceil(tasks)
 }
 
 /// Longest wait for a render's GPU work: beyond it the render fails over to the CPU (drivers
@@ -957,8 +999,13 @@ fn limits_override() -> Option<(u64, u64)> {
     parse_limits(&std::env::var("LIGHTCRAFT_GPU_LIMITS").ok()?)
 }
 
-/// `limits` lowered to `cap` ([`limits_override`]: storage binding bytes, buffer bytes).
+/// The largest buffer the shaders can index: wgpu's Metal backend hands each binding's size to the bounds checks as a u32, so bytes past 4 GiB read as out of bounds (#5086).
+const SHADER_BUFFER_CAP: u64 = (1 << 32) - wgpu::COPY_BUFFER_ALIGNMENT;
+
+/// `limits` lowered to [`SHADER_BUFFER_CAP`] (4 GiB, on every backend; a bigger buffer renders on the CPU) and to `cap` ([`limits_override`]: storage binding bytes, buffer bytes).
 fn capped(mut limits: wgpu::Limits, cap: Option<(u64, u64)>) -> wgpu::Limits {
+    limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(SHADER_BUFFER_CAP);
+    limits.max_buffer_size = limits.max_buffer_size.min(SHADER_BUFFER_CAP);
     if let Some((binding, buffer)) = cap {
         limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(binding);
         limits.max_buffer_size = limits.max_buffer_size.min(buffer);
@@ -1084,8 +1131,11 @@ pub(crate) enum FailKind {
     OutOfMemory,
     /// The image came back entirely black: redone on the CPU in case the GPU dropped work.
     Blank,
-    /// Device error or loss, readback failure, incomplete image: the GPU is not used again.
+    /// Device error or loss, readback failure: the GPU is not used again.
     Fatal,
+    /// The image came back with pixels the kernels never wrote (a driver that dropped work): handled
+    /// as [`FailKind::Fatal`], and remembered for the next launch.
+    Incomplete,
 }
 
 #[derive(Clone, Debug)]
@@ -1218,6 +1268,201 @@ mod tests {
         }
     }
 
+    /// The finish kernel holds a colour to a colour table's space (`lut_hold`: powers and two matrix products) only
+    /// for a table that clips to it in HDR, behind a branch of its own: never inside a `select` (which evaluates both
+    /// sides) or anywhere else every pixel with a table on would pay for it. Before, it sat in a `select`.
+    #[test]
+    fn the_finish_kernel_holds_to_a_tables_space_only_in_a_branch_of_its_own() {
+        use wgpu::naga::{Block, Function, Handle, Statement};
+        // (the calls of `hold` the block makes outside a branch whose block calls nothing else)
+        fn unguarded(b: &Block, hold: Handle<Function>, out: &mut usize) {
+            for st in b.iter() {
+                match st {
+                    Statement::Call { function, .. } if *function == hold => *out += 1,
+                    Statement::If { accept, reject, .. } => {
+                        for side in [accept, reject] {
+                            let calls: Vec<_> =
+                                side.iter().filter_map(|s| if let Statement::Call { function, .. } = s { Some(*function) } else { None }).collect();
+                            if calls != [hold] {
+                                unguarded(side, hold, out);
+                            }
+                        }
+                    }
+                    Statement::Block(inner) => unguarded(inner, hold, out),
+                    Statement::Loop { body, continuing, .. } => {
+                        unguarded(body, hold, out);
+                        unguarded(continuing, hold, out);
+                    }
+                    Statement::Switch { cases, .. } => cases.iter().for_each(|c| unguarded(&c.body, hold, out)),
+                    _ => {}
+                }
+            }
+        }
+        let finish = super::MODULES.iter().find(|m| m.src.contains("fn lut_hold(")).unwrap();
+        let module = wgpu::naga::front::wgsl::parse_str(&super::module_source(finish, &super::constants())).unwrap();
+        let hold = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("lut_hold")).unwrap().0;
+        let mut out = 0;
+        for (_, f) in module.functions.iter() {
+            unguarded(&f.body, hold, &mut out);
+        }
+        for e in &module.entry_points {
+            unguarded(&e.function.body, hold, &mut out);
+        }
+        assert_eq!(out, 0, "`lut_hold` runs outside a branch of its own");
+        assert!(super::MODULES.iter().all(|m| !m.src.contains("select(e, lut_hold(")));
+    }
+
+    /// Whether expression `h` of function `f` (of `module`) is the clipping-HDR condition, read from the parsed
+    /// function, not its text (a comment or another function can't stand in for it): `hdr && pu(F_LUT_CLIP) != 0u`,
+    /// `hdr` being `peak > 1.0` and `peak` being `pf(F_PEAK)`, each a named `let` of `f`. The parser turns `&&` into a
+    /// local variable that only an `if (hdr)` stores to: the flag's test when it holds, `false` when it doesn't.
+    fn is_clipping_hdr(module: &wgpu::naga::Module, f: &wgpu::naga::Function, h: wgpu::naga::Handle<wgpu::naga::Expression>) -> bool {
+        use wgpu::naga::{BinaryOperator as Op, Block, Expression as E, Expression, Handle, Literal, LocalVariable, Statement};
+        // every store to local `v` in `b`: (the condition of the `if` it is directly in, whether in its accept side,
+        // the value), the condition `None` for a store outside any `if`
+        type Stores = Vec<(Option<Handle<Expression>>, bool, Handle<Expression>)>;
+        fn stores(f: &wgpu::naga::Function, b: &Block, v: Handle<LocalVariable>, at: (Option<Handle<Expression>>, bool), out: &mut Stores) {
+            for st in b.iter() {
+                match st {
+                    Statement::Store { pointer, value } if matches!(f.expressions[*pointer], E::LocalVariable(w) if w == v) => {
+                        out.push((at.0, at.1, *value))
+                    }
+                    Statement::If { condition, accept, reject } => {
+                        stores(f, accept, v, (Some(*condition), true), out);
+                        stores(f, reject, v, (Some(*condition), false), out);
+                    }
+                    Statement::Block(inner) => stores(f, inner, v, (None, false), out),
+                    Statement::Loop { body, continuing, .. } => {
+                        stores(f, body, v, (None, false), out);
+                        stores(f, continuing, v, (None, false), out);
+                    }
+                    Statement::Switch { cases, .. } => cases.iter().for_each(|c| stores(f, &c.body, v, (None, false), out)),
+                    _ => {}
+                }
+            }
+        }
+        fn call_args(b: &Block, result: Handle<Expression>) -> Option<(Handle<wgpu::naga::Function>, &[Handle<Expression>])> {
+            b.iter().find_map(|st| match st {
+                Statement::Call { function, arguments, result: Some(r) } if *r == result => Some((*function, arguments.as_slice())),
+                Statement::If { accept, reject, .. } => call_args(accept, result).or_else(|| call_args(reject, result)),
+                Statement::Block(inner) => call_args(inner, result),
+                Statement::Loop { body, continuing, .. } => call_args(body, result).or_else(|| call_args(continuing, result)),
+                Statement::Switch { cases, .. } => cases.iter().find_map(|c| call_args(&c.body, result)),
+                _ => None,
+            })
+        }
+        let named = |h: Handle<Expression>, name: &str| f.named_expressions.get(&h).is_some_and(|n| n == name);
+        // `h` is a call of the function named `func` with the module constant named `arg` as its one argument
+        let call = |h: Handle<Expression>, func: &str, arg: &str| {
+            let E::CallResult(_) = f.expressions[h] else { return false };
+            call_args(&f.body, h).is_some_and(|(fun, args)| {
+                module.functions[fun].name.as_deref() == Some(func)
+                    && matches!(args, [a] if matches!(f.expressions[*a], E::Constant(c) if module.constants[c].name.as_deref() == Some(arg)))
+            })
+        };
+        let E::Load { pointer } = f.expressions[h] else { return false };
+        let E::LocalVariable(v) = f.expressions[pointer] else { return false };
+        let mut all = Vec::new();
+        stores(f, &f.body, v, (None, false), &mut all);
+        let [(Some(c0), true, test), (Some(c1), false, other)] = all[..] else { return false };
+        let E::Binary { op: Op::Greater, left: peak, right: one } = f.expressions[c0] else { return false };
+        let E::Binary { op: Op::NotEqual, left: flag, right: zero } = f.expressions[test] else { return false };
+        c0 == c1
+            && named(c0, "hdr")
+            && named(peak, "peak")
+            && call(peak, "pf", "F_PEAK")
+            && matches!(f.expressions[one], E::Literal(Literal::F32(v)) if v == 1.0)
+            && call(flag, "pu", "F_LUT_CLIP")
+            && matches!(f.expressions[zero], E::Literal(Literal::U32(0)))
+            && matches!(f.expressions[other], E::Literal(Literal::Bool(false)))
+            && f.local_variables[v].init.is_none()
+    }
+
+    /// The calls of `lut_hold` in finish module source `src`, and how many of them can run outside the clipping-HDR
+    /// condition: not inside the accept side of an `if (clips)`, `clips` being an entry point's named expression that
+    /// [`is_clipping_hdr`] (a call in any other function can't be traced to it, and with no such `clips` no branch
+    /// guards a call, so those count as outside).
+    fn holds_outside_clipping_hdr(src: &str) -> (usize, usize) {
+        use wgpu::naga::{Block, Expression, Function, Handle, Statement};
+        fn walk(b: &Block, hold: Handle<Function>, clips: Option<Handle<Expression>>, guarded: bool, n: &mut (usize, usize)) {
+            for st in b.iter() {
+                match st {
+                    Statement::Call { function, .. } if *function == hold => {
+                        n.1 += 1;
+                        if !guarded {
+                            n.0 += 1;
+                        }
+                    }
+                    Statement::If { condition, accept, reject } => {
+                        walk(accept, hold, clips, guarded || Some(*condition) == clips, n);
+                        walk(reject, hold, clips, guarded, n);
+                    }
+                    Statement::Block(inner) => walk(inner, hold, clips, guarded, n),
+                    Statement::Loop { body, continuing, .. } => {
+                        walk(body, hold, clips, guarded, n);
+                        walk(continuing, hold, clips, guarded, n);
+                    }
+                    Statement::Switch { cases, .. } => cases.iter().for_each(|c| walk(&c.body, hold, clips, guarded, n)),
+                    _ => {}
+                }
+            }
+        }
+        let module = wgpu::naga::front::wgsl::parse_str(src).unwrap();
+        let hold = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("lut_hold")).unwrap().0;
+        let mut n = (0, 0);
+        for (_, f) in module.functions.iter() {
+            walk(&f.body, hold, None, false, &mut n);
+        }
+        for e in &module.entry_points {
+            let clips = e
+                .function
+                .named_expressions
+                .iter()
+                .find(|(h, name)| name.as_str() == "clips" && is_clipping_hdr(&module, &e.function, **h))
+                .map(|(h, _)| *h);
+            walk(&e.function.body, hold, clips, false, &mut n);
+        }
+        n
+    }
+
+    /// Every `lut_hold` call in the finish kernel runs only under the clipping-HDR condition (`clips`): a hold under
+    /// another condition (the table being on, or HDR alone), even in a branch of its own, holds colours a table that
+    /// extends its space, or an SDR render, must keep. The check itself is shown to catch such a hold.
+    #[test]
+    fn the_finish_kernel_holds_to_a_tables_space_only_for_a_table_that_clips_in_hdr() {
+        let finish = super::MODULES.iter().find(|m| m.src.contains("fn lut_hold(")).unwrap();
+        let src = super::module_source(finish, &super::constants());
+        let (outside, calls) = holds_outside_clipping_hdr(&src);
+        assert!(calls > 0, "the kernel holds a colour somewhere");
+        assert_eq!(outside, 0, "`lut_hold` runs outside the clipping-HDR condition");
+        let guarded = "if (clips) {\n            held = lut_hold(e);";
+        assert!(src.contains(guarded), "the hold the check is shown against");
+        for (name, moved) in [
+            ("under the table being on", "if (pu(F_LUT) != 0u) {\n            held = lut_hold(e);"),
+            ("under HDR alone", "if (hdr) {\n            held = lut_hold(e);"),
+            ("for every pixel", "held = lut_hold(e);\n        if (clips) {"),
+        ] {
+            assert!(holds_outside_clipping_hdr(&src.replace(guarded, moved)).0 > 0, "a hold {name} is caught");
+        }
+        // `clips` must be the clipping-HDR condition in the parsed kernel: its definition surviving only in a comment,
+        // or with `hdr` or the clip flag swapped out, is caught
+        let clips = "let clips = hdr && pu(F_LUT_CLIP) != 0u;";
+        assert!(src.contains(clips), "the definition the check is shown against");
+        for (name, changed) in [
+            ("only in a comment", "let clips = pu(F_LUT) != 0u; // let clips = hdr && pu(F_LUT_CLIP) != 0u;"),
+            ("without HDR", "let clips = true && pu(F_LUT_CLIP) != 0u;"),
+            ("on another flag", "let clips = hdr && pu(F_LUT) != 0u;"),
+            ("on HDR alone", "let clips = hdr && 1u != 0u;"),
+        ] {
+            let mutated = src.replace(clips, changed);
+            assert!(holds_outside_clipping_hdr(&mutated).0 > 0, "`clips` defined {name} is caught");
+        }
+        let hdr = "let hdr = peak > 1.0;";
+        assert!(src.contains(hdr), "the `hdr` the check is shown against");
+        let mutated = src.replace(hdr, "let hdr = peak > 0.0; // let hdr = peak > 1.0;");
+        assert!(holds_outside_clipping_hdr(&mutated).0 > 0, "`hdr` true for SDR is caught");
+    }
+
     #[test]
     fn limits_override_parses() {
         assert_eq!(super::parse_limits("webgpu"), Some((128 << 20, 256 << 20)));
@@ -1255,6 +1500,19 @@ mod tests {
         assert!(g.window);
         assert_eq!(g.limit(), 8 << 20, "the cap applies to the adopted device");
         assert!(1024 * 1024 * 3 * 4 > g.limit(), "a 12 MiB buffer is over it");
+    }
+
+    /// #5086: on Metal a binding's size reaches the shaders as a u32, so no buffer past 4 GiB is allowed.
+    #[test]
+    fn no_buffer_is_allowed_past_what_the_shaders_can_index() {
+        let huge = wgpu::Limits { max_storage_buffer_binding_size: 16 << 30, max_buffer_size: 16 << 30, ..wgpu::Limits::default() };
+        let c = super::capped(huge, None);
+        assert!(c.max_storage_buffer_binding_size < 1 << 32 && c.max_buffer_size < 1 << 32);
+        let rgb_f32_700mp = 80890u64 * 8618 * 3 * 4;
+        assert!(rgb_f32_700mp > c.max_storage_buffer_binding_size.min(c.max_buffer_size));
+        let small = wgpu::Limits { max_storage_buffer_binding_size: 1 << 30, max_buffer_size: 1 << 31, ..wgpu::Limits::default() };
+        let c = super::capped(small, None);
+        assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 30, 1 << 31));
     }
 
     /// A device as eframe makes the window's (the adapter's own limits).
@@ -1330,15 +1588,32 @@ mod tests {
         Some(stdout)
     }
 
-    /// An upload reaches the device whole: it is copied into staging memory in parallel parts, the last one
-    /// shorter than the others (and a small upload is that last part alone).
+    /// A small copy is one task and a large one a few, never more, and the task count never falls as the size grows.
+    #[test]
+    fn copies_split_over_few_tasks() {
+        let tasks = |bytes: usize| bytes.div_ceil(super::PART).max(1).div_ceil(super::copy_chunks_per_task(bytes));
+        for bytes in [0, 1, 11_500_000, super::COPY_TASK_MIN - 1] {
+            assert!(tasks(bytes) == 1, "{bytes} bytes");
+        }
+        let large = tasks(290_000_000);
+        assert!(large > 1 && large <= super::COPY_TASKS_MAX, "{large} tasks");
+        let mut prev = 0;
+        for bytes in (0..600usize << 20).step_by(777_777) {
+            let t = tasks(bytes);
+            assert!(t >= prev && t <= super::COPY_TASKS_MAX, "{bytes} bytes: {t} tasks after {prev}");
+            prev = t;
+        }
+    }
+
+    /// An upload reaches the device whole: it is copied into staging memory in parts, the last one shorter than
+    /// the others (a small upload is that last part alone), and a copy above the single-task size is split over tasks.
     #[test]
     fn uploads_read_back_exactly() {
         let Some(g) = crate::device() else {
             lightcraft_testkit::skip!(Gpu, "no GPU device");
             return;
         };
-        for len in [1usize, 1000, (3 << 20) / 4 + 777] {
+        for len in [1usize, 1000, (3 << 20) / 4 + 777, (super::COPY_TASK_MIN * 2 + 12345) / 4] {
             let data: Vec<u32> = (0..len as u32).map(|i| i.wrapping_mul(2_654_435_761)).collect();
             let b = g.upload(&data);
             let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, len);

@@ -98,6 +98,13 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     }
 }
 
+/// How long until the next pump is due, kept within the pump's own paces (one that is due now is
+/// looked at again at the busy pace, not at once).
+pub(crate) fn next_pump_in(app: &LightcraftApp, now: f64) -> std::time::Duration {
+    let idle = std::time::Duration::from_secs(1);
+    std::time::Duration::try_from_secs_f64((app.caches.denoise.next_pump - now).clamp(0.1, 1.0)).unwrap_or(idle)
+}
+
 /// The engine's model list, re-read at most every [`REFRESH_SECS`], or at once after an action changed it.
 fn models(app: &mut LightcraftApp, _ctx: &egui::Context) -> Value {
     let now = app.tick_now();
@@ -148,7 +155,7 @@ pub fn detail_toggle(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, on
     use craft::behavior::Proposal;
     use craft::ui::choice::Checkbox;
     use craft::ui::contract::{Bind, Props as _, Show as _, Sizing};
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 2 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         let checkbox =
             || Checkbox::new(Bind::given(on)).id_salt(("denoise:enabled", id)).label(crate::i18n::tr("AI Denoise")).sizing(Sizing::FillWidth);
         if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
@@ -202,7 +209,9 @@ pub fn detail_model(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) -> 
     let available = model["available"] == true;
     let label = tr("Denoise Method");
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 4 }).show(ui, |ui| {
+    // The AI Denoise check box above already leaves gap.row, so this row only adds its own below.
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
         ui.add(egui::Label::new(RichText::new(label).color(t.text_label)).wrap());
         use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
         use craft::ui::pickers::Select;
@@ -317,9 +326,10 @@ pub(crate) fn settings_bar(ui: &mut egui::Ui, done: u64, total: u64, text: Strin
 pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, amount: f64) {
     let t = Tokens::get(ui.ctx());
     let state = app.session.denoise_photo_state(id);
-    let pad = egui::Margin { left: 24, right: 22, top: 0, bottom: 6 };
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let pad = crate::widgets::panel_margin(0.0, gap.row);
     let note = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
-        ui.add(egui::Label::new(RichText::new(crate::i18n::tr(text)).size(11.0).color(color)).wrap());
+        ui.add(egui::Label::new(RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, craft::theme::TypeRole::Caption)).color(color)).wrap());
     };
     match state {
         PhotoState::NotApplicable | PhotoState::Ready => {}
@@ -338,7 +348,7 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
             } else if amount > 0.0 {
                 egui::Frame::NONE.inner_margin(pad).show(ui, |ui| {
                     note(ui, "Its denoised picture is not made yet, and pictures are not made on their own (Settings, AI Denoise).", t.text_dim);
-                    ui.add_space(2.0);
+                    ui.add_space(gap.row);
                     let r = ui.small_button(crate::i18n::tr("Make it now"));
                     register(ui, "denoise:make", r.rect);
                     if r.clicked() {
@@ -367,6 +377,7 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
                 let color = if unsupported { t.text_dim } else { t.caution };
                 note(ui, &sentence(&why), color);
                 if !unsupported {
+                    ui.add_space(gap.row);
                     let r = ui.small_button(crate::i18n::tr("Try again"));
                     register(ui, "denoise:retry", r.rect);
                     if r.clicked() {
@@ -423,6 +434,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some(why) = &app.caches.denoise.rejected {
         hint(ui, t, why);
     }
+    manifest_help(ui, t);
     if all.is_empty() {
         hint(
             ui,
@@ -443,6 +455,41 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     hint(ui, t, "Works on raw files from cameras with a standard (Bayer) sensor. Other files keep their normal noise reduction.");
     work_section(app, ui, t, &list);
+}
+
+const MANIFEST_EXAMPLE: &str = r#"{
+  "id": "my-bayer-model",
+  "name": "My Bayer model",
+  "version": "1",
+  "domain": "bayerToRgb",
+  "tile": 512,
+  "overlap": 64,
+  "gain": { "kind": "none" }
+}"#;
+
+#[cfg(test)]
+mod manifest_help_tests {
+    #[test]
+    fn copied_example_is_accepted_by_the_model_manifest_parser() {
+        let model = lightcraft_denoise::manifest::parse(super::MANIFEST_EXAMPLE.as_bytes()).unwrap();
+        assert_eq!(model.tile, 512);
+        assert_eq!(model.overlap, 64);
+    }
+}
+
+fn manifest_help(ui: &mut egui::Ui, t: &Tokens) {
+    let help = egui::CollapsingHeader::new(tr("Model manifest help")).id_salt("denoiseManifestHelp").show(ui, |ui| {
+        hint(ui, t, "Save denoise-model.json beside the ONNX file. This example describes the format; tile, overlap and gain must match your model. A manifest cannot make an incompatible ONNX model compatible.");
+        hint(ui, t, "Required: id, name, version, domain, tile, overlap and gain. Use a unique id of 1–64 lowercase letters, digits, dots, underscores or hyphens, starting with a letter or digit. Do not use builtin. name allows 1–80 characters; version allows 1–40.");
+        hint(ui, t, "domain must be bayerToRgb: packed Bayer input, RGB output. tile is the model's input size in packed cells: a multiple of 16 from 64 to 2048. overlap must be even, at least 16 and less than half of tile.");
+        hint(ui, t, "gain uses kind: none when output and input have the same scale. For matchMean, supply nominal (0.000001–1000000000000) and max_deviation (0–0.5). These values describe the model, not the desired denoising strength.");
+        hint(ui, t, "Optional: licence, source, sha256, sizeBytes and provenance. source must be an HTTPS address; sha256 is 64 lowercase hexadecimal digits; sizeBytes is the ONNX file size, up to 2 GiB. The JSON file may be at most 64 KiB.");
+        ui.label(RichText::new(MANIFEST_EXAMPLE).monospace());
+        if crate::button::Button::new("Copy JSON example").widget("denoise:copyManifestExample").show(ui).clicked() {
+            ui.ctx().copy_text(MANIFEST_EXAMPLE.to_owned());
+        }
+    });
+    register(ui, "denoise:manifestHelp", help.header_response.rect);
 }
 
 /// What the cache holds, its limit, and what is being made.
@@ -794,7 +841,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                                 let label = if dl_state == Some("failed") { "Try again" } else { "Download" };
                                 let tip = tr_format!(
                                     "Shows the model's terms, then downloads {} from {host}, installs it and sets it as the default. Nothing else is sent.",
-                                    mb(m["sizeBytes"].as_u64()),
+                                    mb(m["downloadSizeBytes"].as_u64()),
                                     host = host
                                 );
                                 let r = model_button(ui, &format!("denoise:download:{id}"), label).on_hover_text(tip);
@@ -817,7 +864,7 @@ fn open_download_dialog(app: &mut LightcraftApp, m: &Value) {
         "kind": "known",
         "domain": "denoise",
         "fileName": m["id"],
-        "sizeBytes": m["sizeBytes"],
+        "sizeBytes": m["downloadSizeBytes"],
         "model": m,
         "alreadyInstalled": false,
         "download": m["id"],
@@ -1030,3 +1077,7 @@ mod qualified_work_flow_tests;
 #[cfg(test)]
 #[path = "denoise_per_photo_qualified_flow_tests.rs"]
 mod per_photo_qualified_flow_tests;
+
+#[cfg(test)]
+#[path = "denoise_work_flow_tests.rs"]
+mod work_flow_tests;

@@ -94,7 +94,8 @@ impl Server {
         }
     }
 
-    /// Whether `tools/list` includes one `cmd_*` tool per registered command (default true).
+    /// Whether `tools/list` includes one `cmd_*` tool per registered command (the library default is true;
+    /// `lightcraft-cli mcp` turns it off unless given `--command-tools`).
     /// Off, every command stays reachable through `command_run`.
     pub fn with_command_tools(mut self, on: bool) -> Self {
         self.command_tools = on;
@@ -222,7 +223,7 @@ impl Server {
                 let (name, args) = resolve_alias(name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 check_args(name, &args).map_err(|e| (INVALID_PARAMS, e))?;
                 let long = matches!(name, "export" | "cmd_app_export") || (name == "command_run" && args["id"] == "app.export");
-                let hook = if long && !self.backend.has_ui() { self.progress_hook() } else { None };
+                let hook = if long && self.backend.runs_exports_here() { self.progress_hook() } else { None };
                 let result = self.guarded(|b| {
                     b.set_progress(hook);
                     call_tool(b, name, &args)

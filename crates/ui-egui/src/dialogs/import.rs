@@ -12,7 +12,7 @@
 
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use lightcraft_engine::import::{
-    ImportCandidate, ImportUprightMode, ImportWarning, ImportWarningCode, ScanInput, ScanOutput, ScanProgress, scan_with,
+    ImportCandidate, ImportUprightMode, ImportWarning, ImportWarningCode, MissingDate, ScanInput, ScanOutput, ScanProgress, scan_with,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -37,7 +37,7 @@ pub(crate) use body::scan_note;
 #[cfg(test)]
 pub(crate) use body::thumb_edge;
 #[cfg(test)]
-use body::{DEFAULT_BELOW_GRID, badge_rect, dup_counts};
+use body::{DEFAULT_BELOW_GRID, badge_rect, candidate_tip, dup_counts};
 pub use body::{DEFAULT_FOLDER_TEMPLATE, body, example_destination, source_summary};
 pub(crate) use body::{DIALOG_SIZE, THUMB_SIZE_DEFAULT, note_body_room, note_dialog_bottom, thumb_size};
 #[cfg(test)]
@@ -51,7 +51,43 @@ pub use scan::{ScanTask, browse, open, poll_scan, running};
 #[cfg(test)]
 pub(crate) use tags::tag_toggle;
 pub(crate) use tags::{insert_at_cursor, tag_help, template_field, unknown_tags_warning};
+pub(crate) use task::AutoRetries;
 pub use task::{ImportTask, start, start_paths, tick};
+
+/// The review and the watched folder offer the same layouts and fallback choices.
+pub(super) fn organize_picker(ui: &mut egui::Ui, id: &str, key: &str) -> Option<String> {
+    let opts = [
+        ("date", "By day (YYYY/YYYY-MM-DD)"),
+        ("month", "By month (YYYY/YYYY-MM)"),
+        ("yearMonth", "By month (YYYY-MM)"),
+        ("flat", "Into one folder"),
+        ("custom", "Custom template…"),
+    ];
+    controls::select(ui, id, "Organize into", if key.is_empty() { "date" } else { key }, &opts, true)
+}
+
+pub(super) fn missing_date_picker(ui: &mut egui::Ui, id: &str, current: MissingDate) -> Option<MissingDate> {
+    let choices = [("file", "Use file date"), ("unknown", "Unknown Date folder"), ("zero", "0000-00 folder")];
+    let key = match current {
+        MissingDate::File => "file",
+        MissingDate::Unknown => "unknown",
+        MissingDate::Zero => "zero",
+    };
+    controls::select(ui, id, "No capture date", key, &choices, true).map(|key| match key.as_str() {
+        "unknown" => MissingDate::Unknown,
+        "zero" => MissingDate::Zero,
+        _ => MissingDate::File,
+    })
+}
+
+pub(super) fn folder_param(template: &str) -> Result<String, String> {
+    let t = template.trim();
+    if let Some(e) = lightcraft_engine::rename::folder_template_error(t) {
+        return Err(e);
+    }
+    // A plain folder name ("Imports") is a one-level template too.
+    Ok(if t.contains(['{', '/', '\\']) { t.to_string() } else { format!("{t}/") })
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -81,10 +117,14 @@ pub struct ImportDialog {
     pub keywords: String,
     /// Copy: destination folder ("" = the library's Originals/).
     pub destination: String,
-    /// Copy: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or `custom` ([`ImportDialog::folder_template`]).
+    /// Copy: `date` (YYYY/YYYY-MM-DD), `month`, `yearMonth`, `flat` or `custom` ([`ImportDialog::folder_template`]).
     pub organize: String,
+    pub missing_date: MissingDate,
     /// Copy, `custom`: the folder template, e.g. `{date:%Y}/{date:%Y%m%d}`.
     pub folder_template: String,
+    /// The event for this review only, never part of a saved template.
+    #[serde(skip)]
+    pub event: String,
     /// Copy: file-name template for the copies ("" = keep the names).
     pub rename: String,
     /// Metadata preset name ("" = none).
@@ -278,19 +318,18 @@ impl ImportDialog {
             .map(|(_, (c, _))| c.path.clone())
             .collect()
     }
+    fn needs_event(&self) -> bool {
+        self.copy
+            && (lightcraft_engine::import::uses_event(&self.rename)
+                || self.organize == "custom" && lightcraft_engine::import::uses_event(&self.folder_template))
+    }
+
     /// The `organize` param of `library.import` (`None` = the default, by day); an unusable
     /// custom folder template is an error.
     pub fn organize_param(&self) -> Result<Option<String>, String> {
         match self.organize.as_str() {
             "" => Ok(None),
-            "custom" => {
-                let t = self.folder_template.trim();
-                if let Some(e) = lightcraft_engine::rename::folder_template_error(t) {
-                    return Err(e);
-                }
-                // a plain folder name ("Imports") is a one-level template too
-                Ok(Some(if t.contains(['{', '/', '\\']) { t.to_string() } else { format!("{t}/") }))
-            }
+            "custom" => folder_param(&self.folder_template).map(Some),
             o => Ok(Some(o.to_string())),
         }
     }
@@ -591,6 +630,25 @@ mod tests {
         assert!(!long.intersects(cb), "{long:?} covers {cb:?}");
         assert_eq!(long.right(), img.right() - 4.0);
         assert!(img.contains_rect(long));
+    }
+
+    /// An unreadable file's tooltip starts with the scan error, where no long path can push it off the window (egui
+    /// tooltips don't scroll); a readable one has no error line (issue #3342).
+    #[test]
+    fn an_unreadable_cell_tooltip_says_why() {
+        let ok = ImportCandidate { path: "a.ARW".into(), format: "ARW".into(), file_size: 2_500_000, ..Default::default() };
+        assert_eq!(candidate_tip(&ok), "a.ARW\n0 × 0 · ARW · 2.5 MB");
+        let bad = ImportCandidate { error: Some(" Permission denied (os error 13)\n".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&bad), "Permission denied (os error 13)\na.ARW\n0 × 0 · ARW · 2.5 MB");
+        let deep = ImportCandidate { path: "folder/".repeat(600) + "a.ARW", ..bad.clone() };
+        assert_eq!(candidate_tip(&deep).lines().next(), Some("Permission denied (os error 13)"));
+        // the scan's `{path}: {reason}`: the tooltip has the path already
+        let with_path = ImportCandidate { error: Some("a.ARW: Permission denied (os error 13)".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&with_path), candidate_tip(&bad));
+        let other = ImportCandidate { error: Some("b.ARW: Permission denied".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&other).lines().next(), Some("b.ARW: Permission denied"));
+        let blank = ImportCandidate { error: Some("  ".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&blank), candidate_tip(&ok));
     }
 
     #[test]

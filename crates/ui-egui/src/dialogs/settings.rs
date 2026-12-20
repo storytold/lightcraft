@@ -1,5 +1,5 @@
 //! The Settings dialog (⌘,): General, Import, Performance (incl. where AI masks run), Display,
-//! Interface, Slideshow, Map, Faces, AI Denoise.
+//! Interface, Slideshow, Map, Faces, AI Denoise, AI Defringe, AI Agents.
 //!
 //! Changes apply immediately (no OK/Cancel). Where they are stored:
 //! - **app settings** ([`crate::state::AppSettings`]: startup view, delete confirmation, GPU,
@@ -10,7 +10,9 @@
 //! - **library settings** (import defaults, XMP sidecars, thumbnail cache size, slideshow
 //!   playback) go through the `library.preferences` / `library.xmpPreferences` /
 //!   `slideshow.playback` commands into the library's `prefs.json`,
-//!   so they travel with the library.
+//!   so they travel with the library;
+//! - **agent settings** (AI Agents) in `agent-settings.json` in the config folder, where
+//!   `lightcraft-cli mcp` reads them too (`lightcraft_engine::agent_settings`).
 
 use egui::RichText;
 use serde_json::{Value, json};
@@ -20,10 +22,12 @@ use crate::state::{GridBadges, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, PREVIE
 use crate::theme::Tokens;
 use crate::widgets::register;
 
+mod agents;
 mod appearance;
 mod controls;
 mod display;
 mod general;
+pub(crate) use general::{program_field_focused, program_field_targeted};
 mod import;
 mod libraries;
 mod map;
@@ -31,13 +35,16 @@ mod performance;
 mod slideshow;
 mod widgets;
 
+use agents::agents_tab;
 pub use display::display_profile;
 pub(super) use display::view_options;
 use display::{display_tab, interface_tab};
 use general::general_tab;
 use import::import_tab;
-pub(crate) use libraries::{can_switch_library, free_name};
-pub use libraries::{forget_library, library_name, new_library, open_library, open_library_name, recent_libraries, remember_library};
+pub(crate) use libraries::{can_switch_library, check_new_library, free_name};
+pub use libraries::{
+    forget_library, library_name, new_library, open_library, open_library_name, recent_libraries, recent_library_labels, remember_library,
+};
 use map::map_tab;
 use performance::performance_tab;
 use slideshow::slideshow_tab;
@@ -60,6 +67,7 @@ pub const TABS: &[(&str, &str)] = &[
     ("faces", "Faces"),
     ("denoise", "AI Denoise"),
     ("aidefringe", "AI Defringe"),
+    ("agents", "AI Agents"),
 ];
 
 /// Preview cache sizes offered (MB; 0 = automatic: room for every photo of the library).
@@ -80,6 +88,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &str) {
         "faces" => crate::panels::faces::settings_tab(app, ui, &t),
         "denoise" => crate::panels::denoise::settings_tab(app, ui, &t),
         "aidefringe" => crate::panels::aidefringe::settings_tab(app, ui, &t),
+        "agents" => agents_tab(app, ui, &t),
         _ => general_tab(app, ui, &t),
     }
 }

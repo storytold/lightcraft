@@ -13,7 +13,7 @@ use lightcraft_color::{Xy, cct};
 use lightcraft_raw::color::{camera_to_xyz_d50, camera_transform_of, illuminant_weight, xyz_to_camera};
 use lightcraft_raw::dcp::{DcpProfile, parse_dcp, write_dcp};
 use lightcraft_raw::{Mat3, decode};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const PROFILE: &str = "profiles/20261016_NikonD750_DualIllumination_ColorCheckerPassport.dcp";
 const CHARTS: [&str; 2] = ["raw/chart-daylight_flash.NEF", "raw/chart-indoor.NEF"];
@@ -21,7 +21,7 @@ const CHARTS: [&str; 2] = ["raw/chart-daylight_flash.NEF", "raw/chart-indoor.NEF
 fn set_dir() -> PathBuf {
     std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("d750-colorchecker")
 }
 

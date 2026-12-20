@@ -12,7 +12,7 @@ use std::sync::{Arc, mpsc};
 use lightcraft_catalog::PhotoId;
 use lightcraft_denoise::archive;
 use lightcraft_denoise::hash::sha256_file;
-use lightcraft_denoise::known::{self, Known};
+use lightcraft_denoise::known;
 use lightcraft_denoise::manifest::{self, DenoiserManifest, MAX_MANIFEST_BYTES, MAX_MODEL_BYTES};
 use serde_json::{Value, json};
 
@@ -37,7 +37,9 @@ fn model_change_dir(s: &Session, cmd: &str) -> Result<PathBuf> {
 }
 
 /// What a command says about a model.
-fn row(m: &DenoiserManifest, download_host: Option<String>, installed: bool, selected: bool, accepted: &Value) -> Value {
+fn row(m: &DenoiserManifest, installed: bool, selected: bool, accepted: &Value) -> Value {
+    let model = known::find(&m.id);
+    let download = model.as_ref().and_then(|k| k.download.as_ref());
     json!({
         "id": m.id,
         "name": m.name,
@@ -48,17 +50,13 @@ fn row(m: &DenoiserManifest, download_host: Option<String>, installed: bool, sel
         "sizeBytes": m.size_bytes,
         "sha256": m.sha256,
         "tile": m.tile,
-        "known": known::find(&m.id).is_some(),
-        // a pinned address LightCraft can fetch it from (the user presses Download), and which site that is
-        "downloadHost": download_host,
+        "known": model.is_some(),
+        "downloadHost": download.map(|d| known::host(&d.url)),
+        "downloadSizeBytes": download.map(|d| d.size_bytes),
         "installed": installed,
         "selected": selected,
         "accepted": accepted,
     })
-}
-
-fn host_of(k: &Known) -> Option<String> {
-    k.download.as_ref().map(|d| lightcraft_denoise::known::host(&d.url).to_string())
 }
 
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
@@ -71,10 +69,10 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let mut models: Vec<Value> = Vec::new();
     for k in known::all() {
         let found = on_disk(&k.manifest.id);
-        models.push(row(&k.manifest, host_of(&k), found.is_some(), chosen(&k.manifest.id), found.map_or(&Value::Null, |f| &f.accepted)));
+        models.push(row(&k.manifest, found.is_some(), chosen(&k.manifest.id), found.map_or(&Value::Null, |f| &f.accepted)));
     }
     for i in installed.iter().filter(|i| known::find(&i.manifest.id).is_none()) {
-        models.push(row(&i.manifest, None, true, chosen(&i.manifest.id), &i.accepted));
+        models.push(row(&i.manifest, true, chosen(&i.manifest.id), &i.accepted));
     }
     Ok(json!({
         "dir": dir.as_ref().map(|d| d.display().to_string()),
@@ -212,7 +210,7 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
     });
     write_atomic(&home.join("installed.json"), &serde_json::to_vec_pretty(&accepted).map_err(|e| fail("record", e))?).map_err(EngineError::Other)?;
     cleanup.armed = false;
-    Ok((json!({"installed": row(&m, known::find(&m.id).and_then(|k| host_of(&k)), true, false, &accepted), "model": m.id}), model))
+    Ok((json!({"installed": row(&m, true, false, &accepted), "model": m.id}), model))
 }
 
 /// Removes only files created for this new installation, including on a worker panic.
@@ -403,7 +401,8 @@ fn download(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn download_row(id: &str, state: &State) -> Value {
-    let from = known::find(id).and_then(|k| host_of(&k));
+    let download = known::find(id).and_then(|k| k.download);
+    let from = download.as_ref().map(|d| known::host(&d.url));
     match state {
         State::Running { bytes, total } => json!({"id": id, "state": "running", "bytes": bytes, "total": total, "from": from}),
         State::Done { path, .. } => json!({"id": id, "state": "done", "path": path.display().to_string(), "from": from}),
@@ -705,7 +704,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             photo_model
         ),
-        cmd!(query "denoise.models.list", "Denoise Models", [], None, "{} → {dir, productsDir, model, runtime, auto, cacheGb, threads, runOn, models: [{id, name, version, licence{name, commercial, url, notice}, provenance, source, sizeBytes, sha256, tile, known, downloadHost, installed, selected, accepted}]}", always, list),
+        cmd!(query "denoise.models.list", "Denoise Models", [], None, "{} → {dir, productsDir, model, runtime, auto, cacheGb, threads, runOn, models: [{id, name, version, licence{name, commercial, url, notice}, provenance, source, sizeBytes, sha256, tile, known, downloadHost, downloadSizeBytes, installed, selected, accepted}]} — `sizeBytes` is the ONNX model size. `downloadSizeBytes` is the transfer size, or null when there is no pinned download", always, list),
         cmd!(query "denoise.models.inspect", "Inspect Denoise Model", [], None, "{path} → model terms from an adjacent manifest; never executes the file", always, inspect),
         cmd!(query "denoise.models.install", "Install Denoise Model", [], None, "{path, acknowledged: true, activate?: true, background?: false} → {installed, model} or {started} — install a denoise model from a file: an .onnx with a denoise-model.json beside it, or an archive LightCraft knows (the darktable `.dtmodel`). `acknowledged` must be true: the user has been shown the model's licence and accepted it. Unless `activate` is false it becomes the default for new denoise edits", always, install),
         cmd!(query "denoise.models.download", "Download Denoise Model", [], None, "{id, acknowledged: true} → {started, from} — fetch a model LightCraft has a pinned address for (see `downloadHost` in the list) in the background over HTTPS with lightcraft-fetch. `acknowledged` must be true: the user has been shown the model's terms and accepted them. It is checked against its size and SHA-256, installed and chosen by itself; `denoise.models.downloads` shows how far it is", always, download),

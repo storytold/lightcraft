@@ -74,6 +74,22 @@ fn without_a_model_the_section_points_to_settings() {
 }
 
 #[test]
+fn manifest_help_copies_a_defringe_template() {
+    let dir = temp("manifest-help");
+    let mut h = defringe_open(&dir);
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "aidefringe".into() });
+    h.step();
+    h.step();
+    assert!(!on_screen(&mut h, "aidefringe:copyManifestExample"));
+    click(&mut h, "aidefringe:manifestHelp");
+    click(&mut h, "aidefringe:copyManifestExample");
+    let manifest = lightcraft_engine::aidefringe::Manifest::parse(&h.view.clipboard).unwrap();
+    assert_eq!(manifest.file, "my-defringe.onnx");
+    assert_eq!(manifest.contract, lightcraft_engine::aidefringe::CONTRACT);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_model_is_installed_from_settings_after_its_terms_are_shown() {
     let dir = temp("install");
     let mut h = defringe_open(&dir);
@@ -110,7 +126,7 @@ fn the_switch_turns_it_on_and_the_correction_arrives() {
     assert!(d.optics.ai_defringe_enabled());
     assert_eq!(d.optics.ai_defringe, 100.0);
     // generous: on a loaded CI runner the whole suite shares a few cores
-    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    let deadline = std::time::Instant::now() + crate::headless::test_wait(Duration::from_secs(300));
     loop {
         h.step();
         let s = h.app.session.execute("aiDefringe.status", &json!({})).unwrap();

@@ -10,13 +10,14 @@
 //! date: the ops that change stacks or album photos (`AddStack`, `RemoveStack`, `SetStack`,
 //! `AddAlbum`, `RemoveAlbum`, `SetAlbumPhotos`) and those that add, remove or point a photo at
 //! another file (`AddPhoto`, `RemovePhoto`, `Relink`, `SetFile`) update them as they apply,
-//! inverses and the rollback of a failed batch included, as those are ops too. The contents index
+//! inverses and the rollback of a failed batch included, as those are ops too. An op that can
+//! change a photo's keywords forgets the keyword index; the next ask builds it anew. The contents index
 //! is kept up to date, and the photos with a photo's content touched, by the ops that change a
 //! photo's content as the library sees it, once a rule has built it or while a smart album asks
 //! about contents ([`Catalog::follows_contents`], [`Catalog::content_moved`]).
 //! The two texts follow every op that changes a photo's fields, and the photo moving to another place in memory.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::{AlbumId, Catalog, Photo, PhotoId, Source, StackId};
@@ -39,6 +40,11 @@ pub(crate) struct Indexes {
     /// File name, lower-cased ([`file_name_index_key`]) → the photos whose file has it (same
     /// states as `folders`).
     names: OnceLock<HashMap<String, HashSet<PhotoId>>>,
+    /// The library's keywords, and the photos that have them.
+    keywords: OnceLock<KeywordIndex>,
+    /// Deepest listed keyword with synonyms. Zero avoids any work per photo
+    /// on the common path where the library has no aliases.
+    synonym_depth: OnceLock<usize>,
     /// The smart albums on a loop (see [`crate::Catalog::album_on_a_loop`]). Built from the albums'
     /// rules, so forgotten whenever an album is added or removed or its rules change (and by no
     /// other op: photos never change which album tests which).
@@ -67,11 +73,13 @@ impl PartialEq for Indexes {
 impl std::fmt::Debug for Indexes {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let stacks = self.stacks.get().map(|m| m.as_ref().map(HashMap::len));
+        let keywords = self.keywords.get().map(|i| i.counts().count());
         f.debug_struct("Indexes")
             .field("stacks", &stacks)
             .field("albums", &self.albums.get().map(HashMap::len))
             .field("folders", &self.folders.get().map(HashMap::len))
             .field("names", &self.names.get().map(HashMap::len))
+            .field("keywords", &keywords)
             .finish()
     }
 }
@@ -171,6 +179,18 @@ impl Indexes {
             rekey(m, id, old.and_then(file_name_index_key), new.and_then(file_name_index_key));
         }
     }
+
+    /// The library's keywords changed: the index is forgotten and the next ask builds it anew.
+    pub(crate) fn keywords_changed(&mut self) {
+        self.keywords.take();
+        self.synonym_depth.take();
+    }
+
+    /// Whether the keyword index is built (not forgotten since it last was).
+    #[cfg(test)]
+    pub(crate) fn keywords_built(&self) -> bool {
+        self.keywords.get().is_some()
+    }
 }
 
 /// A map from photos, for a pass over the library that asks about each one in id order.
@@ -213,7 +233,7 @@ fn addr(p: &Photo) -> usize {
 }
 
 /// What the free-text search looks through for one photo, lower-cased as `str::to_lowercase` does
-/// for each field alone: file name, title, caption, camera, lens, location, format, then each
+/// for each field alone: file name, title, caption, camera, lens, location, format, film stock, film camera, film lens, then each
 /// keyword, then the name of each person (a named face), separated by NUL. A search word may hold
 /// white space (a quoted phrase); one that holds NUL is read from the fields one by one
 /// ([`PhotoText::field_contains`]), so no word runs over a field.
@@ -225,8 +245,9 @@ pub(crate) struct PhotoText {
 
 impl PhotoText {
     /// The fields of `p` that the text joins before its keywords and people.
-    fn fields(p: &Photo) -> [&String; 7] {
-        [&p.file_name, &p.meta.title, &p.meta.caption, &p.meta.camera, &p.meta.lens, &p.meta.location, &p.format]
+    fn fields(p: &Photo) -> [&String; 10] {
+        let m = &p.meta;
+        [&p.file_name, &m.title, &m.caption, &m.camera, &m.lens, &m.location, &p.format, &m.film_stock, &m.film_camera, &m.film_lens]
     }
 
     pub(crate) fn of(p: &Photo) -> PhotoText {
@@ -255,7 +276,7 @@ impl PhotoText {
     }
 
     /// Whether the lower-cased word `t` is in the file name, title, caption, camera, lens,
-    /// location, format, a keyword or the name of a person.
+    /// location, format, film notes, a keyword or the name of a person.
     pub(crate) fn contains(&self, t: &str) -> bool {
         self.text.contains(t)
     }
@@ -366,6 +387,114 @@ fn sorted(set: Option<&HashSet<PhotoId>>) -> Vec<PhotoId> {
     let mut v: Vec<PhotoId> = set.map(|s| s.iter().copied().collect()).unwrap_or_default();
     v.sort_unstable();
     v
+}
+
+/// One keyword of the index: a photo's spelling of it, or a keyword-list entry no photo has.
+pub(crate) struct Entry {
+    /// As first written: the name a suggestion offers.
+    pub(crate) name: String,
+    /// `name` in lower case: what suggestion matching and ordering compare.
+    pub(crate) lower: String,
+    /// Applications on library photos; 0 for a keyword only the list has.
+    pub(crate) count: usize,
+    /// The row of the first spelling (by name) that folds to the same `lower`.
+    pub(crate) group: usize,
+}
+
+/// The library's keywords. `keyword_suggestions` runs on every selection change and reads them here.
+pub(crate) struct KeywordIndex {
+    /// Photo keywords by name, then keyword-list entries no photo has.
+    entries: Vec<Entry>,
+    /// `entries[..used]` are on photos.
+    used: usize,
+    /// A group's total usage across its spellings, by group row.
+    total: Vec<usize>,
+    /// Exact keyword spelling → its row.
+    by_name: HashMap<String, usize>,
+    /// Lower-case keyword → the row of the first spelling (by name) that folds to it; a keyword
+    /// the list holds alone, its own row.
+    by_lower: HashMap<String, usize>,
+    /// Lower-case keyword → the photos that have it, however it is capitalized.
+    photos: HashMap<String, Vec<PhotoId>>,
+}
+
+impl KeywordIndex {
+    /// The keywords of the library `c` holds.
+    fn of(c: &Catalog) -> Self {
+        let mut count_of: BTreeMap<String, usize> = Default::default();
+        let mut photos: HashMap<String, Vec<PhotoId>> = Default::default();
+        for p in c.photos().filter(|p| p.in_library()) {
+            for k in &p.meta.keywords {
+                if let Some(count) = count_of.get_mut(k) {
+                    *count += 1;
+                } else {
+                    count_of.insert(k.clone(), 1);
+                }
+                // a photo's keywords are applied together, so its id is the last one the key
+                // holds: it lands once however many times the photo applies the keyword, and
+                // whatever spellings it uses
+                let l = k.to_lowercase();
+                if !photos.get(&l).is_some_and(|ids| ids.last() == Some(&p.id)) {
+                    photos.entry(l).or_default().push(p.id);
+                }
+            }
+        }
+        let listed = c.keyword_list.iter().filter(|(key, _)| !photos.contains_key(key.as_str()));
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut by_name: HashMap<String, usize> = HashMap::new();
+        let mut by_lower: HashMap<String, usize> = HashMap::new();
+        for (name, count) in count_of {
+            let lower = name.to_lowercase();
+            let group = *by_lower.entry(lower.clone()).or_insert(entries.len());
+            by_name.insert(name.clone(), entries.len());
+            entries.push(Entry { name, lower, count, group });
+        }
+        let used = entries.len();
+        for (key, l) in listed {
+            let name = l.path.clone();
+            let group = entries.len();
+            by_name.insert(name.clone(), group);
+            by_lower.insert(key.clone(), group);
+            entries.push(Entry { name, lower: key.clone(), count: 0, group });
+        }
+        let mut total = vec![0usize; entries.len()];
+        for e in &entries {
+            if let Some(t) = total.get_mut(e.group) {
+                *t += e.count;
+            }
+        }
+        KeywordIndex { entries, used, by_name, by_lower, total, photos }
+    }
+
+    /// Every keyword a photo has, as it was first written, with its application count; sorted by name.
+    pub(crate) fn counts(&self) -> impl Iterator<Item = (&str, usize)> {
+        self.entries[..self.used].iter().map(|e| (e.name.as_str(), e.count))
+    }
+
+    /// The vocabulary suggestions score: every keyword a photo has, then the keyword list's.
+    pub(crate) fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// The photos that have `keyword`, however it is capitalized; empty for one no photo has.
+    pub(crate) fn photos_of(&self, keyword: &str) -> &[PhotoId] {
+        self.photos.get(&keyword.to_lowercase()).map_or(&[], Vec::as_slice)
+    }
+
+    /// The row of `keyword` spelled exactly so; every keyword on a library photo has one.
+    pub(crate) fn row_of(&self, keyword: &str) -> Option<usize> {
+        self.by_name.get(keyword).copied()
+    }
+
+    /// The group row of `keyword`, however capitalized.
+    pub(crate) fn group_of(&self, keyword: &str) -> Option<usize> {
+        self.by_lower.get(&keyword.to_lowercase()).copied()
+    }
+
+    /// The total usage of `group`'s spellings.
+    pub(crate) fn total_of(&self, group: usize) -> usize {
+        self.total.get(group).copied().unwrap_or(0)
+    }
 }
 
 /// The content photo `p` stands for in the library: its file's hash, without the `:dup<id>` a Duplicate's carries.
@@ -525,5 +654,20 @@ impl Catalog {
     /// about one set entry per photo.
     pub fn photos_named_any_case(&self, name_lower: &str) -> Vec<PhotoId> {
         sorted(self.index.names.get_or_init(|| self.file_index("name", file_name_index_key)).get(name_lower))
+    }
+
+    pub(crate) fn synonym_depth(&self) -> usize {
+        *self.index.synonym_depth.get_or_init(|| {
+            self.listed_keywords()
+                .filter(|entry| !entry.info.synonyms.is_empty())
+                .map(|entry| entry.path.matches(crate::keywords::SEP).count() + 1)
+                .max()
+                .unwrap_or_default()
+        })
+    }
+
+    /// The library's keywords, by the index (built on first use).
+    pub(crate) fn keyword_index(&self) -> &KeywordIndex {
+        self.index.keywords.get_or_init(|| KeywordIndex::of(self))
     }
 }
