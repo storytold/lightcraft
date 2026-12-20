@@ -384,7 +384,8 @@ pub struct LightcraftApp {
     pub(crate) size_hold: region::SizeHold,
     /// The size of a slider drag's whole-frame drafts (full size where they keep up, issue #330).
     pub(crate) drag_scale: region::DragScale,
-    /// The loupe view and frame edge for which a window read exceeded the render limit.
+    /// The last loupe view and frame edge whose window read exceeded the render limit. Main keeps
+    /// its fallback size for this photo until its visible windows are admitted.
     pub(crate) window_refused: Option<(panels::detail::WindowScope, usize)>,
     pub(crate) region_tiles: std::collections::HashMap<(bool, u64), region::RegionView>,
     /// The window render each pane of Compare / Reference asked for last (left, right), as

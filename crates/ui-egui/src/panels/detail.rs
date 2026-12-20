@@ -66,7 +66,7 @@ pub(crate) use look_ahead::{Prepare, look_ahead, thumbs_around};
 use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_overlay};
 pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
-use window::{WindowCtx, WindowView, draw_window, request_window};
+use window::{WindowCtx, WindowRequest, WindowView, draw_window, request_window};
 pub(crate) use window::{WindowScope, overlay_supports_window};
 
 /// An in-progress on-canvas gesture.
@@ -264,7 +264,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let windows = !transformed && overlay_supports_window(overlay);
     let sizes =
         crate::region::ViewSizes { drawn_long, canvas_long: canvas.width().max(canvas.height()) * ppp, native_long, texture_side, draft, windows };
-    let plan = loupe_plan(app, window_scope, sizes);
+    let (plan, retry_edge) = loupe_plan(app, window_scope, sizes);
     // time the full-size drafts where they are what shows: under a window the whole-frame draft
     // is small anyway, and the frame's time is the window's upload
     if let Some((key, ms)) = shown.filter(|_| plan.window_edge.is_none()) {
@@ -315,15 +315,17 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // than 100 % (the GPU magnifies beyond that), for each side that is shown. Mask overlays and
     // soft proofing use the same window; diagnostic overlays that need whole-frame context do not.
     let windowable_view = windows && hover_key.is_none() && crate::region::same_aspect(display_aspect, aspect);
+    let holding = navigating || app.size_hold.holding(now);
+    let window_edge = if holding { plan.window_edge } else { retry_edge };
     let window_ctx = WindowCtx {
         scope: window_scope,
         overlay,
-        frame_edge: plan.window_edge.filter(|_| windowable_view),
+        frame_edge: window_edge.filter(|_| windowable_view),
         aspect,
         ppp,
         texture_side,
         interacting,
-        holding: navigating || app.size_hold.holding(now),
+        holding,
     };
     // (stepping fast: no window is asked for until the photo stays, as for the frame above)
     let window_views = if window_ctx.frame_edge.is_some() && !settling {
@@ -332,7 +334,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     } else {
         Vec::new()
     };
-    let windows = request_windows(app, &window_ctx, window_views);
+    let windows = request_windows(app, ui.ctx(), &window_ctx, window_views);
     for slot in [Slot::Main, Slot::Before, Slot::Region, Slot::RegionBefore, Slot::Hover] {
         app.renderer.set_texture_zoom(slot, app.ui.zoom);
     }
@@ -906,12 +908,32 @@ fn proof_surround(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, canvas: Re
 }
 
 /// Request the window renders, remember which sides have one, and release the slot of a side without.
-fn request_windows(app: &mut LightcraftApp, ctx: &WindowCtx, views: Vec<WindowView>) -> Vec<(WindowView, crate::region::RegionView)> {
+fn request_windows(
+    app: &mut LightcraftApp,
+    ui_ctx: &egui::Context,
+    ctx: &WindowCtx,
+    views: Vec<WindowView>,
+) -> Vec<(WindowView, crate::region::RegionView)> {
     let mut windows: Vec<(WindowView, crate::region::RegionView)> = Vec::new();
+    let mut refused = false;
+    let mut all_admitted = !views.is_empty();
     for v in views {
-        if let Some(view) = request_window(app, ctx, &v) {
+        let request = request_window(app, ctx, &v);
+        refused |= matches!(request, WindowRequest::Refused);
+        all_admitted &= matches!(request, WindowRequest::Admitted(_));
+        if let WindowRequest::Admitted(view) | WindowRequest::Deferred(Some(view)) = request {
             windows.push((v, view));
         }
+    }
+    let previous_refusal = app.window_refused;
+    if refused {
+        app.window_refused = ctx.frame_edge.map(|edge| (ctx.scope, edge));
+    } else if all_admitted && previous_refusal.is_some_and(|(scope, _)| scope.id == ctx.scope.id) {
+        // In a two-sided view, each side must be admitted before the frame shrinks again.
+        app.window_refused = None;
+    }
+    if app.window_refused != previous_refusal {
+        ui_ctx.request_repaint();
     }
     for (slot, before) in [(Slot::Region, false), (Slot::RegionBefore, true)] {
         let shown = windows.iter().find(|(v, _)| v.before == before).map(|(_, view)| *view);
@@ -1056,13 +1078,19 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
     }
 }
 
-/// The loupe's render plan, using the whole frame when the view's window was refused.
-fn loupe_plan(app: &LightcraftApp, scope: WindowScope, sizes: crate::region::ViewSizes) -> crate::region::LoupePlan {
+/// Plan Main separately from the tile request. After a refusal, keep the drawn-size frame
+/// while probing a changed view. Only an admitted window lets Main shrink again.
+fn loupe_plan(app: &LightcraftApp, scope: WindowScope, sizes: crate::region::ViewSizes) -> (crate::region::LoupePlan, Option<usize>) {
     let plan = crate::region::plan(&app.ui.settings, sizes);
-    if plan.window_edge.is_some_and(|edge| app.window_refused == Some((scope, edge))) {
-        return crate::region::plan(&app.ui.settings, crate::region::ViewSizes { windows: false, ..sizes });
+    if let Some(edge) = plan.window_edge
+        && let Some((refused, previous_edge)) = app.window_refused
+        && refused.id == scope.id
+    {
+        let fallback = crate::region::plan(&app.ui.settings, crate::region::ViewSizes { windows: false, ..sizes });
+        let changed = scope != refused || edge != previous_edge;
+        return (fallback, changed.then_some(edge));
     }
-    plan
+    (plan, plan.window_edge)
 }
 
 fn whole_frame_edge(app: &LightcraftApp, interacting: bool, plan: &crate::region::LoupePlan, native_long: usize, texture_side: usize) -> usize {

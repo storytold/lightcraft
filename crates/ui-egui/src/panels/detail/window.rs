@@ -56,15 +56,23 @@ pub(super) struct WindowView {
     pub(super) visible: Rect,
 }
 
+pub(super) enum WindowRequest {
+    Admitted(crate::region::RegionView),
+    Deferred(Option<crate::region::RegionView>),
+    Refused,
+    Unavailable,
+}
+
 /// Ask for the window of `v` that holds what is on screen; remember it so its texture can be
-/// drawn where it belongs. `None`: no window is wanted (or possible) for this view.
-pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowView) -> Option<crate::region::RegionView> {
-    let frame_edge = c.frame_edge?;
+/// drawn where it belongs. A deferred request can still draw its previous window.
+pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowView) -> WindowRequest {
+    let Some(frame_edge) = c.frame_edge else { return WindowRequest::Unavailable };
     let WindowScope { id, crop_tool, drawn_long, .. } = c.scope;
+    let previous = if v.before { app.region_before_view } else { app.region_view }.filter(|w| w.photo == id);
     // while a pinch or scroll runs the windows there are keep being drawn, magnified: no new one
     // per frame (zooming out would ask for ever wider ones)
     if c.holding {
-        return if v.before { app.region_before_view } else { app.region_view }.filter(|w| w.photo == id);
+        return WindowRequest::Deferred(previous);
     }
     let (fw, fh) =
         if c.aspect >= 1.0 { (frame_edge as f32, frame_edge as f32 / c.aspect) } else { (frame_edge as f32 * c.aspect, frame_edge as f32) };
@@ -77,20 +85,17 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
         to_px * (v.visible.right() - v.target.left()),
         to_px * (v.visible.bottom() - v.target.top()),
     );
-    let win = crate::region::window_for(fw, fh, visible, crate::region::max_span(c.texture_side))?;
+    let Some(win) = crate::region::window_for(fw, fh, visible, crate::region::max_span(c.texture_side)) else { return WindowRequest::Unavailable };
     // a window waits for the original another window job is decoding (see `defer_window`)
     let original_held = app.session.media.has_source(id, lightcraft_engine::SourceLevel::for_size(fw.max(fh)));
     let window_pending = app.renderer.is_pending(Slot::Region) || app.renderer.is_pending(Slot::RegionBefore);
     if crate::region::defer_window(window_pending, original_held) {
-        return if v.before { app.region_before_view } else { app.region_view }.filter(|w| w.photo == id);
+        return WindowRequest::Deferred(previous);
     }
     let job = if v.before { app.session.region_job_before(id, fw, fh, win, !crop_tool) } else { app.session.region_job(id, fw, fh, win, !crop_tool) };
     // refused: what the window reads (a spot's source, an Auto Mask stroke) is too far for one
     // render, so the whole frame is rendered at the drawn size instead (see `region::plan`)
-    let Some(job) = job else {
-        app.window_refused = Some((c.scope, frame_edge));
-        return None;
-    };
+    let Some(job) = job else { return WindowRequest::Refused };
     // a drag renders drafts of the window, as it does of the whole frame. The Before tile stays
     // plain; the After tile carries the same mask overlay as the whole-frame render.
     let job = if c.interacting { job.draft() } else { job };
@@ -111,7 +116,7 @@ pub(super) fn request_window(app: &mut LightcraftApp, c: &WindowCtx, v: &WindowV
     app.region_tiles.retain(|(before, _), t| *before != v.before || t.is_current(id, (fw, fh), look, c.interacting));
     app.region_tiles.insert((v.before, job.key), view);
     app.renderer.request(v.slot, job, 99);
-    Some(view)
+    WindowRequest::Admitted(view)
 }
 
 /// Draw `v`'s window texture over the whole-frame render, if it is the one asked for (or, in a
