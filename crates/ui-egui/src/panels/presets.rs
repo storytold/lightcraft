@@ -3,6 +3,7 @@
 //! committed), optional live thumbnails, amount slider, create/favourite, import/export of preset
 //! files.
 
+use craft::theme::TypeRole;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -100,7 +101,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     egui::Frame::NONE.fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
-        ui.painter().text(pos2(hr.left() + 24.0, hr.center().y + 2.0), Align2::LEFT_CENTER, crate::i18n::tr("Presets"), t.semibold(15.0), t.text);
+        ui.painter().text(
+            pos2(hr.left() + 24.0, hr.center().y + 2.0),
+            Align2::LEFT_CENTER,
+            crate::i18n::tr("Presets"),
+            Tokens::role(ui, TypeRole::Heading),
+            t.text,
+        );
         let mut hdr = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(Rect::from_min_max(pos2(hr.right() - 80.0, hr.top()), hr.right_bottom()))
@@ -283,7 +290,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                     if !measuring {
                         note.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
                     }
-                    ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, text, t.font(13.0), t.text_dim);
+                    ui.painter().text(pos2(r.left() + 40.0, r.center().y), Align2::LEFT_CENTER, text, Tokens::role(ui, TypeRole::Body), t.text_dim);
                     continue;
                 }
                 let (first, end) = crate::widgets::visible_rows(ui.cursor().top(), row_h, grp.items.len(), visible);

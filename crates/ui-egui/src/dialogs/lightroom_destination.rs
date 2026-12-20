@@ -11,6 +11,8 @@
 //! control channel can choose the destination and file types without the window. A session with no
 //! library on disk (in memory) has nothing to put a new library next to: it merges without asking.
 
+use crate::theme::Tokens;
+use craft::theme::TypeRole;
 use std::path::{Path, PathBuf};
 
 use craft::behavior::Proposal;
@@ -511,7 +513,11 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
     if !*new_library {
         *dont_ask = ticked;
     }
-    ui.label(egui::RichText::new(tr("To be asked again: Settings → General → When importing a Lightroom catalog.")).size(11.0).color(t.text_dim));
+    ui.label(
+        egui::RichText::new(tr("To be asked again: Settings → General → When importing a Lightroom catalog."))
+            .font(Tokens::role(ui, TypeRole::Caption))
+            .color(t.text_dim),
+    );
 }
 
 #[cfg(test)]

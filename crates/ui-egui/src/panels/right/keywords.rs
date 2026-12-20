@@ -1,4 +1,5 @@
 use super::{HOLD, LightcraftApp, PhotoId, Rect, Tokens, fold_header, json, padded, text_button, vec2};
+use craft::theme::TypeRole;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Props as _, Show as _};
 
@@ -362,7 +363,7 @@ fn keyword_set(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let current = sets["current"].as_str().unwrap_or_default().to_string();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(egui::RichText::new(crate::i18n::tr("Keyword Set")).size(12.5).color(t.text_dim));
+        ui.label(egui::RichText::new(crate::i18n::tr("Keyword Set")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
         let recent = lightcraft_engine::cmd::keywords::RECENT;
         let face = crate::i18n::builtin_label(&current, current == recent).to_owned();
         // (the dropdown takes the rest of the line, so a long set name is not cut and the chevron stays)

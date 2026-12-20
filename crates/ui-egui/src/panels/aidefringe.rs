@@ -1,6 +1,7 @@
 //! AI Defringe (docs/ai-defringe.md): its switch, Amount and progress at the top of Optics ▸ Defringe, and the
 //! model the user installs in Settings ▸ AI Defringe.
 
+use craft::theme::TypeRole;
 use egui::RichText;
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::DevelopSettings;
@@ -155,7 +156,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if m.is_object() {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(m["name"].as_str().unwrap_or("")).font(t.semibold(13.5)).color(t.text));
+            ui.label(RichText::new(m["name"].as_str().unwrap_or("")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
             ui.label(RichText::new(m["version"].as_str().unwrap_or("")).color(t.text_dim));
         });
         ui.label(RichText::new(tr_format!("Licence: {licence}", licence = m["licence"].as_str().unwrap_or(""))).color(t.text_label));
@@ -193,7 +194,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     if let Some((info, path)) = app.caches.aidefringe.picked.clone() {
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(RichText::new(info["name"].as_str().unwrap_or("")).font(t.semibold(13.0)).color(t.text));
+            ui.label(RichText::new(info["name"].as_str().unwrap_or("")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
             ui.label(RichText::new(tr_format!("Licence: {licence}", licence = info["licence"].as_str().unwrap_or(""))).color(t.text_label));
             if let Some(n) = info["notice"].as_str() {
                 ui.add(egui::Label::new(RichText::new(n).color(t.text_dim)).wrap());

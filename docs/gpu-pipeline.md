@@ -30,6 +30,28 @@ per-pixel decision. At 6000 × 4000 with lens warp + perspective the mask takes
 ~2.7 ms (32 threads; ~24.5 ms on one) instead of ~30 ms (~580 ms), and only
 when warped geometry rebuilds.
 
+## Lens Blur
+
+The CPU prepares a circle of confusion for each pixel from the focus shape,
+subject estimate, brushes or mask. Each active pass uploads that single float
+plane. For a 24 MP global blur this transfers 96 MB instead of reading and
+writing 288 MB of scene-linear RGB each way. A linear-stage cache hit skips
+the pass entirely.
+
+The GPU reuses one weighted grid to build four disc-filtered levels. The grids
+follow the full image origin when the renderer zooms. A single pass samples
+the two levels around each pixel’s blur strength and writes the result back
+to the linear image. The strength plane takes 4 bytes per pixel, the weighted
+grid takes 16 bytes per cell of the largest level, and the filtered levels
+take 12 bytes per cell in total. These figures exclude the input, staging
+buffers and pooled allocations.
+
+Masks run in order. A single blur pass checks its buffer limits before
+changing any pixels. With multiple passes the renderer also keeps one RGB
+copy, so if a later mask needs image data (for example a luminance range
+or Auto Mask), or a later pass exceeds a device limit or the free-memory
+budget, the CPU can replay the stack from the original.
+
 ## Backends, environment variables and troubleshooting (issue #136)
 wgpu loads the driver of **every** backend in an instance's set while it enumerates adapters — even
 when it then picks another one. A Vulkan driver that crashes there (issue #136: an access violation

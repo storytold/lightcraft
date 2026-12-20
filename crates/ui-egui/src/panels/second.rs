@@ -2,6 +2,7 @@
 
 mod views;
 
+use craft::theme::TypeRole;
 use egui::{Color32, Rect, pos2, vec2};
 
 use crate::LightcraftApp;
@@ -126,7 +127,9 @@ fn body(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let widest = choices
         .iter()
-        .map(|(label, _)| ui.painter().layout_no_wrap(crate::i18n::tr(label).to_owned(), t.semibold(11.5), t.text).size().x)
+        .map(|(label, _)| {
+            ui.painter().layout_no_wrap(crate::i18n::tr(label).to_owned(), crate::theme::Tokens::role(ui, TypeRole::Label), t.text).size().x
+        })
         .fold(0.0, f32::max)
         + 2.0 * ui.spacing().button_padding.x;
     let per_row = if ui.available_width() >= 4.0 * widest {
