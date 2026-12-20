@@ -284,9 +284,11 @@ pub(super) fn section(
         let mut base = photo.import_defaults();
         // as `Photo::is_edited`: a photo without an import look doesn't record which Remove Hot Pixels default it got
         if photo.import_look.is_none() {
-            base.detail.nr_outliers = d.detail.nr_outliers;
+            base.detail.nr_outliers = photo.develop.detail.nr_outliers;
         }
-        d.panel_differs(&base, id)
+        // the photo's stored settings, not `d`: the panel's copy shows the white balance in effect, which the stored
+        // import settings don't
+        photo.develop.panel_differs(&base, id)
     });
     let (resp, toggled) = section_header(ui, id, title, open, Some(d.section_enabled(id)), edited);
     if let Some(on) = toggled {
