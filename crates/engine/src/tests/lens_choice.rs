@@ -134,6 +134,34 @@ fn lenses_ordered_by_maker_and_focal_length_keep_a_makers_families_together() {
     assert_eq!(a, b, "the same lenses, whichever order");
 }
 
+/// lensfun names some lenses without "mm" ("LUMIX G VARIO 35-100/F2.8") and lists the focal length in another name of
+/// the same lens: the ordering reads it there, so such a lens doesn't sort after a longer one of its maker.
+#[test]
+fn a_lens_whose_shown_name_omits_mm_is_ordered_by_the_focal_length_of_another_name() {
+    let lens = |models: &[&str]| {
+        let names: String = models.iter().map(|m| format!("<model>{m}</model>")).collect();
+        format!(
+            "<lens><maker>Panasonic</maker>{names}<mount>Nikon F AF</mount><cropfactor>1</cropfactor>\
+             <calibration><distortion model=\"poly3\" focal=\"50\" k1=\"-0.01\" /></calibration></lens>"
+        )
+    };
+    let camera = "<camera><maker>Nikon</maker><model>D850</model><mount>Nikon F AF</mount><cropfactor>1</cropfactor></camera>";
+    let lenses = [
+        lens(&["Panasonic 100-300mm f/4-5.6"]),
+        lens(&["LUMIX G VARIO 35-100/F2.8", "Panasonic Lumix G Vario 35-100mm f/2.8"]),
+        lens(&["Panasonic 12-35mm f/2.8"]),
+        lens(&["LEICA DG 8-18/F2.8-4.0", "Panasonic Leica DG Vario-Elmarit 8-18mm f/2.8-4"]),
+        lens(&["Panasonic Unknown Adapter"]),
+    ]
+    .concat();
+    let db = lightcraft_lensdb::LensDb::parse(&format!("<lensdatabase>{camera}{lenses}</lensdatabase>")).unwrap();
+    let list = choices(&db, "Nikon", "D850", LensOrder::MakerFocal);
+    let at = |word: &str| list.iter().position(|n| n.contains(word)).unwrap_or_else(|| panic!("{word}: {list:?}"));
+    for (shorter, longer) in [("8-18", "12-35"), ("12-35", "35-100"), ("35-100", "100-300"), ("100-300", "Unknown Adapter")] {
+        assert!(at(shorter) < at(longer), "{shorter} before {longer}: {list:?}");
+    }
+}
+
 #[test]
 fn a_chosen_profile_is_read_for_the_photos_focal_length() {
     let db = db();

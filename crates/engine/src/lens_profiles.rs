@@ -403,9 +403,9 @@ pub fn choices(db: &LensDb, make: &str, camera: &str, order: LensOrder) -> Vec<S
     let mut named: Vec<(&lightcraft_lensdb::Profile, String)> = lenses.into_iter().filter_map(|l| Some((l, display_name(l)?))).collect();
     match order {
         LensOrder::Name => named.sort_by_key(|(_, n)| n.to_lowercase()),
-        // (a lens whose name states no focal length sorts after its maker's others)
+        // (a lens none of whose names states a focal length sorts after its maker's others)
         LensOrder::MakerFocal => named.sort_by(|(a, an), (b, bn)| {
-            let key = |l: &lightcraft_lensdb::Profile, n: &str| (l.maker.to_lowercase(), short_focal(n).unwrap_or(f64::INFINITY), n.to_lowercase());
+            let key = |l: &lightcraft_lensdb::Profile, n: &str| (l.maker.to_lowercase(), focal_of(l, n).unwrap_or(f64::INFINITY), n.to_lowercase());
             let (ka, kb) = (key(a, an), key(b, bn));
             ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then(ka.2.cmp(&kb.2))
         }),
@@ -413,6 +413,12 @@ pub fn choices(db: &LensDb, make: &str, camera: &str, order: LensOrder) -> Vec<S
     // (one entry per name, whichever order: the same name under two makers must not appear twice)
     let mut seen = std::collections::HashSet::new();
     named.into_iter().map(|(_, n)| n).filter(|n| seen.insert(n.clone())).collect()
+}
+
+/// The shortest focal length a lens profile states: its displayed name's, else the first of the other names it goes
+/// by that states one (lensfun lists "LUMIX G VARIO 35-100/F2.8" with the alternate "LUMIX G VARIO 35-100mm").
+fn focal_of(l: &lightcraft_lensdb::Profile, shown: &str) -> Option<f64> {
+    short_focal(shown).or_else(|| l.models.iter().find_map(|m| short_focal(m)))
 }
 
 /// The number before the first "mm" of a lens name that states a focal length or range: its shortest focal length
