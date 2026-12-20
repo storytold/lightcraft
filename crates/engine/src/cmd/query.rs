@@ -100,7 +100,6 @@ fn album_json(a: &Album, all: &[Album], counts: &HashMap<AlbumId, usize>, cat: &
     v
 }
 
-/// The photo a query is about: `id` when given (which must be in the library), else the active one.
 /// Adds `missing: true` to a reported profile setting (`{id, amount, …}`) whose profile can't be rendered with
 /// ([`Session::profile_is_missing`]), so a script can tell it from a profile that applies.
 fn mark_missing_profile(s: &Session, profile: Option<&mut Value>) {
@@ -111,6 +110,7 @@ fn mark_missing_profile(s: &Session, profile: Option<&mut Value>) {
     }
 }
 
+/// The photo a query is about: `id` when given (which must be in the library), else the active one.
 fn photo_arg(s: &Session, p: &Value, c: &str) -> crate::Result<PhotoId> {
     match super::photo_id(p, c)? {
         Some(id) if s.catalog.photo(id).is_some() => Ok(id),

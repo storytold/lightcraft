@@ -128,15 +128,22 @@ fn deleting_a_cube_profile_removes_only_its_library_copy_and_rekeys_its_photos()
     s.execute("develop.profile", &json!({"id": id, "amount": 0})).unwrap();
     let plain = s.render_now(photo, 48, 32).unwrap().image;
     s.execute("develop.profile", &json!({"id": id, "amount": 100})).unwrap();
-    let reported = |s: &mut Session| s.execute("develop.get", &json!({"id": photo.0})).unwrap()["profile"].clone();
-    let inspected = |s: &mut Session| s.execute("photo.inspect", &json!({"id": photo.0})).unwrap()["develop"]["profile"].clone();
-    assert!(reported(&mut s).get("missing").is_none() && inspected(&mut s).get("missing").is_none(), "{}", reported(&mut s));
+    // the profile setting as develop.get and photo.inspect report it
+    let reported = |s: &mut Session| {
+        [
+            ("develop.get", s.execute("develop.get", &json!({"id": photo.0})).unwrap()["profile"].clone()),
+            ("photo.inspect", s.execute("photo.inspect", &json!({"id": photo.0})).unwrap()["develop"]["profile"].clone()),
+        ]
+    };
+    for (what, p) in reported(&mut s) {
+        assert!(p.get("missing").is_none(), "{what}: {p}");
+    }
     s.execute("profile.deleteImported", &json!({"id": id})).unwrap();
     assert!(!copy.exists(), "the library's copy is removed");
     assert!(s.profile_info(&id).is_none(), "nothing names it any more");
     assert_eq!(s.catalog.photo(photo).unwrap().develop.profile.id, id, "the photo keeps its setting");
     // automation says the profile is missing, beside the id it keeps
-    for (what, p) in [("develop.get", reported(&mut s)), ("photo.inspect", inspected(&mut s))] {
+    for (what, p) in reported(&mut s) {
         assert!(p["id"] == id.as_str() && p["missing"] == true, "{what}: {p}");
     }
     let after = s.render_now(photo, 48, 32).unwrap().image;

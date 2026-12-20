@@ -384,8 +384,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         });
     });
     let local_tone = app.session.source_info(id).local_tone.is_some();
-    // (a missing profile has no Amount to set: the photo renders without it)
-    if d.profile.id != "lc.color" && !app.session.profile_is_missing(&d.profile.id) {
+    if super::profiles::shows_profile_amount(app, &d.profile.id) {
         control(app, ui, &d, "profile.amount", true);
         // the check box below belongs to the same group
         ui.add_space(if local_tone { gap.row } else { gap.section });

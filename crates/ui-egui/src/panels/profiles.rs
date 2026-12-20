@@ -97,8 +97,7 @@ fn show_with_thumbnail(
     // a long name is cut short (with …) at the panel's edge
     let g = one_line(ui.painter(), applied_profile_label(app, &d.profile.id), t.font(14.0), t.text_label, cr.width() - 84.0 - 24.0);
     ui.painter().galley(pos2(cr.left() + 84.0, cr.center().y - g.size().y / 2.0), g, t.text_label);
-    // (a missing profile has no Amount to set: the photo renders without it)
-    if d.profile.id != "lc.color" && !app.session.profile_is_missing(&d.profile.id) {
+    if shows_profile_amount(app, &d.profile.id) {
         super::edit::control(app, ui, &d, "profile.amount", true);
         ui.add_space(6.0);
     }
@@ -261,7 +260,14 @@ pub(crate) fn applied_profile_label<'a>(app: &'a LightcraftApp, id: &str) -> &'a
     if app.session.profile_is_missing(id) {
         return crate::i18n::tr("Missing Profile");
     }
+    // (an empty id renders as Color)
     app.session.profile_info(id).map_or_else(|| crate::i18n::tr("Color"), |(name, _)| crate::i18n::profile_label(id, name))
+}
+
+/// Whether the Edit panel and the profile browser offer an Amount for the photo's profile setting `id`: not for Color,
+/// and not for a missing profile, which the photo renders without.
+pub(crate) fn shows_profile_amount(app: &LightcraftApp, id: &str) -> bool {
+    id != "lc.color" && !app.session.profile_is_missing(id)
 }
 
 /// Right-click menu of an imported profile group's header: rename it, or delete it with its profiles.

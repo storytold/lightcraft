@@ -278,14 +278,14 @@ fn a_deleted_profile_shows_as_missing_in_the_dropdown() {
     let combo = |h: &Headless, name: &str| {
         h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::ComboBox && n.label() == Some(name))
     };
-    for (command, params) in [("develop.profile", json!({"id": "lut:gone"})), ("profile.deleteImported", json!({"id": "lut:gone"}))] {
-        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    let run = |h: &mut Headless, command: &str| {
+        let r = h.request("engine.execute", json!({"command": command, "params": {"id": "lut:gone"}}), T);
         assert_eq!(r["ok"], true, "{command}: {r}");
         h.settle(SETTLE);
-        let applied = command == "develop.profile";
-        assert_eq!(combo(&h, "Gone Look"), applied, "{command}");
-        assert_eq!(combo(&h, "Missing Profile"), !applied, "{command}");
-        assert_eq!(widget(&h, "slider:profile.amount").is_some(), applied, "{command}: Amount");
-    }
-    assert!(!combo(&h, "Color"), "not shown as Color");
+    };
+    run(&mut h, "develop.profile");
+    assert!(combo(&h, "Gone Look") && widget(&h, "slider:profile.amount").is_some(), "applied, with its Amount");
+    run(&mut h, "profile.deleteImported");
+    assert!(combo(&h, "Missing Profile") && !combo(&h, "Gone Look") && !combo(&h, "Color"), "deleted: named as missing");
+    assert!(widget(&h, "slider:profile.amount").is_none(), "deleted: no Amount");
 }
