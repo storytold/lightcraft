@@ -215,7 +215,7 @@ impl Fixture {
     }
     fn displayed(&self, name: &str) -> f32 {
         match name {
-            "Size" => self.app.ui.brush_size * 400.0,
+            "Size" => crate::state::brush_size_position(self.app.ui.brush_size) as f32,
             "Feather" => self.app.ui.brush_feather,
             _ => self.app.ui.brush_flow,
         }
@@ -265,12 +265,13 @@ fn brush_parent_size_live_pointer_and_keyboard_retain_long_edge_fraction_units()
     let domain = f.domain();
     let before = f.ui();
     let at = f.drag("Size", 15.0 / 99.0, 0.72);
-    assert!(f.app.ui.brush_size > 0.13 && f.app.ui.brush_size < 0.23, "held Size is a long-edge fraction, not 1..100: {}", f.app.ui.brush_size);
+    let (lo, hi) = crate::state::BRUSH_SIZE;
+    assert!(f.app.ui.brush_size > lo && f.app.ui.brush_size < hi, "held Size is a long-edge fraction, not 1..100: {}", f.app.ui.brush_size);
     f.only(&before, &["brushSize"], &domain);
     f.release(at);
     f.tab_to(&control("slider", "Size"));
     f.key(Key::Home);
-    assert!((f.app.ui.brush_size - 1.0 / 400.0).abs() < 1e-6);
+    assert!((f.app.ui.brush_size - crate::state::BRUSH_SIZE.0).abs() < 1e-6);
     f.key(Key::End);
     assert!((f.app.ui.brush_size - 0.25).abs() < 1e-6);
     f.only(&before, &["brushSize"], &domain);

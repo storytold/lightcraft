@@ -10,7 +10,8 @@
 use egui::{Color32, ColorImage, Pos2, Rect, TextureHandle, TextureOptions, pos2};
 use lightcraft_geom::Point;
 use lightcraft_pipeline::masks::{
-    accumulate, dab_alpha, feather_dab, pressure_flow, pressure_radius, push_dabs_counted, push_pressures, stroke_coverage, travel_flow,
+    accumulate, dab_alpha, feather_dab, pressure_flow, pressure_radius, push_dabs_counted, push_pressures, small_dab_pixel, stroke_coverage,
+    travel_flow,
 };
 
 /// The largest live-stroke buffer edge (pixels); a bigger canvas is painted at a lower resolution.
@@ -143,6 +144,13 @@ impl LiveStroke {
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
+            // the distance from the dab's centre at which pixel (x, y) takes its paint, as the
+            // committed stroke's (a dab narrower than a pixel paints the pixel it lands in)
+            let small = small_dab_pixel(d, r);
+            let reach = |x: usize, y: usize| match small {
+                Some(at) => (at == (x as f64, y as f64)).then_some(0.0),
+                None => Some(Point::new(x as f64 + 0.5, y as f64 + 0.5).dist(d)).filter(|&dd| dd <= r),
+            };
             for y in y0..y1 {
                 let span = y * self.w + x0..y * self.w + x1;
                 let Some(row) = self.alpha.get_mut(span.clone()) else { continue };
@@ -150,20 +158,14 @@ impl LiveStroke {
                 match (build, edge) {
                     (Some(build), Some(edge)) if by_stroke => {
                         for (x, ((v, b), e)) in (x0..x1).zip(row.iter_mut().zip(build.iter_mut()).zip(edge.iter_mut())) {
-                            let dd = Point::new(x as f64 + 0.5, y as f64 + 0.5).dist(d);
-                            if dd > r {
-                                continue;
-                            }
+                            let Some(dd) = reach(x, y) else { continue };
                             feather_dab(b, e, dab_alpha(dd, r, hard), flow);
                             *v = stroke_coverage(*b, *e, density);
                         }
                     }
                     _ => {
                         for (x, v) in (x0..x1).zip(row.iter_mut()) {
-                            let dd = Point::new(x as f64 + 0.5, y as f64 + 0.5).dist(d);
-                            if dd > r {
-                                continue;
-                            }
+                            let Some(dd) = reach(x, y) else { continue };
                             *v = accumulate(*v, dab_alpha(dd, r, hard), flow, density);
                         }
                     }

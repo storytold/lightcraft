@@ -874,6 +874,19 @@ pub fn dab_alpha(dd: f64, r: f64, hard: f64) -> f32 {
     }
 }
 
+/// The smallest dab radius (px) that reaches a pixel centre wherever the dab lands: half a pixel's
+/// diagonal. A dab drawn on the pixels whose centres it covers could, any narrower, fall between
+/// four centres and paint nothing (#5400).
+pub const SMALL_DAB: f64 = std::f64::consts::FRAC_1_SQRT_2;
+
+/// The pixel a dab of radius `r` centred on `d` paints alone, when it is narrower than
+/// [`SMALL_DAB`]: the one it lands in, which takes the paint of the dab's centre (`dab_alpha` at
+/// distance 0). `None` for a wider dab, which paints the pixels whose centres it covers.
+#[inline]
+pub fn small_dab_pixel(d: Point, r: f64) -> Option<(f64, f64)> {
+    (r < SMALL_DAB).then(|| (d.x.floor(), d.y.floor()))
+}
+
 /// A stroke's coverage `v` after another dab paints `a` there: flow accumulates up to density.
 #[inline]
 pub fn accumulate(v: f32, a: f32, flow: f32, density: f32) -> f32 {
@@ -1063,16 +1076,25 @@ fn stamp_stroke(bd: &BrushDabs, bounds: (usize, usize, usize, usize), origin: (u
         let y1 = ((d.y + r).ceil() as usize).min(bottom);
         // Reject the corners cheaply. Leave ties at the circle boundary to the original distance test.
         let outer2 = r.next_up().powi(2);
+        let small = small_dab_pixel(*d, r);
         for y in y0..y1 {
             for x in x0..x1 {
-                let delta = Point::new(x as f64 + 0.5, y as f64 + 0.5) - *d;
-                if delta.dot(delta) > outer2 {
-                    continue;
-                }
-                let dd = delta.len();
-                if dd > r {
-                    continue;
-                }
+                let dd = if let Some(at) = small {
+                    if at != (x as f64, y as f64) {
+                        continue;
+                    }
+                    0.0
+                } else {
+                    let delta = Point::new(x as f64 + 0.5, y as f64 + 0.5) - *d;
+                    if delta.dot(delta) > outer2 {
+                        continue;
+                    }
+                    let dd = delta.len();
+                    if dd > r {
+                        continue;
+                    }
+                    dd
+                };
                 let i = (y - origin.1) * alpha.width + (x - origin.0);
                 let falloff = dab_alpha(dd, r, hard);
                 if let Some(edge) = &mut edge {

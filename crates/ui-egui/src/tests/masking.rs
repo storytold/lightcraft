@@ -283,7 +283,7 @@ fn brush_density_resets_to_full_and_never_paints_at_zero() {
         let r = h.request("ui.clickWidget", json!({"id": format!("sliderLabel:{id}"), "count": 2, "fx": 0.1}), T);
         assert_eq!(r["ok"], true, "{id}: {r}");
     }
-    assert_eq!((h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.brush_flow), (1.0 / 400.0, 0.0, 1.0));
+    assert_eq!((h.app.ui.brush_size, h.app.ui.brush_feather, h.app.ui.brush_flow), (crate::state::BRUSH_SIZE.0, 0.0, 1.0));
     let r = h.request("ui.set", json!({"brushDensity": 0.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     brush_at(&mut h, 0.5, 0.5);

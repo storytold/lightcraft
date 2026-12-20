@@ -38,6 +38,10 @@ pub const FIELDS: &[&str] = &[
     "color_sat",
 ];
 
+/// The masking and Lens Blur brushes' smallest and largest radius, as fractions of the photo's long
+/// edge (#5400): the smallest is about 4 px across on a 61 MP photo.
+pub const BRUSH_SIZE: (f64, f64) = (0.0002, 0.25);
+
 /// Brush settings an effect can carry (Lightroom keeps these per brush, not in presets).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,7 +66,7 @@ impl BrushSettings {
         let c = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
         let d = Self::default();
         Self {
-            size: c(self.size, 0.002, 0.5, d.size),
+            size: c(self.size, BRUSH_SIZE.0, BRUSH_SIZE.1, d.size),
             feather: c(self.feather, 0.0, 100.0, d.feather),
             flow: c(self.flow, 1.0, 100.0, d.flow),
             density: c(self.density, 1.0, 100.0, d.density),

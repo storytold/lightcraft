@@ -101,8 +101,15 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
                 let dx = px - aux[off + 3u * j];
                 let dy = py - aux[off + 3u * j + 1u];
                 let flow = aux[off + 3u * j + 2u];
-                let dd = sqrt(dx * dx + dy * dy);
-                if (dd > r) {
+                var dd = sqrt(dx * dx + dy * dy);
+                if (r < 0.70710678) {
+                    // masks::small_dab_pixel: a dab narrower than half a pixel's diagonal paints the
+                    // pixel it lands in alone, as if over that pixel's centre
+                    if (floor(aux[off + 3u * j]) != f32(g.x) || floor(aux[off + 3u * j + 1u]) != f32(g.y)) {
+                        continue;
+                    }
+                    dd = 0.0;
+                } else if (dd > r) {
                     continue;
                 }
                 var a = 1.0;

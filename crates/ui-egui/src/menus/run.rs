@@ -161,7 +161,7 @@ pub(crate) fn resize_brush(app: &mut LightcraftApp, k: f32, df: f32) -> Value {
         app.ui.remove_feather = (app.ui.remove_feather + df).clamp(0.0, 100.0);
         json!({"size": app.ui.remove_size, "feather": app.ui.remove_feather})
     } else {
-        app.ui.brush_size = (app.ui.brush_size * k).clamp(0.002, 0.5);
+        app.ui.brush_size = (app.ui.brush_size * k).clamp(crate::state::BRUSH_SIZE.0, crate::state::BRUSH_SIZE.1);
         app.ui.brush_feather = (app.ui.brush_feather + df).clamp(0.0, 100.0);
         json!({"size": app.ui.brush_size, "feather": app.ui.brush_feather})
     }
