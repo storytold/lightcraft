@@ -51,11 +51,14 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
 For a photo with Convert Negative on, the Remove panel shows **Search** (Whole scan or Crop, sent as `area: "crop"`, so
 the crop's straighten angle applies), **Find Film Defects** and **Sensitivity**. The scan is read and searched on a worker, with
 a row in the activity stack ("Finding film defects", with its ✕ and a tile count) and nothing changes
-while it runs. When it ends the spots are added as one undo step and a toast states the count, or that
+while it runs. When it ends the spots are added as one undo step and a toast states how many, or that
 none were found, or that none of them had a clean place to heal from, or that the photo changed meanwhile
 and nothing was added. A file replaced on disk during the search is only noticed once it is reloaded: undo the
 spots and search again. `wait: true` on the command
 runs it in place, which is refused while a search runs.
+
+The browser build has no worker to search on. There the button is disabled with a note, and the command returns an
+error unless `wait: true` or `add: false` asks for a run in place.
 
 ## The command
 

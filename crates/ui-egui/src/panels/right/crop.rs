@@ -964,6 +964,15 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 /// crop, and the sensitivity. The scan is searched on a worker (`film_defects.rs`).
 fn film_defects(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, interactive: bool) {
     divider(ui);
+    if !crate::film_defects::SUPPORTED {
+        padded(ui, |ui| {
+            ui.push_id(("remove-film-defects", id), |ui| {
+                ui.add_enabled_ui(false, |ui| text_button(ui, "findFilmDefects", crate::i18n::tr("Find Film Defects"), false));
+                ui.small(crate::i18n::tr(crate::film_defects::UNSUPPORTED_IN_BROWSER));
+            });
+        });
+        return;
+    }
     padded(ui, |ui| {
         ui.push_id(("remove-film-defects", id), |ui| {
             let modes = [(false, "Whole scan", "scan"), (true, "Crop", "crop")];

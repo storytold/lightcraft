@@ -11,14 +11,23 @@ use std::sync::{
 pub(crate) const LABEL: &str = "Finding film defects";
 const ID: &str = "spot.findFilmDefects";
 const RUNNING: &str = "Find Film Defects is already running";
+/// Why the browser build does not search in the background: it has no worker for it, so the search would hold the
+/// page until it ends, with no progress and no way to stop it.
+pub(crate) const UNSUPPORTED_IN_BROWSER: &str = "Find Film Defects needs the desktop app.";
+/// Whether this build can search in the background.
+pub(crate) const SUPPORTED: bool = cfg!(not(target_arch = "wasm32"));
 
 /// `spot.findFilmDefects` from the app: start reading and searching → `{pending: true}`. `None`
 /// hands the command to the engine, which runs it in place: `wait: true`, and `add: false` (a report
 /// of the findings has nothing to apply later, so it answers with them). Both are refused while a search
-/// runs: they would hold the UI thread and read the same scan a second time.
+/// runs: they would hold the UI thread and read the same scan a second time. The browser build refuses the background
+/// search ([`UNSUPPORTED_IN_BROWSER`]).
 pub(crate) fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, String>> {
     if p.get("wait").and_then(Value::as_bool) == Some(true) || p.get("add").and_then(Value::as_bool) == Some(false) {
         return app.tasks.is_running(LABEL).then(|| Err(crate::i18n::tr(RUNNING).to_string()));
+    }
+    if !SUPPORTED {
+        return Some(Err(crate::i18n::tr(UNSUPPORTED_IN_BROWSER).to_string()));
     }
     Some(start(app, p))
 }
@@ -67,12 +76,12 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"pending": true}))
 }
 
-/// What a finished search says: how many defects were healed, or why none was.
+/// What a finished search says: how many spots it added (a long scratch takes several), or why none.
 fn outcome(added: usize, unsourced: usize) -> String {
     match (added, unsourced) {
         (0, 0) => crate::i18n::tr("No film defects found").to_string(),
         (0, _) => crate::i18n::tr("Film defects were found, but none has a clean place near it to heal from").to_string(),
-        (n, _) => crate::i18n::tr_format!("Healed {n} film defect{}", if n == 1 { "" } else { "s" }, n = n),
+        (n, _) => crate::i18n::tr_format!("Added {n} healing spot{}", if n == 1 { "" } else { "s" }, n = n),
     }
 }
 
@@ -85,7 +94,7 @@ fn photo_file(app: &LightcraftApp, plan: &engine::Plan) -> Option<PhotoFile> {
 }
 
 /// Writes the spots unless the library, the photo's settings or the photo's file changed meanwhile.
-/// Other photos' edits do not matter. Returns how many were added, and how many defects had no clean place to heal from.
+/// Other photos' edits do not matter. Returns how many spots were added, and how many had no clean place to heal from.
 fn apply(app: &mut LightcraftApp, plan: &engine::Plan, file: &Option<PhotoFile>, found: engine::Detected) -> Result<(usize, usize), String> {
     let moved = app.session.develop_of(plan.id).is_none_or(|now| now != plan.settings);
     if app.session.library_generation() != plan.library || photo_file(app, plan) != *file || moved {
