@@ -294,6 +294,29 @@ fn complete(pending: &mut Pending) {
 }
 
 #[cfg(feature = "sam")]
+#[test]
+fn queued_paste_uses_its_own_kept_profiles_when_committing() {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.catalog.photos().take(2).map(|p| p.id).collect();
+    let kept = ids[0];
+    let repeated = ids[1];
+    let proposed = ids.iter().map(|&id| (id, (*s.develop_of(id).unwrap()).clone())).collect();
+    let mut pending = Pending::new(&s, proposed, "Paste Settings").unwrap();
+    pending.kept_profiles.insert(kept);
+    s.segmenter.paste_queue.push_back(pending);
+
+    // A different carry reported a kept profile for the repeat while the paste waited.
+    s.note_kept_own_profile(repeated);
+    let history = |s: &Session, id| s.catalog.photo(id).unwrap().history.len();
+    let before = (history(&s, kept), history(&s, repeated));
+    let polled = s.segment_poll();
+    assert!(polled.changed);
+    assert!(polled.messages.is_empty(), "{:?}", polled.messages);
+    assert_eq!(history(&s, kept), before.0);
+    assert!(history(&s, repeated) > before.1);
+}
+
+#[cfg(feature = "sam")]
 struct DamagedModel(std::path::PathBuf);
 
 #[cfg(feature = "sam")]
