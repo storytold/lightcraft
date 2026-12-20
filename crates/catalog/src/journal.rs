@@ -95,6 +95,7 @@
 //! | 23 | the profile a photo had when another app's sidecar was read | `Op::SetSidecarReadProfile`, `Photo.sidecar_read_profile` |
 //! | 24 | film toning controls kept per photo | `Negative.separation`, `highlight_hue`, `highlight_amount`, `highlight_reach`, `shadow_hue`, `shadow_amount`, `shadow_reach`, `mid_hue`, `mid_amount`, `highlight_rolloff`, `shadow_rolloff` (develop settings) |
 //! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
+//! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -126,8 +127,9 @@
 //!   (the snapshot, and the log up to where it ended then) and is not written when it can't. Those
 //!   files stay even if that snapshot then fails and the library is still in its old format.
 //!   Until the new snapshot is written, ops carrying a denoiser pin use a journal tag older
-//!   builds refuse (while the library is below the format that records denoiser choices).
-//!   Otherwise they would accept the op and silently drop the new field.
+//!   builds refuse (while the library is below the format that records denoiser choices), and an
+//!   album with a Custom Order (`Op::AddAlbum`, alone or in a batch) uses a tag that every build
+//!   before format 26 refuses. Otherwise they would accept the op and silently drop the new field.
 //! - **A newer format is refused, untouched**: a snapshot whose `version` is above [`VERSION`],
 //!   or a log record whose CRC matches (so it is exactly what was written) but whose op doesn't
 //!   parse, fails [`Journal::open`] with [`CatalogError::Newer`] before any file is modified — it
@@ -160,9 +162,12 @@ const MISSING_FORMAT_VERSION: u32 = 21;
 const START_STEP_FORMAT_VERSION: u32 = 22;
 /// The format that records and replays film notes, film rules and film search tokens.
 const FILM_FORMAT_VERSION: u32 = 25;
+/// The format that records and replays an album's Custom Order (`Album.photo_order`); an older reader keeps the
+/// album and silently drops its order.
+const ALBUM_ORDER_FORMAT_VERSION: u32 = 26;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 25;
+pub const VERSION: u32 = 26;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -414,12 +419,15 @@ enum ProtectedOp<T> {
     /// History's Import step, marked [`HistoryStep::start`](crate::HistoryStep::start) (format 22): a build from
     /// format 15 to 21 reads `PinnedDenoise` and would drop the marker, so this tag is new.
     StartStep { change: T },
+    /// An album with a Custom Order (format 26): a build from format 15 to 25 reads `PinnedDenoise` and
+    /// `StartStep` and would keep the album and drop its order, so this tag is new.
+    PinnedAlbumOrder { change: T },
 }
 
 impl<T> ProtectedOp<T> {
     fn change(self) -> T {
         match self {
-            ProtectedOp::PinnedDenoise { change } | ProtectedOp::StartStep { change } => change,
+            ProtectedOp::PinnedDenoise { change } | ProtectedOp::StartStep { change } | ProtectedOp::PinnedAlbumOrder { change } => change,
         }
     }
 }
@@ -446,6 +454,15 @@ fn has_denoiser_pin(op: &Op) -> bool {
         Op::SetHistory { history, .. } => history.iter().any(|h| h.settings.enhance.denoise_model.is_some()),
         Op::PushHistory { step, .. } => step.settings.enhance.denoise_model.is_some(),
         Op::Batch { ops } => ops.iter().any(has_denoiser_pin),
+        _ => false,
+    }
+}
+
+/// An album with a Custom Order: an older build would keep the album and drop its order.
+fn has_album_order(op: &Op) -> bool {
+    match op {
+        Op::AddAlbum { album } => !album.photo_order.is_empty(),
+        Op::Batch { ops } => ops.iter().any(has_album_order),
         _ => false,
     }
 }
@@ -1223,7 +1240,9 @@ impl Journal {
         let mut seq = self.seq;
         for op in ops {
             seq = seq.checked_add(1).ok_or_else(|| CatalogError::Corrupt(format!("{LOG}: op counter overflow")))?;
-            let line = if self.behind.is_some_and(|version| version < START_STEP_FORMAT_VERSION) && has_start_step(op) {
+            let line = if self.behind.is_some_and(|version| version < ALBUM_ORDER_FORMAT_VERSION) && has_album_order(op) {
+                record(seq, serde_json::to_string(&ProtectedOp::PinnedAlbumOrder { change: op }).unwrap_or_default())
+            } else if self.behind.is_some_and(|version| version < START_STEP_FORMAT_VERSION) && has_start_step(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::StartStep { change: op }).unwrap_or_default())
             } else if self.behind.is_some_and(|version| version < DENOISER_FORMAT_VERSION) && has_denoiser_pin(op) {
                 record(seq, serde_json::to_string(&ProtectedOp::PinnedDenoise { change: op }).unwrap_or_default())
