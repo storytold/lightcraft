@@ -602,6 +602,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 Err(e) => err(e),
             }
         }
+        "ui.dialog.confirm" if crate::panels::trash_files::checking(app) => err(crate::i18n::tr(crate::panels::trash_files::CHECKING)),
         "ui.dialog.confirm" => match app.ui.dialog.take() {
             Some(d) => {
                 let r = crate::panels::dialogs::confirm_dialog(app, &d);

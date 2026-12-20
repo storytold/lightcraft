@@ -481,6 +481,7 @@ impl Headless {
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
             || self.app.trash_run.as_ref().is_some_and(|r| !r.waiting_for_answer())
+            || crate::panels::trash_files::checking(&self.app)
             || self.app.import.is_some()
             || self.exporting()
             || self.app.session.denoise_busy()

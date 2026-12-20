@@ -7,11 +7,16 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use lightcraft_catalog::{PhotoId, Source};
-use lightcraft_engine::trash_job::EraseMarks;
+use lightcraft_engine::trash_job::FileMarks;
 use serde_json::Value;
 
 use crate::LightcraftApp;
+use crate::i18n::tr;
 use crate::state::Dialog;
+use crate::trash_run::{Approval, OriginalCheck};
+
+pub(crate) const CHECKING: &str = "Checking original files…";
+const CHECK_FAILED: &str = "Could not check the original files";
 
 /// What is being asked.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -29,6 +34,8 @@ pub enum TrashAsk {
         /// The catalog sources reviewed in this question, in id order.
         #[serde(skip)]
         sources: Vec<Source>,
+        #[serde(skip)]
+        check: OriginalCheck,
     },
     /// These photos are on a disk without a Trash: erase their files for good? `since`: when it
     /// came up (its button waits a moment, so a second click meant for the question before it
@@ -39,15 +46,29 @@ pub enum TrashAsk {
         library: u64,
         /// Deferred confirmation uses the identities observed by the first worker.
         #[serde(skip)]
-        originals: Arc<EraseMarks>,
+        originals: Arc<FileMarks>,
     },
 }
 
 /// How long the Erase question's button stays unavailable after it came up (s).
 pub const ERASE_SETTLE_SECONDS: f64 = 1.0;
 
+pub(crate) fn checking(app: &LightcraftApp) -> bool {
+    matches!(&app.ui.dialog, Some(Dialog::TrashFiles(TrashAsk::Trash { check, .. })) if check.result().is_none())
+}
+
 /// Whether the question's button can be pressed yet.
 pub(crate) fn armed(app: &LightcraftApp, ctx: &egui::Context, ask: &TrashAsk) -> bool {
+    if let TrashAsk::Trash { check, .. } = ask {
+        match check.result() {
+            None => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return false;
+            }
+            Some(Err(_)) => return false,
+            Some(Ok(_)) => {}
+        }
+    }
     match ask {
         TrashAsk::Trash { since: None, .. } => true,
         TrashAsk::Trash { since: Some(since), .. } | TrashAsk::Erase { since, .. } => {
@@ -88,11 +109,12 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if let Some(why) = lightcraft_engine::trash::too_many(photos.len()) {
         return Err(why);
     }
-    let (ids, sources) = photos.into_iter().map(|p| (p.id.0, p.source.clone())).unzip();
+    let (ids, sources): (Vec<_>, Vec<_>) = photos.into_iter().map(|p| (p.id.0, p.source.clone())).unzip();
+    let check = OriginalCheck::start(ids.clone(), sources.clone()).map_err(|_| tr(CHECK_FAILED).to_string())?;
     // (in place of another question: a second click meant for that one must not answer this)
     let since = p.get("settle").and_then(Value::as_bool).unwrap_or(false).then(|| app.tick_now());
     let library = app.session.library_generation();
-    app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Trash { ids, emptying, since, library, sources }));
+    app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Trash { ids, emptying, since, library, sources, check }));
     Ok(Value::Null)
 }
 
@@ -118,7 +140,7 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, ask: &TrashAsk) {
     };
     ui.set_max_width(460.0);
     match ask {
-        TrashAsk::Trash { ids, sources, .. } => {
+        TrashAsk::Trash { ids, sources, check, .. } => {
             ui.label(match ids.len() {
                 1 => crate::i18n::tr("Move this photo's file to the Trash?").to_string(),
                 n => crate::i18n::tr_format!("Move the files of {n} photos to the Trash?", n = n),
@@ -126,6 +148,15 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, ask: &TrashAsk) {
             names(app, ui, ids, Some(sources));
             dim(ui, "The photos leave the library, also Recently Deleted. Their files go to the system Trash, with their XMP sidecars.");
             dim(ui, "Undo brings the photos back and moves the files back, as long as they are still in the Trash.");
+            let status = match check.result() {
+                None => CHECKING,
+                Some(Ok(_)) => "Original file check complete.",
+                Some(Err(_)) => CHECK_FAILED,
+            };
+            let response = ui.push_id("trashOriginalStatus", |ui| ui.label(tr(status))).inner;
+            if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+                crate::widgets::announce_live(&response);
+            }
         }
         TrashAsk::Erase { ids, .. } => {
             ui.label(match ids.len() {
@@ -177,7 +208,7 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
         return Err(crate::i18n::tr("Another library was opened since the question came up: nothing was moved to the Trash or erased").to_string());
     }
     match ask {
-        TrashAsk::Trash { ids, sources, .. } => {
+        TrashAsk::Trash { ids, sources, check, .. } => {
             let cat = &app.session.catalog;
             if ids.len() != sources.len()
                 || !ids.iter().zip(sources).all(|(id, source)| cat.photo(PhotoId(*id)).is_some_and(|p| !p.local && &p.source == source))
@@ -186,12 +217,17 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
                     crate::i18n::tr("The photos or their file locations changed. Review Move Files to Trash again. No files were moved.").to_string()
                 );
             }
-            crate::trash_run::start(app, ids.clone(), None)?;
+            let originals = match check.result() {
+                None => return Err(tr(CHECKING).to_string()),
+                Some(Err(_)) => return Err(tr(CHECK_FAILED).to_string()),
+                Some(Ok(marks)) => marks.clone(),
+            };
+            crate::trash_run::start(app, ids, Approval::Trash(originals))?;
         }
         // asked by the run at work before anything moved: it goes on with them
         TrashAsk::Erase { ids, .. } if crate::trash_run::answer_erase(app, ids) => {}
         // asked after a run (files there were found to have no Trash only as they were tried)
-        TrashAsk::Erase { ids, originals, .. } => crate::trash_run::start(app, ids.clone(), Some(originals.clone()))?,
+        TrashAsk::Erase { ids, originals, .. } => crate::trash_run::start(app, ids, Approval::Erase(originals.clone()))?,
     }
     Ok(Value::Null)
 }
@@ -205,7 +241,7 @@ pub(crate) fn report(
     r: &Value,
     asked: &HashSet<u64>,
     library: u64,
-    pending: Option<EraseMarks>,
+    pending: Option<FileMarks>,
     save_error: Option<String>,
 ) {
     let n = |key: &str| r[key].as_u64().unwrap_or(0);

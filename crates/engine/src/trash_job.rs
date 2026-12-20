@@ -161,18 +161,23 @@ pub struct TrashPlan {
 
 /// What [`TrashPlan::survey`] found out about each folder, before any file moved.
 pub struct Survey {
-    originals: EraseMarks,
-    deferred: bool,
+    originals: FileMarks,
+    check_originals: bool,
     folders: HashMap<PathBuf, Surveyed>,
 }
 
-/// Identity at the time the file was offered for erasure. A deferred question
-/// must keep these marks across the second survey, even if its folder changed.
+/// Directory entries seen before a Trash or Erase confirmation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EraseMarks(HashMap<u64, EraseMark>);
+pub struct FileMarks(HashMap<u64, EntryMark>);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct EraseMark {
+enum EntryMark {
+    Present(FileIdentity),
+    Missing,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileIdentity {
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -181,23 +186,46 @@ struct EraseMark {
     modified: Option<std::time::SystemTime>,
 }
 
-impl EraseMark {
+impl EntryMark {
     fn read(path: &Path) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::symlink_metadata(path).ok()?;
-        Some(Self {
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Some(Self::Missing),
+            Err(_) => return None,
+        };
+        Some(Self::Present(FileIdentity {
             #[cfg(unix)]
             device: meta.dev(),
             #[cfg(unix)]
             inode: meta.ino(),
             len: meta.len(),
             modified: meta.modified().ok(),
-        })
+        }))
     }
 }
 
-impl EraseMarks {
+impl FileMarks {
+    /// Read the entries by photo id. An unreadable entry has no mark.
+    pub fn read<'a>(files: impl IntoIterator<Item = (u64, &'a Path)>, cancelled: impl Fn() -> bool) -> Self {
+        let mut marks = Self::default();
+        for (id, path) in files.into_iter().take_while(|_| !cancelled()) {
+            if let Some(mark) = EntryMark::read(path) {
+                marks.0.insert(id, mark);
+            }
+        }
+        marks
+    }
+
+    fn matches(&self, id: PhotoId, path: &Path) -> bool {
+        self.0.get(&id.0).is_some_and(|mark| EntryMark::read(path).as_ref() == Some(mark))
+    }
+
+    fn matches_present(&self, id: PhotoId, path: &Path) -> bool {
+        matches!(self.0.get(&id.0), Some(EntryMark::Present(_))) && self.matches(id, path)
+    }
+
     pub fn merge(&mut self, newer: Self) {
         self.0.extend(newer.0);
     }
@@ -209,10 +237,17 @@ struct Surveyed {
 }
 
 impl Survey {
+    /// Require the entries surveyed after approval to match the ones shown in the Trash question.
+    #[must_use]
+    pub fn approve_originals(&mut self, originals: &FileMarks) -> bool {
+        self.check_originals = self.originals == *originals;
+        self.check_originals
+    }
+
     /// A second run after the user agreed to erase the first run's files.
-    pub fn use_originals(&mut self, originals: EraseMarks) {
+    pub fn use_originals(&mut self, originals: FileMarks) {
         self.originals = originals;
-        self.deferred = true;
+        self.check_originals = true;
     }
 
     fn trash_of(&self, folder: &Path) -> TrashHere {
@@ -353,16 +388,8 @@ impl TrashPlan {
                 r.progress(done, total);
             }
         }
-        let mut originals = EraseMarks::default();
-        for p in &self.named {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            if let Some(mark) = EraseMark::read(&p.file) {
-                originals.0.insert(p.id.0, mark);
-            }
-        }
-        Survey { folders, originals, deferred: false }
+        let originals = FileMarks::read(self.named.iter().map(|p| (p.id.0, p.file.as_path())), || cancel.load(Ordering::Relaxed));
+        Survey { folders, originals, check_originals: false }
     }
 
     /// The photos recorded under a folder's real path (the folder named through a link) count as
@@ -505,9 +532,9 @@ impl TrashPlan {
         // what each photo that leaves was planned with: the session checks it again at the end
         let paths: HashMap<PhotoId, &str> = named.iter().map(|p| (p.id, p.path.as_str())).collect();
         let planned = w.removed.iter().map(|id| (*id, paths.get(id).map(|p| p.to_string()))).collect();
-        let mut pending = EraseMarks::default();
+        let mut pending = FileMarks::default();
         for id in &w.no_trash {
-            if let Some(mark) = survey.originals.0.get(id) {
+            if let Some(mark @ EntryMark::Present(_)) = survey.originals.0.get(id) {
                 pending.0.insert(*id, mark.clone());
             }
         }
@@ -902,7 +929,7 @@ impl<'a> Worker<'a> {
             self.leave(p.id);
             return;
         }
-        if !self.check_deferred_marks(p, &[]) {
+        if !self.check_originals(p, &p.file, &[], false) {
             return;
         }
         // A photo that stays in its folder can use the same directory entry.
@@ -971,7 +998,7 @@ impl<'a> Worker<'a> {
             }
         };
         let origin = resolved.join(name);
-        if !self.check_deferred_marks(p, &others) || self.stopped_at(p) {
+        if !self.check_originals(p, &origin, &others, true) || self.stopped_at(p) {
             return;
         }
         match self.bin.trash(&origin) {
@@ -992,12 +1019,13 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn matches_erase_mark(&self, p: &Planned) -> bool {
-        self.survey.originals.0.get(&p.id.0).is_some_and(|mark| EraseMark::read(&p.file).as_ref() == Some(mark))
-    }
-
-    fn check_deferred_marks(&mut self, p: &Planned, others: &[&Planned]) -> bool {
-        if !self.survey.deferred || (self.matches_erase_mark(p) && others.iter().all(|q| self.matches_erase_mark(q))) {
+    fn check_originals(&mut self, p: &Planned, path: &Path, others: &[&Planned], moving: bool) -> bool {
+        let marks = &self.survey.originals;
+        if !self.survey.check_originals {
+            return true;
+        }
+        let matches = if moving { marks.matches_present(p.id, path) } else { marks.matches(p.id, path) };
+        if matches && others.iter().all(|q| marks.matches(q.id, &q.file)) {
             return true;
         }
         self.fail(p, format!("{}: the original file changed or could not be verified, so it was not erased or moved to the Trash", p.path));
@@ -1025,7 +1053,7 @@ impl<'a> Worker<'a> {
         if !self.check_erase_dependencies(p, surveyed.as_deref()) {
             return;
         }
-        if !self.check_deferred_marks(p, others) {
+        if !self.check_originals(p, &p.file, others, true) {
             return;
         }
         // Use the same resolved entry for the last identity check and the removal. A
@@ -1034,9 +1062,7 @@ impl<'a> Worker<'a> {
             self.fail(p, format!("{}: could not verify the original path", p.path));
             return;
         };
-        if std::fs::canonicalize(&p.folder).ok() != surveyed
-            || !self.survey.originals.0.get(&p.id.0).is_some_and(|mark| EraseMark::read(&origin).as_ref() == Some(mark))
-        {
+        if std::fs::canonicalize(&p.folder).ok() != surveyed || !self.survey.originals.matches_present(p.id, &origin) {
             self.fail(p, format!("{}: the original file changed or could not be verified, so it was not erased", p.path));
             return;
         }
@@ -1282,7 +1308,7 @@ impl Drop for Moved {
 /// ([`TrashWork::finish`]) or undo ([`TrashWork::put_back`]). Dropping it puts the files back.
 #[must_use = "dropping it puts the files back"]
 pub struct TrashWork {
-    pending: EraseMarks,
+    pending: FileMarks,
     removed: Vec<PhotoId>,
     /// The path each photo in `removed` had when the work was planned (`None`: no file).
     planned: HashMap<PhotoId, Option<String>>,
@@ -1351,7 +1377,7 @@ impl TrashWork {
     }
 
     /// Retain the identities for a later, separately confirmed erase.
-    pub fn take_pending(&mut self) -> EraseMarks {
+    pub fn take_pending(&mut self) -> FileMarks {
         std::mem::take(&mut self.pending)
     }
 

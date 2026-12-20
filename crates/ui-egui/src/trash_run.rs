@@ -10,15 +10,16 @@
 //! the files have moved.
 
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::{PhotoId, Source};
 use lightcraft_engine::EngineError;
 use lightcraft_engine::activity::{Cancel, TaskGuard};
-use lightcraft_engine::trash_job::{EraseMarks, Survey, TrashPlan, TrashWork};
+use lightcraft_engine::trash_job::{FileMarks, Survey, TrashPlan, TrashWork};
 use serde_json::Value;
 
 use crate::LightcraftApp;
@@ -59,10 +60,46 @@ enum Stage {
 }
 
 enum Msg {
-    Surveyed(TrashPlan, Survey),
+    /// None when the entries changed after the initial question was shown.
+    Surveyed(Option<(TrashPlan, Survey)>),
     Worked(TrashWork),
     /// A panic on the worker thread, before any file moved.
     Crashed(String),
+}
+
+/// The original entries read while the first question is open. The worker stops between
+/// entries when the question is dismissed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OriginalCheck(Arc<OnceLock<Result<Arc<FileMarks>, String>>>);
+
+impl OriginalCheck {
+    pub(crate) fn start(ids: Vec<u64>, sources: Vec<Source>) -> std::io::Result<Self> {
+        let check = Self::default();
+        let result = Arc::downgrade(&check.0);
+        let job = move || {
+            let marks = lightcraft_engine::guard::catch("check original files", || {
+                let files = ids.into_iter().zip(&sources).filter_map(|(id, source)| match source {
+                    Source::File { path } => Some((id, Path::new(path))),
+                    Source::Demo { .. } => None,
+                });
+                Arc::new(FileMarks::read(files, || result.strong_count() == 0))
+            });
+            if let Some(result) = result.upgrade() {
+                let _ = result.set(marks);
+            }
+        };
+        spawn("lc-trash-originals", job)?;
+        Ok(check)
+    }
+
+    pub(crate) fn result(&self) -> Option<&Result<Arc<FileMarks>, String>> {
+        self.0.get()
+    }
+}
+
+pub(crate) enum Approval {
+    Trash(Arc<FileMarks>),
+    Erase(Arc<FileMarks>),
 }
 
 impl TrashRun {
@@ -93,17 +130,16 @@ fn spawn(name: &str, job: impl FnOnce() + Send + 'static) -> std::io::Result<()>
     }
 }
 
-/// Start moving the files of photos `ids` to the Trash (`erase`: these may be erased where
-/// there is no Trash, as the Erase question asked after another run). Refused, with the
-/// command's words, when there is nothing to move or another run is at work.
-pub fn start(app: &mut LightcraftApp, ids: Vec<u64>, originals: Option<Arc<EraseMarks>>) -> Result<(), String> {
+/// Survey the approved files before moving or erasing them. Refused when there is
+/// nothing to move or another run is at work.
+pub(crate) fn start(app: &mut LightcraftApp, ids: &[u64], approval: Approval) -> Result<(), String> {
     if app.trash_run.is_some() {
         return Err(tr("Files are already being moved to the Trash").to_string());
     }
     let photos: Vec<PhotoId> = ids.iter().map(|i| PhotoId(*i)).collect();
     let plan = TrashPlan::new(&app.session, &photos, COMMAND).map_err(|e| e.to_string())?;
     let planned = plan.len();
-    let erase = originals.as_ref().map(|_| ids);
+    let erase = matches!(approval, Approval::Erase(_)).then(|| ids.to_vec());
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = app.session.activity.start("trash", "Moving files to the Trash", Cancel::Flag(cancel.clone()));
     guard.detail(tr("Checking disks"));
@@ -112,12 +148,14 @@ pub fn start(app: &mut LightcraftApp, ids: Vec<u64>, originals: Option<Arc<Erase
     let job = move || {
         let msg = match lightcraft_engine::guard::catch(WHAT, || {
             let mut survey = plan.survey(&stop, Some(&handle));
-            if let Some(marks) = originals {
-                survey.use_originals(Arc::unwrap_or_clone(marks));
+            match approval {
+                Approval::Trash(marks) if !survey.approve_originals(&marks) => return None,
+                Approval::Trash(_) => {}
+                Approval::Erase(marks) => survey.use_originals(Arc::unwrap_or_clone(marks)),
             }
-            (plan, survey)
+            Some((plan, survey))
         }) {
-            Ok((plan, survey)) => Msg::Surveyed(plan, survey),
+            Ok(surveyed) => Msg::Surveyed(surveyed),
             // (the plan went with the panic, and its lease with it)
             Err(why) => Msg::Crashed(why),
         };
@@ -268,7 +306,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
 fn received(app: &mut LightcraftApp, ctx: &egui::Context, msg: Msg) {
     let Some(run) = app.trash_run.as_mut() else { return };
     match msg {
-        Msg::Surveyed(mut plan, survey) => {
+        Msg::Surveyed(surveyed) => {
             if run.stopping {
                 app.trash_run = None;
                 app.toast_for(ctx, tr("Another library was opened since the question came up: nothing was moved to the Trash or erased"), 12.0);
@@ -280,6 +318,11 @@ fn received(app: &mut LightcraftApp, ctx: &egui::Context, msg: Msg) {
                 say_stopped(app, ctx, planned);
                 return;
             }
+            let Some((mut plan, survey)) = surveyed else {
+                app.trash_run = None;
+                app.toast_for(ctx, tr("The original files changed. Review Move Files to Trash again. No files were moved."), 12.0);
+                return;
+            };
             if let Err(e) = plan.resolve(&app.session, &survey) {
                 app.trash_run = None;
                 app.toast_for(ctx, e.to_string(), 12.0);

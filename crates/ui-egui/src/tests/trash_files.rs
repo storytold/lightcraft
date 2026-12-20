@@ -275,6 +275,51 @@ fn relinking_while_the_trash_question_is_open_requires_a_fresh_question() {
 }
 
 #[test]
+fn replacing_a_file_while_the_trash_question_is_open_requires_a_fresh_question() {
+    let dir = Scratch::new("replace-before-approval");
+    let (mut h, ids, paths) = app(&dir, &["a.jpg", "b.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    let original = dir.0.join("saved-b.jpg");
+    std::fs::rename(&paths[1], &original).unwrap();
+    std::fs::write(&paths[1], "y").unwrap();
+
+    click(&mut h, "button:dialogOk");
+    assert!(h.app.trash_run.is_none() && h.app.ui.dialog.is_none());
+    assert!(ids.iter().all(|&id| in_library(&h, id)) && paths.iter().all(|path| exists(path)));
+    assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "y");
+    assert!(toast(&h).contains("Review Move Files to Trash again"), "{}", toast(&h));
+
+    run(&mut h, "dialog.trashFiles", json!({}));
+    click(&mut h, "button:dialogOk");
+    assert!(ids.iter().all(|&id| !in_library(&h, id)) && paths.iter().all(|path| !exists(path)));
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "x");
+}
+
+#[test]
+fn approval_waits_for_the_original_file_check() {
+    let dir = Scratch::new("checking-originals");
+    let (mut h, ids, paths) = app(&dir, &["a.jpg"]);
+    h.view.ctx.enable_accesskit();
+    run(&mut h, "dialog.trashFiles", json!({}));
+    let Some(Dialog::TrashFiles(TrashAsk::Trash { check, .. })) = &mut h.app.ui.dialog else { panic!("no Trash question") };
+    // Keep the dialog in its pending state without depending on worker scheduling.
+    *check = Default::default();
+    assert!(h.step_until(T, |h| {
+        h.view.accesskit.as_ref().is_some_and(|tree| {
+            tree.nodes.iter().any(|(_, node)| node.label() == Some("Move to Trash") && node.is_disabled())
+                && tree.nodes.iter().any(|(_, node)| {
+                    node.value().or_else(|| node.label()) == Some("Checking original files…") && node.live() == Some(egui::accesskit::Live::Polite)
+                })
+        })
+    }));
+    assert_eq!(h.request("ui.dialog.confirm", json!({}), T)["ok"], false);
+    assert!(matches!(&h.app.ui.dialog, Some(Dialog::TrashFiles(TrashAsk::Trash { .. }))));
+    ask(&mut h, "ui.dialog.cancel", json!({}));
+    assert!(h.app.trash_run.is_none() && in_library(&h, ids[0]) && exists(&paths[0]));
+}
+
+#[test]
 fn a_question_left_open_while_another_library_opens_trashes_and_erases_nothing() {
     for erase in [false, true] {
         let dir = Scratch::new(if erase { "other-library-erase" } else { "other-library" });
@@ -449,6 +494,24 @@ fn the_question_closes_at_once_and_the_files_move_in_the_background() {
     assert!(paths.iter().all(|p| !exists(p)) && ids.iter().all(|id| !in_library(&h, *id)));
     assert!(toast(&h).contains("Files moved to the Trash"), "{:?}", toast(&h));
     assert!(rows(&mut h).is_empty(), "the row goes with the run");
+}
+
+#[test]
+fn the_worker_keeps_a_file_replaced_after_approval() {
+    let dir = Scratch::new("replace-after-approval");
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "b.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    assert!(wait_arrived(&mut h, &gate, 1), "the worker has surveyed both files");
+    std::fs::rename(&paths[1], dir.0.join("saved-b.jpg")).unwrap();
+    std::fs::write(&paths[1], "y").unwrap();
+    gate.open();
+
+    assert!(h.step_until(SETTLE, |h| h.app.trash_run.is_none()));
+    assert!(!in_library(&h, ids[0]) && !exists(&paths[0]));
+    assert!(in_library(&h, ids[1]));
+    assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), "y");
 }
 
 #[test]
