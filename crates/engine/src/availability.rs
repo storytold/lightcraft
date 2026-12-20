@@ -53,6 +53,8 @@ struct State {
     /// The files found not there (and not found there since).
     gone: HashSet<String>,
     worker: bool,
+    /// The single worker's in-flight probe, cleared by a more recent `found` for that path.
+    probing: Option<String>,
     /// Bumped when the sweep under way is dropped for another one ([`Availability::restart_sweeps`]).
     sweep_epoch: u64,
     /// Whether file work a sweep gives way to is going on.
@@ -145,6 +147,9 @@ impl Availability {
         let Some(wake) = &self.background else { return };
         let changed = {
             let mut st = lock(&self.state);
+            if st.probing.as_deref() == Some(path) {
+                st.probing = None;
+            }
             let was_gone = st.gone.remove(path);
             if was_gone {
                 st.gone_generation += 1;
@@ -252,7 +257,7 @@ impl Availability {
                         }
                         st = lock(&state);
                     }
-                    match st.queue.pop_front() {
+                    let (path, asked) = match st.queue.pop_front() {
                         Some(p) => (p, true),
                         None => loop {
                             let Some(p) = st.sweep.pop_front() else {
@@ -264,13 +269,18 @@ impl Availability {
                                 break (p, false);
                             }
                         },
-                    }
+                    };
+                    st.probing = Some(path.clone());
+                    (path, asked)
                 };
                 let ok = probe(&path);
                 let wakes = {
                     let mut st = lock(&state);
                     if asked {
                         st.queued.remove(&path);
+                    }
+                    if st.probing.take().is_none() {
+                        continue;
                     }
                     let gone_changed = if ok { st.gone.remove(&path) } else { st.gone.insert(path.clone()) };
                     let prev = st.known.insert(path, (ok, std::time::Instant::now()));
@@ -356,6 +366,33 @@ mod tests {
         while !done() {
             assert!(std::time::Instant::now() < deadline, "timed out waiting: {what}");
             std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_probe_already_in_flight_cannot_mark_a_restored_file_gone() {
+        for asked in [true, false] {
+            let (started, start) = std::sync::mpsc::channel();
+            let (release, proceed) = std::sync::mpsc::channel();
+            let proceed = Mutex::new(proceed);
+            let mut a = Availability::default();
+            a.set_probe(Arc::new(move |_| {
+                started.send(()).unwrap();
+                held(&proceed).recv().unwrap();
+                false
+            }));
+            a.run_in_background(Arc::new(|| {}));
+            if asked {
+                assert_eq!(a.exists("photo"), None);
+            } else {
+                assert!(a.sweep(vec!["photo".into()]));
+            }
+            start.recv_timeout(Duration::from_secs(20)).unwrap();
+            a.found("photo");
+            release.send(()).unwrap();
+            wait_until("the probe to finish", || !lock(&a.state).worker);
+            assert_eq!(a.exists("photo"), Some(true));
+            assert!(!a.is_gone("photo") && !lock(&a.state).queued.contains("photo"));
         }
     }
 

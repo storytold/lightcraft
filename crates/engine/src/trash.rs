@@ -272,6 +272,8 @@ impl Whereabouts {
 pub(crate) struct Taken {
     pub original: Trashed,
     pub sidecars: Vec<Trashed>,
+    /// Other selected paths that disappeared when the original moved.
+    pub aliases: Vec<PathBuf>,
 }
 
 impl Taken {
@@ -296,6 +298,7 @@ pub(crate) enum Place {
 pub(crate) struct Returned {
     pub original: Place,
     pub sidecars: Vec<Place>,
+    pub aliases: Vec<PathBuf>,
 }
 
 /// The file work of an undo or redo step of `photo.trashFiles`, done with its catalog op.
@@ -326,7 +329,7 @@ pub(crate) fn files(n: usize) -> String {
 
 /// What an undo could not put back.
 #[derive(Default)]
-struct Undone {
+pub(crate) struct Undone {
     failed: usize,
     elsewhere: usize,
     erased: usize,
@@ -335,7 +338,7 @@ struct Undone {
 
 impl Undone {
     /// Put `t` back, if it can be; where it is now.
-    fn put(&mut self, t: &Trashed, bin: &dyn Bin, back: &mut Vec<PathBuf>) -> Place {
+    pub(crate) fn put(&mut self, t: &Trashed, bin: &dyn Bin, aliases: &[PathBuf], back: &mut Vec<PathBuf>) -> Place {
         match &t.now {
             Whereabouts::At { path, mark } => {
                 // (another file under that name: not put back, the Trash is not asked)
@@ -347,6 +350,7 @@ impl Undone {
                 match put {
                     Ok(()) => {
                         back.push(t.from.clone());
+                        back.extend(aliases.iter().filter(|alias| crate::walk::same_link(&t.from, alias)).cloned());
                         return Place::Back(Restored::at(&t.from));
                     }
                     Err(e) => {
@@ -364,7 +368,7 @@ impl Undone {
         Place::Out(t.clone())
     }
 
-    fn note(&self) -> Option<String> {
+    pub(crate) fn note(&self) -> Option<String> {
         let mut notes = Vec::new();
         if self.failed > 0 {
             notes.push(format!("{} could not be put back from the Trash ({})", files(self.failed), self.why.clone().unwrap_or_default()));
@@ -429,12 +433,12 @@ impl TrashStep {
             TrashStep::PutBack(list) => {
                 let (mut undone, mut back, mut returned) = (Undone::default(), Vec::new(), Vec::with_capacity(list.len()));
                 for taken in list {
-                    let original = undone.put(&taken.original, bin, &mut back);
+                    let original = undone.put(&taken.original, bin, &taken.aliases, &mut back);
                     let mut sidecars = Vec::with_capacity(taken.sidecars.len());
                     for t in &taken.sidecars {
-                        sidecars.push(undone.put(t, bin, &mut back));
+                        sidecars.push(undone.put(t, bin, &[], &mut back));
                     }
-                    returned.push(Returned { original, sidecars });
+                    returned.push(Returned { original, sidecars, aliases: taken.aliases.clone() });
                 }
                 Ran { next: TrashStep::Again(returned), note: undone.note(), back }
             }
@@ -457,7 +461,7 @@ impl TrashStep {
                         }
                     };
                     states.push(state);
-                    next.push(Taken { original, sidecars: Vec::new() });
+                    next.push(Taken { original, sidecars: Vec::new(), aliases: g.aliases.clone() });
                 }
                 let mut listings: HashMap<PathBuf, Listing> = HashMap::new();
                 for ((g, state), taken) in groups.iter().zip(&states).zip(&mut next) {
@@ -510,7 +514,16 @@ pub(crate) fn list(folder: &Path) -> Listing {
     for entry in std::fs::read_dir(folder).ok()? {
         let entry = entry.ok()?;
         // (a link counts when it leads to a file, as the probes see it)
-        let file = entry.file_type().is_ok_and(|t| t.is_file() || (t.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|m| m.is_file())));
+        let kind = entry.file_type().ok()?;
+        let file = if kind.is_symlink() {
+            match std::fs::metadata(entry.path()) {
+                Ok(meta) => meta.is_file(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => return None,
+            }
+        } else {
+            kind.is_file()
+        };
         out.push((entry.file_name(), file));
     }
     Some(out)
@@ -521,20 +534,18 @@ pub(crate) fn list(folder: &Path) -> Listing {
 /// whose name without its extension is `S` (`IMG_1.xmp` for `IMG_1.dng`, `IMG_1.mov`…: other
 /// apps write those for files LightCraft does not import). So another file may use it when one
 /// in the folder, other than a sidecar, is named `S` or has the stem `S`.
-pub(crate) fn another_uses(entries: &[(OsString, bool)], sidecar: &Path) -> bool {
+fn another_uses(entries: &[(OsString, bool)], sidecar: &Path) -> bool {
     let Some(of) = sidecar.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else { return true };
-    let own = sidecar.file_name();
-    entries.iter().any(|(e, _)| {
-        if Some(e.as_os_str()) == own {
-            return false;
-        }
-        let e = Path::new(e);
-        if e.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp")) {
-            return false;
-        }
-        let is = |part: Option<&std::ffi::OsStr>| part.is_some_and(|p| p.to_string_lossy().to_lowercase() == of);
-        is(e.file_name()) || is(e.file_stem())
-    })
+    entries
+        .iter()
+        .filter(|(entry, file)| *file && Some(entry.as_os_str()) != sidecar.file_name())
+        .any(|(entry, _)| sidecar_owner_names(Path::new(entry)).any(|name| name == of))
+}
+
+/// The names of the sidecars a file may own, without the sidecar extension.
+pub(crate) fn sidecar_owner_names(path: &Path) -> impl Iterator<Item = String> {
+    let original = !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp"));
+    [path.file_name(), path.file_stem()].into_iter().flatten().filter(move |_| original).map(|part| part.to_string_lossy().to_lowercase())
 }
 
 /// `NSFeatureUnsupportedError` (in `NSCocoaErrorDomain`): what a volume without a Trash answers.
@@ -1121,6 +1132,35 @@ pub mod xdg {
     }
 }
 
+/// A fresh test directory that is cleaned up even if setup panics.
+#[cfg(test)]
+pub(crate) struct Scratch(pub(crate) PathBuf);
+
+#[cfg(test)]
+impl Scratch {
+    pub(crate) fn claim(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        for _ in 0..1000 {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("lc-trash-{tag}-{}-{n}", std::process::id()));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Scratch(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("could not create {}: {e}", path.display()),
+            }
+        }
+        panic!("could not claim a scratch directory");
+    }
+}
+
+#[cfg(test)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
@@ -1133,14 +1173,6 @@ mod tests {
 
     use super::xdg::{Places, info_of, trash};
     use super::*;
-
-    /// A scratch folder that goes away with the test.
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     /// Feature: the freedesktop Trash's note about a file
     ///   Scenario: the deletion date is the local time now, with no zone written
@@ -1183,16 +1215,7 @@ mod tests {
 
     /// A new scratch folder (never one that was there) with a `photos` folder in it.
     fn scratch(tag: &str) -> (Scratch, Places) {
-        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let dir = (0..1000)
-            .find_map(|_| {
-                let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let dir = std::env::temp_dir().join(format!("lc-xdg-trash-{tag}-{}-{n}", std::process::id()));
-                std::fs::create_dir(&dir).ok().map(|()| dir)
-            })
-            .expect("a new scratch folder");
-        // (the guard first, so a panic below still cleans up)
-        let dir = Scratch(dir);
+        let dir = Scratch::claim(tag);
         std::fs::create_dir(dir.0.join("photos")).unwrap();
         let places = Places { home_trash: dir.0.join("data/Trash"), uid: 1000, now: "2026-10-11T12:00:00".into() };
         (dir, places)
@@ -1868,16 +1891,14 @@ mod tests {
     }
 
     fn taken(original: Trashed, sidecars: Vec<Trashed>) -> Taken {
-        Taken { original, sidecars }
+        Taken { original, sidecars, aliases: Vec::new() }
     }
 
     /// An empty scratch folder, to be listed by a redo, and its path as text.
     fn folder(tag: &str) -> (Scratch, String) {
-        let dir = std::env::temp_dir().join(format!("lc-step-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let text = dir.to_string_lossy().to_string();
-        (Scratch(dir), text)
+        let dir = Scratch::claim(tag);
+        let text = dir.0.to_string_lossy().to_string();
+        (dir, text)
     }
 
     /// Where the fake Trash puts `path`.
@@ -1909,9 +1930,13 @@ mod tests {
         assert_eq!(
             groups,
             &[
-                Returned { original: Place::Back(restored(&a)), sidecars: vec![Place::Back(restored(&ax))] },
-                Returned { original: Place::Out(trashed(&b, at(&in_bin(&b)))), sidecars: vec![Place::Out(trashed(&c, Whereabouts::InTrash))] },
-                Returned { original: Place::Out(trashed(&x, Whereabouts::Erased)), sidecars: vec![Place::Back(restored(&e))] },
+                Returned { original: Place::Back(restored(&a)), sidecars: vec![Place::Back(restored(&ax))], aliases: vec![] },
+                Returned {
+                    original: Place::Out(trashed(&b, at(&in_bin(&b)))),
+                    sidecars: vec![Place::Out(trashed(&c, Whereabouts::InTrash))],
+                    aliases: vec![]
+                },
+                Returned { original: Place::Out(trashed(&x, Whereabouts::Erased)), sidecars: vec![Place::Back(restored(&e))], aliases: vec![] },
             ]
         );
         let again = ran.next.run(&bin, &|_| false);
@@ -1940,10 +1965,10 @@ mod tests {
         let [a, ax, b, c, x] = ["a.jpg", "a.xmp", "b.jpg", "c.jpg", "x.jpg"].map(|n| format!("{d}/{n}"));
         let bin = FakeBin { refuse: vec![a.clone()], no_trash: vec![b.clone()], ..Default::default() };
         let step = TrashStep::Again(vec![
-            Returned { original: Place::Back(restored(&a)), sidecars: vec![Place::Back(restored(&ax))] },
-            Returned { original: Place::Back(restored(&b)), sidecars: vec![] },
-            Returned { original: Place::Back(restored(&c)), sidecars: vec![] },
-            Returned { original: Place::Out(trashed(&x, Whereabouts::InTrash)), sidecars: vec![] },
+            Returned { original: Place::Back(restored(&a)), sidecars: vec![Place::Back(restored(&ax))], aliases: vec![] },
+            Returned { original: Place::Back(restored(&b)), sidecars: vec![], aliases: vec![] },
+            Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] },
+            Returned { original: Place::Out(trashed(&x, Whereabouts::InTrash)), sidecars: vec![], aliases: vec![] },
         ]);
         let ran = step.run(&bin, &|_| false);
         assert_eq!(ran.note.as_deref(), Some("3 files could not be moved to the Trash and stay where they were"));
@@ -1961,7 +1986,7 @@ mod tests {
         let calls = bin.calls.lock().unwrap().clone();
         assert_eq!(calls, [format!("trash {a}"), format!("trash {b}"), format!("trash {c}")], "the sidecar of a file that stayed is not offered");
         let one = FakeBin { refuse: vec![c.clone()], ..Default::default() };
-        let ran = TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), sidecars: vec![] }]).run(&one, &|_| false);
+        let ran = TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] }]).run(&one, &|_| false);
         assert_eq!(ran.note.as_deref(), Some("1 file could not be moved to the Trash and stays where it was"));
     }
 
@@ -1974,7 +1999,7 @@ mod tests {
         // a video beside a.jpg: a.xmp may be its
         std::fs::write(format!("{d}/a.mov"), "v").unwrap();
         let bin = FakeBin::default();
-        let group = |o: &str, s: &str| Returned { original: Place::Back(restored(o)), sidecars: vec![Place::Back(restored(s))] };
+        let group = |o: &str, s: &str| Returned { original: Place::Back(restored(o)), sidecars: vec![Place::Back(restored(s))], aliases: vec![] };
         let step = TrashStep::Again(vec![group(&a, &ax), group(&b, &bx), group(&c, &cx)]);
         // b.xmp may be used by a photo of the library
         let b_text = bx.clone();
