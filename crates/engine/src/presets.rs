@@ -797,25 +797,28 @@ impl Session {
     /// ([`Self::profile_fits_photo`]): the photo keeps its own profile and Amount (the whole group) and takes the rest.
     /// The carried profile is the partial's own `profile.id`, else `source` (the profile of the photo the edit comes
     /// from: an Auto Sync delta that changes only the Amount names no id). A photo kept so is counted for the running
-    /// command's result (`keptOwnProfile`, [`Session::kept_own_profile`], decided by [`kept_own_profile`]). The one
-    /// place Sync, Paste, Paste from Previous and Auto Sync decide this ([`profile_left_out`]).
+    /// command's result (`keptOwnProfile`, [`Session::kept_own_profile`], decided by [`kept_own_profile`]), and this
+    /// carry's own answer is returned with the settings: whether it kept the photo's own profile, which
+    /// [`Session::develop_op_carried`] decides a no-op by. The one place Sync, Paste, Paste from Previous and Auto Sync
+    /// decide this ([`profile_left_out`]).
     pub fn carried_onto(
         &self,
         photo: lightcraft_catalog::PhotoId,
         source: Option<&str>,
         current: &DevelopSettings,
         partial: &Value,
-    ) -> DevelopSettings {
+    ) -> (DevelopSettings, bool) {
         let camera = self.catalog.photo(photo).map(|p| photo_camera(&p.meta)).unwrap_or_default();
         let asked = lightcraft_develop::apply_partial(current, partial, 1.0);
         if !profile_left_out(partial, source, &|id| profile_fits(&self.lut_profiles, id, camera)) {
-            return asked;
+            return (asked, false);
         }
         let fitted = lightcraft_develop::apply_partial(current, &without_profile(partial), 1.0);
-        if kept_own_profile(&current.profile, &asked.profile, &fitted.profile) {
+        let kept = kept_own_profile(&current.profile, &asked.profile, &fitted.profile);
+        if kept {
             self.note_kept_own_profile(photo);
         }
-        fitted
+        (fitted, kept)
     }
 
     /// Why profile `id` can't go on photo `photo` ([`Self::profile_fits_photo`]), naming the camera it is made for and
