@@ -982,6 +982,8 @@ impl SyncCommit {
                 }
             }
             SyncStep::Sidecars(read) => {
+                // Only count kept profiles if the commit goes through, matching a failed nested command.
+                let before = s.take_kept_own_profile();
                 let mut ops = Vec::new();
                 for (id, path, sc) in read {
                     match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
@@ -989,10 +991,19 @@ impl SyncCommit {
                         Err(e) => report.failed.push((path, e.to_string())),
                     }
                 }
+                let noted = s.take_kept_own_profile();
+                for id in before {
+                    s.note_kept_own_profile(id);
+                }
                 let n = ops.len();
                 if n > 0 {
                     match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
-                        Ok(()) => report.read += n,
+                        Ok(()) => {
+                            for id in noted {
+                                s.note_kept_own_profile(id);
+                            }
+                            report.read += n;
+                        }
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }
                 }
