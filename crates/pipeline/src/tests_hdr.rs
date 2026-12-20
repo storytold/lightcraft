@@ -311,7 +311,7 @@ fn an_sdr_only_look_whose_curve_the_photo_already_has_leaves_the_photos_vignette
         }
         s.profile.id = "test:sdr-only-same-curve".into();
         s.profile.amount = amount;
-        let applied = info.profiles.get(&s.profile.id).unwrap().applied_to(&crate::profiles::effective(&s, &info), amount);
+        let applied = info.profiles.get(&s.profile.id).unwrap().applied_to(crate::profiles::resolve(&s, &info).1, amount);
         let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
         let out = render(&src, &info, &s, &req);
         let Some(DeepSamples::F32(v)) = out.deep.map(|d| d.samples) else { panic!("float samples") };

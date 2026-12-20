@@ -2933,6 +2933,43 @@ fn a_profile_reimported_with_other_content_refreshes_its_photos_thumbnails() {
     assert!(!r.thumb_current(&ph, 384, 10), "the photo's profile was deleted");
 }
 
+/// A thumbnail that failed (a passing read error) under a profile's old content is asked for again once the profile is
+/// imported again with other content: its failure goes with its record, so Compare and Survey, which skip a thumbnail
+/// that failed as is, ask again too (issue #5772). Imported again unchanged, the failure stands. Before, only the
+/// record went and Compare kept the old failure.
+#[test]
+fn a_profile_reimported_with_other_content_drops_its_photos_thumbnail_failures() {
+    use lightcraft_pipeline::imported::{ImportedProfiles, Registration};
+    let look = |contrast: f64| {
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.light.contrast = contrast;
+        Registration { look: Some(lightcraft_pipeline::profiles::Look::new(&d, true)), ..Default::default() }
+    };
+    let mut catalog = Catalog::default();
+    let mut p = (*photo()).clone();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:thumb-failed".into();
+    p.develop = Arc::new(d);
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut profiles = ImportedProfiles::default();
+    profiles.set("lut:thumb-failed", look(20.0));
+    let mut r = Renderer::default();
+    r.follow_profiles(&profiles);
+    r.remember_thumb(&ph, 256, 77, false, 10);
+    r.note_thumb_failure(Slot::Thumb(PhotoId(1)), 77, "read error");
+    r.failed.insert(Slot::Thumb(PhotoId(1)), (77, "read error".into(), r.catalog_rev, PhotoId(1)));
+    assert!(r.thumb_failed_as_is(&ph, 256));
+    let mut again = profiles.clone();
+    again.set("lut:thumb-failed", look(20.0));
+    r.follow_profiles(&again);
+    assert!(r.thumb_failed_as_is(&ph, 256), "an unchanged import keeps the failure");
+    again.set("lut:thumb-failed", look(60.0));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_failed_as_is(&ph, 256), "the photo's profile changed: its thumbnail is asked for again");
+    assert!(!r.failed.contains_key(&Slot::Thumb(PhotoId(1))));
+}
+
 /// A profile imported again with only its camera restriction changed renders otherwise for the photos it now fits or
 /// no longer fits: their thumbnail records are stale, as their render keys changed; imported again unchanged, they
 /// stay. (Before, the catalogues compared equal, so the grid kept the old thumbnails under the old keys.)

@@ -6,10 +6,16 @@ name: CI (Windows)
 # without `full-ci` (and not `integration-*`) tests only the packages its change affects.
 #
 # Not the full `cargo xtask ci`: its wasm, layers, assets and parity steps don't differ by
-# platform. What does is the `cfg(windows)` code (title bar theme, monitor profiles, file
-# handling, memory sizing) and its tests. One job for clippy and all tests of these packages hit
-# the 110-minute gate timeout, so it is a clippy lint leg beside 4 test shards, which reuse
-# xtask/shard-map.json limited to these packages with `-p`.
+# platform, and doctests and the other Linux-only checks stay in ci.yml. What does differ is the
+# `cfg(windows)` code (title bar theme, monitor profiles, file handling, memory sizing) and its
+# tests.
+#
+# The Windows test binaries are cross-compiled once on a Linux runner, as is Windows clippy, so no
+# Windows runner spends time compiling: a clippy lint leg and a build leg on Linux, then 4 test
+# shards on windows-latest that only run the prebuilt binaries (`ci --shard K/4 --prebuilt`, which
+# reuses xtask/shard-map.json limited to these packages with `-p`). It is a local reusable
+# workflow, windows-xwin-gate.yml, not craft-common-actions' gate.yml (which AGENTS.md says
+# workflows should call): that gate builds and tests on the same OS. PhotoCraft does the same.
 on:
   push:
     branches: [main]
@@ -37,6 +43,7 @@ jobs:
       # manifests and the lockfile (a dependency bump can break only Windows).
       paths: |
         .github/workflows/ci-windows.yml
+        .github/workflows/windows-xwin-gate.yml
         apps/lightcraft/*
         apps/lightcraft-cli/src/bench_cull.rs
         apps/lightcraft-cli/tests/it/cli.rs
@@ -72,6 +79,7 @@ jobs:
         xtask/src/ci.rs
         xtask/src/ci_affected.rs
         xtask/src/ci_lock.rs
+        xtask/src/ci_prebuilt.rs
         xtask/src/ci_quick.rs
         xtask/src/ci_report.rs
         xtask/src/main.rs
@@ -87,38 +95,10 @@ jobs:
   gate-windows:
     needs: windows-scope
     if: needs.windows-scope.outputs.matched == 'true'
-    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    uses: ./.github/workflows/windows-xwin-gate.yml
     with:
-      os: '["windows-latest"]'
+      packages: lightcraft-wincolor lightcraft-sysmem lightcraft-catalog lightcraft-engine lightcraft-ui-egui lightcraft lightcraft-cli xtask
+      # Pull requests (not `full-ci`, not `integration-*`) test only the affected packages among these (see ci.yml).
+      affected: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-') }}
       # Same craft-fonts commit as ci.yml and release.yml.
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
-      targets: ""
-      tools: ""
-      # Stripped test builds and no dev-profile line tables: smaller binaries, faster links.
-      dev-strip: true
-      dev-debug: "0"
-      # No workspace-crate cache here: a Windows rolling entry would not fit the 10 GB Actions cache beside
-      # Linux's, and the Windows build is meant to move to a Linux cross-compile.
-      # Each shard compiles its packages on the Windows runner: 44-57 min measured, then ~10 min of tests. The
-      # shard limit leaves room for that until the Windows build moves to a Linux cross-compile.
-      timeout-minutes: 100
-      gate-timeout-minutes: 90
-      shard-gate-timeout-minutes: 90
-      lint-command: |
-        pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask)
-        cargo clippy "${pkgs[@]}" --all-targets --keep-going -- -D warnings
-      test-shards: 4
-      # Pull requests (not `full-ci`, not `integration-*`) test only the affected packages among these
-      # when the merge commit's first parent can be fetched (see ci.yml).
-      shard-command: |
-        pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask)
-        affected=()
-        if ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-') }}; then
-          if git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA"; then
-            affected=(--affected --base HEAD^1)
-          else
-            echo "::warning::Could not fetch the PR base. Running the full shard."
-          fi
-        fi
-        cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS" "${affected[@]}" "${pkgs[@]}"
