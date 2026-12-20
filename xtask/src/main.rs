@@ -7,6 +7,7 @@
 
 mod assets;
 mod bench;
+mod ci_affected;
 mod ci_lock;
 mod ci_quick;
 mod ci_report;
@@ -67,9 +68,17 @@ commands:
                   LIGHTCRAFT_CI_LOCK=off to skip the lock)
   ci --lint       the gate's lint leg: skips the workspace tests and doctests but keeps the feature-enabled
                   HEIF tests (fmt, clippy, heif, parity, layers, assets, roots, wasm)
-  ci --shard K/N  the gate's test shard K of N: the test modules xtask/shard-map.json gives shard K (shard N
+  ci --shard K/N [-p PKG]...
+                  the gate's test shard K of N: the test modules xtask/shard-map.json gives shard K (shard N
                   runs every module it doesn't list); shard 1 also runs the doctests, the GPU probe and the
-                  translation gaps report. Prints how many tests each binary lists (includes ignored tests)
+                  translation gaps report. Prints how many tests each binary lists (includes ignored tests).
+                  -p limits the shard to the named packages (shard 1's workspace-wide extras are then skipped)
+  ci --shard K/N --affected [--base REF] [-p PKG]...
+                  the same shard for a pull request: builds as above but runs only the tests of the packages
+                  the changes since the merge base with REF (default origin/main) can affect (the changed
+                  packages and everything that depends on them; with -p, only those of them in -p).
+                  A change to xtask/, a Cargo.toml, .github/workflows/, .cargo/ or the toolchain keeps the
+                  full shard; no affected package prints that nothing ran and succeeds
   shard-map [--shards N] [--fresh] | --check
                   time test module paths (RUST_TEST_THREADS=2; target/shard-times.json caches unchanged binaries;
                   --fresh retimes everything), split oversized modules, and write xtask/shard-map.json,

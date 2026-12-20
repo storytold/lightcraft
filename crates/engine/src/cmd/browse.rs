@@ -248,7 +248,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rename Folder",
             [],
             None,
-            "{path, name} — rename a folder on disk (its files and sidecars go along) and relink the photos in it; one undo step (undo renames it back, refused if the old name is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked}",
+            "{path, name} — rename a folder on disk (its files and sidecars go along) and relink the photos in it; one undo step (undo renames it back, refused if the old name is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked (every catalog photo with a file in the folder), inLibrary (of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy on its original's file not counted again)}",
             always,
             |s, p| {
                 let from = str_param(p, "path").ok_or_else(|| bad("folder.rename", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
@@ -260,7 +260,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .ok_or_else(|| bad("folder.rename", "give a folder name (no slashes)"))?;
                 let to = Path::new(&from).with_file_name(name).to_string_lossy().to_string();
                 let n = move_folder(s, &from, &to).map_err(|e| bad("folder.rename", e))?;
-                Ok(json!({"path": to, "relinked": n}))
+                Ok(json!({"path": to, "relinked": n.relinked, "inLibrary": n.in_library}))
             }
         ),
         cmd!(
@@ -268,7 +268,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Folder",
             [],
             None,
-            "{path, into: destination folder} — move a folder on disk into another and relink the photos in it; one undo step (undo moves it back, refused if the old place is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked}",
+            "{path, into: destination folder} — move a folder on disk into another and relink the photos in it; one undo step (undo moves it back, refused if the old place is taken); refused for the home folder and its Pictures, Desktop and Downloads → {path, relinked (every catalog photo with a file in the folder), inLibrary (of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy on its original's file not counted again)}",
             always,
             |s, p| {
                 let from = str_param(p, "path").ok_or_else(|| bad("folder.move", "missing path"))?.trim_end_matches(['/', '\\']).to_string();
@@ -279,7 +279,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let name = Path::new(&from).file_name().ok_or_else(|| bad("folder.move", "bad path"))?;
                 let to = Path::new(&into).join(name).to_string_lossy().to_string();
                 let n = move_folder(s, &from, &to).map_err(|e| bad("folder.move", e))?;
-                Ok(json!({"path": to, "relinked": n}))
+                Ok(json!({"path": to, "relinked": n.relinked, "inLibrary": n.in_library}))
             }
         ),
         cmd!(
@@ -590,6 +590,14 @@ fn follow_library_folder(chosen: &mut Option<String>, from: &str, to: &str, fold
     }
 }
 
+/// What [`move_folder`] moved.
+pub(crate) struct Moved {
+    /// Every catalog photo whose file was in the folder, relinked (Local-only, deleted and virtual copies too).
+    pub relinked: usize,
+    /// Of those, the library's photos: not Local-only, not in Recently Deleted, a virtual copy not counted again when it shares its original's file.
+    pub in_library: usize,
+}
+
 /// The library's own spelling of `path` when it differs only in letter case. A path that only reaches the library
 /// through a link is left as given, so the caller can refuse the library's own folders first and then the link.
 fn rewrite_case_only_library_path(s: &Session, path: &str) -> String {
@@ -741,7 +749,7 @@ fn foreign_link_in_library_prefix(src: &Path, lib: &Path) -> bool {
 /// Rename or move a folder on disk (everything in it goes along, sidecars included) and relink
 /// the photos inside, as one undo step: undo renames the folder back and restores the photos'
 /// paths, redo repeats the move — each refused (and reported) when the destination is taken.
-pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result::Result<usize, String> {
+pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result::Result<Moved, String> {
     let src = Path::new(from);
     if !src.is_dir() {
         return Err(format!("{from} is not a folder"));
@@ -771,14 +779,22 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
     // Complete them before the directory moves; an unavailable repair leaves it in place.
     s.repair_sidecars_with(&crate::rename::RealFs).map_err(|e| e.to_string())?;
     rename_folder_on_disk(&from, &to)?;
+    let fold_case = s.library.as_ref().is_some_and(|l| src.starts_with(&l.dir));
+    // `in_library` counts the files of the library's photos that went along, out of the same ones the relink walks:
+    // not browsed-only ones in Local, not the ones in Recently Deleted. A virtual copy that shares its original's
+    // file is not another photo, so files are counted, not photos; a copy whose original is not a library photo, or
+    // that was relinked to a file of its own, still counts
+    let mut library_files = std::collections::HashSet::new();
     let mut ops: Vec<Op> = s
         .catalog
         .photos()
         .filter_map(|p| match &p.source {
-            lightcraft_catalog::Source::File { path } => {
-                let fold_case = s.library.as_ref().is_some_and(|l| src.starts_with(&l.dir));
-                rest_under(Path::new(path), src, fold_case).map(|rel| (p.id, p.file_name.clone(), dst.join(rel)))
-            }
+            lightcraft_catalog::Source::File { path } => rest_under(Path::new(path), src, fold_case).map(|rel| {
+                if p.in_library() {
+                    library_files.insert(path.as_str());
+                }
+                (p.id, p.file_name.clone(), dst.join(rel))
+            }),
             _ => None,
         })
         .map(|(id, file_name, np)| Op::Relink {
@@ -790,6 +806,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         })
         .collect();
     let n = ops.len();
+    let in_library = library_files.len();
     // what the library knows about the folder (and those inside it) goes along, in the same step
     ops.extend(s.catalog.folder_records_follow(&from, &to));
     let name = Path::new(&to).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -806,7 +823,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         return Err(format!("{e}{back}"));
     }
     follow_folder(s, &from, &to);
-    Ok(n)
+    Ok(Moved { relinked: n, in_library })
 }
 
 /// Whether `path` is the user's home folder or one of its standard places (Pictures, Desktop,

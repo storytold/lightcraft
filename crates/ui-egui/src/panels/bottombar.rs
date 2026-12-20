@@ -8,7 +8,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::value_drag::Slider;
 use egui::{Rect, pos2, vec2};
 use lightcraft_catalog::Flag;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
@@ -234,12 +234,10 @@ fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens,
         && settings_transfer_owner(app) == context
     {
         // Paste remains selection-wide in Compare. Do not use Pick's target_active adapter.
-        let r = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
-        // (a paste that left frames unmeasured has said so already: its toast stays)
-        let unmeasured = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-        if !unmeasured {
-            let msg = if has_clip { "Settings pasted" } else { "Edit settings copied" };
-            app.toast(ui.ctx(), crate::i18n::tr(msg));
+        // Paste feedback is shared by every entry point; a pending or refused paste is not success.
+        let result = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
+        if !has_clip && result.is_ok() {
+            app.toast(ui.ctx(), crate::i18n::tr("Edit settings copied"));
         }
         context = settings_transfer_owner(app);
     }

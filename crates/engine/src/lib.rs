@@ -28,6 +28,7 @@ pub mod cloud_files;
 pub mod cmd;
 pub mod config;
 pub mod contact_sheet;
+pub mod crop_suggest;
 pub mod crs;
 pub mod crs_masks;
 pub mod demo;
@@ -106,6 +107,7 @@ mod view;
 pub mod walk;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
@@ -289,6 +291,9 @@ pub struct Interaction {
     /// `requested_wb` is an Auto that no preview worked out (its reads failed, or none was made) while the preview
     /// shows another white balance: the end works it out on the final positive, whether or not the conversion changed.
     pub auto_unresolved: bool,
+    /// `requested_wb` holds Auto numbers an edit worked out or a merge set ([`AutoWb::Numbers`]): the end stores them
+    /// as they are, where an Auto request is worked out on the pixels.
+    pub numbers_wb: bool,
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -333,12 +338,25 @@ static VISIBLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Work out the Auto white balance of the positive `d` draws from `src` (decoded with `info`) and store it in `d`.
-fn work_out_auto_wb(src: &lightcraft_raster::Rgb32f, info: &lightcraft_pipeline::SourceInfo, d: &mut DevelopSettings) {
-    let (t, tint) = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(src, d), info);
+pub(crate) fn work_out_auto_wb(src: &lightcraft_raster::Rgb32f, info: &lightcraft_pipeline::SourceInfo, d: &mut DevelopSettings) {
+    let measured = lightcraft_pipeline::auto::auto_wb(&lightcraft_pipeline::negative::positive(src, d), info);
+    store_auto_wb(measured, info, d);
+}
+
+/// Store in `d` the Auto white balance `(temp, tint)` measured on the positive of a photo decoded with `info`.
+pub(crate) fn store_auto_wb((t, tint): (f64, f64), info: &lightcraft_pipeline::SourceInfo, d: &mut DevelopSettings) {
     lightcraft_pipeline::local::normalize_wb(d, info);
     d.wb.mode = lightcraft_develop::WbMode::Auto;
     d.wb.temp = t.clamp(2000.0, 50000.0);
     d.wb.tint = tint.clamp(-150.0, 150.0);
+}
+
+/// Whether the Auto white balance in `d`, the settings an edit gives a photo that has `before`, has to be worked out on
+/// the photo's pixels: its numbers were not worked out on them. `d` is on Auto and either converts the photo's
+/// negative differently from `before`, or brings a white balance of its own (a preset, a paste or a sync carries the
+/// numbers of the photo it came from; Auto there means this photo's Auto).
+fn needs_own_auto(before: &DevelopSettings, d: &DevelopSettings) -> bool {
+    d.wb.mode == lightcraft_develop::WbMode::Auto && (d.wb != before.wb || !cmd::converts_alike(before, d))
 }
 
 /// `d` keeps the white balance the photo had before the edit, whatever its mode: what the edit brought for Auto
@@ -404,10 +422,15 @@ pub(crate) enum AutoWb {
     Refresh,
     /// Keep the one the edit carries (a restore brings its own).
     Keep,
+    /// Store the white balance numbers the edit names on a photo already on Auto, as they are: in a drag they stay a
+    /// preview inside it.
+    Numbers,
 }
 
 pub struct Session {
     library_generation: u64,
+    /// Opaque crop choices can outlive the process, whose library counter restarts.
+    crop_session: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
@@ -476,6 +499,8 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
+    pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
     /// The photos whose Auto white balance a command left as it was because their pixels didn't load
     /// ([`Session::refresh_auto_wb_in`]); the command's result names them (`autoWbKept`).
     pub(crate) auto_wb_kept: Vec<PhotoId>,
@@ -634,6 +659,8 @@ pub struct Session {
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
+    /// Copies handed to an importer and placements awaiting a catalog retry.
+    pub(crate) watched_copies: import::WatchedCopies,
     /// Keyword sets (⌥1–⌥9 apply the current set's keywords), the one in use (`None` = Recent
     /// Keywords) and the recently added keywords, newest first.
     pub keyword_sets: Vec<cmd::keywords::KeywordSet>,
@@ -728,6 +755,7 @@ impl Session {
     pub fn new() -> Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
             names_wb: false,
@@ -760,6 +788,7 @@ impl Session {
             interaction: None,
             interaction_serial: 0,
             skip_auto_write: false,
+            folder_metadata: None,
             auto_wb_kept: Vec::new(),
             auto_wb_memo: Vec::new(),
             auto_wb_memo_at: 0,
@@ -825,6 +854,7 @@ impl Session {
             captured_edited: Default::default(),
             captured_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
+            watched_copies: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,
             recent_keywords: Vec::new(),
@@ -880,7 +910,7 @@ impl Session {
     fn dispatch(&mut self, id: &str, params: &Value, journal: bool) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         // a command that validates the photos a call names isn't held back by the selection
-        if !(spec.explicit_targets && cmd::names_photos(params)) {
+        if !(spec.explicit_targets && cmd::names_photos(id, params)) {
             (spec.enabled)(self).map_err(|why| EngineError::Disabled(id.to_string(), why))?;
         }
         let empty = Value::Object(Default::default());
@@ -1007,6 +1037,11 @@ impl Session {
             }
         }
         self.depth -= 1;
+        // (a command that removed a waiting Subject / Background mask or component, Reset Edits or a paste
+        // included, must not leave its request to fill a later mask that takes the same id)
+        if self.depth == 0 {
+            self.forget_stale_subject_requests();
+        }
         // an Auto white balance that stayed as it was (its photo's pixels didn't load) is told, not only logged
         if self.depth == 0 && !self.auto_wb_kept.is_empty() {
             let mut kept: Vec<u64> = std::mem::take(&mut self.auto_wb_kept).iter().map(|p| p.0).collect();
@@ -1041,6 +1076,10 @@ impl Session {
             if r.is_ok() && !skip && self.xmp.auto_write && self.pending_log.len() > log_start {
                 self.auto_write_sidecars_since(log_start);
             }
+        }
+        if self.depth == 0 {
+            // whatever the command changed, and however it ended: the view points at what is there
+            self.reconcile_view();
         }
         if self.depth == 0 && self.library.is_some() {
             // Make the command durable before reporting success (natively: handed to the catalog
@@ -1080,12 +1119,19 @@ impl Session {
     /// [`Session::commit`] for an op that brings its own white balance (a History step or version
     /// restore, a read of a sidecar): an Auto one is kept as it comes, not worked out again.
     pub(crate) fn commit_keeping_wb(&mut self, label: &str, op: Op) -> Result<()> {
-        self.commit_op(label, op, true, AutoWb::Keep)
+        self.commit_op(label, op, true, AutoWb::Keep, &[])
+    }
+
+    /// [`Session::commit`] for a batch in which the photos `kept` bring white balance numbers on an Auto photo that
+    /// are stored as they are (a preset that names numbers and no mode): the other photos of the batch get their own
+    /// Auto as with `commit`.
+    pub(crate) fn commit_keeping_wb_of(&mut self, label: &str, op: Op, kept: &[PhotoId]) -> Result<()> {
+        self.commit_op(label, op, true, AutoWb::Refresh, kept)
     }
 
     /// A completed source read must leave newer pending reads usable.
     pub(crate) fn commit_with_read_invalidation(&mut self, label: &str, op: Op, invalidate_reads: bool) -> Result<()> {
-        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh)
+        self.commit_op(label, op, invalidate_reads, AutoWb::Refresh, &[])
     }
 
     /// A committed edit (or a redone one) of the photo a drag is previewing comes after the drag's snapshot: what
@@ -1099,19 +1145,20 @@ impl Session {
                 i.requested_wb = after.wb;
                 // this commit resolved the white balance: a Keep one brought its own, a Refresh one worked Auto out
                 i.auto_unresolved = false;
+                i.numbers_wb = false;
                 i.superseded = Some((after, edited));
             }
         }
     }
 
-    fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb) -> Result<()> {
+    fn commit_op(&mut self, label: &str, mut op: Op, invalidate_reads: bool, auto_wb: AutoWb, kept_wb: &[PhotoId]) -> Result<()> {
         // a running Fill view sees each place field typed while it runs (cmd::geocode)
         self.place_names.note_edit(&op);
         // an edit that converts a negative differently takes its Auto white balance along, in its own undo step
-        // (pixels may have changed with this commit, so what was worked out for the preset panel goes)
-        self.auto_wb_memo.clear();
+        // (what was worked out for the preset panel stands across an edit that changes only develop settings and goes
+        // with any other: `Session::preset_applied` decides when it reads the memo)
         if auto_wb == AutoWb::Refresh {
-            self.refresh_auto_wb_in(&mut op);
+            self.refresh_auto_wb_in(&mut op, kept_wb);
         }
         let album_order = self.album_removal_order(&op);
         if album_order.is_some() {
@@ -1197,10 +1244,16 @@ impl Session {
                         replaced.push(*id);
                     }
                 }
+                // (Remove Hot Pixels changes which denoised picture the photo has: #5650)
                 Op::SetDevelop { id, settings, .. } => {
                     if let Some(p) = self.catalog.photo(*id) {
-                        if p.develop.enhance.denoise_model != settings.enhance.denoise_model {
-                            denoise_changed.push(*id);
+                        let model_changed = p.develop.enhance.denoise_model != settings.enhance.denoise_model;
+                        if model_changed || p.develop.removes_hot_pixels() != settings.removes_hot_pixels() {
+                            // (once for a photo a batch changes twice: a model change among them counts for all)
+                            match denoise_changed.iter_mut().find(|(changed, _)| changed == id) {
+                                Some((_, model)) => *model |= model_changed,
+                                None => denoise_changed.push((*id, model_changed)),
+                            }
                         }
                         // A batch can leave a failed measurement without a preview to
                         // check against the next raw decode. Invalidate it on a change
@@ -1266,8 +1319,8 @@ impl Session {
         for id in detector_regions_changed {
             *self.detector_region_edits.entry(id).or_default() += 1;
         }
-        for id in denoise_changed {
-            self.denoise_photo_changed(id);
+        for (id, model_changed) in denoise_changed {
+            self.denoise_photo_changed(id, model_changed);
         }
         for id in forget_measurements {
             self.media.forget_unmeasurable(id);
@@ -1577,6 +1630,8 @@ impl Session {
         };
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         self.show_undone(&e.op);
+        self.reconcile_view();
+        self.forget_stale_subject_requests();
         self.pending_log.push(e.op);
         self.redo.push(UndoEntry {
             label: e.label.clone(),
@@ -1646,6 +1701,8 @@ impl Session {
         // white balance from before the redo back)
         self.follow_edit_in_interaction(&e.op);
         self.show_undone(&e.op);
+        self.reconcile_view();
+        self.forget_stale_subject_requests();
         self.pending_log.push(e.op);
         self.undo.push(UndoEntry {
             label: e.label.clone(),
@@ -1822,6 +1879,12 @@ impl Session {
         self.set_develop_with(id, settings, label, AutoWb::Keep)
     }
 
+    /// [`Session::set_develop`] for white balance numbers set on a photo already on Auto (a merge naming numbers and
+    /// no mode): they are stored as they are, and read back as Auto's. During a drag this is one more preview.
+    pub(crate) fn set_develop_with_wb_numbers(&mut self, id: PhotoId, settings: DevelopSettings, label: &str) -> Result<()> {
+        self.set_develop_with(id, settings, label, AutoWb::Numbers)
+    }
+
     fn set_develop_with(&mut self, id: PhotoId, mut settings: DevelopSettings, label: &str, auto_wb: AutoWb) -> Result<()> {
         // taken first, so no path leaves the marker for a later edit
         let names_wb = std::mem::take(&mut self.names_wb);
@@ -1844,8 +1907,10 @@ impl Session {
             if let Some(i) = &mut self.interaction
                 && (names_wb || requested.wb != shown_now.wb)
             {
+                let numbers = auto_wb == AutoWb::Numbers && requested.wb.mode == lightcraft_develop::WbMode::Auto;
                 i.requested_wb = requested.wb;
-                i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto;
+                i.numbers_wb = numbers;
+                i.auto_unresolved = requested.wb.mode == lightcraft_develop::WbMode::Auto && !numbers;
             }
             let mut shown = (*settings).clone();
             if auto_wb == AutoWb::Refresh {
@@ -1860,7 +1925,8 @@ impl Session {
                 if let Some(w) = pending {
                     wanted.wb = w;
                 }
-                let read = pending.is_none() || !cmd::converts_alike(&shown_now, &wanted);
+                // (the refresh reads the photo when `needs_own_auto` says so: the same condition tells whether it did)
+                let read = pending.is_none() || needs_own_auto(&shown_now, &wanted);
                 match self.refresh_auto_wb(id, &shown_now, &mut wanted) {
                     Ok(()) if read => {
                         shown = wanted;
@@ -1892,17 +1958,21 @@ impl Session {
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
         match auto_wb {
             AutoWb::Refresh => self.commit(label, op),
-            AutoWb::Keep => self.commit_keeping_wb(label, op),
+            // (the Auto numbers are the active photo's own; the photos Auto Sync carried the edit to get theirs, as a
+            // `set_develop` would give them)
+            AutoWb::Keep => self.commit_keeping_wb_of(label, op, &[id]),
+            AutoWb::Numbers => self.commit_keeping_wb(label, op),
         }
     }
 
     /// An Auto white balance belongs to the pixels it was worked out on: when the change from
-    /// `before` to `d` converts photo `id` differently (a film negative's positive), work it out
-    /// again on the new positive. Nothing is decoded for a photo not on Auto, or converted alike.
+    /// `before` to `d` converts photo `id` differently (a film negative's positive), or brings a white balance of
+    /// its own (a preset's, a paste's), work it out again on the photo's positive. Nothing is decoded for a photo not
+    /// on Auto, or one whose conversion and white balance the edit leaves alone ([`needs_own_auto`]).
     /// The photo is read as `d` would have it (its camera profile too). When its pixels don't load, `d` gets the
     /// white balance `before` had, in any mode, along with the error.
     pub(crate) fn refresh_auto_wb(&mut self, id: PhotoId, before: &DevelopSettings, d: &mut DevelopSettings) -> Result<()> {
-        if d.wb.mode != lightcraft_develop::WbMode::Auto || cmd::converts_alike(before, d) {
+        if !needs_own_auto(before, d) {
             return Ok(());
         }
         // the pixels with the facts the decoder gave, read before the cache can evict the entry
@@ -1930,16 +2000,17 @@ impl Session {
     /// in parallel, as their new settings leave them, and the History steps a batch pushes for
     /// them carry the refreshed settings too. A photo whose pixels don't load keeps its white
     /// balance and is noted in [`Session::auto_wb_kept`]. (The edits that bring their own white
-    /// balance don't come here: [`AutoWb::Keep`].)
-    fn refresh_auto_wb_in(&mut self, op: &mut Op) {
+    /// balance don't come here: [`AutoWb::Keep`]; nor do the photos `kept`, whose Auto numbers are stored as they are.)
+    fn refresh_auto_wb_in(&mut self, op: &mut Op, kept: &[PhotoId]) {
         use lightcraft_develop::WbMode;
         let mut needy: Vec<(usize, PhotoId, Arc<DevelopSettings>, Arc<DevelopSettings>)> = Vec::new();
         let mut at = 0;
         visit_set_develop(op, &mut |o| {
             if let Op::SetDevelop { id, settings, .. } = o {
                 if settings.wb.mode == WbMode::Auto
+                    && !kept.contains(id)
                     && let Some(before) = self.develop_of(*id)
-                    && !cmd::converts_alike(&before, settings)
+                    && needs_own_auto(&before, settings)
                 {
                     needy.push((at, *id, settings.clone(), before));
                 }
@@ -2358,6 +2429,7 @@ impl Session {
             photo: id,
             requested_wb: original.wb,
             auto_unresolved: false,
+            numbers_wb: false,
             original,
             original_edited,
             deferred_sidecar: false,
@@ -2427,7 +2499,12 @@ impl Session {
         // out on the final positive there (or keeps the start's and says so), one that didn't keeps the requested white
         // balance: Auto Sync reads a white balance change off this commit.
         self.apply_silent(Op::SetDevelop { id: i.photo, settings: start.clone(), label: i.label.clone(), edited: start_edited })?;
-        self.set_develop(i.photo, last, &i.label)?;
+        // numbers a merge set on an Auto photo are stored as they are, as the same merge does outside a drag
+        if i.numbers_wb && cmd::converts_alike(&start, &last) {
+            self.set_develop_with_wb_numbers(i.photo, last, &i.label)?;
+        } else {
+            self.set_develop(i.photo, last, &i.label)?;
+        }
         if let Some(image) = failed.and_then(|image| image.upgrade()) {
             self.media.remember_unmeasurable(i.photo, &image, frame);
         }
@@ -2459,6 +2536,36 @@ impl Session {
         self.shelved_filter.is_some()
     }
 
+    /// Makes the view show only albums the library holds: one that is gone is no longer the
+    /// source (All Photos is) or the filter's album. THE place this is checked: commands, undo
+    /// and redo, opening a library and every look at the grid run it, so whatever removed an
+    /// album (a command, an undo, a background task) or named one (a saved filter, a saved view)
+    /// need not know. Two lookups: it runs every time.
+    ///
+    /// An album that comes back (its deletion undone) is not shown again by itself, as after
+    /// `album.delete` and undo before: the grid stays where the person was put.
+    ///
+    /// What is only looked up when it is used is left as it is, and so comes back with an undo:
+    /// the target album (a missing one means the Quick Collection) and the selection (`active`
+    /// and `targets` leave out photos that are gone).
+    pub fn reconcile_view(&mut self) {
+        let cat = &self.catalog;
+        let gone = |a: &lightcraft_catalog::AlbumId| cat.album(*a).is_none();
+        if matches!(&self.source, LibrarySource::Album(a) if gone(a)) {
+            self.source = LibrarySource::All;
+        }
+        if self.filter.album.as_ref().is_some_and(gone) {
+            self.filter.album = None;
+        }
+        // the filter Enable Filters put aside is checked the same way, or turning filters back
+        // on would bring back an album that returned by undo
+        if let Some(f) = self.shelved_filter.as_mut()
+            && f.album.as_ref().is_some_and(gone)
+        {
+            f.album = None;
+        }
+    }
+
     /// Photos shown in the grid/filmstrip for the current source, filter and sort, narrowed by
     /// [`Session::narrow`] when a view sets it.
     pub fn visible(&mut self) -> &[PhotoId] {
@@ -2485,6 +2592,7 @@ impl Session {
 
     /// The current source, filter and sort's photos, without [`Session::narrow`].
     fn visible_unnarrowed(&mut self) -> &[PhotoId] {
+        self.reconcile_view();
         let mut key =
             (self.catalog.revision, format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder));
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
@@ -2706,6 +2814,7 @@ impl Session {
     /// Photos in the current source (folder, album, …) before the filter bar and search narrow
     /// them; `None` where that is not a separate number (Missing Photos).
     pub fn source_total(&mut self) -> Option<usize> {
+        self.reconcile_view();
         if self.source == LibrarySource::Missing {
             return None;
         }
@@ -2799,8 +2908,21 @@ impl Session {
     }
 
     /// The photos commands act on when a call names none: the selection, else the active photo.
+    /// As far as its photos are there: one taken away by undo stays selected for the redo, and is
+    /// acted on by nothing meanwhile.
     pub fn selected(&self) -> Vec<PhotoId> {
-        if self.selection.ids.is_empty() { self.selection.active.into_iter().collect() } else { self.selection.ids.clone() }
+        let there = |id: &PhotoId| self.catalog.photo(*id).is_some();
+        if self.selection.ids.is_empty() {
+            self.selection.active.into_iter().filter(there).collect()
+        } else {
+            self.selection.ids.iter().copied().filter(there).collect()
+        }
+    }
+
+    /// [`Self::selected`] as album commands take it: a collapsed stack shows as one photo, but the
+    /// stack is what was picked, so it comes whole (issue #4977). Ids named outright stay as they are.
+    pub fn selected_with_stacks(&self) -> Vec<PhotoId> {
+        self.catalog.with_collapsed_stacks(&self.selected())
     }
 }
 

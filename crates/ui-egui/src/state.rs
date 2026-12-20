@@ -845,6 +845,12 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// This session already said that Sky ran without SAM 3.
+    #[serde(skip)]
+    pub legacy_sky_noticed: bool,
+    /// Subject / Background said once this session that they ran without SAM 3.
+    #[serde(skip)]
+    pub legacy_subject_noticed: bool,
     /// The "Auto white balance kept" warning a command left, with its expiry. It is drawn (and announced) under the
     /// toast, each while it has not expired: a toast set meanwhile does not replace it or shorten it.
     #[serde(skip)]
@@ -1200,6 +1206,8 @@ impl Default for UiState {
             compare_top_bottom: false,
             reference: None,
             toast: None,
+            legacy_sky_noticed: false,
+            legacy_subject_noticed: false,
             kept_wb_toast: None,
             metadata_failed_toast: None,
             last_find_missing: None,

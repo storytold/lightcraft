@@ -82,6 +82,13 @@ fn show_with_thumbnail(
     if icon_button(&mut back, "profilesBack", Icon::ChevronLeft, vec2(28.0, 28.0), false, true, "Back to Edit").clicked() {
         app.ui.right = RightPanel::Edit;
     }
+    // import: only profiles (File ▸ Import Profiles & Presets… takes presets too)
+    let mut import = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(hr.right() - 40.0, hr.top() + 9.0), vec2(28.0, 28.0))));
+    // (off where the host has no file dialog, as the Masking panel's Import Presets… is)
+    let can_import = crate::pick::can_pick_profiles(app);
+    if icon_button(&mut import, "profilesImport", Icon::Plus, vec2(28.0, 28.0), false, can_import, "Import Profiles…").clicked() {
+        let _ = app.run("file.importProfiles", json!({}));
+    }
     ui.painter().text(pos2(hr.left() + 46.0, hr.center().y + 2.0), Align2::LEFT_CENTER, crate::i18n::tr("Profiles"), t.semibold(15.0), t.text);
     divider(ui);
     // the applied profile and its amount
@@ -112,7 +119,8 @@ fn show_with_thumbnail(
             PROFILES.iter().filter(|p| p.group == g).map(|p| (p.id.to_string(), p.name.to_string(), p.group.to_string())).collect(),
         ));
     }
-    // imported profile groups: LUT folders, then camera profiles
+    // imported profile groups: LUT folders, then camera profiles (those made for another camera than this photo's left
+    // out)
     let imported = app.session.offered_profiles();
     let mut lut_groups: Vec<String> = Vec::new();
     for (_, _, g) in &imported {
@@ -132,7 +140,11 @@ fn show_with_thumbnail(
     let mut next_held = Held::default();
     let mut shown = 0usize;
     for (title, tag, imported, list) in sections {
-        if !profile_group_header(ui, title, imported, list.len()) {
+        let (open, header) = profile_group_header_response(ui, title, imported, list.len());
+        if imported {
+            profile_group_menu(app, ui, &header, title);
+        }
+        if !open {
             continue;
         }
         let gap = 8.0;
@@ -214,7 +226,8 @@ fn show_with_thumbnail(
 }
 
 /// A full-width profile header. State remains view-only and keyed exactly as before.
-fn profile_group_header(ui: &mut egui::Ui, title: &str, imported: bool, count: usize) -> bool {
+/// A full-width profile header and its response (for its context menu).
+fn profile_group_header_response(ui: &mut egui::Ui, title: &str, imported: bool, count: usize) -> (bool, egui::Response) {
     use craft::ui::contract::{Bind, Props as _, Show as _};
 
     let open_id = egui::Id::unique(("profile-group", imported, title));
@@ -232,7 +245,35 @@ fn profile_group_header(ui: &mut egui::Ui, title: &str, imported: bool, count: u
         }
     }
     // Keep the existing expansion timing: this frame's body follows its starting open state.
-    open
+    (open, out.response)
+}
+
+/// Right-click menu of an imported profile group's header: rename it, or delete it with its profiles.
+/// Nothing for the camera profiles' group (not a folder of LUTs) or while only measuring.
+pub(crate) fn profile_group_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, header: &egui::Response, title: &str) {
+    use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
+    use craft::ui::menu::{Menu, MenuItem};
+    if title == lightcraft_engine::cmd::dcp_profiles::DCP_GROUP || ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+        return;
+    }
+    Menu::context(title.to_owned(), header).id_salt(("profile-group-context-menu", header.id)).show(ui, |ui, _| {
+        if MenuItem::new(crate::i18n::tr("Rename Group…")).show(ui).ran {
+            crate::panels::dialogs::prompt(
+                app,
+                "Rename Profile Group",
+                "Group name",
+                title,
+                "profile.renameGroup",
+                json!({"group": title, "library": app.session.library_generation()}),
+                "name",
+            );
+        }
+        if MenuItem::new(crate::i18n::tr("Delete Group…")).show(ui).ran {
+            let ids = app.session.lut_profiles.iter().filter(|x| x.group == title).map(|x| x.id.clone()).collect();
+            app.ui.dialog =
+                Some(crate::state::Dialog::DeleteProfileGroup { group: title.to_string(), ids, library: app.session.library_generation() });
+        }
+    });
 }
 
 /// The SDK Disclosure centers its glyph in its hit rectangle. A glyph-sized instance would
@@ -385,7 +426,10 @@ fn cell_ui(
     let fav = app.session.profile_favorites.iter().any(|f| f == p_id);
     // Reserve the unchanged face below the SDK controls so their keyboard focus rings stay visible.
     let face = craft::ui::primitives::PaintSlot::reserve(ui.painter());
-    let controls = profile_cell_controls(ui, tag, p_id, p_name, cell, star, applied, fav);
+    // what is said of an imported profile (its colour table, and why; the camera it is for): in the tile's accessible
+    // description and on hover, with a warning mark in its corner when the profile loses something
+    let note = app.session.imported_profile_report(p_id).as_ref().and_then(profile_tile_note);
+    let controls = profile_cell_controls(ui, tag, p_id, p_name, cell, star, applied, fav, note.as_ref().map(|n| n.text.as_str()));
     let painted = craft::ui::primitives::PaintSlot::reserve(ui.painter());
     let hovered = controls.tile.hovered() || controls.star.hovered();
     let over_star = controls.star.hovered();
@@ -425,14 +469,147 @@ fn cell_ui(
     }
     // Move only this cell's original face, not either SDK focus ring, into its reserved layer slot.
     face.extend(ui.ctx(), painted.take_after(ui.ctx()));
-    let tooltip = format!(
+    let mut tooltip = format!(
         "{} ({})",
         crate::i18n::profile_label(p_id, p_name),
         crate::i18n::builtin_label(p_group, lightcraft_engine::presets::profile(p_id).is_some())
     );
+    if let Some(note) = &note {
+        // a warning mark in the tile's corner (sized like the favourite star's, in the theme's caution colour on its
+        // chrome) when the profile loses something; the note under the name on hover either way
+        if note.warns {
+            let r = star.height() * 0.4;
+            let mark = pos2(thumb.left() + star.height() * 0.55, thumb.top() + star.height() * 0.55);
+            ui.painter().circle(mark, r, t.chrome, Stroke::new((r * 0.2).max(1.0), t.caution));
+            ui.painter().text(mark, egui::Align2::CENTER_CENTER, "!", t.font(r * 1.6), t.caution);
+        }
+        tooltip.push('\n');
+        tooltip.push_str(&note.text);
+    }
     let _ = controls.tile.clone().on_hover_text(tooltip.clone());
     let _ = controls.star.clone().on_hover_text(tooltip);
     profile_cell_apply(app, ui, p_id, controls.intent);
+    profile_context_menu(app, ui, &controls.tile, p_id, p_name);
+}
+
+/// Right-click menu of a profile cell: favourite for every profile; rename and delete only for
+/// the user's imported ones (LUT and camera profiles), like the user presets. The built-in
+/// profiles stay as they are. Shared by the browser's tiles and the profile dropdown's rows.
+pub(crate) fn profile_context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, tile: &egui::Response, p_id: &str, p_name: &str) {
+    use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
+    use craft::ui::menu::{Menu, MenuItem};
+    if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) || crate::widgets::carrying(ui.ctx()) {
+        return;
+    }
+    Menu::context(crate::i18n::profile_label(p_id, p_name).to_string(), tile).id_salt(("profile-context-menu", tile.id)).show(ui, |ui, _| {
+        // (worked out only while the menu is open: the browser draws one of these per tile, every frame)
+        let imported = lightcraft_engine::presets::profile(p_id).is_none();
+        let fav = app.session.profile_favorites.iter().any(|f| f == p_id);
+        if MenuItem::new(crate::i18n::tr(if fav { "Remove from Favorites" } else { "Add to Favorites" })).show(ui).ran
+            && let Err(e) = app.run("profile.favorite", json!({"id": p_id}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+        if !imported {
+            return;
+        }
+        craft::ui::display::Divider::horizontal().show(ui);
+        if MenuItem::new(crate::i18n::tr("Rename…")).show(ui).ran {
+            crate::panels::dialogs::prompt(
+                app,
+                "Rename Profile",
+                "Profile name",
+                p_name,
+                "profile.renameImported",
+                json!({"id": p_id, "library": app.session.library_generation()}),
+                "name",
+            );
+        }
+        // only imported LUT profiles change group (camera profiles keep theirs)
+        if lightcraft_engine::cmd::lut_profiles::is_lut_id(p_id) {
+            // the groups of imported LUT profiles other than the profile's own
+            let own = app.session.profile_info(p_id).map(|(_, g)| g.to_string()).unwrap_or_default();
+            let mut other_groups: Vec<String> = Vec::new();
+            for x in &app.session.lut_profiles {
+                if x.group != own && !other_groups.contains(&x.group) {
+                    other_groups.push(x.group.clone());
+                }
+            }
+            Menu::submenu_row(ui, crate::i18n::tr("Move to Group"), |ui, _| {
+                for g in &other_groups {
+                    // (a move is refused when the group already has a profile of that name)
+                    if MenuItem::new(g.clone()).show(ui).ran
+                        && let Err(e) = app.run("profile.moveImported", json!({"id": p_id, "group": g}))
+                    {
+                        app.toast_error(ui.ctx(), e);
+                    }
+                }
+                if MenuItem::new(crate::i18n::tr("New Group…")).show(ui).ran {
+                    crate::panels::dialogs::prompt(
+                        app,
+                        "Move Profile to New Group",
+                        "Group name",
+                        "",
+                        "profile.moveImported",
+                        json!({"id": p_id, "library": app.session.library_generation()}),
+                        "group",
+                    );
+                }
+            });
+        }
+        craft::ui::display::Divider::horizontal().show(ui);
+        if MenuItem::new(crate::i18n::tr("Delete Profile")).show(ui).ran {
+            match app.run("profile.deleteImported", json!({"id": p_id})) {
+                Ok(r) => {
+                    if let Some(said) = copies_left(&r) {
+                        app.toast_error(ui.ctx(), said);
+                    }
+                }
+                Err(e) => app.toast_error(ui.ctx(), e),
+            }
+        }
+    });
+}
+
+/// After Delete Group…: tell the user why it was refused, or which copies stayed behind (nothing when all went).
+pub(crate) fn tell_group_deletion(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<serde_json::Value, String>) {
+    if let Some(said) = r.map_or_else(Some, |r| copies_left(&r)) {
+        app.toast_error(ctx, said);
+    }
+}
+
+/// What to tell the user when a deleted profile's copy in the library could not be removed (`failed` of the answer of
+/// `profile.deleteImported` / `profile.deleteGroup`): the profile is gone, the file stays. `None` when all went.
+pub(crate) fn copies_left(r: &serde_json::Value) -> Option<String> {
+    let left: Vec<String> = r["failed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|f| format!("{}: {}", f.get(0).and_then(|v| v.as_str()).unwrap_or_default(), f.get(1).and_then(|v| v.as_str()).unwrap_or_default()))
+        .collect();
+    if left.is_empty() {
+        return None;
+    }
+    let more = if left.len() > 2 { "…" } else { "" };
+    Some(crate::i18n::tr_format!("Deleted, but a copy could not be removed from the library: {}{}", left[..left.len().min(2)].join("; "), more))
+}
+
+/// What a profile tile says about an imported profile ([`profile_tile_note`]).
+#[derive(Debug, PartialEq)]
+struct TileNote {
+    /// The note in words (the tile's accessible description and its hover text).
+    text: String,
+    /// The profile loses something (its colour table can't be used, is missing or can't be read now): the tile shows a
+    /// warning mark. A table applied with an assumed curve, or a profile made for one camera, is noted without one.
+    warns: bool,
+}
+
+/// What a profile tile says about the imported profile `report` describes
+/// ([`lightcraft_engine::Session::imported_profile_report`]); `None`: nothing to say.
+fn profile_tile_note(report: &serde_json::Value) -> Option<TileNote> {
+    let text = crate::menus::profile_row_note(report)?;
+    let warns = matches!(report["colorTable"].as_str(), Some("notSupported" | "missing" | "unreadable"));
+    Some(TileNote { text, warns })
 }
 
 /// The two independent owners for one cell. The later star wins the overlapping pointer
@@ -461,6 +638,7 @@ fn profile_cell_controls(
     star: Rect,
     applied: bool,
     fav: bool,
+    note: Option<&str>,
 ) -> ProfileCellControls {
     use craft::ui::contract::{Props as _, Show as _};
     let tile_key = if tag.is_empty() { format!("profileCell:{p_id}") } else { format!("profileCell:{tag}:{p_id}") };
@@ -469,7 +647,10 @@ fn profile_cell_controls(
     let tile = cell_action::ProfileCellAction::new(ui)
         .id_salt(("profile-tile", tile_key.as_str()))
         .label(label.clone())
-        .description(crate::i18n::tr(if applied { "On" } else { "Off" }).to_string())
+        .description(match note {
+            Some(note) => format!("{}; {note}", crate::i18n::tr(if applied { "On" } else { "Off" })),
+            None => crate::i18n::tr(if applied { "On" } else { "Off" }).to_string(),
+        })
         .selected(applied)
         .show_at(ui, cell);
     let star_out = cell_action::ProfileCellAction::new(ui)
@@ -571,6 +752,10 @@ mod cell_action {
 #[cfg(test)]
 #[path = "profile_tile_favorite_tests.rs"]
 mod profile_tile_favorite_tests;
+
+#[cfg(test)]
+#[path = "profile_tile_note_tests.rs"]
+mod profile_tile_note_tests;
 
 #[cfg(test)]
 mod thumb_edge_tests {
