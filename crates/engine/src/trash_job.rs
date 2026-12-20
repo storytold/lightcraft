@@ -666,7 +666,7 @@ impl<'a> Worker<'a> {
         }
         // the other photos named that are this file: it goes only when all of them may be
         // erased (one that may be erased but stayed earlier in this run keeps its file too)
-        if others.iter().any(|q| !erase.contains(&q.id) || self.kept.contains(&q.id)) {
+        if others.iter().any(|q| !self.erase.contains(&q.id) || self.kept.contains(&q.id)) {
             self.share(p);
             return;
         }
