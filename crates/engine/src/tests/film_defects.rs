@@ -369,6 +369,53 @@ fn a_spot_covers_a_defect_that_aspect_stretches() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Geometry's Aspect makes a spot's circle reach further on the scan along the compressed direction: with two specks at any
+/// distance from each other, no source reads a speck that was found, where the photo shows it.
+#[test]
+fn a_source_stays_off_other_defects_that_aspect_brings_closer() {
+    use lightcraft_geom::Point;
+    use lightcraft_pipeline::{geometry::Frame, spots};
+    // pairs of specks, each a little further apart than the one before, side by side and one above the other
+    let pairs: Vec<[(f32, f32); 2]> = (0..8)
+        .flat_map(|i| {
+            let (x, y, apart) = (60.0 + 75.0 * i as f32, 90.0, 24.0 + 4.0 * i as f32);
+            [[(x, y), (x, y + apart)], [(x - 0.5 * apart, y + 200.0), (x + 0.5 * apart, y + 200.0)]]
+        })
+        .collect();
+    let specks: Vec<(f32, f32)> = pairs.into_iter().flatten().collect();
+    let (mut s, id, dir) = session_with("aspect-source", scan_of(&specks, false));
+    for aspect in [100.0, -100.0] {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.geometry.aspect = aspect;
+        d.spots.clear();
+        s.set_develop(id, d, "aspect").unwrap();
+        s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250})).unwrap();
+        let d = s.develop_of(id).unwrap();
+        assert!(d.spots.len() > specks.len() / 2, "{aspect}: {} spots", d.spots.len());
+        let frame = Frame::new(W, H, &d, false);
+        let warp = frame.warp.as_ref().expect("aspect warps");
+        // the edges of the specks that were found, where the render shows them (close to another one, the detector refuses some)
+        let found = |c: &&(f32, f32)| {
+            let at = warp.from_source(Point::new(f64::from(c.0), f64::from(c.1))).unwrap();
+            d.spots.iter().any(|sp| (sp.points[0].x * W as f64 - at.x).hypot(sp.points[0].y * H as f64 - at.y) < 4.0)
+        };
+        let dark: Vec<(f32, f32)> = specks
+            .iter()
+            .filter(found)
+            .flat_map(|c| (0..16).map(move |k| (c, f64::from(k) / 16.0 * std::f64::consts::TAU)))
+            .map(|(c, a)| warp.from_source(Point::new(f64::from(c.0) + 4.0 * a.cos(), f64::from(c.1) + 4.0 * a.sin())).unwrap())
+            .map(|p| (p.x as f32, p.y as f32))
+            .collect();
+        for spot in &d.spots {
+            let Some(l) = spots::layout(spot, &frame, W, H, frame.px_per_long(W)) else { continue };
+            let ((x, y), (dx, dy)) = (l.pts[0], l.offset.unwrap());
+            let near = dark.iter().map(|q| (q.0 - x - dx).hypot(q.1 - y - dy)).fold(f32::INFINITY, f32::min);
+            assert!(near > l.r, "{aspect}: the source of ({x}, {y}) reaches a speck {near} px from its middle, radius {}", l.r);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A spot with no opacity heals nothing, so the speck under it is still found.
 #[test]
 fn a_transparent_spot_does_not_cover_a_defect() {
