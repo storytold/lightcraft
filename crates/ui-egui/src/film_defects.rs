@@ -66,7 +66,7 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
             // a stop that came after the worker finished still stops the apply
             let found = if stopped.load(Ordering::Relaxed) { Err("cancelled".to_string()) } else { found };
             let message = match found.and_then(|found| apply(app, &plan, &file, found)) {
-                Ok((added, unsourced)) => outcome(added, unsourced),
+                Ok(outcome) => outcome.message(),
                 Err(e) if e == "cancelled" => crate::i18n::tr("Find Film Defects stopped").to_string(),
                 Err(e) => e,
             };
@@ -76,12 +76,37 @@ fn start(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"pending": true}))
 }
 
-/// What a finished search says: how many spots it added (a long scratch takes several), or why none.
-fn outcome(added: usize, unsourced: usize) -> String {
-    match (added, unsourced) {
-        (0, 0) => crate::i18n::tr("No film defects found").to_string(),
-        (0, _) => crate::i18n::tr("Film defects were found, but none has a clean place near it to heal from").to_string(),
-        (n, _) => crate::i18n::tr_format!("Added {n} healing spot{}", if n == 1 { "" } else { "s" }, n = n),
+/// What a finished search did: the spots it added, and what it found and did not heal (counts of film defects).
+struct Outcome {
+    added: usize,
+    covered: usize,
+    unsourced: usize,
+    capped: usize,
+    truncated: bool,
+}
+
+impl Outcome {
+    /// Everything the user has to know: the spots added, or why none was, and what is left to heal.
+    fn message(&self) -> String {
+        let s = |n: usize| if n == 1 { "" } else { "s" };
+        let mut out = Vec::new();
+        if self.added > 0 {
+            out.push(crate::i18n::tr_format!("Added {n} healing spot{}", s(self.added), n = self.added));
+        }
+        if self.unsourced > 0 {
+            out.push(crate::i18n::tr_format!("No clean place to heal from near {n} film defect{}", s(self.unsourced), n = self.unsourced));
+        }
+        if self.capped > 0 {
+            out.push(crate::i18n::tr_format!("{n} more film defect{} than one search heals: search again", s(self.capped), n = self.capped));
+        }
+        if out.is_empty() {
+            let none = if self.covered > 0 { "All detected film defects are already covered" } else { "No film defects found" };
+            out.push(crate::i18n::tr(none).to_string());
+        }
+        if self.truncated {
+            out.push(crate::i18n::tr("The scan has too many marks for one search: search a smaller crop").to_string());
+        }
+        out.join(". ")
     }
 }
 
@@ -94,13 +119,13 @@ fn photo_file(app: &LightcraftApp, plan: &engine::Plan) -> Option<PhotoFile> {
 }
 
 /// Writes the spots unless the library, the photo's settings or the photo's file changed meanwhile.
-/// Other photos' edits do not matter. Returns how many spots were added, and how many had no clean place to heal from.
-fn apply(app: &mut LightcraftApp, plan: &engine::Plan, file: &Option<PhotoFile>, found: engine::Detected) -> Result<(usize, usize), String> {
+/// Other photos' edits do not matter.
+fn apply(app: &mut LightcraftApp, plan: &engine::Plan, file: &Option<PhotoFile>, found: engine::Detected) -> Result<Outcome, String> {
     let moved = app.session.develop_of(plan.id).is_none_or(|now| now != plan.settings);
     if app.session.library_generation() != plan.library || photo_file(app, plan) != *file || moved {
         return Err(crate::i18n::tr("Find Film Defects was not applied because the photo changed; try again").to_string());
     }
-    let unsourced = found.unsourced;
+    let (covered, unsourced, capped, truncated) = (found.duplicates, found.unsourced, found.capped, found.truncated);
     let added = std::cell::Cell::new(0);
     app.session
         .execute_fn(ID, |s| {
@@ -109,7 +134,7 @@ fn apply(app: &mut LightcraftApp, plan: &engine::Plan, file: &Option<PhotoFile>,
             Ok(r)
         })
         .map_err(|e| e.to_string())?;
-    Ok((added.get(), unsourced))
+    Ok(Outcome { added: added.get(), covered, unsourced, capped, truncated })
 }
 
 #[cfg(test)]
@@ -218,11 +243,51 @@ mod tests {
         assert!(!app.tasks.is_running(LABEL));
     }
 
-    /// Defects that could not be healed are not reported as none found.
+    /// The message tells every way a search can end apart, and leaves out nothing that is still to heal.
     #[test]
-    fn defects_without_a_source_are_not_reported_as_none_found() {
-        let (none, unhealed, some) = (outcome(0, 0), outcome(0, 3), outcome(2, 3));
-        assert!(unhealed != none && unhealed != some && some.contains('2'), "{none} / {unhealed} / {some}");
+    fn the_message_tells_every_outcome_apart() {
+        let message = |added, covered, unsourced, capped, truncated| Outcome { added, covered, unsourced, capped, truncated }.message();
+        let mut seen = std::collections::HashSet::new();
+        for added in [0, 41] {
+            for covered in [0, 52] {
+                for unsourced in [0, 63] {
+                    for capped in [0, 74] {
+                        for truncated in [false, true] {
+                            let m = message(added, covered, unsourced, capped, truncated);
+                            for n in [added, unsourced, capped] {
+                                assert!(n == 0 || m.contains(&n.to_string()), "{n} is told: {m}");
+                            }
+                            let none = message(0, 0, 0, 0, false);
+                            assert_eq!(m.contains(&none), [added, covered, unsourced, capped] == [0; 4], "{m}");
+                            // (what is covered is told only when there is nothing else to tell)
+                            if covered == 0 || (added, unsourced, capped) == (0, 0, 0) {
+                                assert!(seen.insert(m.clone()), "told twice: {m}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A search whose findings all have spots already says so.
+    #[test]
+    fn a_search_that_finds_only_covered_defects_says_so() {
+        let mut app = app();
+        let plan = engine::plan(&mut app.session, &json!({}), ID).unwrap();
+        let file = photo_file(&app, &plan);
+        let found = |duplicates| engine::Detected {
+            spots: Vec::new(),
+            findings: 0,
+            skipped: Default::default(),
+            capped: 0,
+            duplicates,
+            unsourced: 0,
+            truncated: false,
+        };
+        let [none, covered] = [0, 3].map(|n| apply(&mut app, &plan, &file, found(n)).unwrap().message());
+        assert_eq!(none, crate::i18n::tr("No film defects found"));
+        assert_ne!(covered, none);
     }
 
     /// A run in place is refused while a search runs in the background.
