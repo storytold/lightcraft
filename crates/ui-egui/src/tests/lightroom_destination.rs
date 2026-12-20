@@ -200,6 +200,127 @@ fn cancel_does_nothing() {
     assert!(!f.root.join("Travel").exists());
 }
 
+/// A failed type lookup must not silently retry an unfiltered import and create an empty library.
+#[test]
+fn failed_file_type_inspection_leaves_the_library_and_destination_untouched() {
+    let f = Fixture::new("types-failed");
+    let mut h = f.app(false);
+    h.app.run("file.importLightroom", json!({"path": f.lrcat()})).unwrap();
+    h.step();
+    h.step();
+    click(&mut h, "button:lightroomFileTypes");
+    let report = import_ends(&mut h, &f.lrcat);
+    assert!(report["error"].is_string());
+    h.step();
+    click(&mut h, "button:dialogOk");
+    assert!(destination(&h).is_some());
+    assert!(h.app.lightroom.is_none());
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+    assert!(!f.root.join("Travel").exists());
+}
+
+#[test]
+fn a_deferred_type_check_error_returns_the_destination_and_filter_for_correction() {
+    let f = Fixture::new("types-retry");
+    let mut h = f.app(false);
+    h.app.run("file.importLightroom", json!({"path": f.lrcat(), "fileTypes": ["arw"]})).unwrap();
+    h.step();
+    h.step();
+    let Some(Dialog::LightroomDestination { name, .. }) = &mut h.app.ui.dialog else { panic!("expected destination") };
+    *name = "Edited name".into();
+    let chosen = destination(&h).unwrap();
+    assert!(chosen.0);
+    click(&mut h, "button:dialogOk");
+    let report = import_ends(&mut h, &f.lrcat);
+    assert!(report["error"].is_string(), "{report}");
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+    assert_eq!(destination(&h), Some(chosen));
+    let Some(Dialog::LightroomDestination { file_types, .. }) = &h.app.ui.dialog else { panic!("expected destination") };
+    assert_eq!(json!(file_types)["selected"], json!(["arw"]));
+    assert!(!f.root.join("Edited name").exists());
+}
+
+/// What `app.newLibrary` refuses doesn't wait for the type check: the window stays open with the
+/// error, and a control client gets the error instead of a running count.
+#[test]
+fn a_filtered_import_refuses_a_bad_name_or_folder_before_the_type_check() {
+    let f = Fixture::new("types-bad-destination");
+    std::fs::create_dir_all(f.root.join("Taken")).unwrap();
+    std::fs::write(f.root.join("Taken").join("notes.txt"), b"mine").unwrap();
+    let mut h = f.app(false);
+    for bad in ["Taken", "../x"] {
+        h.app.run("file.importLightroom", json!({"path": f.lrcat(), "fileTypes": ["arw"]})).unwrap();
+        h.step();
+        h.step();
+        let Some(Dialog::LightroomDestination { name, .. }) = &mut h.app.ui.dialog else { panic!("expected destination") };
+        *name = bad.into();
+        let chosen = destination(&h);
+        let r = h.request("ui.dialog.confirm", json!({}), T);
+        assert_eq!(r["ok"], false, "{bad}: {r}");
+        assert!(h.app.lightroom.is_none(), "{bad}: no count was started");
+        assert_eq!(destination(&h), chosen, "{bad}: the window stays to be corrected");
+        h.app.ui.dialog = None;
+    }
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+}
+
+/// A new library for a filtered import waits for the catalog's type counts, read on a worker: the
+/// command returns at once, and a catalog that cannot be counted makes no library.
+#[test]
+fn a_filtered_import_into_a_new_library_checks_the_catalog_in_the_background_first() {
+    let f = Fixture::new("types-new-check");
+    let mut h = f.app(false);
+    let r = h.app.run("file.importLightroom", json!({"path": f.lrcat(), "into": "new", "name": "Travel", "fileTypes": ["arw"]})).unwrap();
+    assert_eq!(r["checking"], "fileTypes", "{r}");
+    assert!(r.get("library").is_none(), "no library is made before the check ends: {r}");
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+    let report = import_ends(&mut h, &f.lrcat);
+    assert!(report["error"].is_string(), "{report}");
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+    assert!(!f.root.join("Travel").exists());
+    assert!(destination(&h).is_none(), "a direct import had no dialog to restore");
+}
+
+#[test]
+fn a_connected_catalog_command_keeps_its_filter_when_the_destination_window_opens() {
+    let f = Fixture::new("types-connected");
+    let mut h = f.app(true);
+    let method = "engine.executeWithFileTypes";
+    let request = json!({"command":"file.importLightroom","params":{"path":f.lrcat(),"fileTypes":[".ARW"]}});
+    let reply = h.request(method, request, T);
+    assert_eq!(reply["result"]["asking"], true, "{reply}");
+    let Some(Dialog::LightroomDestination { file_types, .. }) = &h.app.ui.dialog else { panic!("expected destination") };
+    assert_eq!(json!(file_types)["selected"], json!(["arw"]));
+    assert!(h.app.lightroom.is_none(), "nothing is imported before confirmation");
+}
+
+#[test]
+fn an_optional_type_count_preserves_the_previous_import_result_and_can_be_dismissed() {
+    let f = Fixture::new("types-after-import");
+    let mut h = f.app(true);
+    h.view.ctx.enable_accesskit();
+    let previous = json!({"path":"Earlier.lrcat", "imported": 4});
+    h.app.lightroom_last = Some(previous.clone());
+    h.app.run("file.importLightroom", json!({"path": f.lrcat()})).unwrap();
+    h.step();
+    h.step();
+    click(&mut h, "button:lightroomFileTypes");
+    assert!(h.step_until(T, |h| h.app.lightroom.is_none()));
+    h.step();
+    assert_eq!(h.app.run("library.importLightroom", json!({"status":true})).unwrap(), previous);
+    let keep = crate::control::widget_hit(&h.app, "button:lightroomKeepTypes").expect("the failed count can be dismissed").id;
+    h.view.ctx.memory_mut(|m| m.request_focus(keep));
+    h.step();
+    assert_eq!(h.view.accesskit.as_ref().unwrap().focus, keep.accesskit_id());
+    assert_eq!(h.request("ui.key", json!({"key": "Space"}), T)["ok"], true);
+    assert!(!has(&h, "button:lightroomKeepTypes"));
+    assert!(destination(&h).is_some());
+    click(&mut h, "button:dialogOk");
+    let report = import_ends(&mut h, &f.lrcat);
+    assert!(report["error"].is_string(), "the destination starts the import of our fake catalog");
+    assert_eq!(open_dir(&h), Some(f.lib.clone()));
+}
+
 /// An empty library has nothing to merge with: the window opens on Merge.
 #[test]
 fn an_empty_library_opens_the_window_on_merge() {
@@ -427,6 +548,71 @@ fn a_new_library_is_refused_when_another_library_was_opened_meanwhile() {
     assert!(!target.exists(), "no library was made at {}", target.display());
 }
 
+/// Issue #3655: where the host has no file or folder dialog (the browser build), the commands that
+/// ask for one without a path say so instead of doing nothing; one that was cancelled stays quiet.
+#[test]
+fn no_catalog_dialog_is_an_error_not_silence() {
+    let services = Services { png: None, ..Default::default() };
+    assert!(services.picker.is_none() && services.pick_lightroom_catalog.is_none());
+    assert!(services.pick_folder.is_none() && services.pick_tracklog.is_none());
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let first = app.session.visible_cloned()[0];
+    app.session.selection = lightcraft_engine::Selection::single(first);
+    for (command, says) in [
+        ("file.importLightroom", "no file dialog"),
+        ("file.addFolder", "no folder dialog"),
+        ("file.findMissing", "no folder dialog"),
+        ("photo.tagFromTracklog", "no file dialog"),
+    ] {
+        let err = app.run(command, json!({})).unwrap_err();
+        assert!(err.contains(says), "{command}: {err}");
+    }
+    assert!(app.lightroom.is_none() && destination_of(&app).is_none());
+    // the menu item is off there, as Import from Folder is without a folder dialog
+    assert!(!crate::menus::ui_enabled(&app, "file.importLightroom"));
+    // a dialog that was there but came back empty (cancelled)
+    app.services.pick_lightroom_catalog = Some(Box::new(|| None));
+    assert!(crate::menus::ui_enabled(&app, "file.importLightroom"));
+    // a host with only the background picker asks through it, so the item is on there too
+    app.services.pick_lightroom_catalog = None;
+    let (answer, rx) = std::sync::mpsc::channel();
+    let rx = std::sync::Mutex::new(Some(rx));
+    app.services.picker = Some(Box::new(move |_| rx.lock().unwrap().take().ok_or_else(|| "asked twice".to_string())));
+    assert!(crate::menus::ui_enabled(&app, "file.importLightroom"));
+    // and running it there asks through that picker: no error, the answer comes later
+    assert_eq!(app.run("file.importLightroom", json!({})).unwrap(), Value::Null);
+    assert!(app.pending_picks.iter().any(|p| p.command == "file.importLightroom"), "the pick waits for the dialog");
+    drop(answer);
+    app.pending_picks.clear();
+    // a host with only the background picker, which fails to start: its reason, not "no dialog" (review of #3656)
+    app.services.picker = Some(Box::new(|_| Err("the portal is not running".to_string())));
+    for command in ["file.importLightroom", "file.addFolder", "photo.tagFromTracklog"] {
+        let err = app.run(command, json!({})).unwrap_err();
+        assert!(err.contains("the portal is not running") && !err.contains("on this platform"), "{command}: {err}");
+    }
+    // the background picker fails to start, the host's own dialog opens and is cancelled: quiet, as any
+    // cancel (second review of #3656)
+    app.services.pick_lightroom_catalog = Some(Box::new(|| None));
+    app.services.pick_folder = Some(Box::new(|| None));
+    app.services.pick_tracklog = Some(Box::new(Vec::new));
+    for command in ["file.importLightroom", "file.addFolder", "file.findMissing", "photo.tagFromTracklog"] {
+        assert_eq!(app.run(command, json!({})), Ok(Value::Null), "{command}");
+    }
+    assert!(app.pending_picks.is_empty() && app.lightroom.is_none() && destination_of(&app).is_none());
+    app.services.pick_lightroom_catalog = None;
+    app.services.pick_folder = None;
+    app.services.pick_tracklog = None;
+    app.services.picker = None;
+    app.services.pick_lightroom_catalog = Some(Box::new(|| None));
+    assert_eq!(app.run("file.importLightroom", json!({})).unwrap(), Value::Null);
+    app.services.pick_folder = Some(Box::new(|| None));
+    assert_eq!(app.run("file.addFolder", json!({})).unwrap(), Value::Null);
+}
+
+fn destination_of(app: &LightcraftApp) -> Option<()> {
+    matches!(app.ui.dialog, Some(Dialog::LightroomDestination { .. })).then_some(())
+}
+
 /// Several catalogs chosen: they are imported one after another into the library the first went into; one that
 /// fails stops the batch, so the rest isn't imported after a result nobody saw.
 #[test]
@@ -552,7 +738,18 @@ fn the_destination_window_keeps_the_other_catalogs_only_when_it_starts_an_import
     let Some(Dialog::LightroomDestination { catalog, library, photos, name, location, generation, then, .. }) = h.app.ui.dialog.clone() else {
         panic!("no destination window")
     };
-    let merge = Dialog::LightroomDestination { catalog, library, photos, new_library: false, name, location, dont_ask: false, generation, then };
+    let merge = Dialog::LightroomDestination {
+        catalog,
+        library,
+        photos,
+        new_library: false,
+        name,
+        location,
+        dont_ask: false,
+        generation,
+        then,
+        file_types: Default::default(),
+    };
     crate::lightroom_destination::confirm(&mut h.app, &merge).unwrap();
     assert!(h.app.lightroom.is_some(), "the first catalog is importing");
     assert_eq!(queued(&h), Some((f.lrcat(), vec![second])), "the second follows it, bound to its import");

@@ -10,12 +10,13 @@ mod before;
 pub(crate) mod browse;
 mod color;
 pub(crate) mod convert;
+pub mod crop_aspects;
 mod cull;
 pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;
 mod develop;
-pub(crate) use develop::{prepare_photo_for_wb_partial, wb_partial_names_one_field};
+pub(crate) use develop::{prepare_photo_for_wb_partial, preset_keeps_wb_numbers, wb_partial_names_one_field};
 mod edit;
 mod export;
 pub(crate) mod face_detect;
@@ -23,6 +24,7 @@ mod face_models;
 mod face_recognize;
 pub mod filters;
 mod focus;
+pub mod folder_metadata;
 pub mod geocode;
 pub mod keywords;
 pub(crate) mod lens_choice;
@@ -37,9 +39,12 @@ mod masks;
 mod merge;
 pub mod metadata;
 pub mod missing;
+pub mod negative;
+pub(crate) use negative::{SCAN, choice_needs_measuring, converts_alike, measure_read, remeasure_for_choice};
 mod organize;
 mod prefs;
 mod preset_files;
+mod preset_groups;
 pub mod previews;
 mod print;
 mod query;
@@ -71,8 +76,8 @@ pub struct CommandSpec {
     pub run: Run,
     /// Record in the journal (false for queries).
     pub journal: bool,
-    /// `enabled` judges the selection (menus, shortcuts); a call that names its photos (`ids` /
-    /// `id`, see [`names_photos`]) skips it, and the command validates those photos itself.
+    /// `enabled` judges the selection (menus, shortcuts); a call that names its photos (`ids` or
+    /// `id`, and `photos` for the negative commands, see [`names_photos`]) skips it, and the command validates those photos itself.
     /// Off unless a command opts in (`CommandSpec { explicit_targets: true, ..cmd!(…) }`).
     pub explicit_targets: bool,
     /// The command itself makes no edit to the catalog, settings, files, or clipboard and does not
@@ -88,7 +93,7 @@ pub struct CommandInfo {
     pub label: &'static str,
     pub menu: Vec<&'static str>,
     pub shortcut: Option<&'static str>,
-    pub params: &'static str,
+    pub params: std::borrow::Cow<'static, str>,
     pub enabled: bool,
     /// See [`CommandSpec::read_only`].
     pub read_only: bool,
@@ -99,12 +104,18 @@ pub struct CommandInfo {
 impl CommandSpec {
     pub fn info(&self, s: &Session) -> CommandInfo {
         let e = (self.enabled)(s);
+        // `Session::dispatch` checks an `interaction` serial on every command but the one that begins an interaction
+        let params = if self.id == "develop.beginInteraction" || self.params.contains("interaction?") {
+            std::borrow::Cow::Borrowed(self.params)
+        } else {
+            std::borrow::Cow::Owned(format!("{} (also `interaction?: number`, the serial develop.beginInteraction returned)", self.params))
+        };
         CommandInfo {
             id: self.id,
             label: self.label,
             menu: self.menu.to_vec(),
             shortcut: self.shortcut,
-            params: self.params,
+            params,
             enabled: e.is_ok(),
             read_only: self.read_only,
             disabled_reason: e.err(),
@@ -124,10 +135,11 @@ pub fn has_selection(s: &Session) -> std::result::Result<(), String> {
     if s.selection.ids.is_empty() && s.selection.active.is_none() { Err("no photos selected".into()) } else { Ok(()) }
 }
 /// Albums hold library photos: a selection of only browsed (Local) photos has nothing an album
-/// can take (issue #684; Add to My Photos first).
+/// can take (issue #684; Add to My Photos first). A collapsed stack counts with all its photos, as
+/// the commands add it.
 pub fn has_library_selection(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
-    if s.selected().iter().any(|id| s.catalog.photo(*id).is_none_or(|p| !p.local)) { Ok(()) } else { Err(LOCAL_ONLY.into()) }
+    if s.selected_with_stacks().iter().any(|id| s.catalog.photo(*id).is_none_or(|p| !p.local)) { Ok(()) } else { Err(LOCAL_ONLY.into()) }
 }
 /// Why an album command refused a Local-only selection.
 pub const LOCAL_ONLY: &str = "only Local photos: albums hold library photos (Add to My Photos first)";
@@ -162,8 +174,10 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(edit::specs());
         v.extend(library::specs());
         v.extend(develop::specs());
+        v.extend(negative::specs());
         v.extend(color::specs());
         v.extend(curves::specs());
+        v.extend(crop_aspects::specs());
         v.extend(masks::specs());
         v.extend(organize::specs());
         v.extend(keywords::specs());
@@ -179,6 +193,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(query::specs());
         v.extend(xmp::specs());
         v.extend(preset_files::specs());
+        v.extend(preset_groups::specs());
         v.extend(prefs::specs());
         v.extend(slideshow::specs());
         v.extend(export::specs());
@@ -200,6 +215,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(face_detect::specs());
         v.extend(face_recognize::specs());
         v.extend(focus::specs());
+        v.extend(folder_metadata::specs());
         v.extend(activity::specs());
         v
     })
@@ -211,9 +227,11 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
 
 // ---------- param helpers
 
-/// The call names its target photos (`ids` or `id`, not null) instead of using the selection.
-pub(crate) fn names_photos(p: &Value) -> bool {
-    ["ids", "id"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
+/// The call of command `id` names its target photos (`ids` or `id`, not null; for the two negative commands, which read
+/// `photos`, that too) instead of using the selection.
+pub(crate) fn names_photos(id: &str, p: &Value) -> bool {
+    let keys: &[&str] = if matches!(id, "develop.negative" | "develop.negativeRoll") { &["ids", "id", "photos"] } else { &["ids", "id"] };
+    keys.iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
 }
 
 /// The call names its target photos in `ids`, whatever else it carries in `id` (`album.addPhotos`'s `id` is the album).

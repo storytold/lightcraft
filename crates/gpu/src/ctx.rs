@@ -38,8 +38,8 @@ const MODULES: &[Module] = &[
         entries: &["gauss_h", "gauss_v"],
     },
     Module {
-        src: include_str!("wgsl/resize.wgsl"),
-        bindings: &[("src", false, "f32"), ("table", false, "u32"), ("dst", true, "f32")],
+        src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/resize.wgsl")),
+        bindings: &[("src", false, "f32"), ("table", false, "u32"), ("dst", true, "f32"), ("completed", true, "atomic<u32>")],
         entries: &["resize_h", "resize_v"],
     },
     Module {
@@ -53,7 +53,6 @@ const MODULES: &[Module] = &[
             "guided_ab",
             "guided_apply",
             "clamp_between_k",
-            "wb_k",
             "clamp_rgb_k",
             "nr_lum",
             "chroma_k",
@@ -109,9 +108,9 @@ const MODULES: &[Module] = &[
         entries: &["unwritten", "pad_rows"],
     },
     Module {
-        src: include_str!("wgsl/geom.wgsl"),
-        bindings: &[("src", false, "f32"), ("dst", true, "f32"), ("coverage", false, "u32")],
-        entries: &["orient", "sample_affine", "sample_warp"],
+        src: concat!(include_str!("wgsl/grid.wgsl"), include_str!("wgsl/geom.wgsl")),
+        bindings: &[("src", false, "f32"), ("dst", true, "f32"), ("coverage", false, "u32"), ("completed", true, "atomic<u32>")],
+        entries: &["orient", "sample_affine", "sample_warp", "wb_k"],
     },
 ];
 
@@ -378,6 +377,10 @@ static RETIRED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The render device is lost: wgpu's `poll` panics from then on, so [`Gpu::poll`] stops calling it.
 /// Other failures that retire the GPU leave the device usable for releasing its buffers.
 static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+/// Whether wgpu reported the render device lost.
+pub(crate) fn device_lost() -> bool {
+    DEVICE_LOST.load(Ordering::Relaxed)
+}
 /// Bytes in the free pool.
 static POOLED: AtomicU64 = AtomicU64::new(0);
 /// Most bytes kept in the free pool (see [`crate::set_pool_limit`]).
@@ -438,6 +441,18 @@ fn constants() -> String {
         let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
         s += &format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "));
     }
+    {
+        use lightcraft_pipeline::hs_range as hr;
+        s += &format!(
+            "const HS_H_AMP: f32 = {:?};\nconst HS_H_SPAN: f32 = {:?};\nconst HS_H_POW: f32 = {:?};\nconst HS_H_REACH: f32 = {:?};\nconst HS_H_AMP_MIN: f32 = {:?};\nconst HS_H_SPAN_MAX: f32 = {:?};\n",
+            hr::H_AMP,
+            hr::H_SPAN,
+            hr::H_POW,
+            hr::H_REACH,
+            hr::H_AMP_MIN,
+            hr::H_SPAN_MAX
+        );
+    }
     s += &format!(
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\n"
     );
@@ -494,14 +509,8 @@ impl Gpu {
     /// Create a device on the best available adapter (no software adapter unless
     /// `LIGHTCRAFT_GPU_ALLOW_SOFTWARE`), or why there is none.
     pub fn new(backends: wgpu::Backends) -> Result<Gpu, String> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         // only these drivers are loaded (`crate::backend`: never Vulkan on Windows unless asked)
-        desc.backends = backends;
-        // DX12 shaders compile with FXC (issue #471)
-        desc.backend_options = crate::backend::backend_options();
-        // no indirect-call validation pipeline: Intel Metal fails to compile it (#250)
-        desc.flags = crate::backend::instance_flags_from_env(desc.flags);
-        let instance = wgpu::Instance::new(desc);
+        let instance = crate::backend::compute_instance(backends);
         // the card LIGHTCRAFT_GPU_ADAPTER names, else the high-performance one
         let adapter = crate::backend::pick_adapter(&instance, backends)?;
         let info = adapter.get_info();
@@ -829,7 +838,7 @@ impl Gpu {
     }
 
     /// Record kernel `name` with parameters `p` over buffers `bufs` (None = unused binding).
-    pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3]) {
+    pub fn run(&self, enc: &mut wgpu::CommandEncoder, name: &str, p: &[u32], bufs: &[Option<&Buf>], groups: [u32; 3], completed: Option<&Buf>) {
         if failed() {
             return; // the render is redone on the CPU: don't spend the GPU on it
         }
@@ -845,6 +854,13 @@ impl Gpu {
             return;
         }
         let params = self.init_buffer(bytemuck::cast_slice(if p.is_empty() { &[0u32] } else { p }), wgpu::BufferUsages::STORAGE);
+        // Finish checks the count on the device. No mid-render CPU readback or extra
+        // storage binding (finish already uses all ten on some adapters).
+        if let Some(count) = completed
+            && let Some(i) = crate::params::index("GRID_DONE")
+        {
+            enc.copy_buffer_to_buffer(count.raw(), 0, &params, i as u64 * 4, 4);
+        }
         let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() }];
         for (i, b) in bufs.iter().enumerate() {
             let buf = b.map(|b| b.raw()).unwrap_or(&self.dummy);
@@ -1115,8 +1131,11 @@ pub(crate) enum FailKind {
     OutOfMemory,
     /// The image came back entirely black: redone on the CPU in case the GPU dropped work.
     Blank,
-    /// Device error or loss, readback failure, incomplete image: the GPU is not used again.
+    /// Device error or loss, readback failure: the GPU is not used again.
     Fatal,
+    /// The image came back with pixels the kernels never wrote (a driver that dropped work): handled
+    /// as [`FailKind::Fatal`], and remembered for the next launch.
+    Incomplete,
 }
 
 #[derive(Clone, Debug)]
@@ -1247,6 +1266,50 @@ mod tests {
             let name = m.entries.first().copied().unwrap_or("?");
             assert_eq!(crate::validate_wgsl(name, &super::module_source(m, &consts)), Ok(()));
         }
+    }
+
+    /// The finish kernel holds a colour to a colour table's space (`lut_hold`: powers and two matrix products) only
+    /// for a table that clips to it in HDR, behind a branch of its own: never inside a `select` (which evaluates both
+    /// sides) or anywhere else every pixel with a table on would pay for it. Before, it sat in a `select`.
+    #[test]
+    fn the_finish_kernel_holds_to_a_tables_space_only_in_a_branch_of_its_own() {
+        use wgpu::naga::{Block, Function, Handle, Statement};
+        // (the calls of `hold` the block makes outside a branch whose block calls nothing else)
+        fn unguarded(b: &Block, hold: Handle<Function>, out: &mut usize) {
+            for st in b.iter() {
+                match st {
+                    Statement::Call { function, .. } if *function == hold => *out += 1,
+                    Statement::If { accept, reject, .. } => {
+                        for side in [accept, reject] {
+                            let calls: Vec<_> =
+                                side.iter().filter_map(|s| if let Statement::Call { function, .. } = s { Some(*function) } else { None }).collect();
+                            if calls != [hold] {
+                                unguarded(side, hold, out);
+                            }
+                        }
+                    }
+                    Statement::Block(inner) => unguarded(inner, hold, out),
+                    Statement::Loop { body, continuing, .. } => {
+                        unguarded(body, hold, out);
+                        unguarded(continuing, hold, out);
+                    }
+                    Statement::Switch { cases, .. } => cases.iter().for_each(|c| unguarded(&c.body, hold, out)),
+                    _ => {}
+                }
+            }
+        }
+        let finish = super::MODULES.iter().find(|m| m.src.contains("fn lut_hold(")).unwrap();
+        let module = wgpu::naga::front::wgsl::parse_str(&super::module_source(finish, &super::constants())).unwrap();
+        let hold = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("lut_hold")).unwrap().0;
+        let mut out = 0;
+        for (_, f) in module.functions.iter() {
+            unguarded(&f.body, hold, &mut out);
+        }
+        for e in &module.entry_points {
+            unguarded(&e.function.body, hold, &mut out);
+        }
+        assert_eq!(out, 0, "`lut_hold` runs outside a branch of its own");
+        assert!(super::MODULES.iter().all(|m| !m.src.contains("select(e, lut_hold(")));
     }
 
     #[test]

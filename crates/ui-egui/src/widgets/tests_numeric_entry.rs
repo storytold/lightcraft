@@ -15,10 +15,13 @@ struct Harness {
 }
 impl Harness {
     fn new() -> Self {
+        Self::on("light.exposure", 0.71)
+    }
+    fn on(control: &str, value: f64) -> Self {
         let mut h = Self {
             view: HeadlessView::new(),
-            spec: *controls::find("light.exposure").unwrap(),
-            value: 0.71,
+            spec: *controls::find(control).unwrap(),
+            value,
             enabled: true,
             time: 0.0,
             rect: Rect::NOTHING,
@@ -172,6 +175,24 @@ fn scrubbing_back_and_with_shift() {
     h.scrub(width / 5.0, 10, true);
     assert!((h.value - 0.91).abs() < 0.015, "fine scrub to {}", h.value);
     assert!(((h.value / 0.01).round() * 0.01 - h.value).abs() < 1e-9, "on the 0.01 steps");
+}
+
+#[test]
+fn scrubbing_the_temperature_moves_it_about_as_far_as_the_thumb() {
+    // the Kelvin track is not linear: near daylight the thumb moves 100 K per 1 % of the track, far less than the
+    // 2000–50000 K range over the track's width, and in the logarithmic right half it moves far more
+    for from in [6500.0, 30000.0] {
+        let mut h = Harness::on("wb.temp", from);
+        let width = h.track_width();
+        let outs = h.scrub(width / 20.0, 5, false);
+        let thumb = h.spec.value_at(h.spec.position(from) + 1.0 / 20.0) - from;
+        // the release, with the pointer where the last move left it, keeps the value the drag showed
+        let dragged = outs[..outs.len() - 2].iter().rev().find_map(|out| out.value);
+        assert_eq!(dragged, Some(h.value), "from {from} K, the release moved the value");
+        let scrubbed = h.value - from;
+        assert!(scrubbed >= thumb * 0.7, "from {from} K, a scrub of {scrubbed} K where the thumb moves {thumb} K");
+        assert!(scrubbed <= thumb * 1.1, "from {from} K, a scrub of {scrubbed} K where the thumb moves {thumb} K");
+    }
 }
 
 #[test]

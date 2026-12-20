@@ -137,8 +137,7 @@ pub(crate) fn look_ahead(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop
     // stepping through a whole wedding in the loupe would keep every thumbnail it ever drew: keep
     // the ones around the photo (what the filmstrip can show) once there are many
     if app.renderer.thumb_textures() > MAX_LOUPE_THUMBS {
-        let keep = ids.iter().skip(i.saturating_sub(KEEP_AROUND)).take(2 * KEEP_AROUND + 1).copied().collect();
-        app.renderer.evict_thumbs(&keep, MAX_LOUPE_THUMBS);
+        app.renderer.evict_thumbs(&around(&ids, i), MAX_LOUPE_THUMBS);
     }
     // their thumbnails first (a small embedded JPEG each, a few ms): something to show at once
     // even when a step outruns the full-size previews, and in full screen, where no filmstrip
@@ -148,6 +147,16 @@ pub(crate) fn look_ahead(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop
     }
     let jobs = targets.into_iter().filter_map(|nid| app.session.quick_view_job(nid, edge, crop)).collect();
     app.renderer.look_ahead(jobs, AHEAD_PRIORITY);
+}
+
+fn around(ids: &[PhotoId], i: usize) -> std::collections::HashSet<PhotoId> {
+    ids.iter().skip(i.saturating_sub(KEEP_AROUND)).take(2 * KEEP_AROUND + 1).copied().collect()
+}
+
+/// The photos whose thumbnails the loupe keeps while `id` is open.
+pub(crate) fn thumbs_around(app: &mut LightcraftApp, id: PhotoId) -> std::collections::HashSet<PhotoId> {
+    let (generation, ids) = app.session.visible_shared();
+    app.look_ahead.position(&ids, generation, id).map_or_else(|| [id].into(), |i| around(&ids, i))
 }
 
 #[cfg(test)]
