@@ -90,12 +90,12 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         .filter(|(b, sc)| show_all || sc.is_some() || app.recording_shortcut.as_deref() == Some(b.id))
         .filter(|(b, sc)| {
             needle.is_empty()
-                || crate::i18n::tr(b.label).to_lowercase().contains(&needle)
+                || crate::i18n::command_label(b.id, b.label).to_lowercase().contains(&needle)
                 || b.id.to_lowercase().contains(&needle)
                 || sc.as_deref().is_some_and(|sc| sc.to_lowercase().contains(&needle) || menu_text(sc, mac).to_lowercase().contains(&needle))
         })
         .collect();
-    rows.sort_by_cached_key(|(b, _)| crate::i18n::tr(b.label).to_lowercase());
+    rows.sort_by_cached_key(|(b, _)| crate::i18n::command_label(b.id, b.label).to_lowercase());
 
     // a fixed height, so the dialog doesn't jump around while the search narrows the list
     // (shorter on a short window, so the dialog fits it)
@@ -128,7 +128,7 @@ fn menu_text(sc: &str, mac: bool) -> String {
 fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc: Option<&str>, mac: bool) {
     // a declared key that yields to another command's saved key counts as changed: ↺ takes it back
     let changed = app.ui.settings.keymap.contains_key(b.id) || (sc.is_none() && b.default.is_some());
-    let mut name = RichText::new(crate::i18n::tr(b.label)).color(t.text);
+    let mut name = RichText::new(crate::i18n::command_label(b.id, b.label)).color(t.text);
     if changed {
         name = name.strong();
     }
@@ -184,30 +184,43 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc:
     ui.end_row();
 }
 
-/// Keys that aren't a command's own shortcut (ratings, labels, secondary keys): listed, not editable.
-/// One the user gave to a command shows struck through.
-fn fixed_keys(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, mac: bool, needle: &str) {
-    let mut fixed: Vec<(String, &str)> = Vec::new();
-    for (sc, id, _) in shortcuts::ALIASES {
-        let label = shortcuts::find_bindable(id).map_or(*id, |b| b.label);
-        fixed.push((sc.to_string(), label));
+/// What an alias does, as the list names it: the color-label aliases (Shift+6–9) name their label.
+fn alias_label(id: &'static str, params: &str) -> &'static str {
+    let label = serde_json::from_str::<serde_json::Value>(params).ok().and_then(|p| p["label"].as_str().map(str::to_string));
+    match (id, label.as_deref()) {
+        ("photo.label", Some("red")) => "Red label and advance",
+        ("photo.label", Some("yellow")) => "Yellow label and advance",
+        ("photo.label", Some("green")) => "Green label and advance",
+        ("photo.label", Some("blue")) => "Blue label and advance",
+        _ => shortcuts::find_bindable(id).map_or(id, |b| b.label),
     }
-    for n in 0..=5 {
-        fixed.push((n.to_string(), ["Clear rating", "Rate ★", "Rate ★★", "Rate ★★★", "Rate ★★★★", "Rate ★★★★★"][n]));
-        fixed.push((
-            format!("Shift+{n}"),
-            [
-                "Clear rating and advance",
-                "Rate ★ and advance",
-                "Rate ★★ and advance",
-                "Rate ★★★ and advance",
-                "Rate ★★★★ and advance",
-                "Rate ★★★★★ and advance",
-            ][n],
-        ));
+}
+
+/// The fixed keys, as (shortcut, label): the ones that aren't a command's own shortcut, which are secondary keys and the
+/// rating keys with Shift. The plain rating and color-label keys are commands of their own, rows of the editor. Static, so
+/// built once: the editor reads it every frame it is open.
+pub(crate) fn fixed_rows() -> &'static [(String, &'static str)] {
+    static ROWS: std::sync::LazyLock<Vec<(String, &'static str)>> = std::sync::LazyLock::new(build_fixed_rows);
+    &ROWS
+}
+
+fn build_fixed_rows() -> Vec<(String, &'static str)> {
+    let mut fixed: Vec<(String, &'static str)> = Vec::new();
+    for (sc, id, params) in shortcuts::ALIASES {
+        fixed.push((sc.to_string(), alias_label(id, params)));
     }
-    for (sc, label) in [("6", "Red label"), ("7", "Yellow label"), ("8", "Green label"), ("9", "Blue label")] {
-        fixed.push((sc.to_string(), label));
+    for (n, label) in [
+        "Clear rating and advance",
+        "Rate ★ and advance",
+        "Rate ★★ and advance",
+        "Rate ★★★ and advance",
+        "Rate ★★★★ and advance",
+        "Rate ★★★★★ and advance",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixed.push((format!("Shift+{n}"), label));
     }
     // grid navigation (Photo Grid and Square Grid): fixed keys that belong to no single command
     for (sc, label) in [
@@ -220,8 +233,13 @@ fn fixed_keys(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, mac: bool, nee
     ] {
         fixed.push((sc.to_string(), label));
     }
-    let fixed: Vec<_> = fixed
-        .into_iter()
+    fixed
+}
+
+/// The fixed keys the search matches: listed, not editable. One the user gave to a command shows struck through.
+fn fixed_keys(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, mac: bool, needle: &str) {
+    let fixed: Vec<_> = fixed_rows()
+        .iter()
         .filter(|(sc, label)| {
             needle.is_empty() || crate::i18n::tr(label).to_lowercase().contains(needle) || menu_text(sc, mac).to_lowercase().contains(needle)
         })
@@ -236,8 +254,8 @@ fn fixed_keys(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, mac: bool, nee
     egui::Grid::new("shortcuts-fixed").striped(true).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
         for (sc, label) in fixed {
             ui.label(RichText::new(crate::i18n::tr(label)).color(t.text_label));
-            let mut text = RichText::new(menu_text(&sc, mac)).color(t.text_dim);
-            if shortcuts::parse(&sc).is_some_and(|k| taken.contains(&k)) {
+            let mut text = RichText::new(menu_text(sc, mac)).color(t.text_dim);
+            if shortcuts::parse(sc).is_some_and(|k| taken.contains(&k)) {
                 text = text.strikethrough();
             }
             ui.label(text);
@@ -255,7 +273,7 @@ fn apply(app: &mut LightcraftApp, ctx: &egui::Context, params: serde_json::Value
                 .into_iter()
                 .flatten()
                 .filter_map(|v| v.as_str())
-                .map(|id| shortcuts::find_bindable(id).map_or(id, |b| crate::i18n::tr(b.label)).to_string())
+                .map(|id| shortcuts::find_bindable(id).map_or(id, |b| crate::i18n::command_label(b.id, b.label)).to_string())
                 .collect();
             if !lost.is_empty() {
                 app.toast_for(ctx, crate::i18n::tr_format!("Removed from {}", lost.join(", ")), 3.0);

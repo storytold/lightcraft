@@ -829,6 +829,12 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     app.caches.faces_active = v["active"] == true;
     app.caches.faces_indexed = v["indexedFaces"].as_u64().unwrap_or(0);
     app.caches.faces_pending = v["pendingPhotos"].as_u64().unwrap_or(0);
+    app.caches.faces_orders_done = v["ordersDone"].as_u64().unwrap_or(0);
+    app.caches.faces_ordering = v["ordering"] == true;
+    // the inactive answer has no count; the engine's stays where it was, so keep ours (0 would read as an edit)
+    if let Some(n) = v["scanRevisions"].as_u64() {
+        app.caches.faces_scan_revisions = n;
+    }
     let save_error = v["saveError"].as_str().map(str::to_string);
     if save_error != app.caches.faces_save_error {
         if let Some(msg) = &save_error {
@@ -842,7 +848,7 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     // Take results sooner when something else is already drawing frames, including
     // while the last batch is still running.
     app.caches.faces_next_pump = now
-        + if app.caches.faces_pending > 0 {
+        + if app.caches.faces_pending > 0 || app.caches.faces_ordering {
             0.05
         } else if app.caches.faces_active {
             1.0
@@ -854,7 +860,7 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
 
 fn schedule_scan(app: &LightcraftApp, ctx: &egui::Context) {
     if app.caches.faces_active {
-        let delay = if app.caches.faces_pending > 0 { BACKGROUND_REFRESH } else { std::time::Duration::from_secs(5) };
+        let delay = if app.caches.faces_pending > 0 || app.caches.faces_ordering { BACKGROUND_REFRESH } else { std::time::Duration::from_secs(5) };
         ctx.request_repaint_after(delay);
     }
 }

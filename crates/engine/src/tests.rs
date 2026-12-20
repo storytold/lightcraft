@@ -31,6 +31,8 @@ mod face_tiles;
 mod filesystem_history;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod focus_scan;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod folder_metadata;
 mod folders;
 mod forget_local;
 mod history_cursor;
@@ -81,6 +83,7 @@ mod task_queue;
 mod tracklog;
 mod vectorscope;
 mod view_follow;
+mod view_reconcile;
 mod waveform;
 pub(super) mod xmp;
 
@@ -1207,6 +1210,39 @@ fn auto_applies_to_every_selected_photo() {
     }
 }
 
+/// Auto Fix applies to the whole selection in one undo step, skips what it can't read and refuses
+/// a wrong id (#4856).
+#[test]
+fn auto_fix_applies_to_the_selection_in_one_undo_step() {
+    use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    let missing = s.catalog.alloc_photo_id();
+    let photo = Photo::new(missing, Source::File { path: "/lightcraft-test/missing.jpg".into() }, "missing.jpg", "JPEG", 100, 100, "");
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let before: Vec<_> = ids.iter().map(|id| (*s.develop_of(PhotoId(*id)).unwrap()).clone()).collect();
+    let mut selected = ids.clone();
+    selected.push(missing.0);
+    s.execute("library.select", &json!({"ids": selected, "active": ids[0]})).unwrap();
+    let reply = s.execute("develop.autoFix", &json!({})).unwrap();
+    assert_eq!((reply["fixed"].as_u64(), reply["skipped"].as_u64()), (Some(2), Some(1)), "{reply}");
+    for (id, b) in ids.iter().zip(&before) {
+        assert_ne!(*s.develop_of(PhotoId(*id)).unwrap(), *b, "photo {id} was fixed");
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    for (id, b) in ids.iter().zip(&before) {
+        assert_eq!(*s.develop_of(PhotoId(*id)).unwrap(), *b, "one undo restores photo {id}");
+    }
+    assert!(s.execute("develop.autoFix", &json!({"ids": [ids[0], 999_999]})).is_err(), "a wrong id is refused, not skipped");
+    // a call that names its photo needs no selection (CLI, MCP)
+    s.execute("library.select", &json!({"ids": []})).unwrap();
+    let named = s.execute("develop.autoFix", &json!({"ids": [ids[1]]})).unwrap();
+    assert_eq!(named["fixed"].as_u64(), Some(1), "{named}");
+    for junk in [json!({"ids": "junk"}), json!({"ids": [-1, 1.5, null]}), json!({"ids": [u64::MAX]}), json!([1, 2])] {
+        let _ = s.execute("develop.autoFix", &junk); // an error or nothing, never a panic
+    }
+}
+
 /// A photo that can't be read is left out: the rest of the selection still gets Auto.
 #[test]
 fn auto_skips_a_selected_photo_it_cannot_read() {
@@ -1978,6 +2014,21 @@ fn a_default_sync_leaves_the_other_photos_lens_blur_alone() {
 #[test]
 fn the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels() {
     use lightcraft_catalog::PhotoId;
+    // The limit is process-wide, and the render keys and denoised pictures of the tests running beside this one
+    // depend on it: it is changed in a child process only.
+    const CHILD: &str = "LIGHTCRAFT_TEST_HOT_PIXEL_LIMIT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "{out}\n{err}");
+        // (a filter that matches no test, after a rename or a move, succeeds too)
+        assert!(out.contains("1 passed"), "the child ran no test:\n{out}\n{err}");
+        return;
+    }
     let mut s = demo();
     let ids: Vec<PhotoId> = s.catalog.photos().take(2).map(|p| p.id).collect();
     let mut d = (*s.develop_of(ids[0]).unwrap()).clone();
@@ -1990,7 +2041,6 @@ fn the_hot_pixel_limit_renders_afresh_only_the_photos_that_remove_hot_pixels() {
     assert!(s.execute("app.hotPixelLimit", &json!({"percent": "1"})).is_err());
     let r = s.execute("app.hotPixelLimit", &json!({"percent": 1.5}));
     let after = keys(&mut s);
-    // (process-wide: back to the default before anything can fail)
     s.execute("app.hotPixelLimit", &json!({"percent": 0.2f32})).unwrap();
     assert_eq!(r.unwrap()["percent"], 1.5);
     assert_ne!(after[0], before[0], "a photo that removes hot pixels renders with the new limit");

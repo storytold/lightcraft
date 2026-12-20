@@ -1661,6 +1661,58 @@ fn alt_shift_p_ignores_key_repeat() {
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "a second press toggles back to Edit when Tools is exposed");
 }
 
+/// Rebinding `panel.profiles` to a clipboard chord must work even though the host routes
+/// Cmd+C / Cmd+X / Cmd+V as clipboard events rather than key presses.
+#[test]
+fn rebound_clipboard_chords_open_the_profile_browser() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let cases = [("Cmd+C", egui::Event::Copy), ("Cmd+X", egui::Event::Cut), ("Cmd+V", egui::Event::Paste("text".into()))];
+    for (shortcut, event) in cases {
+        h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+        h.settle(SETTLE);
+        h.app.run("app.setShortcut", json!({"id": "panel.profiles", "shortcut": shortcut})).unwrap();
+        h.events.push(event);
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "{shortcut} opens the browser through its routed clipboard event");
+    }
+}
+
+/// The host's clipboard events carry no repeat flag, so a held clipboard chord still toggles on
+/// each host repeat (egui-winit emits a fresh Clipboard event per repeat tick).
+#[test]
+fn held_clipboard_chords_have_no_repeat_flag() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    h.app.run("app.setShortcut", json!({"id": "panel.profiles", "shortcut": "Cmd+C"})).unwrap();
+    h.events.push(egui::Event::Copy);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "first copy opens the browser");
+    h.events.push(egui::Event::Copy);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "a repeat copy toggles it back: clipboard events have no repeat flag");
+}
+
+/// Rebinding `panel.profiles` to Escape must work even though the runtime routes Escape as the
+/// window's Cancel intent rather than a raw key press.
+#[test]
+fn escape_can_be_bound_to_panel_profiles() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
+    h.settle(SETTLE);
+    h.app.run("app.setShortcut", json!({"id": "panel.profiles", "shortcut": "Escape"})).unwrap();
+    h.request("ui.key", json!({"key": "esc"}), t);
+    h.settle(SETTLE);
+    h.step();
+    assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles, "Escape opens the browser when rebound");
+}
+
 /// The preset applied to a photo is still marked (and its Amount slider back) after visiting
 /// another photo, which shows none (issue #2392); an edit to the photo drops the mark.
 #[test]
@@ -3936,6 +3988,34 @@ fn hide_restore_all_then_single(h: &mut Headless, path: &str, path2: &str, hidde
         // (with Home hidden for this test, the folder is back inside Home's tree instead)
         assert!(hide_ids(h).contains(&format!("source:local:{path}")));
     }
+}
+
+#[test]
+fn queued_browse_transitions_reveal_a_previously_collapsed_local_branch() {
+    let root = std::env::temp_dir().join(format!("lc-queued-browse-{}", std::process::id()));
+    let child = root.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let mut h = Headless::new(
+        LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, local_places: Some(Vec::new()), ..Default::default() }),
+        [1400.0, 1400.0],
+        1.0,
+    );
+    let t = Duration::from_secs(30);
+    assert_eq!(h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), t)["ok"], true);
+    h.app.run("local.addRoot", json!({"path": root})).unwrap();
+    assert_eq!(h.request("engine.execute", json!({"command": "library.browse", "params": {"path": child}}), t)["ok"], true);
+    assert!(h.settle(t));
+    assert_eq!(h.request("engine.execute", json!({"command": "folder.collapseAll", "params": {"kind": "local", "path": root}}), t)["ok"], true);
+    let row = format!("source:local:{}", child.display());
+    h.step();
+    assert!(!h.app.widgets.iter().any(|(id, _)| id == &row), "explicit collapse remains closed");
+    let away = h.send("engine.execute", json!({"command": "library.source", "params": {"kind": "all"}})).unwrap();
+    let back = h.send("engine.execute", json!({"command": "library.browse", "params": {"path": child}})).unwrap();
+    h.step();
+    assert_eq!(away.try_recv().unwrap()["ok"], true);
+    assert_eq!(back.try_recv().unwrap()["ok"], true);
+    assert!(h.step_until(t, |h| h.app.widgets.iter().any(|(id, _)| id == &row)), "the new visit reveals the ancestor");
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Local: Remove from Local hides a sidebar location (nothing on disk changes) and the

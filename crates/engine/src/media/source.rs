@@ -1,6 +1,9 @@
 use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb32f, Rgba8, Serialize, SourceInfo};
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
+/// 100: a partial camera look of a model with measured spectral matrices takes their colour (#3587).
+/// 99: the partial look's bright-pair retry can change a raw's fitted look (#631).
+/// 98: per-photo camera tone excludes highly saturated JPEG samples when the other samples support a curve (#4898).
 /// 97: older Nikon NEFs (D70) are decoded with their as-shot white balance (#6035).
 /// 96: the evaluated-mask limit comes from the original photo's size rather than the preview's (#5527).
 /// 95: preserve minority colours measured by the per-photo camera matrix (#4972).
@@ -16,7 +19,7 @@ use super::{Arc, DcpProfile, Deserialize, DevelopSettings, MediaKind, Photo, Rgb
 /// 86: pushed shadows keep the camera profile's colour and tone (#2092).
 /// 85: raw decoding keeps negative channels (#2278).
 /// 84: full-size raw demosaic runs on the white-balanced mosaic with a clip mask (#1328).
-pub const RENDER_CACHE_VERSION: u64 = 97;
+pub const RENDER_CACHE_VERSION: u64 = 100;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -475,6 +478,12 @@ pub struct ProbeInfo {
 }
 
 impl ProbeInfo {
+    /// The file develops as a raw: not one shown from its embedded preview, which is a rendered file
+    /// ([`lightcraft_catalog::Photo::develops_raw`] once the photo is made from this).
+    pub fn develops_raw(&self) -> bool {
+        self.kind == lightcraft_catalog::MediaKind::Raw && self.preview_only.is_none()
+    }
+
     /// Read the face regions again in the frame `frame` says ([`crate::sidecar::XmpPrefs::region_frame`]). A probe
     /// reads them as [`lightcraft_meta::RegionFrame::Detect`] does, from the file alone; the library's setting is the session's, so
     /// it is applied to what the probe found: the packet's boxes as written are turned once, by the file's

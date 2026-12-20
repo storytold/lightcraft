@@ -85,6 +85,8 @@ impl LightcraftApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let now = self.tick_now();
+        // Commands can arrive before the first task poll. They must write to this host's context.
+        self.tasks.repaint = Some(ctx.clone());
         self.drain_control(ctx);
         // a panel shown since Hide All Panels drops its snapshot (commands do it as they run)
         self.ui.forget_hidden_panels_once_shown();
@@ -153,7 +155,7 @@ impl LightcraftApp {
                     if app.session.import_defaults.auto_folder.as_ref() != Some(&folder) {
                         return;
                     }
-                    let listing = match listing {
+                    let mut listing = match listing {
                         Ok(l) => {
                             if app.ui.auto_import_error.as_ref().is_some_and(|(f, _)| *f == folder) {
                                 app.ui.auto_import_error = None;
@@ -179,6 +181,7 @@ impl LightcraftApp {
                     if import::running(app) || app.sync.is_some() || app.sync_run.is_some() || app.lightroom.is_some() {
                         return;
                     }
+                    app.auto_import_retries.filter(&mut listing, &app.session, app.tick_now());
                     let p = serde_json::json!({"listing": listing, "start": false});
                     let Ok(r) = app.session.execute("library.autoImportScan", &p) else { return };
                     let Some(mut params) = r.get("import").cloned().filter(|_| app.import.is_none()) else { return };
@@ -273,7 +276,7 @@ impl LightcraftApp {
     /// `synthetic`, needs the next visible frame even when an earlier stall left the synthetic
     /// queue empty.
     pub(crate) fn queued_input_needs_repaint(&self) -> bool {
-        !self.synthetic.is_empty() || self.pointer_cleanup
+        !self.synthetic.is_empty() || !self.after_folder_shortcut.is_empty() || self.pointer_cleanup
     }
 
     /// Input, layout and setup for a known UI phase: at most once per host frame, and never from a
@@ -283,6 +286,7 @@ impl LightcraftApp {
         if ctx.current_pass_index() != 0 {
             return;
         }
+        self.folder_shortcut_prefix_len = None;
         // A prompt owns the keyboard and focus. A notice may have been added by this frame's logic
         // after `raw_input_hook`; capture its Tab/Enter/Space/Escape and drop everything else
         // before any panel, focused control or shortcut reads the input. A new prompt gets a
