@@ -718,7 +718,7 @@ pub(crate) fn reload_ops(
         let wb = reload_wb_op(c, info, camera, true);
         let lens = lens_ops(c.id, c, info);
         lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_meta_changed(c, &metadata);
-        if !c.lens_checked.is_empty() {
+        if has_lens_miss(c) {
             stamped.push(c.id);
         }
         let before = ops.len();
@@ -769,14 +769,18 @@ pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::
 
 /// The ops that drop the remembered lens miss ([`lightcraft_catalog::Photo::lens_checked`]) of each photo of `ids`
 /// and of the photos that refer to the same file ([`file_family`]), for a step that points them at a file not
-/// confirmed to have the same content. Each photo once; photos without a stamp get none.
+/// confirmed to have the same content. Each photo once; pending database replacements stay queued.
 pub(crate) fn clear_lens_stamps(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
     let mut seen = std::collections::HashSet::new();
     ids.into_iter()
         .flat_map(|id| file_family(cat, id))
-        .filter(|m| cat.photo(*m).is_some_and(|p| !p.lens_checked.is_empty()) && seen.insert(*m))
+        .filter(|m| cat.photo(*m).is_some_and(|p| has_lens_miss(p)) && seen.insert(*m))
         .map(|id| Op::SetLensChecked { id, checked: String::new() })
         .collect()
+}
+
+fn has_lens_miss(p: &lightcraft_catalog::Photo) -> bool {
+    !p.lens_checked.is_empty() && super::lens_refresh::pending_replacement(&p.lens_checked).is_none()
 }
 
 /// Copies share probe results only while both the family and the actual file agree.

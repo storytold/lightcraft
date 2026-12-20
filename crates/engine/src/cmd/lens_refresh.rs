@@ -21,9 +21,12 @@ use super::{CommandSpec, always, bad, cmd};
 use crate::media::{FileProbe, ProbeInfo};
 use crate::{Result, Session};
 
-// Database stamps start with the lookup rules followed by a colon. This marker means a
-// replacement lookup has yet to read the file, even if it still has a working profile.
-const REPLACEMENT_PENDING: &str = "replacement-pending";
+// Pending replacements carry the stamp of the database that started the lookup.
+const REPLACEMENT_PENDING: &str = "replacement-pending:";
+
+pub(crate) fn pending_replacement(checked: &str) -> Option<&str> {
+    checked.strip_prefix(REPLACEMENT_PENDING)
+}
 
 /// A photo to probe again, and its file when listed (a result for a photo moved meanwhile is dropped).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,10 +92,6 @@ fn partial(p: &Photo) -> bool {
     p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database && l.warp.is_some() != l.vignette.is_some())
 }
 
-fn replacement_candidate(p: &Photo) -> bool {
-    p.embedded_lens.as_deref().map_or_else(|| p.meta.lens.trim().is_empty(), |l| l.source == LensSource::Database)
-}
-
 /// A name match can rule out a second correction without opening the raw. The fit itself depends on the shot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Coverage {
@@ -124,7 +123,6 @@ pub(crate) fn coverage(db: &lightcraft_lensdb::LensDb, camera: &str, lens_make: 
 /// every time a library opens. Photos asked for by id (Enable Lens Corrections ticked) are read regardless.
 /// A sweep also retries automatic profiles with only warp or only shading if the database offers both. A failed
 /// fit is remembered just like a miss. File corrections and manually chosen profiles never enter this retry.
-/// An unfinished replacement lookup is retried with replacement rules even on an ordinary sweep.
 /// No file-system calls.
 pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Vec<Missing> {
     missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens_make, lens| coverage(db, camera, lens_make, lens))
@@ -143,13 +141,14 @@ pub(crate) fn missing_with(
     checked: &str,
     known: impl FnMut(&str, &str, &str) -> Coverage,
 ) -> Vec<Missing> {
-    list_missing(cat, ids, again, checked, &copies_of(cat), known)
+    list_missing(cat, ids, again, false, checked, &copies_of(cat), known)
 }
 
 fn list_missing(
     cat: &Catalog,
     ids: Option<&[PhotoId]>,
     again: bool,
+    resume_pending: bool,
     checked: &str,
     copies: &HashMap<PhotoId, Vec<PhotoId>>,
     mut known: impl FnMut(&str, &str, &str) -> Coverage,
@@ -169,7 +168,11 @@ fn list_missing(
             if sweep && p.lens_checked == checked {
                 return None;
             }
-            let replacement = (again || p.lens_checked == REPLACEMENT_PENDING) && replacement_candidate(p);
+            let pending = resume_pending && pending_replacement(&p.lens_checked) == Some(checked);
+            let replacement = match p.embedded_lens.as_deref() {
+                Some(profile) => (again || pending) && profile.source == LensSource::Database,
+                None => pending || (again && lens.is_empty()),
+            };
             let mut candidate = || *triples.entry((camera, lens_make, lens)).or_insert_with(|| known(camera, lens_make, lens));
             let eligible = replacement
                 || match &p.embedded_lens {
@@ -199,19 +202,22 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// An automatic desktop sweep can resume unfinished replacements for this database.
     pub fn new(s: &mut Session, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Result<Self> {
         let copies = copies_of(&s.catalog);
-        let items = list_missing(&s.catalog, ids, again, &crate::lens_profiles::stamp(db), &copies, |camera, lens_make, lens| {
-            coverage(db, camera, lens_make, lens)
-        });
+        let checked = crate::lens_profiles::stamp(db);
+        let again = again && ids.is_none();
+        let items =
+            list_missing(&s.catalog, ids, again, ids.is_none(), &checked, &copies, |camera, lens_make, lens| coverage(db, camera, lens_make, lens));
         if again {
             // Record the queue before any worker starts so even batches never handed to a
             // worker stay eligible when this library is opened again.
+            let pending = format!("{REPLACEMENT_PENDING}{checked}");
             for batch in items.chunks(crate::import::batch_size()) {
                 let ops: Vec<_> = batch
                     .iter()
-                    .filter(|item| item.replacement && s.catalog.photo(item.id).is_some_and(|p| p.lens_checked != REPLACEMENT_PENDING))
-                    .map(|item| Op::SetLensChecked { id: item.id, checked: REPLACEMENT_PENDING.into() })
+                    .filter(|item| item.replacement && s.catalog.photo(item.id).is_some_and(|p| p.lens_checked != pending))
+                    .map(|item| Op::SetLensChecked { id: item.id, checked: pending.clone() })
                     .collect();
                 if !ops.is_empty() {
                     s.apply_system(Op::Batch { ops })?;
@@ -242,12 +248,16 @@ impl Plan {
         Ok(())
     }
 
-    pub fn apply(&mut self, s: &mut Session, results: Vec<Probed>) -> Result<Vec<PhotoId>> {
+    pub fn apply(&mut self, s: &mut Session, mut results: Vec<Probed>) -> Result<Vec<PhotoId>> {
         // A copy can be created or removed while the worker reads. Check for possible membership
         // changes since our last batch. Our own lens and metadata ops leave membership alone.
         if s.catalog.revision != self.revision && s.catalog.photos_changed_since(self.revision, Aspects::PRESENCE).is_none_or(|ids| !ids.is_empty()) {
             self.copies = copies_of(&s.catalog);
         }
+        // A newer replacement can take over the queue without changing a photo's profile yet.
+        results.retain(|(item, _)| {
+            !item.replacement || s.catalog.photo(item.id).and_then(|p| pending_replacement(&p.lens_checked)) == Some(item.checked.as_str())
+        });
         let found = apply_with_copies(s, results, &self.copies);
         self.revision = s.catalog.revision;
         found
@@ -300,15 +310,16 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<Pho
         let family = std::iter::once(item.id).chain(copies.get(&item.id).into_iter().flatten().copied());
         for id in family {
             let Some(p) = s.catalog.photo(id) else { continue };
-            if p.embedded_lens.as_deref().is_some_and(|l| l.source != LensSource::Database)
+            if p.embedded_lens.as_deref().is_some_and(|l| l.source != LensSource::Database || !(item.complete_only || item.replacement))
                 || (item.replacement && p.library_file() != Some(item.path.as_str()))
             {
                 continue;
             }
+            let keep_pending = pending_replacement(&p.lens_checked).is_some_and(|stamp| !item.replacement || stamp != item.checked);
             if item.complete_only && !can_complete(p, &item, &info) {
                 // A partial photo whose file changed on disk (another hash or size) can't take this read's data. Stamp it
                 // like a full read that could not complete the profile, or every library open reads the raw again.
-                if partial(p) && p.library_file() == Some(item.path.as_str()) && p.lens_checked != item.checked {
+                if !keep_pending && partial(p) && p.library_file() == Some(item.path.as_str()) && p.lens_checked != item.checked {
                     ops.push(Op::SetLensChecked { id, checked: item.checked.clone() });
                 }
                 continue;
@@ -338,7 +349,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<Pho
             // A preview-only read ran no lookup (the raw couldn't be decoded, so nothing was looked up in the
             // database): it stamps nothing, so the file is read again once it can be decoded.
             // A copy relinked to another file wasn't read: its stamp is left as it is.
-            if p.library_file() != Some(item.path.as_str()) {
+            if keep_pending || p.library_file() != Some(item.path.as_str()) {
                 continue;
             }
             let checked =

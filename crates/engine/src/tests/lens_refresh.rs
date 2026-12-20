@@ -484,6 +484,34 @@ fn relinking_to_a_changed_file_drops_the_miss_stamp_of_its_copies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn relinking_keeps_a_pending_replacement_and_rejects_the_old_path_result() {
+    use crate::cmd::lens_refresh::Plan;
+    use crate::media::ProbeInfo;
+
+    let dir = temp_dir("relink-pending");
+    let new_file = dir.join("new.cr3");
+    std::fs::write(&new_file, b"").unwrap();
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let mut s = Session::new();
+    let id = PhotoId(1);
+    let warp = lens(-0.01);
+    let photo = with_lens(raw(id.0, "50mm F1.8", false), Some(warp), true);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let mut plan = Plan::new(&mut s, &db, None, true).unwrap();
+    let old = plan.next_batch().pop().unwrap();
+
+    s.execute("photo.relink", &json!({"id": id.0, "path": new_file.to_string_lossy()})).unwrap();
+    plan.apply(&mut s, vec![(old, Ok(ProbeInfo::default()))]).unwrap();
+    assert_eq!(lens_of(&s, id), Some(warp), "the old path's miss cannot remove the correction");
+
+    let mut retry = Plan::new(&mut s, &db, None, false).unwrap();
+    let pending = retry.next_batch().pop().unwrap();
+    assert!(pending.replacement);
+    assert_eq!(std::path::Path::new(&pending.path), new_file.as_path());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A sweep stamps only the photos whose own file it read: a copy relinked to another file keeps its stamp as it was.
 #[test]
 fn a_sweep_does_not_stamp_a_copy_relinked_to_another_file() {
@@ -1071,11 +1099,13 @@ fn a_replacement_lookup_resumes_failed_and_unstarted_files_after_reopen() {
     let mut reopened = open();
     assert_eq!(lens_of(&reopened, PhotoId(2)), Some(complete));
     assert_eq!(lens_of(&reopened, PhotoId(3)), Some(complete), "a preview read keeps the previous profile");
-    let listed = missing(&reopened.catalog, &db, None, false);
-    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [2, 3, unread_profile, unnamed]);
+    assert!(missing(&reopened.catalog, &db, None, false).is_empty(), "ordinary sweeps do not resume replacements");
     let mut retry = Plan::new(&mut reopened, &db, None, false).unwrap();
+    let listed = retry.next_batch();
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [2, 3, unread_profile, unnamed]);
+    assert!(listed.iter().all(|m| m.replacement));
     let updated = EmbeddedLens { warp: lens(-0.03).warp, ..complete };
-    let results = retry.next_batch().into_iter().map(|item| {
+    let results = listed.into_iter().map(|item| {
         let mut info = ProbeInfo::default();
         match item.id.0 {
             2 => info.embedded_lens = Some(updated),
@@ -1085,12 +1115,93 @@ fn a_replacement_lookup_resumes_failed_and_unstarted_files_after_reopen() {
         (item, Ok(info))
     });
     retry.apply(&mut reopened, results.collect()).unwrap();
-    assert_eq!(lens_of(&reopened, PhotoId(2)), Some(updated), "the ordinary retry can update a complete profile");
-    assert_eq!(lens_of(&reopened, PhotoId(unread_profile)), None, "the ordinary retry can remove a superseded profile");
+    assert_eq!(lens_of(&reopened, PhotoId(2)), Some(updated), "the resumed replacement can update a complete profile");
+    assert_eq!(lens_of(&reopened, PhotoId(unread_profile)), None, "the resumed replacement can remove a superseded profile");
     assert_eq!(reopened.catalog.photo(PhotoId(unnamed)).unwrap().meta.lens, "50mm F1.8");
     assert_eq!(lens_of(&reopened, PhotoId(unnamed + 1)).unwrap().source, LensSource::Chosen);
     assert_eq!(lens_of(&reopened, PhotoId(unnamed + 2)).unwrap().source, LensSource::File);
-    assert!(missing(&reopened.catalog, &db, None, false).is_empty(), "successful reads are not repeated");
+    assert!(Plan::new(&mut reopened, &db, None, false).unwrap().is_empty(), "successful reads are not repeated");
+}
+
+#[test]
+fn another_database_can_retry_ordinary_misses_without_consuming_pending_replacements() {
+    use crate::cmd::lens_refresh::Plan;
+    use crate::media::ProbeInfo;
+
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let mut other = db_with_shading();
+    other.extend(compacts());
+    let mut s = Session::new();
+    let warp = lens(-0.01);
+    let complete = EmbeddedLens { vignette: Some(Default::default()), ..warp };
+    for p in [with_lens(raw(1, "50mm F1.8", false), Some(complete), true), with_lens(raw(2, "50mm F1.8", false), Some(warp), true), compact(3)] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let mut copy = with_lens(compact(4), Some(complete), true);
+    copy.copy_of = Some(PhotoId(3));
+    copy.source = compact(3).source;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    assert_eq!(Plan::new(&mut s, &db, None, true).unwrap().len(), 3);
+
+    let mut ordinary = Plan::new(&mut s, &other, None, false).unwrap();
+    let listed = ordinary.next_batch();
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [2, 3]);
+    assert!(listed[0].complete_only && listed.iter().all(|m| !m.replacement));
+    ordinary.apply(&mut s, listed.into_iter().map(|m| (m, Ok(ProbeInfo::default()))).collect()).unwrap();
+    assert_eq!(lens_of(&s, PhotoId(1)), Some(complete));
+    assert_eq!(lens_of(&s, PhotoId(2)), Some(warp));
+    assert_eq!(lens_of(&s, PhotoId(4)), Some(complete), "an ordinary miss cannot remove a copy's working correction");
+
+    let mut resumed = Plan::new(&mut s, &db, None, false).unwrap();
+    let listed = resumed.next_batch();
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [1, 2, 3]);
+    assert!(listed.iter().all(|m| m.replacement));
+
+    Plan::new(&mut s, &other, None, true).unwrap();
+    resumed.apply(&mut s, listed.into_iter().map(|m| (m, Ok(ProbeInfo::default()))).collect()).unwrap();
+    assert_eq!(lens_of(&s, PhotoId(1)), Some(complete), "a superseded plan cannot remove the correction");
+    assert_eq!(Plan::new(&mut s, &other, None, false).unwrap().len(), 3);
+}
+
+#[test]
+fn pending_replacements_do_not_widen_agent_or_desktop_id_requests() {
+    use crate::cmd::lens_refresh::Plan;
+    use crate::media::ProbeInfo;
+
+    const CHILD: &str = "LIGHTCRAFT_TEST_LENS_SCOPE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = temp_dir("agent-scope");
+        std::fs::write(dir.join("lenses.xml"), DB).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::lens_refresh::pending_replacements_do_not_widen_agent_or_desktop_id_requests"])
+            .env(CHILD, "1")
+            .env(crate::lens_profiles::ENV, &dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && out.contains("1 passed"), "{out}\n{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
+    let mut s = Session::new();
+    let id = PhotoId(1);
+    let complete = EmbeddedLens { vignette: Some(Default::default()), ..lens(-0.01) };
+    let photo = with_lens(raw(id.0, "50mm F1.8", false), Some(complete), true);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    s.media.file_probe = Some(Arc::new(|_| Ok(ProbeInfo::default())));
+    let db = crate::lens_profiles::database().unwrap();
+    assert_eq!(Plan::new(&mut s, &db, None, true).unwrap().len(), 1);
+
+    assert!(Plan::new(&mut s, &db, Some(&[id]), false).unwrap().is_empty());
+    for params in [json!({}), json!({"ids": [id.0], "all": false})] {
+        assert_eq!(s.execute("library.refreshLensProfiles", &params).unwrap()["checked"], 0);
+        assert_eq!(lens_of(&s, id), Some(complete));
+    }
+    assert_eq!(Plan::new(&mut s, &db, None, false).unwrap().len(), 1, "the desktop sweep can still resume the replacement");
+    assert_eq!(s.execute("library.refreshLensProfiles", &json!({"ids": [id.0], "all": true})).unwrap()["checked"], 1);
+    assert_eq!(lens_of(&s, id), None, "an explicit replacement can remove a superseded profile");
+    assert!(Plan::new(&mut s, &db, None, false).unwrap().is_empty());
 }
 
 /// Every render of a photo uses the one database profile the catalog holds for it: a fresh decode that looked the lens

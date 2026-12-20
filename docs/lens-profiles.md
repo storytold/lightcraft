@@ -34,9 +34,10 @@ run time, never bundled and never committed. Adobe LCP profiles are never used.
 **Looking up lens profiles** shows how many files LightCraft has checked and how many it plans to check.
 To stop the lookup, use the × on its activity row. Reads already in progress can finish. LightCraft saves
 results in batches, so the next time you open the library it can skip files already checked against the same
-database. If you stop the lookup after a database update or an original is offline, LightCraft keeps its existing correction
-and retries the unfinished lookup when you reopen the library. This includes photos with a complete profile
-from the previous database and photos that named no lens.
+database. If you stop the lookup after a database update or an original is offline, LightCraft keeps the
+existing correction. The desktop app retries unfinished replacements when you reopen the library with the
+same database contents and lookup rules, even after you relocate a folder or relink an original. This
+includes photos with a complete profile from the previous database and photos that named no lens.
 
 The startup preference controls the offer to download the database. Turning it off still lets LightCraft
 use an installed database.
@@ -62,8 +63,9 @@ result until the database or lookup rules change. This check leaves file correct
 Strong shading that these library-wide checks find is not saved while the library's format upgrade is deferred; it is
 tried again after the upgrade.
 
-`library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
-downloaded folder) and `lens.databaseStatus` do the same for agents.
+For automation, `library.refreshLensProfiles` requires `all: true` to replace or remove an existing database
+correction, even when the desktop app has an unfinished replacement for that photo. Use `lens.downloadDatabase`
+to download and select the database and `lens.databaseStatus` to check its status.
 
 A database profile is pinned to the photo: every render (fresh decode, cached preview, thumbnail, export) uses the
 profile the catalog holds, never one a decode looked up in a newer database, and the profile is part of the render
