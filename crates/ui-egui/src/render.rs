@@ -23,6 +23,8 @@ use lightcraft_engine::pipeline::StageCache;
 use lightcraft_preview::JobPool;
 use lightcraft_raster::Histogram;
 use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slot {
@@ -624,7 +626,7 @@ pub struct Renderer {
     /// Thumbnails asked for while drawing this frame (the filmstrip, Compare and Survey stand-ins
     /// and so on), for the second Grid to keep when it evicts.
     pub(crate) thumbs_in_use: std::collections::HashSet<PhotoId>,
-    /// Stage caches cleared to stay in budget (see [`stage_trim_order`]).
+    /// Stage caches cleared to stay in budget or after a long idle period.
     stages_trimmed: u64,
     /// A budget other than the memory budget's share (tests).
     #[cfg(test)]
@@ -634,9 +636,9 @@ pub struct Renderer {
     pub(crate) import_kept_override: Option<usize>,
     /// The monitor profile textures are made for (`app.displayProfile`; `None`: sRGB).
     display: Option<Arc<lightcraft_engine::display::Display>>,
-    /// Since when nothing has been pending, and whether the GPU pool was trimmed since.
+    /// Start of the current idle period and its next trim.
     #[cfg(not(target_arch = "wasm32"))]
-    idle: Option<(std::time::Instant, bool)>,
+    idle: Option<(Instant, IdleTrim)>,
     /// Draws GPU-resident renders; with it, interactive drafts of views stay on the GPU.
     screen: Option<Box<dyn ScreenTextures>>,
     /// The texture id each view slot shows GPU-resident renders under (one per slot, reused).
@@ -655,7 +657,18 @@ pub const AHEAD_SLOTS: u8 = 6;
 
 /// After this long without renders the GPU renderer's pool of recycled buffers is freed.
 #[cfg(not(target_arch = "wasm32"))]
-const IDLE_TRIM: std::time::Duration = std::time::Duration::from_secs(3);
+const IDLE_TRIM: Duration = Duration::from_secs(3);
+
+/// After this long without renders the per-view stage caches are also cleared.
+#[cfg(not(target_arch = "wasm32"))]
+const IDLE_STAGE_TRIM: Duration = Duration::from_secs(60);
+
+#[cfg(not(target_arch = "wasm32"))]
+enum IdleTrim {
+    Pool,
+    Stages,
+    Done,
+}
 
 /// How soon a finished render asks for a frame. Not zero: egui draws two frames for an immediate
 /// request and one for a delayed one, and renders that finish together share a frame.
@@ -1876,7 +1889,9 @@ impl Renderer {
         let changed = self.collect(ctx, session, inline_ms) | self.advance_scope_measurement(ctx);
         self.evict_variants();
         #[cfg(not(target_arch = "wasm32"))]
-        self.trim_when_idle(ctx);
+        if let Some(delay) = self.trim_when_idle(Instant::now()) {
+            ctx.request_repaint_after(delay);
+        }
         if !self.pending.is_empty() {
             // (inline jobs run one per frame, and an offload isn't required to wake the window)
             let frame = cfg!(target_arch = "wasm32") || self.offload.is_some();
@@ -2227,6 +2242,11 @@ impl Renderer {
     /// Turn finished jobs into textures. Returns true if anything changed.
     fn collect(&mut self, ctx: &egui::Context, session: &mut Session, inline_ms: f64) -> bool {
         let finished = self.take_finished(inline_ms);
+        // A render can finish between polls, leaving no pending work once its result is collected.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !finished.is_empty() {
+            self.idle = None;
+        }
         self.dispatch();
         let mut changed = false;
         for (mut slot, mut r, mut color, completed_look, full_res, ms) in finished {
@@ -2395,29 +2415,42 @@ impl Renderer {
         changed
     }
 
-    /// Free the GPU renderer's recycled buffers once nothing has rendered for [`IDLE_TRIM`] (they
-    /// are reallocated by the next render; while working, renders reuse them). A zoomed view
-    /// showing its windows is not idle: the device copy of the original they are cut from stays for
-    /// the next pan (a 64 MP raw is 800 MB to upload again, over a second).
+    /// Trim recycled buffers first, then clear stage caches after a longer idle period. Return the
+    /// time until the next trim so it can run even when the UI has nothing else to repaint.
     #[cfg(not(target_arch = "wasm32"))]
-    fn trim_when_idle(&mut self, ctx: &egui::Context) {
-        if !self.pending.is_empty() || self.textures.contains_key(&Slot::Region) || self.textures.contains_key(&Slot::RegionBefore) {
+    fn trim_when_idle(&mut self, now: Instant) -> Option<Duration> {
+        // Keep the device copy of the original ready for the next pan in any zoom window.
+        let windows = [Slot::Region, Slot::RegionBefore, Slot::CompareRegion(0), Slot::CompareRegion(1)];
+        if !self.pending.is_empty() || windows.iter().any(|slot| self.textures.contains_key(slot)) {
             self.idle = None;
-            return;
+            return None;
         }
-        let now = std::time::Instant::now();
-        let (since, trimmed) = *self.idle.get_or_insert((now, false));
-        if trimmed {
-            return;
+        let (since, next) = self.idle.get_or_insert((now, IdleTrim::Pool));
+        let deadline = match next {
+            IdleTrim::Pool => IDLE_TRIM,
+            IdleTrim::Stages => IDLE_STAGE_TRIM,
+            IdleTrim::Done => return None,
+        };
+        let elapsed = now.duration_since(*since);
+        if elapsed < deadline {
+            return Some(deadline - elapsed);
         }
-        let waited = now.duration_since(since);
-        if waited >= IDLE_TRIM {
-            lightcraft_engine::gpu::trim_pool(0);
-            lightcraft_engine::memory::release();
-            self.idle = Some((since, true));
+        let wake = if elapsed >= IDLE_STAGE_TRIM {
+            for cache in self.stages.values() {
+                if cache.bytes() > 0 || lightcraft_engine::gpu::stage_bytes(cache) > 0 {
+                    cache.clear();
+                    self.stages_trimmed += 1;
+                }
+            }
+            *next = IdleTrim::Done;
+            None
         } else {
-            ctx.request_repaint_after(IDLE_TRIM - waited);
-        }
+            *next = IdleTrim::Stages;
+            Some(IDLE_STAGE_TRIM - elapsed)
+        };
+        lightcraft_engine::gpu::trim_pool(0);
+        lightcraft_engine::memory::release();
+        wake
     }
 
     /// Bytes the per-view stage caches (CPU images and GPU buffers) may hold together.
@@ -2791,40 +2824,112 @@ mod stage_budget_tests {
 
     const MB: usize = 1 << 20;
 
-    // Given a zoomed view showing a window, the app idling does not free the GPU copy of the
-    // original the next window is cut from; once the windows are gone the idle trim runs again
+    #[cfg(not(target_arch = "wasm32"))]
+    fn idle_test_texture(ctx: &egui::Context) -> Tex {
+        let tex = ctx.load_texture("photo", egui::ColorImage::filled([8, 8], egui::Color32::GRAY), Default::default());
+        Tex {
+            look: None,
+            key: 1,
+            photo: PhotoId(1),
+            tex,
+            native: None,
+            size: [8, 8],
+            histogram: None,
+            ms: 0.0,
+            quick: None,
+            full_res: false,
+            first_pixel: Some(egui::Color32::GRAY),
+            pixels: None,
+            slide_photo: None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn populated_stage_cache() -> Arc<StageCache> {
+        let cache = Arc::new(StageCache::default());
+        cache.keep_source(Some(Arc::new(lightcraft_raster::Rgb32f::new(8, 8))));
+        cache
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_zoomed_view_is_not_trimmed_while_idle() {
+    fn idle_trims_the_pool_then_the_stages_while_keeping_the_photo() {
         let ctx = egui::Context::default();
         let mut r = Renderer::default();
-        let tex = ctx.load_texture("window", egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK]), Default::default());
-        r.textures.insert(
-            Slot::Region,
-            Tex {
-                look: None,
-                key: 1,
-                photo: PhotoId(1),
-                tex,
-                native: None,
-                size: [1, 1],
-                histogram: None,
-                ms: 0.0,
-                quick: None,
-                full_res: false,
-                first_pixel: None,
-                pixels: None,
-                slide_photo: None,
-            },
-        );
-        let long_ago = std::time::Instant::now().checked_sub(IDLE_TRIM * 2).unwrap();
-        r.idle = Some((long_ago, false));
-        r.trim_when_idle(&ctx);
-        assert_eq!(r.idle, None, "a zoomed view is not idle");
-        r.release(Slot::Region);
-        r.idle = Some((long_ago, false));
-        r.trim_when_idle(&ctx);
-        assert_eq!(r.idle, Some((long_ago, true)), "trimmed once the window is gone");
+        let mut view = idle_test_texture(&ctx);
+        view.native = Some(egui::TextureId::User(7));
+        let (id, key) = (view.id(), view.key);
+        r.textures.insert(Slot::Main, view);
+        r.stages.insert(Slot::Main, populated_stage_cache());
+        r.stages.insert(Slot::Hover, populated_stage_cache());
+        r.stages.insert(Slot::Before, Arc::default());
+
+        let start = Instant::now();
+        assert_eq!(r.trim_when_idle(start), Some(IDLE_TRIM));
+        assert_eq!(r.trim_when_idle(start + IDLE_TRIM), Some(IDLE_STAGE_TRIM - IDLE_TRIM));
+        assert_eq!(r.stages_trimmed, 0, "the pool trim leaves the stages warm");
+        assert!(r.stages[&Slot::Main].bytes() > 0);
+
+        assert_eq!(r.trim_when_idle(start + IDLE_STAGE_TRIM), None, "the stage trim needs no further wake");
+        assert!(r.stages.values().all(|cache| cache.bytes() == 0));
+        assert_eq!(r.stages_trimmed, 2, "only populated caches were trimmed");
+        assert_eq!(r.textures[&Slot::Main].id(), id);
+        assert_eq!(r.wanted(Slot::Main), Some(key));
+        assert_eq!(r.trim_when_idle(start + IDLE_STAGE_TRIM + IDLE_TRIM), None);
+        assert_eq!(r.stages_trimmed, 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn work_finished_between_idle_checks_restarts_the_idle_period() {
+        use lightcraft_engine::slide_title::Title;
+
+        let ctx = egui::Context::default();
+        let mut session = Session::new();
+        let mut r = Renderer { pool: JobPool::new(0), ..Default::default() };
+        r.stages.insert(Slot::Main, populated_stage_cache());
+        let start = Instant::now();
+        let _ = r.trim_when_idle(start);
+        let _ = r.trim_when_idle(start + IDLE_TRIM);
+
+        r.request_title(Slot::SlidePreview, session.title_compose(Title::Intro, 8, 8), 1);
+        assert_eq!(r.pool.run_inline(1), 1);
+        assert!(r.collect(&ctx, &mut session, 0.0));
+        assert!(r.pending.is_empty());
+
+        let restart = start + IDLE_STAGE_TRIM;
+        assert_eq!(r.trim_when_idle(restart), Some(IDLE_TRIM));
+        assert!(r.stages[&Slot::Main].bytes() > 0);
+        assert_eq!(r.trim_when_idle(restart + IDLE_STAGE_TRIM), None);
+        assert_eq!(r.stages_trimmed, 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_work_and_zoom_windows_protect_stages() {
+        let ctx = egui::Context::default();
+        let mut r = Renderer::default();
+        r.stages.insert(Slot::Main, populated_stage_cache());
+        let mut now = Instant::now();
+
+        let _ = r.trim_when_idle(now);
+        r.pending.insert(Slot::Main, (1, 1));
+        now += IDLE_STAGE_TRIM;
+        assert_eq!(r.trim_when_idle(now), None);
+        assert!(r.stages[&Slot::Main].bytes() > 0);
+        r.pending.remove(&Slot::Main);
+
+        for slot in [Slot::Region, Slot::RegionBefore, Slot::CompareRegion(1)] {
+            assert_eq!(r.trim_when_idle(now), Some(IDLE_TRIM));
+            r.textures.insert(slot, idle_test_texture(&ctx));
+            now += IDLE_STAGE_TRIM;
+            assert_eq!(r.trim_when_idle(now), None, "{slot:?} protects the zoom source");
+            assert!(r.stages[&Slot::Main].bytes() > 0);
+            r.release(slot);
+        }
+        assert_eq!(r.trim_when_idle(now), Some(IDLE_TRIM));
+        assert_eq!(r.trim_when_idle(now + IDLE_STAGE_TRIM), None);
+        assert_eq!(r.stages_trimmed, 1);
     }
 
     // Given views drawn from GPU-resident frames, freeing those frames (the screen can't show one any more) drops
