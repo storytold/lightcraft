@@ -105,6 +105,29 @@ measurement border, and the black and white points and the balance come from all
 with no pixels to read (its crop is too small) is left as it was and listed. It does not switch conversions on or
 change their other settings.
 
+### Importing converted scans
+
+An import measures every scan whose settings come out of it with the conversion on and no measurement: an import
+preset, a default preset (Auto Import uses these), or an XMP sidecar can switch it on. The measurement is the one
+Convert Negative makes when it switches the conversion on: the preview-size scan, inside the photo's own crop and
+orientation, with its measurement border and balance choice. The import's worker reads the scans a few at a time and
+keeps only each measurement and the settings it was made with, so a long import holds no scans in memory and the
+interface thread reads none. The commit stores the measurement when the photo's final settings still have those
+inputs. Settings that state their own `measured` (a sidecar, or a preset with the Negative Measurement group) keep
+it. An Auto white balance in the same import is worked out afterwards, on the measured positive.
+
+A frame with no tonal range to measure, a scan that can't be read, and a photo whose settings changed while the
+import ran (a default preset was edited) import converted without a measurement, from the film preset's levels. The
+import result lists them as `notMeasured: [{id, reason}]`, and the app shows a toast: the reason for one photo, a
+count for several.
+
+A linear scan has to carry its encoding. A TIFF or PNG with an embedded matrix and curve ICC profile whose curve is a
+gamma of 1.0 reaches the conversion with its channels as scanned (16-bit values go through the profile's
+per-value table, which is the identity for gamma 1.0). An integer file with no encoding information at all (no ICC profile and, for a PNG, no
+gamma tag) is read as sRGB, so its values are linearized with the sRGB curve, which a scan that is already linear does not
+need and which darkens it. A PNG's gamma tag is honored: `gAMA` of 1.0 without a profile is read as linear. A
+profile the decoder can't use is read as sRGB as well. A floating-point file with no profile is read as linear.
+
 ### Sliders
 
 | Control | Range | Default | Panel |
@@ -140,7 +163,7 @@ converted.
 
 The measurement and the selectors read the preview-size copy of the scan. A selection is read and measured a few frames at a time, in parallel, on rayon's thread pool.
 
-In the app, the conversion of several photos and **Measure Selection as a Roll** run in the background: the window stays usable, the activity stack shows a row (**Converting negatives**, kind `convertNegatives`, or **Measuring the roll**, kind `measureRoll`) that counts the frames and stops with its ✕, and the result is written as one undo step when the last frame is done. Stopping writes nothing. If the library, the undo history or the settings of one of the frames changed while the frames were read (an edit, an undo, another library), nothing is written and a toast says the selection changed: run the command again. Only one of the two runs at a time. A call with `wait: true`, and the CLI, MCP and scripts, run the command in place and answer with its result; the app answers `{pending: true}` otherwise. The measurement uses the
+In the app, the conversion of several photos and **Measure Selection as a Roll** run in the background: the window stays usable, the activity stack shows a row (**Converting negatives**, kind `convertNegatives`, or **Measuring the roll**, kind `measureRoll`) that counts the frames and stops with its ✕, and the result is written as one undo step when the last frame is done. Stopping writes nothing. If the library, the undo history or the settings of one of the frames changed while the frames were read (an edit, an undo, another library), nothing is written and a toast says the selection changed: run the command again. Only one of the two runs at a time. A call with `wait: true`, and the CLI and scripts that run without a window, run the command in place and answer with its result; the app answers `{pending: true}` otherwise, also to an MCP call while a window is open (it goes to the window and adds no `wait`: pass `wait: true`, or watch `activity.list`). The measurement uses the
 crop as the render shows it: a straighten angle is applied, so the measured area is the turned crop.
 Lens and perspective corrections are not.
 

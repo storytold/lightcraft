@@ -59,6 +59,26 @@ impl PickRequest {
 
 /// What File ▸ Import Profiles & Presets… opens.
 pub const PRESET_EXTENSIONS: &[&str] = &["lcpreset", "xmp", "lrtemplate", "zip", "dng", "lmp", "mplumpack", "cube", "dcp", "lceffect"];
+/// What Import Profiles… opens: LUTs and camera profiles, alone or in a folder (a zip for its LUTs); no presets.
+pub const PROFILE_EXTENSIONS: &[&str] = &["cube", "dcp", "zip"];
+
+/// Does `path` name something Import Profiles… takes: a `.cube`, `.dcp` or `.zip` file, or a folder?
+pub fn is_profile_path(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    PROFILE_EXTENSIONS.iter().any(|e| l.ends_with(&format!(".{e}"))) || std::path::Path::new(path).is_dir()
+}
+
+/// Does `path` name a file Import Presets… takes (by its extension)?
+pub fn is_preset_path(path: &str) -> bool {
+    let l = path.to_ascii_lowercase();
+    PRESET_EXTENSIONS.iter().any(|e| l.ends_with(&format!(".{e}")))
+}
+
+/// Can this host ask for the files Import Profiles… takes? (The web build has no file dialog.)
+pub fn can_pick_profiles(app: &LightcraftApp) -> bool {
+    app.services.picker.is_some() || app.services.pick_preset_files.is_some()
+}
+
 /// What Import Point Curve Presets… opens.
 pub const CURVE_PRESET_EXTENSIONS: &[&str] = &["lccurve", "json"];
 
@@ -193,7 +213,7 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
 /// for itself). The same words whether the dialog answered at once or later.
 pub fn answered_message(command: &str, result: &Value) -> Option<String> {
     match command {
-        "folder.move" => Some(crate::i18n::tr_format!("Moved; {} photo(s) relinked", result["relinked"])),
+        "folder.move" => crate::panels::left::folder_moved_message(result),
         "photo.moveToFolder" => {
             Some(crate::panels::left::moved_text(result["moved"].as_u64().unwrap_or(0), &folder_name(result["folder"].as_str().unwrap_or_default())))
         }

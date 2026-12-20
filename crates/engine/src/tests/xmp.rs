@@ -1932,7 +1932,7 @@ fn all_metadata_lists_exif_and_xmp() {
 fn convert_raw_to_dng() {
     let corpus = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/nef-nikon-d5100-uncompressed.nef");
     let mut s = Session::new().with_fs();
     // a non-raw is skipped
@@ -2835,7 +2835,7 @@ fn foreign_sidecar_gps_stays_for_photos_never_geotagged_here() {
 fn dng_export_compression_choices() {
     let corpus = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/nef-nikon-d5100-uncompressed.nef");
     if !corpus.exists() {
         lightcraft_testkit::skip!(Corpus, "{} absent", corpus.display());

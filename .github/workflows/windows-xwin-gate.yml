@@ -280,7 +280,8 @@ jobs:
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/wintests"
-          export CARGO_MANIFEST_DIR="$(cygpath -w "$PWD/xtask")"
+          CARGO_MANIFEST_DIR="$(cygpath -w "$PWD/xtask")"
+          export CARGO_MANIFEST_DIR
           # Tests find their files through the CARGO_MANIFEST_DIR xtask sets when it runs them
           # (lightcraft_testkit::manifest_dir), not the Linux build path baked in by `env!`.
           pkgs=()

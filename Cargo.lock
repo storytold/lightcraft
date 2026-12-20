@@ -6111,10 +6111,12 @@ dependencies = [
  "lightcraft-raster",
  "lightcraft-raw",
  "lightcraft-scenes",
+ "miniz_oxide 0.9.1",
  "proptest",
  "rayon",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]

@@ -13,7 +13,7 @@
 //!
 //! lean: copied in texturecraft's xtask; move both to craft-libs if a third app shards its gate.
 
-use super::test::{self, Binary, Caps};
+use super::test::{self, Binary};
 use super::{Command, Path, root, run};
 use std::collections::BTreeMap;
 
@@ -103,7 +103,7 @@ impl Selection {
 
     /// Whether libtest runs `test` under these arguments: a filter (if any) is a substring of its
     /// name and no skip is.
-    fn selects(&self, test: &str) -> bool {
+    pub(crate) fn selects(&self, test: &str) -> bool {
         (self.filters.is_empty() || self.filters.iter().any(|f| test.contains(f.as_str()))) && !self.skips.iter().any(|s| test.contains(s.as_str()))
     }
 }
@@ -123,19 +123,18 @@ pub(crate) fn select(modules: Option<&BTreeMap<String, usize>>, shard: Shard) ->
     (!filters.is_empty()).then_some(Selection { filters, skips: Vec::new() })
 }
 
-/// Build every workspace test target as `ci` does (`--workspace --lib --bins --tests`, so the
-/// artifacts are the full run's) and list the test binaries ([`test::build`]) of `packages` (every
-/// package when empty; callers never pass an empty selection that means "none"); with `only`
-/// (`ci --shard -p`), build just those ([`test::build_only`]).
-fn test_binaries(packages: &std::collections::BTreeSet<String>, only: bool) -> Result<Vec<Binary>, String> {
+/// Build the full workspace or the original `-p` list together. Filtering before the build
+/// could drop features enabled by another package in the same shard.
+fn test_binaries(packages: &std::collections::BTreeSet<String>) -> Result<Vec<Binary>, String> {
     let selected = test::packages(&super::metadata()?, packages)?;
-    if only { test::build_only(&selected, &[]) } else { test::build(&selected, None) }
+    if packages.is_empty() { test::build(&selected, None) } else { test::build_only(&selected) }
 }
 
 /// The command that runs a test binary as `cargo test` would ([`test::binary_command`]): from its
-/// package directory, with the package variables the tests read, and the skip log.
+/// package directory, with the package variables the tests read, and the skip log; under `ci
+/// --shard`, with the caps `ci`'s own cargo runs get (`shard-map` takes none).
 fn test_command(root: &Path, binary: &Binary, skip_log: &Path) -> Command {
-    test::binary_command(root, binary, Some(skip_log), Caps::QuickCi)
+    test::binary_command(root, binary, Some(skip_log))
 }
 
 /// The tests (not benchmarks) a test binary would run with `args`.
@@ -151,36 +150,29 @@ fn list(root: &Path, binary: &Binary, args: &[String], skip_log: &Path, env: &[(
 }
 
 /// Run shard `shard`'s tests, checking first that the map was made for this many shards. Prints how
-/// many tests it listed in each test binary (`#[ignore]` ones included), so the shards of one commit
-/// can be added up.
-///
-/// With `prebuilt` (`ci --shard --prebuilt DIR`) the binaries come from that directory
-/// ([`crate::ci_prebuilt`]) and nothing is built.
+/// many tests it listed in each test binary (`#[ignore]` ones included) and returns the total.
 pub(crate) fn run_shard(
     root: &Path,
     shard: Shard,
     packages: &std::collections::BTreeSet<String>,
-    only: bool,
+    affected: Option<&std::collections::BTreeSet<String>>,
     prebuilt: Option<&Path>,
     skip_log: &Path,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let map = load_map(root)?;
     if map.shards != shard.n {
         return Err(format!("{MAP_FILE} is for {} shards, not {}: run `cargo xtask shard-map --shards {}`", map.shards, shard.n, shard.n));
     }
-    // `NEXTEST_BIN_EXE_*` of a prebuilt run: where its tests find the packages' own binaries
-    let mut bin_env = Vec::new();
-    let binaries = match prebuilt {
-        Some(dir) => {
-            let (binaries, env) = crate::ci_prebuilt::load(root, dir, packages)?;
-            bin_env = env;
-            binaries
-        }
+    let (mut binaries, bin_env) = match prebuilt {
+        Some(dir) => crate::ci_prebuilt::load(root, dir, packages)?,
         None => {
             test::record_xtask();
-            test_binaries(packages, only)?
+            (test_binaries(packages)?, Vec::new())
         }
     };
+    if let Some(affected) = affected {
+        binaries.retain(|binary| affected.contains(&binary.package));
+    }
     let mut counts = Vec::new();
     let mut failed = Vec::new();
     for binary in &binaries {
@@ -209,8 +201,9 @@ pub(crate) fn run_shard(
     for (key, count) in &counts {
         println!("  {count:>6}  {key}");
     }
-    println!("  {:>6}  total listed", counts.iter().map(|(_, c)| c).sum::<usize>());
-    if failed.is_empty() { Ok(()) } else { Err(format!("tests failed in {}", failed.join(", "))) }
+    let total = counts.iter().map(|(_, count)| count).sum::<usize>();
+    println!("  {total:>6}  total listed");
+    if failed.is_empty() { Ok(total) } else { Err(format!("tests failed in {}", failed.join(", "))) }
 }
 
 /// Whether `test` is in module path `path`.
@@ -311,7 +304,7 @@ pub(crate) fn cmd_shard_map(args: &[&str]) -> Result<(), String> {
 /// Time every module path on its own (`RUST_TEST_THREADS=2` unless set, as CI runs), split the
 /// ones too big for one shard, assign them, and write the map.
 fn write(root: &Path, shards: usize, fresh: bool, skip_log: &Path) -> Result<(), String> {
-    let binaries = test_binaries(&Default::default(), false)?;
+    let binaries = test_binaries(&Default::default())?;
     let cache_path = times_file(root);
     // Fingerprint each executable once, not once per filter. Keeping the samples under that
     // fingerprint also lets us discard the superseded binary's timings as a group.
@@ -419,7 +412,7 @@ pub(crate) fn assign<K: Clone + Ord>(units: &[(K, f64)], rest_seconds: f64, n: u
 /// otherwise), and which run in more than one or are listed but gone (notes).
 fn check(root: &Path, skip_log: &Path) -> Result<(), String> {
     let map = load_map(root)?;
-    let binaries = test_binaries(&Default::default(), false)?;
+    let binaries = test_binaries(&Default::default())?;
     let mut per_shard = vec![0usize; map.shards];
     let (mut uncovered, mut distinct, mut twice) = (Vec::new(), 0usize, 0usize);
     for binary in &binaries {

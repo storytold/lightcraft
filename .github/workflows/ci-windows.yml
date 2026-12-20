@@ -43,6 +43,7 @@ jobs:
       # manifests and the lockfile (a dependency bump can break only Windows).
       paths: |
         .github/workflows/ci-windows.yml
+        .github/workflows/windows-xwin-gate.yml
         apps/lightcraft/*
         apps/lightcraft-cli/src/bench_cull.rs
         apps/lightcraft-cli/tests/it/cli.rs
@@ -76,7 +77,15 @@ jobs:
         crates/engine/Cargo.toml
         crates/ui-egui/Cargo.toml
         xtask/src/ci.rs
+        xtask/src/ci_affected.rs
+        xtask/src/ci_lock.rs
+        xtask/src/ci_prebuilt.rs
+        xtask/src/ci_quick.rs
         xtask/src/ci_report.rs
+        xtask/src/main.rs
+        xtask/src/shard.rs
+        xtask/src/test.rs
+        xtask/shard-map.json
         xtask/Cargo.toml
         Cargo.toml
         Cargo.lock
