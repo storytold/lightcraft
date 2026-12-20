@@ -139,8 +139,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     // the pixel under the pointer, while it is over the photo
     // (of a frame in the space being shown: a frame of another one is never put on this plot)
-    let hovered = super::hovered_color(app, ui.ctx(), id).filter(|(_, of)| *of == app.ui.scope_space);
-    if let (Some((rgb, _)), Some([fx, _])) = (hovered, super::hovered_point(app, ui.ctx())) {
+    if let Some((rgb, [fx, _])) = super::marker(app, ui.ctx(), id, &state) {
         paint_marker(&p, plot, fx, rgb, set.channels, &t, &space);
     }
     if let Some(g) = note_galley {

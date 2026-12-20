@@ -229,7 +229,8 @@ pub fn source_info(p: &Photo) -> SourceInfo {
     }
     // the thumbnail and preview levels are smaller copies: noise reduction works in the original's pixels (#960)
     let native_long = Some(p.width.max(p.height) as usize).filter(|&n| n > 0);
-    SourceInfo { native_long, ..header_info(p) }
+    let native_size = (p.width > 0 && p.height > 0).then_some((p.width as usize, p.height as usize));
+    SourceInfo { native_long, native_size, ..header_info(p) }
 }
 
 fn header_info(p: &Photo) -> SourceInfo {
