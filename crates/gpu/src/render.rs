@@ -9,6 +9,7 @@ use lightcraft_geom::Orientation;
 use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
 use lightcraft_pipeline::local::plane_at;
+use lightcraft_pipeline::masks::BrushDabs;
 use lightcraft_pipeline::nrc_joint::JointNoise;
 use lightcraft_pipeline::{Plan, RenderRequest, Rendered, SourceInfo, local};
 use lightcraft_raster::resample::Filter;
@@ -1704,16 +1705,16 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
 /// Most brush dabs the mask kernel evaluates per pixel (more: the CPU rasterizes the brush).
 const MAX_DABS: usize = 4096;
 
-/// The `shape` kernel's brush data: 13-word stroke headers followed by dab records. Each dab
-/// stores x, y and flow, followed by radius and hard core when pressure varies.
-fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Vec<f32> {
-    const STROKE_WORDS: usize = 13;
+/// The brush kernel and its data: 12-word stroke headers followed by dab records. Each dab
+/// stores x, y and flow, followed by radius and hard core if any stroke has varying pressure.
+fn brush_aux(dabs: &[BrushDabs], erase: bool) -> (&'static str, Vec<f32>) {
+    const STROKE_WORDS: usize = 12;
+    let varying = dabs.iter().any(|d| d.pressure.windows(2).any(|p| p[0] != p[1]));
+    let (kernel, stride) = if varying { ("shape_pressure", 5) } else { ("shape", 3) };
     let mut aux = vec![0.0; STROKE_WORDS * dabs.len()];
     for (k, d) in dabs.iter().enumerate() {
         let off = aux.len();
-        let varying = d.pressure.windows(2).any(|p| p[0] != p[1]);
         let (radius, core, _) = d.dab(0);
-        let stride = if varying { 5 } else { 3 };
         aux.reserve(stride * d.dabs.len());
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
         for (i, q) in d.dabs.iter().enumerate() {
@@ -1731,7 +1732,6 @@ fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Ve
             d.dabs.len() as f32,
             radius as f32,
             core as f32,
-            stride as f32,
             d.density,
             (erase && d.erase) as u8 as f32,
             x0 as f32,
@@ -1742,7 +1742,7 @@ fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Ve
             d.feather_by_stroke as u8 as f32,
         ]);
     }
-    aux
+    (kernel, aux)
 }
 
 /// How [`guided_cross`] combines the filtered plane with its input.
@@ -1816,6 +1816,7 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
             p.extend_from_slice(&aff);
             let f32s = |v: &[f64]| v.iter().map(|x| (*x as f32).to_bits()).collect::<Vec<u32>>();
             let mut aux: Vec<f32> = Vec::new();
+            let mut shape_kernel = "shape";
             let mut own: Option<Buf> = None;
             let kind = match &comp.shape {
                 MaskShape::Linear { .. } | MaskShape::Radial { .. } if warped => None,
@@ -1870,8 +1871,9 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                             q[2] = 4;
                             q[3] = 0;
                             q.push(1);
-                            let aux = cx.gpu.upload(&brush_aux(&[d], false));
-                            cx.run("shape", &q, &[Some(lin), Some(&prep.log_l), Some(&aux), Some(&stroke), Some(&brush)], groups2(w, h, [16, 16]));
+                            let (kernel, aux) = brush_aux(std::slice::from_ref(d), false);
+                            let aux = cx.gpu.upload(&aux);
+                            cx.run(kernel, &q, &[Some(lin), Some(&prep.log_l), Some(&aux), Some(&stroke), Some(&brush)], groups2(w, h, [16, 16]));
                             let refined = d.auto.then(|| {
                                 let (sigma, eps) = lightcraft_pipeline::masks::auto_refine(d.r);
                                 guided_cross(cx, &prep.log_l, &stroke, w, h, sigma, eps, Combine::Max)
@@ -1891,7 +1893,7 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                         None
                     } else {
                         p.push(dabs.len() as u32);
-                        aux = brush_aux(&dabs.iter().collect::<Vec<_>>(), true);
+                        (shape_kernel, aux) = brush_aux(&dabs, true);
                         Some(4)
                     }
                 }
@@ -1902,7 +1904,7 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                 Some(k) => {
                     p[2] = k;
                     let aux = (!aux.is_empty()).then(|| cx.gpu.upload(&aux));
-                    cx.run("shape", &p, &[Some(lin), Some(&prep.log_l), aux.as_ref(), Some(&comp_plane), Some(&alpha)], groups2(w, h, [16, 16]));
+                    cx.run(shape_kernel, &p, &[Some(lin), Some(&prep.log_l), aux.as_ref(), Some(&comp_plane), Some(&alpha)], groups2(w, h, [16, 16]));
                     None
                 }
                 None => {

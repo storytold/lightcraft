@@ -28,6 +28,16 @@ fn auto_similarity(l: f32, ch: vec3<f32>, rl: f32, rch: vec3<f32>) -> f32 {
 
 @compute @workgroup_size(16, 16)
 fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
+    shape_impl(g, false);
+}
+
+// Separate entry points keep the dab stride constant in the inner loop.
+@compute @workgroup_size(16, 16)
+fn shape_pressure(@builtin(global_invocation_id) g: vec3<u32>) {
+    shape_impl(g, true);
+}
+
+fn shape_impl(g: vec3<u32>, varying_pressure: bool) {
     let w = pu(0u);
     let h = pu(1u);
     if (g.x >= w || g.y >= h) {
@@ -77,28 +87,29 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
         }
         v = 1.0 - sstep(tol * 0.5, tol, best);
     } else if (kind == 4u) {
-        // stroke record: dab offset, dab count, r, hard, dab stride, density, erase, bbox x0 y0 x1 y1, auto,
+        // stroke record: dab offset, dab count, r, hard, density, erase, bbox x0 y0 x1 y1, auto,
         // the edge feathered by stroke (process V16: build-up times the highest dab falloff)
         let px = f32(g.x) + 0.5;
         let py = f32(g.y) + 0.5;
         let lp = log_l[i];
         let chp = chroma_at(i);
+        let stride = select(3u, 5u, varying_pressure);
         for (var k = 0u; k < pu(10u); k++) {
-            let o = 13u * k;
-            let auto_mask = aux[o + 11u] != 0.0;
-            let by_stroke = aux[o + 12u] != 0.0;
-            if (px < aux[o + 7u] || py < aux[o + 8u] || px > aux[o + 9u] || py > aux[o + 10u]) {
+            let o = 12u * k;
+            let auto_mask = aux[o + 10u] != 0.0;
+            let by_stroke = aux[o + 11u] != 0.0;
+            if (px < aux[o + 6u] || py < aux[o + 7u] || px > aux[o + 8u] || py > aux[o + 9u]) {
                 continue;
             }
             let off = u32(aux[o]);
-            let stride = u32(aux[o + 4u]);
-            let end = off + u32(aux[o + 1u]) * stride;
+            let cnt = u32(aux[o + 1u]);
             let stroke_r = aux[o + 2u];
             let stroke_hard = aux[o + 3u];
             var keep = 1.0;
             var edge = 0.0;
-            for (var j = off; j < end; j += stride) {
+            for (var dab = 0u; dab < cnt; dab++) {
                 // dab record: centre x, y, flow, and (with varying pressure) radius and hard core
+                let j = off + stride * dab;
                 let x = aux[j];
                 let y = aux[j + 1u];
                 let dx = px - x;
@@ -106,7 +117,7 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
                 let flow = aux[j + 2u];
                 var r = stroke_r;
                 var hard = stroke_hard;
-                if (stride == 5u) {
+                if (varying_pressure) {
                     r = aux[j + 3u];
                     hard = aux[j + 4u];
                 }
@@ -136,12 +147,12 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
                     keep *= 1.0 - a * sim * flow;
                 }
             }
-            var sa = min(1.0 - keep, aux[o + 5u]);
+            var sa = min(1.0 - keep, aux[o + 4u]);
             if (by_stroke) {
                 // masks::stroke_coverage
-                sa = min((1.0 - keep) * edge, aux[o + 5u]);
+                sa = min((1.0 - keep) * edge, aux[o + 4u]);
             }
-            if (aux[o + 6u] != 0.0) {
+            if (aux[o + 5u] != 0.0) {
                 v = v * (1.0 - sa);
             } else {
                 v = max(v, sa);
