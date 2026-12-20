@@ -54,27 +54,32 @@ impl Session {
         if copied_ai > 0 {
             self.check_paste_queue(ids, copied_ai)?;
         }
-        let (targets, failed) = crate::cmd::paste_items(self, ids, source, &partial);
+        let paste = crate::cmd::paste_items(self, ids, source, &partial);
         let keep = crate::LensBlurKeep::of_partial(&partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
-        if copied_ai == 0 || targets.is_empty() {
+        if copied_ai == 0 || paste.settings.is_empty() {
             // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
-            let ops: Vec<_> = targets.into_iter().filter_map(|(id, d)| self.develop_op_carried(id, d, label, keep)).collect();
+            let ops: Vec<_> = paste
+                .settings
+                .into_iter()
+                .filter_map(|(id, d)| self.develop_op_carried(id, d, label, keep, paste.kept_profiles.contains(&id)))
+                .collect();
             let changed = ops.len();
             // nothing to change: no empty undo step, which would clear the redo history
             if changed > 0 {
                 self.commit(label, Op::Batch { ops })?;
             }
-            failed.remember(self);
-            return Ok(crate::cmd::pasted(changed, &failed.listed));
+            paste.failed.remember(self);
+            return Ok(crate::cmd::pasted(changed, &paste.failed.listed));
         }
         self.segmenter.require_model()?;
         #[cfg(feature = "sam")]
         {
-            let listed = failed.listed.clone();
-            let mut pending = Pending::new(self, targets, label).map_err(crate::EngineError::Other)?;
+            let listed = paste.failed.listed.clone();
+            let mut pending = Pending::new(self, paste.settings, label).map_err(crate::EngineError::Other)?;
             pending.keep = keep;
-            pending.failed = failed;
+            pending.kept_profiles = paste.kept_profiles;
+            pending.failed = paste.failed;
             let targets = pending.targets.len();
             if self.segmenter.background {
                 let task = pending.task.id();
@@ -138,7 +143,12 @@ impl Session {
 use {
     super::{Polled, RunOn, Tag, worker},
     crate::activity::{Cancel, TaskGuard},
-    std::{collections::VecDeque, sync::Arc, sync::mpsc, time::Instant},
+    std::{
+        collections::{HashSet, VecDeque},
+        sync::Arc,
+        sync::mpsc,
+        time::Instant,
+    },
 };
 
 #[cfg(feature = "sam")]
@@ -229,6 +239,8 @@ pub(super) struct Pending {
     validated_revision: Option<u64>,
     /// The Lens Blur fields the paste supplied ([`Session::develop_op_carried`]).
     keep: crate::LensBlurKeep,
+    /// Photos that kept their own profile when this paste was prepared.
+    kept_profiles: HashSet<PhotoId>,
     /// The photos a conversion could not be measured on, noted once the paste is committed.
     failed: crate::cmd::negative::NotMeasured,
     #[cfg(test)]
@@ -298,6 +310,7 @@ impl Pending {
             library: s.library_identity.clone(),
             validated_revision: None,
             keep: crate::LensBlurKeep::default(),
+            kept_profiles: HashSet::new(),
             failed: Default::default(),
             #[cfg(test)]
             targets_checked: std::cell::Cell::new(0),
@@ -414,7 +427,11 @@ impl Pending {
         }
         // Always revalidate the whole batch just before changing any settings.
         self.check_current(s, &self.targets)?;
-        let ops: Vec<_> = self.targets.into_iter().filter_map(|t| s.develop_op_carried(t.id, t.settings, &self.label, self.keep)).collect();
+        let ops: Vec<_> = self
+            .targets
+            .into_iter()
+            .filter_map(|t| s.develop_op_carried(t.id, t.settings, &self.label, self.keep, self.kept_profiles.contains(&t.id)))
+            .collect();
         let changed = ops.len();
         // nothing to change: no empty undo step, which would clear the redo history
         if changed > 0 {

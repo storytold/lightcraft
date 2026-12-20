@@ -337,6 +337,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The preset dialogs are titled after the menu item that opened them: a group's Export
+    /// Group… names the group, File ▸ Import Profiles & Presets… says profiles too, a panel's
+    /// Import Presets… doesn't.
+    #[test]
+    fn the_preset_dialogs_are_titled_after_their_menu_item() {
+        let (mut h, asked) = app_with_picker();
+        let mut title = |command: &str, p: Value| {
+            h.app.pending_picks.clear();
+            h.app.run(command, p).unwrap();
+            asked.lock().unwrap().last().and_then(|(r, _)| r.title.clone()).unwrap_or_default()
+        };
+        assert_eq!(title("file.exportPresets", json!({})), "Export Presets");
+        assert_eq!(title("file.exportPresets", json!({"group": "Portraits"})), "Export Group “Portraits”");
+        assert_eq!(title("file.importPresets", json!({})), "Import Profiles & Presets");
+        assert_eq!(title("file.importPresets", json!({"from": "panel"})), "Import Presets");
+    }
+
     /// Photo ids are numbered per library: a Move to Folder… whose dialog is answered after another library was
     /// opened would name other photos there. It moves nothing and says why.
     #[test]
