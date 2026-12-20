@@ -416,12 +416,11 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                 && photo.deleted
                 && !photo.local
                 && !c.local
-                && photo.format.eq_ignore_ascii_case("DNG")
                 && let Some(recorded) = crate::cmd::missing::stored_hash(photo)
             {
                 c.restore_refused = match probes.get(&f) {
                     Some(Ok(info)) if info.content_hash.as_deref() == Some(recorded) => None,
-                    Some(Ok(info)) if info.format.eq_ignore_ascii_case("DNG") => {
+                    Some(Ok(info)) if photo.format.eq_ignore_ascii_case("DNG") && info.format.eq_ignore_ascii_case("DNG") => {
                         Some("this DNG could not be verified as the deleted photo's original".into())
                     }
                     Some(Err(e)) => Some(e.clone()),

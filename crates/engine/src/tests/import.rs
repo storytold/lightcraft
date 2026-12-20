@@ -3561,6 +3561,9 @@ fn import_restores_a_deleted_photo_duplicate_from_its_own_file() {
 fn restore_refuses_an_unrelated_file_at_the_deleted_path() {
     let (mut s, src, id) = trashed_photo("trash-different-pixels");
     write_png(&src.join("a.png"), 29);
+    let scanned = crate::import::scan(&mut s, &[src.join("a.png").to_string_lossy().to_string()]);
+    assert!(scanned[0].duplicate.is_none(), "not offered as a restore by path: {scanned:?}");
+    assert!(scanned[0].restore_refused.as_deref().is_some_and(|e| e.contains("deleted photo")), "the review says why it is refused: {scanned:?}");
     let r = s.execute("library.import", &json!({"paths": [src.join("a.png").to_string_lossy()]})).unwrap();
     assert_eq!((ids(&r, "restored"), ids(&r, "imported"), ids(&r, "failed")), (0, 0, 1), "{r}");
     assert!(s.catalog.photo(PhotoId(id)).unwrap().deleted);
