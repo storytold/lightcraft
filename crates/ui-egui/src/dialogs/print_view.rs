@@ -1397,6 +1397,7 @@ fn page_options(painter: &egui::Painter, st: &PrintSettings, sheet: &Sheet, phot
         return;
     }
     let area = sheet.rect(&area);
+    // an exact size, not a role: page text is scaled to its printed size, so it is not UI text
     let font = egui::FontId::proportional((compose::PAGE_TEXT_PT as f32 / 72.0 * sheet.scale).max(4.0));
     let y = (area.bottom() + sheet.page.bottom()) / 2.0;
     if p.page_numbers {

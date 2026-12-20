@@ -1,5 +1,6 @@
 use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button, text_button_quiet};
 use crate::widgets::text_button_named;
+use craft::theme::TypeRole;
 
 use crate::icons::Icon;
 use craft::ui::choice::Checkbox;
@@ -883,7 +884,7 @@ fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_dev
                     "{} of 4 guides — drag along lines that should be vertical or horizontal.",
                     d.geometry.guides.len()
                 ))
-                .size(11.0)
+                .font(Tokens::role(ui, TypeRole::Caption))
                 .color(Tokens::get(ui.ctx()).text_dim),
             );
         }

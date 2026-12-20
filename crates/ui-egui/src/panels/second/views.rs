@@ -5,6 +5,7 @@ use super::{LightcraftApp, PhotoId, Rect, SecondView, Slot, json, pos2, vec2};
 use crate::panels::{compare, detail, detail::host, grid as thumbnails};
 use crate::theme::Tokens;
 use crate::widgets::{announce_live, register_response};
+use craft::theme::TypeRole;
 
 /// Keep a focus stop one row beyond each edge for Tab and Shift+Tab.
 /// Only visible thumbnails need painting or a cache entry.
@@ -156,7 +157,7 @@ fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog
     let state = app.session.selection.state_of(id);
     let gap = compare::survey::GAP.min(cell.width().min(cell.height()) * 0.1);
     let mut image = cell.shrink(gap);
-    let caption = ui.painter().layout_no_wrap(photo.file_name.clone(), t.font(12.0), t.text);
+    let caption = ui.painter().layout_no_wrap(photo.file_name.clone(), Tokens::role(ui, TypeRole::Label), t.text);
     if image.height() > caption.size().y * 3.0 {
         let text = pos2(image.center().x - caption.size().x / 2.0, image.bottom() - caption.size().y);
         ui.painter().with_clip_rect(image).galley(text, caption, t.text);

@@ -10,6 +10,7 @@
 //! Widgets: `burst:{n}` (a burst's title, `n` its number), `burstPhoto:{id}`, `burstPick:{n}`,
 //! `burst:new`, `burst:none`.
 
+use craft::theme::TypeRole;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -107,7 +108,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         };
         egui::Frame::NONE.inner_margin(egui::Margin { left: INSET as i8, right: INSET as i8, top: 0, bottom: 10 }).show(ui, |ui| {
             ui.set_width(width - 2.0 * INSET);
-            ui.label(egui::RichText::new(crate::i18n::tr(explain)).color(t.text_dim).size(12.0));
+            ui.label(egui::RichText::new(crate::i18n::tr(explain)).color(t.text_dim).font(Tokens::role(ui, TypeRole::Label)));
         });
         for (k, (g, photos)) in shown.iter().enumerate() {
             burst_rows(app, ui, &t, (k, *g, photos), pointer, dragged.is_some(), &mut target);
@@ -193,9 +194,9 @@ fn burst_title(
     register(ui, format!("burst:{g}"), title);
     let p = ui.painter();
     let name = format!("{} {}", crate::i18n::tr("Burst"), k + 1);
-    p.text(pos2(title.left() + INSET, title.center().y), Align2::LEFT_CENTER, name, t.semibold(12.5), t.text);
+    p.text(pos2(title.left() + INSET, title.center().y), Align2::LEFT_CENTER, name, Tokens::role(ui, TypeRole::BodyStrong), t.text);
     let count = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
-    p.text(pos2(title.right() - INSET, title.center().y), Align2::RIGHT_CENTER, count, t.font(11.5), t.text_dim);
+    p.text(pos2(title.right() - INSET, title.center().y), Align2::RIGHT_CENTER, count, Tokens::role(ui, TypeRole::Caption), t.text_dim);
     if resp.hovered() && !dragging {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
@@ -220,7 +221,13 @@ fn drop_zones(ui: &mut egui::Ui, t: &Tokens, pointer: Option<egui::Pos2>, draggi
         let over = dragging && pointer.is_some_and(|p| zone.contains(p));
         let stroke = if over { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.divider) };
         ui.painter().rect_stroke(zone, 6.0, stroke, StrokeKind::Inside);
-        ui.painter().text(zone.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), t.font(12.0), if over { t.text } else { t.text_dim });
+        ui.painter().text(
+            zone.center(),
+            Align2::CENTER_CENTER,
+            crate::i18n::tr(label),
+            Tokens::role(ui, TypeRole::Label),
+            if over { t.text } else { t.text_dim },
+        );
         if over {
             *target = Some((tgt, None));
         }
@@ -263,7 +270,7 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
         p.rect_stroke(shown, 0.0, Stroke::new(2.0, Color32::from_gray(170)), StrokeKind::Outside);
     }
     let badge = pick.then(|| {
-        let g = p.layout_no_wrap(crate::i18n::tr("Pick").into(), t.semibold(9.5), Color32::WHITE);
+        let g = p.layout_no_wrap(crate::i18n::tr("Pick").into(), Tokens::role(ui, TypeRole::Caption), Color32::WHITE);
         let badge = Rect::from_min_size(r.min + vec2(3.0, 3.0), vec2(g.size().x + 10.0, 14.0));
         p.rect_filled(badge, 7.0, t.accent);
         p.galley(pos2(badge.left() + 5.0, badge.center().y - g.size().y / 2.0), g, Color32::WHITE);

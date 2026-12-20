@@ -152,6 +152,7 @@ fn filter_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, sr: Rec
     if live && active > 0 {
         let c = fr.right_top() + vec2(-3.0, 8.0);
         ui.painter().circle_filled(c, 7.0, t.accent);
+        // drawn inside a 14 pt badge: an exact size, not a type role
         ui.painter().text(c, Align2::CENTER_CENTER, active.to_string(), t.semibold(9.5), t.canvas);
     }
     if fresp.is_some_and(|r| craft::ui::contract::clicked(&r)) {
@@ -240,6 +241,7 @@ fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rec
         if live && warn {
             let c = r.right_top() + vec2(-5.0, 6.0);
             ui.painter().circle_filled(c, 6.0, t.reject);
+            // drawn inside a 12 pt badge: an exact size, not a type role
             ui.painter().text(c, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
             register(ui, "indicator:unsaved", r);
         }

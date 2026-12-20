@@ -24,6 +24,7 @@ pub(crate) use frame::FullscreenCursor;
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
+pub(crate) use shell::role_size;
 
 /// How long the Sky fallback notice stays up, in seconds.
 const LEGACY_SKY_NOTICE_SECONDS: f64 = 6.0;
