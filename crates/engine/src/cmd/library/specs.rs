@@ -1126,12 +1126,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 } else if let Some(ids) = crate::cmd::photo_ids(p, "album.create")? {
                     album_targets(s, ids)
                 } else if bool_or(p, "addSelected", false) {
-                    album_targets(s, s.selected_with_stacks())
+                    // in the order they are shown (a Custom Order or sort carries over), not selection order
+                    let (photos, skipped) = album_targets(s, s.selected_with_stacks());
+                    (s.in_shown_order(photos), skipped)
                 } else {
                     (vec![], 0)
                 };
-                // in the order they are shown (a Custom Order or sort carries over), not selection order
-                let photos = s.in_shown_order(photos);
                 let id = s.catalog.alloc_album_id();
                 let cover = photos.first().copied();
                 // a descending Custom Order is shown reversed: the new album keeps the shown order by saving it forward
