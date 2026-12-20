@@ -697,7 +697,7 @@ pub(crate) fn reload_ops(
 ) {
     let Some(ph) = cat.photo(id) else { return };
     let mut lookup_changed = false;
-    let mut stamped = Vec::new();
+    let mut clear_misses = Vec::new();
     // Only current same-file family members share a probe.
     for c in targets.into_iter().filter_map(|id| cat.photo(id)).filter(|c| shares_reload_source(c, ph)) {
         let metadata = if metadata_target(c.id) {
@@ -718,9 +718,7 @@ pub(crate) fn reload_ops(
         let wb = reload_wb_op(c, info, camera, true);
         let lens = lens_ops(c.id, c, info);
         lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_meta_changed(c, &metadata);
-        if has_lens_miss(c) {
-            stamped.push(c.id);
-        }
+        clear_misses.extend(clear_lens_miss(c));
         let before = ops.len();
         ops.extend(content_op(c.id, c, info).into_iter().chain(metadata).chain(lens).chain(wb));
         if ops.len() != before {
@@ -730,7 +728,7 @@ pub(crate) fn reload_ops(
     // A changed lookup input makes every remembered miss for this read's file stale.
     // Clearing the stamp alone does not count as reloading a photo.
     if lookup_changed {
-        ops.extend(stamped.into_iter().map(|id| Op::SetLensChecked { id, checked: String::new() }));
+        ops.extend(clear_misses);
     }
 }
 
@@ -772,15 +770,12 @@ pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::
 /// confirmed to have the same content. Each photo once; pending database replacements stay queued.
 pub(crate) fn clear_lens_stamps(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
     let mut seen = std::collections::HashSet::new();
-    ids.into_iter()
-        .flat_map(|id| file_family(cat, id))
-        .filter(|m| cat.photo(*m).is_some_and(|p| has_lens_miss(p)) && seen.insert(*m))
-        .map(|id| Op::SetLensChecked { id, checked: String::new() })
-        .collect()
+    ids.into_iter().flat_map(|id| file_family(cat, id)).filter(|m| seen.insert(*m)).filter_map(|id| clear_lens_miss(cat.photo(id)?)).collect()
 }
 
-fn has_lens_miss(p: &lightcraft_catalog::Photo) -> bool {
-    !p.lens_checked.is_empty() && super::lens_refresh::pending_replacement(&p.lens_checked).is_none()
+fn clear_lens_miss(p: &lightcraft_catalog::Photo) -> Option<Op> {
+    let checked = super::lens_refresh::without_lens_miss(&p.lens_checked)?;
+    Some(Op::SetLensChecked { id: p.id, checked })
 }
 
 /// Copies share probe results only while both the family and the actual file agree.

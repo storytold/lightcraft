@@ -38,6 +38,7 @@ database. If you stop the lookup after a database update or an original is offli
 existing correction. The desktop app retries unfinished replacements when you reopen the library with the
 same database contents and lookup rules, even after you relocate a folder or relink an original. This
 includes photos with a complete profile from the previous database and photos that named no lens.
+If enabling lens corrections finishes the lookup for a photo first, reopening skips that work.
 
 The startup preference controls the offer to download the database. Turning it off still lets LightCraft
 use an installed database.
