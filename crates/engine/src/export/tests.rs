@@ -1103,6 +1103,28 @@ fn enlarged_exports_must_fit_the_computers_memory() {
     assert_eq!(too_big_for_memory((27713, 18475), 24_000_000, 20 * gb, None), None, "unknown memory");
 }
 
+/// The hard RAM check counts the CPU path; a conservative GPU allowance that would push an
+/// enlarged export over RAM must not refuse it, while the export gate still reserves it.
+#[test]
+fn gpu_allowance_does_not_refuse_an_enlarged_cpu_export() {
+    use crate::media::SourceLevel;
+    let (native_px, long) = (3000 * 2000, 3000);
+    let out = (6000, 4000);
+    let out_px = out.0 * out.1;
+    let render_bytes = render_weight(native_px, long, SourceLevel::Full, out_px);
+    let gpu_allowance = gpu_weight(native_px, out_px);
+    let weights = rendered_export_weights(render_bytes, 0, 0, 0, gpu_allowance);
+    let (cpu_weight, reserved_weight) = (weights.cpu(), weights.reserved());
+    let ram = 1 << 30;
+    assert_eq!(cpu_weight, render_bytes, "the CPU weight excludes the GPU allowance");
+    assert_eq!(reserved_weight, cpu_weight.saturating_add(gpu_allowance), "the gate reserves the GPU allowance on top");
+    assert!(cpu_weight < ram && reserved_weight > ram, "test needs the GPU allowance to cross the RAM limit");
+    assert_eq!(too_big_for_memory(out, native_px, cpu_weight, Some(ram)), None, "the CPU path fits");
+    assert!(too_big_for_memory(out, native_px, reserved_weight, Some(ram)).is_some(), "including the GPU allowance would refuse");
+    let without_gpu = rendered_export_weights(render_bytes, 0, 0, 0, 0);
+    assert_eq!(without_gpu.reserved(), without_gpu.cpu(), "a CPU-only export reserves its CPU weight");
+}
+
 #[test]
 fn resize_size_survives_the_render() {
     // the render fits the photo into the size `apply` gives; that must not cost a pixel (#1312)

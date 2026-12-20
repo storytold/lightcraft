@@ -144,6 +144,8 @@ pub struct ImportDialog {
     pub scan_limited: bool,
     /// Folders the scan couldn't list ([`ScanOutput::unreadable`]).
     pub unreadable: usize,
+    /// Links whose targets the scan could not inspect.
+    pub inaccessible: usize,
     /// Files in the scanned folders that are not a supported photo type, XMP sidecars not counted
     /// ([`ScanOutput::unsupported`]).
     pub unsupported: usize,

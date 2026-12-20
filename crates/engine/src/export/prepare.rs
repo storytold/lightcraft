@@ -299,11 +299,13 @@ fn prepare_guarded(
         let out_px = w.saturating_mul(h);
         let src_px = source_px(full_px, long, job.level);
         let defringe_bytes = defringe_weight(full_px, src_px, defringe_work(job.ai_defringe.as_ref()));
-        let weight = render_weight(full_px, long, job.level, out_px)
-            .saturating_add(spot_copies)
-            .saturating_add(export_weight_extras(src_px, out_px, gain_map, o.effective_depth(), denoise_images, gpu_policy))
-            .saturating_add(defringe_bytes);
-        if let Some(why) = too_big_for_memory((w, h), native_px, weight, crate::memory::total_ram()) {
+        let extras = export_weight_extras(src_px, out_px, gain_map, o.effective_depth(), denoise_images, false);
+        let gpu_allowance = if gpu_policy { gpu_weight(src_px, out_px) } else { 0 };
+        // The hard RAM check counts the CPU path only: GPU buffers are best-effort and fall back
+        // to the CPU on failure, while the export gate reserves the GPU allowance separately.
+        let weights = rendered_export_weights(render_weight(full_px, long, job.level, out_px), spot_copies, extras, defringe_bytes, gpu_allowance);
+        let weight = weights.reserved();
+        if let Some(why) = too_big_for_memory((w, h), native_px, weights.cpu(), crate::memory::total_ram()) {
             return Err(format!("{label}: {why}"));
         }
         let hdr_job = if gain_map {
@@ -358,10 +360,12 @@ fn original_folder(source: &lightcraft_catalog::Source) -> Option<String> {
 }
 
 /// Why an export of `out` pixels (`w`, `h`), from a photo of `native_px` pixels at its own size,
-/// can't be made on a computer with `ram` bytes, given its working memory `weight`: an export
-/// enlarged past the photo's size that needs more memory than the computer has would fail to
-/// allocate, which ends the process rather than the export. Full-size and smaller exports, and
-/// computers whose memory isn't known, are never refused.
+/// can't be made on a computer with `ram` bytes, given its CPU-path working memory `weight`: an
+/// export enlarged past the photo's size that needs more memory than the computer has would fail
+/// to allocate, which ends the process rather than the export. Full-size and smaller exports, and
+/// computers whose memory isn't known, are never refused. The provisional GPU allowance is not
+/// part of this check: the hard refusal covers the CPU path, while GPU buffers are best-effort
+/// and fall back to the CPU on failure.
 pub(super) fn too_big_for_memory(out: (usize, usize), native_px: usize, weight: usize, ram: Option<usize>) -> Option<String> {
     let ram = ram?;
     if out.0.saturating_mul(out.1) <= native_px || weight <= ram {
@@ -472,6 +476,47 @@ pub(super) fn charge_gpu_upload(depth: lightcraft_pipeline::OutputDepth, spots: 
         && !spots.iter().any(|sp| sp.mode == lightcraft_develop::SpotMode::Fill)
 }
 
+/// Working memory a GPU render adds: the source is uploaded as RGB f32 (12 B/px) beside the CPU
+/// buffers, plus about 12 B per output pixel for the retained spatial planes and combined
+/// texture/sharpen copy.
+pub(super) fn gpu_weight(src_px: usize, out_px: usize) -> usize {
+    src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(12))
+}
+
+/// Working-memory figures of a rendered export: the CPU path checked against RAM during
+/// preparation, and the full reservation (CPU plus GPU allowance) held from the export gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ExportWeights {
+    cpu: usize,
+    reserved: usize,
+}
+
+impl ExportWeights {
+    /// Working memory the CPU path allocates, for the hard RAM refusal.
+    pub(super) fn cpu(&self) -> usize {
+        self.cpu
+    }
+
+    /// Working memory held from the export gate, including the GPU allowance when active.
+    pub(super) fn reserved(&self) -> usize {
+        self.reserved
+    }
+}
+
+/// Combine a rendered export's CPU terms with the GPU allowance (0 when the GPU policy is off):
+/// the CPU path is checked against RAM and the full reservation is held from the export gate.
+pub(super) fn rendered_export_weights(
+    render_bytes: usize,
+    spot_copies: usize,
+    extras_without_gpu: usize,
+    defringe_bytes: usize,
+    gpu_allowance: usize,
+) -> ExportWeights {
+    let cpu = render_bytes.saturating_add(spot_copies).saturating_add(extras_without_gpu).saturating_add(defringe_bytes);
+    let reserved = cpu.saturating_add(gpu_allowance);
+    ExportWeights { cpu, reserved }
+}
+
 /// Working memory [`render_weight`] does not count for this export: a gain-map JPEG runs a
 /// second full HDR render while holding the SDR image, a high-bit-depth file keeps float/16-bit
 /// samples beside the 8-bit image, AI Denoise holds the denoised picture and, at a partial amount, its mix with the
@@ -503,9 +548,7 @@ pub(super) fn export_weight_extras(
         extra = extra.saturating_add(src_px.saturating_mul(12).saturating_mul(denoise_images));
     }
     if gpu {
-        // the source is uploaded as RGB f32 (12 B/px) beside the CPU buffers, plus about 12 B per
-        // output pixel for the retained spatial planes and combined texture/sharpen copy
-        extra = extra.saturating_add(src_px.saturating_mul(12)).saturating_add(out_px.saturating_mul(12));
+        extra = extra.saturating_add(gpu_weight(src_px, out_px));
     }
     extra
 }

@@ -1,4 +1,6 @@
-use super::files::{BrowsedFile, Seen, browsed_files_changed, expand, expand_report_knowing, is_supported, probe_all, reusable_probes};
+use super::files::{
+    BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, probe_all, reusable_probes,
+};
 use super::types::ImportCandidate;
 use super::{HashMap, ListedFolders, Path, PathBuf, PhotoId, ProbeInfo, Session, Source};
 
@@ -87,6 +89,8 @@ pub struct ScanOutput {
     pub truncated: bool,
     /// Folders whose contents couldn't be listed.
     pub unreadable: usize,
+    /// Links whose target metadata could not be read (an error other than `NotFound`).
+    pub inaccessible: usize,
     /// Files inside the folders that are not a supported photo type (XMP sidecars not counted).
     pub unsupported: usize,
     /// The folders the scan listed (kept with the probes, for the import that follows).
@@ -148,15 +152,16 @@ pub fn browse_queue_until(
     browse_order_until(&mut files, sort, cancel).then_some(files)
 }
 
-/// The files browsing `root` (Local) lists: the supported, non-hidden files in it, or below it
-/// with `subfolders`, never in the library's own data folders (as [`scan_with`] skips them; see
-/// [`crate::walk::keeps_out`]). Photo folders inside the library's folder are listed like any other.
-///
-/// A folder that can't be listed whole (gone, no access, a network share dropping out) is an
-/// error, not an empty or partial listing: the browse bookkeeping would take the files missing
-/// from it for files gone. (With `subfolders` the walk skips the folders below it that it can't
-/// read, as the import's scan does.)
+/// The supported files that [`browse_report`] found, without the listing diagnostics.
 pub fn browse_files(input: &ScanInput, root: &str, subfolders: bool) -> std::io::Result<Vec<String>> {
+    browse_report(input, root, subfolders).map(|report| report.files)
+}
+
+/// List the supported, non-hidden files in `root` (Local), including descendants when `subfolders`
+/// is set. The library's managed data folders are excluded, as in [`scan_with`]. The report carries
+/// skipped links and recursive walk diagnostics. Shallow listings do not count unsupported files.
+/// Failure to open `root` is an error.
+pub fn browse_report(input: &ScanInput, root: &str, subfolders: bool) -> std::io::Result<Expansion> {
     // one spelling for the folder, and so for its files: `lib/../outside` lists `outside`'s files as
     // the catalog stores them, not as new photos under another name
     let root_path = browse_path(Path::new(root))?;
@@ -165,14 +170,19 @@ pub fn browse_files(input: &ScanInput, root: &str, subfolders: bool) -> std::io:
     // (the library compared in the root's spelling; a folder that is not there is an error)
     if input.skip.as_deref().is_some_and(|lib| crate::walk::keeps_out(&root_path, &browse_path(lib).unwrap_or_else(|_| lib.to_path_buf()))) {
         std::fs::metadata(&root_path)?;
-        return Ok(Vec::new());
+        return Ok(Expansion::default());
     }
     if subfolders {
         // (the root itself must be there to be walked)
         std::fs::read_dir(&root)?;
-        return Ok(expand(&[root], input.skip.as_deref()));
+        let report = expand_report(std::slice::from_ref(&root), input.skip.as_deref(), crate::walk::Limits::default());
+        // If the root vanished before expansion checked it, it was treated as an explicit file.
+        if report.files.first() == Some(&root) {
+            return Err(std::io::Error::other("folder could not be listed"));
+        }
+        return Ok(report);
     }
-    let mut v = Vec::new();
+    let mut report = Expansion::default();
     let library = input.skip.as_deref().map(crate::walk::LibraryFolder::new);
     for entry in std::fs::read_dir(&root)? {
         let entry = entry?;
@@ -180,15 +190,28 @@ pub fn browse_files(input: &ScanInput, root: &str, subfolders: bool) -> std::io:
             continue;
         }
         let f = entry.path();
-        if entry.file_type()?.is_symlink() && library.as_ref().is_some_and(|l| l.keeps_file_out(&f)) {
-            continue;
-        }
-        if f.is_file() && is_supported(&f) {
-            v.push(f.to_string_lossy().to_string());
+        let kind = entry.file_type()?;
+        let is_file = if kind.is_symlink() {
+            if library.as_ref().is_some_and(|l| l.keeps_file_out(&f)) {
+                continue;
+            }
+            match std::fs::metadata(&f) {
+                Ok(target) => target.is_file(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => {
+                    report.inaccessible = report.inaccessible.saturating_add(1);
+                    false
+                }
+            }
+        } else {
+            kind.is_file()
+        };
+        if is_file && is_supported(&f) {
+            report.files.push(f.to_string_lossy().to_string());
         }
     }
-    v.sort();
-    Ok(v)
+    report.files.sort();
+    Ok(report)
 }
 
 /// The folder `path` names, as one spelling for the view, its listing and the catalog's records:
@@ -330,11 +353,12 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
     let mut out = scan_files(input, expansion.files, progress);
     out.truncated = expansion.truncated;
     out.unreadable = expansion.unreadable;
+    out.inaccessible = expansion.inaccessible;
     out.unsupported = expansion.unsupported;
     out
 }
 
-/// [`scan_with`] for files that were found already (`paths` expanded, [`expand`]). The walks'
+/// [`scan_with`] for files that were found already (`paths` expanded, [`super::expand`]). The walks'
 /// diagnostics ([`ScanOutput::truncated`] and friends) are left empty: who expanded the paths has
 /// them ([`expand_report`](super::files::expand_report)).
 pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &ScanProgress) -> ScanOutput {
@@ -477,5 +501,5 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         out.push(c);
     }
     // (the walks' diagnostics are [`scan_with`]'s: these files were found already)
-    ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, unsupported: 0, listed: input.listed }
+    ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, inaccessible: 0, unsupported: 0, listed: input.listed }
 }

@@ -7,8 +7,8 @@
 //! not browsed for [`Session::forget_local_days`] are forgotten (when the library opens, or with
 //! `library.forgetLocal`); see [`lightcraft_catalog::local`] for what "untouched" means. Files
 //! and sidecars on disk are never touched, and browsing the folder again brings them back. A
-//! browse also forgets at once the untouched records of the folder's files that are gone from
-//! the disk (deleted or moved by another app), so the folder shows what is on disk.
+//! complete browse also forgets at once the untouched records of the folder's files that are gone
+//! from the disk (deleted or moved by another app), so the folder shows what is on disk.
 
 use std::path::{Path, PathBuf};
 
@@ -32,14 +32,15 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
     let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
     let subfolders = bool_or(p, "subfolders", s.browse.as_ref().is_some_and(|b| b.subfolders));
     let (mut input, _) = crate::import::ScanInput::new(s, &[]);
-    let files = crate::import::browse_files(&input, &dir.to_string_lossy(), subfolders);
+    let listing = crate::import::browse_report(&input, &dir.to_string_lossy(), subfolders);
     s.import_probes = input.take_probes();
-    let files = files.map_err(|e| bad(C, format!("{path}: {e}")))?;
+    let listing = listing.map_err(|e| bad(C, format!("{path}: {e}")))?;
     // looking at a folder never brings its deleted photos back (importing the files does)
     let opts = ImportOptions { mode: ImportMode::Add, local: true, on_deleted: crate::import::OnDeleted::Skip, ..Default::default() };
-    let report = import_with(s, &files, &opts)?;
-    let forgotten = forget_gone(s, &dir_s, subfolders, &files);
-    stamp_browsed(s, &dir_s, &files);
+    let report = import_with(s, &listing.files, &opts)?;
+    let forgotten =
+        if listing.truncated || listing.unreadable > 0 || listing.inaccessible > 0 { 0 } else { forget_gone(s, &dir_s, subfolders, &listing.files) };
+    stamp_browsed(s, &dir_s, &listing.files);
     s.browse = Some(Browse { path: dir_s.clone(), subfolders });
     s.source = LibrarySource::Folder;
     s.keep_active_in_view();
@@ -51,6 +52,8 @@ fn browse(s: &mut Session, p: &Value) -> Result<Value> {
         "new": report.imported.len(),
         "failed": report.failed.len(),
         "forgotten": forgotten,
+        "scanLimited": listing.truncated,
+        "skipped": {"unreadable": listing.unreadable, "inaccessible": listing.inaccessible},
     }))
 }
 
@@ -80,9 +83,10 @@ fn forget_gone(s: &mut Session, dir: &str, subfolders: bool, files: &[String]) -
         // a smart preview may be all that is left of the picture
         .filter(|p| !smart.as_ref().is_some_and(|d| crate::smart::file_path(d, p).exists()))
         .filter(|p| match &p.source {
-            // a file left out of the listing is checked on disk: another spelling of its path, or
-            // a listing that missed it, keeps it
-            Source::File { path } => in_folder(path, dir, subfolders) && !listed.contains(path.as_str()) && !Path::new(path).exists(),
+            // Remove a record only when the file is confirmed missing on disk.
+            Source::File { path } => {
+                in_folder(path, dir, subfolders) && !listed.contains(path.as_str()) && matches!(Path::new(path).try_exists(), Ok(false))
+            }
             Source::Demo { .. } => false,
         })
         .map(|p| p.id)
@@ -305,7 +309,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Browse Folder",
             [],
             None,
-            "{path, subfolders?: bool} — show a folder's photos without adding them to the library (they're read in place; edits go to XMP sidecars) → {path, photos, new}",
+            "{path, subfolders?: bool} — show a folder's photos without adding them to the library (they're read in place; edits go to XMP sidecars). Incomplete listings keep existing Local records → {path, subfolders, photos, new, failed, forgotten, scanLimited, skipped: {unreadable (folders), inaccessible (links whose targets could not be read, excluding missing targets)}}",
             always,
             browse
         ),

@@ -354,7 +354,7 @@ pub fn set_release_hook(f: fn()) {
 }
 
 /// Return freed memory to the system now (after large temporaries were dropped: a decode, an
-/// import). No-op without a hook.
+/// import, an exported photo). No-op without a hook.
 pub fn release() {
     if let Some(f) = RELEASE.get() {
         f();
