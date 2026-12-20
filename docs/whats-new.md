@@ -2,10 +2,10 @@
 
 ## Unreleased
 
-### Blacks moves raw shadows in even steps (process 25)
+### Blacks moves raw shadows in even steps (process 27)
 - Global Blacks darkens or lifts the shadows of a raw photo in more even steps, with or without a camera look or an
   imported camera profile, and the black point moves from the first small step (#1371). ProRAW photos keep their own
-  tone controls. This is rendering process 25: photos you already edited keep their look until you choose Photo ▸
+  tone controls. This is rendering process 27: photos you already edited keep their look until you choose Photo ▸
   Update to Current Process.
 
 ### Naming faces no longer makes the window wait

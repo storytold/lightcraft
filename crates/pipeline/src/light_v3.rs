@@ -1,5 +1,5 @@
 //! Process V4's Contrast and Blacks on the camera-look path, backed by `craft_develop::light_v3`, and from process
-//! V25 the even global Blacks on every raw outside the ProRAW chain ([`even_blacks`], issue #1371).
+//! V27 the even global Blacks on every raw outside the ProRAW chain ([`even_blacks`], issue #1371).
 
 use std::ops::Deref;
 
@@ -22,18 +22,18 @@ impl Deref for LightOps {
     }
 }
 
-/// Whether `s` renders `info` with the V4 operators or V25's even Blacks (except ProRAW from process V17,
+/// Whether `s` renders `info` with the V4 operators or V27's even Blacks (except ProRAW from process V17,
 /// whose Contrast and Blacks run inside [`crate::proraw`]). [`LightOps::new`] builds operators exactly then.
 pub fn applies(s: &DevelopSettings, info: &SourceInfo) -> bool {
     crate::proraw::active(s, info).is_none()
         && (even_blacks(s, info) || craft_develop::light_v3::applies(&crate::bridge::to_craft_settings(s), info.raw, camera_curve(s, info)))
 }
 
-/// Whether global Blacks on `info` is V25's even operator ([`linear_blacks`]): a raw from process V25 with Blacks
+/// Whether global Blacks on `info` is V27's even operator ([`linear_blacks`]): a raw from process V27 with Blacks
 /// set, on its own camera curve, on the fitted default curve ([`crate::default_tone`]) or on the generic curve,
 /// whose tone map then leaves Blacks out ([`crate::finish::base_tone`]). Never on the ProRAW chain.
 pub(crate) fn even_blacks(s: &DevelopSettings, info: &SourceInfo) -> bool {
-    info.raw && s.process.process() >= Process::V25 && s.light.blacks.is_finite() && s.light.blacks != 0.0 && crate::proraw::active(s, info).is_none()
+    info.raw && s.process.process() >= Process::V27 && s.light.blacks.is_finite() && s.light.blacks != 0.0 && crate::proraw::active(s, info).is_none()
 }
 
 /// Whether `info` renders on a camera curve: its own tone, or (process V18) the fitted default curve, even when no
@@ -63,7 +63,7 @@ impl LightOps {
     }
 }
 
-/// Process V25's global raw Blacks (issue #1371): V4's fitted Blacks displacements, scaled in proportion to the
+/// Process V27's global raw Blacks (issue #1371): V4's fitted Blacks displacements, scaled in proportion to the
 /// slider directly in sRGB-encoded ProPhoto instead of through the fitted amount law, so each quarter of travel
 /// moves the shadows by about the same step. The negative knots are capped at 0.16 (about 40 8-bit codes at full
 /// travel) before scaling, and the first knot takes the second's drop, so the black point advances by about ten
@@ -110,7 +110,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v25_blacks_clipping_advances_evenly_from_zero() {
+    fn v27_blacks_clipping_advances_evenly_from_zero() {
         // Count clipped inputs in the encoded table, including small moves near neutral.
         let clipped = [-5., -10., -15., -20.].map(|a| linear_blacks(a).unwrap().lut.partition_point(|&y| y == 0.0));
         let [a, b, c, d] = clipped;
@@ -120,7 +120,7 @@ mod tests {
     }
 
     #[test]
-    fn v25_blacks_preserve_tone_and_slider_order() {
+    fn v27_blacks_preserve_tone_and_slider_order() {
         let mut previous = [0.0; LUT_N];
         for amount in -100..=100 {
             let op = linear_blacks(f64::from(amount)).unwrap();

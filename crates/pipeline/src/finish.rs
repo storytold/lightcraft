@@ -182,8 +182,8 @@ impl GrainModel {
             | Process::V22
             | Process::V23
             | Process::V24
-            | Process::V25
             | Process::V26
+            | Process::V27
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -201,8 +201,8 @@ impl GrainModel {
             | Process::V22
             | Process::V23
             | Process::V24
-            | Process::V25
-            | Process::V26 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V26
+            | Process::V27 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -319,7 +319,7 @@ pub struct FinishParams {
     /// of scaling by luminance: process V18 with the fitted default curve ([`crate::default_tone`]), or process V23
     /// with an imported profile's own curve ([`SourceInfo::camera_tone_rgb`]), which Adobe applies that way (#5147).
     pub rgb_tone: bool,
-    /// Process V4's calibrated Contrast and Blacks on the camera-look path (from V25 with even Blacks, also on a
+    /// Process V4's calibrated Contrast and Blacks on the camera-look path (from V27 with even Blacks, also on a
     /// generic raw), applied after the tone map (`None`: another process or path, or both at 0; see
     /// [`crate::light_v3`]).
     pub light: Option<crate::light_v3::LightOps>,
@@ -712,9 +712,9 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
-        // V25 (issue #1371): global Blacks on a generic raw leaves the tone map for the even operator that follows it
+        // V27 (issue #1371): global Blacks on a generic raw leaves the tone map for the even operator that follows it
         // (`crate::light_v3::even_blacks`), as on a camera or default curve.
-        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V25 | Process::V26 => {
+        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 | Process::V27 => {
             match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
                 Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
                 None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
