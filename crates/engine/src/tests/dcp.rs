@@ -242,6 +242,30 @@ fn a_camera_profile_missing_at_open_and_restored_imported_again_is_the_profile_t
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The library's copy of a camera profile changed since it was loaded: a file with the copy's bytes, imported, is
+/// that profile (not a second one), and what renders from then on is what the copy holds now.
+#[test]
+fn a_camera_profile_whose_copy_changed_since_it_was_loaded_imported_again_is_the_profile_there_is() {
+    let dir = temp_dir("changed-copy");
+    let (lib, first, changed) = (dir.join("lib"), dir.join("Swap.dcp"), dir.join("Changed.dcp"));
+    std::fs::write(&first, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let new_bytes = write_dcp(&swapping_profile("Changed")).unwrap();
+    std::fs::write(&changed, &new_bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session, f: &std::path::Path| s.execute("profile.import", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+    let id = import(&mut s, &first)["imported"][0]["id"].as_str().unwrap().to_string();
+    let before = s.media.camera_profiles[&id].fingerprint;
+    std::fs::write(&s.dcp_profiles[0].file, &new_bytes).unwrap();
+    let again = import(&mut s, &changed);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(s.dcp_profiles.len(), 1, "{:?}", s.dcp_profiles);
+    let now = s.media.camera_profiles[&id].fingerprint;
+    assert_ne!(now, before, "renders with what its copy holds now");
+    assert_eq!(now, crate::media::LoadedCameraProfile::parse(&new_bytes).unwrap().fingerprint);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn hover_previews_and_browser_thumbnails_decode_with_the_hovered_camera_profile() {
     let dir = temp_dir("hover");
