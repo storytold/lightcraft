@@ -17,6 +17,7 @@
 
 #[cfg(feature = "sam")]
 mod download;
+mod paste;
 #[cfg(feature = "sam")]
 mod worker;
 
@@ -205,6 +206,13 @@ pub struct Segmenter {
     next_request: u64,
     messages: Vec<String>,
     #[cfg(feature = "sam")]
+    paste: Option<paste::Pending>,
+    #[cfg(feature = "sam")]
+    paste_queue: std::collections::VecDeque<paste::Pending>,
+    /// Selections pastes computed, reused by identical ones.
+    #[cfg(feature = "sam")]
+    memo: paste::Memo,
+    #[cfg(feature = "sam")]
     worker: worker::Worker,
     #[cfg(feature = "sam")]
     download: download::Downloader,
@@ -228,6 +236,12 @@ impl Default for Segmenter {
             #[cfg(feature = "sam")]
             next_request: 0,
             messages: Vec::new(),
+            #[cfg(feature = "sam")]
+            paste: None,
+            #[cfg(feature = "sam")]
+            paste_queue: std::collections::VecDeque::new(),
+            #[cfg(feature = "sam")]
+            memo: paste::Memo::default(),
             #[cfg(feature = "sam")]
             worker: worker::Worker::default(),
             #[cfg(feature = "sam")]
@@ -288,7 +302,7 @@ impl Segmenter {
     /// Whether requests are queued or running (loading, analyzing the photo, a click…).
     pub fn busy(&self) -> bool {
         #[cfg(feature = "sam")]
-        return self.worker.pending() > 0;
+        return self.worker.pending() > 0 || self.paste.is_some() || !self.paste_queue.is_empty();
         #[cfg(not(feature = "sam"))]
         false
     }
@@ -518,8 +532,14 @@ impl Session {
     /// selection stays on its content when they change, and changing them doesn't ask again.
     #[cfg_attr(not(feature = "sam"), allow(dead_code))]
     pub(crate) fn segment_key(&self, id: PhotoId) -> Option<(u64, lightcraft_develop::DevelopSettings)> {
+        self.segment_key_for(id, &self.catalog.photo(id)?.develop)
+    }
+
+    /// Also used for a paste's proposed look, before any settings are committed.
+    #[cfg_attr(not(feature = "sam"), allow(dead_code))]
+    fn segment_key_for(&self, id: PhotoId, settings: &lightcraft_develop::DevelopSettings) -> Option<(u64, lightcraft_develop::DevelopSettings)> {
         let p = self.catalog.photo(id)?;
-        let mut d = (*p.develop).clone();
+        let mut d = settings.clone();
         d.masks.clear();
         // (the crop doesn't show in the uncropped input: it doesn't ask again either)
         d.crop = Default::default();
@@ -891,16 +911,18 @@ impl Session {
         #[cfg(feature = "sam")]
         {
             // (before draining: a worker that is idle now has sent everything)
-            let idle = !self.segmenter.busy();
+            let idle = self.segmenter.worker.pending() == 0;
             let done: Vec<worker::Outcome> = self.segmenter.results.1.try_iter().collect();
             for o in done {
                 self.apply_outcome(o, &mut polled);
             }
             // clicks whose request was lost (the worker restarted) aren't pending forever (but not
             // clicks a result just queued, the fallback of a Subject: the worker is busy again)
-            if idle && !self.segmenter.busy() {
+            // (a paste waiting on its own reply is not one of these clicks' replies)
+            if idle && self.segmenter.worker.pending() == 0 {
                 self.segmenter.pending.clear();
             }
+            self.poll_mask_paste(&mut polled);
         }
         polled
     }

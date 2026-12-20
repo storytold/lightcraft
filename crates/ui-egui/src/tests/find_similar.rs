@@ -334,8 +334,8 @@ fn another_library_stops_the_search_and_gets_nothing_from_it() {
     h.app.ui.unnamed_anchor = Some(0);
     let revision = h.app.session.catalog.revision;
     let indexed = h.app.caches.faces_indexed;
-    let scope = h.app.caches.people_scope(&h.app.session);
-    h.app.caches.unnamed = Some((revision, scope, indexed, h.time(), Arc::new(Default::default())));
+    let now = h.time();
+    h.app.caches.unnamed = Some((crate::panels::unnamed::Asked::now(&mut h.app, now), Arc::new(Default::default())));
     h.app.caches.person_page = Some(("Old Person".into(), revision, indexed, h.time(), Arc::new(Default::default())));
     h.app.session.open_library(&dir, false).unwrap();
     h.step();

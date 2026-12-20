@@ -385,16 +385,19 @@ mod tests {
         assert_eq!(h.request("ui.clickWidget", json!({"id": format!("unnamed-face:{}:0", id.0)}), timeout)["ok"], true);
         h.step();
         assert_eq!(h.app.ui.unnamed_selected.len(), 1);
+        let previous_ask = h.app.caches.unnamed.as_ref().unwrap().0;
         h.app.session.execute("photo.removeRegion", &json!({"id": id.0, "index": 0})).unwrap();
         // Inject an in-flight stale review: prevent the usual refresh for this click. The
         // unnamed action must send its old reviewed box, not read the replacement's box.
-        h.app.caches.unnamed.as_mut().unwrap().0 = h.app.session.catalog.revision;
+        let now = h.time();
+        let current_ask = crate::panels::unnamed::Asked::now(&mut h.app, now);
+        h.app.caches.unnamed.as_mut().unwrap().0 = current_ask;
         let before = (h.app.session.catalog.revision, h.app.session.undo.len());
         assert_eq!(h.request("ui.clickWidget", json!({"id": "unnamed:ignore"}), timeout)["ok"], true);
         h.step();
         assert_eq!((h.app.session.catalog.revision, h.app.session.undo.len()), before);
         assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].kind, RegionKind::Face);
-        h.app.caches.unnamed.as_mut().unwrap().0 = h.app.session.catalog.revision.wrapping_sub(1);
+        h.app.caches.unnamed.as_mut().unwrap().0 = previous_ask;
         h.step();
         assert!(h.app.ui.unnamed_selected.is_empty());
         assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.regions[0].kind, RegionKind::Face);

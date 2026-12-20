@@ -69,15 +69,26 @@ fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGroup>>> {
     }
 }
 
-/// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
-/// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
-/// the photos that could not be measured are returned with the reason.
-fn paste_ops(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
+/// The settings `partial` gives each of `ids` (a paste or a sync), and the photos that could not be measured.
+pub(crate) fn paste_items(
+    s: &mut Session,
+    ids: &[PhotoId],
+    source: Option<&str>,
+    partial: &Value,
+) -> (Vec<(PhotoId, DevelopSettings)>, super::negative::NotMeasured) {
     // (a profile made for another camera than a photo's stays off it: `source` is the profile of the photo the
     // settings come from, when known, [`Session::carried_onto`])
     let mut items: Vec<(PhotoId, DevelopSettings)> =
         ids.iter().filter_map(|id| s.develop_of(*id).map(|d| (*id, s.carried_onto(*id, source, &d, partial)))).collect();
     let failed = super::negative::measure_unmeasured(s, &mut items, partial);
+    (items, failed)
+}
+
+/// The ops that put the settings `partial` names on `ids` (a paste or a sync). A conversion that comes without its
+/// measurement onto a photo with none is measured on that photo's own scan ([`super::negative::measure_unmeasured`]);
+/// the photos that could not be measured are returned with the reason.
+fn paste_ops(s: &mut Session, ids: &[PhotoId], source: Option<&str>, partial: &Value, label: &str) -> (Vec<Op>, super::negative::NotMeasured) {
+    let (items, failed) = paste_items(s, ids, source, partial);
     let keep = crate::LensBlurKeep::of_partial(partial);
     // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
     let ops = items.into_iter().filter_map(|(id, d)| s.develop_op_carried(id, d, label, keep)).collect();
@@ -111,7 +122,7 @@ fn keep_own_negative(current: &mut Value, own_settings: &Value, conversion: bool
 }
 
 /// `{changed}` with the photos that could not be measured, when there are some.
-fn pasted(changed: usize, failed: &[(PhotoId, String)]) -> Value {
+pub(crate) fn pasted(changed: usize, failed: &[(PhotoId, String)]) -> Value {
     let mut out = json!({"changed": changed});
     if !failed.is_empty() {
         out["notMeasured"] = super::negative::not_measured_json(failed);
@@ -1645,7 +1656,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one",
+            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
@@ -1656,14 +1667,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
                 let prev_profile = prev_settings.profile.id.clone();
                 let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| *id != prev).collect();
-                let (ops, failed) = paste_ops(s, &ids, Some(&prev_profile), &partial, "Paste from Previous");
-                let n = ops.len();
-                // nothing to change: no empty undo step, which would clear the redo history
-                if n > 0 {
-                    s.commit("Paste from Previous", Op::Batch { ops })?;
-                }
-                failed.remember(s);
-                let mut out = pasted(n, &failed.listed);
+                let mut out = s.paste_settings(&ids, Some(&prev_profile), partial, "Paste from Previous")?;
                 out["from"] = json!(prev.0);
                 Ok(out)
             }
@@ -1673,7 +1677,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Edit Settings",
             ["Edit"],
             Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed)",
+            "{ids?, groups?: [settingsGroup] (paste only these of the copied groups)} → {changed, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (a Convert Negative pasted without Negative Measurement measures a target that has none on its own scan; one that can't be measured is listed); copied Object/Describe masks are recomputed on each destination (SAM 3 required); successive app pastes queue captured targets/settings and return {pending, changed: 0, targets, queued, task}",
             has_clipboard,
             |s, p| {
                 let c = "develop.paste";
@@ -1685,14 +1689,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     clip = lightcraft_develop::extract_groups(&full, &only);
                 }
                 let ids = s.targets(p)?;
-                let (ops, failed) = paste_ops(s, &ids, None, &clip, "Paste Settings");
-                let n = ops.len();
-                // nothing to change: no empty undo step, which would clear the redo history
-                if n > 0 {
-                    s.commit("Paste Settings", Op::Batch { ops })?;
-                }
-                failed.remember(s);
-                Ok(pasted(n, &failed.listed))
+                s.paste_settings(&ids, None, clip, "Paste Settings")
             }
         ),
         cmd!(

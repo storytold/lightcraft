@@ -14,6 +14,7 @@ mod completion;
 mod control;
 mod frame;
 mod input;
+mod paste;
 mod prefs;
 mod screenshot;
 mod shell;
@@ -622,6 +623,9 @@ impl LightcraftApp {
             }
             Ok(_) => {}
         }
+        if matches!(id, "develop.paste" | "develop.pastePrevious") {
+            self.paste_feedback(r);
+        }
     }
 
     /// The remembered ratio belongs to the tool until the user starts editing the crop.
@@ -973,12 +977,11 @@ impl LightcraftApp {
         }
     }
 
-    /// AI masks: apply finished background requests (clicks, descriptions, detail passes) and
-    /// show their errors; start a zoomed-in detail pass once the clicking stops
-    /// (`ui.detail_due`); watch the model download. Never waits for the model.
-    fn ai_mask_detail(&mut self, ctx: &egui::Context, now: f64) {
-        let polled = self.session.segment_poll();
+    fn apply_ai_mask_results(&mut self, ctx: &egui::Context, now: f64, polled: lightcraft_engine::segment::Polled) {
         if polled.changed {
+            if !self.ui.mask_overlay_hidden.is_empty() {
+                crate::panels::masking::forget_missing_overlays(self);
+            }
             ctx.request_repaint();
         }
         if let Some(mask) = polled.refine {
@@ -989,6 +992,14 @@ impl LightcraftApp {
         if let Some(e) = polled.messages.into_iter().last() {
             self.ai_error(ctx, e, None);
         }
+    }
+
+    /// AI masks: apply finished background requests (clicks, descriptions, detail passes) and
+    /// show their errors; start a zoomed-in detail pass once the clicking stops
+    /// (`ui.detail_due`); watch the model download. Never waits for the model.
+    fn ai_mask_detail(&mut self, ctx: &egui::Context, now: f64) {
+        let polled = self.session.segment_poll();
+        self.apply_ai_mask_results(ctx, now, polled);
         let seg = &self.session.segmenter;
         if seg.busy() || seg.pending_clicks().is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
