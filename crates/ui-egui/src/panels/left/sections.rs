@@ -50,7 +50,7 @@ pub(super) fn section(
         let rows_from = ui.cursor().top();
         body(app, ui);
         if ui.cursor().top() <= rows_from {
-            empty_hint(ui, section);
+            empty_hint(app, ui, section);
         }
     }
     PlacedSection { section, top: header.top(), bottom: ui.cursor().top(), open, rows }
@@ -66,6 +66,23 @@ pub(super) fn visible_right(ui: &egui::Ui) -> f32 {
 /// runs inside the list that owns the `Ui`).
 pub(super) fn visible_right_of(ctx: &egui::Context) -> f32 {
     ctx.data(|d| d.get_temp(egui::Id::unique("left-visible-right"))).unwrap_or(f32::MAX)
+}
+
+/// Draw sidebar rows outside the sidebar (the Map view's albums) with their own list's visible
+/// right edge `right`, then put the sidebar's back for its own rows.
+pub(crate) fn with_visible_right<R>(ui: &mut egui::Ui, right: f32, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let key = egui::Id::unique("left-visible-right");
+    let sidebar = ui.data(|d| d.get_temp::<f32>(key));
+    ui.data_mut(|d| d.insert_temp(key, right));
+    let out = add(ui);
+    ui.data_mut(|d| {
+        if let Some(edge) = sidebar {
+            d.insert_temp(key, edge);
+        } else {
+            d.remove::<f32>(key);
+        }
+    });
+    out
 }
 
 /// The header of the open section whose own header has scrolled out of sight stays at the top of
@@ -96,14 +113,18 @@ pub(super) fn pinned_header(app: &mut LightcraftApp, ui: &mut egui::Ui, placed: 
 }
 
 /// What an open section with nothing to list says in place of its rows (widget
-/// `sidebarEmpty:<id>`), so the section stays where it is instead of disappearing.
-fn empty_hint(ui: &mut egui::Ui, section: SidebarSection) {
+/// `sidebarEmpty:<id>`), so the section stays where it is instead of disappearing. An empty
+/// Folders also offers the ways to fill it ([`IMPORT_WAYS`]), as rows.
+fn empty_hint(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSection) {
     let t = Tokens::get(ui.ctx());
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), ROW_HEIGHT));
     register(ui, format!("sidebarEmpty:{}", section.id()), r);
     let text = crate::i18n::tr(section.empty_hint());
     let galley = ui.painter().layout_no_wrap(text.to_string(), t.font(12.5), t.text_dim);
     ui.painter().galley(pos2(r.left() + tree_label_lead(ui.ctx()), r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+    if section == SidebarSection::Folders {
+        folders_import_rows(app, ui);
+    }
 }
 
 /// Where a section was laid out this frame (screen y): from its header's top to the end of its rows.
@@ -234,7 +255,7 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     let id = section.id();
     let title = crate::i18n::tr(section.title());
     let widget = if pinned { "sidebarSectionPinned" } else { "sidebarSection" };
-    let button = header_button(section);
+    let button = header_button(app, section);
     // the list takes the header but for the room the button keeps at the visible edge
     let edge = r.right().min(visible_right(ui));
     let room = if button.is_some() { header_button_rect(ui, r).width() } else { 0.0 };
@@ -246,7 +267,7 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
     // (an album being dragged puts "Top Level" in the Albums header)
     let room_for_count = !(section == SidebarSection::Albums && app.ui.dragging_album.is_some());
     let note = (!open && rows > 0 && app.ui.show_counts && room_for_count).then(|| rows.to_string());
-    let row = SideRow::new(format!("section:{id}"), "folder", title)
+    let mut row = SideRow::new(format!("section:{id}"), "folder", title)
         .no_icon()
         .strong()
         // Compact Title is the SDK’s closest semibold size to the old 13.5 pt section label.
@@ -254,12 +275,19 @@ fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSe
         .note(note)
         .group(open, format!("{widget}Chevron:{id}"))
         .unregistered();
+    // (what the name leaves open, as Local's is the disk and not the library)
+    if let Some(hint) = section.header_hint() {
+        row = row.tip(crate::i18n::tr(hint));
+    }
     let salt = format!("section-{widget}-{id}");
     let mut header = ui.new_child(egui::UiBuilder::new().max_rect(list));
     let out =
         side_list(&mut header, SideSpec::new(&salt, crate::i18n::tr("Sidebar section"), false).keep_focus().section_drag(section, pinned), vec![row]);
     let live = !measuring(ui) && ui.is_enabled();
     if live {
+        if out.response.as_ref().is_some_and(egui::Response::has_focus) {
+            super::set_focused_folder(ui.ctx(), super::FocusedFolder::Header(section));
+        }
         register(ui, format!("{widget}:{id}"), r);
         if let Some(count) = out.shown.first().and_then(|row| row.count) {
             register(ui, format!("{widget}Count:{id}"), count);
@@ -312,7 +340,7 @@ enum HeaderAction {
 /// The button a section has at the end of its header, if it has one. This is the one place that
 /// says so: the header (its own and the pinned copy) draws the button at the visible edge, keeps
 /// its clicks from folding the section and leaves it room beside a folded section's count.
-fn header_button(section: SidebarSection) -> Option<HeaderButton> {
+fn header_button(app: &LightcraftApp, section: SidebarSection) -> Option<HeaderButton> {
     match section {
         SidebarSection::Albums => {
             Some(HeaderButton { id: "albumNew", icon: Icon::Plus, tooltip: "Create Album", action: HeaderAction::Menu(new_album_menu) })
@@ -320,7 +348,14 @@ fn header_button(section: SidebarSection) -> Option<HeaderButton> {
         SidebarSection::Keywords => {
             Some(HeaderButton { id: "keywordNew", icon: Icon::Plus, tooltip: "Create Keyword Tag", action: HeaderAction::Run(new_keyword) })
         }
-        SidebarSection::Local | SidebarSection::ByDate | SidebarSection::Folders => None,
+        // (a host with no dialog to pick with can't import from here: no + either)
+        SidebarSection::Folders => (import_ways(app).next().is_some()).then_some(HeaderButton {
+            id: "foldersImport",
+            icon: Icon::Plus,
+            tooltip: "Import",
+            action: HeaderAction::Menu(import_menu),
+        }),
+        SidebarSection::Local | SidebarSection::ByDate => None,
     }
 }
 
@@ -424,6 +459,67 @@ fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
 }
 
+/// One way into the library from the Folders section: a command File ▸ Import offers, as a row of
+/// the empty section and as an item of the header's + menu.
+struct ImportWay {
+    command: &'static str,
+    /// In English (translated where it is shown).
+    label: &'static str,
+    /// The empty section's row: widget `source:<row>`.
+    row: &'static str,
+    /// The + menu's item: its widget.
+    item: &'static str,
+}
+
+/// Import Photos…, and where the host has a folder picker (not the web build) Import from Folder….
+const IMPORT_WAYS: [ImportWay; 2] = [
+    ImportWay { command: "file.addPhotos", label: "Import Photos…", row: "folders:import", item: "button:foldersImportPhotos" },
+    ImportWay { command: "file.addFolder", label: "Import from Folder…", row: "folders:importFolder", item: "button:foldersImportFolder" },
+];
+
+/// The ways in this build offers right now: a command that can't run is not offered. That is the menu's
+/// own rule, and for Import Photos… (which the menu always enables, and which does nothing on a host with
+/// no dialog to pick files with) a file picker of either kind. Decided up front, so the caller is free to
+/// use `app` as it draws them.
+fn import_ways(app: &LightcraftApp) -> impl Iterator<Item = &'static ImportWay> + use<> {
+    let can_pick_files = app.services.pick_files.is_some() || app.services.picker.is_some();
+    let offered = IMPORT_WAYS.each_ref().map(|w| crate::menus::ui_enabled(app, w.command) && (w.command != "file.addPhotos" || can_pick_files));
+    IMPORT_WAYS.iter().zip(offered).filter_map(|(way, offered)| offered.then_some(way))
+}
+
+/// Run one of [`IMPORT_WAYS`] as its menu item does (it asks for the photos or the folder); a refusal is a toast.
+fn run_import(app: &mut LightcraftApp, ctx: &egui::Context, way: &ImportWay) {
+    if let Err(e) = app.run(way.command, json!({})) {
+        app.toast(ctx, e);
+    }
+}
+
+/// What an empty Folders offers below its "No imported folders yet": a row for each of [`IMPORT_WAYS`].
+fn folders_import_rows(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let ways: Vec<&'static ImportWay> = import_ways(app).collect();
+    if ways.is_empty() {
+        return;
+    }
+    let rows = ways.iter().map(|way| SideRow::new(way.row, "plus", crate::i18n::tr(way.label))).collect();
+    let out = side_list(ui, SideSpec::new("folders-import", crate::i18n::tr("Import"), false), rows);
+    for event in &out.events {
+        if let SideEvent::Activate(key) = event
+            && let Some(way) = ways.iter().find(|way| way.row == key)
+        {
+            run_import(app, ui.ctx(), way);
+        }
+    }
+}
+
+/// The menu of Folders' +: Import Photos…, Import from Folder….
+fn import_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    for way in import_ways(app) {
+        if entry("folders-import", crate::i18n::tr(way.label)).widget(way.item).show(ui) {
+            run_import(app, ui.ctx(), way);
+        }
+    }
+}
+
 /// The My Photos title and, under it, the name of the open library (so nobody edits in the wrong
 /// one, issue #902): a row of the framework's list. Its menu offers the sections' menu too: where
 /// hidden sections come back from.
@@ -444,7 +540,15 @@ pub(super) fn sidebar_title(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(hr).layout(egui::Layout::top_down(egui::Align::Min)));
     let out = side_list(&mut child, SideSpec::new("sidebar-title", crate::i18n::tr("My Photos"), false).flat().keep_focus(), vec![row]);
     if !measuring(ui) && ui.is_enabled() {
-        register(ui, "sidebarTitle", hr);
+        if out.focused_key.is_some() {
+            // The title is no branch: a folder shortcut refuses instead of acting on the selected folder.
+            super::set_focused_folder(ui.ctx(), super::FocusedFolder::Leaf);
+        }
+        if let Some(response) = &out.response {
+            crate::widgets::register_response("sidebarTitle", hr, response);
+        } else {
+            register(ui, "sidebarTitle", hr);
+        }
         if library.is_some() {
             register(ui, "label:libraryName", hr);
         }

@@ -261,6 +261,25 @@ fn a_link_at_the_partial_name_is_never_written_through() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #6006: appending refuses a link even when it appears after the check, since the open itself doesn't follow one.
+#[cfg(unix)]
+#[test]
+fn the_append_open_refuses_a_link() {
+    let dir = tmp("append-link");
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, b"keep").unwrap();
+    let part = part_path(&dir, "model.bin");
+    std::os::unix::fs::symlink(&victim, &part).unwrap();
+    assert!(open_append(&part).is_err(), "a link was followed");
+    std::fs::remove_file(&part).unwrap();
+    std::fs::write(&part, b"abc").unwrap();
+    std::io::Write::write_all(&mut open_append(&part).unwrap(), b"def").unwrap();
+    assert_eq!(std::fs::read(&part).unwrap(), b"abcdef", "a plain file is appended to");
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_416_or_a_bad_complete_part_starts_over() {
     let srv = server();

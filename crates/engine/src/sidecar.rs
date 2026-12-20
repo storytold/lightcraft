@@ -3,12 +3,13 @@
 //! **Write** ([`Session::save_sidecar`], `photo.saveMetadataToFile`, or automatically after every
 //! change when [`XmpPrefs::auto_write`] is on): rating, colour label, title, caption, copyright,
 //! creator, keywords, capture time and GPS in the standard namespaces, plus our complete develop
-//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`) and location (`lc:location`).
+//! settings (`lc:settings`, JSON), the pick/reject flag (`lc:flag`) and location (`lc:location`), and, as the
+//! metadata policy allows, the film notes (`lc:filmStock`, `lc:filmCamera` and `lc:filmLens`).
 //! A sidecar is written only beside an original that is an existing file at an absolute path;
 //! otherwise the save fails.
 //!
 //! An existing sidecar is never replaced wholesale (issue #92): LightCraft's properties
-//! ([`OWNED`], [`OWNED_IF_STATED`]) are merged into it ([`lightcraft_meta::merge_xmp`]) and
+//! ([`OWNED`], [`OWNED_IF_STATED`], [`DEVELOP_OWNED`]) are merged into it ([`lightcraft_meta::merge_xmp`]) and
 //! everything else — another editor's `crs:` develop settings, `xmpMM` history, unknown
 //! namespaces — is kept byte for byte. A sidecar that can't be read as XMP is first copied to
 //! `<name>.xmp.bak-<time>` (never overwritten), then replaced. Writes are atomic (temp file,
@@ -169,10 +170,23 @@ pub struct SidecarData {
     pub usage_terms: Option<String>,
     pub copyright_url: Option<String>,
     pub creator: Option<String>,
+    /// `lc:filmStock`, `lc:filmCamera` and `lc:filmLens`: what was shot on a film photo.
+    pub film_stock: Option<String>,
+    pub film_camera: Option<String>,
+    pub film_lens: Option<String>,
+    /// `lc:scanCamera`, `lc:scanLens`: the device that made the file, when an export wrote the film camera and lens
+    /// in its place as Exif `Model` and `LensModel`. [`merge_into`] puts them back as the photo's camera and lens.
+    pub scan_camera: Option<String>,
+    pub scan_lens: Option<String>,
+    /// `lc:scanMake`, `lc:scanLensMake`: the makers of those, as the catalog keeps them apart from the names.
+    pub scan_make: Option<String>,
+    pub scan_lens_make: Option<String>,
     pub location: Option<String>,
     pub city: Option<String>,
     pub state: Option<String>,
     pub country: Option<String>,
+    /// The position (`exif:GPSLatitude` / `exif:GPSLongitude`, signed degrees), when the packet has a valid one.
+    pub gps: Option<(f64, f64)>,
     pub alt_text: Option<String>,
     pub extended_description: Option<String>,
     pub keywords: Option<Vec<String>>,
@@ -193,6 +207,9 @@ pub struct SidecarData {
     /// Actionable diagnostics for foreign develop settings that were not fully carried over.
     /// These are surfaced in the photo import report and never persisted in the catalog.
     pub warnings: Vec<crate::import::ImportWarning>,
+    /// The profile the packet names (`crs:Look`, as [`crate::profile_refs::look_ref`] reads it), which [`merge_into`]
+    /// resolves in the library ([`resolved_develop`]).
+    pub look: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -234,10 +251,18 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         usage_terms: m.usage_terms.clone(),
         copyright_url,
         creator: m.artist.clone(),
+        film_stock: lc("filmStock"),
+        film_camera: lc("filmCamera"),
+        film_lens: lc("filmLens"),
+        scan_camera: lc("scanCamera"),
+        scan_lens: lc("scanLens"),
+        scan_make: lc("scanMake"),
+        scan_lens_make: lc("scanLensMake"),
         location: lc("location").or_else(|| m.sublocation.clone()),
         city: m.city.clone(),
         state: m.state.clone(),
         country: m.country.clone(),
+        gps: lightcraft_catalog::rules::valid_gps(m.gps.as_ref().map(|g| (g.latitude, g.longitude))),
         alt_text: m.alt_text.clone(),
         extended_description: m.extended_description.clone(),
         keywords: (!m.keywords.is_empty() || !m.hierarchical_keywords.is_empty())
@@ -253,6 +278,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         // (only what the regions need: a packet that says nothing else still says nothing)
         orientation: m.orientation.filter(|_| stored_regions || hint.flatten().is_some()),
         captured: m.capture_time.map(|d| d.to_iso()),
+        look: crate::profile_refs::look_ref(&d.properties),
         ..Default::default()
     };
     if let Some(r) = m.rating {
@@ -328,13 +354,25 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
                         && !matches!(*name, "UprightTransformCount" | "UprightCenterNormX" | "UprightCenterNormY" | "UprightVersion")
                 })
                 .collect();
-            if !other.is_empty() {
+            // adjustments that may make the photo differ, and bookkeeping that cannot, are
+            // separate warnings so the report never sells skipped digests as lost edits (#3050)
+            let (adjustments, metadata): (Vec<&str>, Vec<&str>) = other.into_iter().partition(|name| !crate::crs::non_rendering(name));
+            if !adjustments.is_empty() {
                 out.warnings.push(crate::import::ImportWarning {
                     path: String::new(),
                     code: crate::import::ImportWarningCode::UnmappedXmp,
                     profile: None,
                     mode: None,
-                    fields: other.into_iter().map(str::to_string).collect(),
+                    fields: adjustments.into_iter().map(str::to_string).collect(),
+                });
+            }
+            if !metadata.is_empty() {
+                out.warnings.push(crate::import::ImportWarning {
+                    path: String::new(),
+                    code: crate::import::ImportWarningCode::SkippedXmpMetadata,
+                    profile: None,
+                    mode: None,
+                    fields: metadata.into_iter().map(str::to_string).collect(),
                 });
             }
             Some(DevelopPatch::Partial(partial))
@@ -344,9 +382,26 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
     Ok(out)
 }
 
+/// What [`merge_into`] did to a photo's develop settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Merged {
+    /// The develop settings changed.
+    pub develop: bool,
+    /// The settings named a profile made for another camera than the photo's, and the photo kept its own profile and
+    /// Amount ([`crate::presets::kept_own_profile`]): the read counts it (`keptOwnProfile`).
+    pub kept_own_profile: bool,
+}
+
+/// How far (in degrees, per axis) a sidecar's position may differ from the photo's and still be the same position:
+/// the XMP writer rounds to a millionth of a minute (about 1.7e-8°), so this covers it with room to spare.
+const GPS_SAME_DEGREES: f64 = 1e-7;
+
 /// Apply sidecar data to a photo record (the sidecar wins, except that a capture time embedded in
-/// the file is kept). Returns true if develop changed.
-pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
+/// the file is kept). The develop settings are read in the library's imported profiles `luts`
+/// ([`resolved_develop`]) and keep the camera rule ([`crate::presets::fit_profile`]): every read of a
+/// sidecar (Read Metadata from File, an import, Synchronize Folder's look for news, a catalogue
+/// import) comes here, so all of them agree on what the photo ends with.
+pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile], now: &str) -> Merged {
     if p.captured.is_none() {
         p.captured = sc.captured.clone();
     }
@@ -366,6 +421,9 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
         (&sc.copyright, &mut m.copyright),
         (&sc.usage_terms, &mut m.usage_terms),
         (&sc.creator, &mut m.creator),
+        (&sc.film_stock, &mut m.film_stock),
+        (&sc.film_camera, &mut m.film_camera),
+        (&sc.film_lens, &mut m.film_lens),
         (&sc.location, &mut m.location),
         (&sc.city, &mut m.city),
         (&sc.state, &mut m.state),
@@ -384,6 +442,25 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
             Err(why) => log::warn!("sidecar: ignoring invalid xmpRights:WebStatement ({why})"),
         }
     }
+    // the file names the film camera as its camera: the device it replaced is the photo's camera and lens, each from
+    // its own record (an empty one says the device had none, a lens maker can stand without a lens name)
+    if sc.scan_camera.is_some() || sc.scan_make.is_some() {
+        m.camera = sc.scan_camera.clone().unwrap_or_default();
+        m.make = sc.scan_make.clone().unwrap_or_default();
+    }
+    if sc.scan_lens.is_some() || sc.scan_lens_make.is_some() {
+        m.lens = sc.scan_lens.clone().unwrap_or_default();
+        m.lens_make = sc.scan_lens_make.clone().unwrap_or_default();
+    }
+    // a position another app (or LightCraft, with auto-write) put in the sidecar; a sidecar without one leaves the
+    // photo's (from its file) as it is. The XMP writer rounds a position to a millionth of a minute (about 1.7e-8°), so
+    // a position within GPS_SAME_DEGREES of the photo's on both axes is the same position and the photo keeps its own.
+    if let Some((lat, lon)) = sc.gps {
+        let same = m.gps.is_some_and(|(a, b)| (a - lat).abs() <= GPS_SAME_DEGREES && (b - lon).abs() <= GPS_SAME_DEGREES);
+        if !same {
+            m.gps = sc.gps;
+        }
+    }
     if let Some(marked) = sc.copyright_marked {
         m.copyright_status = lightcraft_catalog::CopyrightStatus::from_marked(Some(marked));
     }
@@ -399,7 +476,16 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
             lightcraft_meta::upright_regions(&mut m.regions, frame, sc.regions_drawn_on, o, Some(stored));
         }
     }
-    let develop = match &sc.develop {
+    let merged = merge_develop(p, sc, luts, now);
+    // the profile the photo has once another app's sidecar (no develop settings of ours) is read: its first save
+    // beside that sidecar's profile reference keeps the reference while the photo still has it ([`ProfileAtSave`])
+    p.sidecar_read_profile = (!matches!(sc.develop, Some(DevelopPatch::Full(_)))).then(|| p.develop.profile.id.clone());
+    merged
+}
+
+/// The develop half of [`merge_into`].
+fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile], now: &str) -> Merged {
+    let mut develop = match resolved_develop(sc, luts).as_ref() {
         Some(DevelopPatch::Full(s)) => (**s).clone(),
         Some(DevelopPatch::Partial(v)) => {
             let mut v = v.clone();
@@ -408,17 +494,105 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
             }
             lightcraft_develop::apply_partial(&p.develop, &v, 1.0)
         }
-        None => return false,
+        None => return Merged::default(),
     };
+    // a profile made for another camera than the photo's stays off it
+    let kept_own_profile = crate::presets::fit_profile(luts, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut develop);
     if develop == *p.develop {
-        return false;
+        return Merged { develop: false, kept_own_profile };
     }
     p.develop = Arc::new(develop);
     p.edited = Some(now.to_string());
-    true
+    Merged { develop: true, kept_own_profile }
+}
+
+/// The develop settings of `sc` as this library reads them: our own settings (`lc:settings`) name a profile by the id
+/// it had in the library that wrote the sidecar, which in this one may be another profile's or no profile's. The
+/// packet's `crs:Look` (written beside them, [`with_look`]) names the profile by UUID, name and group, and is resolved
+/// like a preset's reference ([`crate::profile_refs::resolve`]); the profile it finds among `luts` replaces the id when
+/// it is another. A reference that finds no imported profile here gives the photo an id no profile has or can be
+/// given ([`unresolved_id`]), never the id as it is: a profile of this library with that id is not the one named (the
+/// reference would have found it), and one imported later may be given it (ids are minted from names here). The photo
+/// renders without a profile until the named one is imported and the sidecar read again, and a later save keeps the
+/// reference ([`Session::profile_reference_known`]). Settings that name one of our built-in profiles or a `.cube`
+/// profile of this library are left as they are (a reference beside them is another app's), and so are settings beside
+/// a reference to one of the other app's own profiles, which ours never writes.
+fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile]) -> std::borrow::Cow<'a, Option<DevelopPatch>> {
+    if let (Some(look), Some(DevelopPatch::Full(s))) = (&sc.look, &sc.develop)
+        && s.profile.id.starts_with("lut:")
+        // a `.cube` profile of this library never has a reference of ours beside it: a `crs:Look` there is another app's
+        && !luts.iter().any(|p| p.id == s.profile.id && p.look.is_none())
+    {
+        let id = match crate::profile_refs::resolve(look, luts) {
+            crate::profile_refs::Resolved::Imported(id) => id,
+            // one of the other app's own profiles: ours never writes a reference for those, so it is not ours and the
+            // settings stay as they are
+            crate::profile_refs::Resolved::BuiltIn(_) | crate::profile_refs::Resolved::OtherAppBuiltIn => {
+                return std::borrow::Cow::Borrowed(&sc.develop);
+            }
+            // (whether or not a profile here has the id now: one imported later could be given it)
+            crate::profile_refs::Resolved::NotImported => unresolved_id(look),
+        };
+        // (a profile without an Amount applies fully, as a preset naming it does, whether or not its id here is the
+        // one the settings name)
+        let fixed = luts.iter().find(|p| p.id == id).and_then(|p| p.look.as_ref()).is_some_and(|l| !l.supports_amount);
+        if id == s.profile.id && (!fixed || s.profile.amount == 100.0) {
+            return std::borrow::Cow::Borrowed(&sc.develop);
+        }
+        let mut s = s.clone();
+        s.profile.id = id;
+        if fixed {
+            s.profile.amount = 100.0;
+        }
+        return std::borrow::Cow::Owned(Some(DevelopPatch::Full(s)));
+    }
+    std::borrow::Cow::Borrowed(&sc.develop)
+}
+
+/// The id a photo's settings name a profile by when its sidecar's reference (`look`, `crs:Look`) finds no profile in
+/// this library and the id the sidecar's settings use is another profile's here: an imported profile's id that no
+/// import ever gives (ids are `lut:` and a slug of letters, digits and dashes), so it is never a profile of this
+/// library, and a save keeps the reference ([`Session::profile_reference_known`]).
+fn unresolved_id(look: &serde_json::Value) -> String {
+    let uuid = look.get("uuid").and_then(serde_json::Value::as_str).map(str::trim).filter(|u| !u.is_empty());
+    let name = look.get("name").and_then(serde_json::Value::as_str).unwrap_or_default();
+    format!("lut:~{}", uuid.map_or_else(|| name.trim().to_lowercase(), str::to_ascii_lowercase))
 }
 
 impl SidecarData {
+    /// Whether the develop settings it carries state a white balance of their own: complete settings, or a partial that
+    /// names numbers or a mode other than Auto. These are this photo's, whatever a preset brought before. A partial
+    /// that names Auto alone (what a `crs:` Auto becomes) carries no numbers: Auto is then to be worked out.
+    pub(crate) fn names_wb(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(_)) => true,
+            Some(DevelopPatch::Partial(v)) => v
+                .get("wb")
+                .and_then(Value::as_object)
+                .is_some_and(|w| ["temp", "tint", "scale"].iter().any(|k| w.contains_key(*k)) || w.get("mode").is_some_and(|m| m != "auto")),
+            None => false,
+        }
+    }
+
+    /// Whether the develop settings it carries select Auto white balance without numbers (a partial that names the mode
+    /// `auto` alone): the Auto is this photo's own only once worked out on its pixels.
+    pub(crate) fn selects_auto_alone(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Partial(v)) => !self.names_wb() && v.get("wb").and_then(|w| w.get("mode")).is_some_and(|m| m == "auto"),
+            _ => false,
+        }
+    }
+
+    /// Whether the develop settings it carries may convert a negative (a complete settings with the conversion on, or a
+    /// partial that names a `negative` object).
+    pub(crate) fn converts_negative(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(d)) => lightcraft_pipeline::negative::enabled(d),
+            Some(DevelopPatch::Partial(v)) => v.get("negative").is_some(),
+            None => false,
+        }
+    }
+
     /// Read the label through the catalog's label names: other editors write the label's name
     /// (a custom set's "To Do" as well as "Red"); unknown names clear the label.
     pub fn resolve_label(mut self, cat: &lightcraft_catalog::Catalog) -> Self {
@@ -465,6 +639,27 @@ impl SidecarData {
         if other.creator.is_some() {
             self.creator = other.creator;
         }
+        if other.film_stock.is_some() {
+            self.film_stock = other.film_stock;
+        }
+        if other.film_camera.is_some() {
+            self.film_camera = other.film_camera;
+        }
+        if other.film_lens.is_some() {
+            self.film_lens = other.film_lens;
+        }
+        if other.scan_camera.is_some() {
+            self.scan_camera = other.scan_camera;
+        }
+        if other.scan_lens.is_some() {
+            self.scan_lens = other.scan_lens;
+        }
+        if other.scan_make.is_some() {
+            self.scan_make = other.scan_make;
+        }
+        if other.scan_lens_make.is_some() {
+            self.scan_lens_make = other.scan_lens_make;
+        }
         if other.location.is_some() {
             self.location = other.location;
         }
@@ -477,6 +672,8 @@ impl SidecarData {
         if other.country.is_some() {
             self.country = other.country;
         }
+        // (no `if` here: with the film-scan fields main added above, `override_with` is at the complexity limit)
+        self.gps = other.gps.or(self.gps);
         if other.alt_text.is_some() {
             self.alt_text = other.alt_text;
         }
@@ -504,6 +701,8 @@ impl SidecarData {
         }
         if other.develop.is_some() {
             self.develop = other.develop;
+            // (the profile reference goes with the settings it stands beside)
+            self.look = other.look;
             self.warnings = other.warnings;
         } else {
             self.warnings.extend(other.warnings);
@@ -806,19 +1005,22 @@ const ORIENTATION_SPAN: u64 = 1 << 20;
 /// The sidecar packet for a photo; the colour label is written by its name in `cat` (custom
 /// label names included, as other editors do).
 pub fn sidecar_packet(p: &Photo, cat: &lightcraft_catalog::Catalog) -> String {
-    sidecar_packet_with(p, cat, false, None)
+    sidecar_packet_with(p, cat, false, None, crate::export::MetadataPolicy::All)
 }
 
 /// [`sidecar_packet`], without any location (GPS, sublocation, city, state, country) when
 /// `remove_location` is set (an export with "Remove location info"). `rights` replaces the photo's rights
 /// fields (an export's override, issue #5067): for an Original export it goes in the XMP sidecar, and the
-/// copied original's own embedded metadata is unchanged.
+/// copied original's own embedded metadata is unchanged. `policy` is the export's metadata policy for the film
+/// fields: All writes the film stock, camera and lens, All except camera the stock only, Copyright and None none.
 pub fn sidecar_packet_with(
     p: &Photo,
     cat: &lightcraft_catalog::Catalog,
     remove_location: bool,
     rights: Option<&crate::export::RightsOverride>,
+    policy: crate::export::MetadataPolicy,
 ) -> String {
+    use crate::export::MetadataPolicy;
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`).
     let keywords = lightcraft_catalog::keywords::to_file(&p.meta.keywords);
@@ -865,7 +1067,50 @@ pub fn sidecar_packet_with(
     if !remove_location && !p.meta.location.trim().is_empty() {
         lc.push(("location", p.meta.location.as_str()));
     }
+    for (key, value) in [("filmStock", &p.meta.film_stock), ("filmCamera", &p.meta.film_camera), ("filmLens", &p.meta.film_lens)] {
+        let allowed = match policy {
+            MetadataPolicy::All => true,
+            MetadataPolicy::AllExceptCamera => key == "filmStock",
+            MetadataPolicy::Copyright | MetadataPolicy::None => false,
+        };
+        if allowed && !value.trim().is_empty() {
+            lc.push((key, value.as_str()));
+        }
+    }
     lightcraft_meta::write_xmp_lc(&meta, &lc)
+}
+
+/// `packet` (a fresh sidecar packet from [`sidecar_packet_with`]) with `look` (a
+/// [`crate::profile_refs::sidecar_look`] value) as its `crs:Look`: the profile's name, group, UUID
+/// and amount, in the photo's description, where the other app and [`crate::profile_refs::look_ref`]
+/// read them. `None` leaves the packet as it is.
+pub fn with_look(packet: String, look: Option<&Value>) -> String {
+    let Some(look) = look else { return packet };
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+    let text = |k: &str| look.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let Some(name) = text("name") else { return packet };
+    // the amount as a fraction (1 = 100 %), as the field is stored
+    let amount = look.get("amount").and_then(Value::as_f64).filter(|a| a.is_finite()).map_or(1.0, |a| (a / 100.0).clamp(0.0, 2.0));
+    let mut attrs = format!(r#"crs:Name="{}" crs:Amount="{amount}""#, esc(name));
+    if let Some(u) = text("uuid") {
+        attrs += &format!(r#" crs:UUID="{}""#, esc(&u.to_ascii_uppercase()));
+    }
+    let group = text("group")
+        .map(|g| format!(r#"<crs:Group><rdf:Alt><rdf:li xml:lang="x-default">{}</rdf:li></rdf:Alt></crs:Group>"#, esc(g)))
+        .unwrap_or_default();
+    let element = format!("\n   <crs:Look><rdf:Description {attrs}>{group}</rdf:Description></crs:Look>");
+    // into the first description (the one a merge takes the photo's properties from), declaring the namespace
+    let Some(start) = packet.find("<rdf:Description") else { return packet };
+    let Some(close) = packet.get(start..).and_then(|t| t.find('>')).map(|i| start + i) else { return packet };
+    let self_closing = packet.get(..close).is_some_and(|h| h.ends_with('/'));
+    let head_end = if self_closing { close - 1 } else { close };
+    let (Some(head), Some(tail)) = (packet.get(..head_end), packet.get(close + 1..)) else { return packet };
+    let ns = if head.get(start..).is_some_and(|t| t.contains("xmlns:crs=")) {
+        String::new()
+    } else {
+        format!("\n    xmlns:crs=\"{}\"", lightcraft_meta::CRS_NS)
+    };
+    if self_closing { format!("{head}{ns}>{element}\n  </rdf:Description>{tail}") } else { format!("{head}{ns}>{element}{tail}") }
 }
 
 /// The properties LightCraft writes and owns in a sidecar: replaced on every save (removed when
@@ -892,10 +1137,33 @@ pub const OWNED: &[&str] = &[
     "lc:*",
 ];
 
-/// Properties replaced only when LightCraft has a value (capture time; GPS, which LightCraft
-/// doesn't read from sidecars): otherwise the sidecar's own value stays. Anything else LightCraft
+/// Properties replaced only when LightCraft has a value (capture time; GPS, which a sidecar
+/// without one leaves as the file has it): otherwise the sidecar's own value stays. Anything else LightCraft
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
 pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
+
+/// The other app's properties that stand beside LightCraft's develop settings, added to [`OWNED`] whenever the
+/// packet written carries those settings (`lc:settings`, itself owned and replaced on every save): the profile
+/// reference (`crs:Look`, [`with_look`]) is then LightCraft's, written when the photo's profile has one and removed
+/// when it hasn't, so a reference to a profile the photo no longer uses never stays behind (the other app would keep
+/// showing it, and LightCraft's own read would take it back, [`merge_into`]). A packet without
+/// develop settings of ours leaves another app's reference as it is, and so does a save that doesn't change the
+/// profile of a photo whose reference is another app's ([`look_reference_replaced`]).
+pub const DEVELOP_OWNED: &[&str] = &["crs:Look"];
+
+/// The properties a save of `fresh` replaces in an existing sidecar: [`OWNED`], plus [`GPS_OWNED`] /
+/// [`CAPTURED_OWNED`] for a photo whose position / capture time is LightCraft's, plus [`DEVELOP_OWNED`] when `fresh`
+/// carries LightCraft's develop settings.
+pub fn owned_properties(fresh: &str, gps_owned: bool, captured_owned: bool) -> Vec<&'static str> {
+    let develop_owned = lightcraft_meta::parse_xmp(fresh).is_ok_and(|d| d.lc_settings.is_some());
+    OWNED
+        .iter()
+        .chain(if gps_owned { GPS_OWNED } else { &[] })
+        .chain(if captured_owned { CAPTURED_OWNED } else { &[] })
+        .chain(if develop_owned { DEVELOP_OWNED } else { &[] })
+        .copied()
+        .collect()
+}
 
 /// GPS properties added to [`OWNED`] for a photo whose position was set or cleared in LightCraft
 /// ([`Session::gps_edited`]): its position is LightCraft's, so one cleared (or a geotag undone) is
@@ -906,6 +1174,62 @@ pub const GPS_OWNED: &[&str] = &["exif:GPSLatitude", "exif:GPSLongitude", "exif:
 /// capture time was edited in LightCraft ([`Session::captured_edited`]): an edit undone back to no
 /// capture time is removed from the sidecar, as [`GPS_OWNED`] does for the position.
 pub const CAPTURED_OWNED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated"];
+
+/// What a sidecar save knows of the photo's profile, to tell whether the profile reference (`crs:Look`) in the existing
+/// sidecar still stands ([`sidecar_contents`], [`look_reference_replaced`]).
+pub(crate) struct ProfileAtSave<'a> {
+    /// The photo's profile is one this library knows ([`Session::profile_reference_known`]), so the reference beside
+    /// develop settings of ours ([`DEVELOP_OWNED`]) is replaced as they are; otherwise the existing reference is kept.
+    pub known: bool,
+    /// The profile the photo had when another app's sidecar (one without develop settings of ours) was last read into
+    /// it, as recorded then ([`lightcraft_catalog::Photo::sidecar_read_profile`], [`merge_into`]): our read never
+    /// applies the other app's reference. `None` when no such read is recorded (the sidecar appeared after the
+    /// photo's last read and save, or the photo was catalogued before the record existed).
+    pub at_read: Option<&'a str>,
+    /// The imported profiles, which the other app's reference is resolved against
+    /// ([`crate::profile_refs::resolve`]).
+    pub luts: &'a [crate::cmd::lut_profiles::LutProfile],
+}
+
+/// Whether a save of `fresh` over the sidecar `old` replaces (or removes) the profile reference (`crs:Look`) `old`
+/// holds. It does when `fresh` names a profile of its own, or when the photo's profile changed: beside our develop
+/// settings (`lc:settings`), the photo has another profile now than the one `old` records (an explicit change), or the
+/// reference is an imported profile's (written by us, [`with_look`]); beside the other app's settings (`old` has none
+/// of ours, the photo's first save after the other app's sidecar was read), the photo has another profile now than
+/// the one it had when the sidecar was read ([`ProfileAtSave::at_read`]) and than the one the reference resolves to
+/// here. Otherwise the reference is another app's, which our read never applied, and the photo's profile is the one
+/// it had beside it: a save that doesn't change the profile (a rating) keeps it. With no read recorded there is no
+/// change to tell, and the reference is kept.
+fn look_reference_replaced(old: &str, fresh: &str, profile: &ProfileAtSave) -> bool {
+    let parse = |t: &str| lightcraft_meta::parse_xmp(t.strip_prefix('\u{feff}').unwrap_or(t)).ok();
+    let Some(old) = parse(old) else { return true };
+    let Some(fresh) = parse(fresh) else { return true };
+    if crate::profile_refs::look_ref(&fresh.properties).is_some() {
+        return true;
+    }
+    let Some(look) = crate::profile_refs::look_ref(&old.properties) else { return true };
+    let profile_id = |settings: &str| {
+        serde_json::from_str::<Value>(settings).ok().and_then(|v| v.pointer("/profile/id").and_then(Value::as_str).map(str::to_string))
+    };
+    match (old.lc_settings.as_deref().map(profile_id), fresh.lc_settings.as_deref().map(profile_id)) {
+        // (an old reference beside settings of ours: theirs only when it stayed beside the same profile, not an
+        // imported one)
+        (Some(was), Some(now)) => was != now || was.is_some_and(|id| id.starts_with("lut:")),
+        // the other app's settings and reference, which our read never applied: theirs while the photo keeps the
+        // profile it had when they were read (or is given the one the reference names here)
+        (None, Some(Some(now))) => {
+            let Some(at_read) = profile.at_read else { return false };
+            let named = match crate::profile_refs::resolve(&look, profile.luts) {
+                crate::profile_refs::Resolved::Imported(id) | crate::profile_refs::Resolved::BuiltIn(id) => Some(id),
+                crate::profile_refs::Resolved::OtherAppBuiltIn | crate::profile_refs::Resolved::NotImported => None,
+            };
+            now != at_read && named.is_none_or(|id| id != now)
+        }
+        // (no profile of ours to compare with)
+        (None, _) => false,
+        (Some(_), None) => true,
+    }
+}
 
 /// Write `data` to `path` atomically: a temp file next to it, synced, then renamed over it.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
@@ -950,12 +1274,16 @@ pub struct SidecarSaved {
 
 /// The new contents for the sidecar at `path`: `fresh` merged into the existing file, if any.
 /// Returns (contents, merged, backup).
+///
+/// `profile`: what the save knows of the photo's profile, which decides whether the existing profile reference is
+/// replaced ([`ProfileAtSave`]).
 fn sidecar_contents(
     path: &Path,
     fresh: String,
     stamp: &str,
     gps_owned: bool,
     captured_owned: bool,
+    profile: &ProfileAtSave,
 ) -> std::io::Result<(String, bool, Option<PathBuf>)> {
     let bytes = match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
         Ok(b) => b,
@@ -966,48 +1294,47 @@ fn sidecar_contents(
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok((fresh, false, None));
     }
-    let why = match std::str::from_utf8(&bytes) {
-        Ok(old) => {
-            // When an existing sidecar holds a `xmpRights:WebStatement` that LightCraft rejects
-            // (#5198), keep it untouched unless the catalog holds a valid URL to write in its place.
-            let keep_web_statement = old.contains("WebStatement")
-                && lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).ok().is_some_and(|d| {
-                    d.metadata.copyright_url.as_deref().is_some_and(|raw| crate::cmd::metadata::validate_url(raw).is_err())
-                        || d.properties
-                            .get("xmpRights:WebStatement")
-                            .into_iter()
-                            .flatten()
-                            .any(|raw| crate::cmd::metadata::validate_url(raw).is_err())
-                });
-            let owned: Vec<&str> = OWNED
-                .iter()
-                .copied()
-                .filter(|&prop| !keep_web_statement || prop != "xmpRights:WebStatement")
-                .chain(if gps_owned { GPS_OWNED } else { &[] }.iter().copied())
-                .chain(if captured_owned { CAPTURED_OWNED } else { &[] }.iter().copied())
-                .collect();
-            let mut owned_if_present: Vec<&str> = OWNED_IF_STATED.to_vec();
-            if keep_web_statement {
-                owned_if_present.push("xmpRights:WebStatement");
+    let mut owned = owned_properties(&fresh, gps_owned, captured_owned);
+    let text = std::str::from_utf8(&bytes);
+    if !profile.known || text.is_ok_and(|old| !look_reference_replaced(old, &fresh, profile)) {
+        owned.retain(|p| !DEVELOP_OWNED.contains(p));
+    }
+    // When an existing sidecar holds a `xmpRights:WebStatement` that LightCraft rejects
+    // (#5198), keep it untouched unless the catalog holds a valid URL to write in its place.
+    let keep_web_statement = text.is_ok_and(|old| {
+        old.contains("WebStatement")
+            && lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).ok().is_some_and(|d| {
+                d.metadata.copyright_url.as_deref().is_some_and(|raw| crate::cmd::metadata::validate_url(raw).is_err())
+                    || d.properties
+                        .get("xmpRights:WebStatement")
+                        .into_iter()
+                        .flatten()
+                        .any(|raw| crate::cmd::metadata::validate_url(raw).is_err())
+            })
+    });
+    let mut owned_if_present: Vec<&str> = OWNED_IF_STATED.to_vec();
+    if keep_web_statement {
+        owned.retain(|&p| p != "xmpRights:WebStatement");
+        owned_if_present.push("xmpRights:WebStatement");
+    }
+    let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: &owned_if_present };
+    let why = match text {
+        Ok(old) => match lightcraft_meta::merge_xmp(old, &fresh, rules) {
+            Ok(merged) => return Ok((merged, true, None)),
+            // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
+            // that is valid but over the parser's complexity limits: fail the save and keep the file
+            // as it is, rather than replace metadata that could be read
+            // (text with no `rdf:RDF` element parses as empty metadata but holds nothing to keep: it is replaced
+            // after a backup, as any sidecar that is not XMP)
+            Err(why)
+                if why == lightcraft_meta::XmpError::TooComplex
+                    || (lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok()
+                        && !matches!(&why, lightcraft_meta::XmpError::Xml(m) if m.contains("no rdf:RDF element"))) =>
+            {
+                return Err(std::io::Error::other(format!("the sidecar is readable but could not be merged ({why}); it was left unchanged")));
             }
-            let rules = lightcraft_meta::MergeRules { owned: &owned, owned_if_present: &owned_if_present };
-            match lightcraft_meta::merge_xmp(old, &fresh, rules) {
-                Ok(merged) => return Ok((merged, true, None)),
-                // a readable sidecar whose merge fails (e.g. the merged packet exceeds the XMP limits), or one
-                // that is valid but over the parser's complexity limits: fail the save and keep the file
-                // as it is, rather than replace metadata that could be read
-                // (text with no `rdf:RDF` element parses as empty metadata but holds nothing to keep: it is replaced
-                // after a backup, as any sidecar that is not XMP)
-                Err(why)
-                    if why == lightcraft_meta::XmpError::TooComplex
-                        || (lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).is_ok()
-                            && !matches!(&why, lightcraft_meta::XmpError::Xml(m) if m.contains("no rdf:RDF element"))) =>
-                {
-                    return Err(std::io::Error::other(format!("the sidecar is readable but could not be merged ({why}); it was left unchanged")));
-                }
-                Err(why) => why.to_string(),
-            }
-        }
+            Err(why) => why.to_string(),
+        },
         Err(why) => why.to_string(),
     };
     let b = backup(path, stamp)?;
@@ -1107,6 +1434,18 @@ pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> st
 
 /// Most bytes of a sidecar read whole (the opened file must be a regular file).
 const SIDECAR_READ_MAX: u64 = 256 << 20;
+
+/// The text of an XMP sidecar next to a photo being imported: `None` for one that is unreadable, not text, not a
+/// regular file or over [`SIDECAR_READ_MAX`], so the photo imports without it (#6000).
+pub(crate) fn read_import_sidecar(path: &std::path::Path) -> Option<String> {
+    match crate::read_file::read_regular(path, SIDECAR_READ_MAX) {
+        Ok(bytes) => String::from_utf8(bytes).ok(),
+        Err(e) => {
+            log::warn!("import: sidecar {}: {e}", path.display());
+            None
+        }
+    }
+}
 
 const JPEG_XMP_HEADER_SPAN: u64 = 16 * 1024 * 1024;
 const JPEG_XMP_HEADER_STEPS: usize = 4096;
@@ -1343,6 +1682,8 @@ impl StemRivals {
 pub(crate) struct ImportStems {
     /// The arriving files that own the stem sidecar of their stem, by path as it arrives.
     owners: HashSet<String>,
+    /// For moves, each arriving owner and the library file whose stem sidecar it would take.
+    pub(crate) displaces: HashMap<String, String>,
 }
 
 impl ImportStems {
@@ -1381,7 +1722,7 @@ impl ImportStems {
                 }
             }
         }
-        Self::owners(best)
+        Self::owners(best, cat)
     }
 
     /// [`ImportStems::for_import`] for one batch of an import that prepares its files a few at a
@@ -1395,7 +1736,7 @@ impl ImportStems {
             let others = rivals.0.get(key).into_iter().flatten().filter(|(_, identity)| !arriving_paths.contains(identity));
             e.0 = others.map(|(rank, _)| rank).min().cloned();
         }
-        Self::owners(best)
+        Self::owners(best, None)
     }
 
     /// Per stem the best arriving file with its path (the library's best left for the caller), and
@@ -1415,16 +1756,26 @@ impl ImportStems {
     }
 
     /// The arriving files that beat the library's best at their stem.
-    fn owners(best: StemBest<'_>) -> ImportStems {
+    fn owners(best: StemBest<'_>, cat: Option<&lightcraft_catalog::Catalog>) -> ImportStems {
+        let mut displaces = HashMap::new();
         let owners = best
             .into_values()
             .filter_map(|(in_library, arriving)| {
                 let (rank, path) = arriving?;
                 let wins = in_library.as_ref().is_none_or(|b| (rank.0, rank.1.as_str()) < (b.0, b.1.as_str()));
+                // A move ranks actual catalog entries. Keep the winning rival's original spelling
+                // for the recovery message, since the rank folds both case and path separators.
+                if wins
+                    && let Some((_, _, id)) = in_library
+                    && let Some(photo) = cat.and_then(|cat| cat.photo(PhotoId(id)))
+                    && let Some(owner) = file_path(photo)
+                {
+                    displaces.insert(path.to_string(), owner.to_string());
+                }
                 wins.then(|| path.to_string())
             })
             .collect();
-        ImportStems { owners }
+        ImportStems { owners, displaces }
     }
 
     /// Whether the arriving file at `original` owns the stem sidecar of its stem.
@@ -1529,11 +1880,34 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
         let (gps_owned, captured_owned) = (self.gps_edited.contains(&id), self.captured_edited.contains(&id));
+        let read = p.sidecar_read_profile.is_some();
+        let profile =
+            ProfileAtSave { known: self.profile_reference_known(&p.develop), at_read: p.sidecar_read_profile.as_deref(), luts: &self.lut_profiles };
         let (data, merged, backup) =
-            sidecar_contents(&path, sidecar_packet(p, &self.catalog), &(self.clock)(), gps_owned, captured_owned).map_err(err)?;
+            sidecar_contents(&path, self.sidecar_packet_of(p), &(self.clock)(), gps_owned, captured_owned, &profile).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         self.note_sidecar_write(&path, data.as_bytes());
+        // our develop settings now stand beside the reference: from here on they say which profile it stood beside
+        if read && let Err(e) = self.apply_system(Op::SetSidecarReadProfile { id, profile: None }) {
+            log::warn!("{}: the profile read with its sidecar stays recorded: {e}", path.display());
+        }
         Ok(SidecarSaved { path, merged, backup })
+    }
+
+    /// Whether a sidecar save of settings `d` knows what to say of the profile reference (`crs:Look`) beside them: their
+    /// profile is ours, a camera profile or a profile imported in this library. An imported profile's id this library
+    /// doesn't have (a sidecar read before its profile was imported, or after it was deleted) is the one case where the
+    /// existing reference is all that names the profile: it is kept, and replaced once the profile resolves or the
+    /// photo is given another profile.
+    pub fn profile_reference_known(&self, d: &lightcraft_develop::DevelopSettings) -> bool {
+        let id = d.profile.id.as_str();
+        !id.starts_with("lut:") || self.lut_profiles.iter().any(|p| p.id == id)
+    }
+
+    /// The sidecar packet of photo `p`, with its profile's reference ([`with_look`]) when it uses a profile read
+    /// from an XMP file.
+    pub fn sidecar_packet_of(&self, p: &Photo) -> String {
+        with_look(sidecar_packet(p, &self.catalog), crate::profile_refs::sidecar_look(&p.develop, &self.lut_profiles).as_ref())
     }
 
     /// The op that applies a photo's sidecar (or embedded XMP) to the catalog, if there is one.
@@ -1543,9 +1917,19 @@ impl Session {
 
     /// Like [`Session::read_sidecar_op`], retaining transient diagnostics for the command report.
     pub fn read_sidecar_op_with_warnings(&self, id: PhotoId) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
+        self.read_sidecar_op_named(id, self.sidecar_lookup(id))
+    }
+
+    /// [`Session::read_sidecar_op_with_warnings`] with the sidecar lookup already worked out ([`Session::sidecar_lookups`]): a
+    /// folder of photos knows its owners once, instead of one pass over the catalog per photo.
+    pub(crate) fn read_sidecar_op_named(
+        &self,
+        id: PhotoId,
+        lookup: SidecarLookup,
+    ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
-        let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)).map_err(EngineError::Other)? else { return Ok(None) };
+        let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
         let sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         let sc = sc.with_file_orientation(orig);
@@ -1563,7 +1947,10 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let sc = sc.resolve_label(&self.catalog);
         let mut q = (**p).clone();
-        let develop_changed = merge_into(&mut q, &sc, &(self.clock)());
+        let merged = merge_into(&mut q, &sc, &self.lut_profiles, &(self.clock)());
+        if merged.kept_own_profile {
+            self.note_kept_own_profile(id);
+        }
         let mut ops = vec![
             Op::SetRating { id, rating: q.rating },
             Op::SetFlag { id, flag: q.flag },
@@ -1573,7 +1960,10 @@ impl Session {
         if q.captured != p.captured {
             ops.push(Op::SetCaptured { id, captured: q.captured.clone() });
         }
-        if develop_changed {
+        if q.sidecar_read_profile != p.sidecar_read_profile {
+            ops.push(Op::SetSidecarReadProfile { id, profile: q.sidecar_read_profile.clone() });
+        }
+        if merged.develop {
             ops.extend(self.develop_op(id, (*q.develop).clone(), "Read Metadata from File"));
         }
         Ok(Op::Batch { ops })
@@ -1595,7 +1985,22 @@ impl Session {
         self.auto_write_sidecar_ids(ids);
     }
 
-    fn auto_write_sidecar_ids(&mut self, ids: Vec<PhotoId>) {
+    /// Cancellation and an unchanged drag make no new log entry. The earlier
+    /// commit still needs its sidecar, now from the restored settings.
+    pub(super) fn write_deferred_sidecar(&mut self, id: PhotoId, deferred: bool) {
+        if deferred && self.xmp.auto_write {
+            self.auto_write_sidecar_ids(vec![id]);
+        }
+    }
+
+    fn auto_write_sidecar_ids(&mut self, mut ids: Vec<PhotoId>) {
+        // Only the dragged photo holds a live preview. Other photos need their sidecars
+        // now, before the catalog save clears the command's ops.
+        if let Some(drag) = &mut self.interaction {
+            let before = ids.len();
+            ids.retain(|id| *id != drag.photo);
+            drag.deferred_sidecar |= ids.len() != before;
+        }
         if ids.is_empty() {
             return;
         }
@@ -1632,6 +2037,11 @@ impl Session {
         }
         let mut ready = Vec::new();
         for id in self.unsaved_sidecars.clone() {
+            // A retry reads the current settings too. Leave a live preview
+            // queued until it has been committed or cancelled.
+            if self.interaction.as_ref().is_some_and(|drag| drag.photo == id) {
+                continue;
+            }
             match self.catalog.photo(id).filter(|p| p.copy_of.is_none()).and_then(|p| file_path(p).map(str::to_owned)) {
                 None => {
                     self.unsaved_sidecars.remove(&id);
@@ -1660,6 +2070,21 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    /// #6000: an import reads a sidecar through the same cap as every other sidecar read: a huge one is skipped, a
+    /// small one is read.
+    #[test]
+    fn an_import_sidecar_over_the_cap_is_skipped() {
+        let dir = crate::tests_xmp::temp_dir("import-sidecar-cap");
+        let small = dir.join("small.xmp");
+        std::fs::write(&small, "<x/>").unwrap();
+        assert_eq!(super::read_import_sidecar(&small).as_deref(), Some("<x/>"));
+        // sparse: no disk is used for the length
+        let huge = dir.join("huge.xmp");
+        std::fs::File::create(&huge).unwrap().set_len(super::SIDECAR_READ_MAX + 1).unwrap();
+        assert_eq!(super::read_import_sidecar(&huge), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A JPEG whose path is now a FIFO with no writer is an error, not a wait for one (#5535). Read on a thread, so
     /// that a regression fails here instead of hanging the run.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -2064,7 +2489,10 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t", false, false).is_err());
+        assert!(
+            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();
@@ -2079,7 +2507,15 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, "not xml at all").unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        let (data, merged, backup) = super::sidecar_contents(&path, fresh.clone(), "t", false, false).unwrap();
+        let (data, merged, backup) = super::sidecar_contents(
+            &path,
+            fresh.clone(),
+            "t",
+            false,
+            false,
+            &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] },
+        )
+        .unwrap();
         assert!(!merged && data == fresh);
         assert!(backup.is_some_and(|b| std::fs::read_to_string(b).unwrap() == "not xml at all"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -2099,7 +2535,10 @@ mod tests {
         let path = dir.join("a.xmp");
         std::fs::write(&path, &old).unwrap();
         let fresh = lightcraft_meta::write_xmp_lc(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() }, &[("settings", "{}")]);
-        assert!(super::sidecar_contents(&path, fresh, "t", false, false).is_err());
+        assert!(
+            super::sidecar_contents(&path, fresh, "t", false, false, &super::ProfileAtSave { known: true, at_read: Some("lc.color"), luts: &[] })
+                .is_err()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no backup was made");
         std::fs::remove_dir_all(dir).unwrap();
@@ -2180,11 +2619,27 @@ mod tests {
         let mut q = Photo::new(PhotoId(7), p.source.clone(), "IMG_1.jpg", "JPEG", 40, 30, "2026-01-01T00:00:00");
         q.captured = p.captured.clone();
         q.meta.gps = p.meta.gps;
-        assert!(merge_into(&mut q, &sc, "now"));
+        assert!(merge_into(&mut q, &sc, &[], "now").develop);
         assert_eq!(q.develop, p.develop);
         assert_eq!(q.meta, p.meta);
         assert_eq!((q.rating, q.flag, q.label), (p.rating, p.flag, p.label));
         assert_eq!(q.edited.as_deref(), Some("now"));
+    }
+
+    #[test]
+    fn a_sidecar_position_the_writer_rounded_leaves_the_photos_position_alone() {
+        // 48°51'29.6" from Exif: the writer's millionth-of-a-minute rounding reads back a slightly different f64
+        let mut p = photo();
+        p.meta.gps = Some((48.0 + 51.0 / 60.0 + 29.6 / 3600.0, 2.0 + 17.0 / 60.0 + 40.2 / 3600.0));
+        let sc = parse_sidecar(&sidecar_packet(&p, &lightcraft_catalog::Catalog::new()), crate::crs::Target::Rendered).unwrap();
+        let mut q = p.clone();
+        merge_into(&mut q, &sc, &[], "now");
+        assert_eq!(q.meta.gps, p.meta.gps);
+        // a sidecar that really moves the photo still wins
+        let mut moved = sc;
+        moved.gps = Some((48.86, 2.295));
+        merge_into(&mut q, &moved, &[], "now");
+        assert_eq!(q.meta.gps, Some((48.86, 2.295)));
     }
 
     #[test]
@@ -2193,7 +2648,7 @@ mod tests {
         let cat = lightcraft_catalog::Catalog::new();
         let r = crate::export::RightsOverride { creator: Some("Studio X".into()), copyright: Some(String::new()), ..Default::default() };
         let artist = |x: &str| lightcraft_meta::parse_xmp(x).unwrap().metadata;
-        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r)));
+        let over = artist(&sidecar_packet_with(&p, &cat, false, Some(&r), crate::export::MetadataPolicy::All));
         assert_eq!((over.artist.as_deref(), over.copyright.as_deref()), (Some("Studio X"), None));
         let plain = artist(&sidecar_packet(&p, &cat));
         assert_eq!((plain.artist.as_deref(), plain.copyright.as_deref()), (Some("Ann Lee"), Some("© 2026 Me")));
@@ -2227,7 +2682,7 @@ mod tests {
         develop.light.exposure = 1.25;
         develop.wb.temp = 7000.0;
         develop.geometry.upright = lightcraft_develop::Upright::Level;
-        assert!(merge_into(&mut p, &sc, "t"));
+        assert!(merge_into(&mut p, &sc, &[], "t").develop);
         assert_eq!(p.develop.light.exposure, 1.25);
         assert_eq!(p.develop.wb.temp, 7000.0);
         assert_eq!(p.develop.geometry.upright, lightcraft_develop::Upright::Level);
@@ -2244,7 +2699,7 @@ mod tests {
         assert_eq!((sc.rating, sc.flag, sc.label), (Some(0), Some(Flag::Reject), Some(Some(ColorLabel::Green))));
         let mut p = photo();
         let before = p.develop.clone();
-        assert!(merge_into(&mut p, &sc, "t"));
+        assert!(merge_into(&mut p, &sc, &[], "t").develop);
         assert_eq!(p.develop.light.exposure, -0.4);
         assert_eq!(p.develop.color.vibrance, 12.0);
         assert_eq!(p.develop.effects.clarity, before.effects.clarity, "crs partial keeps unrelated settings");

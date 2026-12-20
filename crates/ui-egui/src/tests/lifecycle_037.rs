@@ -2207,7 +2207,7 @@ fn disclosure_rows_publish_expanded_not_toggled() {
         let mut expanded = None;
         for _ in 0..3 {
             let mut output = ctx.run_ui(raw(egui::vec2(400.0, 300.0)), |ui| {
-                let _ = crate::widgets::section_header(ui, "test-section", "Light", open, None);
+                let _ = crate::widgets::section_header(ui, "test-section", "Light", open, None, false);
             });
             output.textures_delta.clear();
             if let Some(update) = output.platform_output.accesskit_update.take() {
@@ -2410,6 +2410,20 @@ fn background_preparation_advances_while_the_window_is_hidden() {
     let _ = ctx.run_logic(&visible, |ctx| app.logic(ctx));
     assert_eq!(app.prep_ticks, 3, "a shown pass advances it once");
 }
+
+/// #3947: the background preparation builds previews at Build Standard-Sized Previews' size (a
+/// chosen limit, else the standard 2560 px), so that build skips them instead of rendering them again.
+#[test]
+fn background_preparation_builds_at_the_standard_build_size() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let hidden = viewport_raw(egui::vec2(800.0, 600.0), false);
+    let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
+    assert_eq!(app.session.prep.edge, crate::state::STANDARD_PREVIEW_EDGE as usize);
+    app.ui.settings.preview_limit = 1600;
+    let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
+    assert_eq!(app.session.prep.edge, 1600, "a chosen limit");
+}
 /// CodeRabbit on #3077/#3080: a background build that couldn't start asks for a frame at its retry
 /// time, so the retry happens with no input and no other timed frame.
 #[test]
@@ -2450,6 +2464,8 @@ fn a_view_waiting_for_the_denoise_index_is_looked_at_without_further_input() {
     let paths: Vec<String> = photos.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
     // the view prepared in an earlier session, and remembered
     let mut s = lightcraft_engine::Session::new().with_fs();
+    // (at the size the app asks for: `background_prep` sets it on every pass, #3947)
+    s.prep.edge = crate::state::STANDARD_PREVIEW_EDGE as usize;
     s.open_library(&lib, false).unwrap();
     s.execute("library.import", &serde_json::json!({"paths": paths})).unwrap();
     s.execute("denoise.pump", &serde_json::json!({"pace": "pause"})).unwrap();
