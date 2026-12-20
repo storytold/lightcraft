@@ -77,22 +77,25 @@ error unless `wait: true` or `add: false` asks for a run in place.
 - `add: false` only reports. A run that adds spots is refused with an error while a develop interaction
   (a slider drag) is open on the photo, because its spots would be a preview with no undo step of their
   own; run it again after the interaction.
-- At most 400 spots per run. Findings outside the area or inside an existing spot are refused before
-  the detector caps its findings, so they do not use up the cap, and a second run adds only what the
-  cap left out of the first. A stroke longer than 16 radii is cut into several spots.
+- At most 400 spots per run. Findings outside the area, outside the photo (Geometry can push a part of the scan
+  out of it) or inside an existing spot are refused before the detector caps its findings, so they do not use up
+  the cap, and a second run adds only what the cap left out of the first. A stroke longer than 16 radii is cut
+  into several spots.
 - Each spot has its source chosen on the scan, beside the defect and clear of every other finding,
-  including the ones that get no spot (outside the area, covered, or left out by the cap). A defect with
-  no clear place near it gets no spot and is counted in `noSource`.
+  including the ones that get no spot (outside the area, covered, or left out by the cap). A part of a defect with
+  no clear place near it gets no spot, and the defect is counted in `noSource`. Among the clear places, one that
+  also avoids the marks the tests above refused goes first; when there is none, a source can lie on such a mark.
 - With a lens or Geometry warp the sources are checked where the spots are placed, against the spot itself and
   every other finding, and a spot takes the larger of the two scales at its place, so it covers a defect the
   warp stretches.
 - On a cropped photo the part of a spot that shows takes its source from inside the crop, because the render
   holds nothing past it. A crop changed after the run can leave a source outside.
-- The findings are read strongest first (equally strong ones in the order of the scan), 20,000 at a time.
-  Once the limit is reached the rest is not read and counts as `capped`, also where it lies outside the
-  area, and lines are grouped within each 20,000.
+- The findings are taken strongest first, equally strong ones in the order of the scan.
+- A run reads the 4 million strongest ridge pixels. A scan with more (texture or noise all over) gives
+  `truncated: true`: weaker marks may be missing, and searching an area reads them.
 - Result: `{spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow,
-  soft, line, parallel, duplicate, noSource}, capped}`.
+  soft, line, parallel, duplicate, noSource}, capped, truncated}`. The counts are of findings (a long scratch is one
+  finding and several spots): `duplicate` those that existing spots cover, `capped` those the limit left out.
 
 ## Limits
 
