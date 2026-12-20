@@ -255,6 +255,26 @@ fn luminance_nr_on_nonnegative_pixels_is_unchanged() {
     }
 }
 
+/// A Color Range pick in a dark, noisy neutral area is neutral, as the render shows it: the signed samples are
+/// clamped to black after noise reduction, not before, which would leave the noise's colour in the pick (#5639).
+#[test]
+fn a_colour_range_pick_in_a_noisy_shadow_is_neutral() {
+    let src = scene();
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(N, N);
+    let s = settings();
+    assert!(plan(&src, &info, &s, &req).signed_nr, "V19 keeps the RAW's signed samples");
+    let chroma = |p: [f64; 3]| p[1].hypot(p[2]);
+    let mut worst = 0f64;
+    // points in the plain shadow, away from the square, the fringe and the pupil
+    for (x, y) in [(200.0, 60.0), (160.0, 160.0), (220.0, 230.0), (130.0, 20.0)] {
+        let at = lightcraft_geom::Point::new(x / N as f64, y / N as f64);
+        let pick = crate::color_range_sample(&src, &info, &s, &req, at).unwrap();
+        worst = worst.max(chroma(pick));
+    }
+    assert!(worst < 0.01, "a neutral shadow picks a tint: chroma {worst}");
+}
+
 /// The noise at black is measured before noise reduction, so moving only Luminance NR keeps the measurement a render
 /// cached, while the white balance it is measured after does not (#5637).
 #[test]

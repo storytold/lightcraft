@@ -47,6 +47,7 @@ impl DcpProfile {
             profile: crate::profile::ProfileLook { gain_table_map: color.profile.gain_table_map.clone(), ..self.color.profile.clone() },
             kelvin_presets: color.kelvin_presets.clone(),
             wb_estimated: color.wb_estimated,
+            balanced_with: color.balanced_with,
         }
     }
 }
@@ -211,6 +212,7 @@ fn color_data(ifd0: &Ifd, raw: &Ifd, order: ByteOrder) -> ColorData {
         profile: profile_look(ifd0, raw, order),
         kelvin_presets: None,
         wb_estimated: false,
+        balanced_with: None,
     }
 }
 

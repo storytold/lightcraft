@@ -58,6 +58,7 @@ pub fn color_data(color: &FrameColor) -> ColorData {
                 profile: Default::default(),
                 kelvin_presets: None,
                 wb_estimated: false,
+                balanced_with: None,
             }
         }
     }
