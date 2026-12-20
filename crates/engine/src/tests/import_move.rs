@@ -884,3 +884,31 @@ fn copy_import_can_exceed_the_descriptor_limit() {
     assert_eq!(len(&r, "imported"), std::fs::read_dir(card).unwrap().count());
     println!("{CHILD}");
 }
+
+/// A rollback removes the files `place` made, and leaves one that another process put at the same path since (the
+/// photo or its sidecar), so it never deletes what is not ours.
+#[test]
+fn a_rollback_leaves_a_file_that_replaced_the_placed_one() {
+    let dir = temp_dir("rollback-replaced");
+    let (src, dst) = (dir.join("in"), dir.join("out"));
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("b.png"), 2);
+    std::fs::write(src.join("a.png.xmp"), xmp(3)).unwrap();
+    std::fs::write(src.join("b.png.xmp"), xmp(4)).unwrap();
+    let untouched = crate::import_move::place(&src.join("a.png"), &dst, "a.png", true).unwrap();
+    let replaced = crate::import_move::place(&src.join("b.png"), &dst, "b.png", true).unwrap();
+    assert_eq!((untouched.sidecars.len(), replaced.sidecars.len()), (1, 1));
+    // another file takes each path of `b.png`: written elsewhere and moved over it, as an editor saves
+    for (path, bytes) in [(&replaced.dst, b"other photo".to_vec()), (&replaced.sidecars[0].dst, b"other sidecar".to_vec())] {
+        let tmp = dir.join("tmp");
+        std::fs::write(&tmp, &bytes).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+    crate::import_move::rollback(&untouched);
+    crate::import_move::rollback(&replaced);
+    assert!(!untouched.dst.exists() && !untouched.sidecars[0].dst.exists(), "what was placed is removed");
+    assert_eq!(std::fs::read(&replaced.dst).unwrap(), b"other photo");
+    assert_eq!(std::fs::read(&replaced.sidecars[0].dst).unwrap(), b"other sidecar");
+    assert!(src.join("b.png").exists(), "the source is never touched");
+    let _ = std::fs::remove_dir_all(dir);
+}

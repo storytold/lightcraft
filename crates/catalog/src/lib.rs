@@ -273,6 +273,14 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         checked: String,
     },
+    /// The photo's profile when another app's XMP sidecar (one without LightCraft's develop settings) was last read into
+    /// it ([`Photo::sidecar_read_profile`]; `None` = none since, or a save wrote LightCraft's settings over it).
+    /// Bookkeeping: nothing a tally or a render depends on.
+    SetSidecarReadProfile {
+        id: PhotoId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+    },
     /// A raw's as-shot white balance (Kelvin, tint) as its file reads now: what a decode or Reload finds when the
     /// camera's colour matrices give the file a Kelvin scale it was imported without (issue #730). Bookkeeping,
     /// not an edit: the look does not change, only the As Shot readout.
@@ -1026,7 +1034,7 @@ impl Catalog {
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
-            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } => self.changes.now = Aspects::NONE,
+            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1331,6 +1339,10 @@ impl Catalog {
             Op::SetLensChecked { id, checked } => {
                 let p = self.photo_mut(id)?;
                 Op::SetLensChecked { id, checked: std::mem::replace(&mut p.lens_checked, checked) }
+            }
+            Op::SetSidecarReadProfile { id, profile } => {
+                let p = self.photo_mut(id)?;
+                Op::SetSidecarReadProfile { id, profile: std::mem::replace(&mut p.sidecar_read_profile, profile) }
             }
             Op::SetAsShotWb { id, wb } => {
                 if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
@@ -1664,6 +1676,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetEmbeddedLens { .. }
         | Op::SetLensChecked { .. }
         | Op::SetDngOrigin { .. }
+        | Op::SetSidecarReadProfile { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetSourceWb { .. }
         | Op::SetRating { .. }
@@ -1837,6 +1850,8 @@ mod tests_log_thread;
 mod tests_looping_albums;
 #[cfg(test)]
 mod tests_opened_folder;
+#[cfg(test)]
+mod tests_policy;
 #[cfg(test)]
 mod tests_repair;
 #[cfg(test)]

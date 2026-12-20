@@ -4,6 +4,24 @@ use super::settings_hash::with_process;
 use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef, THUMB_SIZES, face_edge, source_edge_needed, thumb_bucket};
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
 
+/// What a profile salt ([`crate::media::MediaCache::camera_profile_salt`]) adds to a 128-bit cache key: its low half, as a camera
+/// profile's 64-bit fingerprint always did, and its high half when it has one (an imported creative profile's 128-bit
+/// fingerprint), so the keys of renders with a camera profile stay as they were. Nothing for no profile.
+fn salt_profile(k: &mut Hasher128, salt: u128) {
+    if salt != 0 {
+        k.str("dcp").u64(salt as u64);
+        let high = (salt >> 64) as u64;
+        if high != 0 {
+            k.u64(high);
+        }
+    }
+}
+
+/// A profile salt folded into the 64 bits of an in-memory request key.
+fn fold_salt(salt: u128) -> u64 {
+    salt as u64 ^ (salt >> 64) as u64
+}
+
 impl crate::Session {
     /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
     /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
@@ -55,12 +73,19 @@ impl crate::Session {
     }
 
     /// A historical edit may need a different denoised source than the one indexed for the live edit.
-    fn snapshot_source(&mut self, p: &Photo, settings: &Arc<DevelopSettings>, level: SourceLevel) -> (SourceRef, u64) {
+    ///
+    /// `temporary`: the render is a preview of settings the photo may never get (a preset hovered, a thumbnail of a
+    /// preset or profile). A picture that differs from the photo's by Remove Hot Pixels alone is then only used when
+    /// it is already made: such settings are common, and making it would run the whole model inside the render.
+    fn snapshot_source(&mut self, p: &Photo, settings: &Arc<DevelopSettings>, level: SourceLevel, temporary: bool) -> (SourceRef, u64) {
         let mut q = p.clone();
         q.develop = settings.clone();
-        if settings.denoise_amount() > 0.0 && settings.enhance.denoise_model != p.develop.enhance.denoise_model {
+        // (another model, or Remove Hot Pixels switched the other way, has a denoised picture of its own: #5650)
+        let other_model = settings.enhance.denoise_model != p.develop.enhance.denoise_model;
+        if settings.denoise_amount() > 0.0 && (other_model || settings.removes_hot_pixels() != p.develop.removes_hot_pixels()) {
             self.denoise_refresh_active(false);
-            let wanted = self.denoise_for_settings(&q, settings, self.denoise_auto()).ok().flatten();
+            let make_missing = self.denoise_auto() && (other_model || !temporary);
+            let wanted = self.denoise_for_settings(&q, settings, make_missing).ok().flatten();
             let salt = wanted.as_ref().map_or(0, |(s, _)| Hasher128::new().str(&s.key).finish().0 as u64 | 1);
             let mut source = self.media.source_ref_uncached(&q, level);
             if let SourceRef::File { denoise, .. } = &mut source {
@@ -90,7 +115,7 @@ impl crate::Session {
         });
         // the Before side develops with the Before settings' camera profile (or none), not the edit's
         let (source, denoise_salt) = if before {
-            self.snapshot_source(&p, &settings, level)
+            self.snapshot_source(&p, &settings, level, false)
         } else {
             (self.media.source_ref(&p, level), self.media.denoise_salt(id, &settings))
         };
@@ -108,7 +133,7 @@ impl crate::Session {
         // AI Defringe's correction, when it is on and made: its key is part of the render's
         let ai_defringe = if before { None } else { self.aidefringe_for_render(&p, &settings, false).ok().flatten() };
         let salt = denoise_salt ^ ai_defringe.as_ref().map_or(0, |a| a.key().rotate_left(11));
-        let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
+        let profile_salt = self.media.camera_profile_salt(&p, &settings.profile.id);
         let lens = super::quick::lens_key(&p);
         let smart_wb = self.smart_wb_key(&p);
         let key = settings_hash
@@ -120,7 +145,7 @@ impl crate::Session {
             ^ content.rotate_left(17)
             ^ salt
             ^ self.denoise.texture_epoch(denoise_salt)
-            ^ profile_salt.rotate_left(29)
+            ^ fold_salt(profile_salt).rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)
             ^ smart_wb.rotate_left(47);
@@ -133,9 +158,7 @@ impl crate::Session {
                 k.u64(salt);
             }
             // (likewise an imported camera profile's file: deleted or replaced, the thumbnail renders afresh)
-            if profile_salt != 0 {
-                k.str("dcp").u64(profile_salt);
-            }
+            salt_profile(&mut k, profile_salt);
             // (likewise a database lens profile: thumbnails of every other photo keep their keys)
             if lens != 0 {
                 k.u64(lens);
@@ -166,7 +189,7 @@ impl crate::Session {
             level,
             source,
             origin: p.source.clone(),
-            info: source_info(&p),
+            info: self.media.with_profiles_for(&p, source_info(&p)),
             settings,
             request,
             key,
@@ -193,13 +216,13 @@ impl crate::Session {
         // the source as these settings develop it: another camera profile (or none) decodes anew
         let mut p = (**self.catalog.photo(id)?).clone();
         job.settings = Arc::new(settings.clone());
-        let (source, denoise_salt) = self.snapshot_source(&p, &job.settings, job.level);
+        let (source, denoise_salt) = self.snapshot_source(&p, &job.settings, job.level, true);
         job.source = source;
         p.develop = job.settings.clone();
         job.ai_defringe = self.aidefringe_for_render(&p, settings, false).ok().flatten();
         // (the imported camera profile's file is in the key, as in `render_job`'s: a profile file replaced under the
         // same id is a new picture)
-        let profile_salt = self.media.camera_profile_salt(&settings.profile.id);
+        let profile_salt = self.media.camera_profile_salt(&p, &settings.profile.id);
         // (the photo's database lens profile stays part of it: a profile looked up again renders afresh)
         let lens = self.catalog.photo(id).map_or(0, |p| super::quick::lens_key(p));
         let decoder = super::quick::decoder_key(&p);
@@ -211,7 +234,7 @@ impl crate::Session {
             ^ ((max_h as u64) << 20)
             ^ (apply_crop as u64)
             ^ (job.level as u64) << 60
-            ^ profile_salt.rotate_left(29)
+            ^ fold_salt(profile_salt).rotate_left(29)
             ^ lens.rotate_left(37)
             ^ decoder.rotate_left(43)
             ^ self.smart_wb_key(&p).rotate_left(47)
@@ -234,7 +257,7 @@ impl crate::Session {
 
     /// Cache key of a variant thumbnail ([`Self::variant_job`]).
     /// `profile_salt`: [`MediaCache::camera_profile_salt`] of `settings`' profile.
-    pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize, profile_salt: u64) -> Hash128 {
+    pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize, profile_salt: u128) -> Hash128 {
         let mut k = Hasher128::new();
         k.str(&content_key(p))
             .str("variant")
@@ -242,9 +265,7 @@ impl crate::Session {
             .u64(edge as u64)
             .u64(RENDER_CACHE_VERSION);
         with_process(&mut k, settings).u64(crate::camera_profiles::cache_key());
-        if profile_salt != 0 {
-            k.str("dcp").u64(profile_salt);
-        }
+        salt_profile(&mut k, profile_salt);
         let lens = super::quick::lens_key(p);
         if lens != 0 {
             k.u64(lens);
@@ -266,12 +287,12 @@ impl crate::Session {
         let edge = edge.clamp(16, SourceLevel::Thumb.max_edge());
         let level = SourceLevel::Thumb;
         let settings = Arc::new(settings.clone());
-        let (source, denoise_salt) = self.snapshot_source(&p, &settings, level);
+        let (source, denoise_salt) = self.snapshot_source(&p, &settings, level, true);
         p.develop = settings.clone();
         // with AI Defringe's correction when these settings use it and it is made
         let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();
         let base = Self::with_ai_defringe(
-            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
+            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&p, &settings.profile.id)),
             ai_defringe.as_ref(),
         );
         let smart_wb = self.smart_wb_key(&p);
@@ -288,7 +309,7 @@ impl crate::Session {
             level,
             source,
             origin: p.source.clone(),
-            info: source_info(&p),
+            info: self.media.with_profile_for(&p, &settings.profile.id, source_info(&p)),
             settings,
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64) ^ self.denoise.texture_epoch(denoise_salt),
@@ -342,7 +363,7 @@ impl crate::Session {
         // the photo's own look, so with its AI Defringe correction when it is on and made
         let ai_defringe = self.aidefringe_for_render(&p, &settings, false).ok().flatten();
         let base = Self::with_ai_defringe(
-            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&settings.profile.id)),
+            Self::variant_key(&p, &settings, edge, self.media.camera_profile_salt(&p, &settings.profile.id)),
             ai_defringe.as_ref(),
         );
         let smart_wb = self.smart_wb_key(&p);
@@ -358,7 +379,7 @@ impl crate::Session {
             level,
             source,
             origin: p.source.clone(),
-            info: source_info(&p),
+            info: self.media.with_profiles_for(&p, source_info(&p)),
             settings: Arc::new(settings),
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64),
@@ -418,16 +439,14 @@ impl crate::Session {
     /// correction, wherever it is).
     pub(crate) fn original_view_key(&self, p: &Photo, apply_crop: bool, settings_hash: u64, defringe: u64) -> Hash128 {
         let salt = self.media.denoise_salt(p.id, &p.develop) ^ defringe.rotate_left(11);
-        let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
+        let profile_salt = self.media.camera_profile_salt(p, &p.develop.profile.id);
         let mut k = Hasher128::new();
         k.str(&content_key(p)).str("view").u64(settings_hash).u64(apply_crop as u64).u64(RENDER_CACHE_VERSION);
         with_process(&mut k, &p.develop).u64(crate::camera_profiles::cache_key());
         if salt != 0 {
             k.u64(salt);
         }
-        if profile_salt != 0 {
-            k.str("dcp").u64(profile_salt);
-        }
+        salt_profile(&mut k, profile_salt);
         let lens = super::quick::lens_key(p);
         if lens != 0 {
             k.u64(lens);
@@ -555,7 +574,7 @@ impl crate::Session {
         let p = self.catalog.photo(id)?.clone();
         let small = self.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1])?;
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
-        let profile_salt = self.media.camera_profile_salt(&p.develop.profile.id);
+        let profile_salt = self.media.camera_profile_salt(&p, &p.develop.profile.id);
         let (salted, original) = self.view_keys(&p, apply_crop);
         let cached = original.into_iter().chain([salted]).map(|k| (self.media.rendered.clone(), k)).collect();
         // (the photo too: a virtual copy shares the file and, unedited, the settings)
@@ -565,7 +584,7 @@ impl crate::Session {
             .u64(p.develop.hash64() ^ crate::files::hot_pixel_key(&p.develop))
             .u64(apply_crop as u64)
             .u64(id.0)
-            .u64(profile_salt)
+            .u64(fold_salt(profile_salt))
             .finish();
         let key = h.0 as u64 ^ super::quick::decoder_key(&p).rotate_left(43) ^ self.smart_wb_key(&p).rotate_left(47);
         let embedded = self.embedded_of(&p).map(|(path, l)| (path, l, max_edge.clamp(1, SourceLevel::Preview.max_edge())));
@@ -819,7 +838,8 @@ impl crate::Session {
     fn source_info_of(&self, photo: &Photo) -> SourceInfo {
         let profile = self.media.camera_profile_of(photo).map(|(tag, _)| tag);
         let lens = super::cache::chosen_lens(photo);
-        self.media.source_facts(photo.id, source_info(photo), profile.as_deref(), lens.as_deref())
+        let facts = self.media.source_facts(photo.id, source_info(photo), profile.as_deref(), lens.as_deref());
+        self.media.with_profiles_for(photo, facts)
     }
 
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
@@ -862,7 +882,7 @@ impl crate::Session {
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour
                     let facts = match r.info {
-                        Some(_) => r.info_or(photo.as_deref().map(source_info).unwrap_or_default()),
+                        Some(_) => r.info_or(photo.as_deref().map(|p| self.media.with_profiles_for(p, source_info(p))).unwrap_or_default()),
                         None => photo.as_deref().map(|p| self.source_info_of(p)).unwrap_or_default(),
                     };
                     if stores {

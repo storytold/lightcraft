@@ -6,7 +6,8 @@ use std::path::Path;
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_develop::presets::PresetFallbacks;
-use lightcraft_develop::{DevelopSettings, Preset};
+use lightcraft_develop::{DevelopSettings, Preset, Profile};
+use lightcraft_pipeline::imported::PhotoCamera;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -253,10 +254,18 @@ pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
 /// How long a preview whose photo didn't load stands before the photo is read again.
 pub(crate) const AUTO_WB_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Whether the Auto white balance worked out for settings `a` is the one for `b`: the same white balance as asked, the
+/// same positive of the scan, and the same camera profile and hot pixel setting the file is read with. Other settings
+/// (a slider, a crop) change no pixel the Auto is measured on.
+fn same_auto(a: &DevelopSettings, b: &DevelopSettings) -> bool {
+    a.wb == b.wb && crate::cmd::converts_alike(a, b) && a.profile == b.profile && a.removes_hot_pixels() == b.removes_hot_pixels()
+}
+
 impl Session {
     /// The settings after applying `preset` to photo `id` at `amount`: [`Session::preset_composed`], and
     /// for a photo on Auto that the preset converts differently, the Auto white balance of that positive
-    /// (as the commit of an edit works it out: [`Session::refresh_auto_wb`]). The UI's hover previews and
+    /// (as the commit of an edit works it out: [`Session::refresh_auto_wb`]), also when the preset's Auto comes from
+    /// another photo. The UI's hover previews and
     /// thumbnails use this, so hovering shows what a click commits. A preset that converts alike costs
     /// nothing more; the others are worked out once and remembered ([`Session::auto_wb_memo`]).
     pub fn preset_applied(&mut self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
@@ -266,22 +275,40 @@ impl Session {
         // a preset that names only the balance choice measures the scan again, as `preset.apply` does
         let names = preset.settings.get("negative").and_then(serde_json::Value::as_object).is_some_and(|n| n.contains_key("measured"));
         let remeasure = crate::cmd::choice_needs_measuring(&current, &d, names);
-        if !remeasure && (d.wb.mode != lightcraft_develop::WbMode::Auto || crate::cmd::converts_alike(&current, &d)) {
+        // (a preset that names white balance numbers and no mode, on a photo on Auto, stores them as they are:
+        // `preset.apply` keeps them, and so does the preview)
+        let keeps_numbers = crate::cmd::preset_keeps_wb_numbers(&preset.settings, &current, &d);
+        if !remeasure && (keeps_numbers || !crate::needs_own_auto(&current, &d)) {
             return Some(d);
         }
         let profiles = self.media.camera_profiles_stamp();
         let denoised = self.denoise.generation;
-        if self.auto_wb_memo_at != self.catalog.revision || self.auto_wb_memo_profiles != profiles || self.auto_wb_memo_denoise != denoised {
+        // (an edit that changes only develop settings, a slider step say, leaves the pixels as they were: the entries
+        // that ask for the same Auto stand, see `same_auto`)
+        let develop_only = self.auto_wb_memo_at == self.catalog.revision
+            || self
+                .catalog
+                .aspects_since(self.auto_wb_memo_at)
+                .is_some_and(|a| a == lightcraft_catalog::Aspects::NONE || a == lightcraft_catalog::Aspects::DEVELOP);
+        if !develop_only || self.auto_wb_memo_profiles != profiles || self.auto_wb_memo_denoise != denoised {
             self.auto_wb_memo.clear();
         }
+        self.auto_wb_memo_at = self.catalog.revision;
         // (a failed one is dropped once it is old enough, to be tried again)
         self.auto_wb_memo.retain(|(_, _, _, failed, _)| failed.is_none_or(|at| at.elapsed() < AUTO_WB_RETRY));
         // (keyed by whether the scan is measured again too: a preset that names the current measurement composes to
         // the same settings as one that doesn't, and only the second one measures)
-        if let Some((_, _, done, _, _)) =
-            self.auto_wb_memo.iter().find(|(photo, asked, _, _, again)| *photo == id && *asked == d && *again == remeasure)
+        if let Some((_, asked, done, _, _)) = self
+            .auto_wb_memo
+            .iter()
+            .find(|(photo, asked, _, _, again)| *photo == id && *again == remeasure && (*asked == d || (!remeasure && same_auto(asked, &d))))
         {
-            return Some(done.clone());
+            if *asked == d {
+                return Some(done.clone());
+            }
+            // (the Auto is the only thing the read changes)
+            d.wb = done.wb;
+            return Some(d);
         }
         let asked = d.clone();
         // (a photo whose pixels don't load is remembered too, with the white balance it had: it is tried once
@@ -291,10 +318,9 @@ impl Session {
             log::warn!("Measuring photo {} for a preview: {e}", id.0);
             d = (*current).clone();
             Some(web_time::Instant::now())
-        } else if d.wb.mode == lightcraft_develop::WbMode::Auto
-            && !crate::cmd::converts_alike(&current, &d)
-            && let Err(e) = self.refresh_auto_wb(id, &current, &mut d)
-        {
+        } else if crate::cmd::preset_keeps_wb_numbers(&preset.settings, &current, &d) {
+            None
+        } else if let Err(e) = self.refresh_auto_wb(id, &current, &mut d) {
             log::warn!("Auto white balance on photo {}: {e}", id.0);
             Some(web_time::Instant::now())
         } else {
@@ -311,7 +337,11 @@ impl Session {
         Some(d)
     }
 
-    /// The settings after applying `preset` to photo `id` at `amount`, an Auto white balance as the photo has it.
+    /// The settings after applying `preset` to photo `id` at `amount`, an Auto white balance as the preset carries it.
+    /// The numbers of a preset on Auto are those of the photo it was saved from: they are the result's white balance
+    /// here, and the callers that store the result work out the photo's own (the commit of `preset.apply` on a photo
+    /// in the catalog, and the import commit on its new records, whose pixels it reads first).
+    ///
     /// The settings the preset names are computed on the photo's import state ([`lightcraft_catalog::Photo::import_defaults`])
     /// when a default preset recorded one (`import_look`); a photo without one (its settings came
     /// from an XMP sidecar or a catalog import, which record none) composes them on its current
@@ -323,12 +353,18 @@ impl Session {
     /// Quiet: the panel calls this for every visible row on every frame, so a preset that falls back
     /// is reported by the `preset.apply` command only ([`Session::preset_composed_reporting`]).
     pub fn preset_composed(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<DevelopSettings> {
-        self.preset_composed_reporting(id, preset, amount).map(|(next, _)| next)
+        self.preset_composed_reporting(id, preset, amount).map(|(d, _, _)| d)
     }
 
-    /// [`Session::preset_composed`], also telling what fell back to the photo's own settings, for the
-    /// explicit apply to report once.
-    pub fn preset_composed_reporting(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<(DevelopSettings, PresetFallbacks)> {
+    /// [`Self::preset_composed`], and whether the photo kept its own profile because the preset's is made for another
+    /// camera than the photo's ([`Self::profile_fits_photo`]).
+    pub fn preset_composed_kept(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<(DevelopSettings, bool)> {
+        self.preset_composed_reporting(id, preset, amount).map(|(d, kept, _)| (d, kept))
+    }
+
+    /// [`Self::preset_composed_kept`], also telling what fell back to the photo's own settings, for the explicit apply
+    /// to report once.
+    pub fn preset_composed_reporting(&self, id: PhotoId, preset: &Preset, amount: f64) -> Option<(DevelopSettings, bool, PresetFallbacks)> {
         let current = self.develop_of(id)?;
         let photo = self.catalog.photo(id)?;
         // The original is read only below 100 %: the panel asks for every visible row at 100 % on
@@ -337,7 +373,8 @@ impl Session {
         // the photo's source is read only for a preset that needs it (one white balance number):
         // the panel asks for every visible row on every frame
         let info = if crate::cmd::wb_partial_names_one_field(&preset.settings) { self.source_info(id) } else { Default::default() };
-        Some(apply_preset_to_photo_reporting(preset, &current, original.as_ref(), amount, &info))
+        let fits = |profile: &str| profile_fits(&self.lut_profiles, profile, photo_camera(&photo.meta));
+        Some(apply_preset_to_photo_reporting(preset, &current, original.as_ref(), amount, &info, &fits))
     }
 
     /// Add imported presets. Identical presets (same name, group and settings) already present are
@@ -740,15 +777,109 @@ impl Session {
         self.profile_recent.truncate(RECENT_PROFILES);
     }
 
-    /// The profile menu: favourites, recent, then every group (`profiles.menu`).
+    /// The photo the profile menu is for (the active one): a creative profile made for another camera is left out of
+    /// it.
+    fn menu_photo(&self) -> Option<lightcraft_catalog::PhotoId> {
+        self.selection.active.or_else(|| self.selection.ids.first().copied()).filter(|id| self.catalog.photo(*id).is_some())
+    }
+
+    /// Whether profile `id` can go on photo `photo`: every profile but an imported one made for another camera than the
+    /// photo's (`crs:CameraModelRestriction`), which would render as no profile there. The one rule the profile lists
+    /// ([`Self::offered_profiles`], [`Self::offered_shortcuts`]), `develop.profile` and the edits that carry a profile
+    /// to other photos (Auto Sync, Sync and Paste Settings, [`Self::carried_onto`]) go by.
+    pub fn profile_fits_photo(&self, id: &str, photo: lightcraft_catalog::PhotoId) -> bool {
+        let camera = self.catalog.photo(photo).map(|p| photo_camera(&p.meta)).unwrap_or_default();
+        profile_fits(&self.lut_profiles, id, camera)
+    }
+
+    /// `partial` (settings carried from another photo or a preset onto photo `photo`, whose settings are `current`)
+    /// applied to `current`, without its profile group when the profile it carries can't go on the photo
+    /// ([`Self::profile_fits_photo`]): the photo keeps its own profile and Amount (the whole group) and takes the rest.
+    /// The carried profile is the partial's own `profile.id`, else `source` (the profile of the photo the edit comes
+    /// from: an Auto Sync delta that changes only the Amount names no id). A photo kept so is counted for the running
+    /// command's result (`keptOwnProfile`, [`Session::kept_own_profile`], decided by [`kept_own_profile`]). The one
+    /// place Sync, Paste, Paste from Previous and Auto Sync decide this ([`profile_left_out`]).
+    pub fn carried_onto(
+        &self,
+        photo: lightcraft_catalog::PhotoId,
+        source: Option<&str>,
+        current: &DevelopSettings,
+        partial: &Value,
+    ) -> DevelopSettings {
+        let camera = self.catalog.photo(photo).map(|p| photo_camera(&p.meta)).unwrap_or_default();
+        let asked = lightcraft_develop::apply_partial(current, partial, 1.0);
+        if !profile_left_out(partial, source, &|id| profile_fits(&self.lut_profiles, id, camera)) {
+            return asked;
+        }
+        let fitted = lightcraft_develop::apply_partial(current, &without_profile(partial), 1.0);
+        if kept_own_profile(&current.profile, &asked.profile, &fitted.profile) {
+            self.note_kept_own_profile(photo);
+        }
+        fitted
+    }
+
+    /// Why profile `id` can't go on photo `photo` ([`Self::profile_fits_photo`]), naming the camera it is made for and
+    /// the photo's: `None` when it can. A request that names the profile for one photo (`develop.profile`,
+    /// `develop.merge`) is refused with this.
+    pub fn profile_misfit(&self, id: &str, photo: lightcraft_catalog::PhotoId) -> Option<String> {
+        if self.profile_fits_photo(id, photo) {
+            return None;
+        }
+        let p = self.lut_profiles.iter().find(|x| x.id == id)?;
+        let model = p.camera_model().unwrap_or_default();
+        let camera = self.catalog.photo(photo).map(|ph| ph.meta.camera.clone()).unwrap_or_default();
+        // (a photo whose camera isn't recorded fits every profile: this one's camera is another)
+        Some(format!("profile “{}” is made for the {model} only; this photo is from {camera}", p.name))
+    }
+
+    /// [`Self::imported_profiles`] as the profile menu and browser offer them for the active photo: without those
+    /// made for another camera than its own.
+    pub fn offered_profiles(&self) -> Vec<(String, String, String)> {
+        let mut imported = self.imported_profiles();
+        if let Some(photo) = self.menu_photo() {
+            imported.retain(|(id, _, _)| self.profile_fits_photo(id, photo));
+        }
+        imported
+    }
+
+    /// The profiles of `ids` (the favourites or the recent ones) the profile menu and browser offer for the active
+    /// photo, as (id, name, group): built-in profiles and those of [`Self::offered_profiles`]. The list itself is
+    /// kept: a profile made for another camera comes back while a photo from its camera is active.
+    pub fn offered_shortcuts(&self, ids: &[String]) -> Vec<(String, String, String)> {
+        let imported = self.offered_profiles();
+        ids.iter()
+            .filter_map(|id| match profile(id) {
+                Some(p) => Some((p.id.to_string(), p.name.to_string(), p.group.to_string())),
+                None => imported.iter().find(|p| &p.0 == id).cloned(),
+            })
+            .collect()
+    }
+
+    /// What is said about imported profile `id` in the profile menu and browser: its colour table's state and why,
+    /// the camera it is made for (the fields of [`crate::cmd::lut_profiles::LutProfile::report_fields`]); `None` for
+    /// any other profile.
+    pub fn imported_profile_report(&self, id: &str) -> Option<Value> {
+        let p = self.lut_profiles.iter().find(|p| p.id == id)?;
+        let mut v = json!({"id": p.id});
+        p.report_fields_in(&mut v, &self.media.imported_profiles);
+        Some(v)
+    }
+
+    /// The profile menu: favourites, recent, then every group (`profiles.menu`). An imported profile made for one camera
+    /// (`cameraModel`) is offered only while the photo it is for is from that camera.
     pub fn profile_menu(&self) -> Value {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
-        let imported = self.imported_profiles();
+        let imported = self.offered_profiles();
+        let fits = |id: &str| imported.iter().any(|p| p.0 == id) || !self.lut_profiles.iter().any(|p| p.id == id);
         let imported_item = |(id, name, group): &(String, String, String)| {
             let mut v = json!({"id": id, "name": name, "group": group, "favorite": self.profile_favorites.contains(id), "imported": true});
             if let Some(d) = self.dcp_profiles.iter().find(|d| &d.id == id) {
                 v["cameraModel"] = json!(d.camera_model);
+            }
+            // (its colour table's state and why, the camera it is made for, and all of it in words: `note`)
+            if let Some(p) = self.lut_profiles.iter().find(|p| &p.id == id) {
+                p.report_fields_in(&mut v, &self.media.imported_profiles);
             }
             v
         };
@@ -759,7 +890,7 @@ impl Session {
             .map(|g| json!({"name": g, "profiles": PROFILES.iter().filter(|p| p.group == g).map(item).collect::<Vec<_>>()}))
             .collect();
         // imported LUT profiles by their groups, then camera profiles
-        let mut lut_groups: Vec<&str> = self.lut_profiles.iter().map(|p| p.group.as_str()).collect();
+        let mut lut_groups: Vec<&str> = self.lut_profiles.iter().filter(|p| fits(&p.id)).map(|p| p.group.as_str()).collect();
         lut_groups.sort_unstable();
         lut_groups.dedup();
         // the camera profiles' group once, last (a LUT group of the same name joins it rather than showing twice)
@@ -779,11 +910,25 @@ impl Session {
     }
 }
 
+/// Whether `preset` names the Auto white balance mode: what it stores for it are the numbers of the photo it was saved
+/// from, so the photo that gets it needs its own ([`Session::preset_applied`], the import commit).
+pub(crate) fn preset_brings_auto_wb(preset: &Preset) -> bool {
+    preset.settings.get("wb").and_then(|w| w.get("mode")).and_then(Value::as_str) == Some("auto")
+}
+
+/// Whether `preset` names any white balance field (mode, temperature, tint or scale).
+pub(crate) fn preset_names_wb(preset: &Preset) -> bool {
+    preset.settings.get("wb").and_then(Value::as_object).is_some_and(|w| ["mode", "temp", "tint", "scale"].iter().any(|k| w.contains_key(*k)))
+}
+
 /// Apply `preset` to a photo's settings `current` at `amount` (1.0 = 100 %), composing on
 /// `original` (the photo's import state; `None`: `current` itself, see [`Preset::apply_on`]): the
 /// one path every caller that puts a preset on a photo takes (the `preset.apply` command,
 /// thumbnails and hover previews through [`Session::preset_applied`], importing with a preset,
-/// import defaults), so all of them show and store the same result.
+/// import defaults), so all of them show and store the same result. A preset on Auto gives the photo
+/// the numbers of the photo it was saved from, not this photo's Auto: the callers that store the result
+/// work that out on the photo's pixels afterwards (the commit of `preset.apply`, and the import commit
+/// for its new records), and [`Session::preset_applied`] does for the previews.
 ///
 /// `info` is the photo's source: a hand-written preset may name one white balance number only, and
 /// then it means what a one-field partial means (`prepare_photo_for_wb_partial`, shared with
@@ -793,14 +938,20 @@ impl Session {
 /// was, before any preparation, so a preview at nothing never turns As Shot into Custom; with one,
 /// 0 % is the import state's value for each setting the preset names ([`Preset::apply_on`]). A NaN
 /// `amount` changes nothing.
+///
+/// `fits` says whether a profile can go on the photo ([`profile_fits`]): a preset whose profile is made for another
+/// camera than the photo's leaves the photo its own profile and Amount (it would render as no profile there) and
+/// applies the rest; the `bool` returned says so, for the command's report.
 pub fn apply_preset_to_photo(
     preset: &Preset,
     current: &DevelopSettings,
     original: Option<&DevelopSettings>,
     amount: f64,
     info: &lightcraft_pipeline::SourceInfo,
-) -> DevelopSettings {
-    apply_preset_to_photo_reporting(preset, current, original, amount, info).0
+    fits: &dyn Fn(&str) -> bool,
+) -> (DevelopSettings, bool) {
+    let (next, kept, _) = apply_preset_to_photo_reporting(preset, current, original, amount, info, fits);
+    (next, kept)
 }
 
 /// [`apply_preset_to_photo`], also telling what fell back ([`Preset::apply_on_reporting`]). Logs
@@ -811,19 +962,121 @@ pub fn apply_preset_to_photo_reporting(
     original: Option<&DevelopSettings>,
     amount: f64,
     info: &lightcraft_pipeline::SourceInfo,
-) -> (DevelopSettings, PresetFallbacks) {
+    fits: &dyn Fn(&str) -> bool,
+) -> (DevelopSettings, bool, PresetFallbacks) {
     if amount.is_nan() || (amount <= 0.0 && original.is_none()) {
-        return (current.clone(), PresetFallbacks::default());
+        return (current.clone(), false, PresetFallbacks::default());
     }
     let prepared = crate::cmd::prepare_photo_for_wb_partial(current, &preset.settings, info);
     let on_kelvin_scale = prepared.is_some() && info.raw && !info.relative_wb;
     let base = prepared.as_ref().unwrap_or(current);
     let prepared_original = original.map(|o| crate::cmd::prepare_photo_for_wb_partial(o, &preset.settings, info).unwrap_or_else(|| o.clone()));
-    let (mut next, fallbacks) = preset.apply_on_reporting(base, prepared_original.as_ref().unwrap_or(base), amount);
-    if on_kelvin_scale {
-        lightcraft_pipeline::local::normalize_wb(&mut next, info);
+    let apply = |preset: &Preset| {
+        let (mut next, fallbacks) = preset.apply_on_reporting(base, prepared_original.as_ref().unwrap_or(base), amount);
+        if on_kelvin_scale {
+            lightcraft_pipeline::local::normalize_wb(&mut next, info);
+        }
+        (next, fallbacks)
+    };
+    // the profile the preset composes at `amount` decides (below half Amount that is the import state's, not the
+    // preset's: [`Preset::apply_on`]): one that can't go on the photo is left out whole (its Amount too), and the photo
+    // keeps its own, as the commit does ([`fit_profile`]), so the preview is what is stored. The preset's own profile
+    // that can't go on the photo is left out as well whenever the photo's would change, an Amount carried alone on it
+    // included. The photo kept its own only when the preset would have changed it ([`kept_own_profile`]: at 0 % it would
+    // not)
+    let (asked, asked_fallbacks) = apply(preset);
+    let choice = |p: &Profile| (p.id.clone(), p.amount);
+    let changes = choice(&asked.profile) != choice(&current.profile);
+    if fits(&asked.profile.id) || !(changes || profile_left_out(&preset.settings, None, fits)) {
+        return (asked, false, asked_fallbacks);
     }
-    (next, fallbacks)
+    let (fitted, fallbacks) = apply(&Preset { settings: without_profile(&preset.settings), ..preset.clone() });
+    let kept = kept_own_profile(&current.profile, &asked.profile, &fitted.profile);
+    (fitted, kept, fallbacks)
+}
+
+/// Whether a photo kept its own profile because the one carried to it can't go on it, decided from the settings: `own`
+/// is its profile group before the edit, `asked` the group the edit would have given it without the camera rule, and
+/// `fitted` the group it has after. Counted only when the edit would have changed the profile and the photo ends with
+/// its own. The one rule every `keptOwnProfile` report goes by (commands, sidecar reads, file and catalogue imports).
+pub fn kept_own_profile(own: &Profile, asked: &Profile, fitted: &Profile) -> bool {
+    // (the profile and its Amount: the raw's own local tone mapping is carried whatever the profile)
+    let choice = |p: &Profile| (p.id.clone(), p.amount);
+    choice(asked) != choice(own) && choice(fitted) == choice(own)
+}
+
+/// The camera rule where settings are written for a photo from `camera` whose profile group is `own`: `next` keeps
+/// `own` when the profile it names is an imported one made for another camera ([`profile_fits`]) and isn't the photo's
+/// own. Returns whether it did ([`kept_own_profile`]). [`crate::sidecar::merge_into`] and [`Session::develop_op`] (the
+/// commit of every edit) apply it, so no edit puts a profile on a photo that renders without it (a photo whose own profile
+/// stopped fitting, imported again for another camera, keeps it: an edit doesn't take the photo's choice away).
+pub fn fit_profile<'a>(
+    luts: &[crate::cmd::lut_profiles::LutProfile],
+    camera: impl Into<PhotoCamera<'a>>,
+    own: &Profile,
+    next: &mut DevelopSettings,
+) -> bool {
+    if next.profile.id == own.id || profile_fits(luts, &next.profile.id, camera) {
+        return false;
+    }
+    let asked = std::mem::replace(&mut next.profile, own.clone());
+    // (the profile and its Amount stay the photo's own; the raw's own local tone mapping is the edit's)
+    next.profile.camera_local_tone = asked.camera_local_tone;
+    kept_own_profile(own, &asked, &next.profile)
+}
+
+/// Whether a photo whose edits come in steps (an import: the default preset, the sidecar, an import preset, the
+/// catalogue's settings) still kept its own profile after a step that took its profile group from `before` to
+/// `after`, the step itself keeping it (`step_kept`) or not: a later step that changes the profile or its Amount ends
+/// it; one that changes only the raw's own local tone mapping doesn't (the choice [`kept_own_profile`] compares).
+pub fn still_kept(kept: bool, before: &Profile, after: &Profile, step_kept: bool) -> bool {
+    step_kept || (kept && before.id == after.id && before.amount == after.amount)
+}
+
+/// Whether the profile group of `partial` (settings carried onto a photo) is left out because the profile it carries
+/// can't go on that photo (`fits`, [`profile_fits`]): the carried profile is `partial`'s `profile.id`, else `source`
+/// (the profile of the photo the edit comes from). A partial without a profile group carries none. The one rule
+/// [`Session::carried_onto`] and [`apply_preset_to_photo`] go by: what decides is the profile carried, not whether
+/// the target's own profile id would change, so an Amount carried alone never moves a profile the photo kept.
+pub fn profile_left_out(partial: &Value, source: Option<&str>, fits: &dyn Fn(&str) -> bool) -> bool {
+    // (a profile group that carries neither the profile nor its Amount, the raw's own local tone mapping alone, carries
+    // nothing the camera rule is about)
+    let Some(group) = partial.get("profile").filter(|g| PROFILE_CHOICE.iter().any(|k| g.get(k).is_some())) else { return false };
+    group.get("id").and_then(Value::as_str).or(source).is_some_and(|id| !fits(id))
+}
+
+/// What of a profile group names the profile and its strength: what the camera rule leaves out ([`without_profile`]).
+const PROFILE_CHOICE: [&str; 3] = ["id", "amount", "look"];
+
+/// `partial` without the profile it carries: its profile group's choice of profile and Amount ([`PROFILE_CHOICE`]).
+/// The rest of the group (the raw's own local tone mapping, `camera_local_tone`) is not the profile's and is carried
+/// as it is; a group left with nothing is dropped.
+fn without_profile(partial: &Value) -> Value {
+    let mut out = partial.clone();
+    if let Some(o) = out.as_object_mut() {
+        if let Some(g) = o.get_mut("profile").and_then(Value::as_object_mut) {
+            for k in PROFILE_CHOICE {
+                g.remove(k);
+            }
+        }
+        if o.get("profile").is_some_and(|g| g.as_object().is_none_or(serde_json::Map::is_empty)) {
+            o.remove("profile");
+        }
+    }
+    out
+}
+
+/// Whether profile `id` can go on a photo from camera `camera`, among the imported profiles `luts`: every profile but
+/// an imported one made for another camera ([`crate::cmd::lut_profiles::LutProfile::fits_camera`]). The one rule
+/// [`Session::profile_fits_photo`] and [`apply_preset_to_photo`]'s callers go by.
+pub fn profile_fits<'a>(luts: &[crate::cmd::lut_profiles::LutProfile], id: &str, camera: impl Into<PhotoCamera<'a>>) -> bool {
+    let camera = camera.into();
+    luts.iter().find(|p| p.id == id).is_none_or(|p| p.fits_camera(camera))
+}
+
+/// The camera of a photo whose metadata is `m`, as the camera rule compares it ([`PhotoCamera`]: its maker and model).
+pub fn photo_camera(m: &lightcraft_catalog::Meta) -> PhotoCamera<'_> {
+    PhotoCamera::new(&m.make, &m.camera)
 }
 
 #[cfg(test)]

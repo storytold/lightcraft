@@ -87,10 +87,36 @@ full-screen preview (which covers the grid), while a text field or a dialog has 
 when you gave the same key to a command in Help → Keyboard Shortcuts, where they are listed under
 Fixed keys.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:dc9854f2da3019574717caf12bc49376f2dbb2ade796b6d48cba6adf6f86acb5 -->
+
+In the Library sidebar (**Folders**, **Local**, **Albums**, **Keywords**, and **By Date**), `⌘→` (`Ctrl+Right` on Windows and Linux) expands the focused branch and all of its nested subfolders (`folder.expandAll`), and `⌘←` (`Ctrl+Left` on Windows and Linux) collapses the focused branch and all of its nested subfolders (`folder.collapseAll`). Unmodified `→` and `←` continue to expand or collapse one level at a time. Both commands are listed and rebindable in **Help → Keyboard Shortcuts** and yield to text fields, dialogs, popups, sliders, and full-screen mode.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:1da9364fb042c2ac69da2d64d35f29de67bda1e1d93faaed1cf0d4c643758611 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2fde98d59c7b33c350739441f17fe98e447f8853d055f6c5e8f5c414571a2501 -->
+
+Local shows folders up to eight levels below each place. Within that depth, it opens up to 256 descendant folders automatically per expansion. If the expansion reaches the 256-folder cap, expand the remaining branches separately. Automation returns this cap as `descendantLimit`; listings load in the background. An expansion reply acknowledges the request. A named expansion returns `deferred: true` if an ancestor is closed (including when the expansion reaches its folder cap), the Library panel is not visible, or the Local section is hidden or collapsed. The saved expansion takes effect once the branch is visible. While the Local section is open, `ui.inspect` reports `localExpansion.pending` and `localExpansion.errors` for the current tree, including failed ancestor listings that hide an active expansion. Readable folders remain visible if a listing fails in part; a toast reports those failures even while other listings remain pending.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 Grid actions apply to all selected photos and support Undo / Redo. In Compare and Survey, culling
-actions apply to the active photo. Auto Advance moves forward after an action; holding Shift with
+actions apply to the active photo; the rating, flag and colour label rows of a selected photo's
+right-click menu there (or its filmstrip thumbnail's) make that photo the active one and act on it
+alone; opening and closing the menu changes nothing. Auto Advance moves forward
+after an action, from the keys and from those menu rows alike; holding Shift with
 Auto Advance on still advances only once. The last photo stays selected. Text fields keep their
-keyboard input, and `X` in the Crop panel swaps the crop aspect.
+keyboard input. With the Crop panel open (in Detail) `P` and `U` still pick and unflag, and Auto Advance
+moves on after them; there `X` swaps the crop aspect instead of rejecting.
 Shifted number keys also use the physical number key when the keyboard reports punctuation
 (for example, `Shift+1` as `!`). Letter shortcuts continue to follow the keyboard layout.
 

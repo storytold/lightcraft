@@ -19,7 +19,8 @@ pub enum RatingOp {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Filter {
-    /// Free-text search: every token must match filename, title, caption, keywords or synonyms, camera, lens,
+    /// Free-text search: every token must match filename, title, caption, keywords or synonyms, camera, lens, film stock,
+    /// film camera, film lens,
     /// location or format. Tokens like `rating:3`, `rating:>=3`, `flag:pick`, `iso:>800`, `camera:x2` are fielded.
     /// `keyword:travel` includes the named keyword and its descendants. `-keyword:travel` excludes them.
     pub text: String,
@@ -69,6 +70,10 @@ pub struct Filter {
     pub camera: Option<String>,
     /// Lens (case-insensitive substring).
     pub lens: Option<String>,
+    /// Film stock, film camera and film lens (case-insensitive substrings of the photo's film notes).
+    pub film_stock: Option<String>,
+    pub film_camera: Option<String>,
+    pub film_lens: Option<String>,
     /// Capture date range, inclusive: `dateFrom` is compared as a lower bound (`2026-04-01`),
     /// `dateTo` as a prefix upper bound (`2026-04` includes all of April).
     pub date_from: Option<String>,
@@ -178,6 +183,8 @@ pub(crate) struct Prepared {
     tokens: Vec<String>,
     /// [`Filter::lens`] lower-cased, once per pass rather than once per photo.
     lens: Option<String>,
+    /// [`Filter::film_stock`], [`Filter::film_camera`] and [`Filter::film_lens`] lower-cased, once per pass.
+    film: [Option<String>; 3],
     /// A pass over the library, which makes the text kept for each photo when it isn't ([`Catalog::search_text`]).
     whole: bool,
     /// [`Filter::rule_set`] with its rules in the order to test them ([`crate::RuleSet::by_cost`]);
@@ -207,6 +214,15 @@ fn search_tokens(text: &str) -> impl Iterator<Item = &str> {
         rest = tail;
         Some(tok)
     })
+}
+
+/// Whether a search text has a film token (`film:`, `filmstock:`, `filmcamera:` or `filmlens:`), which this build reads as a
+/// film constraint. A quoted phrase is literal text, as in [`token_matches`].
+pub(crate) fn has_film_token(text: &str) -> bool {
+    search_tokens(text)
+        .filter(|t| !t.starts_with('"'))
+        .filter_map(|t| t.split_once(':'))
+        .any(|(field, _)| ["film", "filmstock", "filmcamera", "filmlens"].contains(&field.to_lowercase().as_str()))
 }
 
 /// `s` without the double quotes around it (a missing closing quote is allowed).
@@ -262,6 +278,9 @@ fn token_matches(p: &Photo, t: &str, hay: &Hay) -> bool {
             "focal" => p.meta.focal_mm.is_some_and(|a| cmp32(a, val)),
             "camera" => contains_lowered(&p.meta.camera, val),
             "lens" => contains_lowered(&p.meta.lens, val),
+            "film" | "filmstock" => contains_lowered(&p.meta.film_stock, val),
+            "filmcamera" => contains_lowered(&p.meta.film_camera, val),
+            "filmlens" => contains_lowered(&p.meta.film_lens, val),
             "keyword" | "kw" | "-keyword" | "-kw" => {
                 // While typing a name, an empty exclusion must not match the entire library.
                 !val.trim().is_empty() && hay.keyword(val, quoted.starts_with('"')) != field.starts_with('-')
@@ -407,6 +426,9 @@ impl Filter {
             ("person", &self.person),
             ("camera", &self.camera),
             ("lens", &self.lens),
+            ("film stock", &self.film_stock),
+            ("film camera", &self.film_camera),
+            ("film lens", &self.film_lens),
             ("date", &self.date),
             ("folder", &self.library_folder),
             ("imported", &self.imported),
@@ -452,7 +474,15 @@ impl Filter {
         self.matches_in(
             p,
             cat,
-            &Prepared { root: self.library_root(), only: None, tokens: self.tokens(), lens: self.lens_lowered(), whole: false, rules: None },
+            &Prepared {
+                root: self.library_root(),
+                only: None,
+                tokens: self.tokens(),
+                lens: self.lens_lowered(),
+                film: self.film_lowered(),
+                whole: false,
+                rules: None,
+            },
         )
     }
 
@@ -464,6 +494,7 @@ impl Filter {
             only: None,
             tokens: self.tokens(),
             lens: self.lens_lowered(),
+            film: self.film_lowered(),
             whole: false,
             rules: self.ordered_rules(cat),
         }
@@ -488,6 +519,7 @@ impl Filter {
             only: (!self.only.is_empty()).then(|| self.only.iter().copied().collect()),
             tokens: self.tokens(),
             lens: self.lens_lowered(),
+            film: self.film_lowered(),
             whole: true,
             rules: self.ordered_rules(cat),
         }
@@ -496,6 +528,11 @@ impl Filter {
     /// [`Filter::lens`] lower-cased (once per pass, see [`Prepared`]).
     fn lens_lowered(&self) -> Option<String> {
         self.lens.as_deref().map(str::to_lowercase)
+    }
+
+    /// The film stock, camera and lens filters, lower-cased (once per pass, see [`Prepared`]).
+    fn film_lowered(&self) -> [Option<String>; 3] {
+        [&self.film_stock, &self.film_camera, &self.film_lens].map(|w| w.as_deref().map(str::to_lowercase))
     }
 
     /// The search words ([`search_tokens`]), lower-cased (as `str::to_lowercase` does, once per query, not once per photo).
@@ -594,6 +631,13 @@ impl Filter {
             && !contains_lowered(&p.meta.lens, l)
         {
             return false;
+        }
+        for (want, have) in prepared.film.iter().zip([&p.meta.film_stock, &p.meta.film_camera, &p.meta.film_lens]) {
+            if let Some(w) = want
+                && !contains_lowered(have, w)
+            {
+                return false;
+            }
         }
         if let Some(d) = &self.date
             && !p.captured.as_deref().is_some_and(|c| c.starts_with(d.as_str()))
@@ -703,6 +747,87 @@ fn cmp_number(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NamePart {
+    Char(char),
+    Num { digits: String, zeros: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NameKey(Vec<NamePart>);
+
+impl NameKey {
+    pub(crate) fn new(s: &str) -> Self {
+        let mut parts = Vec::new();
+        let mut it = s.chars().flat_map(char::to_lowercase).peekable();
+        while let Some(&c) = it.peek() {
+            if c.is_ascii_digit() {
+                let mut zeros = 0;
+                while it.next_if_eq(&'0').is_some() {
+                    zeros += 1;
+                }
+                let mut digits = String::new();
+                while let Some(d) = it.next_if(char::is_ascii_digit) {
+                    digits.push(d);
+                }
+                parts.push(NamePart::Num { digits, zeros });
+            } else {
+                parts.push(NamePart::Char(c));
+                it.next();
+            }
+        }
+        Self(parts)
+    }
+
+    fn first_char(&self, idx: usize) -> Option<char> {
+        match self.0.get(idx)? {
+            NamePart::Char(c) => Some(*c),
+            NamePart::Num { zeros, digits } => {
+                if *zeros > 0 {
+                    Some('0')
+                } else {
+                    digits.chars().next()
+                }
+            }
+        }
+    }
+}
+
+impl Ord for NameKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let mut zeros_tie = Equal;
+        let len = self.0.len().max(other.0.len());
+        for i in 0..len {
+            match (self.0.get(i), other.0.get(i)) {
+                (None, None) => return zeros_tie,
+                (None, Some(_)) => return Less,
+                (Some(_), None) => return Greater,
+                (Some(NamePart::Num { digits: da, zeros: za }), Some(NamePart::Num { digits: db, zeros: zb })) => {
+                    let by_val = da.len().cmp(&db.len()).then_with(|| da.cmp(db));
+                    if by_val != Equal {
+                        return by_val;
+                    }
+                    zeros_tie = zeros_tie.then(za.cmp(zb));
+                }
+                _ => {
+                    let (Some(ca), Some(cb)) = (self.first_char(i), other.first_char(i)) else { continue };
+                    if ca != cb {
+                        return ca.cmp(&cb);
+                    }
+                }
+            }
+        }
+        zeros_tie
+    }
+}
+
+impl PartialOrd for NameKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl Catalog {
     /// Photos matching `filter`, in `sort` order (ties broken by file name, then id).
     pub fn query(&self, filter: &Filter, sort: &Sort) -> Vec<PhotoId> {
@@ -722,7 +847,16 @@ impl Catalog {
             .map(|p| p.as_ref())
             .filter(|p| filter.matches_in(p, self, &prepared) || (keep.contains(&p.id) && within.matches_in(p, self, &within_prepared)))
             .collect();
-        v.sort_by(|a, b| sort.order(a, b));
+        if sort.key == SortKey::FileName {
+            // `Sort::order` for `FileName` is (`cmp_name`, id), reversed when descending. Ids are
+            // unique, so that order is total and descending is exactly the reverse of ascending.
+            v.sort_by_cached_key(|p| (NameKey::new(&p.file_name), p.id));
+            if !sort.ascending {
+                v.reverse();
+            }
+        } else {
+            v.sort_by(|a, b| sort.order(a, b));
+        }
         v.into_iter().map(|p| p.id).collect()
     }
 

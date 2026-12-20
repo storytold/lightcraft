@@ -7,6 +7,7 @@ use lightcraft_develop::{ControlSpec, Track};
 
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
+use craft::theme::TypeRole;
 
 /// Whether this run draws nothing the user can reach: a sizing or measuring run registers no automation name and
 /// takes no pick.
@@ -403,6 +404,8 @@ pub fn preview_only_explanation(reason: &str) -> String {
 pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
     let mut reload = false;
     let t = Tokens::get(ui.ctx());
+    let title_font = Tokens::role(ui, TypeRole::BodyStrong);
+    let note_font = Tokens::role(ui, TypeRole::Caption);
     let r = egui::Frame::NONE
         .fill(t.canvas)
         .stroke(Stroke::new(1.0, t.caution.gamma_multiply(0.45)))
@@ -413,10 +416,10 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
             ui.horizontal(|ui| {
                 let (_, ir) = ui.allocate_space(vec2(16.0, 16.0));
                 paint(ui.painter(), ir, Icon::Info, t.caution);
-                ui.label(egui::RichText::new(crate::i18n::tr("Preview only")).font(t.semibold(12.5)).color(t.text));
+                ui.label(egui::RichText::new(crate::i18n::tr("Preview only")).font(title_font).color(t.text));
             });
             ui.add_space(2.0);
-            ui.label(egui::RichText::new(preview_only_explanation(reason)).size(11.5).color(t.text_label));
+            ui.label(egui::RichText::new(preview_only_explanation(reason)).font(note_font).color(t.text_label));
             ui.add_space(6.0);
             reload = text_button_outlined(ui, &format!("reloadPreviewOnly:{key}"), "Reload from Disk", false).clicked();
         })
@@ -517,6 +520,7 @@ pub(crate) fn announce_disclosure(resp: &egui::Response, enabled: bool, expanded
 pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>) -> (HitAreaOutput, Option<bool>) {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
+    let font = Tokens::role(ui, TypeRole::Title);
     let w = ui.available_width();
     let (_, r) = ui.allocate_space(vec2(w, 52.0));
     let resp = HitArea::new(title.to_string(), ui.scope_id().with(("section", id))).widget(format!("section:{id}")).expanded(open).show_at(ui, r);
@@ -526,7 +530,7 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
     }
     let chev = Rect::from_center_size(pos2(r.left() + 30.0, r.center().y), vec2(16.0, 16.0));
     paint(p, chev, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.text_label);
-    p.text(pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, title, t.semibold(14.0), t.text);
+    p.text(pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, title, font, t.text);
     // the face fills the leaf's focus ring: it goes under it, not over it
     resp.face_under_ring();
     let mut toggled = None;
@@ -582,6 +586,7 @@ pub(crate) fn panel_row(ui: &Ui) -> egui::Margin {
 pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) -> HitAreaOutput {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
+    let font = Tokens::role(ui, TypeRole::BodyStrong);
     let w = ui.available_width();
     let (_, outer) = ui.allocate_space(vec2(w, 40.0));
     let r = Rect::from_min_max(pos2(outer.left() + 16.0, outer.top() + 4.0), pos2(outer.right() - 16.0, outer.bottom() - 4.0));
@@ -591,7 +596,7 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
     let tile = Rect::from_min_size(pos2(r.left() + 4.0, r.top() + 4.0), vec2(r.height() - 8.0, r.height() - 8.0));
     p.rect_filled(tile, 3.0, t.chrome.gamma_multiply(1.15));
     paint(p, tile.shrink(3.0), icon, t.text_label);
-    p.text(pos2(tile.right() + 10.0, r.center().y), Align2::LEFT_CENTER, title, t.semibold(13.0), t.text_label);
+    p.text(pos2(tile.right() + 10.0, r.center().y), Align2::LEFT_CENTER, title, font, t.text_label);
     paint(
         p,
         Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(16.0, 16.0)),
@@ -607,19 +612,30 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
 /// Its output keeps framework activation through tooltip chains; a menu it opens is a framework `Menu`
 /// opened by its response with `Trigger::Click`.
 pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active, text_button::Face::Filled)
+    text_button::show(ui, id, label, None, active, text_button::Face::Filled)
+}
+
+/// A [`text_button`] showing `label` whose accessible name is `name` (already translated), for a row of buttons whose
+/// labels alone would read the same ("Delete" in every row) or are only a glyph ("↑"): the name says what it acts on.
+pub fn text_button_named(ui: &mut Ui, id: &str, label: &str, name: &str, active: bool) -> TextButtonOutput {
+    text_button::show(ui, id, label, Some(name), active, text_button::Face::Filled)
 }
 
 /// A [`text_button`] with a 1 px outline, for a strip or card filled with the canvas colour: in
 /// Paper the plain button fill is within 1.01:1 of the canvas and would read as bare text.
 pub fn text_button_outlined(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active, text_button::Face::Outlined)
+    text_button::show(ui, id, label, None, active, text_button::Face::Outlined)
 }
 
 /// A [`text_button`] of the same size with no fill until hovered, for actions beside the thing
 /// they act on (a header's Reset, a banner's action): the Ghost rule in `button.rs`.
 pub fn text_button_quiet(ui: &mut Ui, id: &str, label: &str, active: bool) -> TextButtonOutput {
-    text_button::show(ui, id, label, active, text_button::Face::Quiet)
+    text_button::show(ui, id, label, None, active, text_button::Face::Quiet)
+}
+
+/// The one font of small text buttons and segments; anything that plans their width must use it.
+pub(crate) fn text_button_font(ui: &Ui) -> egui::FontId {
+    Tokens::role(ui, TypeRole::Label)
 }
 
 /// The width of a [`text_button`] whose label is `text_width` wide.
@@ -630,7 +646,7 @@ fn text_button_width(text_width: f32) -> f32 {
 /// The width [`text_button`] takes for `label` (translated as it would be), to plan a row before drawing it.
 pub fn text_button_size(ui: &Ui, label: &str) -> f32 {
     let t = Tokens::get(ui.ctx());
-    let galley = ui.painter().layout_no_wrap(crate::i18n::tr(label).to_string(), t.semibold(11.5), t.text);
+    let galley = ui.painter().layout_no_wrap(crate::i18n::tr(label).to_string(), text_button_font(ui), t.text);
     text_button_width(galley.size().x)
 }
 
@@ -638,6 +654,7 @@ pub fn text_button_size(ui: &Ui, label: &str) -> f32 {
 /// addressable as `button:{id}-{key}` (keys parallel to labels). Returns the clicked index.
 pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<usize>, per_row: usize) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
+    let font = text_button_font(ui);
     let per_row = per_row.max(1);
     let gap = 4.0;
     let w = ui.available_width();
@@ -663,7 +680,7 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
                 };
                 let p = ui.painter();
                 p.rect_filled(r, CornerRadius::same(4), fill);
-                p.text(r.center(), Align2::CENTER_CENTER, label, t.semibold(11.5), t.text);
+                p.text(r.center(), Align2::CENTER_CENTER, label, font.clone(), t.text);
                 // the face fills the leaf's focus ring: it goes under it, not over it
                 resp.face_under_ring();
                 if resp.clicked() {
@@ -689,6 +706,20 @@ fn split_key_hint(tip: &str) -> (&str, Option<&str>) {
 /// An icon-only SDK button. `active` keeps the selected tool-strip face.
 pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, tooltip: &str) -> IconButtonOutput {
     icon_button::show(ui, id, icon, size, active, enabled, tooltip)
+}
+
+/// [`icon_button`] with the ordinary filled button face (the face of [`text_button`]) over the whole of `size`, for a row
+/// of icon buttons that sit with text buttons. `active` is the pressed face.
+pub(crate) fn icon_button_filled(
+    ui: &mut Ui,
+    id: &str,
+    icon: Icon,
+    size: egui::Vec2,
+    active: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> IconButtonOutput {
+    icon_button::show_filled(ui, id, icon, size, active, enabled, tooltip)
 }
 
 /// [`icon_button`] named `name` as it is, not as a tooltip with a key hint in brackets: for a name that
@@ -731,8 +762,9 @@ pub fn dropdown_within(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, co
 /// as `{id}:{key}`. Returns the value chosen this frame.
 pub fn labeled_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &str, hint: &str, items: &[(T, &str, &str)], current: T) -> Option<T> {
     let t = Tokens::get(ui.ctx());
+    let font = Tokens::role(ui, TypeRole::Body);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(crate::i18n::tr(label)).color(t.text_dim));
+        ui.label(egui::RichText::new(crate::i18n::tr(label)).font(font).color(t.text_dim));
         menu_dropdown(ui, id, label, hint, items, current)
     })
     .inner
@@ -781,7 +813,7 @@ fn value_dropdown<T: Copy + PartialEq>(
         r
     } else {
         let t = Tokens::get(ui.ctx());
-        dropdown(ui, id, shown, t.font(12.5), t.text_label).response
+        dropdown(ui, id, shown, Tokens::role(ui, TypeRole::Body), t.text_label).response
     };
     // A sizing or measuring run publishes no menu or pick. In particular, speculative rows must not consume
     // the real menu's state for this pass.

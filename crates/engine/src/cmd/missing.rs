@@ -284,12 +284,13 @@ mod tests {
         let bytes = b"the newer photo's pixels";
         std::fs::write(dir.0.join("moved").join("DSC09354.png"), bytes).unwrap();
         let at = |sub: &str| dir.0.join(sub).join("DSC09354.png").to_string_lossy().into_owned();
-        let old = FindCandidate { id: PhotoId(1), path: at("2025"), size: 0, hash: None };
+        let old = FindCandidate { id: PhotoId(1), path: at("2025"), size: 0, hash: None, captured: None };
         let new = FindCandidate {
             id: PhotoId(2),
             path: at("2026"),
             size: bytes.len() as u64,
             hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()),
+            captured: None,
         };
         let plan =
             plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![old, new] }, dir.0.join("moved").to_str().unwrap()).unwrap();
@@ -307,6 +308,8 @@ pub struct FindCandidate {
     pub path: String,
     pub size: u64,
     pub hash: Option<String>,
+    /// When the photo was taken, as the library knows it (from the file, or a Lightroom catalog).
+    pub captured: Option<String>,
 }
 
 /// The photos and catalog revision at the start of one search. Even photos
@@ -332,7 +335,13 @@ pub fn find_candidates(s: &Session) -> FindSnapshot {
         .catalog
         .photos()
         .filter_map(|p| {
-            p.library_file().map(|f| FindCandidate { id: p.id, path: f.to_string(), size: p.file_size, hash: stored_hash(p).map(str::to_string) })
+            p.library_file().map(|f| FindCandidate {
+                id: p.id,
+                path: f.to_string(),
+                size: p.file_size,
+                hash: stored_hash(p).map(str::to_string),
+                captured: p.captured.clone(),
+            })
         })
         .collect();
     FindSnapshot { library: s.library_generation(), revision: s.catalog.revision, photos }
@@ -345,6 +354,8 @@ pub enum MatchBy {
     Name,
     /// Renamed: same content hash (and size, when the library knows it).
     Content,
+    /// The same path on another drive ([`plan_other_drives`]).
+    Drive,
 }
 
 impl MatchBy {
@@ -352,6 +363,7 @@ impl MatchBy {
         match self {
             MatchBy::Name => "name",
             MatchBy::Content => "content",
+            MatchBy::Drive => "drive",
         }
     }
 }
@@ -427,7 +439,11 @@ impl FindPlan {
         let found = list("found")
             .iter()
             .filter_map(|f| {
-                let by = if f.get("by").and_then(Value::as_str) == Some("content") { MatchBy::Content } else { MatchBy::Name };
+                let by = match f.get("by").and_then(Value::as_str) {
+                    Some("content") => MatchBy::Content,
+                    Some("drive") => MatchBy::Drive,
+                    _ => MatchBy::Name,
+                };
                 Some(FoundFile {
                     id: PhotoId(f.get("id")?.as_u64()?),
                     from: str_param(f, "from")?.to_string(),
@@ -586,6 +602,296 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     Ok(plan)
 }
 
+/// The account's name, for the mounts under `/media/<user>` and `/run/media/<user>`: `USER`, else `LOGNAME`, else
+/// the home folder's name (a session without `USER` would otherwise take `/media/<user>` for a disk).
+fn account_name() -> Option<String> {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    var("USER")
+        .or_else(|| var("LOGNAME"))
+        .or_else(|| var("HOME").and_then(|home| Path::new(&home).file_name().map(|n| n.to_string_lossy().into_owned())))
+}
+
+/// Where `path` starts on its drive, and the rest of it: a Windows drive (`D:\`, `D:/`), or a mount point
+/// (`/Volumes/<name>`, `/mnt/<name>`, `/media/<name>`, `/media/<user>/<name>` and `/run/media/<user>/<name>`,
+/// `user` being the account's name), whether or not that drive is there now. `None` for other paths, and for a
+/// drive root itself (no rest).
+pub fn split_volume<'a>(path: &'a str, user: Option<&str>) -> Option<(&'a str, &'a str)> {
+    let b = path.as_bytes();
+    if b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+        return Some((&path[..3], &path[3..]));
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    // the number of leading components (after the empty one before the first `/`) that make the mount point
+    let depth = match parts.get(1).copied() {
+        Some("Volumes" | "mnt") => 2,
+        Some("media") if user.is_some_and(|u| parts.get(2) == Some(&u)) => 3,
+        Some("media") => 2,
+        Some("run") if parts.get(2) == Some(&"media") => 4,
+        _ => return None,
+    };
+    if !parts.first().is_some_and(|p| p.is_empty()) || parts.len() <= depth + 1 || parts[1..=depth].iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    let root_len: usize = parts[..=depth].iter().map(|p| p.len() + 1).sum::<usize>() - 1;
+    let rest = &path[root_len + 1..];
+    (!rest.is_empty()).then_some((&path[..root_len], rest))
+}
+
+/// The drives there are now, to look for missing files on ([`plan_other_drives`]): on Windows the drive letters
+/// C: to Z: that exist, probed without the system's "No Disk" dialog for a drive with no medium in it
+/// ([`lightcraft_sysmem::quiet_drive_errors`]); on macOS the volumes under `/Volumes`; elsewhere the mounts under
+/// `/media/<user>`, `/run/media/<user>`, `/media` and `/mnt`.
+pub fn drive_roots() -> Vec<String> {
+    let mut roots = Vec::new();
+    if cfg!(windows) {
+        return lightcraft_sysmem::quiet_drive_errors(|| {
+            ('C'..='Z').map(|letter| format!("{letter}:\\")).filter(|root| Path::new(root).is_dir()).collect()
+        });
+    }
+    let user = account_name();
+    let parents: Vec<String> = if cfg!(target_os = "macos") {
+        vec!["/Volumes".into()]
+    } else {
+        let mut v = Vec::new();
+        if let Some(u) = &user {
+            v.push(format!("/media/{u}"));
+            v.push(format!("/run/media/{u}"));
+        }
+        v.extend(["/media".to_string(), "/mnt".to_string()]);
+        v
+    };
+    for parent in parents {
+        let Ok(dir) = std::fs::read_dir(&parent) else { continue };
+        for entry in dir.flatten() {
+            let path = entry.path();
+            // `/media/<user>` is a parent of mounts, not a mount
+            let user_dir = parent == "/media" && user.as_deref().is_some_and(|u| entry.file_name() == u);
+            if path.is_dir() && !user_dir {
+                roots.push(path.to_string_lossy().to_string());
+            }
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// `rest` (a path below a drive, as [`split_volume`] gives it) on drive `root`, with the separators `root` uses.
+fn on_drive(root: &str, rest: &str) -> String {
+    let windows = root.len() >= 2 && root.as_bytes()[1] == b':' && root.as_bytes()[0].is_ascii_alphabetic();
+    let rest = if windows { rest.replace('/', "\\") } else { rest.replace('\\', "/") };
+    let sep = if windows { "\\" } else { "/" };
+    format!("{}{sep}{rest}", root.trim_end_matches(['\\', '/']))
+}
+
+/// Whether `path` starts with a Windows drive (`D:\`, `d:/`).
+fn windows_drive(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/')
+}
+
+/// Whether drive roots `a` and `b` are the same drive: Windows drive letters in any case, mount points exactly
+/// (`/media/Photos` and `/media/photos` are two disks).
+fn same_root(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim_end_matches(['\\', '/']), b.trim_end_matches(['\\', '/']));
+    if windows_drive(a) && windows_drive(b) { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+/// The key two spellings of one file share: a Windows path (`E:/Photos/a.ARW`, `e:\photos\a.arw`) in one case
+/// with `\`; any other path as it is.
+pub fn path_key(path: &str) -> String {
+    if windows_drive(path) { path.replace('/', "\\").to_lowercase() } else { path.to_string() }
+}
+
+/// The seconds of a capture time (`2024-05-01T12:34:56.78`, `2024:05:01 12:34:56`…) as its 14 digits; `None` when it
+/// doesn't hold a date and a time to the second.
+fn capture_key(t: &str) -> Option<String> {
+    let digits: String = t.chars().filter(char::is_ascii_digit).take(14).collect();
+    (digits.len() == 14).then_some(digits)
+}
+
+/// How many bytes of a file [`file_capture_time`] reads: a raw's or JPEG's Exif sits at its start.
+const CAPTURE_PREFIX: u64 = 512 * 1024;
+
+/// When the file at `path` was taken, from the Exif at its start ([`CAPTURE_PREFIX`] bytes are read, never the
+/// whole file); `None` when it can't be read there.
+pub fn file_capture_time(path: &str) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(CAPTURE_PREFIX).read_to_end(&mut bytes).ok()?;
+    let m = match lightcraft_meta::embedded(&bytes).exif {
+        Some(e) => lightcraft_meta::read_exif(&e),
+        None => lightcraft_meta::read_exif(&bytes),
+    };
+    m.capture_time.map(|d| d.to_iso())
+}
+
+/// What [`plan_other_drives_with`] asks of the disk.
+pub struct DriveIo<'a> {
+    pub exists: &'a dyn Fn(&str) -> bool,
+    pub is_file: &'a dyn Fn(&str) -> bool,
+    pub size: &'a dyn Fn(&str) -> Option<u64>,
+    pub captured: &'a dyn Fn(&str) -> Option<String>,
+    pub hash: &'a dyn Fn(&str) -> Option<String>,
+}
+
+/// Find Missing Photos on other drives: each missing photo's file looked for at the same path on every other
+/// drive in `roots` ([`split_volume`], [`drive_roots`]), so a library whose drive letter or mount changed, or that
+/// has its photos on a copy of the drive, finds them without walking any folder. A file found there is another
+/// photo, and skipped, when
+/// 1. its size isn't the one on record (when there is one);
+/// 2. with `verify_hash`, its content hash isn't the one on record (when the library knows one; the whole file is
+///    read).
+///
+/// What remains is taken only on positive evidence that it is this photo: the content hash confirmed, or a size
+/// on record and a capture time known on both sides that both match (the time it was taken, read from its first
+/// [`CAPTURE_PREFIX`] bytes, to the second). A file without that evidence (no size or capture time to compare, a
+/// capture time that differs, no hash) is reported in `ambiguous` for the user to confirm, never relinked by
+/// itself; a confirmed hash wins over a capture time edited since.
+/// Found on several drives, a file whose hash confirms it everywhere is taken from the first; otherwise the photo
+/// is ambiguous too.
+///
+/// Files that are already some photo's original (in any spelling, [`path_key`]), or that another photo was just
+/// matched with, are not used. With `only` (keys of [`path_key`]), just the missing photos at those paths are
+/// looked for (after a Lightroom import, the originals it couldn't find); the files every photo uses still count.
+/// Touches only the disk, so the app runs it on a worker thread and relinks with `library.findMissing {found, …}`.
+///
+/// The plan carries `snapshot`'s library and catalog revision, so relinking it checks that neither changed in a
+/// way that matters ([`commit_find`]).
+pub fn plan_other_drives(snapshot: &FindSnapshot, roots: &[String], verify_hash: bool, only: Option<&HashSet<String>>) -> FindPlan {
+    let mut plan = FindPlan { snapshot_library: Some(snapshot.library), snapshot_revision: Some(snapshot.revision), ..FindPlan::default() };
+    if cfg!(target_arch = "wasm32") {
+        return plan;
+    }
+    let user = account_name();
+    let io = DriveIo {
+        exists: &|f| Path::new(f).exists(),
+        is_file: &|f| Path::new(f).is_file(),
+        size: &|f| std::fs::metadata(f).map(|m| m.len()).ok(),
+        captured: &file_capture_time,
+        hash: &file_hash,
+    };
+    // (a missing photo's own path, or a drive, may be a card reader with no card in it: no "No Disk" dialog)
+    let found = lightcraft_sysmem::quiet_drive_errors(|| plan_other_drives_with(&snapshot.photos, roots, verify_hash, only, user.as_deref(), &io));
+    (plan.found, plan.missing, plan.ambiguous) = (found.found, found.missing, found.ambiguous);
+    plan
+}
+
+/// [`plan_other_drives`] with the disk and the account's name supplied (tests use a pretend disk).
+pub fn plan_other_drives_with(
+    candidates: &[FindCandidate],
+    roots: &[String],
+    verify_hash: bool,
+    only: Option<&HashSet<String>>,
+    user: Option<&str>,
+    io: &DriveIo<'_>,
+) -> FindPlan {
+    let lost: Vec<&FindCandidate> =
+        candidates.iter().filter(|c| only.is_none_or(|o| o.contains(&path_key(&c.path))) && !(io.exists)(&c.path)).collect();
+    let in_use: HashSet<String> = candidates.iter().map(|c| path_key(&c.path)).collect();
+    let mut used: HashSet<String> = HashSet::new();
+    let mut plan = FindPlan::default();
+    for c in &lost {
+        let Some((root, rest)) = split_volume(&c.path, user) else { continue };
+        let want_time = c.captured.as_deref().and_then(capture_key);
+        let hash = c.hash.as_deref().filter(|_| verify_hash);
+        let mut hits: Vec<Hit> = Vec::new();
+        for r in roots {
+            if same_root(r, root) {
+                continue;
+            }
+            let file = on_drive(r, rest);
+            let key = path_key(&file);
+            if in_use.contains(&key) || used.contains(&key) || !(io.is_file)(&file) {
+                continue;
+            }
+            // 1. a size on record must match
+            let size_known = c.size > 0;
+            if size_known && (io.size)(&file) != Some(c.size) {
+                continue;
+            }
+            // 2. the content hash on record, when asked for and known, must match: it decides even when the capture
+            //    times differ (one edited since)
+            let hashed = match hash {
+                Some(h) if (io.hash)(&file).as_deref() != Some(h) => continue,
+                Some(_) => true,
+                None => false,
+            };
+            // 3. otherwise a size and a capture time known on both sides must match, to the second; a file of
+            //    another time isn't taken, but left for the user to confirm
+            //    (read only when it can decide: the file isn't hashed, and a size and a time are on record)
+            let time_matches = !hashed
+                && size_known
+                && want_time.as_ref().is_some_and(|want| (io.captured)(&file).as_deref().and_then(capture_key).as_ref() == Some(want));
+            hits.push(Hit { file, proven: hashed || time_matches, hashed });
+        }
+        let pick = match hits.as_slice() {
+            [] => None,
+            [one] if one.proven => Some((one.file.clone(), one.hashed)),
+            // identical copies on several drives: the hash confirms each, take the first
+            [first, ..] if hits.len() > 1 && hits.iter().all(|h| h.hashed) => Some((first.file.clone(), true)),
+            // without positive evidence, or several unconfirmed: for the user to confirm, never guessed
+            _ => {
+                plan.ambiguous.push(AmbiguousFile { id: c.id, from: c.path.clone(), candidates: hits.into_iter().map(|h| h.file).collect() });
+                continue;
+            }
+        };
+        if let Some((to, hashed)) = pick {
+            used.insert(path_key(&to));
+            // (a hash read and confirmed is the content's proof: kept, like a folder search's, should the library
+            // change before the relink)
+            let verified_hash = if hashed { c.hash.clone() } else { None };
+            plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to, by: MatchBy::Drive, verified: hashed, verified_hash });
+        }
+    }
+    plan.missing = lost.len() - plan.found.len();
+    plan
+}
+
+/// A file at a missing photo's path on another drive that passed every check it could be put to: `proven` when
+/// the hash, or both a size and a capture time, say it is this photo; `hashed` when the hash did.
+struct Hit {
+    file: String,
+    proven: bool,
+    hashed: bool,
+}
+
+/// The `paths` of a `findMissingOnOtherDrives` request, as [`path_key`]s (`None`: every missing photo). Anything
+/// but an array of paths is refused, never read as every photo or as none.
+pub fn only_paths(p: &Value) -> std::result::Result<Option<HashSet<String>>, String> {
+    match p.get("paths") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(path_key).ok_or_else(|| format!("`paths` must hold file paths, not {v}")))
+            .collect::<std::result::Result<HashSet<_>, _>>()
+            .map(Some),
+        Some(other) => Err(format!("`paths` must be an array of file paths, not {other}")),
+    }
+}
+
+/// The `hash` of a `findMissingOnOtherDrives` request (`default` when absent); anything but true or false is refused.
+pub fn hash_param(p: &Value, default: bool) -> std::result::Result<bool, String> {
+    match p.get("hash") {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(other) => Err(format!("`hash` must be true or false, not {other}")),
+    }
+}
+
+/// `library.findMissingOnOtherDrives {hash?, paths?}`: [`plan_other_drives`] over [`drive_roots`], relinked in one undo step.
+fn find_missing_on_other_drives(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "library.findMissingOnOtherDrives";
+    let verify_hash = hash_param(p, true).map_err(|e| bad(C, e))?;
+    let only = only_paths(p).map_err(|e| bad(C, e))?;
+    let plan = plan_other_drives(&find_candidates(s), &drive_roots(), verify_hash, only.as_ref());
+    commit_find(s, plan)
+}
+
 /// Relink what [`plan_find_missing`] found, in one undoable step, re-checked against the
 /// catalog as it is now (the search may have run on a worker while the library changed): a
 /// photo that no longer points at the path it was missing from (relinked, removed) is left
@@ -607,7 +913,7 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
             // folder invalidate catalog-wide tallies but leave these claims intact.
             && s.catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE)).is_none_or(|ids| !ids.is_empty())
     });
-    let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
+    let mut in_use: HashSet<String> = candidates(&s.catalog).iter().map(|c| path_key(c)).collect();
     let mut found = Vec::new();
     let mut missing = plan.missing;
     for f in plan.found {
@@ -618,11 +924,11 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
         // same path. The worker verified that previous value only.
         let still_verified =
             || f.verified && f.verified_hash.as_deref().is_some_and(|hash| s.catalog.photo(f.id).and_then(|photo| stored_hash(photo)) == Some(hash));
-        if (stale && !still_verified()) || in_use.contains(&f.to) {
+        if (stale && !still_verified()) || in_use.contains(&path_key(&f.to)) {
             missing = missing.saturating_add(1);
             continue;
         }
-        in_use.insert(f.to.clone());
+        in_use.insert(path_key(&f.to));
         found.push(f);
     }
     let planned = plan.ambiguous.len();
@@ -678,6 +984,15 @@ pub fn specs() -> Vec<CommandSpec> {
             relink
         ),
         cmd!(
+            "library.findMissingOnOtherDrives",
+            "Find Missing Photos on Other Drives",
+            [],
+            None,
+            "{hash?, paths?} — relink every missing photo (with paths, only those at these paths) whose file is at the same path on another drive (another drive letter, or another mount under /Volumes, /media, /run/media or /mnt), on proof that it is that photo: a size on record must match, and then either its content hash (with hash, default true, when the library knows one; the whole file is read) or the capture time in its Exif must match the one on record; a file without that proof, or found unconfirmed on several drives, is not relinked but listed in ambiguous for the user to check → {found: [{id, from, to, by: drive, verified: the content hash matched}], missing, ambiguous: [{id, from, candidates}]}",
+            always,
+            find_missing_on_other_drives
+        ),
+        cmd!(
             "library.findMissing",
             "Find Missing Photos",
             [],
@@ -687,4 +1002,299 @@ pub fn specs() -> Vec<CommandSpec> {
             find_missing
         ),
     ]
+}
+
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn a_path_splits_into_its_drive_and_the_rest() {
+        assert_eq!(split_volume(r"D:\Photos\2020\a.ARW", None), Some((r"D:\", r"Photos\2020\a.ARW")));
+        assert_eq!(split_volume("e:/Photos/a.ARW", None), Some(("e:/", "Photos/a.ARW")));
+        assert_eq!(split_volume("/Volumes/Archive/2020/a.ARW", None), Some(("/Volumes/Archive", "2020/a.ARW")));
+        assert_eq!(split_volume("/mnt/backup/2020/a.ARW", None), Some(("/mnt/backup", "2020/a.ARW")));
+        assert_eq!(split_volume("/media/john/Disk/2020/a.ARW", Some("john")), Some(("/media/john/Disk", "2020/a.ARW")));
+        assert_eq!(split_volume("/media/Disk/2020/a.ARW", Some("john")), Some(("/media/Disk", "2020/a.ARW")));
+        assert_eq!(split_volume("/run/media/john/Disk/a.ARW", Some("john")), Some(("/run/media/john/Disk", "a.ARW")));
+        // not on a drive we know how to swap, or no file below the drive
+        assert_eq!(split_volume("/home/john/a.ARW", Some("john")), None);
+        assert_eq!(split_volume(r"D:\", None), None);
+        assert_eq!(split_volume("/mnt/backup", None), None);
+        assert_eq!(split_volume("relative/a.ARW", None), None);
+    }
+
+    #[test]
+    fn the_rest_takes_the_new_drives_separators() {
+        assert_eq!(on_drive(r"E:\", r"Photos\2020\a.ARW"), r"E:\Photos\2020\a.ARW");
+        assert_eq!(on_drive("/media/john/Disk", r"Photos\2020\a.ARW"), "/media/john/Disk/Photos/2020/a.ARW");
+        assert_eq!(on_drive(r"F:\", "Photos/a.ARW"), r"F:\Photos\a.ARW");
+    }
+
+    /// A pretend disk: files with a size, a capture time and a hash.
+    struct Disk(HashMap<String, (u64, Option<&'static str>, &'static str)>);
+
+    impl Disk {
+        fn plan(&self, candidates: &[FindCandidate], roots: &[&str], verify_hash: bool) -> FindPlan {
+            self.plan_only(candidates, roots, verify_hash, None)
+        }
+
+        fn plan_only(&self, candidates: &[FindCandidate], roots: &[&str], verify_hash: bool, only: Option<&[&str]>) -> FindPlan {
+            let roots: Vec<String> = roots.iter().map(|r| r.to_string()).collect();
+            let only: Option<HashSet<String>> = only.map(|o| o.iter().map(|p| path_key(p)).collect());
+            let io = DriveIo {
+                exists: &|f| self.0.contains_key(f),
+                is_file: &|f| self.0.contains_key(f),
+                size: &|f| self.0.get(f).map(|e| e.0),
+                captured: &|f| self.0.get(f).and_then(|e| e.1.map(str::to_string)),
+                hash: &|f| self.0.get(f).map(|e| e.2.to_string()),
+            };
+            plan_other_drives_with(candidates, &roots, verify_hash, only.as_ref(), Some("john"), &io)
+        }
+    }
+
+    fn photo(id: u64, path: &str, size: u64, captured: Option<&str>, hash: Option<&str>) -> FindCandidate {
+        FindCandidate { id: PhotoId(id), path: path.into(), size, hash: hash.map(str::to_string), captured: captured.map(str::to_string) }
+    }
+
+    #[test]
+    fn a_missing_photo_is_found_at_the_same_path_on_another_drive() {
+        let disk = Disk(HashMap::from([
+            (r"E:\Photos\2020\a.ARW".to_string(), (100, Some("2020:05:01 10:00:00"), "h1")),
+            (r"E:\Photos\2020\b.ARW".to_string(), (100, None, "h2")),
+        ]));
+        let lost =
+            [photo(1, r"D:\Photos\2020\a.ARW", 100, Some("2020-05-01T10:00:00.12"), None), photo(2, r"D:\Photos\2020\b.ARW", 100, None, Some("h2"))];
+        let plan = disk.plan(&lost, &[r"C:\", r"E:\"], true);
+        assert_eq!(
+            plan.found.iter().map(|f| (f.id.0, f.to.as_str(), f.by)).collect::<Vec<_>>(),
+            [(1, r"E:\Photos\2020\a.ARW", MatchBy::Drive), (2, r"E:\Photos\2020\b.ARW", MatchBy::Drive)]
+        );
+        assert_eq!(plan.missing, 0);
+    }
+
+    #[test]
+    fn the_search_can_be_limited_to_some_photos_and_still_respects_every_photos_files() {
+        let disk = Disk(HashMap::from([
+            (r"E:\Import\a.ARW".to_string(), (100, None, "ha")),
+            (r"E:\Old\b.ARW".to_string(), (100, None, "hb")),
+            (r"E:\Import\c.ARW".to_string(), (100, None, "hc")),
+        ]));
+        let photos = [
+            photo(1, r"D:\Import\a.ARW", 100, None, Some("ha")),
+            // missing before the import: not in the scope, so left alone
+            photo(2, r"D:\Old\b.ARW", 100, None, Some("hb")),
+            // in the scope, but its file on E: is another photo's original (outside the scope)
+            photo(3, r"D:\Import\c.ARW", 100, None, Some("hc")),
+            photo(4, r"E:\Import\c.ARW", 100, None, None),
+        ];
+        let plan = disk.plan_only(&photos, &[r"E:\"], true, Some(&[r"d:/import/a.arw", r"D:\Import\c.ARW"]));
+        assert_eq!(plan.found.iter().map(|f| f.id.0).collect::<Vec<_>>(), [1]);
+        assert_eq!(plan.missing, 1, "photo 3 stays missing; photo 2 wasn't looked for");
+        assert_eq!(disk.plan_only(&photos, &[r"E:\"], true, Some(&[])).missing, 0, "an empty scope looks for nothing");
+    }
+
+    #[test]
+    fn mount_points_differing_in_case_are_different_disks() {
+        let disk = Disk(HashMap::from([("/media/john/photos/2020/a.ARW".to_string(), (100, None, "h1"))]));
+        let lost = [photo(1, "/media/john/Photos/2020/a.ARW", 100, None, Some("h1"))];
+        let plan = disk.plan(&lost, &["/media/john/photos"], true);
+        assert_eq!(plan.found.iter().map(|f| f.to.as_str()).collect::<Vec<_>>(), ["/media/john/photos/2020/a.ARW"]);
+        // a Windows drive letter in another case is the same drive, not another one
+        let disk = Disk(HashMap::from([(r"d:\2020\a.ARW".to_string(), (100, None, "h1"))]));
+        let plan = disk.plan(&[photo(1, r"D:\2020\a.ARW", 100, None, Some("h1"))], &[r"d:\"], true);
+        assert!(plan.found.is_empty(), "{:?}", plan.found);
+    }
+
+    #[test]
+    fn a_file_in_use_under_another_spelling_is_not_taken() {
+        let disk = Disk(HashMap::from([(r"E:\Photos\a.ARW".to_string(), (100, None, "h1"))]));
+        // photo 2 has the same file, written with forward slashes and in lower case
+        let photos = [photo(1, r"D:\Photos\a.ARW", 100, None, Some("h1")), photo(2, "e:/photos/a.arw", 100, None, None)];
+        let plan = disk.plan(&photos, &[r"E:\"], true);
+        assert!(plan.found.is_empty(), "{:?}", plan.found);
+    }
+
+    #[test]
+    fn an_unverified_file_at_the_same_path_stays_missing() {
+        // nothing contradicts these files, but nothing proves they are the photos either: no hash, and a size or
+        // a capture time missing on one side
+        let disk = Disk(HashMap::from([
+            (r"E:\Import\a.ARW".to_string(), (100, None, "h1")),
+            (r"E:\Import\b.ARW".to_string(), (100, Some("2020:05:01 10:00:00"), "h2")),
+            (r"E:\Import\c.ARW".to_string(), (100, None, "h3")),
+        ]));
+        let lost = [
+            photo(1, r"D:\Import\a.ARW", 100, None, None),
+            // no size on record
+            photo(2, r"D:\Import\b.ARW", 0, Some("2020:05:01 10:00:00"), None),
+            // the file has no capture time to compare
+            photo(3, r"D:\Import\c.ARW", 100, Some("2020:05:01 10:00:00"), None),
+        ];
+        for verify_hash in [true, false] {
+            let plan = disk.plan(&lost, &[r"E:\"], verify_hash);
+            assert!(plan.found.is_empty(), "{:?}", plan.found);
+            assert_eq!(plan.missing, 3);
+            // offered for the user to confirm, with the file found
+            assert_eq!(
+                plan.ambiguous.iter().map(|a| (a.id.0, a.candidates.clone())).collect::<Vec<_>>(),
+                [(1, vec![r"E:\Import\a.ARW".to_string()]), (2, vec![r"E:\Import\b.ARW".to_string()]), (3, vec![r"E:\Import\c.ARW".to_string()])]
+            );
+        }
+    }
+
+    #[test]
+    fn another_photo_at_the_same_path_is_never_relinked() {
+        // the same name, folder and size, but taken at another time (left for the user to confirm), or with
+        // another content, or another size (skipped)
+        let disk = Disk(HashMap::from([
+            (r"E:\Import\DSC00001.ARW".to_string(), (100, Some("2019:01:01 09:00:00"), "other")),
+            (r"E:\Import\DSC00002.ARW".to_string(), (100, Some("2020:05:01 10:00:02"), "other")),
+            (r"E:\Import\DSC00003.ARW".to_string(), (101, None, "h3")),
+        ]));
+        let lost = [
+            photo(1, r"D:\Import\DSC00001.ARW", 100, Some("2020:05:01 10:00:01"), None),
+            photo(2, r"D:\Import\DSC00002.ARW", 100, Some("2020:05:01 10:00:02"), Some("h2")),
+            photo(3, r"D:\Import\DSC00003.ARW", 100, None, None),
+        ];
+        let plan = disk.plan(&lost, &[r"E:\"], true);
+        assert!(plan.found.is_empty(), "{:?}", plan.found);
+        assert_eq!(plan.missing, 3);
+        assert_eq!(plan.ambiguous.iter().map(|a| a.id.0).collect::<Vec<_>>(), [1], "another time: not sure");
+        // with the full check off, the hash isn't read: only the size and the time decide
+        let plan = disk.plan(&lost, &[r"E:\"], false);
+        assert_eq!(plan.found.iter().map(|f| f.id.0).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn a_photo_whose_capture_time_was_edited_is_found_by_its_content() {
+        let disk = Disk(HashMap::from([(r"E:\Import\a.ARW".to_string(), (100, Some("2020:05:01 10:00:00"), "h1"))]));
+        // the library's capture time was corrected (a camera clock an hour off) after the import
+        let lost = [photo(1, r"D:\Import\a.ARW", 100, Some("2020:05:01 11:00:00"), Some("h1"))];
+        let plan = disk.plan(&lost, &[r"E:\"], true);
+        assert_eq!(plan.found.iter().map(|f| f.id.0).collect::<Vec<_>>(), [1], "{plan:?}");
+        // without the hash, another time is only a guess: for the user to confirm
+        let plan = disk.plan(&lost, &[r"E:\"], false);
+        assert!(plan.found.is_empty());
+        assert_eq!(plan.ambiguous.iter().map(|a| a.id.0).collect::<Vec<_>>(), [1]);
+    }
+
+    #[test]
+    fn copies_on_several_drives_are_taken_only_when_the_hash_confirms_them() {
+        let disk = Disk(HashMap::from([
+            (r"E:\Photos\a.ARW".to_string(), (100, None, "h1")),
+            (r"F:\Photos\a.ARW".to_string(), (100, None, "h1")),
+            (r"E:\Photos\b.ARW".to_string(), (100, None, "x")),
+            (r"F:\Photos\b.ARW".to_string(), (100, None, "y")),
+        ]));
+        let lost = [photo(1, r"D:\Photos\a.ARW", 100, None, Some("h1")), photo(2, r"D:\Photos\b.ARW", 100, None, None)];
+        let plan = disk.plan(&lost, &[r"E:\", r"F:\"], true);
+        assert_eq!(plan.found.iter().map(|f| (f.id.0, f.to.as_str())).collect::<Vec<_>>(), [(1, r"E:\Photos\a.ARW")]);
+        assert_eq!(plan.ambiguous.iter().map(|a| a.id.0).collect::<Vec<_>>(), [2], "two unconfirmed look-alikes: skipped, never guessed");
+        assert_eq!(plan.missing, 1);
+    }
+
+    #[test]
+    fn a_library_from_windows_finds_its_photos_on_a_linux_mount() {
+        let disk = Disk(HashMap::from([("/media/john/Photos/2020/a.ARW".to_string(), (100, None, "h"))]));
+        let plan = disk.plan(&[photo(1, r"D:\2020\a.ARW", 100, None, Some("h"))], &["/media/john/Photos"], true);
+        assert_eq!(plan.found.iter().map(|f| f.to.as_str()).collect::<Vec<_>>(), ["/media/john/Photos/2020/a.ARW"]);
+    }
+
+    #[test]
+    fn photos_still_there_and_files_in_use_are_not_touched() {
+        let disk = Disk(HashMap::from([
+            (r"D:\Photos\here.ARW".to_string(), (100, None, "h")),
+            (r"E:\Photos\here.ARW".to_string(), (100, None, "h")),
+            (r"E:\Photos\taken.ARW".to_string(), (100, None, "t")),
+        ]));
+        let photos = [
+            photo(1, r"D:\Photos\here.ARW", 100, None, None),
+            // another photo already points at E:'s file
+            photo(2, r"E:\Photos\taken.ARW", 100, None, None),
+            photo(3, r"D:\Photos\taken.ARW", 100, None, Some("t")),
+        ];
+        let plan = disk.plan(&photos, &[r"D:\", r"E:\"], true);
+        assert!(plan.found.is_empty(), "{:?}", plan.found);
+        assert_eq!(plan.missing, 1);
+    }
+
+    #[test]
+    fn a_drive_match_round_trips_through_the_plan_the_app_hands_back() {
+        let plan = FindPlan {
+            found: vec![FoundFile {
+                id: PhotoId(7),
+                from: r"D:\a.ARW".into(),
+                to: r"E:\a.ARW".into(),
+                by: MatchBy::Drive,
+                verified: false,
+                verified_hash: None,
+            }],
+            missing: 2,
+            ambiguous: Vec::new(),
+            ..FindPlan::default()
+        };
+        assert_eq!(FindPlan::from_json(&plan.to_json()), plan);
+    }
+
+    /// The capture time costs a read of the file's start: it is read only for a file it can prove, not for one the
+    /// hash proved or a photo without a capture time on record.
+    #[test]
+    fn the_capture_time_is_read_only_when_it_can_decide() {
+        let disk = Disk(HashMap::from([
+            (r"E:\a.ARW".to_string(), (100, Some("2020:05:01 10:00:00"), "h1")),
+            (r"E:\b.ARW".to_string(), (100, Some("2020:05:01 10:00:00"), "h2")),
+            (r"E:\c.ARW".to_string(), (100, Some("2020:05:01 10:00:00"), "h3")),
+        ]));
+        let read = std::cell::RefCell::new(Vec::new());
+        let io = DriveIo {
+            exists: &|f| disk.0.contains_key(f),
+            is_file: &|f| disk.0.contains_key(f),
+            size: &|f| disk.0.get(f).map(|e| e.0),
+            captured: &|f| {
+                read.borrow_mut().push(f.to_string());
+                disk.0.get(f).and_then(|e| e.1.map(str::to_string))
+            },
+            hash: &|f| disk.0.get(f).map(|e| e.2.to_string()),
+        };
+        let photos = [
+            photo(1, r"D:\a.ARW", 100, Some("2020-05-01T10:00:00"), Some("h1")),
+            photo(2, r"D:\b.ARW", 100, None, None),
+            photo(3, r"D:\c.ARW", 100, Some("2020-05-01T10:00:00"), None),
+        ];
+        let plan = plan_other_drives_with(&photos, &[r"E:\".to_string()], true, None, None, &io);
+        assert_eq!(read.borrow().as_slice(), [r"E:\c.ARW"]);
+        assert_eq!(plan.found.iter().map(|f| f.id.0).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(plan.ambiguous.iter().map(|a| a.id.0).collect::<Vec<_>>(), [2]);
+    }
+
+    /// `paths` that aren't an array of paths, or a `hash` that isn't true or false, are refused: never read as
+    /// every missing photo, as none, or as the default.
+    #[test]
+    fn malformed_parameters_are_refused() {
+        let mut s = Session::new();
+        for p in [json!({"paths": r"D:\a.ARW"}), json!({"paths": [1]}), json!({"hash": "false"})] {
+            let r = s.execute("library.findMissingOnOtherDrives", &p);
+            assert!(r.is_err(), "{p}: {r:?}");
+        }
+        assert!(s.execute("library.findMissingOnOtherDrives", &json!({"paths": [], "hash": false})).is_ok());
+    }
+
+    #[test]
+    fn the_capture_time_is_read_from_the_files_start() {
+        // a real file: a TIFF-based raw's Exif, followed by more data than is read
+        let dir = std::env::temp_dir().join(format!("lc-drives-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.ARW");
+        let mut bytes = lightcraft_meta::write_exif(&lightcraft_meta::Metadata {
+            capture_time: lightcraft_meta::DateTime::parse_iso("2021-06-07T08:09:10"),
+            ..Default::default()
+        });
+        bytes.resize(bytes.len() + 2 * CAPTURE_PREFIX as usize, 0);
+        std::fs::write(&path, &bytes).unwrap();
+        let t = file_capture_time(&path.to_string_lossy());
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(t.as_deref().and_then(capture_key).as_deref(), Some("20210607080910"), "{t:?}");
+    }
 }

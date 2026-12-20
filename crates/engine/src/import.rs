@@ -35,13 +35,20 @@ use serde::{Deserialize, Serialize};
 use crate::Session;
 use crate::media::ProbeInfo;
 
+mod auto_read;
 mod commit;
 mod defaults;
 mod files;
 mod job;
+mod naming;
+mod negative_read;
 mod reads;
 mod scan;
 mod types;
+mod watch;
+
+pub use watch::WatchBatch;
+pub(crate) use watch::WatchedCopies;
 
 pub(crate) use commit::start_from_file;
 #[cfg(not(target_arch = "wasm32"))]
@@ -59,6 +66,7 @@ pub(crate) use files::{expand_noting, probe_all, probe_paths, probe_with};
 use job::PreparedItem;
 pub(crate) use job::{CopyOutput, RestoreCheck, RestoreStamp, check_dng_redo, copy_path_stamp, restore_stamp};
 pub use job::{ImportJob, Prepared, backup_folder_error, backup_refusal, candidate_thumb_key, import, import_with};
+pub use naming::{IMPORT_TOKENS, file_name, import_tag, uses_event};
 pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
 pub use scan::{
@@ -69,7 +77,7 @@ pub use scan::{
 use scan::{library_files, library_hashes};
 pub use types::{
     BackupCopy, Duplicate, FileFacts, ImportCandidate, ImportMode, ImportOptions, ImportReport, ImportUprightMode, ImportWarning, ImportWarningCode,
-    Kept, Moved, OnDeleted, Organize, Skipped,
+    Kept, MissingDate, Moved, NotMeasured, OnDeleted, Organize, Skipped,
 };
 
 mod listed_folders;

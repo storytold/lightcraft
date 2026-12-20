@@ -64,6 +64,62 @@ fn click(h: &mut Headless, id: &str) {
 }
 
 #[test]
+fn task_transitions_wake_an_idle_window_but_progress_does_not() {
+    let h = activity_only();
+    let ctx = &h.view.ctx;
+    let (wake, requests) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |info| {
+        if info.viewport_id == egui::ViewportId::ROOT && info.delay.is_zero() {
+            let _ = wake.send(());
+        }
+    });
+    let settle = || {
+        for _ in 0..3 {
+            let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
+        }
+        requests.try_iter().for_each(drop);
+    };
+    settle();
+    let task = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    assert!(requests.try_recv().is_ok(), "start");
+    settle();
+    task.progress(1, 10);
+    task.detail("first file");
+    assert!(requests.try_recv().is_err(), "counts and details wait for the next progress frame");
+    h.app.session.activity.cancel(task.id()).unwrap();
+    assert!(requests.try_recv().is_ok(), "cancel");
+    settle();
+    std::thread::spawn(move || drop(task)).join().unwrap();
+    assert!(requests.try_recv().is_ok(), "the worker finished");
+}
+
+#[test]
+fn an_unknown_total_does_not_speed_up_the_activity_stack() {
+    let mut h = activity_only();
+    let task = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    wait_visible(&mut h);
+    let ctx = h.view.ctx.clone();
+    let mut time = h.time();
+    let mut delay = |app: &mut LightcraftApp| {
+        let mut after = Duration::ZERO;
+        // Let the area settle before looking at what it schedules.
+        for _ in 0..5 {
+            time += 1.0;
+            let raw = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| crate::panels::activity::show(app, ui.ctx()));
+            out.textures_delta.clear();
+            after = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        after
+    };
+    let sweeping = delay(&mut h.app);
+    task.progress(1, 5);
+    let counted = delay(&mut h.app);
+    assert!(!counted.is_zero() && counted < Duration::MAX, "progress asks for a future frame");
+    assert!(sweeping >= counted, "the sweeping bar woke the window earlier: {sweeping:?} vs {counted:?}");
+}
+
+#[test]
 fn rows_appear_after_half_a_second_and_cancel_by_click() {
     let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);

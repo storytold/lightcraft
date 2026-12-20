@@ -12,6 +12,66 @@ fn photo(c: &mut Catalog, name: &str, date: &str) -> PhotoId {
     id
 }
 
+#[test]
+fn capture_histogram_skips_bad_dates_and_keeps_leap_days_in_the_cameras_month() {
+    let mut c = Catalog::new();
+    let last = photo(&mut c, "last.jpg", "2023-12-31T23:59:59");
+    let first = photo(&mut c, "first.jpg", "2024-01-01T00:00:00");
+    let leap = photo(&mut c, "leap.jpg", "2024-02-29T23:59:59-05:00");
+    let morning = photo(&mut c, "morning.jpg", "2024-02-29T00:00:00.250");
+    let invalid = photo(&mut c, "invalid.jpg", "2023-02-29T12:00:00");
+    let short = photo(&mut c, "short.jpg", "2024-02-日");
+    let bad_time = photo(&mut c, "bad-time.jpg", "2024-01-01T33:00:00");
+    let unknown = c.alloc_photo_id();
+    let p = Photo::new(unknown, Source::Demo { scene: 1 }, "unknown.jpg", "JPEG", 80, 60, "2024-03-01T00:00:00");
+    c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ids = [leap, last, first, unknown, invalid, morning, short, bad_time];
+    let years = c.date_histogram(&ids, GroupBy::Year);
+    assert_eq!(years.undated, 4);
+    assert_eq!(years.counts["2023"], 1);
+    assert_eq!(years.counts["2024"], 3);
+    let mut months = c.date_histogram(&ids[..3], GroupBy::Month);
+    months.extend(&c, &ids[3..]);
+    assert_eq!(months.counts["2024-02"], 2);
+    assert_eq!(months.counts.len(), 3);
+    assert_eq!(c.date_histogram(&[morning, leap], GroupBy::Day).counts["2024-02-29"], 2);
+}
+
+#[test]
+fn capture_histogram_distinguishes_the_first_iso_year_from_an_unknown_date() {
+    let mut c = Catalog::new();
+    let leap = photo(&mut c, "leap.jpg", "0000-02-29T23:59:59-05:00");
+    let unknown = photo(&mut c, "unknown.jpg", "0000-00-00T00:00:00");
+    for by in [GroupBy::Year, GroupBy::Month, GroupBy::Day] {
+        let group = c.date_group(leap, SortKey::CaptureDate, by);
+        assert!(!group.is_empty());
+        let histogram = c.date_histogram(&[unknown, leap], by);
+        assert_eq!(histogram.counts.get(&group), Some(&1));
+        assert_eq!(histogram.undated, 1);
+    }
+}
+
+#[test]
+fn capture_histogram_counts_every_time_shape_the_catalog_stores_and_refuses_signed_years() {
+    let mut c = Catalog::new();
+    let stored = [
+        "2024-02-29T12:00",
+        "2024-02-29 12:00:00",
+        "2024-02-29T12:00:00+0200",
+        "2024-02-29T12:00+02:00",
+        "2024-02-29T12:00:00+02",
+        "2024-02-29t12:00:00Z",
+        "2024-02-29T12:00:00z",
+    ]
+    .map(|date| photo(&mut c, "stored.jpg", date));
+    let signed = photo(&mut c, "signed.jpg", "+024-02-29T12:00:00");
+    let ids = [&stored[..], &[signed]].concat();
+    let days = c.date_histogram(&ids, GroupBy::Day);
+    assert_eq!(days.counts["2024-02-29"], stored.len());
+    assert_eq!(days.counts.len(), 1);
+    assert_eq!(days.undated, 1);
+}
+
 /// ORF probes record both supported and preview-only outcomes, without changing other formats.
 #[test]
 fn orf_support_checks_keep_a_stamp_even_when_sensor_data_decodes() {
@@ -1065,6 +1125,62 @@ fn cmp_name_ignores_case_without_allocating() {
     assert_eq!(cmp_name("a", "ab"), Less);
 }
 
+/// The `FileName` branch of `query_keeping` (cached lower-case keys) gives the order `Sort::order`
+/// gives, ascending and descending, with duplicate names so the id tie-break decides. Ids are
+/// scrambled against insertion order so an order that leaned on insertion order would show.
+#[test]
+fn file_name_sort_through_query_keeping_matches_sort_order() {
+    use std::collections::HashSet;
+
+    let names = [
+        "IMG_0001.dng",
+        "img_0001.DNG",
+        "IMG_0001.dng",
+        "img_0002.dng",
+        "Ärger.jpg",
+        "ärger.jpg",
+        "Ärger.jpg",
+        "Zoë.png",
+        "İstanbul.jpg",
+        "istanbul.jpg",
+        "ΣΑΣ.jpg",
+        "σας.jpg",
+        "σασ.jpg",
+        "ς.jpg",
+        "",
+        "a b",
+        "a_b",
+        "a_b",
+        "日本.jpg",
+        "日本.jpg",
+    ];
+    let mut c = Catalog::new();
+    for (i, &name) in names.iter().enumerate() {
+        // 7 and 31 are coprime: unique ids 1..=31, in an order unrelated to the names
+        let id = PhotoId(((i * 7) % 31) as u64 + 1);
+        let p = Photo::new(id, Source::Demo { scene: 1 }, name, "JPEG", 10, 10, "2026-10-10T09:00:00");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+
+    let mut expected_asc = Vec::new();
+    for ascending in [true, false] {
+        let sort = Sort { key: SortKey::FileName, ascending, ..Default::default() };
+        let mut photos: Vec<&Photo> = c.photos().map(|p| p.as_ref()).collect();
+        photos.sort_by(|a, b| sort.order(a, b));
+        let expected: Vec<PhotoId> = photos.into_iter().map(|p| p.id).collect();
+
+        let actual = c.query_keeping(&Filter::default(), &sort, &HashSet::new(), &Filter::default());
+        assert_eq!(actual, expected, "ascending = {ascending}");
+        assert_eq!(actual, c.query(&Filter::default(), &sort), "query is query_keeping with nothing kept");
+
+        if ascending {
+            expected_asc = expected;
+        } else {
+            expected_asc.reverse();
+            assert_eq!(actual, expected_asc, "descending is the exact reverse, ids included");
+        }
+    }
+}
 /// Sorted by file name, numbered files follow their numbers, not their characters: `example2` comes
 /// before `example10` (#4881), in both directions.
 #[test]
@@ -1113,8 +1229,9 @@ proptest::proptest! {
     /// arguments reverses the answer, and it is transitive, on names mixing case, padding and digits.
     #[test]
     fn cmp_name_is_a_total_order(a in "[aB0-9_.]{0,8}", b in "[aB0-9_.]{0,8}", c in "[aB0-9_.]{0,8}") {
-        use crate::query::cmp_name;
+        use crate::query::{cmp_name, NameKey};
         proptest::prop_assert_eq!(cmp_name(&a, &b), cmp_name(&b, &a).reverse());
+        proptest::prop_assert_eq!(NameKey::new(&a).cmp(&NameKey::new(&b)), cmp_name(&a, &b));
         if cmp_name(&a, &b).is_le() && cmp_name(&b, &c).is_le() {
             proptest::prop_assert!(cmp_name(&a, &c).is_le(), "{a} <= {b} <= {c}");
         }

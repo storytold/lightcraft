@@ -87,6 +87,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("map.locationFilter", "Location Filter", None, ""),
     ("map.showPins", "Map Pins", None, ""),
     ("map.showLocations", "Saved Locations List", None, ""),
+    ("map.navigatorWidth", "Map Navigator Width", None, ""),
     ("map.showAlbums", "Map Albums", None, ""),
     ("map.hoverCard", "Map Hover Card", None, ""),
     ("map.toolbar", "Map Toolbar Items", None, ""),
@@ -153,6 +154,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // in grids S expands/collapses stacks (the engine command it shadows)
     ("view.softProof", "Soft Proofing", Some("S"), "View"),
     ("view.histogram", "Histogram", Some("Cmd+Shift+H"), "Window"),
+    ("view.setHistogram", "Set Histogram Mode and Channels", None, ""),
     ("view.pixelValues", "Pixel Values", None, "Window"),
     ("view.vectorscope", "Vectorscope", None, "Window"),
     ("view.waveform", "Waveform", None, "Window"),
@@ -180,14 +182,18 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("tool.done", "Done", Some("Enter"), ""),
     ("view.syncMode", "Folder Scan Mode", None, ""),
     ("view.filterBar", "Filter Bar", Some("Shift+F"), "View"),
+    ("view.timeline", "Capture Date Timeline", None, "View>Grid Info"),
     ("local.addRoot", "Add Folder to Local", None, ""),
     ("local.hide", "Remove from Local", None, ""),
     ("local.restoreHidden", "Show Hidden Local Locations", None, ""),
+    ("folder.expandAll", "Expand All Subfolders", Some("Cmd+Right"), ""),
+    ("folder.collapseAll", "Collapse All Subfolders", Some("Cmd+Left"), ""),
     // {on?}: the Info panel's Target Photo / Selected Photos choice (on = Selected Photos)
     ("view.infoSelectedPhotos", "Show Metadata for Selected Photos", None, ""),
     ("view.fullScreenPreview", "Full Screen Preview", Some("F"), "View"),
     ("view.lightsOut", "Lights Out", Some("Shift+L"), "View"),
-    ("view.enterFullScreen", "Enter Full Screen", Some("Cmd+Shift+F"), "View"),
+    // macOS: the system's own key for window full screen (⌃⌘F, 🌐F on newer keyboards)
+    ("view.enterFullScreen", "Enter Full Screen", Some(if cfg!(target_os = "macos") { "Ctrl+Cmd+F" } else { "Cmd+Shift+F" }), "View"),
     ("view.infoOverlay", "Cycle Info Overlay", Some("Cmd+I"), "View>Loupe Overlay"),
     ("view.viewOptions", "View Options…", Some("Cmd+J"), "View>Loupe Overlay"),
     ("view.chooseLayoutImage", "Choose Layout Image…", None, "View"),
@@ -197,7 +203,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.navigator", "Navigator", None, "Window"),
     ("panel.edit", "Edit Panel", Some("E"), "Window"),
     ("panel.profiles", "Profile Browser", None, "Window"),
-    ("panel.crop", "Crop & Rotate", Some("C"), "Window"),
+    ("panel.crop", "Crop & Geometry", Some("C"), "Window"),
     ("panel.remove", "Remove", Some("H"), "Window"),
     ("panel.masking", "Masking", Some("M"), "Window"),
     ("panel.redeye", "Red Eye", None, "Window"),
@@ -275,6 +281,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.pasteSettings", "Paste Selected Settings…", Some("Cmd+Shift+V"), "Edit"),
     ("view.focusSearch", "Find…", Some("Cmd+F"), "Edit"),
     ("dialog.export", "Export…", None, "File"),
+    ("app.copyPhoto", "Copy Photo to Clipboard", None, "File"),
     ("dialog.print", "Print…", Some("Cmd+P"), "File"),
     ("app.print", "Print to PDF", None, ""),
     ("dialog.contactSheet", "Contact Sheet PDF…", None, "File"),
@@ -292,11 +299,12 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("merge.hdrPanoramaLast", "HDR Panorama with Last Settings", None, "Photo>Photo Merge"),
     ("file.addPhotos", "Import Photos…", Some("Cmd+Shift+I"), "File"),
     ("file.addFolder", "Import from Folder…", None, "File"),
-    // {path?, into?: open | new, name?, location?}: asks where the catalog goes unless `into` (or
+    // {path?, into?: open | new, name?, location?, fileTypes?}: asks where the catalog goes unless `into` (or
     // Settings) says (#2672, `lightroom_destination`)
     ("file.importLightroom", "Import Lightroom Catalog…", None, "File"),
     ("file.addFromDevice", "Import from Device", None, ""),
     ("file.findMissing", "Find Missing Photos…", None, "File"),
+    ("file.findMissingOnOtherDrives", "Find Missing Photos on Other Drives", None, "File"),
     ("file.backupLibrary", "Back Up Library…", None, "File"),
     ("file.restoreLibrary", "Restore Library from Backup…", None, "File"),
     ("photo.locate", "Locate Missing File…", None, ""),
@@ -305,6 +313,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.keywordShortcut", "Set Keyword Shortcut…", Some("Cmd+Alt+Shift+K"), ""),
     ("app.quit", "Quit LightCraft", Some("Cmd+Q"), "File"),
     ("file.importPresets", "Import Profiles & Presets…", None, "File"),
+    // the profile menu's and browser's Import Profiles…: only .cube and .dcp files (alone or in a folder; a zip for its .cube files)
+    ("file.importProfiles", "Import Profiles…", None, ""),
     ("file.exportPresets", "Export Presets…", None, "File"),
     // Masking panel ▸ Effect menu
     ("dialog.saveMaskEffect", "Save Current Settings as New Effect Preset…", None, ""),

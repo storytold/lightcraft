@@ -52,6 +52,11 @@ impl ExportFormat {
         }
     }
 
+    /// Whether the format embeds an XMP packet. AVIF carries Exif only, so anything kept in `lc:` properties is not in the file.
+    pub fn carries_xmp(self) -> bool {
+        self != Self::Avif
+    }
+
     /// Formats that render pixels (everything but `Original` and `Dng`).
     pub fn is_rendered(self) -> bool {
         !matches!(self, Self::Original | Self::Dng)

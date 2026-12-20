@@ -1,5 +1,17 @@
 use super::*;
 
+/// Given the macOS window full-screen row, When the window is full screen, Then the label it shows
+/// ("Exit Full Screen", returned by `live_label` as a message key, named by no `tr("…")` literal)
+/// is one of the messages the translation-gaps report asks every language for.
+#[test]
+fn the_exit_full_screen_label_is_a_message_the_gaps_report_asks_for() {
+    assert!(
+        plain_messages().contains(crate::menus::menubar::EXIT_FULL_SCREEN),
+        "the gaps report never asks for {:?}",
+        crate::menus::menubar::EXIT_FULL_SCREEN
+    );
+}
+
 /// Each language through its menu command and the control channel's locale tags, saved by its
 /// code: built-in labels follow it, user values and ids don't, the window paints its text and
 /// the bundled fonts have its letters.
@@ -85,7 +97,7 @@ fn catalogs_load() {
 
 /// `locales/*.json`, sorted.
 fn catalog_files() -> Vec<std::path::PathBuf> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let dir = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("locales");
     let mut files: Vec<std::path::PathBuf> =
         std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.extension().is_some_and(|ext| ext == "json")).collect();
     files.sort();
@@ -353,7 +365,7 @@ const UNPAINTABLE: [char; 3] = ['▸', '▾', '✕'];
 
 #[test]
 fn translated_catalogs_do_not_use_missing_menu_triangles() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let dir = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("locales");
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|ext| ext != "json") {
@@ -621,7 +633,7 @@ fn source_strings_use_paintable_symbols() {
     // noncharacters are sentinels (an IndexedDB key range's end), never shown
     let text = |ch: char| u32::from(ch) & 0xfffe != 0xfffe && !matches!(ch, '\u{fdd0}'..='\u{fdef}') && !ch.is_control();
     let checked = |ch: &char| !ch.is_ascii() && !ch.is_whitespace() && !ch.is_alphanumeric() && !cjk_only(*ch) && text(*ch);
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut files = Vec::new();
     for group in ["crates", "apps"] {
         for krate in std::fs::read_dir(root.join(group)).unwrap() {
@@ -1374,13 +1386,61 @@ fn gaps_text(messages: &std::collections::BTreeSet<String>, formats: &std::colle
     out
 }
 
+/// The message a contextual catalog key (`"<context>|<source>"`, one of [`CONTEXTS`]) translates.
+fn contextual_source(key: &str) -> Option<&str> {
+    CONTEXTS.iter().find_map(|context| key.strip_prefix(context).and_then(|k| k.strip_prefix('|')))
+}
+
+/// Whether `key` reads as `"<context>|<source>"`: words right before its first `|` (letters,
+/// spaces, `-`, `_`, so `develop-presets|` and `Develop Presets|` count too). Plain messages with
+/// a `|` in them have punctuation or a space before it (`Use | for levels, e.g. Travel|Italy`).
+fn looks_contextual(key: &str) -> bool {
+    key.split_once('|').is_some_and(|(prefix, _)| {
+        !prefix.is_empty() && prefix.trim() == prefix && prefix.chars().all(|c| c.is_ascii_alphabetic() || matches!(c, ' ' | '-' | '_'))
+    })
+}
+
+/// A contextual entry translates a message the app shows (a typo, or a message the app no longer
+/// has, would silently fall back to the plain message): its context is one of [`CONTEXTS`], and
+/// its message is in the source or the UI's tables, not merely a key some catalog still holds.
+#[test]
+fn contextual_entries_name_real_messages() {
+    let shown = app_messages();
+    for language in Locale::ALL {
+        for key in language.catalog().keys() {
+            if let Some(source) = contextual_source(key) {
+                assert!(shown.contains(source), "{}: {key:?} names no message", language.code());
+            } else {
+                assert!(!looks_contextual(key), "{}: {key:?} names no context (one of {CONTEXTS:?})", language.code());
+            }
+        }
+    }
+    for misspelt in
+        ["develop preset|Rename Preset", "develop-presets|Rename Preset", "develop_presets|Rename Preset", "Develop Presets|Rename Preset"]
+    {
+        assert!(looks_contextual(misspelt), "{misspelt:?}: a misspelt context is caught");
+    }
+    assert!(!looks_contextual("Characters not allowed in file names (/ \\ : * ? \" < > |) become -"));
+    assert!(!looks_contextual("Use | for levels, e.g. Travel|Italy"));
+    assert!(!looks_contextual("use | to separate levels"), "a plain message in lowercase words isn't one");
+}
+
 /// Every plain message: the keys of every catalog (but contextual entries, which a language adds
-/// only where it needs one), the `tr("…")` literals in the source and the labels the UI
-/// translates from tables.
+/// only where it needs one) and the [`app_messages`].
 fn plain_messages() -> std::collections::BTreeSet<String> {
+    let mut messages = app_messages();
+    messages.extend(Locale::ALL.iter().flat_map(|language| language.catalog().keys()).filter(|key| contextual_source(key).is_none()).cloned());
+    messages
+}
+
+/// The messages the app itself shows: the `tr("…")` / `tr_ctx(…, "…")` literals in the source and
+/// the labels the UI translates from tables.
+fn app_messages() -> std::collections::BTreeSet<String> {
     use lightcraft_catalog::rules;
     let mut labels: Vec<&str> = lightcraft_engine::command_specs().iter().map(|spec| spec.label).collect();
     labels.extend(crate::menus::ui_commands().map(|command| command.1).filter(|label| !Locale::ALL.iter().any(|locale| locale.name() == *label)));
+    // a menu row's label that follows the state, returned as a key by `live_label`
+    labels.push(crate::menus::menubar::EXIT_FULL_SCREEN);
     labels.extend(lightcraft_develop::CONTROLS.iter().map(|control| control.label));
     labels.extend(crate::panels::settings::TABS.iter().map(|(_, label)| *label));
     for (_, label, kind) in rules::FIELDS {
@@ -1413,6 +1473,24 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
         "Imported Photos",
     ]);
     labels.extend(crate::panels::keyword_list::VARIABLE_LABELS);
+    // Crop to Frame's choices and messages reach `tr` through variables (sizes such as "35 mm" and "6×4.5" are not words)
+    {
+        use crate::panels::negative::{CROPPED_FROM_HOLDER, CROPPED_FROM_PICTURE, FORMAT_LABEL, FORMATS, METHOD_LABEL, METHODS};
+        labels.extend([FORMAT_LABEL, METHOD_LABEL, CROPPED_FROM_HOLDER, CROPPED_FROM_PICTURE]);
+        labels.extend(FORMATS.iter().chain(METHODS.iter()).map(|(_, label)| *label).filter(|label| !label.chars().any(|c| c.is_ascii_digit())));
+    }
+    // the scopes' selected area: its labels and help reach `tr` through a variable
+    labels.extend([
+        "Done",
+        "Select Area…",
+        "Whole Photo",
+        "Left",
+        "Top",
+        "Right",
+        "Bottom",
+        "Drag across the photo or set the edges in percent.",
+        "Set the edges in percent, or open a single edited photo to draw the area.",
+    ]);
     // the notice headings reach `tr` through a variable
     labels.extend([
         crate::panels::notices::SETTINGS_FILE_PROBLEM,
@@ -1426,18 +1504,11 @@ fn plain_messages() -> std::collections::BTreeSet<String> {
         crate::panels::notices::CLOSED_UNEXPECTEDLY,
         crate::panels::notices::CRASH_REPORTING_UNAVAILABLE,
         crate::panels::notices::MAP_SOURCE_UNAVAILABLE,
+        crate::panels::notices::SYSTEM_MENU_ROW_SHOWN,
     ]);
     // the activity rows of background jobs reach `tr` through the row's label
     labels.extend([crate::negative_task::CONVERT_LABEL, crate::negative_task::ROLL_LABEL]);
-    let contextual = format!("{BOOL_CONTEXT}|");
-    Locale::ALL
-        .iter()
-        .flat_map(|language| language.catalog().keys())
-        .filter(|key| !key.starts_with(&contextual))
-        .cloned()
-        .chain(gaps::source_messages())
-        .chain(labels.into_iter().map(str::to_string))
-        .collect()
+    gaps::source_messages().into_iter().chain(labels.into_iter().map(str::to_string)).collect()
 }
 
 /// Help ▸ What's New, line by line as the dialog looks each one up.
@@ -1453,7 +1524,7 @@ fn whats_new_lines() -> Vec<&'static str> {
 /// `locales/<code>-formats.json` (the catalog `build.rs` compiles into `tr_format!`), without
 /// empty translations.
 fn formats_catalog(code: &str) -> BTreeMap<String, String> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("locales/{code}-formats.json"));
+    let path = lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join(format!("locales/{code}-formats.json"));
     let mut messages: BTreeMap<String, String> =
         std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     messages.retain(|_, text| !text.is_empty());
@@ -1465,7 +1536,7 @@ fn formats_catalog(code: &str) -> BTreeMap<String, String> {
 fn format_messages() -> std::collections::BTreeSet<String> {
     let mut all: std::collections::BTreeSet<String> =
         Locale::ALL.iter().filter(|language| **language != Locale::En).flat_map(|language| formats_catalog(language.code()).into_keys()).collect();
-    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    let mut dirs = vec![lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("src")];
     while let Some(dir) = dirs.pop() {
         for path in std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()) {
             if path.is_dir() {

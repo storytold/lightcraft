@@ -81,16 +81,17 @@ fn write_or_find_dng_for(
     path: &str,
     packet: String,
     taken: &dyn Fn(&str) -> bool,
-) -> std::result::Result<(WrittenDng, bool, String), String> {
+) -> std::result::Result<(WrittenDng, bool, String, DngImage), String> {
     let file_bytes = s.media.file_bytes.as_ref();
     let (bytes, input_hash) = raw_input(file_bytes, path)?;
     let (dng, decoded) = encode_verified_dng(bytes, path, packet)?;
+    let image = DngImage::of(&decoded);
     if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
         let file = crate::read_file::open_regular(&existing).map_err(|e| format!("{existing}: {e}"))?;
-        return Ok(((existing, info, file), true, input_hash));
+        return Ok(((existing, info, file), true, input_hash, image));
     }
     drop(decoded);
-    write_verified_dng(path, &dng).map(|written| (written, false, input_hash))
+    write_verified_dng(path, &dng).map(|written| (written, false, input_hash, image))
 }
 
 fn write_verified_dng(path: &str, dng: &[u8]) -> std::result::Result<WrittenDng, String> {
@@ -121,11 +122,46 @@ pub(crate) fn same_raw_samples(a: &lightcraft_raw::RawImage, b: &lightcraft_raw:
         }
 }
 
+/// Keep the same evidence as `same_dng_image` for Redo without retaining the raster
+/// or depending on the original raw still being available.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DngImage {
+    tags: lightcraft_raw::RawInfo,
+    black: lightcraft_raw::BlackLevel,
+    white: Vec<f32>,
+    linearized: bool,
+    samples: lightcraft_preview::Hash128,
+}
+
+fn image_tags(raw: &lightcraft_raw::RawImage) -> lightcraft_raw::RawInfo {
+    lightcraft_raw::RawInfo { metadata: Default::default(), ..raw.info() }
+}
+
+impl DngImage {
+    pub(crate) fn of(raw: &lightcraft_raw::RawImage) -> Self {
+        let mut hash = lightcraft_preview::Hasher128::new();
+        match &raw.data {
+            lightcraft_raw::RawData::U16(data) => {
+                hash.str("u16");
+                for v in data.iter() {
+                    hash.update(&v.to_le_bytes());
+                }
+            }
+            lightcraft_raw::RawData::F32(data) => {
+                hash.str("f32");
+                for v in data.iter() {
+                    hash.update(&v.to_le_bytes());
+                }
+            }
+        }
+        Self { tags: image_tags(raw), black: raw.black.clone(), white: raw.white.clone(), linearized: raw.linearized, samples: hash.finish() }
+    }
+}
+
 /// Would two decoded DNGs develop the same: the same raw data, levels and sensor/colour tags? The metadata (and the
 /// develop settings in it) is not compared.
 pub(crate) fn same_dng_image(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
-    let tags = |r: &lightcraft_raw::RawImage| lightcraft_raw::RawInfo { metadata: Default::default(), ..r.info() };
-    same_raw_samples(a, b) && a.black == b.black && a.white == b.white && a.linearized == b.linearized && tags(a) == tags(b)
+    same_raw_samples(a, b) && a.black == b.black && a.white == b.white && a.linearized == b.linearized && image_tags(a) == image_tags(b)
 }
 
 /// A DNG path and its size, read once, so that comparing many paths with one costs one stat each and only paths of
@@ -235,6 +271,7 @@ struct PlannedConversion {
     input_hash: String,
     input_stamp: Option<crate::import::RestoreStamp>,
     output_hash: String,
+    image: DngImage,
     output: crate::import::CopyOutput,
     ops: Vec<Op>,
 }
@@ -272,7 +309,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             s.prepare_dng_save()?;
             prepared = true;
         }
-        let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
+        let packet = s.sidecar_packet_of(&ph);
         // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
         // file), or a deleted record of only having browsed it in Local (restoring that one would do the same),
         // other than this photo and its virtual copies, that is on the DNG.
@@ -289,7 +326,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
         }) {
-            Ok(((out, info, file), reused, input_hash)) => {
+            Ok(((out, info, file), reused, input_hash, image)) => {
                 let mut ops = Vec::new();
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let out_ref = DngRef::new(&out);
@@ -332,7 +369,18 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 if input_hash != output_hash && !ph.content_hash.as_deref().is_some_and(|h| h.contains(":dup")) {
                     ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input_hash.clone(), output_hash.clone()))) });
                 }
-                batch.push(PlannedConversion { id, original: path.clone(), dng: out_ref, reused, input_hash, input_stamp, output_hash, output, ops });
+                batch.push(PlannedConversion {
+                    id,
+                    original: path.clone(),
+                    dng: out_ref,
+                    reused,
+                    input_hash,
+                    input_stamp,
+                    output_hash,
+                    image,
+                    output,
+                    ops,
+                });
             }
             Err(e) => skipped.push(json!([id.0, e])),
         }
@@ -363,7 +411,13 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 let input = plan.input_stamp.filter(|_| super::missing::stored_hash(previous).is_none_or(|h| h == plan.input_hash));
                 verified.insert(
                     *id,
-                    crate::ConversionProof { raw: plan.original.clone(), before: input, after: output_stamp, hash: plan.output_hash.clone() },
+                    crate::ConversionProof {
+                        raw: plan.original.clone(),
+                        before: input,
+                        after: output_stamp,
+                        hash: plan.output_hash.clone(),
+                        image: std::sync::Arc::new(plan.image.clone()),
+                    },
                 );
             }
         }
@@ -1352,7 +1406,7 @@ mod tests {
     fn corpus_reload_corrects_an_rw2_catalogued_without_lens_data() {
         let root = std::env::var_os("LIGHTCRAFT_CORPUS")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
+            .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
         let f = root.join("raw/rw2-panasonic-gx80.rw2");
         if !f.exists() {
             lightcraft_testkit::skip!(Corpus, "{} absent", f.display());

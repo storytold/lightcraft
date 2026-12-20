@@ -187,14 +187,19 @@ pub fn format(m: Modifiers, k: Key) -> Option<String> {
         Key::Comma => ",",
         Key::Period => ".",
         Key::Backtick => "`",
+        Key::ArrowLeft => "Left",
+        Key::ArrowRight => "Right",
+        Key::ArrowUp => "Up",
+        Key::ArrowDown => "Down",
         k => k.name(),
     };
     let mut s = String::new();
     if m.command || m.mac_cmd {
         s.push_str("Cmd+");
     }
-    // off macOS Ctrl *is* Cmd; on macOS it is the separate Control key
-    if m.ctrl && (m.mac_cmd || !m.command) {
+    // off macOS Ctrl *is* Cmd; on macOS it is the separate Control key (⌃⌘F is both, `parse` makes it
+    // `command` without `mac_cmd`)
+    if m.ctrl && (m.mac_cmd || !m.command || cfg!(target_os = "macos")) {
         s.push_str("Ctrl+");
     }
     if m.alt {
@@ -300,8 +305,10 @@ pub fn parse(s: &str) -> Option<(Modifiers, Key)> {
 /// The framework's own window keys LightCraft's keymap gives to its commands: Classic's F6 hides the filmstrip, so
 /// the framework's pane move (F6 / Shift+F6) and menu-bar key (F10) are unbound wherever a LightCraft binding or
 /// alias uses the same key. Without this the key stage takes the press for the pane move and the app never sees it.
+/// Its Quit key is always unbound: LightCraft's own Quit asks about unfinished work, and the framework's would close the
+/// window when the app takes the frame's output (`LightcraftApp::open_requested_links`).
 pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::commands::CommandInput {
-    use craft::ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand};
+    use craft::ui::runtime::commands::{CommandInput, CommandSet as _, NavCommand, QuitCommand};
     let uses = |sc: &str| {
         let chord = parse(sc);
         chord.is_some()
@@ -312,6 +319,7 @@ pub(crate) fn framework_commands(keymap: &Keymap) -> craft::ui::runtime::command
         .into_iter()
         .filter(|(_, sc)| uses(sc))
         .map(|(command, _)| command.id())
+        .chain([QuitCommand::Quit.id()])
         .collect();
     // One `Arc` per unbound set: the runtime rebuilds its keymap only when the `Arc` changes.
     static LAST: std::sync::Mutex<Option<(Vec<&'static str>, std::sync::Arc<craft::keymap::Overrides>)>> = std::sync::Mutex::new(None);
@@ -451,8 +459,11 @@ fn matches_with(i: &egui::InputState, extra: &[egui::Event], m: Modifiers, k: Ke
 fn key_matches(key: Key, physical: Option<Key>, modifiers: Modifiers, m: Modifiers, k: Key) -> bool {
     // `Ctrl` is the physical Control key (on macOS distinct from Cmd; elsewhere Cmd = Ctrl);
     // "Delete" (⌫ = Backspace) also matches forward-delete
-    let ctrl_ok = if m.ctrl { modifiers.ctrl } else { !modifiers.ctrl || modifiers.command };
-    let cmd_ok = m.ctrl || modifiers.command == m.command;
+    // and a Ctrl+Cmd binding (⌃⌘F) wants both keys; on macOS ⌃⌘F is not ⌘F with Control held (there
+    // `mac_cmd` is ⌘, and Control held is no ⌘)
+    let ctrl_ok = if m.ctrl { modifiers.ctrl } else { !modifiers.ctrl || (modifiers.command && !modifiers.mac_cmd) };
+    // with ⌘ held on macOS (`mac_cmd`) a Control binding needs the ⌘ in it too; elsewhere Ctrl is Command
+    let cmd_ok = if m.ctrl && !modifiers.mac_cmd { !m.command || modifiers.command } else { modifiers.command == m.command };
     // winit can report shifted digits as punctuation (Shift+1 = `!`). Recognize the
     // physical number key for culling, without changing layout-aware letter shortcuts.
     let shifted_digit = m.shift
@@ -540,10 +551,15 @@ pub(crate) fn map_view_takes(app: &LightcraftApp, id: &str, sc: &str) -> bool {
 /// Content widgets keep keyboard ownership, including text fields and arrow-driven sliders.
 /// Dock chrome owns activation, traversal, resizing and cancellation; its other keys reach commands.
 fn keyboard_owned(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    // Keep the face box's keys in pressed_in, without suppressing a
+    // separate shortcut delivered in the same frame.
+    if crate::canvas_keys::box_focus(ctx).is_some() {
+        return false;
+    }
     // a row of the Map view's saved-locations list keeps the keys it acts on (F2 renames it, not the photos)
     if crate::panels::map::locations::row_has_focus(ctx) {
         return ctx.input(|input| {
-            [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Space, Key::F2, Key::Menu, Key::F10]
+            [Key::Tab, Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Enter, Key::Space, Key::F2, Key::Menu, Key::F10]
                 .iter()
                 .any(|key| input.key_pressed(*key))
         });
@@ -615,6 +631,104 @@ pub(crate) fn hold_alt_digits(app: &LightcraftApp, ctx: &egui::Context) {
     }
 }
 
+/// Commands that expand or collapse an entire folder branch in the Library sidebar (#3629).
+const FOLDER_BRANCH_COMMANDS: [&str; 2] = ["folder.expandAll", "folder.collapseAll"];
+
+fn folder_branch_owner() -> egui::Id {
+    egui::Id::unique("lc-folder-branch-shortcuts")
+}
+
+fn to_craft_chord(ctx: &egui::Context, m: Modifiers, k: Key) -> Option<craft::keymap::Chord> {
+    let key = craft::keymap::Key::from_egui(k)?;
+    let mods = craft::keymap::Mods::from_egui(&m, craft::keymap::Platform::of_egui(ctx.os()));
+    Some(craft::keymap::Chord { mods, key })
+}
+
+fn folder_branch_shortcuts_live(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    crate::panels::left::library_visible(app) && folder_branch_keyboard_available(app, ctx)
+}
+
+fn folder_branch_keyboard_available(app: &LightcraftApp, ctx: &egui::Context) -> bool {
+    app.ui.dialog.is_none()
+        && app.ui.name_edit.is_none()
+        && app.recording_shortcut.is_none()
+        && !crate::panels::notices::blocks_input(app)
+        && !crate::panels::library_problem::blocks_dialog_input(app)
+        // the update prompt keeps `handle` from running, so nobody would read a held chord
+        && !crate::updates_ui::blocks_input(app)
+        && !popup_open(app, ctx)
+        && !crate::text_field::typing(ctx)
+        && !crate::panels::map::locations::row_has_focus(ctx)
+        && !crate::widgets::slider_has_focus(ctx)
+        && !crate::canvas_keys::has_focus(ctx)
+}
+
+/// End a pass before a branch shortcut if earlier input could affect its target, or after it
+/// before another action can do so. The sidebar applies navigation while drawing, so the next
+/// action needs a new pass to see the result of the preceding one. Return an index into the
+/// combined stream: native input first, followed by the synthetic events eligible this frame.
+pub(crate) fn folder_branch_batch_end<'a>(app: &LightcraftApp, ctx: &egui::Context, events: impl Iterator<Item = &'a egui::Event>) -> Option<usize> {
+    // An earlier shortcut can show the Library. Split its input even if a branch chord
+    // could not currently fire, so the reveal and draw happen first.
+    if !folder_branch_keyboard_available(app, ctx) || crate::library_open::blocks_input(app) {
+        return None;
+    }
+    let bindings = FOLDER_BRANCH_COMMANDS.map(|id| {
+        let shortcut = shortcut_of(&app.ui.settings.keymap, id)?;
+        (!app.native_shortcuts.contains(shortcut)).then(|| parse(shortcut)).flatten()
+    });
+    let mut previous = None;
+    let mut modifiers_at = None;
+    for (index, event) in events.enumerate() {
+        let branch = match event {
+            egui::Event::ModifiersChanged(_) => {
+                modifiers_at.get_or_insert(index);
+                continue;
+            }
+            egui::Event::Key { pressed: false, .. } | egui::Event::Text(_) => {
+                // Keep releases and the text paired with a press together with that press.
+                modifiers_at = None;
+                continue;
+            }
+            egui::Event::Key { key, physical_key, modifiers, .. } => {
+                bindings.iter().flatten().any(|&(m, k)| key_matches(*key, *physical_key, *modifiers, m, k))
+            }
+            _ => false,
+        };
+        if previous.is_some_and(|prior_branch| prior_branch || branch) {
+            return Some(modifiers_at.unwrap_or(index));
+        }
+        previous = Some(branch);
+        modifiers_at = None;
+    }
+    None
+}
+
+/// Holds the active shortcuts for `folder.expandAll` and `folder.collapseAll` so the
+/// framework's sidebar tree does not turn `Ctrl`/`Cmd` + Left/Right into horizontal move intents
+/// before app shortcuts run (#3629). Yields to text fields, dialogs, popups, and plain arrow keys.
+pub(crate) fn hold_folder_branch_shortcuts(app: &LightcraftApp, ctx: &egui::Context) {
+    if !folder_branch_shortcuts_live(app, ctx) {
+        return;
+    }
+    for id in FOLDER_BRANCH_COMMANDS {
+        if let Some(sc) = shortcut_of(&app.ui.settings.keymap, id)
+            && !app.native_shortcuts.contains(sc)
+            && let Some((m, k)) = parse(sc)
+            && (m.command
+                || m.mac_cmd
+                || m.ctrl
+                || m.alt
+                || (m.shift && matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown))
+                // Rebound letters and function keys must share the captured commands' order.
+                || !matches!(k, Key::Tab | Key::Space | Key::Enter | Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown))
+            && let Some(chord) = to_craft_chord(ctx, m, k)
+        {
+            craft::ui::runtime::keys::capture(ctx, folder_branch_owner(), chord);
+        }
+    }
+}
+
 /// Dispatch the global shortcut pass. It yields while a dialog, prompt, blocking library window,
 /// library waiting to open, text field, name edit or shortcut recording owns input, then fires saved command bindings,
 /// aliases and fixed photo keys, respecting native menu ownership and open popups.
@@ -633,6 +747,44 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
             ctx.input_mut(|i| i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers }));
         }
     }
+    let branch_bindings: Vec<_> = FOLDER_BRANCH_COMMANDS
+        .into_iter()
+        .filter_map(|id| {
+            let (m, k) = parse(shortcut_of(&app.ui.settings.keymap, id)?)?;
+            Some((to_craft_chord(ctx, m, k)?, (id, m, k)))
+        })
+        .collect();
+    let branch_chords: Vec<_> = branch_bindings.iter().map(|(chord, _)| *chord).collect();
+    let mut claimed_branch = Vec::new();
+    while let Some((chord, place)) = craft::ui::runtime::keys::take_first_claimed_placed(ctx, folder_branch_owner(), &branch_chords) {
+        if let Some((_, binding)) = branch_bindings.iter().find(|(bound, _)| *bound == chord) {
+            claimed_branch.push((place, *binding));
+        }
+    }
+    if folder_branch_shortcuts_live(app, ctx) {
+        // The framework may still have last frame's captures after rebinding. Insert
+        // a remaining branch shortcut at its original position beside captured chords.
+        let original = craft::ui::runtime::keys::pass_events(ctx);
+        ctx.input_mut(|input| {
+            let mut original = original.iter();
+            input.events.retain(|event| {
+                let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = event else { return true };
+                let Some((_, binding @ (_, m, k))) = branch_bindings.iter().find(|(_, (_, m, k))| {
+                    !matches!(k, Key::Tab | Key::Space | Key::Enter | Key::Escape | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown)
+                        && key_matches(*key, *physical_key, *modifiers, *m, *k)
+                }) else {
+                    return true;
+                };
+                if app.native_shortcuts.contains(&format(*m, *k).unwrap_or_default()) {
+                    return true;
+                }
+                let Some((place, _)) = original.find(|(_, before)| before == event) else { return true };
+                claimed_branch.push((Some(*place), *binding));
+                false
+            });
+        });
+    }
+    claimed_branch.sort_by_key(|(place, _)| *place);
     // Space held over a tool ends when the key is up, whoever has the keyboard by then
     crate::space_hand::tick(app, ctx);
     // the host's clipboard events of this pass, read now whoever has the keyboard: one a dialog or field had must
@@ -643,6 +795,22 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     if !matches!(app.ui.dialog, Some(crate::state::Dialog::Shortcuts)) {
         app.recording_shortcut = None;
+    }
+    // A chord was held on what the last pass knew. If a dialog, popup or field has the keyboard by now, it goes back
+    // into the input as the key press it was (a prompt or the blocking library window drops keys, this one too).
+    if !claimed_branch.is_empty() && !folder_branch_shortcuts_live(app, ctx) {
+        if !crate::panels::notices::blocks_input(app) && !crate::panels::library_problem::blocks_dialog_input(app) {
+            let mac = ctx.os().is_mac();
+            ctx.input_mut(|i| {
+                for (_, (_, m, key)) in &claimed_branch {
+                    let mut modifiers = *m;
+                    modifiers.mac_cmd |= m.command && mac;
+                    modifiers.ctrl |= m.command && !mac;
+                    i.events.push(egui::Event::Key { key: *key, physical_key: Some(*key), pressed: true, repeat: false, modifiers });
+                }
+            });
+        }
+        claimed_branch.clear();
     }
     // Dialogs own their keys (including Esc and text editing); background photo actions wait. A
     // quit prompt or settings notice owns every key too: its Foreground dim only blocks the
@@ -657,6 +825,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
         || crate::library_open::blocks_input(app)
     {
         return;
+    }
+    // Raw input separates branch shortcuts from other actions. Resolve after drawing so the
+    // target reflects the sidebar laid out for this pass, including any pending panel changes.
+    if !claimed_branch.is_empty() {
+        ctx.data_mut(|data| {
+            data.get_temp_mut_or_default::<Vec<&'static str>>(deferred_branch_key()).extend(claimed_branch.into_iter().map(|(_, (id, _, _))| id));
+        });
     }
     if app.recording_shortcut.is_none() && app.ui.name_edit.is_none() && crate::panels::person::handle_bulk_key(app, ctx) {
         return;
@@ -698,6 +873,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[derive(Clone, Default)]
 struct Deferred(Vec<egui::Event>);
 
+fn deferred_branch_key() -> egui::Id {
+    egui::Id::unique("lc-deferred-folder-branch-keys")
+}
+
 fn deferred_key() -> egui::Id {
     egui::Id::unique("lc-deferred-hover-keys")
 }
@@ -711,6 +890,12 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     crate::panels::edit::guard_value_nudge(app, ctx);
     crate::widgets::drop_value_nudge(ctx);
+    let branches = ctx.data_mut(|data| data.remove_temp::<Vec<&'static str>>(deferred_branch_key())).unwrap_or_default();
+    if !branches.is_empty() && folder_branch_shortcuts_live(app, ctx) && !crate::library_open::blocks_input(app) {
+        for id in branches {
+            fire_command(app, ctx, id, false);
+        }
+    }
     let Some(Deferred(held)) = ctx.data_mut(|data| data.remove_temp::<Deferred>(deferred_key())) else { return };
     // The dialogs and prompts of `handle` own the keys still.
     if app.ui.dialog.is_some()
@@ -725,8 +910,8 @@ pub(crate) fn finish_deferred(app: &mut LightcraftApp, ctx: &egui::Context) {
     let mut input = ctx.input(|i| i.clone());
     input.events = held;
     let popup_open = popup_open(app, ctx);
-    let side_buttons_ignored = side_buttons_ignored(app, ctx);
-    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false, side_buttons_ignored);
+    let scope = KeyScope { box_focus: None, side_buttons_ignored: side_buttons_ignored(app, ctx) };
+    let (fire, aliased, _) = pressed_in(app, &input, &[], false, popup_open, false, scope);
     let in_map = app.ui.view == crate::state::ViewMode::Map && !app.ui.fullscreen;
     for (id, params) in aliased {
         let id = if in_map && id == "view.thumbSizeUp" { "map.zoomIn" } else { id };
@@ -781,8 +966,8 @@ fn pressed_commands(
         }
         !window_edits.is_empty()
     });
-    let side_buttons_ignored = side_buttons_ignored(app, ctx);
-    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent, side_buttons_ignored))
+    let scope = KeyScope { box_focus: crate::canvas_keys::box_focus(ctx), side_buttons_ignored: side_buttons_ignored(app, ctx) };
+    ctx.input(|i| pressed_in(app, i, &window_edits, window_escape, popup_open, escape_spent, scope))
 }
 
 /// Whether something that closes on Escape is open, or a drag or field focus that Escape ends first: Escape's
@@ -809,6 +994,14 @@ fn side_buttons_ignored(app: &LightcraftApp, ctx: &egui::Context) -> bool {
     menu_open(ctx) || app.ui.drag_active()
 }
 
+/// What the window shows that changes which keys [`pressed_in`] reads: the face box that has the keyboard (its own keys
+/// are not commands) and whether the mouse's Back / Forward buttons are ignored.
+#[derive(Clone, Copy)]
+struct KeyScope {
+    box_focus: Option<crate::canvas_keys::BoxFocus>,
+    side_buttons_ignored: bool,
+}
+
 /// The keys of `i` as commands: the commands to fire, the aliases to run and whether an unmodified H was pressed
 /// (see [`pressed_commands`]). `window_edits` are the clipboard events the window took as edit commands and
 /// `window_escape` an Escape it took as Cancel, and `escape_spent` an Escape that only let go of a control the keyboard
@@ -820,9 +1013,23 @@ fn pressed_in(
     window_escape: bool,
     popup_open: bool,
     escape_spent: bool,
-    side_buttons_ignored: bool,
+    scope: KeyScope,
 ) -> (Vec<String>, Vec<(&'static str, serde_json::Value)>, bool) {
+    let KeyScope { box_focus, side_buttons_ignored } = scope;
     let mut fire: Vec<String> = Vec::new();
+    // After removal the overlay keeps only Delete and Backspace.
+    let pressed = |m: Modifiers, k: Key| {
+        if box_focus.is_some() && m.is_none() && matches!(k, Key::Delete | Key::Backspace) {
+            return false;
+        }
+        if box_focus == Some(crate::canvas_keys::BoxFocus::Handle)
+            && (m.is_none() || m == Modifiers::SHIFT)
+            && matches!(k, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Space)
+        {
+            return false;
+        }
+        matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE)
+    };
     // shortcuts the native menu bar handles (it consumes those key presses itself)
     let native = |sc: &str| app.native_shortcuts.contains(sc);
     let mut aliased: Vec<(&'static str, serde_json::Value)> = Vec::new();
@@ -852,7 +1059,7 @@ fn pressed_in(
                 && let Some((m, k)) = parse(sc)
                 && !native(sc)
                 && !(k == Key::Escape && (popup_open || escape_spent))
-                && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
+                && pressed(m, k)
                 && let Some(id) = grid_key_command(keymap, grid, app.ui.view == crate::state::ViewMode::Map, app.ui.fullscreen, b.id, (m, k))
             {
                 if id == "view.zoomToggle" && k == Key::Space {
@@ -871,7 +1078,7 @@ fn pressed_in(
                 && !(k == Key::Escape && (popup_open || escape_spent))
                 && !(k == Key::Space && space_repeat)
                 && !taken.contains(&(m, k))
-                && (matches_with(i, window_edits, m, k) || (window_escape && k == Key::Escape && m == Modifiers::NONE))
+                && pressed(m, k)
             {
                 aliased.push((edit_key_command(app, id, (m, k)), serde_json::from_str(params).unwrap_or_default()));
             }
@@ -946,10 +1153,11 @@ fn cull(app: &mut LightcraftApp, id: &str, mut params: serde_json::Value, advanc
     }
 }
 
-/// Whether a key's command that fails says why in a toast: an export that can't start, and the panel
-/// commands a locked workspace refuses.
+/// Whether a key's command that fails says why in a toast: an export that can't start, the panel
+/// commands a locked workspace refuses, and a folder branch with nothing to expand or collapse.
 fn says_refusal(id: &str) -> bool {
     matches!(id, "app.export" | "app.exportPrevious" | "tool.done" | "view.leftPanel" | "view.rightPanel" | "view.allPanels")
+        || FOLDER_BRANCH_COMMANDS.contains(&id)
         || id.starts_with("panel.")
 }
 
@@ -1023,7 +1231,7 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         let _ = app.run("view.infoOverlay", json!({}));
         return;
     }
-    if (f == "photo.delete" && delete_key(app, ctx)) || (f == "tool.brush" && brush_key(app, ctx)) || context_key_skipped(app, f, rotate_fires) {
+    if (f == "photo.delete" && delete_key(app, ctx)) || (f == "tool.brush" && brush_key(app, ctx)) || context_key_skipped(app, ctx, f, rotate_fires) {
         return;
     }
     if matches!(f, "library.up" | "library.down") {
@@ -1045,9 +1253,6 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         app.toast_error(ctx, e);
     }
     match f {
-        "photo.pick" => flag_toast(app, ctx, lightcraft_catalog::Flag::Pick),
-        "photo.reject" => flag_toast(app, ctx, lightcraft_catalog::Flag::Reject),
-        "photo.unflag" => flag_toast(app, ctx, lightcraft_catalog::Flag::None),
         "edit.undo" => app.toast(ctx, crate::i18n::tr("Undo")),
         "edit.redo" => app.toast(ctx, crate::i18n::tr("Redo")),
         _ => {}
@@ -1146,7 +1351,8 @@ fn fire_flag_key(app: &mut LightcraftApp, ctx: &egui::Context, f: &str) -> bool 
             flag_toast(app, ctx, flag);
         }
         true
-    } else if matches!(f, "photo.pick" | "photo.reject" | "photo.unflag") && tool_panel(app) != crate::state::RightPanel::Crop {
+    } else if matches!(f, "photo.pick" | "photo.unflag") || (f == "photo.reject" && tool_panel(app) != crate::state::RightPanel::Crop) {
+        // P and U are the flag keys with Crop open too; X there swaps the crop aspect (`context_key_skipped`, #1866)
         cull(app, f, json!({}), false);
         let flag = match f {
             "photo.pick" => lightcraft_catalog::Flag::Pick,
@@ -1283,7 +1489,7 @@ fn brush_key(app: &mut LightcraftApp, ctx: &egui::Context) -> bool {
 
 /// Keys that two bindings share, and that mean something only in one panel: whether `f` was used up (or ignored)
 /// here, so nothing else runs for it.
-fn context_key_skipped(app: &mut LightcraftApp, f: &str, rotate_fires: bool) -> bool {
+fn context_key_skipped(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fires: bool) -> bool {
     use crate::state::RightPanel as R;
     let right = tool_panel(app);
     match f {
@@ -1318,6 +1524,7 @@ fn context_key_skipped(app: &mut LightcraftApp, f: &str, rotate_fires: bool) -> 
             let _ = app.run("view.cropOverlayOrientation", json!({}));
             true
         }
+        "folder.expandAll" | "folder.collapseAll" => !folder_branch_shortcuts_live(app, ctx),
         _ => false,
     }
 }

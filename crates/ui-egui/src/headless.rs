@@ -91,6 +91,8 @@ pub struct HeadlessView {
     frames: u64,
     /// The pretend host's clipboard: what the UI last copied, and what a paste request pastes.
     pub clipboard: String,
+    /// Image data in the simulated clipboard. No native clipboard is touched.
+    pub clipboard_image: Option<egui::ColorImage>,
     /// Events the host owes the next frame (a paste request's paste, as a desktop host sends it).
     pub(crate) owed: Vec<egui::Event>,
     #[cfg(test)]
@@ -123,6 +125,7 @@ impl HeadlessView {
             size: [1600, 1000],
             frames: 0,
             clipboard: String::new(),
+            clipboard_image: None,
             owed: vec![],
             #[cfg(test)]
             accesskit: None,
@@ -182,8 +185,16 @@ impl HeadlessView {
             self.cursor_image = out.platform_output.cursor_image.take();
         }
         for c in &out.platform_output.commands {
-            if let egui::OutputCommand::CopyText(text) = c {
-                self.clipboard.clone_from(text);
+            match c {
+                egui::OutputCommand::CopyText(text) => {
+                    self.clipboard.clone_from(text);
+                    self.clipboard_image = None;
+                }
+                egui::OutputCommand::CopyImage(image) => {
+                    self.clipboard.clear();
+                    self.clipboard_image = Some(image.clone());
+                }
+                _ => {}
             }
         }
         let mut commands = out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
@@ -401,6 +412,8 @@ impl Headless {
 
     /// Run one frame.
     pub fn step(&mut self) {
+        // A hidden timeline keeps its partial count but cannot advance it.
+        self.app.caches.timeline_pending = false;
         (self.size, self.pixels_per_point) = bounded_viewport(self.size, self.pixels_per_point);
         let mut raw = HeadlessView::raw_input(self.size, self.pixels_per_point, self.time, std::mem::take(&mut self.events));
         // what the pretend host owes the UI (a paste's text) arrives as a host's input does, before the app's hook
@@ -419,6 +432,7 @@ impl Headless {
         let app = &mut self.app;
         let mut cursor = egui::CursorIcon::Default;
         let commands = self.view.run(raw, |ui| {
+            crate::panels::left::reset_local_listing_pending(ui.ctx());
             app.logic(ui.ctx());
             app.ui(ui);
             cursor = ui.ctx().output(|output| output.cursor_icon);
@@ -444,7 +458,9 @@ impl Headless {
                     self.window_commands.push(c);
                 }
                 // recorded, not carried out: the simulated pointer moves only when a test moves it
-                ViewportCommand::StartDrag | ViewportCommand::CursorPosition(_) | ViewportCommand::CursorGrab(_) => self.window_commands.push(c),
+                ViewportCommand::Minimized(_) | ViewportCommand::StartDrag | ViewportCommand::CursorPosition(_) | ViewportCommand::CursorGrab(_) => {
+                    self.window_commands.push(c)
+                }
                 _ => {}
             }
         }
@@ -456,21 +472,30 @@ impl Headless {
         self.app.renderer.in_flight() > 0
             || self.app.renderer.measuring_scopes()
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
+            || crate::panels::left::local_listing_pending(&self.view.ctx)
             || self.app.caches.album_recount_running()
+            || self.app.caches.timeline_pending
             || self.app.merge.busy()
             || self.app.scan.is_some()
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
             || self.app.import.is_some()
-            || self.app.export.is_some()
+            || self.exporting()
             || self.app.session.denoise_busy()
             // a watermark preview's render, on its own thread: not a render the renderer counts
             || crate::dialogs::export::previews_rendering(&self.view.ctx)
             || self.app.survey_motion.moving(self.time)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
+            || !self.app.after_folder_shortcut.is_empty()
             || !self.app.pending_gestures.is_empty()
             || !self.events.is_empty()
+    }
+
+    /// An export runs or waits its turn (issue #2965). A waiting one may be the only export left (it waits for Apple
+    /// Photos) and still needs frames to start, so a run that ends while this is true would drop it.
+    pub fn exporting(&self) -> bool {
+        self.app.export.is_some() || !self.app.export_queue.is_empty()
     }
 
     /// Run frames until nothing is pending (renders finished, input consumed) for a few frames in
@@ -586,7 +611,7 @@ impl Headless {
         };
         // let injected input (clicks, keys, drags) play out before the next request
         let t1 = Instant::now();
-        while (!self.app.synthetic.is_empty() || !self.events.is_empty()) && t1.elapsed() < timeout {
+        while (!self.app.synthetic.is_empty() || !self.app.after_folder_shortcut.is_empty() || !self.events.is_empty()) && t1.elapsed() < timeout {
             self.step();
         }
         self.step();

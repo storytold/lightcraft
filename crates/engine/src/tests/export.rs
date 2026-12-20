@@ -717,6 +717,51 @@ fn export_never_overwrites_an_original() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #2965: an export that waited its turn is checked against the library as it is when it starts. A
+/// file catalogued at its destination while it waited is an original by then, and is not written over.
+#[test]
+fn a_waiting_export_checks_the_originals_catalogued_while_it_waited() {
+    use crate::export::{Conflict, Destination, prepare_export, run_batch};
+    let (mut s, id, dir, _src, _) = library_with_jpeg("export-waited");
+    let later = dir.join("LATER.jpg");
+    let img = lightcraft_raster::Rgba8::from_fn(16, 16, |x, _| [(x * 9) as u8, 40, 200, 255]);
+    let theirs = crate::export::encode_image(&img, &ExportOptions::default()).unwrap();
+    std::fs::write(&later, &theirs).unwrap();
+    let o = ExportOptions { conflict: Conflict::Overwrite, ..Default::default() };
+    let to = Destination { dir: String::new(), exact: Some(later.to_string_lossy().to_string()) };
+    // prepared while LATER.jpg is still an ordinary file…
+    let mut waiting = prepare_export(&mut s, id, &o, 1).unwrap();
+    // …which is imported while the export waits
+    s.execute("library.import", &json!({"paths": [later.to_string_lossy()]})).unwrap();
+    crate::export::refresh_guards(std::slice::from_mut(&mut waiting), s.original_guard());
+    let mut write = |path: &str, bytes: &[u8]| crate::export::write_file(path, bytes);
+    let files = run_batch(vec![waiting], &o, &to, &mut write, crate::export::Disk::native(), false, &mut |_, _| true).unwrap();
+    assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("original")), "{files:?}");
+    assert_eq!(std::fs::read(&later).unwrap(), theirs, "the photo catalogued while the export waited is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #2965: a waiting export keeps the protection of the library it was asked for in when
+/// another library is open by the time it starts. Its own photo's original stays untouched.
+#[test]
+fn a_waiting_export_keeps_its_library_s_originals_across_a_library_switch() {
+    use crate::export::{Conflict, Destination, prepare_export, run_batch};
+    let (mut s, id, dir, src, original) = library_with_jpeg("export-waited-switch");
+    let o = ExportOptions { conflict: Conflict::Overwrite, ..Default::default() };
+    // asked to write over its own original: refused at the start
+    let to = Destination { dir: String::new(), exact: Some(src.to_string_lossy().to_string()) };
+    let mut waiting = prepare_export(&mut s, id, &o, 1).unwrap();
+    // while it waits, another library is opened: nothing of the first one is in it
+    let (other, _, other_dir, _, _) = library_with_jpeg("export-waited-switch-other");
+    crate::export::refresh_guards(std::slice::from_mut(&mut waiting), other.original_guard());
+    let mut write = |path: &str, bytes: &[u8]| crate::export::write_file(path, bytes);
+    let files = run_batch(vec![waiting], &o, &to, &mut write, crate::export::Disk::native(), false, &mut |_, _| true).unwrap();
+    assert!(files[0]["error"].as_str().is_some_and(|e| e.contains("original")), "{files:?}");
+    assert_eq!(std::fs::read(&src).unwrap(), original, "the original of the library it was asked in is untouched");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other_dir);
+}
+
 /// Issue #93: the XMP sidecar of an "Original" export ignored the conflict policy.
 #[test]
 fn export_sidecars_follow_the_conflict_policy() {
@@ -745,6 +790,38 @@ fn export_sidecars_follow_the_conflict_policy() {
     // Overwrite: replaced, as asked
     disk_batch(&mut s, id, &ExportOptions { conflict: Conflict::Overwrite, ..o }, &to).unwrap();
     assert!(std::fs::read_to_string(&theirs).unwrap().contains("xmpmeta"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An Original export's sidecar carries the film fields under the export's metadata policy, as a rendered export does:
+/// All writes the three, All except camera the stock only, Copyright and None none.
+#[test]
+fn an_original_exports_sidecar_follows_the_metadata_policy_for_film_fields() {
+    use crate::export::{Destination, MetadataPolicy};
+    let (mut s, id, dir, _src, _) = library_with_jpeg("export-film-policy");
+    let params = json!({"ids": [id.0], "filmStock": "Portra 400", "filmCamera": "Pentax K1000", "filmLens": "SMC 50mm f/2"});
+    s.execute("photo.setMeta", &params).unwrap();
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let to = Destination { dir: out.to_string_lossy().to_string(), exact: None };
+    for (policy, want) in [
+        (MetadataPolicy::All, [true, true, true]),
+        (MetadataPolicy::AllExceptCamera, [true, false, false]),
+        (MetadataPolicy::Copyright, [false, false, false]),
+        (MetadataPolicy::None, [false, false, false]),
+    ] {
+        let o = ExportOptions {
+            format: ExportFormat::Original,
+            naming: "{name}".into(),
+            metadata: policy,
+            conflict: crate::export::Conflict::Overwrite,
+            ..Default::default()
+        };
+        disk_batch(&mut s, id, &o, &to).unwrap();
+        let xmp = std::fs::read_to_string(out.join("IMG_1.xmp")).unwrap();
+        let has = ["lc:filmStock", "lc:filmCamera", "lc:filmLens"].map(|name| xmp.contains(name));
+        assert_eq!(has, want, "{policy:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

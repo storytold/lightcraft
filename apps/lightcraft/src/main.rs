@@ -26,7 +26,7 @@
 
 mod alloc_release;
 mod appearance;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod appkit_defaults;
 #[cfg(test)]
 mod build_channel;
@@ -240,6 +240,19 @@ fn adopt_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context)
     WindowTextures { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() }
 }
 
+impl App {
+    /// The app settings (`ui.json`) as the app quits: with what the session changed since the last logic pass, and the
+    /// window's last size.
+    fn save_settings_at_exit(&mut self) {
+        self.0.sync_settings_at_exit();
+        // (a size the window was just given is remembered too)
+        self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
+        if let Err(e) = self.1.save(&self.0) {
+            log::error!("{e}");
+        }
+    }
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The transparency-capable DirectComposition window is a presentation workaround;
@@ -294,11 +307,7 @@ impl eframe::App for App {
         if let Some(window) = &self.2 {
             self.0.drain_ui_completions(&window.ctx);
         }
-        // (a size the window was just given is remembered too)
-        self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
-        if let Err(e) = self.1.save(&self.0) {
-            log::error!("{e}");
-        }
+        self.save_settings_at_exit();
         if let Err(e) = self.0.session.close_library() {
             log::error!("saving the library failed: {e}");
         }
@@ -577,11 +586,11 @@ fn main() -> eframe::Result {
         }
     }
     // before the menu bar exists, after the arguments: AppKit reads these defaults when it builds
-    // its menus, and `--version` / `--help` / a --memory session (issue #164) write nothing
+    // its menus, and `--version` / `--help` / a --memory session (issue #164) write nothing; a
+    // --memory session only reads the domains above the app's own. The keys a launch argument or
+    // an installed profile keeps on are told to the user once the window is up, in their language.
     #[cfg(target_os = "macos")]
-    if !in_memory {
-        appkit_defaults::install();
-    }
+    let appkit_rows_on = if in_memory { appkit_defaults::held_on_outside() } else { appkit_defaults::install() };
     // what the arguments name, resolved now: an empty or relative argument never becomes a drive
     // root, and a whole drive or home folder is not walked (issue #374)
     let LaunchArgs { files, library: launch_library, notices: launch_notices } = launch_imports(&files);
@@ -735,6 +744,8 @@ fn main() -> eframe::Result {
                 app.notices.extend(launch_notices);
                 app.notices.extend(window_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
                 app.notices.extend(restart_notice.map(|text| Notice::new(notices::GRAPHICS_PROBLEM, text)));
+                #[cfg(target_os = "macos")]
+                app.notices.extend(appkit_defaults::still_on_notice(&appkit_rows_on).map(|text| Notice::new(notices::SYSTEM_MENU_ROW_SHOWN, text)));
                 app.gpu_notice = true;
                 app.disk_space_notice = true;
                 if session_broken {
