@@ -179,8 +179,8 @@ and photo assignments still refer to the darktable export. A download keeps any 
 default model. In Settings ▸ AI Denoise ▸ **Install from file…**, select the darktable ONNX file or the
 recognized `rawdenoise-nind.dtmodel` archive to restore that model. A local ONNX file with a
 `denoise-model.json` beside it uses the identity and terms from that manifest, including when
-restoring a custom model used by existing edits. For recognized files without a manifest, the
-dialog shows the catalog identity and terms.
+restoring a custom model used by existing edits. For recognized files without a valid manifest, the dialog shows the catalog identity and terms.
+The dialog flags an invalid adjacent manifest before you confirm.
 
 [rawnind-card]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/MODEL_CARD.md
 [rawnind-notice]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/NOTICE

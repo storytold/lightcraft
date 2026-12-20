@@ -100,40 +100,11 @@ struct Source {
     entry: Option<&'static str>,
     file_name: String,
     size_bytes: u64,
+    ignored_manifest: bool,
 }
 
-fn identify(path: &Path, c: &str, verified_download: bool) -> Result<Source> {
-    let meta = std::fs::metadata(path).map_err(|e| bad(c, format!("cannot read `{}`: {e}", path.display())))?;
-    if !meta.is_file() {
-        return Err(bad(c, format!("`{}` is not a file", path.display())));
-    }
-    if meta.len() == 0 || meta.len() > MAX_MODEL_BYTES {
-        return Err(bad(c, "a model file must be between 1 byte and 2 GiB"));
-    }
-    let size_bytes = meta.len();
-    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let onnx = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
-    let sibling = path.with_file_name("denoise-model.json");
-    // A local sidecar can restore an identity already pinned in a photo.
-    // The pinned download instead uses the catalog description shown for that download.
-    if (verified_download || !onnx || !sibling.is_file()) && known::matches_known_file_size(size_bytes) {
-        let hash = std::fs::File::open(path)
-            .and_then(|file| sha256_reader(file.take(size_bytes + 1)))
-            .map_err(|e| fail(&format!("could not read {}", path.display()), e))?;
-        if let Some(k) = known::by_archive_sha256(&hash) {
-            return Ok(Source { manifest: k.manifest, entry: k.entry, file_name, size_bytes });
-        }
-        if let Some(manifest) = known::by_sha256(&hash) {
-            return Ok(Source { manifest, entry: None, file_name, size_bytes });
-        }
-    }
-    if !onnx {
-        return Err(bad(
-            c,
-            "LightCraft does not know this file. Choose an ONNX file with a denoise-model.json beside it or a recognized model archive (see docs/denoise.md).",
-        ));
-    }
-    let Some(bytes) = read_capped(&sibling, MAX_MANIFEST_BYTES) else {
+fn local_manifest(path: &Path, sibling: &Path, c: &str) -> Result<DenoiserManifest> {
+    let Some(bytes) = read_capped(sibling, MAX_MANIFEST_BYTES) else {
         let why = if sibling.is_file() {
             "denoise-model.json could not be read or is too large"
         } else if path.with_file_name("model.json").is_file() {
@@ -148,7 +119,53 @@ fn identify(path: &Path, c: &str, verified_download: bool) -> Result<Source> {
     if manifest.id == lightcraft_denoise::builtin::ID {
         return Err(bad(c, "the id `builtin` is LightCraft's own denoiser: give the model another id in its denoise-model.json"));
     }
-    Ok(Source { manifest, entry: None, file_name, size_bytes })
+    Ok(manifest)
+}
+
+fn identify(path: &Path, c: &str, verified_download: bool) -> Result<Source> {
+    let meta = std::fs::metadata(path).map_err(|e| bad(c, format!("cannot read `{}`: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(bad(c, format!("`{}` is not a file", path.display())));
+    }
+    if meta.len() == 0 || meta.len() > MAX_MODEL_BYTES {
+        return Err(bad(c, "a model file must be between 1 byte and 2 GiB"));
+    }
+    let size_bytes = meta.len();
+    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let onnx = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
+    let sibling = path.with_file_name("denoise-model.json");
+    // A valid local sidecar can restore an identity already pinned in a photo.
+    // The pinned download uses the catalog description shown for that download.
+    let mut local_error = None;
+    if onnx && !verified_download && sibling.is_file() {
+        match local_manifest(path, &sibling, c) {
+            Ok(manifest) => return Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest: false }),
+            Err(error) => local_error = Some(error),
+        }
+    }
+    if known::matches_known_file_size(size_bytes) {
+        let hash = std::fs::File::open(path)
+            .and_then(|file| sha256_reader(file.take(size_bytes + 1)))
+            .map_err(|e| fail(&format!("could not read {}", path.display()), e))?;
+        let ignored_manifest = local_error.is_some();
+        if let Some(k) = known::by_archive_sha256(&hash) {
+            return Ok(Source { manifest: k.manifest, entry: k.entry, file_name, size_bytes, ignored_manifest });
+        }
+        if let Some(manifest) = known::by_sha256(&hash) {
+            return Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest });
+        }
+    }
+    if let Some(error) = local_error {
+        return Err(error);
+    }
+    if !onnx {
+        return Err(bad(
+            c,
+            "LightCraft does not know this file. Choose an ONNX file with a denoise-model.json beside it or a recognized model archive (see docs/denoise.md).",
+        ));
+    }
+    let manifest = local_manifest(path, &sibling, c)?;
+    Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest: false })
 }
 
 /// Install the model in `src`. A model that passes its self-test becomes the one in use (`activate`, the default): installing
@@ -374,7 +391,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = models_dir(s, C)?;
     Ok(json!({
         "kind": "model", "domain": "denoise", "path": path, "fileName": source.file_name,
-        "sizeBytes": source.size_bytes, "alreadyInstalled": dir.join(&source.manifest.id).join("model.onnx").is_file(),
+        "sizeBytes": source.size_bytes, "ignoredManifest": source.ignored_manifest, "alreadyInstalled": dir.join(&source.manifest.id).join("model.onnx").is_file(),
         "model": source.manifest,
     }))
 }

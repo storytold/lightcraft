@@ -1001,6 +1001,9 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     if info["alreadyInstalled"] == true {
         ui.label(RichText::new(tr("Already installed. Remove it before installing a replacement.")).color(t.text_dim));
     }
+    if info["ignoredManifest"] == true {
+        hint(ui, t, "The adjacent denoise-model.json is invalid. The catalog model and its terms are shown here.");
+    }
     let download = info["download"].is_string();
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
