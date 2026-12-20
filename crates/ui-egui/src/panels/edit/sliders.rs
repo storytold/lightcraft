@@ -279,7 +279,10 @@ pub(super) fn section(
     use craft::ui::menu::Menu;
 
     let open = app.ui.section_open(id);
-    let (resp, toggled) = section_header(ui, id, title, open, Some(d.section_enabled(id)));
+    // a dot after the title shows a section that differs from the photo's starting settings (issue #5674)
+    let edited =
+        app.session.active().and_then(|photo| app.session.catalog.photo(photo)).is_some_and(|photo| d.panel_differs(&photo.import_defaults(), id));
+    let (resp, toggled) = section_header(ui, id, title, open, Some(d.section_enabled(id)), edited);
     if let Some(on) = toggled {
         let _ = app.run("develop.sectionEnabled", json!({"section": id, "enabled": on}));
     } else if resp.clicked() {
