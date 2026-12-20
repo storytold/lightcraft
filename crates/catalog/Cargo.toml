@@ -9,6 +9,7 @@ description = "LightCraft library: photos, albums, ratings/flags, search/filter/
 workspace = true
 
 [dependencies]
+craft-i18n = { workspace = true }
 lightcraft-develop = { workspace = true }
 lightcraft-meta = { workspace = true }
 lightcraft-raw = { workspace = true }

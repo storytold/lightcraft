@@ -7,6 +7,7 @@
 //! and `drag:print*` ids for the control channel and the headless tests.
 use std::ops::RangeInclusive;
 
+use craft::theme::TypeRole;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _};
 use craft::ui::pickers::Select;
@@ -95,7 +96,7 @@ fn patch(app: &mut LightcraftApp, ctx: &egui::Context, params: Value) {
 
 fn heading(ui: &mut Ui, t: &Tokens, text: &str) {
     ui.add_space(8.0);
-    ui.label(egui::RichText::new(crate::i18n::tr(text)).font(t.semibold(12.0)).color(t.text));
+    ui.label(egui::RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
     ui.add_space(2.0);
 }
 
@@ -374,7 +375,13 @@ fn templates_section(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut 
         if !real {
             // (the face only, painted whole: a label here would be squeezed and cut to "User Tem…")
             let (rect, _) = ui.allocate_exact_size(vec2(160.0, 24.0), egui::Sense::hover());
-            ui.painter().text(rect.left_center() + vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, folder_label(shown.as_deref()), t.font(12.0), t.text);
+            ui.painter().text(
+                rect.left_center() + vec2(8.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                folder_label(shown.as_deref()),
+                Tokens::role(ui, TypeRole::Body),
+                t.text,
+            );
             return;
         }
         // A folder pick closes its popup before Save can receive the next click. Take the picked value only after
@@ -535,8 +542,8 @@ fn folder_rows(
         if open { crate::icons::Icon::ChevronDown } else { crate::icons::Icon::ChevronRight },
         t.text_label,
     );
-    ui.painter().text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, &label, t.semibold(12.0), t.text);
-    ui.painter().text(pos2(r.right() - 4.0, r.center().y), Align2::RIGHT_CENTER, count.to_string(), t.font(11.0), t.text_dim);
+    ui.painter().text(pos2(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, &label, Tokens::role(ui, TypeRole::BodyStrong), t.text);
+    ui.painter().text(pos2(r.right() - 4.0, r.center().y), Align2::RIGHT_CENTER, count.to_string(), Tokens::role(ui, TypeRole::Caption), t.text_dim);
     if resp.clicked() {
         if open {
             pu.closed_folders.push(key);
@@ -636,7 +643,7 @@ fn template_drag_feedback(ctx: &egui::Context, t: &Tokens, pu: &mut PrintUi) {
         ctx,
         |ui| {
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
-                ui.label(egui::RichText::new(name).color(Color32::WHITE).font(t.semibold(12.0)));
+                ui.label(egui::RichText::new(name).color(Color32::WHITE).font(Tokens::role(ui, TypeRole::BodyStrong)));
             });
         },
     );
@@ -1025,7 +1032,13 @@ fn preview(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, s
     let painter = ui.painter_at(area);
     painter.rect_filled(area, 4.0, t.canvas);
     let Ok((pw, ph)) = st.layout.page_size() else {
-        painter.text(area.center(), Align2::CENTER_CENTER, crate::i18n::tr("This page setup is not valid"), t.font(13.0), t.caution);
+        painter.text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            crate::i18n::tr("This page setup is not valid"),
+            Tokens::role(ui, TypeRole::Body),
+            t.caution,
+        );
         return;
     };
     let g = &st.guides;
@@ -1084,7 +1097,7 @@ fn preview(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, s
         for (i, (r, photo)) in cells.iter().enumerate() {
             let rect = sheet.rect(r);
             register(ui, format!("print:gridcell:{i}"), rect);
-            shown.extend(paint_cell(app, &painter, t, st, rect, *photo, &sheet, r));
+            shown.extend(paint_cell(app, ui, &painter, st, rect, *photo, &sheet, r));
         }
         page_options(&painter, st, &sheet, &shown, pu.page + 1);
     }
@@ -1137,7 +1150,7 @@ fn package_cells(
     for c in &cells {
         let photo = if st.layout.style == Style::CustomPackage { c.photo.map(PhotoId).or(first) } else { first };
         let rect = sheet.rect(&c.rect);
-        paint_cell(app, painter, t, st, rect, photo, sheet, &c.rect);
+        paint_cell(app, ui, painter, st, rect, photo, sheet, &c.rect);
         shown.push(rect);
         // A cell is host-painted; the framework senses it (click, drag, its accessible node), as the raw cell did, no Tab stop.
         if !crate::panels::detail::host::live(ui) {
@@ -1273,8 +1286,8 @@ fn inspector(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi,
 #[allow(clippy::too_many_arguments)]
 fn paint_cell(
     app: &mut LightcraftApp,
+    ui: &Ui,
     painter: &egui::Painter,
-    t: &Tokens,
     st: &PrintSettings,
     cell: Rect,
     photo: Option<PhotoId>,
@@ -1351,7 +1364,7 @@ fn paint_cell(
     }
     if st.guides.show_dimensions {
         let text = format!("{} × {}", fmt_len(inches.w, st.guides.units), fmt_len(inches.h, st.guides.units));
-        let galley = painter.layout_no_wrap(text, t.font(10.0), Color32::WHITE);
+        let galley = painter.layout_no_wrap(text, Tokens::role(ui, TypeRole::Caption), Color32::WHITE);
         let at = pos2(cell.center().x - galley.size().x / 2.0, cell.bottom() - galley.size().y - 3.0);
         painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(2.0), 2.0, Color32::from_black_alpha(160));
         painter.galley(at, galley, Color32::WHITE);
@@ -1401,6 +1414,7 @@ fn dashed(painter: &egui::Painter, r: Rect, stroke: Stroke) {
 
 /// Rulers along the top and left of the preview, in `unit`, zero at the page's corner.
 fn rulers(painter: &egui::Painter, t: &Tokens, sheet: &Sheet, area: Rect, pw: f64, ph: f64, unit: Unit) {
+    // a drawn ruler: the numbers stay this exact size to fit between the ticks, not a type role
     let (major, minor) = match unit {
         Unit::Inches => (1.0, 0.25),
         Unit::Centimeters => (1.0, 0.5),
