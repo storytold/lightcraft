@@ -6520,7 +6520,7 @@ fn the_loupe_says_rendering_while_an_edit_renders() {
 }
 
 /// View Options' Show message when loading or rendering photos (on by default): turned off in
-/// the window, the loupe does not say "Rendering…" while an edit renders; `view.viewOptions
+/// the window, the loupe does not say "Rendering…" for the first moments of an edit's render (only one that stays slow says so: see the next test); `view.viewOptions
 /// {loupeMessages}` turns it back on for an agent (refusing a value that is not true or false).
 #[test]
 fn view_options_turn_the_rendering_message_off() {
@@ -6558,6 +6558,32 @@ fn view_options_turn_the_rendering_message_off() {
     assert!(h.step_until(SETTLE, |h| !pill(h)), "gone once the render lands");
 }
 
+/// With the message off, a render that is still on its way after a long wait (several seconds, not the
+/// half second the message waits) says "Rendering…" anyway: the old photo on screen with no sign of work
+/// looks like a frozen app. A short wait stays quiet, as the setting asks.
+#[test]
+fn a_render_that_stays_slow_says_so_even_with_the_message_off() {
+    use crate::render::Slot;
+    use std::{cell::Cell, rc::Rc};
+    let pill = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w == "loupe:rendering");
+    let mut h = demo([1000.0, 700.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+    h.settle(SETTLE);
+    h.app.ui.settings.loupe_messages = false;
+    let open = Rc::new(Cell::new(false));
+    h.app.renderer.set_offload(Box::new(super::RenderGate::new(open.clone())));
+    h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), t);
+    for _ in 0..45 {
+        h.step();
+    }
+    assert!(h.app.renderer.is_pending(Slot::Main), "the edit's render is held");
+    assert!(!pill(&h), "a short wait stays quiet with the message off");
+    assert!(h.step_until(SETTLE, pill), "a long wait says so");
+    open.set(true);
+    assert!(h.step_until(SETTLE, |h| !pill(h)), "gone once the render lands");
+}
+
 /// With nothing to show yet, the loupe says "Rendering…" in its middle only while View Options'
 /// Show message when loading or rendering photos is on.
 #[test]
@@ -6580,6 +6606,25 @@ fn an_empty_loupe_says_rendering_only_with_the_message_on() {
         let said = h.painted_text().iter().any(|text| text == "Rendering…");
         assert_eq!(said, on, "message on: {on}");
     }
+}
+
+/// With the message off, a render that stays slow over an empty canvas says so anyway, but not at once.
+#[test]
+fn a_slow_render_over_an_empty_loupe_says_so_even_with_the_message_off() {
+    use std::{cell::Cell, rc::Rc};
+    let mut h = demo([1000.0, 700.0]);
+    let t = Duration::from_secs(10);
+    h.app.ui.settings.loupe_messages = false;
+    h.app.renderer.set_offload(Box::new(super::RenderGate::new(Rc::new(Cell::new(false)))));
+    h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+    let start = h.time();
+    let late = (0..600).any(|_| {
+        h.app.renderer.textures.clear();
+        h.step();
+        h.app.loupe_shown.map(|l| l.1) == Some("none") && h.painted_text().iter().any(|text| text == "Rendering…")
+    });
+    assert!(late, "a long wait over an empty canvas says so");
+    assert!(h.time() - start > 1.0, "but not at once");
 }
 
 /// A render that fails while the loupe shows a stand-in (the embedded JPEG, a thumbnail) left
