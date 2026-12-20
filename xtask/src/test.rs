@@ -140,20 +140,46 @@ pub fn binaries(stdout: &str, packages: &BTreeMap<String, Package>) -> Vec<Binar
     found
 }
 
+/// The (non-test) executables of the selected packages' `bin` targets among the artifacts in
+/// cargo's JSON messages: `(target name, executable path)`, what `CARGO_BIN_EXE_<name>` points to
+/// for a package's integration tests.
+pub fn bin_executables(stdout: &str, packages: &BTreeMap<String, Package>) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|msg| msg["reason"] == "compiler-artifact" && msg["profile"]["test"] == false)
+        .filter(|msg| msg["target"]["kind"].as_array().is_some_and(|k| k.iter().any(|k| k == "bin")))
+        .filter_map(|msg| {
+            packages.get(msg["manifest_path"].as_str()?)?;
+            Some((msg["target"]["name"].as_str()?.to_owned(), msg["executable"].as_str()?.to_owned()))
+        })
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// Build every workspace test target once and return the test binaries of `packages`, the log
 /// line saying what runs `then`. Building with `-p` instead would resolve features per selection:
 /// different artifacts from `ci`'s workspace build, so it would recompile ~130 crates.
 pub fn build(packages: &BTreeMap<String, Package>, then: Option<&str>) -> Result<Vec<Binary>, String> {
-    build_scoped(packages, &["--workspace"], then)
+    build_scoped(packages, &["--workspace"], &[], then).map(|(binaries, _)| binaries)
 }
 
 /// Build only the test targets of `packages` (`-p` each) and return their test binaries: for a
 /// fresh runner that tests a few packages (`ci --shard -p`), where no workspace build is there to
 /// reuse and building every crate would cost more than the per-selection features do.
 pub fn build_only(packages: &BTreeMap<String, Package>) -> Result<Vec<Binary>, String> {
-    let scope: Vec<&str> = packages.values().flat_map(|p| ["-p", p.name.as_str()]).collect();
-    build_scoped(packages, &scope, None)
+    build_only_with_bins(packages, &[]).map(|(binaries, _)| binaries)
 }
+
+/// [`build_only`], also returning the packages' `bin` executables ([`bin_executables`]).
+pub fn build_only_with_bins(packages: &BTreeMap<String, Package>, extra: &[&str]) -> Result<(Vec<Binary>, Vec<(String, String)>), String> {
+    let scope: Vec<&str> = packages.values().flat_map(|p| ["-p", p.name.as_str()]).collect();
+    build_scoped(packages, &scope, extra, None)
+}
+
+type Built = (Vec<Binary>, Vec<(String, String)>);
 
 fn build_args<'a>(packages: &BTreeMap<String, Package>, scope: &[&'a str]) -> Vec<&'a str> {
     // Cargo rejects --lib for a binary-only selection. A workspace build filters binaries only after building.
@@ -162,8 +188,9 @@ fn build_args<'a>(packages: &BTreeMap<String, Package>, scope: &[&'a str]) -> Ve
     ["test"].into_iter().chain(scope.iter().copied()).chain(["--no-run"]).chain(targets).collect()
 }
 
-fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], then: Option<&str>) -> Result<Vec<Binary>, String> {
-    let args = build_args(packages, scope);
+fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], extra: &[&str], then: Option<&str>) -> Result<Built, String> {
+    let mut args = build_args(packages, scope);
+    args.extend_from_slice(extra);
     let what = format!("cargo {}", args.join(" "));
     match then {
         Some(then) => eprintln!("$ {what} (then {then})"),
@@ -180,7 +207,7 @@ fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], then: Opti
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     record_units(&stdout);
-    Ok(binaries(&stdout, packages))
+    Ok((binaries(&stdout, packages), bin_executables(&stdout, packages)))
 }
 
 /// Record xtask's own build units: `cargo xtask` builds it before anything can record, and the
@@ -227,6 +254,8 @@ pub fn binary_command(root: &Path, binary: &Binary, skip_log: Option<&Path>) -> 
     let dir = Path::new(&binary.manifest).parent().unwrap_or(root);
     let mut c = Command::new(&binary.exe);
     c.current_dir(dir).env("CARGO_MANIFEST_DIR", dir).env("CARGO_PKG_NAME", &binary.package);
+    // `cargo xtask` gives the processes it starts .cargo/config.toml's `[env]`; a prebuilt xtask run outside cargo doesn't
+    c.envs(crate::ci_prebuilt::config_env(root));
     if let Some(log) = skip_log {
         c.env(crate::ci_report::SKIP_LOG_ENV, log);
     }

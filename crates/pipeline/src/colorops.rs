@@ -47,6 +47,7 @@ pub fn sample(
         hs_range: p.hs_range,
         space: req.space,
         draft: req.quality == crate::Quality::Draft,
+        profile_look_applied: plan.profile_look_applied,
     });
     // Truncate after profile expansion, which can itself add curves, mixer edits and grading.
     let ops = &mut fp.ops.ops;
