@@ -1876,6 +1876,7 @@ fn export_weight_extras_are_relations_not_exact_bytes() {
     let gpu = export_weight_extras(small_src, out, false, OutputDepth::U8, 0, true);
     let denoise_full_src = export_weight_extras(out, out, false, OutputDepth::U8, 1, false);
     let gpu_full_src = export_weight_extras(out, out, false, OutputDepth::U8, 0, true);
+    let gpu_small_out = export_weight_extras(out, small_src, false, OutputDepth::U8, 0, true);
     assert_eq!(plain, 0, "an ordinary 8-bit CPU JPEG has no extras");
     assert!(gain_map > plain, "a gain-map JPEG holds a second render");
     assert!(gain_map > gain_map_small_out, "gain-map is sized by the output, not the source");
@@ -1887,6 +1888,7 @@ fn export_weight_extras_are_relations_not_exact_bytes() {
     assert!(gpu > plain, "a GPU render holds device buffers");
     assert!(denoise_full_src > denoise_full, "denoise is sized by the source, not the output");
     assert!(gpu_full_src > gpu, "the GPU upload is sized by the source, not the output");
+    assert!(gpu_full_src > gpu_small_out, "GPU output planes are sized by the output, not the source");
     assert_eq!(export_weight_extras(0, 0, true, OutputDepth::U16, 2, true), 0, "no pixels, no extras");
     assert!(export_weight_extras(usize::MAX, usize::MAX, true, OutputDepth::F32Hdr, 2, true) > 0, "no overflow");
 }
@@ -1968,7 +1970,8 @@ fn export_parallelism_is_one_on_a_small_machine() {
     assert_eq!(export_parallelism_with(16, Some(mb(512)), 64), 1, "a small machine uses one lane");
     assert_eq!(export_parallelism_with(16, Some(mb(512)), 2), 1, "a small machine uses one lane on two cores");
     assert_eq!(export_parallelism_with(0, Some(mb(512)), 64), 1, "never zero lanes");
-    assert_eq!(export_parallelism_with(16, None, 64), 4, "unknown RAM keeps the core-based lanes");
+    let unknown_ram_lanes = if cfg!(target_arch = "wasm32") { 1 } else { 4 };
+    assert_eq!(export_parallelism_with(16, None, 64), unknown_ram_lanes, "unknown RAM keeps core-based lanes except on wasm32");
     assert!(crate::memory::is_small_machine(Some(mb(512))));
     assert!(!crate::memory::is_small_machine(None));
     // Fixtures of 4 GiB and up do not fit a 32-bit usize (wasm32).

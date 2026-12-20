@@ -429,8 +429,10 @@ pub(super) fn charge_gpu_upload(depth: lightcraft_pipeline::OutputDepth, spots: 
 /// full renders (SDR + HDR) at once, a high-bit-depth file keeps float/16-bit samples beside the
 /// 8-bit image, AI Denoise holds the denoised picture and, at a partial amount, its mix with the
 /// plain one at source size, and a GPU render uploads the source (shared with system RAM on an
-/// iGPU). Gain-map and depth terms are sized by `out_px`; denoise and GPU by `src_px` — only when
-/// [`denoise_extra_images`] / [`charge_gpu_upload`] say that path runs.
+/// iGPU) and keeps output-sized spatial planes and a texture/sharpen copy beyond `render_weight`'s
+/// output allowance. Gain-map and depth terms are sized by `out_px`; denoise and GPU upload by
+/// `src_px`, and GPU output planes by `out_px` — only when [`denoise_extra_images`] /
+/// [`charge_gpu_upload`] say that path runs.
 pub(super) fn export_weight_extras(
     src_px: usize,
     out_px: usize,
@@ -454,8 +456,9 @@ pub(super) fn export_weight_extras(
         extra = extra.saturating_add(src_px.saturating_mul(12).saturating_mul(denoise_images));
     }
     if gpu {
-        // the source is uploaded as RGB f32 (12 B/px) beside the CPU buffers
-        extra = extra.saturating_add(src_px.saturating_mul(12));
+        // the source is uploaded as RGB f32 (12 B/px) beside the CPU buffers, plus about 12 B per
+        // output pixel for the retained spatial planes and combined texture/sharpen copy
+        extra = extra.saturating_add(src_px.saturating_mul(12)).saturating_add(out_px.saturating_mul(12));
     }
     extra
 }
