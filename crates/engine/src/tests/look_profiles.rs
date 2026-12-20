@@ -3166,3 +3166,79 @@ fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// #5763: when a folder walk hits the depth/entry limit, `profile.import`, `preset.import`,
+/// `look_profiles::files` and `dcp_profiles::import_files` each report a failed row for the folder
+/// while still importing the files they found, and `profile.import` reports the folder once.
+#[test]
+fn incomplete_folder_walks_are_reported_once_while_found_files_still_import() {
+    let src = temp_dir("walklimit");
+    let pack = src.join("DeepPack");
+    std::fs::create_dir_all(&pack).unwrap();
+    write(&pack, "warm.cube", &cube(0.5));
+    write(&pack, "look.xmp", &look_xmp("Deep Look", Some("DeepPack"), "D5763001", SETTINGS, None));
+    write(&pack, "tone.lcpreset", r#"{"id":"deep-tone","name":"Deep Tone","group":"DeepPack","settings":{"light":{"contrast":15}}}"#);
+    // Exceed `walk::MAX_DEPTH` (32) with 1-character directory names so the path stays short on Windows too.
+    let mut deep = pack.clone();
+    for _ in 0..=crate::walk::MAX_DEPTH {
+        deep.push("a");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let pack_str = pack.to_string_lossy().to_string();
+
+    // Direct readers report the truncated walk.
+    let (looks, look_failed) = crate::look_profiles::files(std::slice::from_ref(&pack_str));
+    assert_eq!(looks.len(), 1);
+    assert_eq!(look_failed, vec![json!(["DeepPack", "stopped at the folder limit"])]);
+
+    let mut dcp_session = Session::with_demo();
+    let (_, dcp_failed) = crate::cmd::dcp_profiles::import_files(&mut dcp_session, std::slice::from_ref(&pack_str)).unwrap();
+    assert_eq!(dcp_failed, vec![json!(["DeepPack", "stopped at the folder limit"])]);
+
+    // `profile.import` runs cube, look and dcp readers over the folder and reports the incomplete walk once.
+    let mut s = Session::with_demo();
+    let r = s.execute("profile.import", &json!({"paths": [&pack_str]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(2), "both .cube and .xmp profiles still import: {r}");
+    assert_eq!(r["failed"], json!([["DeepPack", "stopped at the folder limit"]]), "folder reported once: {r}");
+
+    // `preset.import` still imports the preset and reports the incomplete folder walk.
+    let mut ps = Session::with_demo();
+    let pr = ps.execute("preset.import", &json!({"paths": [&pack_str]})).unwrap();
+    assert_eq!(pr["imported"].as_array().map(Vec::len), Some(1), "preset still imports: {pr}");
+    assert_eq!(pr["failed"], json!([[&pack_str, "stopped at the folder limit"]]), "{pr}");
+
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_subfolder_in_import_pack_is_reported_while_found_files_still_import() {
+    use std::os::unix::fs::PermissionsExt;
+    let src = temp_dir("walkunreadable");
+    let pack = src.join("LockedPack");
+    let locked = pack.join("secret");
+    std::fs::create_dir_all(&locked).unwrap();
+    write(&pack, "warm.cube", &cube(0.5));
+    write(&pack, "tone.lcpreset", r#"{"id":"readable-tone","name":"Readable Tone","group":"LockedPack","settings":{"light":{"contrast":10}}}"#);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Skip if running as root where mode 0o000 is still readable.
+    if std::fs::read_dir(&locked).is_ok() {
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&src);
+        return;
+    }
+    let pack_str = pack.to_string_lossy().to_string();
+
+    let mut s = Session::with_demo();
+    let r = s.execute("profile.import", &json!({"paths": [&pack_str]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["failed"], json!([["LockedPack", "1 subfolder couldn't be read"]]), "{r}");
+
+    let mut ps = Session::with_demo();
+    let pr = ps.execute("preset.import", &json!({"paths": [&pack_str]})).unwrap();
+    assert_eq!(pr["imported"].as_array().map(Vec::len), Some(1), "{pr}");
+    assert_eq!(pr["failed"], json!([[&pack_str, "1 subfolder couldn't be read"]]), "{pr}");
+
+    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    let _ = std::fs::remove_dir_all(&src);
+}

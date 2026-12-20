@@ -206,6 +206,12 @@ fn is_xmp(p: &Path) -> bool {
 /// that couldn't be read (`[name, reason]`). In folders and zips, XMP files that aren't profiles
 /// (presets) are passed over; a single one is reported.
 pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
+    files_with_walk_dedup(paths, &mut std::collections::HashSet::new())
+}
+
+/// As [`files`], skipping an incomplete-folder failure row for any folder path already in
+/// `reported_dirs` (and inserting any newly reported folder).
+pub(crate) fn files_with_walk_dedup(paths: &[String], reported_dirs: &mut std::collections::HashSet<String>) -> (Vec<LookFile>, Vec<Value>) {
     let mut out = Vec::new();
     let mut failed = Vec::new();
     let stem = |f: &Path| f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -215,7 +221,13 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
-            for f in crate::walk::files_in(path, None, crate::walk::Limits::default(), is_xmp).files {
+            let walked = crate::walk::files_in(path, None, crate::walk::Limits::default(), is_xmp);
+            if let Some(reason) = walked.incomplete_reason()
+                && reported_dirs.insert(p.clone())
+            {
+                failed.push(json!([crate::walk::folder_label(path), reason]));
+            }
+            for f in walked.files {
                 // an XMP file in a folder may be a preset, or a sidecar (passed over); one that
                 // can't be read or isn't XMP is reported
                 let read = lightcraft_catalog::safe_file::read_regular(&f, MAX_XMP_BYTES).map_err(|e| e.to_string());

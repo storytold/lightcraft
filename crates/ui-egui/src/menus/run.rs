@@ -3251,17 +3251,23 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
             }
         }
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
-        // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
+        // a zip or folder goes to both halves: one the profile half already listed as a problem is not counted again (#6016, #5763)
         let mut shown = v.clone();
         if let Some(failed) = shown["failed"].as_array_mut() {
-            // (the profile half names a file by its stem, this half by its path)
+            // (the profile half names a zip by its stem and a folder by its name, this half by its path)
             failed.retain(|f| {
                 let path = f.get(0).and_then(Value::as_str).map(std::path::Path::new);
-                // only a zip is sent to both halves: another file of the same name is another file
-                let zip = path.and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-                let stem = path.and_then(|p| p.file_stem()).and_then(|s| s.to_str());
                 let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
-                !(zip && stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}"))))
+                let shared = path.and_then(|p| {
+                    if p.is_dir() {
+                        Some(p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()))
+                    } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+                        p.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
+                    } else {
+                        None
+                    }
+                });
+                !shared.is_some_and(|name| news.problems.contains(&format!("{name}: {reason}")))
             });
         }
         news.parts.extend(presets_sentence(&shown, profile_news));

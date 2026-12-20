@@ -275,3 +275,29 @@ fn a_newer_file_of_a_zipped_profile_is_said_once_with_its_notes() {
     assert_eq!(p.camera_model(), Some("Test Cam X1"), "the newer version is the one kept");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #5763: a folder whose walk stops at the depth limit goes to both halves of `file.importPresets`;
+/// found files still import and the error toast reports the incomplete folder once, without also
+/// counting it as an unreadable preset file.
+#[test]
+fn an_incomplete_folder_walk_is_reported_once_in_the_toast() {
+    let dir = temp_dir("walklimit");
+    let pack = dir.join("DeepPack");
+    std::fs::create_dir_all(&pack).unwrap();
+    std::fs::write(pack.join("tone.lcpreset"), r#"{"id":"deep-tone","name":"Deep Tone","group":"DeepPack","settings":{"light":{"contrast":12}}}"#)
+        .unwrap();
+    let mut deep = pack.clone();
+    for _ in 0..=lightcraft_engine::walk::MAX_DEPTH {
+        deep.push("a");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let mut h = app();
+    let r = import(&mut h, &[&pack]);
+    assert_eq!(r["ok"], true, "{r}");
+    let t = toast(&h);
+    assert!(t.contains("Imported 1 preset"), "readable preset still imported: {t}");
+    assert!(t.contains("DeepPack: stopped at the folder limit"), "incomplete folder reported: {t}");
+    assert!(!t.contains("not readable"), "folder not double-counted as an unreadable preset file: {t}");
+    assert_eq!(t.matches("DeepPack").count(), 1, "folder named once: {t}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

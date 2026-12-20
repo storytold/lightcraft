@@ -50,6 +50,29 @@ pub struct Walked {
     pub skipped: usize,
 }
 
+impl Walked {
+    /// Why a folder walk did not finish everything under the folder, when any subfolder couldn't
+    /// be listed or a [`Limits`] bound stopped it.
+    pub fn incomplete_reason(&self) -> Option<String> {
+        let unreadable = match self.unreadable {
+            0 => None,
+            1 => Some("1 subfolder couldn't be read".to_string()),
+            n => Some(format!("{n} subfolders couldn't be read")),
+        };
+        match (unreadable, self.truncated) {
+            (Some(u), true) => Some(format!("{u}; stopped at the folder limit")),
+            (Some(u), false) => Some(u),
+            (None, true) => Some("stopped at the folder limit".to_string()),
+            (None, false) => None,
+        }
+    }
+}
+
+/// Short display name for a folder path in import reports.
+pub(crate) fn folder_label(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
+}
+
 /// Whether the entry has a dot-prefixed name or a Windows or macOS hidden attribute.
 pub fn is_hidden_entry(entry: &std::fs::DirEntry) -> bool {
     hidden_with_metadata(&entry.path(), || entry.metadata())
@@ -1084,5 +1107,17 @@ mod tests {
         assert!(w.files.len() <= 2, "{w:?}");
         assert!(w.files.iter().any(|p| p.ends_with("a/b/p.jpg")), "{w:?}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn incomplete_reason_names_unreadable_subfolders_and_limit() {
+        assert_eq!(Walked::default().incomplete_reason(), None);
+        assert_eq!(Walked { unreadable: 1, ..Walked::default() }.incomplete_reason().as_deref(), Some("1 subfolder couldn't be read"));
+        assert_eq!(Walked { unreadable: 3, ..Walked::default() }.incomplete_reason().as_deref(), Some("3 subfolders couldn't be read"));
+        assert_eq!(Walked { truncated: true, ..Walked::default() }.incomplete_reason().as_deref(), Some("stopped at the folder limit"));
+        assert_eq!(
+            Walked { unreadable: 2, truncated: true, ..Walked::default() }.incomplete_reason().as_deref(),
+            Some("2 subfolders couldn't be read; stopped at the folder limit")
+        );
     }
 }
