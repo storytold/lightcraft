@@ -169,5 +169,6 @@ fn the_constrain_crop_command_toggles_and_tightens_the_crop() {
     s.execute("geometry.constrainCrop", &json!({"enabled": true})).unwrap();
     assert!(constrained(&s));
     assert!(s.execute("geometry.constrainCrop", &json!({"enabled": "no"})).is_err(), "only true or false");
+    assert!(s.execute("geometry.constrainCrop", &json!({"enabled": null})).is_err(), "only omission toggles");
     assert!(constrained(&s), "a refused value changes nothing");
 }

@@ -1656,7 +1656,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let id = active(s, "geometry.constrainCrop")?;
                 let enabled = match p.get("enabled") {
-                    None | Some(Value::Null) => !s.develop_of(id).unwrap_or_default().geometry.constrain_crop,
+                    None => !s.develop_of(id).unwrap_or_default().geometry.constrain_crop,
                     Some(v) => v.as_bool().ok_or_else(|| bad("geometry.constrainCrop", "`enabled` must be true or false"))?,
                 };
                 edit(s, "geometry.constrainCrop", "Constrain Crop", |d| {
