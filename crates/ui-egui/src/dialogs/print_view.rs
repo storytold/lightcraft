@@ -1097,7 +1097,7 @@ fn preview(app: &mut LightcraftApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, s
         for (i, (r, photo)) in cells.iter().enumerate() {
             let rect = sheet.rect(r);
             register(ui, format!("print:gridcell:{i}"), rect);
-            shown.extend(paint_cell(app, ui, &painter, t, st, rect, *photo, &sheet, r));
+            shown.extend(paint_cell(app, ui, &painter, st, rect, *photo, &sheet, r));
         }
         page_options(&painter, st, &sheet, &shown, pu.page + 1);
     }
@@ -1150,7 +1150,7 @@ fn package_cells(
     for c in &cells {
         let photo = if st.layout.style == Style::CustomPackage { c.photo.map(PhotoId).or(first) } else { first };
         let rect = sheet.rect(&c.rect);
-        paint_cell(app, ui, painter, t, st, rect, photo, sheet, &c.rect);
+        paint_cell(app, ui, painter, st, rect, photo, sheet, &c.rect);
         shown.push(rect);
         // A cell is host-painted; the framework senses it (click, drag, its accessible node), as the raw cell did, no Tab stop.
         if !crate::panels::detail::host::live(ui) {
@@ -1288,7 +1288,6 @@ fn paint_cell(
     app: &mut LightcraftApp,
     ui: &Ui,
     painter: &egui::Painter,
-    t: &Tokens,
     st: &PrintSettings,
     cell: Rect,
     photo: Option<PhotoId>,
