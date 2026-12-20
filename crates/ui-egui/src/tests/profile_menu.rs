@@ -260,3 +260,32 @@ fn the_browser_does_not_restore_a_hover_for_a_profile_that_no_longer_fits() {
     assert!(app.hover_preview.is_none(), "{:?}", app.hover_preview.as_ref().map(|h| h.label.clone()));
     assert!(ctx.data(|m| m.get_temp::<(lightcraft_catalog::PhotoId, String)>(saved)).is_none(), "the saved hover is dropped");
 }
+
+/// #6346: a photo whose profile was deleted names the profile as missing in the Profile dropdown, to screen readers
+/// too, not as "Color" (which it doesn't render as), and offers no Amount for it.
+#[test]
+fn a_deleted_profile_shows_as_missing_in_the_dropdown() {
+    let mut h = edit_view(false);
+    h.view.ctx.enable_accesskit();
+    // a profile read from XMP: usable without a file
+    h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+        id: "lut:gone".into(),
+        name: "Gone Look".into(),
+        group: FOLDER.into(),
+        file: String::new(),
+        look: Some(Default::default()),
+    });
+    let combo = |h: &Headless, name: &str| {
+        h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::ComboBox && n.label() == Some(name))
+    };
+    for (command, params) in [("develop.profile", json!({"id": "lut:gone"})), ("profile.deleteImported", json!({"id": "lut:gone"}))] {
+        let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        h.settle(SETTLE);
+        let applied = command == "develop.profile";
+        assert_eq!(combo(&h, "Gone Look"), applied, "{command}");
+        assert_eq!(combo(&h, "Missing Profile"), !applied, "{command}");
+        assert_eq!(widget(&h, "slider:profile.amount").is_some(), applied, "{command}: Amount");
+    }
+    assert!(!combo(&h, "Color"), "not shown as Color");
+}

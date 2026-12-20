@@ -343,14 +343,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     egui::Frame::NONE.inner_margin(panel_margin(gap.section, gap.section)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("Profile")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
-            let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
             // a long name is cut short before Browse Profiles: a wider row would widen the whole panel's
             // content, and the sliders below would run past its edge
             let max = ui.available_width() - 28.0 - ui.spacing().item_spacing.x;
             let r = crate::widgets::dropdown_within(
                 ui,
                 "profile",
-                crate::i18n::profile_label(&d.profile.id, name),
+                super::profiles::applied_profile_label(app, &d.profile.id),
                 Tokens::role(ui, TypeRole::Body),
                 t.text_label,
                 max,
@@ -385,7 +384,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         });
     });
     let local_tone = app.session.source_info(id).local_tone.is_some();
-    if d.profile.id != "lc.color" {
+    // (a missing profile has no Amount to set: the photo renders without it)
+    if d.profile.id != "lc.color" && !app.session.profile_is_missing(&d.profile.id) {
         control(app, ui, &d, "profile.amount", true);
         // the check box below belongs to the same group
         ui.add_space(if local_tone { gap.row } else { gap.section });
