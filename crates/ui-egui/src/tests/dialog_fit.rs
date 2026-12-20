@@ -238,7 +238,7 @@ fn performance_tab_shows_where_ai_masks_run() {
 #[test]
 fn about_opens_again_after_ok_closed_it() {
     let mut h = demo([1400.0, 900.0]);
-    let r = h.request("ui.set", json!({"view": "grid"}), T);
+    let r = h.request("ui.set", json!({"view": "photoGrid"}), T);
     assert_eq!(r["ok"], true, "{r}");
     for _ in 0..2 {
         open(&mut h, "app.about");
