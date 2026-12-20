@@ -182,6 +182,7 @@ impl GrainModel {
             | Process::V22
             | Process::V23
             | Process::V24
+            | Process::V26
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -198,7 +199,8 @@ impl GrainModel {
             | Process::V19
             | Process::V22
             | Process::V23
-            | Process::V24 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V24
+            | Process::V26 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -703,7 +705,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
-        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 => {
+        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 => {
             match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
                 Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
                 None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),

@@ -3637,6 +3637,7 @@
   "Insert variable": "Variable einfügen",
   "Insert…": "Einfügen…",
   "none  ({album}, {date}, {hour})": "keine  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Motiv wurde mit einfacher Erkennung ausgewählt. Installiere das SAM‑3‑Modell für bessere Ergebnisse.",
   "Move Files to Trash": "Dateien in den Papierkorb legen",
   "Move Files to Trash…": "Dateien in den Papierkorb legen…",
   "Moving files to the Trash": "Dateien werden in den Papierkorb gelegt",

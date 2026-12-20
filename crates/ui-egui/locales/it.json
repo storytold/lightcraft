@@ -2695,6 +2695,7 @@
   "Insert variable": "Inserisci variabile",
   "Insert…": "Inserisci…",
   "none  ({album}, {date}, {hour})": "nessuno  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Il soggetto è stato selezionato con un rilevamento di base. Installa il modello SAM 3 per risultati migliori.",
   "Move Files to Trash": "Sposta i file nel Cestino",
   "Move Files to Trash…": "Sposta i file nel Cestino…",
   "Moving files to the Trash": "Spostamento dei file nel Cestino",

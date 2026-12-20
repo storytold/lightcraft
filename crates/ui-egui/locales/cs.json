@@ -2580,6 +2580,7 @@
   "Insert variable": "Vložit proměnnou",
   "Insert…": "Vložit…",
   "none  ({album}, {date}, {hour})": "žádné  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Objekt bylo vybráno základní detekcí. Pro lepší výsledky nainstalujte model SAM 3.",
   "Move Files to Trash": "Přesunout soubory do koše",
   "Move Files to Trash…": "Přesunout soubory do koše…",
   "Moving files to the Trash": "Přesouvání souborů do koše",

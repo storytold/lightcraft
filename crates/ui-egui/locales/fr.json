@@ -3715,6 +3715,7 @@
   "Insert variable": "Insérer une variable",
   "Insert…": "Insérer…",
   "none  ({album}, {date}, {hour})": "aucun  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Le sujet a été sélectionné par une détection simple. Installez le modèle SAM 3 pour de meilleurs résultats.",
   "Move Files to Trash": "Placer les fichiers dans la corbeille",
   "Move Files to Trash…": "Placer les fichiers dans la corbeille…",
   "Moving files to the Trash": "Placement des fichiers dans la corbeille",

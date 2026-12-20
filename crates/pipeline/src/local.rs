@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use lightcraft_color::Xy;
-use lightcraft_develop::DevelopSettings;
+use lightcraft_develop::{DevelopSettings, Process};
 use lightcraft_raster::blur::{gauss_taps, gaussian, gaussian_taps};
 use lightcraft_raster::{Plane, Rgb32f, par_join};
 
@@ -71,6 +71,11 @@ pub fn checked_wb(s: &DevelopSettings) -> bool {
     craft_develop::local::checked_wb(&crate::bridge::to_craft_settings(s))
 }
 
+/// Whether Bradford white balance bounds the cone responses before adapting the white point.
+pub(crate) fn smooth_wb_tint(s: &DevelopSettings) -> bool {
+    s.process.process() >= Process::V26
+}
+
 /// The white-balance matrix (linear Rec.2020) for the settings, or `None` when the as-shot white
 /// is kept.
 pub fn wb_matrix_for(info: &SourceInfo, s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
@@ -80,7 +85,13 @@ pub fn wb_matrix_for(info: &SourceInfo, s: &DevelopSettings) -> Option<[[f32; 3]
     };
     let cb: Option<&dyn Fn(craft_color_transform::Xy) -> Option<craft_color_transform::Mat3>> =
         (info.camera_color.is_some() && info.raw && !info.relative_wb).then_some(&rebalance);
-    craft_develop::local::wb_matrix_for_with(&crate::bridge::to_craft_wb_source(info), &crate::bridge::to_craft_settings(s), cb)
+    let source = crate::bridge::to_craft_wb_source(info);
+    let settings = crate::bridge::to_craft_settings(s);
+    if smooth_wb_tint(s) {
+        craft_develop::local::wb_matrix_for_with_smooth_tint(&source, &settings, cb)
+    } else {
+        craft_develop::local::wb_matrix_for_with(&source, &settings, cb)
+    }
 }
 
 pub fn effective_wb(info: &SourceInfo, s: &DevelopSettings) -> (f64, f64) {

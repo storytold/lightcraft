@@ -155,15 +155,23 @@ pub fn build_only(packages: &BTreeMap<String, Package>) -> Result<Vec<Binary>, S
     build_scoped(packages, &scope, None)
 }
 
+fn build_args<'a>(packages: &BTreeMap<String, Package>, scope: &[&'a str]) -> Vec<&'a str> {
+    // Cargo rejects --lib for a binary-only selection. A workspace build filters binaries only after building.
+    let include_lib = scope == ["--workspace"] || packages.values().any(|p| p.lib);
+    let targets = crate::ci::TEST_TARGETS.into_iter().filter(|&target| include_lib || target != "--lib");
+    ["test"].into_iter().chain(scope.iter().copied()).chain(["--no-run"]).chain(targets).collect()
+}
+
 fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], then: Option<&str>) -> Result<Vec<Binary>, String> {
-    let what = format!("cargo test {} --no-run --lib --bins --tests", scope.join(" "));
+    let args = build_args(packages, scope);
+    let what = format!("cargo {}", args.join(" "));
     match then {
         Some(then) => eprintln!("$ {what} (then {then})"),
         None => eprintln!("$ {what}"),
     }
-    let args: Vec<&str> = ["test"].into_iter().chain(scope.iter().copied()).chain(["--no-run", "--message-format=json-render-diagnostics"]).collect();
     let out = super::cargo()
-        .args(crate::ci::with_test_targets(&args))
+        .args(args)
+        .arg("--message-format=json-render-diagnostics")
         .stderr(std::process::Stdio::inherit())
         .output()
         .map_err(|e| format!("{what}: failed to spawn: {e}"))?;
@@ -480,6 +488,17 @@ mod tests {
             {"name": "b", "manifest_path": "/w/b/Cargo.toml", "targets": [{"kind": ["bin"]}]},
             {"name": "c", "manifest_path": "/w/c/Cargo.toml", "targets": [{"kind": ["proc-macro"]}]},
         ]})
+    }
+
+    #[test]
+    fn binary_only_selection_omits_lib_only_when_building_selected_packages() {
+        let binary = packages(&metadata(), &["b".to_owned()].into()).unwrap();
+        let args = build_args(&binary, &["-p", "b"]);
+        assert!(!args.contains(&"--lib"));
+        assert!(args.contains(&"--bins") && args.contains(&"--tests"));
+        assert!(build_args(&binary, &["--workspace"]).contains(&"--lib"));
+        let mixed = packages(&metadata(), &["a".to_owned(), "b".to_owned()].into()).unwrap();
+        assert!(build_args(&mixed, &["-p", "a", "-p", "b"]).contains(&"--lib"));
     }
 
     #[test]

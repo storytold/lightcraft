@@ -2459,6 +2459,7 @@
   "Insert variable": "Wstaw zmienną",
   "Insert…": "Wstaw…",
   "none  ({album}, {date}, {hour})": "brak  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Obiekt wybrano podstawowym wykrywaniem. Zainstaluj model SAM 3, aby uzyskać lepsze wyniki.",
   "Move Files to Trash": "Przenieś pliki do Kosza",
   "Move Files to Trash…": "Przenieś pliki do Kosza…",
   "Moving files to the Trash": "Przenoszenie plików do Kosza",

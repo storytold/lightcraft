@@ -2488,6 +2488,7 @@
   "Insert variable": "Lisää muuttuja",
   "Insert…": "Lisää…",
   "none  ({album}, {date}, {hour})": "ei mitään  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Kohde valittiin perustunnistuksella. Asenna SAM 3 -malli parempia tuloksia varten.",
   "Move Files to Trash": "Siirrä tiedostot roskakoriin",
   "Move Files to Trash…": "Siirrä tiedostot roskakoriin…",
   "Moving files to the Trash": "Siirretään tiedostoja roskakoriin",

@@ -2537,6 +2537,7 @@
   "Insert variable": "插入变量",
   "Insert…": "插入…",
   "none  ({album}, {date}, {hour})": "无  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "主体使用基本检测选择。安装 SAM 3 模型以获得更好的效果。",
   "Move Files to Trash": "将文件移到废纸篓",
   "Move Files to Trash…": "将文件移到废纸篓…",
   "Moving files to the Trash": "正在将文件移到废纸篓",

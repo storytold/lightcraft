@@ -2538,6 +2538,7 @@
   "Insert variable": "插入變數",
   "Insert…": "插入…",
   "none  ({album}, {date}, {hour})": "無  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "主體使用基本偵測選取。安裝 SAM 3 模型以獲得更好的效果。",
   "Move Files to Trash": "將檔案移至垃圾桶",
   "Move Files to Trash…": "將檔案移至垃圾桶…",
   "Moving files to the Trash": "正在將檔案移至垃圾桶",

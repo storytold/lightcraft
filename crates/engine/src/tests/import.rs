@@ -1694,6 +1694,503 @@ fn copy_with_a_folder_template() {
     }
 }
 
+#[test]
+fn import_templates_read_each_cameras_serial_and_preserve_the_original_digits() {
+    let root = temp_dir("camera-tags");
+    let src = root.join("Card");
+    let dest = root.join("Photos");
+    for (i, body) in ["A", "B"].into_iter().enumerate() {
+        let meta = lightcraft_meta::Metadata {
+            make: Some("Studio".into()),
+            serial_number: Some(format!("007{body}")),
+            lens_make: Some("Optics".into()),
+            lens_serial_number: Some("Other".into()),
+            capture_time: lightcraft_meta::DateTime::parse_iso("2025-08-09T12:34:56"),
+            ..Default::default()
+        };
+        let xmp = lightcraft_meta::write_xmp(&meta, None);
+        write_png_with_metadata(&src.join(body).join("IMG_0031.png"), i as u8, None, Some(&xmp));
+    }
+    let mut s = Session::new().with_fs();
+    let report = s
+        .execute(
+            "library.import",
+            &json!({
+                "paths": [src], "mode": "copy", "destination": dest,
+                "organize": "{camera_make}/{lens_make}/{event}", "event": "Concert",
+                "rename": "{camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}"
+            }),
+        )
+        .unwrap();
+    assert_eq!(ids(&report, "imported"), 2, "{report}");
+    for serial in ["007A", "007B"] {
+        let name = format!("{serial}_20250809123456_0031.png");
+        assert!(dest.join("Studio/Optics/Concert").join(name).is_file(), "{report}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn import_camera_tags_are_literal_and_missing_metadata_uses_the_normal_fallbacks() {
+    use crate::import::{Organize, file_name};
+    let mut q = crate::rename::sample_photo();
+    q.meta.serial_number = "A/{seq}".into();
+    let org = Organize::Template("{camera_serial_number}".into());
+    assert_eq!(org.folders(&q), ["A-{seq}"]);
+    assert_eq!(file_name("{CAMERA_SERIAL_NUMBER}-{name}", &q, 7, ""), "A-{seq}-IMG_0042.CR3");
+    q.meta.serial_number.clear();
+    assert_eq!(org.folders(&q), ["unknown"]);
+    assert_eq!(file_name("{camera_serial_number}", &q, 7, ""), q.file_name);
+}
+
+#[test]
+fn import_event_is_literal_in_folder_and_file_names_and_lasts_one_import() {
+    let root = temp_dir("import-event");
+    let src = root.join("Card");
+    let dest = root.join("Archive");
+    let backup = root.join("Backup");
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("b.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.clock = Box::new(|| CLOCK.to_string());
+    let mut args = json!({
+        "paths": [src.join("a.png")], "mode": "copy", "destination": dest, "backup": backup,
+        "organize": "{date:%Y}/[Music] {event} ({date:%m}_'{date:%y})", "rename": "{EVENT}-{seq:2}-{name}",
+        "event": "Spring show"
+    });
+    let report = s.execute("library.import", &args).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    for folder in [&dest, &backup] {
+        assert!(folder.join("2026/[Music] Spring show (01_'26)/Spring show-01-a.png").is_file(), "{report}");
+    }
+
+    args["paths"] = json!([src.join("b.png")]);
+    args["organize"] = json!("{event}");
+    args.as_object_mut().unwrap().remove("event");
+    assert!(s.execute("library.import", &args).is_err(), "a fresh import needs its own event");
+    assert_eq!(s.catalog.len(), 1);
+    args["event"] = json!("Set/..\\{name}");
+    let report = s.execute("library.import", &args).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    let photo = s.catalog.photos().find(|p| p.file_name.ends_with("-b.png")).unwrap();
+    let lightcraft_catalog::Source::File { path } = &photo.source else { panic!("expected a copied file") };
+    let file = Path::new(path);
+    assert_eq!(file.parent().and_then(Path::parent), Some(dest.as_path()), "the event cannot add path levels");
+    assert!(file.is_file() && photo.file_name.contains("{name}"), "braces in the event are literal");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_failed_auto_import_save_keeps_the_previous_layout_for_the_next_arrival() {
+    let root = temp_dir("auto-layout-save");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    write_png(&watch.join("arrival.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let saved = s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"yearMonth", "missingDate":"unknown"})).unwrap();
+    let blocked = lib.join("prefs.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let update = json!({"organize":"flat","missingDate":"zero","album":"Trips"});
+    assert!(s.execute("library.autoImport", &update).is_err());
+    std::fs::remove_dir(&blocked).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let report = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert!(lib.join("Originals/Unknown Date/arrival.png").is_file());
+    assert_eq!(s.execute("library.autoImport", &json!({})).unwrap(), saved);
+    assert_eq!(s.execute("library.autoImport", &update).unwrap()["organize"], "flat");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_reserves_a_copy_until_the_worker_finishes() {
+    let root = temp_dir("auto-reserve");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    write_png(&watch.join("arrival.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch,"copy":true,"organize":"flat"})).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let work = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    assert!(work["import"].is_object());
+    let overlap = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&overlap, "imported"), 0, "{overlap}");
+    assert!(!lib.join("Originals/arrival.png").exists());
+    // Cancelling before the first prepared batch releases the reservation.
+    s.finish_auto_import(work["import"]["watchBatch"].as_u64());
+    let retry = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    assert!(s.execute("library.import", &work["import"]).is_err(), "a late handoff must not consume the new batch");
+    let result = s.execute("library.import", &retry["import"]).unwrap();
+    assert_eq!(ids(&result, "imported"), 1, "{result}");
+    assert!(lib.join("Originals/arrival.png").is_file());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_releases_a_deferred_copy_when_the_album_disappears() {
+    let root = temp_dir("auto-expired-album");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    write_png(&watch.join("arrival.png"), 5);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let album = s.execute("album.create", &json!({"name":"Incoming"})).unwrap()["id"].clone();
+    s.execute("library.autoImport", &json!({"folder":watch,"copy":true,"album":"Incoming"})).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let work = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    assert_eq!(work["import"]["album"], album);
+    s.execute("album.delete", &json!({"ids":[album]})).unwrap();
+    assert!(s.execute("library.import", &work["import"]).is_err());
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "imported"), 1, "{retry}");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_failed_manual_copy_does_not_finish_a_watched_arrival() {
+    let root = temp_dir("auto-manual-skip");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    let file = watch.join("arrival.png");
+    write_png(&file, 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch,"copy":true,"organize":"flat"})).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, vec![0; bytes.len()]).unwrap();
+    let failed = s.execute("library.import", &json!({"paths":[file],"mode":"copy","onDeleted":"skip"})).unwrap();
+    assert_eq!(ids(&failed, "failed"), 1, "{failed}");
+    std::fs::write(&file, bytes).unwrap();
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "imported"), 1, "{retry}");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn rejected_watched_copy(root: &Path) -> (Session, PhotoId) {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    write_png(&watch.join("arrival.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch,"copy":true,"organize":"flat"})).unwrap();
+    // Occupy the last allocatable ID so AddPhoto rejects the prepared batch.
+    let id = PhotoId(u64::MAX);
+    let blocker = Photo::new(id, Source::File { path: "occupied.png".into() }, "occupied.png", "PNG", 1, 1, CLOCK);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(blocker) }).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert!(s.execute("library.autoImportScan", &json!({})).is_err());
+    assert!(lib.join("Originals/arrival.png").is_file());
+    (s, id)
+}
+
+#[test]
+fn auto_import_seen_files_and_reservations_are_local_to_each_library() {
+    let root = temp_dir("auto-copy-library");
+    let watch = root.join("Watch");
+    let mut s = Session::new().with_fs();
+    let configure = |s: &mut Session, name: &str| {
+        s.open_library(root.join(name), false).unwrap();
+        s.execute("library.autoImport", &json!({"folder":watch,"copy":true,"organize":"flat"})).unwrap();
+    };
+    let scan = |s: &mut Session| s.execute("library.autoImportScan", &json!({})).unwrap();
+    write_png(&watch.join("finished.png"), 1);
+    configure(&mut s, "First");
+    scan(&mut s);
+    assert_eq!(ids(&scan(&mut s), "imported"), 1);
+    write_png(&watch.join("pending.png"), 2);
+    scan(&mut s);
+    let held = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    let old_batch = held["import"]["watchBatch"].as_u64().unwrap();
+    s.close_library().unwrap();
+    configure(&mut s, "Second");
+    assert_eq!(ids(&scan(&mut s), "imported"), 0);
+    let next = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    assert_eq!(ids(&next["import"], "paths"), 2);
+    assert_ne!(next["import"]["watchBatch"], old_batch);
+    s.finish_auto_import(Some(old_batch));
+    let report = s.execute("library.import", &next["import"]).unwrap();
+    assert_eq!(ids(&report, "imported"), 2, "{report}");
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_retries_keep_a_rejected_copy_when_the_watched_file_is_replaced() {
+    let root = temp_dir("auto-new-arrival");
+    let (mut s, id) = rejected_watched_copy(&root);
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+    let source = root.join("Watch/arrival.png");
+    let out = root.join("Library/Originals");
+    let copy = out.join("arrival.png");
+    let earlier = std::fs::read(&copy).unwrap();
+    let scan = |s: &mut Session| s.execute("library.autoImportScan", &json!({})).unwrap();
+    for seed in [7, 9] {
+        write_png(&source, seed);
+        scan(&mut s);
+        let report = scan(&mut s);
+        assert_eq!(ids(&report, "failed"), 1, "{report}");
+        assert!(report["failed"].to_string().contains("arrival.png"));
+        assert!(s.catalog.photo(id).is_none());
+        assert_eq!(out.read_dir().unwrap().count(), 1);
+        assert_eq!(std::fs::read(&copy).unwrap(), earlier);
+    }
+    // The operator can recover the earlier photo separately.
+    std::fs::rename(&copy, root.join("recovered.png")).unwrap();
+    assert_eq!(ids(&scan(&mut s), "imported"), 1);
+    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&source).unwrap());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_retries_the_original_placement_across_a_layout_change() {
+    use lightcraft_catalog::{Op, Source};
+    let root = temp_dir("auto-layout-retry");
+    let (mut s, id) = rejected_watched_copy(&root);
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    s.execute("library.autoImport", &json!({"organize":"month"})).unwrap();
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "imported"), 1, "{retry}");
+    let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("expected a copy") };
+    let originals = root.join("Library/Originals");
+    assert_eq!(Path::new(path), originals.join("arrival.png"));
+    assert_eq!(originals.read_dir().unwrap().count(), 1);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_retries_never_adopt_a_hard_link_to_the_arrival() {
+    use lightcraft_catalog::{Op, Source};
+    let root = temp_dir("auto-linked-retry");
+    let (mut s, id) = rejected_watched_copy(&root);
+    let source = root.join("Watch/arrival.png");
+    let previous = root.join("Library/Originals/arrival.png");
+    std::fs::remove_file(&previous).unwrap();
+    std::fs::hard_link(&source, &previous).unwrap();
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "imported"), 1, "{retry}");
+    let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("expected a copy") };
+    let original = std::fs::read(&source).unwrap();
+    std::fs::write(&source, b"changed after import").unwrap();
+    assert_eq!(std::fs::read(path).unwrap(), original);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_retries_verify_the_placement_against_the_current_probe() {
+    let root = temp_dir("auto-probe-retry");
+    let (mut s, id) = rejected_watched_copy(&root);
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+    let probe = s.media.file_probe.clone().unwrap();
+    s.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        let mut info = probe(path)?;
+        // The probe saw different bytes from the arrival now on disk.
+        info.content_hash = Some(lightcraft_preview::hash_bytes(b"different at probe time").to_string());
+        Ok(info)
+    }));
+    let retry = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&retry, "failed"), 1, "{retry}");
+    assert!(s.catalog.photo(id).is_none());
+    assert_eq!(root.join("Library/Originals").read_dir().unwrap().count(), 1);
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_reuses_the_copy_after_a_rejected_catalog_batch() {
+    use lightcraft_catalog::{Op, Source};
+    let root = temp_dir("auto-rejected");
+    let (lib, watch) = (root.join("Library"), root.join("Watch"));
+    let (mut s, id) = rejected_watched_copy(&root);
+    let scan = |s: &mut Session| s.execute("library.autoImportScan", &json!({}));
+    let out = lib.join("Originals");
+    let copy = out.join("arrival.png");
+    assert!(copy.is_file());
+    assert!(scan(&mut s).is_err());
+    assert_eq!(out.read_dir().unwrap().count(), 1, "a retry left an extra copy");
+    // Someone has replaced that placement since the error. Leave it intact
+    // and remember the new, numbered copy across the next failed commit.
+    write_png(&copy, 9);
+    let replacement = std::fs::read(&copy).unwrap();
+    assert!(scan(&mut s).is_err());
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    let report = scan(&mut s).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert_eq!(out.read_dir().unwrap().count(), 2, "one replacement and one copy");
+    assert_eq!(std::fs::read(&copy).unwrap(), replacement);
+    let Source::File { path } = &s.catalog.photo(id).unwrap().source else { panic!("expected a copy") };
+    assert_ne!(Path::new(path), copy);
+    assert_eq!(std::fs::read(path).unwrap(), std::fs::read(watch.join("arrival.png")).unwrap());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn manual_imports_keep_linked_destination_and_backup_folders() {
+    let root = temp_dir("manual-linked-folders");
+    let (dest, backup) = (root.join("Photos"), root.join("Backup"));
+    let (album, mirror) = (root.join("Volume"), root.join("Mirror"));
+    for (folder, target) in [(&dest, &album), (&backup, &mirror)] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::create_dir_all(target).unwrap();
+        std::os::unix::fs::symlink(target, folder.join("Trips")).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    for (seed, mode) in [(1, "copy"), (2, "move")] {
+        let name = format!("{mode}.png");
+        let file = root.join("Card").join(&name);
+        write_png(&file, seed);
+        let r = s
+            .execute("library.import", &json!({"paths":[file],"mode":mode,"destination":dest,"backup":backup,"organize":"Trips/{date:%Y}"}))
+            .unwrap();
+        assert_eq!(ids(&r, "imported"), 1, "{r}");
+        assert_eq!(ids(&r, "backups"), 1, "{r}");
+        assert_eq!(file.exists(), mode == "copy");
+        for folder in [&album, &mirror] {
+            assert!(folder.read_dir().unwrap().flatten().any(|d| d.path().join(&name).is_file()), "{r}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_reports_and_retries_only_the_files_it_could_not_place() {
+    for worker in [false, true] {
+        let root = temp_dir(if worker { "auto-placement-task" } else { "auto-placement" });
+        let (lib, watch) = (root.join("Library"), root.join("Watch"));
+        let file = watch.join("arrival.png");
+        write_png(&file, 3);
+        std::fs::write(watch.join("unreadable.png"), "not an image").unwrap();
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"yearMonth", "missingDate":"unknown"})).unwrap();
+        let blocked = lib.join("Originals/Unknown Date");
+        std::fs::create_dir_all(lib.join("Originals")).unwrap();
+        std::fs::write(&blocked, "occupied").unwrap();
+        let scan = |s: &mut Session| {
+            let r = s.execute("library.autoImportScan", &json!({"start":!worker})).unwrap();
+            if let Some(params) = r.get("import") { s.execute("library.import", params).unwrap() } else { r }
+        };
+        assert_eq!(ids(&scan(&mut s), "imported"), 0);
+        let first = scan(&mut s);
+        let failed = first["failed"].as_array().unwrap();
+        assert!(failed.iter().any(|entry| entry[0] == json!(file)), "{first}");
+        assert!(failed.iter().any(|entry| entry[0] == json!(watch.join("unreadable.png"))), "{first}");
+        assert!(file.is_file());
+        std::fs::remove_file(&blocked).unwrap();
+        let again = scan(&mut s);
+        assert_eq!(ids(&again, "imported"), 1, "{again}");
+        assert!(again["failed"].as_array().is_none_or(Vec::is_empty), "{again}");
+        assert!(blocked.join("arrival.png").is_file());
+        assert!(s.execute("library.autoImportScan", &json!({"start":false})).unwrap().get("import").is_none());
+        s.close_library().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_import_reuses_a_copy_in_a_linked_calendar_folder_after_catalog_rejection() {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let root = temp_dir("auto-linked-calendar");
+    let (lib, watch, archive) = (root.join("Library"), root.join("Watch"), root.join("Archive"));
+    let meta = lightcraft_meta::Metadata { capture_time: lightcraft_meta::DateTime::parse_iso("2025-11-07T12:34:56"), ..Default::default() };
+    write_png_with_metadata(&watch.join("arrival.png"), 1, None, Some(&lightcraft_meta::write_xmp(&meta, None)));
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::fs::create_dir_all(&archive).unwrap();
+    std::os::unix::fs::symlink(&archive, lib.join("Originals/2025")).unwrap();
+    // A watch saved before layouts were configurable still uses the date preset.
+    s.execute("library.autoImport", &json!({"folder":watch, "copy": true})).unwrap();
+    let id = PhotoId(u64::MAX);
+    let blocker = Photo::new(id, Source::File { path: "occupied.png".into() }, "occupied.png", "PNG", 1, 1, CLOCK);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(blocker) }).unwrap();
+    let scan = |s: &mut Session| s.execute("library.autoImportScan", &json!({}));
+    scan(&mut s).unwrap();
+    assert!(scan(&mut s).is_err());
+    let day = archive.join("2025-11-07");
+    assert_eq!(std::fs::read(day.join("arrival.png")).unwrap(), std::fs::read(watch.join("arrival.png")).unwrap());
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    s.execute("library.autoImport", &json!({"organize":"flat"})).unwrap();
+    let report = scan(&mut s).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert_eq!(day.read_dir().unwrap().count(), 1);
+    assert!(!lib.join("Originals/arrival.png").exists());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_import_keeps_the_chosen_layout_inside_originals() {
+    let root = temp_dir("auto-layout-root");
+    let (lib, watch, other) = (root.join("Library"), root.join("Watch"), root.join("Other"));
+    write_png(&watch.join("arrival.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"Trips/{date:%Y}"})).unwrap();
+    std::fs::create_dir_all(lib.join("Originals")).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    std::os::unix::fs::symlink(&other, lib.join("Originals/Trips")).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let report = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert!(other.read_dir().unwrap().next().is_none(), "{report}");
+    assert_eq!(ids(&report, "failed"), 1, "{report}");
+    s.execute("library.autoImport", &json!({"organize":"flat"})).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert!(lib.join("Originals/arrival.png").is_file());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn auto_import_folders_keep_the_layout_and_separate_files_without_a_capture_date() {
+    let root = temp_dir("auto-layout");
+    let lib = root.join("Library");
+    let watch = root.join("Watch");
+    let originals = lib.join("Originals");
+    let meta = lightcraft_meta::Metadata { capture_time: lightcraft_meta::DateTime::parse_iso("2025-11-07T12:34:56"), ..Default::default() };
+    let xmp = lightcraft_meta::write_xmp(&meta, None);
+    write_png_with_metadata(&watch.join("dated.png"), 1, None, Some(&xmp));
+    write_png(&watch.join("undated.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImport", &json!({"folder":watch, "copy":true, "organize":"yearMonth", "missingDate":"unknown"})).unwrap();
+    // A bad template must not turn copying off or replace the previous layout.
+    for template in ["../{date}", "{event}"] {
+        assert!(s.execute("library.autoImport", &json!({"copy":false, "organize":template})).is_err());
+    }
+    s.close_library().unwrap();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let report = s.execute("library.autoImportScan", &json!({})).unwrap();
+    assert_eq!(ids(&report, "imported"), 2, "{report}");
+    assert!(originals.join("2025-11/dated.png").is_file());
+    assert!(originals.join("Unknown Date/undated.png").is_file());
+    let folders = s.execute("library.folders", &json!({})).unwrap().to_string();
+    assert!(folders.contains("2025-11") && folders.contains("Unknown Date"), "{folders}");
+
+    // The app takes the worker route. A sidecar's capture time still outranks the fallback.
+    s.execute("library.autoImport", &json!({"organize":"Trips/{date:%Y-%m}", "missingDate":"zero"})).unwrap();
+    write_png(&watch.join("arrival.png"), 3);
+    std::fs::write(watch.join("arrival.xmp"), xmp).unwrap();
+    s.execute("library.autoImportScan", &json!({})).unwrap();
+    let ready = s.execute("library.autoImportScan", &json!({"start":false})).unwrap();
+    let report = s.execute("library.import", &ready["import"]).unwrap();
+    assert_eq!(ids(&report, "imported"), 1, "{report}");
+    assert!(originals.join("Trips/2025-11/arrival.png").is_file());
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Auto import: files in the watched folder are added once their size held between two scans,
 /// into the named album; non-photos are tried once; the selection stays put.
 #[test]
@@ -2009,6 +2506,15 @@ fn cube_luts_become_profiles() {
     assert_eq!(s.profile_info(&id), Some(("Warm Test", "Film Looks")));
     assert!(s.media.imported_profiles.lut(&id).is_some(), "registered again on open");
     assert!(listed(&mut s).is_some_and(|p| p["favorite"] == true), "listed after reopen");
+    // renamed: same id (photos keep it), new name, kept across a reopen; a blank name is refused
+    assert!(s.execute("profile.renameImported", &json!({"id": id, "name": "  "})).is_err());
+    assert!(s.execute("profile.renameImported", &json!({"id": "lc.color", "name": "x"})).is_err(), "built-in profiles can't be renamed");
+    s.execute("profile.renameImported", &json!({"id": id, "name": " Cooler Test "})).unwrap();
+    assert_eq!(s.profile_info(&id), Some(("Cooler Test", "Film Looks")));
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert_eq!(s.profile_info(&id), Some(("Cooler Test", "Film Looks")), "the new name is saved");
     s.execute("profile.deleteImported", &json!({"id": id})).unwrap();
     assert!(s.media.imported_profiles.lut(&id).is_none());
     assert_eq!(listed(&mut s), None, "a deleted profile is no longer listed");
@@ -5862,6 +6368,89 @@ fn reload_refreshes_a_copy_created_during_the_probe() {
     let out = reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
     assert!(out.reloaded.contains(&copy));
     assert_eq!(s.catalog.photo(copy).unwrap().content_hash, hash);
+}
+
+#[test]
+fn imported_lut_profiles_change_group_and_groups_rename_and_delete() {
+    use crate::cmd::lut_profiles::LutProfile;
+    let mut s = Session::new();
+    let lut = |id: &str, group: &str| LutProfile { id: format!("lut:{id}"), name: id.into(), group: group.into(), file: String::new(), look: None };
+    s.lut_profiles = vec![lut("a", "Films"), lut("b", "Films"), lut("c", "Imported")];
+    let group_of = |s: &Session, id: &str| s.lut_profiles.iter().find(|p| p.id == id).map(|p| p.group.clone());
+
+    // a new name makes the group; the others stay
+    s.execute("profile.moveImported", &json!({"id": "lut:c", "group": " Mine "})).unwrap();
+    assert_eq!(group_of(&s, "lut:c").as_deref(), Some("Mine"));
+    assert_eq!(group_of(&s, "lut:a").as_deref(), Some("Films"));
+    // nothing else can move: not blank, not the camera group, not built-in or camera profiles, not unknown ones
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:c", "group": "  "})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:c", "group": "Camera Profiles"})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:c", "group": "camera profiles"})).is_err());
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Films", "name": "CAMERA PROFILES"})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": "lc.color", "group": "Mine"})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": "dcp:x", "group": "Mine"})).is_err());
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:zzz", "group": "Mine"})).is_err());
+
+    // renaming a group renames every profile in it, and may join another group
+    s.execute("profile.renameGroup", &json!({"group": "Films", "name": "Negatives"})).unwrap();
+    assert_eq!((group_of(&s, "lut:a").as_deref(), group_of(&s, "lut:b").as_deref()), (Some("Negatives"), Some("Negatives")));
+    s.execute("profile.renameGroup", &json!({"group": "Mine", "name": "Negatives"})).unwrap();
+    assert_eq!(group_of(&s, "lut:c").as_deref(), Some("Negatives"));
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Nope", "name": "X"})).is_err());
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Negatives", "name": ""})).is_err());
+
+    // group names match ignoring case; the spelling already there wins, and a lone profile may change its own
+    s.lut_profiles.push(lut("e", "Solo"));
+    s.execute("profile.moveImported", &json!({"id": "lut:e", "group": "negatives"})).unwrap();
+    assert_eq!(group_of(&s, "lut:e").as_deref(), Some("Negatives"));
+    s.lut_profiles.retain(|p| p.id != "lut:e");
+    s.lut_profiles.push(lut("f", "Solo"));
+    s.execute("profile.moveImported", &json!({"id": "lut:f", "group": "SOLO"})).unwrap();
+    assert_eq!(group_of(&s, "lut:f").as_deref(), Some("SOLO"));
+    s.lut_profiles.retain(|p| p.id != "lut:f");
+
+    // a profile can't take the name another profile of its group has; another group may
+    s.lut_profiles.push(lut("g", "Negatives"));
+    s.lut_profiles.push(lut("h", "Other"));
+    assert!(s.execute("profile.renameImported", &json!({"id": "lut:g", "name": " A "})).is_err());
+    s.execute("profile.renameImported", &json!({"id": "lut:h", "name": "a"})).unwrap();
+    s.lut_profiles.retain(|p| p.id != "lut:g" && p.id != "lut:h");
+    // names the presets' resolver can't tell apart collide too (case, spaces between words)
+    s.lut_profiles.push(LutProfile { name: "Warm Film".into(), ..lut("w1", "Negatives") });
+    s.lut_profiles.push(lut("w2", "Negatives"));
+    assert!(s.execute("profile.renameImported", &json!({"id": "lut:w2", "name": "warm  film"})).is_err());
+    s.lut_profiles.retain(|p| !p.id.starts_with("lut:w"));
+
+    // moving or joining a group must not put two profiles of one name in it
+    s.lut_profiles.push(LutProfile { name: "Warm Film".into(), ..lut("m1", "Negatives") });
+    s.lut_profiles.push(LutProfile { name: "warm film".into(), ..lut("m2", "Clash") });
+    assert!(s.execute("profile.moveImported", &json!({"id": "lut:m2", "group": "Negatives"})).is_err());
+    assert!(s.execute("profile.renameGroup", &json!({"group": "Clash", "name": "negatives"})).is_err());
+    assert_eq!(group_of(&s, "lut:m2").as_deref(), Some("Clash"));
+    s.lut_profiles.retain(|p| !p.id.starts_with("lut:m"));
+
+    // a group is found by its name as it is stored, spaces at the edges and all
+    s.lut_profiles.push(lut("p1", " Padded "));
+    s.lut_profiles.push(lut("p2", "Padded"));
+    // moving into a group whose stored name has spaces at its edges joins it, not a trimmed twin
+    s.lut_profiles.push(lut("p3", "Other"));
+    s.execute("profile.moveImported", &json!({"id": "lut:p3", "group": " Padded "})).unwrap();
+    assert_eq!(group_of(&s, "lut:p3").as_deref(), Some(" Padded "));
+    s.lut_profiles.retain(|p| p.id != "lut:p3");
+    s.execute("profile.renameGroup", &json!({"group": " Padded ", "name": "Spaced"})).unwrap();
+    assert_eq!((group_of(&s, "lut:p1").as_deref(), group_of(&s, "lut:p2").as_deref()), (Some("Spaced"), Some("Padded")));
+    s.execute("profile.deleteGroup", &json!({"group": "Padded"})).unwrap();
+    assert!(group_of(&s, "lut:p2").is_none() && group_of(&s, "lut:p1").is_some());
+    s.lut_profiles.retain(|p| !p.id.starts_with("lut:p"));
+
+    // deleting a group deletes its profiles and nothing else, and drops them from favourites and recents
+    s.profile_favorites = vec!["lut:a".into(), "lut:d".into()];
+    s.profile_recent = vec!["lut:b".into()];
+    s.lut_profiles.push(lut("d", "Keep"));
+    s.execute("profile.deleteGroup", &json!({"group": "Negatives"})).unwrap();
+    assert_eq!(s.lut_profiles.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["lut:d"]);
+    assert!(s.execute("profile.deleteGroup", &json!({"group": "Negatives"})).is_err(), "already gone");
+    assert_eq!((s.profile_favorites.clone(), s.profile_recent.clone()), (vec!["lut:d".to_string()], Vec::<String>::new()));
 }
 
 #[test]

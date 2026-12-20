@@ -3796,6 +3796,7 @@
   "Insert variable": "ცვლადის ჩასმა",
   "Insert…": "ჩასმა…",
   "none  ({album}, {date}, {hour})": "არცერთი  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "ობიექტი მარტივი ამოცნობით შეირჩა. უკეთესი შედეგისთვის დააინსტალირეთ SAM 3 მოდელი.",
   "Move Files to Trash": "ფაილების ურნაში გადატანა",
   "Move Files to Trash…": "ფაილების ურნაში გადატანა…",
   "Moving files to the Trash": "მიმდინარეობს ფაილების ურნაში გადატანა",

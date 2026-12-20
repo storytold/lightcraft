@@ -289,7 +289,14 @@ fn a_failed_prefs_save_still_resolves_the_presets_naming_a_profile() {
         assert_eq!(named(&s), Some(json!(p.id)), "{cmd}: the preset uses the profile the session has");
         let r = s.execute("profile.deleteImported", &json!({"id": p.id}));
         assert!(r.is_err(), "{r:?}");
+        // a failed save changes nothing: the profile is still there, and the preset still names it
+        assert_eq!(the_profile(&s).id, p.id, "{cmd}: the profile stayed");
+        assert_eq!(named(&s), Some(json!(p.id)), "{cmd}: the preset still names the profile that stayed");
+        // delete it with the save working, so the next round starts without it
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        s.execute("profile.deleteImported", &json!({"id": p.id})).unwrap();
         assert_eq!(named(&s), None, "{cmd}: the preset no longer names the deleted profile");
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let _ = std::fs::remove_dir_all(&src);
 }

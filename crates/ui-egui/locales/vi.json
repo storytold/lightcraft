@@ -2814,6 +2814,7 @@
   "Insert variable": "Chèn biến",
   "Insert…": "Chèn…",
   "none  ({album}, {date}, {hour})": "không có  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Chủ thể được chọn bằng nhận diện cơ bản. Hãy cài mô hình SAM 3 để có kết quả tốt hơn.",
   "Move Files to Trash": "Chuyển tệp vào Thùng rác",
   "Move Files to Trash…": "Chuyển tệp vào Thùng rác…",
   "Moving files to the Trash": "Đang chuyển tệp vào Thùng rác",

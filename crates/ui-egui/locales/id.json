@@ -2502,6 +2502,7 @@
   "Insert variable": "Sisipkan variabel",
   "Insert…": "Sisipkan…",
   "none  ({album}, {date}, {hour})": "tidak ada  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Subjek dipilih dengan deteksi dasar. Pasang model SAM 3 untuk hasil yang lebih baik.",
   "Move Files to Trash": "Pindahkan file ke Tempat Sampah",
   "Move Files to Trash…": "Pindahkan file ke Tempat Sampah…",
   "Moving files to the Trash": "Memindahkan file ke Tempat Sampah",

@@ -2533,6 +2533,7 @@
   "Insert variable": "変数を挿入",
   "Insert…": "挿入…",
   "none  ({album}, {date}, {hour})": "なし  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "被写体は簡易検出で選択されました。より良い結果を得るには SAM 3 モデルをインストールしてください。",
   "Move Files to Trash": "ファイルをゴミ箱に移動",
   "Move Files to Trash…": "ファイルをゴミ箱に移動…",
   "Moving files to the Trash": "ファイルをゴミ箱に移動中",

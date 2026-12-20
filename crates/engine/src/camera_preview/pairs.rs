@@ -1,9 +1,12 @@
-use super::hue_sat::{HueSat, fit_chroma, fit_hue_sat, hue_saturation};
+use std::cell::OnceCell;
+
+use super::hue_sat::{HueSat, fit_chroma, fit_chroma_excluding, fit_hue_sat, hue_saturation};
 use super::proxy::DARK_FLOOR;
 #[cfg(test)]
 use super::tone::highlights;
-use super::tone::{HighlightCheck, ToneFit, highlights_hold};
-use super::{CameraLook, CameraTone, HsvTable, Mat3, Rgb32f, ToneMap, luminance_2020};
+use super::tone::{HighlightCheck, ToneFit, highlights_hold, keeps, keeps_highlights};
+use super::{CameraLook, CameraTone, HsvTable, Mat3, REC2020, Rgb32f, ToneMap, luminance_2020};
+use lightcraft_codecs::NamedSpace;
 
 /// Fewest independent less-saturated midtones used to select a filtered fit.
 const MIN_TONE_HOLDOUTS: usize = 32;
@@ -125,6 +128,17 @@ impl ToneSample {
     }
 }
 
+/// Extra inputs of a tone fit besides the colour pairs.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ToneExtras<'a> {
+    /// Pairs that train the tone curve and nothing else ([`fit_partial`]'s bright pairs, above
+    /// the dark set's range): the two thirds that the caller doesn't hold out, by their own index,
+    /// join the training of both curves.
+    pub tone_only: &'a [Pair],
+    /// The midtone fit also trains on some dark pairs (a DNG's).
+    pub dark_midtones: bool,
+}
+
 /// Fit tone independently of colour eligibility when enough dark JPEG signal is available.
 /// The original pairs and their split still own the colour fit and its acceptance gates.
 /// Luminance needs no channel ratios, so the binned proxy can use a lower sensor floor and
@@ -138,19 +152,21 @@ pub(super) fn fit_tone_with_shadows(
     dark_midtones: bool,
     colour: impl Fn([f64; 3]) -> [f64; 3],
 ) -> Option<CameraTone> {
-    fit_tone_choices(fit, pairs, sensor, reference, edge_limit, dark_midtones, colour).map(|(selected, _)| selected)
+    fit_tone_choices(fit, pairs, ToneExtras { dark_midtones, ..ToneExtras::default() }, sensor, reference, edge_limit, colour)
+        .map(|(selected, _)| selected)
 }
 
 /// The selected curve and, only when filtering replaced it, the original curve.
-fn fit_tone_choices(
+pub(super) fn fit_tone_choices(
     fit: ToneFit,
     pairs: &[([f64; 3], [f64; 3])],
+    extras: ToneExtras,
     sensor: &Rgb32f,
     reference: &Rgb32f,
     edge_limit: Option<f32>,
-    dark_midtones: bool,
     colour: impl Fn([f64; 3]) -> [f64; 3],
 ) -> Option<(CameraTone, Option<CameraTone>)> {
+    let ToneExtras { tone_only, dark_midtones } = extras;
     let sample = |input, output, held| ToneSample {
         scene: luma(colour(input).map(|v| v.max(0.0))),
         jpeg: luma(output),
@@ -158,6 +174,7 @@ fn fit_tone_choices(
         saturated: hue_saturation(output).is_some_and(|(_, saturation)| saturation > 0.9),
     };
     let midtones: Vec<_> = pairs.iter().enumerate().map(|(i, &(x, y))| sample(x, y, i % 3 == 0)).collect();
+    let tone_only: Vec<_> = tone_only.iter().enumerate().map(|(i, &(x, y))| sample(x, y, i % 3 == 0)).collect();
     let mut eligible = Vec::new();
     let mut shadow_holdouts = Vec::new();
     let (mut colour_index, mut extra_index, mut dng_index) = (0, 0, 0);
@@ -195,13 +212,13 @@ fn fit_tone_choices(
         }
     }
 
-    let (original, original_has_toe) = fit_sampled_tone(fit, &midtones, &eligible, false)?;
+    let (original, original_has_toe) = fit_sampled_tone(fit, &midtones, &eligible, &tone_only, false)?;
     // The camera JPEG can brighten a strongly coloured area such as the LED wall in #4898.
     // Linear Rec.2020 HSV saturation above 0.9 also includes some display oranges.
     if !midtones.iter().chain(&eligible).any(|p| p.saturated) {
         return Some((original, None));
     }
-    let Some((filtered, filtered_has_toe)) = fit_sampled_tone(fit, &midtones, &eligible, true) else { return Some((original, None)) };
+    let Some((filtered, filtered_has_toe)) = fit_sampled_tone(fit, &midtones, &eligible, &tone_only, true) else { return Some((original, None)) };
     if filtered == original {
         return Some((original, None));
     }
@@ -257,9 +274,17 @@ fn fit_tone_choices(
 }
 
 /// Fit the midtones and select the wider curve only when its toe helps held-out dark pixels.
-fn fit_sampled_tone(fit: ToneFit, midtones: &[ToneSample], eligible: &[ToneSample], filter_saturated: bool) -> Option<(CameraTone, bool)> {
+/// The training of both curves also holds the `tone_only` samples that are not held out.
+fn fit_sampled_tone(
+    fit: ToneFit,
+    midtones: &[ToneSample],
+    eligible: &[ToneSample],
+    tone_only: &[ToneSample],
+    filter_saturated: bool,
+) -> Option<(CameraTone, bool)> {
     let use_sample = |p: &&ToneSample| !filter_saturated || !p.saturated;
-    let training = |samples: &[ToneSample]| samples.iter().filter(use_sample).filter(|p| !p.held).map(|p| (p.scene, p.jpeg)).collect();
+    let training =
+        |samples: &[ToneSample]| samples.iter().chain(tone_only).filter(use_sample).filter(|p| !p.held).map(|p| (p.scene, p.jpeg)).collect();
     let original = fit.fit(training(midtones)).map(|tone| (tone, false));
     // The less-saturated pixels must span enough midtones to support a global curve.
     if filter_saturated && original.is_none() {
@@ -463,8 +488,14 @@ pub(super) fn fit_pairs_ordered(
     colour: Option<(Mat3, Option<HsvTable>)>,
     order: &[ToneFit],
 ) -> Option<CameraLook> {
-    search_ordered(sensor, reference, colour, order, &HighlightCheck { pairs: highlights(sensor, reference), dro: false, grey: false })
-        .map(|(look, _)| look)
+    search_ordered(
+        sensor,
+        reference,
+        colour,
+        order,
+        &HighlightCheck { jpeg_space: None, pairs: highlights(sensor, reference), clipped: Vec::new(), dro: false, grey: false },
+    )
+    .map(|(look, _)| look)
 }
 
 /// The tone fits the search tries, in order: the first whose look passes the acceptance gates is
@@ -558,7 +589,8 @@ fn fit_pairs_on(
                 let p = matrix.apply(x);
                 correction.as_ref().map_or(p, |c| c.apply(p.map(|v| v as f32)).map(f64::from))
             };
-            let Some((selected, original)) = fit_tone_choices(tone_fit, &pairs, sensor, reference, edge_limit, dark, colour) else { continue };
+            let extras = ToneExtras { dark_midtones: dark, ..ToneExtras::default() };
+            let Some((selected, original)) = fit_tone_choices(tone_fit, &pairs, extras, sensor, reference, edge_limit, colour) else { continue };
             // The look completed with `curve`: chroma fitted, highlights checked, held-out error measured.
             let complete = |curve: CameraTone| {
                 let mut look = CameraLook { matrix, tone: curve, hue_sat: hue_sat.clone() };
@@ -723,19 +755,131 @@ pub(super) fn rank_correlation_ties(pairs: &[([f64; 3], [f64; 3])]) -> f64 {
 /// and in gamma-encoded display values, and when the JPEG shows the same picture
 /// ([`PARTIAL_MIN_RANK_CORRELATION`]). There is no limit on its own error: it only has to be clearly
 /// closer to the camera JPEG than what the photo would get otherwise.
-pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck) -> Option<CameraLook> {
-    fit_partial_with(sensor, reference, highlights, true)
+///
+/// `measured`: the colour of the camera model's measured spectral matrices, in the sensor proxy's space, when it has
+/// them. The look then takes that colour instead of the generic one (no matrix of the photo's own): a scene whose
+/// full look fails is one whose colour the photo can't teach, and the generic colour is furthest from the camera's
+/// on the saturated light that makes it fail (the blue LED wall of a Canon EOS R50 photo came out blue-violet
+/// where the camera rendered it magenta). The measured colour is tried on all pixels and away from edges first;
+/// when neither passes, the generic colour is tried the same way, on the same pairs ([`partial_pairs`]).
+///
+/// When that fails, it is tried once more with the frame's bright, unclipped pixels in the tone fit
+/// and in the held-out check ([`bright_tone_pairs`]). The fits leave out camera JPEG luminance 0.85
+/// and up, where the camera bleaches colour; for tone alone those pixels are good evidence, and a
+/// frame that is mostly bright overcast sky has too few midtones to fit a curve that matches its sky
+/// (issue #631: a bird against cloud, 92% of the frame above the cut, 473 midtone pairs). Only a
+/// photo that would otherwise get no look at all gets this one.
+pub(super) fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck, measured: Option<Mat3>) -> Option<CameraLook> {
+    fit_partial_with(sensor, reference, highlights, true, measured)
 }
 
 /// [`fit_partial`], with `compare` false keeping the filtered curve's look whenever it passes, without the
 /// original curve's look as a fallback or the held-out colour comparison.
-pub(super) fn fit_partial_with(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck, compare: bool) -> Option<CameraLook> {
-    [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_partial_on(sensor, reference, edge_limit, highlights, compare))
+pub(super) fn fit_partial_with(
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    highlights: &HighlightCheck,
+    compare: bool,
+    measured: Option<Mat3>,
+) -> Option<CameraLook> {
+    const EDGE_LIMITS: [Option<f32>; 2] = [None, Some(EDGE_CONTRAST)];
+    // the evidence of each attempt without the bright pairs and with them, at each edge limit
+    let cache: [[OnceCell<Option<PartialPairs>>; 2]; 2] = Default::default();
+    let attempt = |bright_tone: bool, measured: Option<Mat3>| {
+        EDGE_LIMITS.into_iter().zip(&cache[usize::from(bright_tone)]).find_map(|(edge_limit, cell)| {
+            let evidence = cell.get_or_init(|| partial_pairs(sensor, reference, edge_limit, highlights, bright_tone)).as_ref()?;
+            fit_partial_on_pairs(sensor, reference, evidence, edge_limit, highlights, compare, measured)
+        })
+    };
+    [false, true].into_iter().find_map(|bright_tone| measured.and_then(|m| attempt(bright_tone, Some(m))).or_else(|| attempt(bright_tone, None)))
 }
 
-fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, highlights: &HighlightCheck, compare: bool) -> Option<CameraLook> {
+/// The bright pairs [`fit_partial`]'s second attempt adds to its tone fit: camera JPEG luminance 0.85
+/// and up, not clipped in the JPEG ([`jpeg_clipped`]: a clipped JPEG pixel only bounds the curve),
+/// from `bright`, which has no clipped sensor pixels when the clipped ones were left out of the
+/// proxy.
+pub(super) fn bright_tone_pairs(bright: &[Pair], jpeg_space: Option<lightcraft_codecs::NamedSpace>) -> (Pairs, Vec<bool>) {
+    let mut extra = Vec::new();
+    // Keep one flag per original bright pair, even when an earlier pair was filtered out.
+    let holdouts = bright
+        .iter()
+        .map(|pair| {
+            if luma(pair.1) >= 0.85 && !jpeg_clipped(pair.1, jpeg_space) {
+                let held = extra.len() % 3 == 0;
+                extra.push(*pair);
+                held
+            } else {
+                false
+            }
+        })
+        .collect();
+    (extra, holdouts)
+}
+
+/// Whether a camera JPEG pixel (linear Rec.2020) clips in its decoded source primaries.
+/// Known spaces use their own matrix, including white-point adaptation. Unknown encodings keep
+/// the conservative check of the usual camera sRGB and Adobe RGB spaces.
+pub(super) fn jpeg_clipped(y: [f64; 3], jpeg_space: Option<NamedSpace>) -> bool {
+    static SPACES: std::sync::OnceLock<[(NamedSpace, Mat3); NamedSpace::ALL.len()]> = std::sync::OnceLock::new();
+    let spaces = SPACES.get_or_init(|| {
+        NamedSpace::ALL.map(|name| {
+            let rgb = name.rgb_space();
+            let from_working = rgb.from_xyz().mul(&lightcraft_color::bradford(REC2020.white, rgb.white)).mul(&REC2020.to_xyz());
+            (name, from_working)
+        })
+    });
+    let clipped = |m: &Mat3| m.apply(y).iter().any(|v| *v >= 0.98);
+    if let Some((_, matrix)) = jpeg_space.and_then(|name| spaces.iter().find(|(known, _)| *known == name)) {
+        clipped(matrix)
+    } else {
+        spaces.iter().filter(|(name, _)| matches!(*name, NamedSpace::Srgb | NamedSpace::AdobeRgb)).any(|(_, matrix)| clipped(matrix))
+    }
+}
+
+/// One attempt of [`fit_partial`] with its evidence taken from the sensor and the camera JPEG.
+#[cfg(test)]
+pub(super) fn fit_partial_on(
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    edge_limit: Option<f32>,
+    highlights: &HighlightCheck,
+    compare: bool,
+    bright_tone: bool,
+    measured: Option<Mat3>,
+) -> Option<CameraLook> {
+    let evidence = partial_pairs(sensor, reference, edge_limit, highlights, bright_tone)?;
+    fit_partial_on_pairs(sensor, reference, &evidence, edge_limit, highlights, compare, measured)
+}
+
+/// The part of a [`fit_partial`] attempt that doesn't depend on its colour.
+struct PartialPairs {
+    pairs: Pairs,
+    bright: Pairs,
+    /// The bright pairs of the second attempt ([`bright_tone_pairs`]; none in the first) and the chroma holdouts they bring.
+    extra: Pairs,
+    chroma_holdouts: Vec<bool>,
+    /// Whether this is the second attempt, with the bright pairs.
+    bright_tone: bool,
+    /// Whether the scene has enough colour to learn a matrix from.
+    colourful: bool,
+}
+
+/// The preview pairs of a [`fit_partial`] look within `edge_limit`, or `None` when there are too few or the JPEG
+/// doesn't show the same picture.
+fn partial_pairs(
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    edge_limit: Option<f32>,
+    highlights: &HighlightCheck,
+    bright_tone: bool,
+) -> Option<PartialPairs> {
     // as for a known colour model: enough signal for the tone, but no monochrome reference
     let (pairs, bright) = collect_pairs(sensor, reference, 0.005, edge_limit, false)?;
+    let (extra, chroma_holdouts) = if bright_tone { bright_tone_pairs(&bright, highlights.jpeg_space) } else { (Vec::new(), Vec::new()) };
+    // every third bright pair is held out of tone training, so three leave two that train it
+    if bright_tone && extra.len() < 3 {
+        return None;
+    }
     let related = rank_correlation(&pairs);
     if related < PARTIAL_MIN_RANK_CORRELATION {
         if lightcraft_pipeline::profiling() {
@@ -745,14 +889,31 @@ fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, 
     }
     let spread = |y: &[f64; 3]| y.iter().copied().fold(f64::NEG_INFINITY, f64::max) - y.iter().copied().fold(f64::INFINITY, f64::min);
     let colourful = pairs.iter().filter(|(_, y)| spread(y) > 0.05).count() >= pairs.len() / 20;
-    let matrix = match colourful.then(|| fit_matrix(&pairs, true)).flatten() {
-        Some(own) => Mat3(std::array::from_fn(|r| {
+    Some(PartialPairs { pairs, bright, extra, chroma_holdouts, bright_tone, colourful })
+}
+
+fn fit_partial_on_pairs(
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    evidence: &PartialPairs,
+    edge_limit: Option<f32>,
+    highlights: &HighlightCheck,
+    compare: bool,
+    measured: Option<Mat3>,
+) -> Option<CameraLook> {
+    let PartialPairs { pairs, bright, extra, colourful, .. } = evidence;
+    let damped = |own: Mat3| {
+        Mat3(std::array::from_fn(|r| {
             std::array::from_fn(|c| Mat3::IDENTITY.0[r][c] + PARTIAL_MATRIX_WEIGHT * (own.0[r][c] - Mat3::IDENTITY.0[r][c]))
-        })),
-        None => Mat3::IDENTITY,
+        }))
     };
-    let (selected, original) = fit_tone_choices(ToneFit::Quantile, &pairs, sensor, reference, edge_limit, false, |x| matrix.apply(x))?;
-    let finish = |tone| finish_partial(matrix, tone, &pairs, &bright, edge_limit, highlights);
+    let matrix = match measured {
+        Some(measured) => measured,
+        None => colourful.then(|| fit_matrix(pairs, true)).flatten().map_or(Mat3::IDENTITY, damped),
+    };
+    let extras = ToneExtras { tone_only: extra, dark_midtones: false };
+    let (selected, original) = fit_tone_choices(ToneFit::Quantile, pairs, extras, sensor, reference, edge_limit, |x| matrix.apply(x))?;
+    let finish = |tone| finish_partial(matrix, tone, evidence, edge_limit, highlights, measured.is_some());
     let selected = finish(selected);
     if !compare {
         return selected;
@@ -794,39 +955,64 @@ fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, 
     Some(if filtered { selected } else { original })
 }
 
+/// A partial look completed with `tone`: chroma fitted, highlights checked, held-out error measured. The `evidence`
+/// of the second attempt holds the bright pairs and the chroma holdouts they bring. `measured`: whether `matrix` is
+/// the model's measured colour (for the profile output).
 fn finish_partial(
     matrix: Mat3,
     tone: CameraTone,
-    pairs: &Pairs,
-    bright: &Pairs,
+    evidence: &PartialPairs,
     edge_limit: Option<f32>,
     highlights: &HighlightCheck,
+    measured: bool,
 ) -> Option<CameraLook> {
+    let PartialPairs { pairs, bright, extra, chroma_holdouts, bright_tone, .. } = evidence;
+    let bright_tone = *bright_tone;
     let mut look = CameraLook { matrix, tone, hue_sat: None };
-    if let Some(tone) = fit_chroma(bright, &look) {
+    if let Some(tone) = fit_chroma_excluding(bright, &look, chroma_holdouts) {
         look.tone = tone;
     }
     let (tone, neutral) = (ToneMap::camera(&look.tone, 0.0, 0.0, 0.0), ToneMap::new(0.0, 0.0, 0.0));
-    if !highlights_hold(&look.tone, highlights, |x| matrix.apply(x)) {
+    let kept = if bright_tone {
+        let colour = |x: [f64; 3]| matrix.apply(x);
+        keeps_highlights(&look.tone, highlights, colour) && keeps(&look.tone, highlights, &highlights.clipped, colour)
+    } else {
+        highlights_hold(&look.tone, highlights, |x| matrix.apply(x))
+    };
+    if !kept {
         return None;
     }
     let encoded = |v: f64| v.max(0.0).powf(1.0 / 2.2);
     let (mut before, mut after, mut before_encoded, mut after_encoded, mut samples) = (0.0, 0.0, 0.0, 0.0, 0);
-    for (x, target) in pairs.iter().step_by(3) {
+    // the held-out midtones alone (gamma-encoded): the second attempt mustn't buy its sky with them
+    let (mut mid_before, mut mid_after, mut mid_samples) = (0.0, 0.0, 0usize);
+    let midtones = pairs.len().div_ceil(3);
+    for (n, (x, target)) in pairs.iter().step_by(3).chain(extra.iter().step_by(3)).enumerate() {
         let (fallback, partial) = (displayed(*x, &neutral), displayed(matrix.apply(*x), &tone));
         for c in 0..3 {
             before += (fallback[c] - target[c]).powi(2);
             after += (partial[c] - target[c]).powi(2);
-            before_encoded += (encoded(fallback[c]) - encoded(target[c])).powi(2);
-            after_encoded += (encoded(partial[c]) - encoded(target[c])).powi(2);
+            let (b, a) = ((encoded(fallback[c]) - encoded(target[c])).powi(2), (encoded(partial[c]) - encoded(target[c])).powi(2));
+            before_encoded += b;
+            after_encoded += a;
             samples += 1;
+            if n < midtones {
+                (mid_before, mid_after, mid_samples) = (mid_before + b, mid_after + a, mid_samples + 1);
+            }
         }
     }
     if lightcraft_pipeline::profiling() {
         eprintln!(
-            "[profile] camera look partial (tone{}{}) holdout RMS {:.5} -> {:.5} ({samples} channels{})",
+            "[profile] camera look partial (tone{}{}{}) holdout RMS {:.5} -> {:.5} ({samples} channels{})",
+            if bright_tone { " with bright pairs" } else { "" },
             if look.tone.chroma().iter().any(|k| *k != 1.0) { ", chroma" } else { "" },
-            if matrix != Mat3::IDENTITY { ", damped matrix" } else { "" },
+            if measured {
+                ", measured colour"
+            } else if matrix != Mat3::IDENTITY {
+                ", damped matrix"
+            } else {
+                ""
+            },
             (before / samples.max(1) as f64).sqrt(),
             (after / samples.max(1) as f64).sqrt(),
             if edge_limit.is_some() { ", away from edges" } else { "" }
@@ -834,5 +1020,17 @@ fn finish_partial(
     }
     let better =
         after.is_finite() && after_encoded.is_finite() && after < before * MIN_IMPROVEMENT && after_encoded < before_encoded * MIN_IMPROVEMENT;
-    (samples > 0 && better).then_some(look)
+    let rms = |e: f64| (e / mid_samples.max(1) as f64).sqrt();
+    let midtones_kept = !bright_tone || rms(mid_after) <= rms(mid_before) + MAX_MIDTONE_LOSS;
+    if bright_tone && lightcraft_pipeline::profiling() {
+        eprintln!("[profile] camera look partial with bright pairs: midtones (encoded) RMS {:.5} -> {:.5}", rms(mid_before), rms(mid_after));
+    }
+    (samples > 0 && better && midtones_kept).then_some(look)
 }
+
+/// How much further from the camera JPEG than the neutral fallback (gamma-encoded RMS over the
+/// held-out midtones) [`fit_partial`]'s second attempt may leave them: its bright pairs can make the
+/// sky alone meet the gates, and the midtones must not pay for it. A small allowance, not none,
+/// because on a frame the fallback already renders right in the midtones a curve through the sky
+/// moves them a little.
+pub(super) const MAX_MIDTONE_LOSS: f64 = 0.02;
