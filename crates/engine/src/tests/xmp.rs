@@ -2247,8 +2247,10 @@ fn redo_accepts_only_metadata_edits_and_tracks_the_current_dng_bytes() {
     let edited = lightcraft_raw::write_dng(&raw, &options).unwrap();
     assert_ne!(original, edited);
     s.execute("edit.undo", &json!({})).unwrap();
-    let lightcraft_raw::RawData::U16(samples) = &mut raw.data else { unreachable!() };
-    samples[0] ^= 1;
+    match &mut raw.data {
+        lightcraft_raw::RawData::U16(samples) => samples[0] ^= 1,
+        lightcraft_raw::RawData::F32(samples) => samples[0] = f32::from_bits(samples[0].to_bits() ^ 1),
+    }
     std::fs::write(path, lightcraft_raw::write_dng(&raw, &options).unwrap()).unwrap();
     assert!(s.execute("edit.redo", &json!({})).is_err());
 

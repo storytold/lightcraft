@@ -271,7 +271,7 @@ struct PlannedConversion {
     input_hash: String,
     input_stamp: Option<crate::import::RestoreStamp>,
     output_hash: String,
-    image: DngImage,
+    image: std::sync::Arc<DngImage>,
     output: crate::import::CopyOutput,
     ops: Vec<Op>,
 }
@@ -377,7 +377,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     input_hash,
                     input_stamp,
                     output_hash,
-                    image,
+                    image: std::sync::Arc::new(image),
                     output,
                     ops,
                 });
@@ -416,7 +416,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         before: input,
                         after: output_stamp,
                         hash: plan.output_hash.clone(),
-                        image: std::sync::Arc::new(plan.image.clone()),
+                        image: plan.image.clone(),
                     },
                 );
             }

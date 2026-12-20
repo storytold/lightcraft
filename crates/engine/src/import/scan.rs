@@ -409,11 +409,10 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
     // (a content's browsed first copy: its path, until the first file of its own with that content stands in for it)
     let mut browsed_first: HashMap<String, String> = HashMap::new();
     for f in files {
-        if let Some((_, c, hash)) = by_path.get(Path::new(&f)) {
+        if let Some((id, c, hash)) = by_path.get(Path::new(&f)) {
             let mut c = c.clone();
             c.name = Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
-            if let Some((id, _, _)) = by_path.get(Path::new(&f))
-                && let Some(photo) = input.library.photo(*id)
+            if let Some(photo) = input.library.photo(*id)
                 && photo.deleted
                 && !photo.local
                 && !c.local

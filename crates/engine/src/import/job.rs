@@ -859,7 +859,7 @@ fn import_sidecar(
     found_sidecar: Option<std::path::PathBuf>,
     frame: lightcraft_meta::RegionFrame,
     skip_sidecar: bool,
-) -> Option<crate::sidecar::SidecarData> {
+) -> (Option<crate::sidecar::SidecarData>, bool) {
     let raw = info.kind == MediaKind::Raw;
     let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
     info.reframe_regions(frame);
@@ -889,7 +889,11 @@ fn import_sidecar(
     if info.captured.is_none() {
         info.captured = sidecar.as_ref().and_then(|sc| sc.captured.clone());
     }
-    sidecar
+    let has_capture = info.captured.is_some();
+    if !has_capture {
+        info.captured = info.file_modified.clone();
+    }
+    (sidecar, has_capture)
 }
 
 impl ImportJob {
@@ -1304,11 +1308,7 @@ impl ImportJob {
             // the XMP sidecar (or a file's embedded XMP), read before copying: its capture time files
             // and names the copy when the file itself has none (a skipped duplicate needs only that time)
             let skip_sidecar = duplicate_of.is_some() && info.captured.is_some() && !opts.read_duplicates;
-            let sidecar = import_sidecar(&path, &mut info, found_sidecar, self.region_frame, skip_sidecar);
-            let has_capture = info.captured.is_some();
-            if !has_capture {
-                info.captured = info.file_modified.clone();
-            }
+            let (sidecar, has_capture) = import_sidecar(&path, &mut info, found_sidecar, self.region_frame, skip_sidecar);
             if let Some((hash, existing)) = duplicate_of {
                 self.done.fetch_add(1, Relaxed);
                 plan.slots.push(Slot::Item(PreparedItem::Duplicate {
@@ -1430,6 +1430,14 @@ impl ImportJob {
         out.cut_short |= self.scan_reader.read(&self.auto_reader, &mut out.items, cancel);
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
         // have been set after the last one was)
+        self.release_input_aliases(&out);
+        Self::restore_intact_outputs(&mut out, originals, cancel);
+        self.verify_promotion_owners(&mut out, cancel);
+        self.prepare_restore_checks(&mut out, cancel);
+        out
+    }
+
+    fn release_input_aliases(&mut self, out: &Prepared) {
         // Input hashes are aliases only while this batch can resolve them to a verified
         // output. A later batch may have to generate that output again to restore it.
         let outputs: std::collections::HashSet<_> = out
@@ -1449,10 +1457,6 @@ impl ImportJob {
                 self.by_hash.remove(alias);
             }
         }
-        Self::restore_intact_outputs(&mut out, originals, cancel);
-        self.verify_promotion_owners(&mut out, cancel);
-        self.prepare_restore_checks(&mut out, cancel);
-        out
     }
 
     fn restore_intact_outputs(out: &mut Prepared, mut originals: HashMap<String, (PhotoId, String)>, cancel: &std::sync::atomic::AtomicBool) {
@@ -1462,7 +1466,7 @@ impl ImportJob {
         // A failed copy can mean either a bad destination or a RAW that no
         // longer matches the scan. Only the former permits an in-place Restore.
         out.items.retain_mut(|item| {
-            let PreparedItem::Failed(path, reason) = item else { return true };
+            let (PreparedItem::Failed(path, reason) | PreparedItem::TransferFailed(path, reason)) = item else { return true };
             let Some((id, hash)) = originals.remove(path) else { return true };
             let (source, expected) = (path.clone(), hash.clone());
             match cancellable_restore(cancel, move || check_file(source, expected)) {

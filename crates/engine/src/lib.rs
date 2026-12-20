@@ -222,12 +222,12 @@ pub struct CheckedDngRedo {
 
 impl CheckedDngRedo {
     fn apply(self, session: &mut Session, fs: &dyn rename::MoveFs) -> Result<String> {
-        let Some(entry) = session.redo.last_mut().filter(|e| e.preserve_faces.as_ref().is_some_and(|p| Arc::ptr_eq(p, &self.step))) else {
+        let Some(UndoEntry { preserve_faces: Some(proofs), op: Op::Batch { ops }, .. }) = session.redo.last_mut() else {
             return Err(EngineError::Other("The redo step changed while the DNG was being checked.".into()));
         };
-        let (Some(proofs), Op::Batch { ops }) = (&mut entry.preserve_faces, &mut entry.op) else {
-            return Err(EngineError::Other("nothing to redo".into()));
-        };
+        if !Arc::ptr_eq(proofs, &self.step) {
+            return Err(EngineError::Other("The redo step changed while the DNG was being checked.".into()));
+        }
         let updated = Arc::make_mut(proofs);
         for (id, stamp, _, hash) in &self.checked {
             if let Some(proof) = updated.get_mut(id) {
@@ -1281,6 +1281,22 @@ impl Session {
         self.apply_through(op, Catalog::apply, true, None)
     }
 
+    /// Track paths that can gain or lose an owner during duplicate cleanup.
+    fn track_cleanup_ownership(&self, op: &Op, ownership: &mut Vec<PhotoId>) {
+        if !self.cleanup_changes.is_empty() {
+            match op {
+                Op::SetContent { id, .. }
+                | Op::Relink { id, .. }
+                | Op::SetFile { id, .. }
+                | Op::RemovePhoto { id }
+                | Op::SetLocal { id, .. }
+                | Op::SetDeleted { id, .. } => ownership.push(*id),
+                Op::AddPhoto { photo } => ownership.push(photo.id),
+                _ => {}
+            }
+        }
+    }
+
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
     fn apply_through(
@@ -1309,18 +1325,7 @@ impl Session {
         let mut detector_regions_changed = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
-            if !self.cleanup_changes.is_empty() {
-                match op {
-                    Op::SetContent { id, .. }
-                    | Op::Relink { id, .. }
-                    | Op::SetFile { id, .. }
-                    | Op::RemovePhoto { id }
-                    | Op::SetLocal { id, .. }
-                    | Op::SetDeleted { id, .. } => ownership.push(*id),
-                    Op::AddPhoto { photo } => ownership.push(photo.id),
-                    _ => {}
-                }
-            }
+            self.track_cleanup_ownership(op, &mut ownership);
             // A rename keeps the content hash but invalidates a queued decoder's path.
             #[cfg(not(target_arch = "wasm32"))]
             if let Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::SetDeleted { id, .. } | Op::SetLocal { id, .. } | Op::RemovePhoto { id } = op
