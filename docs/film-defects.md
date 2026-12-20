@@ -70,8 +70,11 @@ frame, needs `pxPerMm` on the command. A scan finer than a pixel at the smallest
   no clear place near it gets no spot and is counted in `noSource`.
 - With a lens or Geometry warp the sources are checked where the spots are placed, and a spot takes the larger
   of the two scales at its place, so it covers a defect the warp stretches.
-- The findings are read strongest first, 20,000 at a time. Once the limit is reached the rest is not read and
-  counts as `capped`, also where it lies outside the area, and lines are grouped within each 20,000.
+- On a cropped photo the part of a spot that shows takes its source from inside the crop, because the render
+  holds nothing past it. A crop changed after the run can leave a source outside.
+- The findings are read strongest first (equally strong ones in the order of the scan), 20,000 at a time.
+  Once the limit is reached the rest is not read and counts as `capped`, also where it lies outside the
+  area, and lines are grouped within each 20,000.
 - Result: `{spots: [{x, y, size, kind, points?}], added, skipped: {weak, shape, edge, colored, glow,
   soft, line, parallel, duplicate, noSource}, capped}`.
 

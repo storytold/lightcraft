@@ -260,10 +260,17 @@ pub(crate) fn run_capped(
         Point::new(x / ow, y / oh)
     };
     let long = ow.max(oh);
+    // what the photo shows, at the scan's resolution: the render holds only this, and a heal that reads
+    // past it repeats the pixels of its edge
+    let shown = Frame::with_lens(w, h, &settings, true, info.lens.as_ref());
+    let (shown_w, shown_h) = shown.native_size();
+    let (shown_w, shown_h) = (shown_w.round().max(1.0), shown_h.round().max(1.0));
+    let to_shown = shown.norm_to_out(shown_w as usize, shown_h as usize);
+    let shown_long = shown.px_per_long(shown_w as usize);
     // the marked area as a convex polygon in the spots' frame: a rectangle, or the crop's quad
     let polygon: Option<Vec<Point>> = plan.area.map(|a| match a {
         AreaSpec::Rect(a) => vec![Point::new(a[0], a[1]), Point::new(a[2], a[1]), Point::new(a[2], a[3]), Point::new(a[0], a[3])],
-        AreaSpec::Crop => Frame::with_lens(w, h, &settings, true, info.lens.as_ref()).crop_quad_norm().to_vec(),
+        AreaSpec::Crop => shown.crop_quad_norm().to_vec(),
     });
     // the polygon's outline as a rectangle of the scan: through the warp and the inverse orientation,
     // widened by a margin because the warp bends its edges; the findings there are checked against the
@@ -365,8 +372,20 @@ pub(crate) fn run_capped(
         duplicates.set(duplicates.get() + usize::from(covered && kept.is_empty()));
         kept
     };
+    // whether the part of a spot that shows reads its source from what the photo shows (half a pixel past
+    // it still rounds to the pixel of the edge)
+    let reads_shown = |piece: &film_dust::Piece, size: f64, source: Point| {
+        let r = size * shown_long + 2.0;
+        let (zero, o) = (to_shown.apply(Point::ZERO), to_shown.apply(source));
+        let inside = |c: f64, d: f64, edge: f64| (c - r).max(0.0) + d >= -0.5 && (c + r).min(edge) + d <= edge + 0.5;
+        piece.points.iter().all(|q| {
+            let p = to_shown.apply(norm(*q));
+            let hidden = p.x + r <= 0.0 || p.y + r <= 0.0 || p.x - r >= shown_w || p.y - r >= shown_h;
+            hidden || (inside(p.x, o.x - zero.x, shown_w) && inside(p.y, o.y - zero.y, shown_h))
+        })
+    };
     // the size of a piece's spot and where a source at `d` scan pixels lies from it, in the spots' frame; `None` when the
-    // source reaches the spot there
+    // source reaches the spot there, or lies outside what the photo shows
     let placed = |piece: &film_dust::Piece, d: (f32, f32)| -> Option<(f64, Point)> {
         let q = piece.points.first()?;
         let a = norm(*q);
@@ -381,7 +400,7 @@ pub(crate) fn run_capped(
         let scale = px(from(step(q.0, w), 0.0)).max(px(from(0.0, step(q.1, h)))) / 8.0;
         let size = (f64::from(piece.radius) * scale / long).clamp(SPOT_SIZE.0, SPOT_SIZE.1);
         let source = from(d.0, d.1);
-        (px(source) >= 2.0 * size * long).then_some((size, source))
+        (px(source) >= 2.0 * size * long && reads_shown(piece, size, source)).then_some((size, source))
     };
     let (pieces, capped, unsourced) =
         film_dust::pieces(img, &found.findings, &found.avoid, (min_r, max_r), max_spots, &refine, &|p, d| placed(p, d).is_some());
