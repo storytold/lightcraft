@@ -31,7 +31,7 @@ use crate::widgets::register;
 use super::detail::host;
 
 /// Thumbnail render size (pixels, long edge) for a cell of `pts` points.
-fn thumb_px(pts: f32, ppp: f32) -> usize {
+pub(crate) fn thumb_px(pts: f32, ppp: f32) -> usize {
     let px = (pts * ppp).ceil() as usize;
     if px <= 256 {
         256
@@ -218,7 +218,10 @@ impl GridCache {
             Some((k, r)) if *k == key && self.read.as_ref().is_some_and(|read| read.shapes.is_some() == shaped) => r.clone(),
             _ => {
                 stats.view_builds += 1;
-                let dates = key.1.map(|sort| (sort, key.2)).filter(|(sort, by)| lightcraft_catalog::dates::groups_by_date(*sort, *by));
+                // (each photo's own group is the same for Automatic and Day, so the read follows the
+                // list across the two; only the folding below differs)
+                let read_by = if key.2 == GroupBy::Auto { GroupBy::Day } else { key.2 };
+                let dates = key.1.map(|sort| (sort, read_by)).filter(|(sort, by)| lightcraft_catalog::dates::groups_by_date(*sort, *by));
                 let read = match self.read.take() {
                     // (the same list, read at this revision)
                     Some(r) if Arc::ptr_eq(&r.ids, ids) && r.revision == cat.revision && r.dates == dates && r.shapes.is_some() == shaped => r,
@@ -229,7 +232,7 @@ impl GridCache {
                     Some(_) if !ids.is_empty() => {
                         let stacks = self.stacks(stats, cat, key.0);
                         let group = |i: usize, _: PhotoId| read.groups.get(i).and_then(|g| read.names.get(*g as usize)).map_or("", String::as_str);
-                        lightcraft_catalog::dates::date_runs_of(ids, &stacks, group)
+                        lightcraft_catalog::dates::date_runs_of(ids, &stacks, key.2, group)
                     }
                     _ => Vec::new(),
                 });
@@ -327,6 +330,9 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     super::chips::show(app, ui, &chips);
     if app.ui.filter_bar {
         super::filterbar::show(app, ui);
+        if let Some(by) = app.ui.timeline {
+            super::filterbar::timeline::show(app, ui, by);
+        }
     }
     let pages = ui.ctx().data_mut(|d| d.remove_temp::<Vec<f32>>(egui::Id::unique("grid-page-scroll"))).unwrap_or_default();
     app.canvas_rect = Some(ui.max_rect());
@@ -370,11 +376,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let target = app.ui.thumb_size;
     let avail_w = ui.available_width() - 8.0;
     let by = resolve_group(app.session.sort.group, target);
-    let group_key = match app.session.source {
-        lightcraft_engine::LibrarySource::RecentlyDeleted => None,
-        lightcraft_engine::LibrarySource::RecentlyAdded => Some(SortKey::ImportDate),
-        _ => Some(app.session.sort.key),
-    };
+    let group_key = app.session.source.group_key(app.session.sort.key);
     let runs_key = (generation, group_key, by);
     let stats = &mut app.caches.grid_stats;
     let runs = app.caches.grid.runs(stats, &app.session.catalog, &ids, runs_key, square);
@@ -529,6 +531,15 @@ pub(crate) fn wheel_step(ui: &egui::Ui, _key: egui::Id, area: Rect, span: f32, s
     if sideways { egui::vec2(delta.x + delta.y, 0.0) } else { egui::vec2(0.0, delta.y) }
 }
 
+/// Have the grid and the filmstrip bring the active photo into view on their next pass, as if it
+/// had just changed (Show in Folders, when the photo was already active in a folder already shown).
+pub(crate) fn follow_active_again(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove::<(Option<PhotoId>, lightcraft_engine::LibrarySource, u64)>(egui::Id::unique("grid-follow-active"));
+        d.remove::<(Option<PhotoId>, lightcraft_engine::LibrarySource, u64)>(egui::Id::unique("film-follow-active"));
+    });
+}
+
 /// The scroll sources of the photo strips' `ScrollArea`s: the bar and touch drags, but not the wheel, which
 /// [`wheel_step`] reads (egui's own glide of a notch would add to the notch's third).
 pub(crate) const WHEEL_OFF: egui::scroll_area::ScrollSource =
@@ -587,11 +598,12 @@ pub struct GridRow {
     pub end: usize,
 }
 
-/// The grouping actually shown: `Auto` is days with large thumbnails, months with medium ones and
-/// years when zoomed far out.
+/// The grouping actually shown: `Auto` is days with large thumbnails (`GroupBy::Auto` itself, which
+/// folds neighbouring sparse days of a month under one header), months with medium ones and years
+/// when zoomed far out. An explicit day, month or year is never folded.
 pub fn resolve_group(by: GroupBy, thumb_size: f32) -> GroupBy {
     match by {
-        GroupBy::Auto if thumb_size >= 150.0 => GroupBy::Day,
+        GroupBy::Auto if thumb_size >= 150.0 => GroupBy::Auto,
         GroupBy::Auto if thumb_size >= 110.0 => GroupBy::Month,
         GroupBy::Auto => GroupBy::Year,
         other => other,
@@ -688,8 +700,9 @@ pub(crate) fn selection_ring(p: &egui::Painter, t: &Tokens, photo: Rect, state: 
     }
 }
 
-/// A date header: "Wednesday, 30 September 2026 · 12 photos". Clicking it selects the group
-/// (Cmd/Shift: adds to the selection).
+/// A date header: "Wednesday, 30 September 2026 · 12 photos" (a fold of sparse days reads
+/// "September 2026, 1–18 · 5 photos"). Clicking it selects the group (Cmd/Shift: adds to the
+/// selection).
 fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: &[PhotoId], r: Rect, pinned: bool) {
     let t = Tokens::get(ui.ctx());
     // the header's name is the text it shows (date, then count), so Voice Control's "click Sunday" finds it
@@ -726,6 +739,7 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
 /// [`lightcraft_engine::media::Session::embedded_thumb_is_final`]), which for a folder of raws on a
 /// network share is the difference between reading every file whole and reading a preview each.
 pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority: u32) {
+    app.renderer.thumbs_in_use.insert(id);
     // A slider drag changes the photo every frame: its thumbnail follows once the drag ends, so its
     // renders (a raw decode the first time) don't compete with the loupe's drafts.
     if app.session.interaction.as_ref().is_some_and(|i| i.photo == id) && app.renderer.thumb(id).is_some() {
@@ -804,11 +818,14 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let state = app.session.selection.state_of(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
-    let spoken = cell_description(app, &photo);
-    // sizing and SDK measuring passes only paint: they sense, publish and act on nothing
-    let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, host::Target::new(spoken).drag().selected(selected)));
+    let spoken = photo_spoken(&app.session.catalog, &photo);
+    // sizing and SDK measuring passes only paint: they sense, publish and act on nothing. A selectable list item, as
+    // the filmstrip's thumbnail (`widgets::announce_cell`)
+    let target = host::Target::new(spoken).drag().selected(selected).list_item();
+    let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, target));
     if let Some(resp) = &resp {
         crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
+        super::second::thumbnail(app, id, resp);
     }
     let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
     let p = ui.painter();
@@ -832,6 +849,7 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
         crate::state::GridBadges::Never => (false, false),
     };
     let overlay = crate::thumb::Thumb {
+        marks_scale: 1.0,
         surface: crate::thumb::Surface::Grid,
         photo: &photo,
         rect: photo_rect,
@@ -848,7 +866,9 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     }
 }
 
-pub(crate) fn cell_description(app: &LightcraftApp, photo: &lightcraft_catalog::Photo) -> String {
+/// What a screen reader says for a photo's thumbnail, in the grid and in the filmstrip: the file,
+/// then rating / flag / label.
+pub(crate) fn photo_spoken(catalog: &lightcraft_catalog::Catalog, photo: &lightcraft_catalog::Photo) -> String {
     let mut spoken = photo.file_name.clone();
     if photo.rating > 0 {
         spoken.push_str(&crate::thumb::spoken_rating(photo.rating));
@@ -859,12 +879,12 @@ pub(crate) fn cell_description(app: &LightcraftApp, photo: &lightcraft_catalog::
         lightcraft_catalog::Flag::None => {}
     }
     if let Some(l) = photo.label {
-        spoken.push_str(&crate::i18n::tr_format!(", {} label", crate::i18n::color_label(&app.session.catalog, l)));
+        spoken.push_str(&crate::i18n::tr_format!(", {} label", crate::i18n::color_label(catalog, l)));
     }
     spoken
 }
 
-fn paint_cell_thumbnail(
+pub(super) fn paint_cell_thumbnail(
     app: &mut LightcraftApp,
     p: &egui::Painter,
     t: &Tokens,
@@ -972,11 +992,11 @@ fn cell_interaction(
     }
 }
 
-struct ThumbFlags {
-    state: lightcraft_engine::SelectionState,
-    onscreen: bool,
-    ppp: f32,
-    aspect: f32,
+pub(super) struct ThumbFlags {
+    pub state: lightcraft_engine::SelectionState,
+    pub onscreen: bool,
+    pub ppp: f32,
+    pub aspect: f32,
 }
 
 /// How `cell` is drawn: the layout, whether it is on screen, the pixel scale, and the photo's stack position.
@@ -1271,14 +1291,16 @@ pub fn toast_skipped(app: &mut LightcraftApp, ctx: &egui::Context, r: &serde_jso
     }
 }
 
-/// "Set Color Label" items for the active photo, shared by context menus. Choosing one runs the command
-/// and the framework closes the menu.
-pub fn label_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    let current = app.session.active().and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
-    if let Some(l) = label_items(app, ui, current, "photoLabel") {
-        let mut params = json!({"label": label_param(l)});
-        crate::panels::compare::target_active(app, &mut params);
-        let _ = app.run("photo.label", params);
+/// "Set Color Label" items of photo `id`'s menu. Choosing one runs the command and the framework closes the menu.
+/// Like the rating and flag rows it runs as the Photo menu's rows do (`menubar::run_item`): in Compare and Survey on
+/// the right-clicked photo only, made active first (`compare::activate_for_menu`), then Auto Advance.
+fn label_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let judged = crate::panels::compare::menu_photo(app, id);
+    let current = judged.and_then(|id| app.session.catalog.photo(id)).and_then(|p| p.label);
+    if let Some(l) = label_items(app, ui, current, "photoLabel")
+        && crate::panels::compare::activate_for_menu(app, ui.ctx(), id)
+    {
+        let _ = crate::menubar::run_item(app, "photo.label", json!({"label": label_param(l)}));
     }
 }
 
@@ -1327,6 +1349,20 @@ fn measuring(ui: &egui::Ui) -> bool {
 /// its menu closed (it publishes nothing and changes nothing).
 fn menu_current(ui: &egui::Ui) -> bool {
     !measuring(ui) && egui::AreaState::load(ui.ctx(), ui.layer_id().id).is_none_or(|state| state.interactable)
+}
+
+/// Whether the live menu layer `ui` draws in shows its body for the first time in a run of passes: it did not show it
+/// in the pass before. Its closing pass after a chosen row follows a pass that showed it.
+fn menu_opens_now(ui: &egui::Ui) -> bool {
+    let key = ui.layer_id().id.with("lc-photo-menu-pass");
+    let now = ui.ctx().cumulative_pass_nr();
+    let last: Option<u64> = ui.ctx().data_mut(|d| {
+        let last = d.get_temp(key);
+        d.insert_temp(key, now);
+        last
+    });
+    // the same pass again (a discard pass repeating the frame) is not a new opening either
+    last.is_none_or(|l| l.saturating_add(1) < now)
 }
 
 /// A divider between rows of the photo menu.
@@ -1413,7 +1449,7 @@ impl Row {
 /// body (see `detail::host::context_menu`).
 pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     context_menu_open_and_edit(app, ui, id);
-    context_menu_rate(app, ui);
+    context_menu_rate(app, ui, id);
     context_menu_albums(app, ui, id);
     context_menu_file_actions(app, ui);
     context_menu_stack_and_edits(app, ui, id);
@@ -1422,8 +1458,9 @@ pub fn context_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 }
 
 fn context_menu_open_and_edit(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    // the menu acts on the selection, which holds the photo it was opened on
-    if menu_current(ui) && !app.session.selection.contains(id) {
+    // the menu acts on the selection, which holds the photo it was opened on; only in the pass it opens: a row that
+    // moves the selection on (Auto Advance) must not have the menu's closing pass select the photo again
+    if menu_current(ui) && menu_opens_now(ui) && !app.session.selection.contains(id) {
         let _ = app.run("library.select", json!({"ids": [id.0]}));
     }
     if Row::new(crate::i18n::tr("Open in Detail")).show(ui) {
@@ -1464,22 +1501,28 @@ fn context_menu_open_and_edit(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Ph
     divider(ui);
 }
 
-fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    Menu::submenu_row(ui, crate::i18n::tr("Set Rating"), |ui, _| {
+fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let rating = Menu::submenu_row(ui, crate::i18n::tr("Set Rating"), |ui, _| {
         for r in 0..=5 {
-            if Row::new(if r == 0 { crate::i18n::tr("No Stars").to_string() } else { "★".repeat(r) }).show(ui) {
-                let _ = app.run("photo.rate", json!({"rating": r}));
+            let row = Row::new(if r == 0 { crate::i18n::tr("No Stars").to_string() } else { "★".repeat(r) });
+            if row.named(format!("button:contextRate:{r}")).show(ui) && crate::panels::compare::activate_for_menu(app, ui.ctx(), id) {
+                let _ = crate::menubar::run_item(app, "photo.rate", json!({"rating": r}));
             }
         }
     });
-    Menu::submenu_row(ui, crate::i18n::tr("Set Flag"), |ui, _| {
+    publish(ui, "button:contextSetRating", &rating.response);
+    let flag = Menu::submenu_row(ui, crate::i18n::tr("Set Flag"), |ui, _| {
         for (l, f) in [("Pick", "pick"), ("Reject", "reject"), ("Unflagged", "none")] {
-            if Row::new(crate::i18n::tr(l)).show(ui) {
-                let _ = app.run("photo.flag", json!({"flag": f}));
+            if Row::new(crate::i18n::tr(l)).named(format!("button:contextFlag:{f}")).show(ui)
+                && crate::panels::compare::activate_for_menu(app, ui.ctx(), id)
+            {
+                let _ = crate::menubar::run_item(app, "photo.flag", json!({"flag": f}));
             }
         }
     });
-    Menu::submenu_row(ui, crate::i18n::tr("Set Color Label"), |ui, _| label_menu(app, ui));
+    publish(ui, "button:contextSetFlag", &flag.response);
+    let label = Menu::submenu_row(ui, crate::i18n::tr("Set Color Label"), |ui, _| label_menu(app, ui, id));
+    publish(ui, "button:contextSetLabel", &label.response);
     // the keyword shortcut (Set Keyword Shortcut…), given to the selected photos
     let keywords = app.session.catalog.keyword_shortcut();
     if !keywords.is_empty() {
@@ -1491,29 +1534,20 @@ fn context_menu_rate(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
 }
 
+/// Show shared album destinations for library photos, then the actions specific to the open
+/// album. Local-only selections keep their disabled Add to Album hint.
 fn context_menu_albums(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    if local_only(app, &app.session.selected()) {
+    if local_only(app, &app.session.selected_with_stacks()) {
         // albums hold library photos (issue #684): nothing here to add until they join My Photos
         Row::new(crate::i18n::tr("Add to Album")).enabled(false).tooltip(albums_hint()).named("button:contextAddToAlbum").show(ui);
     } else {
         let add = Menu::submenu_row(ui, crate::i18n::tr("Add to Album"), |ui, _| {
-            let albums: Vec<_> = app.session.catalog.albums().filter(|a| !a.folder && !a.is_smart()).map(|a| (a.id.0, a.name.clone())).collect();
-            let any = !albums.is_empty();
-            for (aid, name) in albums {
-                if Row::new(name).named(format!("button:contextAlbum:{aid}")).show(ui) {
-                    match app.run("album.addPhotos", json!({"id": aid})) {
-                        Ok(r) => toast_skipped(app, ui.ctx(), &r),
-                        Err(e) => app.toast(ui.ctx(), e),
-                    }
+            if let Some((command, params)) = crate::menubar::album_destinations_menu(app, ui) {
+                match app.run(&command, params) {
+                    Ok(r) if command == "album.addPhotos" => toast_skipped(app, ui.ctx(), &r),
+                    Ok(_) => {}
+                    Err(e) => app.toast(ui.ctx(), e),
                 }
-            }
-            if any {
-                divider(ui);
-            }
-            // as in the Photo menu: a new album holding the selection, also when there is none yet
-            // to pick (issue #676: the submenu came up empty)
-            if Row::new(crate::i18n::tr("New Album…")).named("button:contextNewAlbum").show(ui) {
-                let _ = app.run("dialog.newAlbum", json!({}));
             }
         });
         publish(ui, "button:contextAddToAlbum", &add.response);
@@ -1602,6 +1636,12 @@ fn context_menu_stack_and_edits(app: &mut LightcraftApp, ui: &mut egui::Ui, id: 
     if Row::new(crate::i18n::tr("Paste Selected Settings…")).enabled(pasteable).show(ui) {
         let _ = app.run("dialog.pasteSettings", json!({}));
     }
+    if Row::new(crate::i18n::tr("Auto Fix")).show(ui) {
+        // (a second one while the first runs is refused: say so, as the Edit panel's button does)
+        if let Err(e) = app.run("develop.autoFix", json!({})) {
+            app.toast(ui.ctx(), e);
+        }
+    }
     if Row::new(crate::i18n::tr("Reset Edits")).show(ui) {
         let _ = app.run("develop.reset", json!({}));
     }
@@ -1637,7 +1677,8 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
     // the photo's folder in the sidebar's Folders section, as Lightroom's Go to Folder in Library
     // (the photo right-clicked, which a multi-selection may leave other than the active one)
     let in_folders = crate::menus::show_in_folders_enabled(app, Some(id));
-    if Row::new(crate::i18n::tr("Show in Folders")).enabled(in_folders).show(ui) {
+    // (a photo the filter hides in its folder is refused with a toast, which the command shows itself)
+    if Row::new(crate::i18n::tr("Show in Folders")).enabled(in_folders).named("button:contextShowInFolders").show(ui) {
         let _ = app.run("app.showInFolders", json!({"id": id.0}));
     }
     if Row::new(crate::i18n::tr("Show in Map")).show(ui) {
@@ -1801,7 +1842,8 @@ mod tests {
         assert_eq!(l.cells[3].left(), 4.0);
         assert!(l.cells[3].top() > l.cells[0].bottom() + HEADER_H - 1.0);
         assert!((l.cells[0].width() - l.cells[0].height()).abs() < 0.01);
-        assert_eq!(resolve_group(GroupBy::Auto, 220.0), GroupBy::Day);
+        assert_eq!(resolve_group(GroupBy::Auto, 220.0), GroupBy::Auto);
+        assert_eq!(resolve_group(GroupBy::Day, 90.0), GroupBy::Day);
         assert_eq!(resolve_group(GroupBy::Auto, 120.0), GroupBy::Month);
         assert_eq!(resolve_group(GroupBy::Auto, 90.0), GroupBy::Year);
         assert_eq!(resolve_group(GroupBy::None, 220.0), GroupBy::None);

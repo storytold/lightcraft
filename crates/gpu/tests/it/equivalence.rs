@@ -293,22 +293,22 @@ fn camera_tone_and_relative_wb() {
         ray.map(|v| v * x as f32 / 96.0)
     }));
     let req = RenderRequest::fit(512, 32);
-    for p in [Process::V18, Process::V20] {
+    for p in [Process::V18, Process::V26, Process::V28] {
         let mut s = DevelopSettings { process: p.version(), ..Default::default() };
         check(&format!("{p:?} chroma rebound"), &ramp, &info, &s, &req);
         s.hdr.enabled = true;
         check_hdr(&format!("{p:?} HDR chroma rebound"), &ramp, &info, &s, &req, true);
     }
 
-    // V20 leaves colours outside the destination for the proof warnings, painted alike.
+    // V28 leaves colours outside the destination for the proof warnings, painted alike.
     use lightcraft_pipeline::{DisplaySpace, OutputSpace, Proof};
     let green = Arc::new(Rgb32f::from_fn(512, 32, |x, _| [0.05, 1.0, 0.05].map(|v| v * (0.1 + x as f32 / 1280.0))));
-    let s = DevelopSettings { process: Process::V20.version(), ..Default::default() };
+    let s = DevelopSettings { process: Process::V28.version(), ..Default::default() };
     let proof = Some(Proof { space: OutputSpace::Srgb, dest_warning: true, ..Default::default() });
-    check_warned("V20 destination warning", &green, &info, &s, &RenderRequest { proof, ..req });
+    check_warned("V28 destination warning", &green, &info, &s, &RenderRequest { proof, ..req });
     let proof = Some(Proof { space: OutputSpace::Rec2020, display_warning: true, ..Default::default() });
     let display = DisplaySpace::of(OutputSpace::DisplayP3, 1);
-    check_warned("V20 display warning", &green, &info, &s, &RenderRequest { proof, display, ..req });
+    check_warned("V28 display warning", &green, &info, &s, &RenderRequest { proof, display, ..req });
 }
 
 #[test]
@@ -331,7 +331,7 @@ fn camera_chroma_ramps_stay_in_order_on_gpu() {
     let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
     for k in [[0.0, 4.0, 0.0, 4.0, 0.0, 4.0, 0.0, 4.0], [4.0, 0.0, 4.0, 0.0, 4.0, 0.0, 4.0, 1e-7]] {
         let info = SourceInfo { raw: true, camera_tone: curve.with_chroma(k), ..Default::default() };
-        let mut s = DevelopSettings { process: Process::V20.version(), ..Default::default() };
+        let mut s = DevelopSettings { process: Process::V28.version(), ..Default::default() };
         s.detail.sharpen_amount = 0.0;
         s.detail.nr_color = 0.0;
         for hdr in [false, true] {
@@ -602,6 +602,11 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.vignette.style = VignetteStyle::PaintOverlay;
         }),
         ("vignette (paint, -)", |s| {
+            s.vignette.amount = -40.0;
+            s.vignette.style = VignetteStyle::PaintOverlay;
+        }),
+        ("vignette (paint, process V19)", |s| {
+            s.process = Process::V19.version();
             s.vignette.amount = -40.0;
             s.vignette.style = VignetteStyle::PaintOverlay;
         }),
@@ -1096,7 +1101,7 @@ fn embedded_lens_perspective_edges_match() {
             center: Point::new(0.52, 0.48),
             radius: 0.6,
         }),
-        vignette: Some(EmbeddedVignette { k: [0.4, -0.1, 0.02, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [0.4, -0.1, 0.02, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6 }),
         stages: Default::default(),
         source: Default::default(),
     };
@@ -1108,6 +1113,25 @@ fn embedded_lens_perspective_edges_match() {
     check("embedded lens + perspective", &src, &info, &s, &RenderRequest::fit(700, 700));
     s.orientation = Orientation::Rotate270;
     check("embedded lens rotated", &src, &info, &s, &RenderRequest::fit(700, 700));
+}
+
+#[test]
+fn steep_database_shading_matches_cpu_through_the_gain_cap() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::{EmbeddedLens, EmbeddedVignette};
+    let src = scene(2, 600, 400);
+    let vignette = EmbeddedVignette {
+        k: lightcraft_develop::VignettePolynomial::Attenuation { attenuation: [-0.8, -0.3, 0.05] },
+        center: Point::new(0.5, 0.5),
+        radius: 0.6,
+    };
+    let info = SourceInfo { raw: true, lens: Some(EmbeddedLens { vignette: Some(vignette), ..Default::default() }), ..Default::default() };
+    let mut s = DevelopSettings::default();
+    s.optics.lens_profile = true;
+    s.light.exposure = -3.0;
+    check("wide-end shading", &src, &info, &s, &RenderRequest::fit(600, 400));
 }
 
 #[test]
@@ -1129,6 +1153,73 @@ fn cached_renders_match_uncached() {
         let warm = lightcraft_gpu::render(&src, &info, &s, &req, Some(&cache)).expect("gpu");
         let fresh = lightcraft_gpu::render(&src, &info, &s, &req, None).expect("gpu");
         assert_eq!(warm.image, fresh.image, "step {k}");
+    }
+}
+
+/// Process V22's Exposure on a display-referred source compresses towards white instead of clipping
+/// (`lightcraft_pipeline::finish::expose`): the GPU kernel follows the CPU.
+#[test]
+fn display_exposure_shoulder_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 960, 640);
+    let info = SourceInfo::default();
+    let req = RenderRequest::fit(960, 640);
+    for ev in [0.3, 1.0, 2.5] {
+        let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
+        s.light.exposure = ev;
+        check(&format!("V22 display Exposure +{ev}"), &src, &info, &s, &req);
+        // Highlights after the compression takes the compressed luminance on both
+        s.light.highlights = -60.0;
+        check(&format!("V22 display Exposure +{ev}, Highlights -60"), &src, &info, &s, &req);
+        // Dehaze before the compression, in the plain gain's domain of its airlight, on both
+        s.effects.dehaze = 60.0;
+        check(&format!("V22 display Exposure +{ev}, Highlights -60, Dehaze 60"), &src, &info, &s, &req);
+        // a negative Dehaze adds its haze after the compression, towards the compressed airlight, on both
+        s.effects.dehaze = -60.0;
+        check(&format!("V22 display Exposure +{ev}, Highlights -60, Dehaze -60"), &src, &info, &s, &req);
+        // an existing V19 edit keeps its plain gain on both
+        s.process = Process::V19.version();
+        check(&format!("V19 display Exposure +{ev}, Highlights -60, Dehaze -60"), &src, &info, &s, &req);
+        s.effects.dehaze = 60.0;
+        check(&format!("V19 display Exposure +{ev}, Highlights -60, Dehaze 60"), &src, &info, &s, &req);
+    }
+    // a mask brightening the whole frame takes the same shoulder on its own gain, on both
+    let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
+    s.masks.push(Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { exposure: 1.2, ..Default::default() },
+        ..Default::default()
+    });
+    check("V22 local Exposure +1.2", &src, &info, &s, &req);
+    s.light.exposure = 0.8;
+    s.effects.dehaze = 60.0;
+    check("V22 Exposure +0.8, local +1.2, Dehaze 60", &src, &info, &s, &req);
+    // a warm white balance lifting channels past white, brought back by a mask darkening the whole frame: both
+    // keep the order above white, also at a tiny Exposure
+    let mut s = DevelopSettings { process: Process::V22.version(), ..Default::default() };
+    (s.wb.mode, s.wb.temp) = (WbMode::Custom, 12000.0);
+    s.masks.push(Mask {
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { exposure: -1.5, ..Default::default() },
+        ..Default::default()
+    });
+    // (a bright ramp, so the white balance lifts its top past white)
+    let bright = Arc::new(Rgb32f::from_fn(960, 640, |x, _| [(0.6 + 0.4 * x as f32 / 959.0).powf(2.2); 3]));
+    for ev in [0.01, 0.5] {
+        s.light.exposure = ev;
+        check(&format!("V22 warm white balance, Exposure +{ev}, mask -1.5"), &bright, &info, &s, &req);
     }
 }
 
@@ -1234,6 +1325,114 @@ fn curve_stage_matches() {
     s.hdr.enabled = true;
     s.hdr.max_ev = 2.0;
     check("V18 HDR preview", &src, &raw, &s, &req);
+}
+
+/// Process V18's mixer stage matches the CPU's, alone, with Calibration (still V7's operator), with the curve
+/// stage after it, and with V7's colour tools (Saturation, B&W) that still follow.
+#[test]
+fn mixer_stage_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(720, 720);
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let mut s = v18();
+    s.mixer.orange.sat = -60.0;
+    s.mixer.blue.hue = -40.0;
+    s.mixer.green.lum = 70.0;
+    s.mixer.magenta.hue = 15.0;
+    check("V18 mixer", &src, &raw, &s, &req);
+    s.calibration.red_hue = 45.0;
+    s.calibration.blue_sat = 60.0;
+    s.calibration.shadows_tint = 30.0;
+    check("V18 mixer and calibration", &src, &raw, &s, &req);
+    s.curve.master = vec![Point { x: 0.0, y: 0.05 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 0.95 }];
+    s.color.saturation = 20.0;
+    check("V18 colour stage, curves, Saturation", &src, &raw, &s, &req);
+    check("V18 colour stage, not raw", &src, &SourceInfo::default(), &s, &req);
+    s.treatment = lightcraft_develop::Treatment::Bw;
+    check("V18 colour stage, B&W", &src, &raw, &s, &req);
+}
+
+/// Process V18's measured Colour Grading matches the CPU's: single wheels, all four with Blending and Balance,
+/// Luminance only, and together with the mixer stage, the curves and B&W.
+#[test]
+fn grading_stage_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(720, 720);
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let mut s = v18();
+    s.grading.shadows = lightcraft_develop::Wheel { hue: 210.0, sat: 40.0, lum: 0.0 };
+    check("V18 shadows wheel", &src, &raw, &s, &req);
+    s.grading.midtones = lightcraft_develop::Wheel { hue: 45.0, sat: 22.0, lum: -20.0 };
+    s.grading.highlights = lightcraft_develop::Wheel { hue: 46.0, sat: 80.0, lum: 30.0 };
+    s.grading.global = lightcraft_develop::Wheel { hue: 300.0, sat: 15.0, lum: 10.0 };
+    s.grading.blending = 70.0;
+    s.grading.balance = -35.0;
+    check("V18 four wheels", &src, &raw, &s, &req);
+    let mut l = v18();
+    l.grading.highlights.lum = -60.0;
+    check("V18 grading Luminance only", &src, &raw, &l, &req);
+    s.mixer.orange.sat = 40.0;
+    s.curve.master = vec![Point { x: 0.0, y: 0.05 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 0.95 }];
+    check("V18 grading, mixer, curves", &src, &raw, &s, &req);
+    s.treatment = lightcraft_develop::Treatment::Bw;
+    check("V18 grading, B&W", &src, &raw, &s, &req);
+}
+
+/// Process V18's default curve for a raw whose profile has no tone curve (`default_tone`): the GPU applies it hue
+/// preserving on linear ProPhoto channels as the CPU does, alone, with an exposure offset, with Exposure and
+/// Contrast, with the curves and colour stages, and in HDR.
+#[test]
+fn default_tone_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let req = RenderRequest::fit(720, 720);
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let plain = SourceInfo { raw: true, default_tone: Some(0.0), ..Default::default() };
+    check("V18 default curve", &src, &plain, &v18(), &req);
+    let shifted = SourceInfo { default_tone: Some(-0.1), ..plain.clone() };
+    let mut s = v18();
+    s.light.exposure = 0.7;
+    s.light.contrast = 30.0;
+    check("V18 default curve, offset, Exposure, Contrast", &src, &shifted, &s, &req);
+    s.mixer.orange.sat = 40.0;
+    s.grading.shadows = lightcraft_develop::Wheel { hue: 210.0, sat: 40.0, lum: 0.0 };
+    s.curve.master = vec![Point { x: 0.0, y: 0.05 }, Point { x: 0.5, y: 0.6 }, Point { x: 1.0, y: 0.95 }];
+    check("V18 default curve, mixer, grading, curves", &src, &shifted, &s, &req);
+    let mut h = v18();
+    h.hdr.enabled = true;
+    check("V18 default curve, HDR", &src, &plain, &h, &req);
+}
+
+/// Process V18's Highlights relative to the frame's tonal range (`hs_range`): the GPU uses the plan's range as the CPU
+/// does, darkening and brightening, with Shadows, with Exposure, and in a window of a larger frame.
+#[test]
+fn hs_range_matches() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let req = RenderRequest::fit(720, 720);
+    let v18 = || DevelopSettings { process: Process::V18.version(), ..Default::default() };
+    let mut s = v18();
+    s.light.highlights = -100.0;
+    check("V18 Highlights -100", &src, &raw, &s, &req);
+    s.light.highlights = 60.0;
+    s.light.shadows = 40.0;
+    s.light.exposure = -0.5;
+    check("V18 Highlights +60, Shadows, Exposure", &src, &raw, &s, &req);
+    let win = RenderRequest { window: Some(lightcraft_pipeline::PixelWindow { x: 200, y: 120, w: 320, h: 240 }), ..req };
+    check("V18 Highlights in a window", &src, &raw, &s, &win);
 }
 
 /// Issue #632: the Highlights / Shadows base of each process (V1: the edge-aware filter of log
@@ -1659,9 +1858,11 @@ fn lut_profiles_match() {
         return;
     }
     let src = scene(1, 900, 600);
-    let raw = SourceInfo { raw: true, ..Default::default() };
-    lightcraft_pipeline::lut::register("lut:gpu-test-17", look_lut(17, 1.0));
-    lightcraft_pipeline::lut::register("lut:gpu-test-domain", look_lut(9, 1.2));
+    let mut raw = SourceInfo { raw: true, ..Default::default() };
+    // (the render resolves imported profiles through its source info's snapshot of them)
+    for (id, lut) in [("lut:gpu-test-17", look_lut(17, 1.0)), ("lut:gpu-test-domain", look_lut(9, 1.2))] {
+        raw.profiles.set(id, lightcraft_pipeline::imported::Registration { lut: Some(lut), ..Default::default() });
+    }
     for (id, amount) in [("lut:gpu-test-17", 100.0), ("lut:gpu-test-17", 160.0), ("lut:gpu-test-domain", 60.0)] {
         for (name, edit) in [("default", (|_| {}) as Edit), ("saturated + curves + grain", saturated as Edit)] {
             let mut s = DevelopSettings::default();
@@ -1669,6 +1870,45 @@ fn lut_profiles_match() {
             s.profile.id = id.into();
             s.profile.amount = amount;
             check(&format!("{id} {amount} {name}"), &src, &raw, &s, &RenderRequest::fit(640, 640));
+        }
+    }
+}
+
+/// Profiles with a colour table render on the GPU as on the CPU, the table baked for the render's output: in SDR into
+/// the output space and into a display's, and in HDR into the output space (the float HDR render doesn't go into a
+/// display's space, so there is no display case for it; `lut_profiles_match` covers `.cube` LUTs only). Tables that clip
+/// to their space (sRGB, and Rec. 2020: wider than the output, baked past SDR white in HDR) and one that extends it,
+/// at Amounts within and past full strength.
+#[test]
+fn colour_table_profiles_match() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(1, 900, 600);
+    let mut info = SourceInfo { raw: true, ..Default::default() };
+    let curved = |c: [f64; 3]| [c[0].powf(1.3), (0.7 * c[1] + 0.3 * c[2]).sqrt(), c[2] * (0.6 + 0.4 * c[0])];
+    let tables = [("lut:gpu-test-table-clip", 0, 0), ("lut:gpu-test-table-extend", 0, 1), ("lut:gpu-test-table-clip-2020", 4, 0)];
+    for (id, primaries, gamut) in tables {
+        let text = lightcraft_pipeline::color_table::decode::encode::table(17, curved, (primaries, 1, gamut, 0.0, 2.0));
+        let table = lightcraft_pipeline::color_table::decode(&text).unwrap();
+        info.profiles.set(id, lightcraft_pipeline::imported::Registration { table: Some(table), ..Default::default() });
+    }
+    let req = RenderRequest::fit(640, 640);
+    let display = RenderRequest { display: lightcraft_pipeline::DisplaySpace::of(lightcraft_pipeline::OutputSpace::DisplayP3, 7), ..req };
+    assert!(display.display.is_some());
+    for (id, ..) in tables {
+        for amount in [60.0, 100.0, 150.0] {
+            let mut s = DevelopSettings::default();
+            saturated(&mut s);
+            s.profile.id = id.into();
+            s.profile.amount = amount;
+            check(&format!("{id} {amount} SDR"), &src, &info, &s, &req);
+            check(&format!("{id} {amount} SDR on a display"), &src, &info, &s, &display);
+            s.hdr.enabled = true;
+            s.hdr.max_ev = 3.0;
+            s.light.exposure = 1.5;
+            let over = !id.ends_with("-clip");
+            check_hdr(&format!("{id} {amount} HDR"), &src, &info, &s, &req, over);
         }
     }
 }
@@ -1731,31 +1971,137 @@ fn hdr_float_render_matches() {
         s.light.blacks = -30.0;
         check_hdr(&format!("{p:?} HDR typical"), &src, &raw, &s, &req, true);
     }
-    lightcraft_pipeline::lut::register("lut:gpu-test-hdr", look_lut(17, 1.0));
-    let cases: [(&str, Edit); 7] = [
-        ("HDR vignette out", |s| s.vignette.amount = -40.0),
-        ("HDR vignette lighten", |s| s.vignette.amount = 40.0),
-        ("HDR saturated", saturated),
-        ("HDR curves", |s| {
-            s.curve.master = vec![Point::new(0.0, 0.05), Point::new(0.5, 0.55), Point::new(1.0, 0.95)];
-            s.curve.blue = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.45), Point::new(1.0, 1.0)];
-            s.curve.refine_saturation = 20.0;
-        }),
-        ("HDR grain", |s| {
-            s.grain.amount = 50.0;
-            s.grain.size = 40.0;
-            s.grain.roughness = 60.0;
-        }),
-        ("HDR LUT", |s| {
-            s.profile.id = "lut:gpu-test-hdr".into();
-            s.profile.amount = 80.0;
-        }),
-        ("HDR peak 1 stop", |s| s.hdr.max_ev = 1.0),
+    let mut with_lut = raw.clone();
+    with_lut.profiles.set("lut:gpu-test-hdr", lightcraft_pipeline::imported::Registration { lut: Some(look_lut(17, 1.0)), ..Default::default() });
+    // profiles' colour tables: one that clips to its space (sRGB: nothing above SDR white is
+    // inside it), one that extends it, and one that clips to a wider space than the output's
+    // (Rec. 2020: an HDR colour inside it keeps its headroom, baked past SDR white)
+    let swap = |c: [f64; 3]| [c[1], c[0], c[2]];
+    for (id, primaries, gamut) in [("lut:gpu-test-hdr-clip", 0, 0), ("lut:gpu-test-hdr-extend", 0, 1), ("lut:gpu-test-hdr-clip-2020", 4, 0)] {
+        let text = lightcraft_pipeline::color_table::decode::encode::table(9, swap, (primaries, 1, gamut, 0.0, 2.0));
+        let table = lightcraft_pipeline::color_table::decode(&text).unwrap();
+        with_lut.profiles.set(id, lightcraft_pipeline::imported::Registration { table: Some(table), ..Default::default() });
+    }
+    // (name, edit, whether samples leave SDR)
+    let cases: [(&str, Edit, bool); 11] = [
+        ("HDR vignette out", |s| s.vignette.amount = -40.0, true),
+        ("HDR vignette lighten", |s| s.vignette.amount = 40.0, true),
+        ("HDR saturated", saturated, true),
+        (
+            "HDR curves",
+            |s| {
+                s.curve.master = vec![Point::new(0.0, 0.05), Point::new(0.5, 0.55), Point::new(1.0, 0.95)];
+                s.curve.blue = vec![Point::new(0.0, 0.0), Point::new(0.5, 0.45), Point::new(1.0, 1.0)];
+                s.curve.refine_saturation = 20.0;
+            },
+            true,
+        ),
+        (
+            "HDR grain",
+            |s| {
+                s.grain.amount = 50.0;
+                s.grain.size = 40.0;
+                s.grain.roughness = 60.0;
+            },
+            true,
+        ),
+        (
+            "HDR LUT",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr".into();
+                s.profile.amount = 80.0;
+            },
+            true,
+        ),
+        (
+            "HDR colour table that clips",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr-clip".into();
+                s.profile.amount = 100.0;
+            },
+            false,
+        ),
+        // a Rec. 2020 table that clips, in sRGB output: colours inside its space keep their headroom
+        (
+            "HDR colour table that clips to a wider space",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
+                s.profile.amount = 100.0;
+            },
+            true,
+        ),
+        // saturated colours of that space have negative sRGB components: the bake reaches below 0 for them too
+        (
+            "HDR saturated colour table that clips to a wider space",
+            |s| {
+                saturated(s);
+                s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
+                s.profile.amount = 100.0;
+            },
+            true,
+        ),
+        (
+            "HDR colour table that extends",
+            |s| {
+                s.profile.id = "lut:gpu-test-hdr-extend".into();
+                s.profile.amount = 100.0;
+            },
+            true,
+        ),
+        ("HDR peak 1 stop", |s| s.hdr.max_ev = 1.0, true),
     ];
-    for (name, edit) in cases {
+    for (name, edit, over) in cases {
         let mut s = hdr(Process::LATEST);
         edit(&mut s);
-        check_hdr(name, &src, &raw, &s, &req, true);
+        check_hdr(name, &src, &with_lut, &s, &req, over);
+    }
+    // colours outside the Rec. 2020 table's space (bright, saturated: past what its space reaches in the sRGB output,
+    // so outside its bake's domain) are held to the table's space where the table clips them (`lut_hold`), as the CPU
+    // holds them (`ClipSpace::hold`), never to the bake's domain channel by channel first
+    let vivid = Arc::new(Rgb32f::from_fn(96, 64, |x, y| {
+        let k = 0.5 + 6.0 * x as f32 / 95.0;
+        match y / 16 {
+            0 => [k, 0.0, 0.0],
+            1 => [0.02, k, 0.05],
+            2 => [0.1 * k, 0.0, k],
+            _ => [k, 0.6 * k, 0.0],
+        }
+    }));
+    let mut s = hdr(Process::LATEST);
+    s.profile.id = "lut:gpu-test-hdr-clip-2020".into();
+    s.profile.amount = 100.0;
+    check_hdr("HDR colours outside a clipping table's space", &vivid, &with_lut, &s, &req, true);
+    // a profile made for SDR only: the photo's darkening vignette darkens the range up to SDR white and keeps the
+    // headroom above it (`VIG_KEEP`), in each style
+    // (a look that changes the photo, at Amount 100: an empty one, or one at 0 %, isn't in the render at all, and being
+    // made for SDR only then keeps nothing)
+    let mut look_settings = DevelopSettings::default();
+    look_settings.light.contrast = 30.0;
+    let look = lightcraft_pipeline::profiles::Look::new(&look_settings, true);
+    let (mut sdr_only, mut not_sdr_only) = (raw.clone(), raw.clone());
+    let reg = |sdr_only: bool| lightcraft_pipeline::imported::Registration { look: Some(look.clone()), sdr_only, ..Default::default() };
+    sdr_only.profiles.set("lut:gpu-test-sdr-only", reg(true));
+    not_sdr_only.profiles.set("lut:gpu-test-sdr-only", reg(false));
+    for style in [VignetteStyle::HighlightPriority, VignetteStyle::PaintOverlay, VignetteStyle::ColorPriority] {
+        let mut s = hdr(Process::LATEST);
+        s.profile.id = "lut:gpu-test-sdr-only".into();
+        s.profile.amount = 100.0;
+        s.vignette.amount = -60.0;
+        s.vignette.style = style;
+        s.vignette.highlights = 50.0;
+        // the headroom kept (`VIG_KEEP`) shows on the CPU first: a bright vignetted pixel differs from the same look
+        // without the flag, so the comparison below covers that branch
+        let float = |info: &SourceInfo| {
+            let r = render(&src, info, &s, &RenderRequest { depth: lightcraft_pipeline::OutputDepth::F32Hdr, ..req });
+            match r.deep.map(|d| d.samples) {
+                Some(lightcraft_pipeline::DeepSamples::F32(v)) => v,
+                _ => panic!("float samples"),
+            }
+        };
+        let (kept, plain) = (float(&sdr_only), float(&not_sdr_only));
+        let bright_differs = kept.iter().zip(&plain).any(|(a, b)| a.max(*b) > 1.0 && (a - b).abs() > 1e-3);
+        assert!(bright_differs, "{style:?}: being made for SDR only keeps the vignetted headroom");
+        check_hdr(&format!("HDR SDR-only vignette {style:?}"), &src, &sdr_only, &s, &req, true);
     }
     // Apple ProRAW: Lightroom's chain with the highlights lifted past white
     let proraw = SourceInfo { proraw: Some(proraw_tone()), ..raw.clone() };
@@ -1892,7 +2238,7 @@ fn soft_proofs_match() {
 }
 
 /// Spot removal on the device: Clone, Heal and Remove (automatic source, scored on the device),
-/// brushed strokes, overlapping spots (each reads what the earlier ones left), feather 0 and
+/// brushed strokes, overlapping spots (each reads the image as it was before any spot), feather 0 and
 /// spots cut by the image edge and sources past it; on process V13 by the device kernels, on V14 (the
 /// pinned heal) by each spot's box read back, healed on the CPU and written back.
 #[test]
@@ -1984,6 +2330,73 @@ fn device_histogram_is_exact() {
     let r = lightcraft_gpu::render(&src, &raw, &s, &req, None).expect("gpu render");
     assert_eq!((r.image.width, r.image.height), (500, 400));
     assert_eq!(r.histogram, lightcraft_raster::Histogram::of_srgb8(&r.image), "window");
+}
+
+/// Issue #5147: an imported camera profile's curve, per channel in linear ProPhoto
+/// (`SourceInfo::camera_tone_rgb`), renders the same on the GPU as on the CPU.
+#[test]
+fn profile_tone_curve_per_channel() {
+    if !gpu() {
+        return;
+    }
+    // an S-shaped curve with a toe, like a camera profile's `ProfileToneCurve`
+    let s = |x: f32| x.powf(1.6) / (x.powf(1.6) + 0.25f32.powf(1.6));
+    let curve = lightcraft_pipeline::tone::CameraTone::new(std::array::from_fn(|i| {
+        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
+        [x, (s(x) / s(1.0)).min(0.9995)]
+    }))
+    .unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(curve), camera_tone_rgb: true, ..Default::default() };
+    // saturated reds and oranges at several levels, a few greys and blues, some above white
+    let mut src = Rgb32f::filled(64, 64, [0.0; 3]);
+    for (i, p) in src.data.iter_mut().enumerate() {
+        let (x, y) = ((i % 64) as f32 / 63.0, (i / 64) as f32 / 63.0);
+        let level = 0.02 + 1.4 * x;
+        *p = match (y * 4.0) as usize {
+            0 => [level, level * 0.15, level * 0.05],
+            1 => [level, level * 0.45, level * 0.1],
+            2 => [level * 0.2, level * 0.3, level],
+            _ => [level; 3],
+        };
+    }
+    let src = Arc::new(src);
+    let s = DevelopSettings::default();
+    let req = RenderRequest::fit(64, 64);
+    let cpu = render(&src, &info, &s, &req).image;
+    let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None).expect("GPU render without CPU fallback").image;
+    let (_, max, _) = diff(&cpu, &gpu);
+    assert!(max <= 1, "CPU and GPU differ by {max} levels");
+    // and it is not the luminance tone map
+    let lum = render(&src, &SourceInfo { camera_tone_rgb: false, ..info }, &s, &req).image;
+    let (_, max, _) = diff(&cpu, &lum);
+    assert!(max > 4, "the per-channel curve renders like the luminance one");
+}
+
+/// #3037: an oriented JPEG (also the input for preview-only raws). The crop spans
+/// multiple geometry dispatches and ends partway through a 16×16 workgroup.
+#[test]
+fn banded_straightened_jpeg_matches_cpu() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(3001, 2001, |x, y| [0.1 + x as f32 / 5000.0, 0.1 + y as f32 / 4000.0, 0.3]));
+    let mut s = DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+    s.crop.geometry.rect = Rect::new(0.05, 0.05, 0.95, 0.95);
+    s.crop.geometry.angle = -3.0;
+    check("portrait JPEG crop", &src, &SourceInfo::default(), &s, &RenderRequest::exact(1801, 2701));
+}
+
+/// A white-balance band can end mid-row. The next pixel must get the
+/// same colour transform, including the incomplete final workgroup.
+#[test]
+fn white_balance_across_pixel_bands_matches_cpu() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(2049, 2049, |x, y| [0.12, 0.1 + (x % 13) as f32 / 30.0, 0.1 + (y % 7) as f32 / 20.0]));
+    let mut s = DevelopSettings::default();
+    (s.wb.mode, s.wb.temp, s.wb.tint) = (WbMode::Custom, 4600.0, 15.0);
+    check("white balance across bands", &src, &SourceInfo::default(), &s, &RenderRequest::fit(2049, 2049));
 }
 
 /// The full output controls the budget even when we only draw a tiny window.

@@ -3,6 +3,7 @@
 use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape};
 use lightcraft_geom::Point;
 use lightcraft_raster::{Rgb32f, Rgba8};
+use std::sync::Arc;
 
 use crate::{RenderRequest, SourceInfo, render};
 
@@ -100,6 +101,23 @@ fn local_moire_removes_colour_speckle_inside_the_mask() {
     // positive Noise also calms colour noise (less than Moiré)
     let n = spread(&shot(&src, &left_mask(LocalAdjustments { noise: 100.0, ..Default::default() })), 10, 90, chroma);
     assert!(n < 0.8 * base && n > reduced, "{n}");
+}
+
+/// #6007: the stage cache counts the chroma plane a Moiré mask keeps, a whole colour image per cached size.
+#[test]
+fn the_stage_cache_counts_a_moire_masks_chroma_plane() {
+    let src = Arc::new(Rgb32f::from_fn(W, H, |x, y| {
+        let n = 0.25 * noise(x, y, 2);
+        [0.18 * (1.0 + n), 0.18, 0.18 * (1.0 - n)]
+    }));
+    let held = |s: &DevelopSettings| {
+        let cache = crate::StageCache::default();
+        crate::render_cached(&src, &SourceInfo::default(), s, &RenderRequest::fit(W, H), &cache);
+        cache.bytes()
+    };
+    let plain = held(&DevelopSettings::default());
+    let moire = held(&left_mask(LocalAdjustments { moire: 100.0, ..Default::default() }));
+    assert!(moire >= plain + 12 * W * H, "{moire} vs {plain}: the chroma image is not counted");
 }
 
 #[test]

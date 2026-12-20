@@ -130,18 +130,38 @@ pub enum Process {
     /// V17, with Whites and the parametric curve from a fitted model, and the tone curves applied
     /// hue-preserving: Whites, the parametric and point curve in linear ProPhoto RGB, then the red, green and
     /// blue curves per channel, before the colour stage (`lightcraft_pipeline::curve_stage`,
-    /// `docs/curve-stage.md`).
+    /// `docs/curve-stage.md`). Global Shadows takes its amount linearly again, without V13's easing
+    /// (`lightcraft_pipeline::finish::tone_slider`, `docs/hs-range.md`).
     V18,
     /// V18 with signed shadow samples retained through RAW joint colour noise reduction.
     V19,
-    /// V19 with the fitted camera chroma constrained along each colour ray (#3865).
-    V20,
+    /// V19, with Exposure on a display-referred source (a JPEG, PNG or TIFF) compressing towards white instead of
+    /// clipping: past half of white a brightening gain follows a shoulder that keeps every lighter tone lighter and
+    /// puts white on white, and what is already above white grows with the gain, so raising Exposure never darkens
+    /// a pixel (`lightcraft_pipeline::finish::expose`, issue #4586); V1 to V19 multiply by the gain.
+    /// `ProcessVersion(20)` and `ProcessVersion(21)` name no process: a saved 20 or 21 renders as V19.
+    V22,
+    /// V22, with an imported camera profile's own tone curve (a `.dcp`'s `ProfileToneCurve`) applied hue preserving
+    /// on linear ProPhoto channels, as Adobe applies it, instead of on luminance
+    /// (`lightcraft_pipeline::SourceInfo::camera_tone_rgb`, issue #5147); V1 to V22 keep it on luminance.
+    V23,
+    /// V23, with the vignette's Paint style flattening the corner onto a paint level of its own
+    /// (`lightcraft_pipeline::finish::PAINT_LEVEL`) instead of rendering as Color (issue #905); V1 to V23
+    /// render Paint like Color.
+    V24,
+    /// V24 with a positive cone-response floor for Bradford white balance at extreme tint (issue #5615).
+    /// `ProcessVersion(25)` names no process and renders as V24 in this build.
+    V26,
+    /// V26 with the fitted camera chroma constrained along each colour ray (#3865).
+    /// `ProcessVersion(27)` is reserved by pull request #5439 and renders as V26 in this build.
+    V28,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
-    /// render as V10).
-    pub const ALL: [Process; 17] = [
+    /// render as V10; 20 and 21 name none and render as V19; 25 names none and renders as V24; 27 names none and
+    /// renders as V26).
+    pub const ALL: [Process; 21] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -158,9 +178,13 @@ impl Process {
         Process::V17,
         Process::V18,
         Process::V19,
-        Process::V20,
+        Process::V22,
+        Process::V23,
+        Process::V24,
+        Process::V26,
+        Process::V28,
     ];
-    pub const LATEST: Process = Process::V20;
+    pub const LATEST: Process = Process::V28;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -180,7 +204,11 @@ impl Process {
             Process::V17 => ProcessVersion(17),
             Process::V18 => ProcessVersion(18),
             Process::V19 => ProcessVersion(19),
-            Process::V20 => ProcessVersion(20),
+            Process::V22 => ProcessVersion(22),
+            Process::V23 => ProcessVersion(23),
+            Process::V24 => ProcessVersion(24),
+            Process::V26 => ProcessVersion(26),
+            Process::V28 => ProcessVersion(28),
         }
     }
 }
@@ -195,6 +223,12 @@ pub struct DevelopSettings {
     /// value that isn't a process number.
     #[serde(default = "ProcessVersion::legacy", skip_serializing_if = "ProcessVersion::is_legacy")]
     pub process: ProcessVersion,
+    /// Convert Negative: a scanned film negative rendered as a positive, first in the scene-linear
+    /// stage (after the geometry stage).
+    /// Not written while it is the default, so settings of ordinary photos keep their JSON and
+    /// `hash64` (and every cached preview stays valid).
+    #[serde(skip_serializing_if = "Negative::is_default")]
+    pub negative: Negative,
     pub profile: Profile,
     pub treatment: Treatment,
     pub wb: WhiteBalance,
@@ -239,6 +273,7 @@ impl Default for DevelopSettings {
         Self {
             version: SCHEMA_VERSION,
             process: ProcessVersion::LATEST,
+            negative: Negative::default(),
             profile: Profile::default(),
             treatment: Treatment::Color,
             wb: WhiteBalance::default(),
@@ -268,6 +303,278 @@ impl Default for DevelopSettings {
             disabled_sections: Vec::new(),
         }
     }
+}
+
+/// Convert Negative: the photo is a scan of a film negative (a camera or scanner capture of colour
+/// or black-and-white film), rendered as a positive by the film model of `lightcraft-film`. The
+/// conversion opens the scene-linear stage, after the geometry stage, and the stages after it edit
+/// the positive as usual.
+///
+/// What belongs to the scan (the film base, each channel's black and white point, the neutral
+/// balance) is a whole-scan measurement kept in [`Negative::measured`], so every render of the
+/// photo converts with the same numbers. This crate only stores and applies it; the engine's
+/// `develop.negative` and `develop.negativePick` measure the scan and switch the conversion on.
+/// What belongs to the film is the
+/// [`Negative::preset`]; the sliders are the panel's. Without [`Negative::advanced`] the preset
+/// and the basic sliders apply; with it the rest apply too.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Negative {
+    pub enabled: bool,
+    /// The Advanced panel: the film base and gray point picked from the scan, tone, white balance
+    /// and colour controls apply. Off, the conversion is the Simple one and those are ignored.
+    pub advanced: bool,
+    /// The film preset's name (`lightcraft_film::PRESETS`; any spelling, unknown names are
+    /// Standard).
+    pub preset: String,
+    /// Stops.
+    pub exposure: f64,
+    /// −50..50 (the film model's units, as are the rest).
+    pub brightness: f64,
+    pub contrast: f64,
+    pub temp: f64,
+    pub tint: f64,
+    pub saturation: f64,
+    /// Advanced: the tone profile (`lightcraft_film::Tone` names); empty is the preset's.
+    pub tone: String,
+    /// Advanced: the colour model (`lightcraft_film::Look` names); empty is the preset's.
+    pub look: String,
+    /// Advanced: a white-balance preset (`lightcraft_film::WbPreset` names); empty is As Shot.
+    pub wb: String,
+    pub highlights: f64,
+    pub shadows: f64,
+    pub whites: f64,
+    pub blacks: f64,
+    /// −100..100.
+    pub fade: f64,
+    pub glow: f64,
+    /// Stops of scene brightness between black and white (1..10).
+    pub range: f64,
+    /// Advanced: the film base picked from the unexposed border (linear sRGB, 0..1). Over the
+    /// measured base; the measured white point still applies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<[f64; 3]>,
+    /// Advanced: a scan colour that should come out grey (linear sRGB, 0..1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gray: Option<[f64; 3]>,
+    /// The whole-scan measurement; `None` converts from the film base alone (the picked one in
+    /// Advanced, else the preset's typical mask colour).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "complete_measurement")]
+    pub measured: Option<NegativeMeasurement>,
+    /// How the measurement balances colour: on (the default), it brings each channel's median to
+    /// the common one, which makes a grey scene average and over-corrects a scene dominated by one
+    /// colour; off, the black and white points are neutral and the scene keeps its own colour. It
+    /// is the choice the stored measurement was made with, so changing it measures again. The
+    /// measurement belongs to the scan and applies in Simple too, though only Advanced offers the
+    /// choice. Left out of the stored JSON while on.
+    #[serde(skip_serializing_if = "is_true")]
+    pub measure_neutral: bool,
+    /// The share of each edge the measurement leaves out (0..0.45), as the stored measurement was
+    /// made with and as every later measurement of the photo is, unless it states another. It
+    /// lives here, not in the measurement, so a cleared measurement keeps it. Left out of the
+    /// stored JSON at [`DEFAULT_MEASURE_BORDER`].
+    #[serde(skip_serializing_if = "is_default_border")]
+    pub measure_border: f64,
+    /// Advanced: added to the film's colour separation (its pre-saturation), -50..50; 0 keeps the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub separation: f64,
+    /// Advanced: hue (degrees) of the highlight toning added to the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub highlight_hue: f64,
+    /// Advanced: strength of that toning (0 adds none).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub highlight_amount: f64,
+    /// Advanced: how far down the tones the highlight toning reaches.
+    #[serde(skip_serializing_if = "is_default_reach")]
+    pub highlight_reach: f64,
+    /// Advanced: hue (degrees) of the shadow toning added to the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shadow_hue: f64,
+    /// Advanced: strength of that toning.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shadow_amount: f64,
+    /// Advanced: how far up the tones the shadow toning reaches.
+    #[serde(skip_serializing_if = "is_default_reach")]
+    pub shadow_reach: f64,
+    /// Advanced: hue (degrees) of the mid-tone balance added to the preset's.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mid_hue: f64,
+    /// Advanced: strength of the mid-tone balance.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mid_amount: f64,
+    /// Advanced: roll-off of the highlights into white.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub highlight_rolloff: f64,
+    /// Advanced: roll-off of the shadows into black.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub shadow_rolloff: f64,
+}
+
+/// The border a photo's measurement leaves out until one is stated: 8 % of each edge.
+pub const DEFAULT_MEASURE_BORDER: f64 = 0.08;
+
+/// How far the highlight and shadow toning reach until a photo states another (0..100): the film
+/// model's own default.
+pub const DEFAULT_TONING_REACH: f64 = 30.0;
+
+fn is_default_reach(v: &f64) -> bool {
+    *v == DEFAULT_TONING_REACH
+}
+
+fn is_default_border(b: &f64) -> bool {
+    *b == DEFAULT_MEASURE_BORDER
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
+}
+
+/// A measurement that states all of `base`, `black` and `white` (the balance defaults to none);
+/// one that leaves a level out is no measurement, as a missing level would read as an extreme
+/// point nobody measured.
+fn complete_measurement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<NegativeMeasurement>, D::Error> {
+    #[derive(Deserialize)]
+    struct Stated {
+        base: Option<[f64; 3]>,
+        black: Option<[f64; 3]>,
+        white: Option<[f64; 3]>,
+        balance: Option<[f64; 3]>,
+    }
+    let stated = Option::<Stated>::deserialize(d)?;
+    Ok(stated.and_then(|m| Some(NegativeMeasurement { base: m.base?, black: m.black?, white: m.white?, balance: m.balance.unwrap_or([1.0; 3]) })))
+}
+
+/// Whether `v` reads as a stored measurement, as [`complete_measurement`] reads it: an object with all its levels. One
+/// without them (`{}`, say) is no measurement.
+pub(crate) fn is_complete_measurement(v: &serde_json::Value) -> bool {
+    complete_measurement(v).ok().flatten().is_some()
+}
+
+impl Default for Negative {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            advanced: false,
+            preset: "Standard".into(),
+            exposure: 0.0,
+            brightness: 0.0,
+            contrast: 0.0,
+            temp: 0.0,
+            tint: 0.0,
+            saturation: 0.0,
+            tone: String::new(),
+            look: String::new(),
+            wb: String::new(),
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            fade: 0.0,
+            glow: 0.0,
+            range: 3.0,
+            base: None,
+            gray: None,
+            measured: None,
+            measure_neutral: true,
+            measure_border: DEFAULT_MEASURE_BORDER,
+            separation: 0.0,
+            highlight_hue: 0.0,
+            highlight_amount: 0.0,
+            highlight_reach: DEFAULT_TONING_REACH,
+            shadow_hue: 0.0,
+            shadow_amount: 0.0,
+            shadow_reach: DEFAULT_TONING_REACH,
+            mid_hue: 0.0,
+            mid_amount: 0.0,
+            highlight_rolloff: 0.0,
+            shadow_rolloff: 0.0,
+        }
+    }
+}
+
+impl Default for NegativeMeasurement {
+    /// No measurement: the levels at 0 and the balance neutral (1 = none).
+    fn default() -> Self {
+        Self { base: [0.0; 3], black: [0.0; 3], white: [0.0; 3], balance: [1.0; 3] }
+    }
+}
+
+/// A tint hue in degrees brought into 0..360 by going round the circle (400° is 40°, −30° is 330°). A hue
+/// already in 0..=360 is kept as it is, so the slider's end stays at 360. Not finite: `default`.
+pub(crate) fn wrap_hue(v: f64, default: f64) -> f64 {
+    if !v.is_finite() {
+        default
+    } else if (0.0..=360.0).contains(&v) {
+        v
+    } else {
+        v.rem_euclid(360.0)
+    }
+}
+
+impl Negative {
+    pub fn is_default(&self) -> bool {
+        *self == Negative::default()
+    }
+
+    /// `self` with every number finite and inside its control's range, and every scan colour in
+    /// 0..1 (a value that is not a number becomes the default, as [`controls::ControlSpec::clamp`]
+    /// does). Settings read from a file or a client are untrusted until they pass here.
+    pub fn sanitized(&self) -> Negative {
+        let fit = |v: f64, lo: f64, hi: f64, d: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        let unit = |c: [f64; 3]| c.map(|v| fit(v, 0.0, 1.0, 0.0));
+        let mut n = self.clone();
+        n.exposure = fit(n.exposure, -5.0, 5.0, 0.0);
+        for v in [
+            &mut n.brightness,
+            &mut n.contrast,
+            &mut n.temp,
+            &mut n.tint,
+            &mut n.saturation,
+            &mut n.highlights,
+            &mut n.shadows,
+            &mut n.whites,
+            &mut n.blacks,
+        ] {
+            *v = fit(*v, -50.0, 50.0, 0.0);
+        }
+        n.fade = fit(n.fade, -100.0, 100.0, 0.0);
+        n.glow = fit(n.glow, -100.0, 100.0, 0.0);
+        n.range = fit(n.range, 1.0, 10.0, 3.0);
+        n.measure_border = fit(n.measure_border, 0.0, 0.45, DEFAULT_MEASURE_BORDER);
+        n.separation = fit(n.separation, -50.0, 50.0, 0.0);
+        n.highlight_hue = wrap_hue(n.highlight_hue, 0.0);
+        n.highlight_amount = fit(n.highlight_amount, 0.0, 100.0, 0.0);
+        n.highlight_reach = fit(n.highlight_reach, 0.0, 100.0, DEFAULT_TONING_REACH);
+        n.shadow_hue = wrap_hue(n.shadow_hue, 0.0);
+        n.shadow_amount = fit(n.shadow_amount, 0.0, 100.0, 0.0);
+        n.shadow_reach = fit(n.shadow_reach, 0.0, 100.0, DEFAULT_TONING_REACH);
+        n.mid_hue = wrap_hue(n.mid_hue, 0.0);
+        n.mid_amount = fit(n.mid_amount, 0.0, 100.0, 0.0);
+        n.highlight_rolloff = fit(n.highlight_rolloff, 0.0, 100.0, 0.0);
+        n.shadow_rolloff = fit(n.shadow_rolloff, 0.0, 100.0, 0.0);
+        n.base = n.base.map(unit);
+        n.gray = n.gray.map(unit);
+        n.measured = n.measured.map(|m| NegativeMeasurement {
+            base: unit(m.base),
+            black: unit(m.black),
+            white: unit(m.white),
+            balance: m.balance.map(|v| fit(v, 0.4, 2.5, 1.0)),
+        });
+        n
+    }
+}
+
+/// A scan's measurement for [`Negative`]: scan values in linear sRGB, 0..1, per channel.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NegativeMeasurement {
+    /// The film base (unexposed film): scene black.
+    pub base: [f64; 3],
+    /// The brightest value that still counts as exposed, and the densest: black and white.
+    pub black: [f64; 3],
+    pub white: [f64; 3],
+    /// Per-channel mid-tone gammas that make the scene average grey (1 = none).
+    pub balance: [f64; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -944,12 +1251,73 @@ pub struct EmbeddedWarp {
     pub radius: f64,
 }
 
-/// DNG `FixVignetteRadial`: gain `1 + k0 r² + k1 r⁴ + … + k4 r¹⁰` with `r = |p − center| / radius`.
+/// A DNG gain polynomial or a measured lens database attenuation. The five-element
+/// array is the original catalog representation. An older reader must reject the
+/// attenuation object even if a deferred upgrade has only written a journal entry.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VignettePolynomial {
+    Gain([f64; 5]),
+    Attenuation { attenuation: [f64; 3] },
+}
+
+// The engine hashes the lens's debug representation into per-photo preview keys. Preserve the
+// original array representation for unchanged gain profiles so their previews remain usable.
+impl std::fmt::Debug for VignettePolynomial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gain(k) => std::fmt::Debug::fmt(k, f),
+            Self::Attenuation { attenuation } => f.debug_struct("Attenuation").field("attenuation", attenuation).finish(),
+        }
+    }
+}
+
+impl From<[f64; 5]> for VignettePolynomial {
+    fn from(k: [f64; 5]) -> Self {
+        Self::Gain(k)
+    }
+}
+
+impl Default for VignettePolynomial {
+    fn default() -> Self {
+        Self::Gain([0.0; 5])
+    }
+}
+
+impl VignettePolynomial {
+    pub fn coefficients(self) -> [f64; 5] {
+        match self {
+            Self::Gain(k) => k,
+            Self::Attenuation { attenuation: [a, b, c] } => [a, b, c, 0.0, 0.0],
+        }
+    }
+}
+
+/// Radial shading polynomial in `r = |p − center| / radius`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EmbeddedVignette {
-    pub k: [f64; 5],
+    pub k: VignettePolynomial,
     pub center: Point,
     pub radius: f64,
+}
+
+impl EmbeddedVignette {
+    /// The darkest calibrated shading can amplify a sample by at most 20×.
+    pub const MIN_ATTENUATION: f64 = 0.05;
+
+    /// Gain at a squared radius measured in this profile's normalized frame.
+    pub fn gain_at_radius_squared(&self, r2: f64) -> f64 {
+        let mut value = 1.0;
+        let mut power = r2;
+        for k in self.k.coefficients() {
+            value += k * power;
+            power *= r2;
+        }
+        match self.k {
+            VignettePolynomial::Gain(_) => value,
+            VignettePolynomial::Attenuation { .. } => 1.0 / value.max(Self::MIN_ATTENUATION),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
