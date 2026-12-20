@@ -212,8 +212,8 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         };
         let _ = resolved_tx.send(root.clone());
         // (never the library's data folders, whose thumbnails the import would otherwise read as photos)
-        let files = match lightcraft_engine::import::browse_files(&input, &root, subfolders) {
-            Ok(files) => files,
+        let listing = match lightcraft_engine::import::browse_report(&input, &root, subfolders) {
+            Ok(listing) => listing,
             Err(e) => {
                 // no listing is sent: the scan ends as failed, and no record is taken for a file gone
                 log::warn!("browse: can't list {root}: {e}");
@@ -221,6 +221,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
                 return;
             }
         };
+        let files = listing.files;
         // Nothing is read here: the import that follows reads the files and adds them batch by
         // batch, first screen first, so the view fills while the rest is read (PERF-CULL-1).
         // Another folder chosen meanwhile (`p.cancel`) stops the ordering, and no listing is sent.
@@ -244,9 +245,9 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
         let _ = tx.send(ScanEnd::Done(lightcraft_engine::import::ScanOutput {
             candidates,
             probes: input.take_probes(),
-            truncated: false,
-            unreadable: 0,
-            inaccessible: 0,
+            truncated: listing.truncated,
+            unreadable: listing.unreadable,
+            inaccessible: listing.inaccessible,
             unsupported: 0,
             listed,
         }));
@@ -348,15 +349,16 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
     if task.browse {
         // the folder and the ones its photos are in count as browsed now, as `library.browse` records them, so
         // their untouched Local photos aren't forgotten while the folder is in use
-        if let Some(root) = app.session.browse.as_ref().map(|b| b.path.clone()) {
-            let shown: Vec<String> = out.candidates.iter().map(|c| c.path.clone()).collect();
-            app.session.note_browsed(&root, &shown);
-        }
-        // records of files gone from the folder (deleted or moved by another app) that nothing was changed on go,
-        // as `library.browse` forgets them (issue #1392)
+        let incomplete = out.truncated || out.unreadable > 0 || out.inaccessible > 0;
         if let Some(b) = app.session.browse.clone() {
             let listed: Vec<String> = out.candidates.iter().map(|c| c.path.clone()).collect();
-            app.session.forget_gone_from(&b.path, b.subfolders, &listed);
+            app.session.note_browsed(&b.path, &listed);
+            if !incomplete {
+                app.session.forget_gone_from(&b.path, b.subfolders, &listed);
+            }
+        }
+        if let Some(note) = super::body::scan_summary(out.truncated, out.unreadable, out.inaccessible, 0) {
+            app.toast(ctx, note);
         }
         // what the library doesn't know yet joins the Local view
         let queue: Vec<String> =
