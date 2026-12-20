@@ -1608,9 +1608,13 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // doesn't make this row keep that row's settings as the photo's own)
         let mut stored_edited = false;
         // (a record an earlier row of this import added: it isn't in the library yet, only staged)
-        let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned) {
+        // (an untouched later row of it gives it the develop state it was made with, as that row alone would: not the
+        // settings, edit time, kept profile or packet read an earlier row gave it)
+        let mut staged_record = false;
+        let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, src.untouched, &mut kept) {
             offline = was_offline;
-            staged.clone()
+            staged_record = true;
+            staged
         } else if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
             if id.deleted {
                 in_trash.insert(id.id);
@@ -1714,6 +1718,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         }
         // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
         kept |= offline_import_defaults(s, &mut p, offline && src.untouched);
+        // (a new record a later row may name too: the develop state it is made with, before any row's settings)
+        let start = (!staged_record && repeated_paths.contains(&key(&src.path))).then(|| StartState::of(&p, kept));
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
         let keep_develop = existing_id.is_some() && stored_edited && !update_existing;
@@ -1724,7 +1730,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // the catalog's settings replace the photo's, and an untouched photo's are a file import's (one this run just
         // added already has them, its XMP sidecar's settings included). (Its import look is what an earlier import gave
         // it: nothing this one carried, an earlier row's included, is left on it to have been kept.)
-        let reset = existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched;
+        // (not a record an earlier row of this import added: it is this import's own, put back to its start above)
+        let reset = !staged_record && existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched;
         kept &= !back_to_file_import_look(&mut p, reset);
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
@@ -1849,7 +1856,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             );
         } else {
             // (a record an earlier row of this import added is replaced, not counted again)
-            imported += usize::from(added.add(&mut ops, p, repeated, offline));
+            imported += usize::from(added.add(&mut ops, p, repeated.then_some(start).flatten(), offline));
         }
         by_path.entry(key(&src.path)).or_insert(photo_id);
     }
@@ -1870,11 +1877,51 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
 }
 
 /// Records a catalogue import adds (not in the library yet) that a later row naming the same file resolves to (through
-/// its path): where in the import's ops each is added, and whether it was made from the catalog's row alone (offline).
-/// The later row composes onto the record as staged and replaces that op, as a library photo's rows compose, instead of
-/// adding another record for the file.
+/// its path): where in the import's ops each is added, whether it was made from the catalog's row alone (offline), and
+/// the develop state it was made with ([`StartState`]). The later row composes onto the record as staged and replaces
+/// that op, as a library photo's rows compose, instead of adding another record for the file.
 #[derive(Default)]
-struct AddedRecords(HashMap<PhotoId, (usize, bool)>);
+struct AddedRecords(HashMap<PhotoId, Added>);
+
+/// One of [`AddedRecords`].
+struct Added {
+    at: usize,
+    offline: bool,
+    start: StartState,
+}
+
+/// The develop state of a record a catalogue import adds as it is made, before any row's settings or packet go on it:
+/// its settings, import look, edit time, the profile a sidecar read recorded ([`Photo::sidecar_read_profile`]) and
+/// whether it kept its own profile over one made for another camera. A later row of the same file that the other app
+/// marks untouched starts from it, as a record made from that row alone would, instead of from what an earlier row
+/// gave the record (that row's edit time would make a later import skip the catalogue's settings, and its kept profile
+/// would be counted for a record that no longer has it).
+#[derive(Clone)]
+struct StartState {
+    develop: Arc<lightcraft_develop::DevelopSettings>,
+    import_look: Option<Arc<lightcraft_develop::DevelopSettings>>,
+    edited: Option<String>,
+    sidecar_read_profile: Option<String>,
+    kept: bool,
+}
+
+impl StartState {
+    fn of(p: &Photo, kept: bool) -> Self {
+        Self {
+            develop: p.develop.clone(),
+            import_look: p.import_look.clone(),
+            edited: p.edited.clone(),
+            sidecar_read_profile: p.sidecar_read_profile.clone(),
+            kept,
+        }
+    }
+
+    /// Puts `p` (and what it kept, `kept`) back to this state.
+    fn restore(self, p: &mut Photo, kept: &mut bool) {
+        (p.develop, p.import_look, p.edited, p.sidecar_read_profile, *kept) =
+            (self.develop, self.import_look, self.edited, self.sidecar_read_profile, self.kept);
+    }
+}
 
 impl AddedRecords {
     /// Whether a later row may resolve to the photo a row at `path` stages: the row names a file another row names too,
@@ -1884,26 +1931,35 @@ impl AddedRecords {
     }
 
     /// The record an earlier row added that `existing_id` (a row's lookup) names, as staged in `planned`, and whether it
-    /// was made offline. `None` for a photo in the library, or none.
-    fn staged<'a>(
+    /// was made offline. `None` for a photo in the library, or none. For a row the other app marks `untouched`, the
+    /// record (and what it kept, `kept`) is put back to the develop state it was made with ([`StartState`]).
+    fn staged(
         &self,
         existing_id: Option<PhotoId>,
         library: &lightcraft_catalog::Catalog,
-        planned: &'a HashMap<PhotoId, Photo>,
-    ) -> Option<(&'a Photo, bool)> {
+        planned: &HashMap<PhotoId, Photo>,
+        untouched: bool,
+        kept: &mut bool,
+    ) -> Option<(Photo, bool)> {
         let id = existing_id.filter(|id| library.photo(*id).is_none())?;
-        Some((planned.get(&id)?, self.0.get(&id)?.1))
+        let added = self.0.get(&id)?;
+        let mut p = planned.get(&id)?.clone();
+        if untouched {
+            added.start.clone().restore(&mut p, kept);
+        }
+        Some((p, added.offline))
     }
 
-    /// Stage the new record `p`: replaces the op that added it when an earlier row did, else adds it (remembered when a
-    /// later row may name its file, `repeated`). Returns whether it is a record of its own.
-    fn add(&mut self, ops: &mut Vec<Op>, p: Photo, repeated: bool, offline: bool) -> bool {
-        if let Some(op) = self.0.get(&p.id).and_then(|(at, _)| ops.get_mut(*at)) {
+    /// Stage the new record `p`: replaces the op that added it when an earlier row did, else adds it (remembered, with
+    /// the develop state it was made with, when a later row may name its file: `start`). Returns whether it is a
+    /// record of its own.
+    fn add(&mut self, ops: &mut Vec<Op>, p: Photo, start: Option<StartState>, offline: bool) -> bool {
+        if let Some(op) = self.0.get(&p.id).and_then(|added| ops.get_mut(added.at)) {
             *op = Op::AddPhoto { photo: Box::new(p) };
             return false;
         }
-        if repeated {
-            self.0.insert(p.id, (ops.len(), offline));
+        if let Some(start) = start {
+            self.0.insert(p.id, Added { at: ops.len(), offline, start });
         }
         ops.push(Op::AddPhoto { photo: Box::new(p) });
         true
