@@ -149,10 +149,17 @@ pub fn resolve(look: &Value, luts: &[LutProfile]) -> Resolved {
 /// [`resolve`] for a preset's reference, which may keep the fingerprint of the profile's file it resolved to before
 /// ([`apply`]): the profiles whose file has that fingerprint ([`LutProfile::digest`]) come first.
 /// Among several of them the one the preset applies now (`current`) stays, else UUID, name and group decide, else the
-/// first. A reference whose fingerprint no profile has is resolved by [`resolve`].
+/// first. A reference whose fingerprint no profile has, or whose UUID names a profile none of them is, is resolved by
+/// [`resolve`].
 fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resolved {
     if let Some(fp) = kept_fingerprint(look) {
         let mut same = luts.iter().filter(|p| p.digest == Some(fp));
+        // a profile its UUID names whose file is no longer that one (replaced by a new version) stays its profile:
+        // another copy of the old file, without that UUID, doesn't take its place
+        let has = |p: &LutProfile, u: &str| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && l.uuid.eq_ignore_ascii_case(u));
+        if ref_uuid(look).is_some_and(|u| luts.iter().any(|p| has(p, u)) && !same.clone().any(|p| has(p, u))) {
+            return resolve(look, luts);
+        }
         let pick = same.clone().find(|p| Some(p.id.as_str()) == current).or_else(|| named(look, same.clone())).or_else(|| same.next());
         if let Some(p) = pick {
             return Resolved::Imported(p.id.clone());
@@ -362,6 +369,13 @@ mod tests {
         }
         apply(&mut s, &versioned);
         assert_eq!(s["profile"]["look"][FINGERPRINT], json!(Hash128(99).to_string()), "a new version");
+        // also when another copy of the old file, without that UUID, is still imported
+        if let Some(look) = s.pointer_mut("/profile/look") {
+            look[FINGERPRINT] = json!(Hash128(20).to_string());
+        }
+        let replaced = [with(look_profile("lut:a", "Portra", "Pack A", "aaaa"), 99), with(look_profile("lut:y", "Portra", "Pack Y", ""), 20)];
+        assert_eq!(apply(&mut s, &replaced).map(|r| r.0), Some(Resolved::Imported("lut:a".into())), "the profile its UUID names");
+        assert_eq!(s["profile"]["look"][FINGERPRINT], json!(Hash128(99).to_string()), "and its new version");
     }
 
     #[test]

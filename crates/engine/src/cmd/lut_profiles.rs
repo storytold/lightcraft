@@ -488,9 +488,10 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
     // one whole. Render jobs built before keep the snapshot they took.
     let mut catalogue = lightcraft_pipeline::imported::ImportedProfiles::default();
     let mut warnings = Vec::new();
+    // (a link could name a file elsewhere: only a regular file in a profiles folder of its own is fingerprinted)
+    let own_dir = profiles.filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.file_type().is_dir()));
     for p in &mut s.lut_profiles {
-        // (a link there could name a file elsewhere: only a regular file of its own is fingerprinted)
-        let in_library = profiles.is_some_and(|d| Path::new(&p.file).parent() == Some(d))
+        let in_library = own_dir.is_some_and(|d| Path::new(&p.file).parent() == Some(d))
             && std::fs::symlink_metadata(&p.file).is_ok_and(|m| m.file_type().is_file());
         if p.look.is_some() {
             // its settings are in the list; its colour table is read again from its file
