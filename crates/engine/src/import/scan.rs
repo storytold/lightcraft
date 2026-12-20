@@ -89,7 +89,7 @@ pub struct ScanOutput {
     pub truncated: bool,
     /// Folders whose contents couldn't be listed.
     pub unreadable: usize,
-    /// Links dropped after a target metadata error other than `NotFound`.
+    /// Links whose target metadata could not be read (an error other than `NotFound`).
     pub inaccessible: usize,
     /// Files inside the folders that are not a supported photo type (XMP sidecars not counted).
     pub unsupported: usize,

@@ -45,7 +45,8 @@ pub struct Walked {
     /// offline): the walk skipped them and carried on. Only a refused listing counts, not an
     /// entry inside a listed folder that couldn't be examined.
     pub unreadable: usize,
-    /// Links dropped because reading the target's metadata failed with an error other than `NotFound`.
+    /// Links whose target's metadata could not be read (an error other than `NotFound`). They stay in
+    /// [`Walked::files`] when `keep` accepts them, so what follows reports them.
     pub inaccessible: usize,
     /// Files the walk reached that `keep` refused. Hidden entries and the skipped folder are left
     /// out silently and not counted.
@@ -442,7 +443,7 @@ fn walk(
                     Err(_) => {
                         out.inaccessible = out.inaccessible.saturating_add(1);
                         complete = false;
-                        continue;
+                        false
                     }
                 }
             } else if ft.is_dir() {
@@ -647,7 +648,7 @@ mod tests {
         let (walked, complete) = scan();
         assert_eq!(complete, Some(false));
         assert_eq!((walked.unreadable, walked.inaccessible), (0, 1));
-        assert_eq!(walked.files, [dangling]);
+        assert_eq!(walked.files, [dangling, root.join("loop.jpg")], "the link stays a file, so what follows reports it");
         std::fs::remove_dir_all(root).unwrap();
     }
 

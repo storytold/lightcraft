@@ -245,9 +245,12 @@ pub fn expand_startup_paths(paths: &[String]) -> Result<(Vec<String>, Vec<String
         if walked.unreadable != 0 {
             warnings.push(format!("could not read {} subfolder(s) in {input}", walked.unreadable));
         }
+        if walked.inaccessible != 0 {
+            warnings.push(format!("could not read {} link target(s) in {input}", walked.inaccessible));
+        }
         if walked.truncated {
             warnings.push(format!("folder scan reached its limit in {input}"));
-        } else if incomplete {
+        } else if incomplete && walked.inaccessible == 0 {
             warnings.push(format!("could not read every directory entry in {input}"));
         }
         files.extend(walked.files.iter().map(|f| absolute(f)));
@@ -373,7 +376,7 @@ mod tests {
         let (paths, warnings) = expand_startup_paths(&inputs).unwrap();
         assert_eq!(paths, [inputs[0].as_str(), dangling.as_str(), inputs[2].as_str()]);
         assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("could not read every directory entry"), "{warnings:?}");
+        assert!(warnings[0].contains("could not read 1 link target(s)"), "{warnings:?}");
 
         let discovered = folder.join("real.jpg");
         std::fs::write(&discovered, b"x").unwrap();

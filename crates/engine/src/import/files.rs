@@ -103,7 +103,7 @@ pub struct Expansion {
     pub truncated: bool,
     /// Folders whose contents couldn't be listed (permissions, a folder that vanished or went offline).
     pub unreadable: usize,
-    /// Links dropped after a target metadata error other than `NotFound`.
+    /// Links whose target metadata could not be read (an error other than `NotFound`); they are still listed.
     pub inaccessible: usize,
     /// Files found inside the folders walked that are not a supported type (see [`is_supported`]),
     /// not counting XMP sidecars, which the import reads with their photos. A file named directly
