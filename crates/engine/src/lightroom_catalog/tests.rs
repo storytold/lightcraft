@@ -3801,6 +3801,7 @@ fn a_side_table_row_names_a_photo_only_by_a_whole_number() {
 #[test]
 fn a_catalog_photo_keeping_its_own_profile_is_reported() {
     let restricted = || crate::cmd::lut_profiles::LutProfile {
+        digest: None,
         id: "lut:catalog-kept-s1".into(),
         name: "Catalog Kept S1".into(),
         group: "Catalog Kept".into(),
@@ -3983,6 +3984,7 @@ fn a_repeated_catalog_row_compares_the_sidecar_read_profile_with_the_earlier_row
 #[test]
 fn an_untouched_catalog_photo_and_a_kept_own_profile() {
     let restricted = || crate::cmd::lut_profiles::LutProfile {
+        digest: None,
         id: "lut:untouched-kept-s1".into(),
         name: "Untouched Kept S1".into(),
         group: "Untouched Kept".into(),
@@ -4101,6 +4103,7 @@ fn develop_state(s: &crate::Session, r: &Value, source: u64) -> (lightcraft_deve
 #[test]
 fn an_untouched_later_row_of_a_staged_record_gives_it_the_rows_own_develop_state() {
     let restricted = crate::cmd::lut_profiles::LutProfile {
+        digest: None,
         id: "lut:staged-kept-s1".into(),
         name: "Staged Kept S1".into(),
         group: "Staged Kept".into(),
@@ -4234,6 +4237,7 @@ fn an_untouched_later_row_of_a_staged_record_gives_it_the_rows_own_develop_state
 #[test]
 fn an_edited_later_row_after_an_untouched_one_gives_the_record_the_rows_own_develop_state() {
     let restricted = crate::cmd::lut_profiles::LutProfile {
+        digest: None,
         id: "lut:edited-later-s1".into(),
         name: "Edited Later S1".into(),
         group: "Edited Later".into(),

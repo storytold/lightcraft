@@ -625,10 +625,13 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
     let mut changed = false;
     let mut provisional_ids = std::collections::HashSet::new();
     for (at, (l, target)) in looks.into_iter().enumerate() {
+        // its file's digest, which the library's copy (its text) keeps: what presets find it by first
+        let digest = Some(crate::cmd::lut_profiles::file_digest(l.text.as_bytes()));
         let before = target.and_then(|i| s.lut_profiles.get(i)).cloned();
         let (mut p, existing) = match &before {
             Some(old) => {
                 let mut p = old.clone();
+                p.digest = digest;
                 p.name = l.name.clone();
                 p.group = l.group.clone();
                 // (a version without a UUID is still the profile it replaces, which keeps its UUID for the presets
@@ -651,7 +654,8 @@ pub fn add(s: &mut Session, looks: Vec<LookFile>, dry: bool) -> crate::Result<Ad
                     kept_failed.insert(at);
                     continue;
                 };
-                (LutProfile { id, name: l.name.clone(), group: l.group.clone(), file: String::new(), look: Some(l.info.clone()) }, false)
+                let look = Some(l.info.clone());
+                (LutProfile { id, name: l.name.clone(), group: l.group.clone(), file: String::new(), look, digest }, false)
             }
         };
         if let Some(d) = dir.as_ref().filter(|_| !dry) {
@@ -726,6 +730,7 @@ mod tests {
         let lib: Vec<crate::cmd::lut_profiles::LutProfile> = ["A", "B"]
             .iter()
             .map(|n| crate::cmd::lut_profiles::LutProfile {
+                digest: None,
                 id: format!("lut:{n}"),
                 name: (*n).into(),
                 group: "G".into(),

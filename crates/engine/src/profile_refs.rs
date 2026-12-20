@@ -10,13 +10,34 @@
 //! profiles; its other built-in profiles can't be used here and the import says so.
 //!
 //! References are resolved again whenever profiles are imported, deleted, renamed or moved (to
-//! another group, or with their group renamed), so a pack works in either order. Only the user's own files are read; no profile content ships with LightCraft.
+//! another group, or with their group renamed), and when a library opens, so a pack works in either order. Only the user's own files are read; no profile content ships with LightCraft.
+//!
+//! Once a reference resolves to an imported profile it also keeps the fingerprint of that profile's file (a digest of
+//! its bytes, [`LutProfile::digest`]), and the fingerprint is tried first: a file can't change inside
+//! LightCraft and its digest is the same in every library and version, so a profile renamed or moved to another group
+//! (issue #6264), or the same file imported under another name in another library, is still found. The name in the
+//! reference stays as the file wrote it.
 
 use serde_json::{Value, json};
+
+use lightcraft_preview::Hash128;
 
 use crate::Session;
 use crate::cmd::lut_profiles::LutProfile;
 use crate::crs::Props;
+
+/// The key of `profile.look` that keeps the fingerprint of the profile's file it resolved to, as 32 hex digits.
+const FINGERPRINT: &str = "fingerprint";
+
+/// The UUID a reference names (`None`: none).
+fn ref_uuid(look: &Value) -> Option<&str> {
+    look.get("uuid").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty())
+}
+
+/// The fingerprint a reference keeps (`None`: none, or not one).
+fn kept_fingerprint(look: &Value) -> Option<u128> {
+    look.get(FINGERPRINT).and_then(Value::as_str).and_then(Hash128::parse).map(|h| h.0).filter(|f| *f != 0)
+}
 
 /// The profile named by a preset's `crs:Look`, as kept in its settings (`profile.look`):
 /// `{name, group?, uuid?, amount}` (amount in percent, like [`lightcraft_develop::Profile`]).
@@ -90,58 +111,100 @@ fn other_app_builtin(name: &str) -> bool {
         .any(|p| n.strip_prefix(p).is_some_and(|rest| !rest.is_empty() && rest.len() <= 2 && rest.chars().all(|c| c.is_ascii_digit())))
 }
 
-/// Resolve `look` (a `profile.look` value) against the imported profiles: the profile with its
-/// UUID first (a same-named profile of another pack doesn't take its place, and a renamed one is
-/// still found), then by name, the group breaking ties, among the profiles that don't have
-/// another UUID than the reference names (by name only where one of the two has none).
-pub fn resolve(look: &Value, luts: &[LutProfile]) -> Resolved {
+/// The profile among `luts` that `look` names: the profile with its UUID first (a same-named profile of another pack
+/// doesn't take its place, and a renamed one is still found), then by name, the group breaking ties, among the
+/// profiles that don't have another UUID than the reference names (by name only where one of the two has none).
+fn named<'a>(look: &Value, luts: impl Iterator<Item = &'a LutProfile> + Clone) -> Option<&'a LutProfile> {
     let name = norm(look.get("name").and_then(Value::as_str).unwrap_or_default());
     let group = look.get("group").and_then(Value::as_str).map(norm);
-    let uuid = look.get("uuid").and_then(Value::as_str).map(str::trim).filter(|u| !u.is_empty());
+    let uuid = ref_uuid(look);
     if let Some(uuid) = uuid
-        && let Some(p) = luts.iter().find(|p| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && l.uuid.eq_ignore_ascii_case(uuid)))
+        && let Some(p) = luts.clone().find(|p| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && l.uuid.eq_ignore_ascii_case(uuid)))
     {
+        return Some(p);
+    }
+    if name.is_empty() {
+        return None;
+    }
+    // by name only where one side has no UUID: a profile with another UUID is another profile, whatever its name
+    let other_uuid = |p: &LutProfile| uuid.is_some_and(|u| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && !l.uuid.eq_ignore_ascii_case(u)));
+    let same_name: Vec<&LutProfile> = luts.filter(|p| norm(&p.name) == name && !other_uuid(p)).collect();
+    same_name.iter().find(|p| group.as_deref() == Some(norm(&p.group).as_str())).or(same_name.first()).copied()
+}
+
+/// Resolve `look` (a `profile.look` value) against the imported profiles `luts` by UUID and name ([`named`]), else
+/// one of the other app's own profiles by name. A reference read from a photo's sidecar is resolved this way; a
+/// preset's by [`apply`], which tries the fingerprint it keeps first ([`resolve_in`]).
+pub fn resolve(look: &Value, luts: &[LutProfile]) -> Resolved {
+    if let Some(p) = named(look, luts.iter()) {
         return Resolved::Imported(p.id.clone());
     }
-    if !name.is_empty() {
-        // by name only where one side has no UUID: a profile with another UUID is another profile, whatever its name
-        let other_uuid =
-            |p: &LutProfile| uuid.is_some_and(|u| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && !l.uuid.eq_ignore_ascii_case(u)));
-        let same_name: Vec<&LutProfile> = luts.iter().filter(|p| norm(&p.name) == name && !other_uuid(p)).collect();
-        let pick = same_name.iter().find(|p| group.as_deref() == Some(norm(&p.group).as_str())).or(same_name.first());
-        if let Some(p) = pick {
-            return Resolved::Imported(p.id.clone());
-        }
-    }
+    let name = norm(look.get("name").and_then(Value::as_str).unwrap_or_default());
     if let Some((_, ours)) = BASIC.iter().find(|(theirs, _)| *theirs == name) {
         return Resolved::BuiltIn((*ours).to_string());
     }
     if other_app_builtin(&name) { Resolved::OtherAppBuiltIn } else { Resolved::NotImported }
 }
 
+/// [`resolve`] for a preset's reference, which may keep the fingerprint of the profile's file it resolved to before
+/// ([`apply`]): the profiles whose file has that fingerprint ([`LutProfile::digest`]) come first.
+/// Among several of them the one the preset applies now (`current`) stays, else UUID, name and group decide, else the
+/// first. A reference whose fingerprint no profile has is resolved by [`resolve`].
+fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resolved {
+    if let Some(fp) = kept_fingerprint(look) {
+        let mut same = luts.iter().filter(|p| p.digest == Some(fp));
+        let pick = same.clone().find(|p| Some(p.id.as_str()) == current).or_else(|| named(look, same.clone())).or_else(|| same.next());
+        if let Some(p) = pick {
+            return Resolved::Imported(p.id.clone());
+        }
+    }
+    resolve(look, luts)
+}
+
 /// Set (or clear) `profile.id` / `profile.amount` in a preset's partial settings from its
-/// `profile.look`. Returns what the reference resolved to (`None`: the preset names no profile)
-/// and whether `settings` changed.
+/// `profile.look` ([`resolve_in`]), and keep the fingerprint of the file of the imported profile it resolved to in the
+/// reference. Returns what the reference resolved to (`None`: the preset names no profile) and whether `settings`
+/// changed.
 pub fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, bool)> {
     let profile = settings.get_mut("profile")?.as_object_mut()?;
-    let look = profile.get("look")?.clone();
-    let r = resolve(&look, luts);
-    let before = (profile.get("id").cloned(), profile.get("amount").cloned());
+    let mut look = profile.get("look")?.clone();
+    let current = profile.get("id").and_then(Value::as_str).map(str::to_owned);
+    let r = resolve_in(&look, luts, current.as_deref());
+    let state = |profile: &serde_json::Map<String, Value>, look: &Value| {
+        (profile.get("id").cloned(), profile.get("amount").cloned(), look.get(FINGERPRINT).cloned())
+    };
+    let before = state(profile, &look);
     match &r {
         Resolved::Imported(id) | Resolved::BuiltIn(id) => {
+            let found = luts.iter().find(|p| &p.id == id);
+            let info = found.and_then(|p| p.look.as_ref());
             // a profile without an Amount applies fully, whatever the preset says
-            let fixed = luts.iter().find(|p| &p.id == id).and_then(|p| p.look.as_ref()).is_some_and(|l| !l.supports_amount);
+            let fixed = info.is_some_and(|l| !l.supports_amount);
             let amount = if fixed { json!(100.0) } else { look.get("amount").cloned().unwrap_or(json!(100.0)) };
             profile.insert("id".into(), json!(id));
             profile.insert("amount".into(), amount);
+            // a fingerprint kept from before stays unless the profile is the one the reference names by UUID (a new
+            // version of it): one found by its name alone may be another file of that name, and the file the
+            // reference keeps is still found when it is imported. (A profile whose file can't be read has none.)
+            let by_uuid = ref_uuid(&look).is_some_and(|u| info.is_some_and(|l| l.uuid.eq_ignore_ascii_case(u)));
+            if let Some(fp) = found.and_then(|p| p.digest)
+                && (kept_fingerprint(&look).is_none() || by_uuid)
+                && let Some(o) = look.as_object_mut()
+            {
+                o.insert(FINGERPRINT.into(), json!(Hash128(fp).to_string()));
+            }
         }
-        // the photo keeps its own profile
+        // the photo keeps its own profile; the reference keeps its fingerprint, so the profile is found again when
+        // it is imported (under any name)
         Resolved::OtherAppBuiltIn | Resolved::NotImported => {
             profile.remove("id");
             profile.remove("amount");
         }
     }
-    let changed = before != (profile.get("id").cloned(), profile.get("amount").cloned());
+    let changed = before != state(profile, &look);
+    if changed {
+        profile.insert("look".into(), look);
+    }
     Some((r, changed))
 }
 
@@ -160,18 +223,27 @@ pub fn report(look: &Value, r: &Resolved, luts: &[LutProfile]) -> Option<String>
     }
 }
 
-/// Resolve every user preset's profile reference again (after profiles were imported, deleted, renamed or moved).
+/// Resolve every user preset's profile reference again (after profiles were imported, deleted, renamed or moved, and
+/// when a library opens, so references resolved before they kept fingerprints get them while the names still match).
 /// Only the presets that change are touched, so an unchanged list isn't saved again.
 pub fn refresh(s: &mut Session) {
-    let luts = s.lut_profiles.clone();
+    let luts = &s.lut_profiles;
+    // a preset that applies the profile whose file has the fingerprint its reference keeps resolves to it again (and
+    // the same file has the same Amount rule): not resolved again, so opening a library with thousands of them stays
+    // fast. (This must stay a case in which `apply` changes nothing.)
+    let current = |settings: &Value| {
+        let id = settings.pointer("/profile/id").and_then(Value::as_str);
+        let kept = settings.pointer("/profile/look").and_then(kept_fingerprint);
+        id.zip(kept).is_some_and(|(id, fp)| luts.iter().any(|p| p.id == id && p.digest == Some(fp)))
+    };
     let stale: Vec<usize> = s
         .presets
         .iter()
         .enumerate()
-        .filter(|(_, p)| !p.builtin)
+        .filter(|(_, p)| !p.builtin && p.settings.pointer("/profile/look").is_some() && !current(&p.settings))
         .filter(|(_, p)| {
             let mut settings = p.settings.clone();
-            apply(&mut settings, &luts).is_some_and(|(_, changed)| changed)
+            apply(&mut settings, luts).is_some_and(|(_, changed)| changed)
         })
         .map(|(i, _)| i)
         .collect();
@@ -181,7 +253,7 @@ pub fn refresh(s: &mut Session) {
     let presets = &mut *s.presets;
     for i in stale {
         if let Some(p) = presets.get_mut(i) {
-            apply(&mut p.settings, &luts);
+            apply(&mut p.settings, luts);
         }
     }
 }
@@ -191,7 +263,7 @@ mod tests {
     use super::*;
 
     fn lut(id: &str, name: &str, group: &str) -> LutProfile {
-        LutProfile { id: id.into(), name: name.into(), group: group.into(), file: String::new(), look: None }
+        LutProfile { id: id.into(), name: name.into(), group: group.into(), file: String::new(), look: None, digest: None }
     }
 
     fn look_profile(id: &str, name: &str, group: &str, uuid: &str) -> LutProfile {
@@ -252,6 +324,44 @@ mod tests {
         // among namesakes, the one with another UUID is passed over for one without
         let both = [look_profile("lut:b", "mb1 profile", "Pack A", "bbbb"), look_profile("lut:p", "mb1 profile", "Pack B", "")];
         assert_eq!(resolve(&other, &both), Resolved::Imported("lut:p".into()));
+    }
+
+    /// A reference that keeps a fingerprint finds the profile whose file has it, whatever its name and group are now;
+    /// among several with the same file the one the preset applies stays, else name and group decide, else the first.
+    /// A fingerprint no profile has falls back to the name, and a reference whose profile is gone keeps its
+    /// fingerprint for when the profile comes back.
+    #[test]
+    fn the_fingerprint_finds_the_profile_before_its_name() {
+        let with = |p: LutProfile, digest: u128| LutProfile { digest: Some(digest), ..p };
+        // (b and c: the same file)
+        let luts =
+            [with(lut("lut:a", "Portra", "Pack A"), 10), with(lut("lut:b", "Renamed", "Pack B"), 20), with(lut("lut:c", "Copy", "Pack C"), 20)];
+        let fp = |id: &str| Hash128(luts.iter().find(|p| p.id == id).and_then(|p| p.digest).unwrap_or_default()).to_string();
+        let look = |name: &str, fingerprint: String| json!({"name": name, "group": "Pack A", "fingerprint": fingerprint});
+        assert_eq!(resolve_in(&look("Portra", fp("lut:b")), &luts, None), Resolved::Imported("lut:b".into()), "not the namesake");
+        assert_eq!(resolve_in(&look("Copy", fp("lut:b")), &luts, None), Resolved::Imported("lut:c".into()), "the same content");
+        assert_eq!(resolve_in(&look("Gone", fp("lut:b")), &luts, None), Resolved::Imported("lut:b".into()));
+        assert_eq!(resolve_in(&look("Copy", fp("lut:b")), &luts, Some("lut:b")), Resolved::Imported("lut:b".into()), "the one it applies");
+        assert_eq!(resolve_in(&look("Portra", Hash128(7).to_string()), &luts, None), Resolved::Imported("lut:a".into()), "by name");
+
+        let mut s = json!({"profile": {"look": {"name": "Portra", "amount": 80.0}}});
+        assert_eq!(apply(&mut s, &luts), Some((Resolved::Imported("lut:a".into()), true)));
+        assert_eq!(s["profile"]["look"][FINGERPRINT], json!(fp("lut:a")));
+        assert_eq!(apply(&mut s, &luts).map(|r| r.1), Some(false), "kept");
+        assert_eq!(apply(&mut s, &[]).map(|r| r.1), Some(true), "the profile deleted");
+        assert!(s["profile"].get("id").is_none());
+        assert_eq!(s["profile"]["look"][FINGERPRINT], json!(fp("lut:a")), "for when it comes back");
+        // found by its name alone: another file of that name, which doesn't take the fingerprint's place
+        let other = [with(lut("lut:a", "Portra", "Pack A"), 99)];
+        assert_eq!(apply(&mut s, &other).map(|r| r.0), Some(Resolved::Imported("lut:a".into())));
+        assert_eq!(s["profile"]["look"][FINGERPRINT], json!(fp("lut:a")), "kept");
+        // the profile its UUID names: a new version of it, whose fingerprint it keeps from now on
+        let versioned = [with(look_profile("lut:a", "Portra", "Pack A", "aaaa"), 99)];
+        if let Some(look) = s.pointer_mut("/profile/look") {
+            look["uuid"] = json!("AAAA");
+        }
+        apply(&mut s, &versioned);
+        assert_eq!(s["profile"]["look"][FINGERPRINT], json!(Hash128(99).to_string()), "a new version");
     }
 
     #[test]

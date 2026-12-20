@@ -186,6 +186,7 @@ fn a_kept_profile_and_a_kept_auto_white_balance_are_both_toasted() {
     p.meta.camera = "Testmaker Synthetic X2".into();
     s.catalog.apply(Op::SetMeta { id: PhotoId(1), meta: Box::new(p.meta) }).unwrap();
     s.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+        digest: None,
         id: "lut:toast-both-s1".into(),
         name: "Toast Both S1".into(),
         group: "Toast Both".into(),
@@ -222,6 +223,7 @@ fn a_kept_profile_toast_keeps_a_live_auto_white_balance_warning() {
     p2.meta.camera = "Testmaker Synthetic X2".into();
     s.catalog.apply(Op::AddPhoto { photo: Box::new(p2) }).unwrap();
     s.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+        digest: None,
         id: "lut:toast-later-s1".into(),
         name: "Toast Later S1".into(),
         group: "Toast Later".into(),

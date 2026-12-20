@@ -25,6 +25,30 @@ pub struct LutProfile {
     /// What a profile read from an XMP file brings besides its name (`None`: a `.cube` LUT).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<LookInfo>,
+    /// The digest of its file as the library keeps its copy ([`file_digest`]): what presets find it by first
+    /// ([`crate::profile_refs`]). `None`: not known (its copy can't be read). Saved as 32 hex digits; a list saved
+    /// without it, or with one that isn't a digest, gets it from the copy when the library opens.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "hex_digest")]
+    pub digest: Option<u128>,
+}
+
+/// [`LutProfile::digest`] as saved: 32 hex digits, read leniently (anything else is not known, so a damaged entry
+/// doesn't lose the whole list).
+mod hex_digest {
+    use lightcraft_preview::Hash128;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(d: &Option<u128>, s: S) -> Result<S::Ok, S::Error> {
+        match d {
+            Some(d) => s.collect_str(&Hash128(*d)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u128>, D::Error> {
+        let text = Option::<serde_json::Value>::deserialize(d)?;
+        Ok(text.as_ref().and_then(serde_json::Value::as_str).and_then(Hash128::parse).map(|h| h.0))
+    }
 }
 
 /// A profile read from an XMP file (`crs:PresetType="Look"`).
@@ -196,8 +220,14 @@ impl LutProfile {
     /// of every table). Without a copy (a library not stored on disk keeps none) there is no table
     /// to register, and its state says so: a table the file holds (once read as supported) can't
     /// be read now, never "supported" while the profile renders without it.
+    ///
+    /// A profile saved before profiles kept their file's digest ([`LutProfile::digest`]), or whose saved digest
+    /// isn't one, gets it from the copy here, so its copy is read even without a table (once: the list keeps it from
+    /// its next save).
     fn reload_table(&mut self) -> Option<lightcraft_pipeline::color_table::ColorTable> {
-        if self.look.as_ref().is_none_or(|l| l.color_table == ColorTable::None) {
+        let wants_table = self.look.as_ref().is_some_and(|l| l.color_table != ColorTable::None);
+        let wants_digest = self.digest.is_none();
+        if !wants_table && !wants_digest {
             return None;
         }
         if self.file.is_empty() {
@@ -210,6 +240,14 @@ impl LutProfile {
         }
         let read = lightcraft_catalog::safe_file::read_regular(Path::new(&self.file), crate::look_profiles::MAX_XMP_BYTES)
             .map_err(|e| format!("the library's copy of its file can't be read ({e})"));
+        if let Ok(b) = &read
+            && wants_digest
+        {
+            self.digest = Some(file_digest(b));
+        }
+        if !wants_table {
+            return None;
+        }
         // (a copy that can't be read now — an offline volume — is not a table of a kind not known:
         // it is read and decoded again on the next open)
         let read = match read {
@@ -416,6 +454,12 @@ pub(crate) fn profiles_dir(s: &Session) -> Option<PathBuf> {
 /// earlier would stop registering.
 const MAX_CUBE_BYTES: u64 = 1 << 30;
 
+/// The digest of a profile's file as the library keeps its copy ([`LutProfile::digest`]): the same for the same
+/// bytes in every library and version.
+pub(crate) fn file_digest(bytes: &[u8]) -> u128 {
+    lightcraft_preview::hash_bytes(bytes).0
+}
+
 /// A `.cube` file's text; the opened file must be a regular file within [`MAX_CUBE_BYTES`].
 fn read_cube(path: &Path) -> std::io::Result<String> {
     let b = lightcraft_catalog::safe_file::read_regular(path, MAX_CUBE_BYTES)?;
@@ -462,7 +506,10 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
             continue;
         }
         // a file that can't be read leaves the profile unloaded (nothing under its id)
-        let lut = read_cube(Path::new(&p.file)).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
+        let text = read_cube(Path::new(&p.file)).ok();
+        // (the text is the file's bytes, read as UTF-8 unchanged; made again each time, as the text is read anyway)
+        p.digest = text.as_deref().map(|t| file_digest(t.as_bytes())).or(p.digest);
+        let lut = text.and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
         p.publish(&mut catalogue, lut, None);
     }
     s.media.imported_profiles = catalogue;
@@ -620,7 +667,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             // be read back when a library opens, and that takes its own list from its prefs)
             None => String::new(),
         };
-        let p = LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None };
+        let p =
+            LutProfile { id: id.clone(), name: display.clone(), group: group.clone(), file, look: None, digest: Some(file_digest(text.as_bytes())) };
         p.publish(&mut s.media.imported_profiles, Some(lut), None);
         s.lut_profiles.push(p);
         imported.push(json!({"id": id, "name": display, "group": group}));

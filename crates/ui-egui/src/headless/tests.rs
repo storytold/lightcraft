@@ -1521,6 +1521,7 @@ fn profile_browser_with_a_large_lut_pack_builds_only_visible_cells() {
     const PACK: &str = "VSCO Film";
     for i in 0..200 {
         h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            digest: None,
             id: format!("lut:vsco-{i:03}"),
             name: format!("Portra {i:03}"),
             group: PACK.into(),
@@ -1563,6 +1564,7 @@ fn a_focused_profile_cell_stays_built_when_scrolled_out_of_view() {
     let t = Duration::from_secs(10);
     for i in 0..60 {
         h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            digest: None,
             id: format!("lut:pack-{i:03}"),
             name: format!("Look {i:03}"),
             group: "Film Pack".into(),

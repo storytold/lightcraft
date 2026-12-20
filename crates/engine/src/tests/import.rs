@@ -6374,7 +6374,14 @@ fn reload_refreshes_a_copy_created_during_the_probe() {
 fn imported_lut_profiles_change_group_and_groups_rename_and_delete() {
     use crate::cmd::lut_profiles::LutProfile;
     let mut s = Session::new();
-    let lut = |id: &str, group: &str| LutProfile { id: format!("lut:{id}"), name: id.into(), group: group.into(), file: String::new(), look: None };
+    let lut = |id: &str, group: &str| LutProfile {
+        digest: None,
+        id: format!("lut:{id}"),
+        name: id.into(),
+        group: group.into(),
+        file: String::new(),
+        look: None,
+    };
     s.lut_profiles = vec![lut("a", "Films"), lut("b", "Films"), lut("c", "Imported")];
     let group_of = |s: &Session, id: &str| s.lut_profiles.iter().find(|p| p.id == id).map(|p| p.group.clone());
 

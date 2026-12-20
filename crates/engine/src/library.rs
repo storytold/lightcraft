@@ -1085,7 +1085,10 @@ impl Session {
         }
         let mut settings = SettingsLoad::default();
         // preferences
-        let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json").unwrap_or_default();
+        let prefs = settings.read::<PrefsFile>(files.as_mut(), "prefs.json");
+        // (without the profile list it holds, presets' references can't be resolved now)
+        let profiles_known = prefs.is_some();
+        let prefs = prefs.unwrap_or_default();
         self.xmp = prefs.xmp;
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
@@ -1199,6 +1202,11 @@ impl Session {
         }
         // presets.json is as read: saved again only after the list changes (hash 0 = unknown bytes)
         let presets_saved = PresetsSaved::state_of(self);
+        // presets resolved before references kept their profile's fingerprint get it now, while the names they keep
+        // still find the profile (after this, so a preset that changed is saved)
+        if profiles_known {
+            crate::profile_refs::refresh(self);
+        }
         // photo ids are per library: drop decoded sources of the previous one
         self.media.clear_sources();
         if on_disk {
