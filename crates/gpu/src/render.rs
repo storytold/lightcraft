@@ -1234,7 +1234,8 @@ fn device_lens_blur(cx: &mut Cx<'_>, mut img: Buf, plan: &Plan<'_>) -> Result<Bu
         if original.is_none() && lightcraft_pipeline::lens_blur::multiple_passes(plan) {
             original = Some(cx.copy(&img));
         }
-        lens_blur::blur(cx, &mut img, (plan.w, plan.h), coc, radius, boost, origin)
+        let retained = original.as_ref().map_or(0, |copy: &Buf| copy.len);
+        lens_blur::blur(cx, &mut img, (plan.w, plan.h, retained), coc, radius, boost, origin)
     });
     if supported { Ok(img) } else { Err(original.unwrap_or(img)) }
 }

@@ -35,8 +35,17 @@ impl Grid {
 }
 
 /// Blur uniquely owned packed scene-linear RGB in place. CoC has one normalized value per pixel.
+/// `retained` is the number of extra words the caller keeps alive across the blur, such as a copy of the image.
 /// Returns `false` before recording any blur work if the caller should use its CPU fallback.
-pub(super) fn blur(cx: &mut Cx<'_>, img: &mut Buf, (w, h): (usize, usize), coc: &[f32], radius: f32, boost: f32, origin: (usize, usize)) -> bool {
+pub(super) fn blur(
+    cx: &mut Cx<'_>,
+    img: &mut Buf,
+    (w, h, retained): (usize, usize, usize),
+    coc: &[f32],
+    radius: f32,
+    boost: f32,
+    origin: (usize, usize),
+) -> bool {
     let Some(rgb_words) = w.checked_mul(h).and_then(|pixels| pixels.checked_mul(3)) else { return false };
     let pixels = rgb_words / 3;
     if pixels == 0 || coc.len() != pixels || img.len != rgb_words || !radius.is_finite() || radius < 0.5 || !boost.is_finite() {
@@ -54,11 +63,12 @@ pub(super) fn blur(cx: &mut Cx<'_>, img: &mut Buf, (w, h): (usize, usize), coc: 
     }
 
     // The live source is already accounted for in the free-memory estimate.
+    // The free estimate can predate the caller's retained copy, so count that too.
     // Add the CoC plane, the reusable sums grid, and the packed filtered grids.
     if let Some(free) = crate::vram::free_bytes(&gpu.info) {
         let renders = super::RENDERS.load(std::sync::atomic::Ordering::Relaxed);
         let budget = super::band_budget_from(free, crate::ctx::memory().pooled, renders);
-        if 4 * (pixels as u64 + sums_words as u64 + filtered_words as u64) > budget as u64 {
+        if 4 * (retained as u64 + pixels as u64 + sums_words as u64 + filtered_words as u64) > budget as u64 {
             return false;
         }
     }

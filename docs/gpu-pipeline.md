@@ -49,7 +49,8 @@ buffers and pooled allocations.
 Masks run in order. A single blur pass checks its buffer limits before
 changing any pixels. With multiple passes the renderer also keeps one RGB
 copy, so if a later mask needs image data (for example a luminance range
-or Auto Mask), the CPU can replay the stack from the original.
+or Auto Mask), or a later pass exceeds a device limit or the free-memory
+budget, the CPU can replay the stack from the original.
 
 ## Backends, environment variables and troubleshooting (issue #136)
 wgpu loads the driver of **every** backend in an instance's set while it enumerates adapters — even
