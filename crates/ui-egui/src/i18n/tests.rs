@@ -245,7 +245,11 @@ fn assert_format_specs(language: &Locale) {
     let text = tr_format!("{count} smart preview{} · {:.1} MB", "s", 12.345, count = 3);
     assert!(text.contains("12.3") && !text.contains("12.34"), "{language:?}: {text}");
     let merging = tr_format!("Merging… {stage} {:.0}%", 42.4, stage = "Aligning");
-    assert!(merging.contains("42%") || merging.contains("%42"), "{language:?}: {merging}");
+    if *language == Locale::Tr {
+        assert!(merging.ends_with("%42"), "{language:?}: {merging}");
+    } else {
+        assert!(merging.contains("42%"), "{language:?}: {merging}");
+    }
     let delta = tr_format!("{label} {d:+} on every selected photo", label = "Exposure", d = 5);
     assert!(delta.contains("+5"), "{language:?}: {delta}");
     let reading = tr_format!("Reading photos… {} of {}", 3, 10);
