@@ -773,13 +773,17 @@ impl LightcraftApp {
         let mut ended = self.session.take_unreported_builds();
         match self.session.preview_build.clone() {
             Some(b) if b.finished.load(Ordering::Relaxed) => ended.push(b),
-            Some(_) => {
+            Some(b) if !b.deferred_for_visibility() => {
                 // The activity stack shows the run while it works; poll for the end.
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
-            None => {}
+            _ => {}
         }
-        let msgs: Vec<String> = ended.iter().filter(|b| !b.reported.swap(true, Ordering::Relaxed)).map(|b| Self::build_message(b)).collect();
+        let msgs: Vec<String> = ended
+            .iter()
+            .filter(|b| !b.reported.swap(true, Ordering::Relaxed) && (!b.deferred_for_visibility() || b.error().is_some()))
+            .map(|b| Self::build_message(b))
+            .collect();
         if !msgs.is_empty() {
             // (what the build kept may be the thumbnail of a cell that showed the cloud)
             self.renderer.retry_online_only(None);
@@ -941,23 +945,31 @@ impl LightcraftApp {
         self.session.prep.set_light(!focused || panels::faces::background_pace(self, ctx, self.tick_now()) != "normal");
     }
 
+    pub(crate) fn defer_previews(&self, ctx: &egui::Context) -> bool {
+        !cfg!(target_arch = "wasm32") && !self.headless_host && ctx.input(|i| i.viewport().visible() == Some(false))
+    }
+
     /// Preparing photos in the background ([`lightcraft_engine::prep`]): the whole view's previews
     /// once the user is culling in the loupe, built from the photo on screen in the direction of travel.
-    /// Advanced on every logic pass, the hidden ones too (a minimised window keeps preparing).
+    /// Advanced on visible logic passes. A hidden desktop viewport defers speculative work.
     pub(crate) fn background_prep(&mut self, ctx: &egui::Context) {
+        // the background build makes previews at Build Standard-Sized Previews' size (#3947)
+        self.session.prep.edge = self.ui.settings.standard_build_edge(self.session.loupe_edge) as usize;
+        let mode = panels::detail::prep_mode(self);
+        if self.defer_previews(ctx) {
+            self.session.defer_prep(mode);
+            return;
+        }
         #[cfg(test)]
         {
             self.prep_ticks += 1;
         }
-        let mode = panels::detail::prep_mode(self);
         let loupe = self.ui.fullscreen || self.ui.view == state::ViewMode::Detail;
         let at = if loupe { self.session.active() } else { None };
         let backward = self.look_ahead.backward();
-        // the background build makes previews at Build Standard-Sized Previews' size (#3947)
-        self.session.prep.edge = self.ui.settings.standard_build_edge(self.session.loupe_edge) as usize;
         self.pace_previews(ctx);
         self.session.prep_tick(mode, at, backward);
-        if self.session.preview_build.as_ref().is_some_and(|b| b.running()) {
+        if self.session.preview_build.as_ref().is_some_and(|b| b.running() && !b.deferred_for_visibility()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
         // the build's photos are planned a slice a frame: the next frame goes on with them

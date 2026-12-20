@@ -24,6 +24,8 @@ pub struct PreviewBuild {
     pub failed: AtomicUsize,
     /// Shared with the build's row in the activity stack (its ✕ sets it).
     pub cancel: Arc<AtomicBool>,
+    /// Stop admitting work when the desktop hides, independently of the activity row's cancel flag.
+    pub(crate) deferred_for_visibility: AtomicBool,
     pub finished: AtomicBool,
     /// A frontend announced how it ended (the app's toast); one that ended and was not announced is kept when the next
     /// build replaces it ([`Session::take_unreported_builds`]).
@@ -82,7 +84,7 @@ impl PreviewBuild {
         let hold = self.lock_scan_hold();
         let running = self.running();
         let cancelled = self.cancel.load(Ordering::Relaxed);
-        let held = running && !cancelled && hold.requested && hold.active == 0;
+        let held = running && !cancelled && !self.deferred_for_visibility() && hold.requested && hold.active == 0;
         let done = self.done.load(Ordering::Relaxed);
         let failed = self.failed.load(Ordering::Relaxed);
         let skipped = self.skipped.load(Ordering::Relaxed);
@@ -100,6 +102,7 @@ impl PreviewBuild {
             "shared": shared,
             "background": self.background,
             "held": held,
+            "deferred": self.deferred_for_visibility() && done < self.total && !cancelled,
             "error": self.error(),
         })
     }
@@ -116,10 +119,10 @@ impl PreviewBuild {
         self.lock_scan_hold().requested = requested;
     }
 
-    /// Wait until a background lane may work. `None`: the build was cancelled, or no photo is left (`nothing_left`),
+    /// Wait until a background lane may work. `None`: the build is stopping, or no photo is left (`nothing_left`),
     /// so a held lane doesn't keep a finished build open until the face scan ends.
     fn admit_background_lane(&self, nothing_left: &dyn Fn() -> bool) -> Option<ActiveLane<'_>> {
-        while !crate::prep::wait_for_foreground(&self.cancel) {
+        while !crate::prep::wait_for_foreground_until(|| self.stopping()) {
             {
                 let mut hold = self.lock_scan_hold();
                 // Web builds run inline, so a face scan cannot request a hold during the build.
@@ -145,6 +148,15 @@ impl PreviewBuild {
 
     pub fn running(&self) -> bool {
         !self.finished.load(Ordering::Relaxed)
+    }
+
+    /// The desktop asked this automatic build to stop because its viewport is hidden.
+    pub fn deferred_for_visibility(&self) -> bool {
+        self.deferred_for_visibility.load(Ordering::Relaxed)
+    }
+
+    fn stopping(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || self.deferred_for_visibility()
     }
 
     /// The user is at photo `id`, moving `backward` or forward: build from there on.
@@ -269,20 +281,20 @@ impl Building {
 
     /// [`Self::take`], waiting while another build renders the photo (a build asked for replacing the
     /// background one may meet it on the same photo): the photo is not counted until that render is over, as
-    /// built when it made the previews, else rendered here. With whether it had to wait; `None` when `cancel`
-    /// was asked for meanwhile. (On the web, with one thread, a photo held is not waited for: `Some((None, true))`.)
-    fn wait(id: u64, jobs: &[RenderJob], cancel: &AtomicBool) -> Option<(Option<Building>, bool)> {
+    /// built when it made the previews, else rendered here. With whether it had to wait; `None` when the build
+    /// stopped meanwhile. (On the web, with one thread, a photo held is not waited for: `Some((None, true))`.)
+    fn wait(id: u64, jobs: &[RenderJob], stopping: impl Fn() -> bool) -> Option<(Option<Building>, bool)> {
         if let Some(b) = Self::take(id, jobs) {
             return Some((Some(b), false));
         }
-        Self::wait_held(id, jobs, cancel)
+        Self::wait_held(id, jobs, stopping)
     }
 
     /// [`Self::wait`] for a photo another build holds.
     #[cfg(not(target_arch = "wasm32"))]
-    fn wait_held(id: u64, jobs: &[RenderJob], cancel: &AtomicBool) -> Option<(Option<Building>, bool)> {
+    fn wait_held(id: u64, jobs: &[RenderJob], stopping: impl Fn() -> bool) -> Option<(Option<Building>, bool)> {
         loop {
-            if cancel.load(Ordering::Relaxed) {
+            if stopping() {
                 return None;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -294,8 +306,8 @@ impl Building {
 
     /// [`Self::wait`] for a photo another build holds: on the web, with one thread, it is not waited for.
     #[cfg(target_arch = "wasm32")]
-    fn wait_held(_id: u64, _jobs: &[RenderJob], cancel: &AtomicBool) -> Option<(Option<Building>, bool)> {
-        (!cancel.load(Ordering::Relaxed)).then_some((None, true))
+    fn wait_held(_id: u64, _jobs: &[RenderJob], stopping: impl Fn() -> bool) -> Option<(Option<Building>, bool)> {
+        (!stopping()).then_some((None, true))
     }
 }
 
@@ -621,7 +633,7 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
     let queue = std::sync::Mutex::new(jobs.into_iter().map(Some).collect::<Vec<_>>());
     let work = || {
         loop {
-            if state.cancel.load(Ordering::Relaxed) {
+            if state.stopping() {
                 break;
             }
             // Keep the lane active from admission through publishing the photo's progress.
@@ -643,14 +655,16 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 state.next_index(&q).and_then(|i| q.get_mut(i)).and_then(Option::take)
             };
             let Some((id, photo_jobs)) = next else { break };
-            // A cancel accepted while this lane waited for the queue (or for another lane's
-            // photo) stops before this photo's first render; a cancelled photo is not counted.
-            if state.cancel.load(Ordering::Relaxed) {
+            // A lane that stopped while waiting for the queue leaves this photo for a later build.
+            if state.stopping() {
                 break;
             }
             if (!force && already_built(&photo_jobs)) || (state.background && online_only(&photo_jobs)) {
                 state.skipped.fetch_add(1, Ordering::Relaxed);
-            } else if let Some((held, shared)) = Building::wait(id, &photo_jobs, &state.cancel) {
+            } else if let Some((held, shared)) = Building::wait(id, &photo_jobs, || state.stopping()) {
+                if state.stopping() {
+                    break;
+                }
                 // another build was rendering this photo: what it made counts, if it made it (not
                 // for a forced build, which renders every photo itself)
                 if !force && shared && (held.is_none() || already_built(&photo_jobs)) {

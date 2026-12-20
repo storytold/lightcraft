@@ -1116,6 +1116,94 @@ fn start_planning(s: &mut Session, ids: &[PhotoId], mode: crate::prep::Mode) {
     assert!(s.preview_build.is_none() && s.prep_planning(), "still planning");
 }
 
+#[test]
+fn a_hidden_plan_waits_for_the_same_view_to_be_shown_again() {
+    let (mut s, root, ids) = library("prep-hidden-plan", 5);
+    let mode = crate::prep::Mode::Library;
+    start_planning(&mut s, &ids, mode);
+    let planned = s.prep.planned;
+
+    for _ in 0..3 {
+        s.defer_prep(mode);
+        assert!(!s.prep_planning() && prep_rows(&s).is_empty());
+    }
+    assert_eq!(s.prep.planned, planned);
+    s.prep_tick(mode, None, false);
+    assert!(s.prep_planning() && s.prep.planned > planned, "restoring into the grid resumes the view");
+
+    s.defer_prep(mode);
+    let planned = s.prep.planned;
+    s.filter.text = "p01".into();
+    s.defer_prep(mode);
+    s.prep_tick(mode, None, false);
+    assert_eq!(s.prep.planned, planned, "the new view does not inherit the old view's preparation");
+    assert!(s.preview_build.is_none() && prep_rows(&s).is_empty());
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hiding_an_active_build_stops_it_and_honors_cancellation_while_it_drains() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for cancel in [false, true] {
+        let (mut s, root, ids) = library("prep-hidden-build", 4);
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1), "a photo was admitted before hiding");
+        s.defer_prep(mode);
+        // The viewport can come back before the admitted photo returns.
+        s.prep_tick(mode, None, false);
+        assert!(build.deferred_for_visibility() && !build.cancel.load(Ordering::Relaxed));
+        if cancel {
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+            assert!(build.cancel.load(Ordering::Relaxed));
+        }
+        s.defer_prep(mode);
+        drop(gate);
+        assert!(wait_finished(&build), "the worker exits without another preparation tick");
+        assert!(build.done.load(Ordering::Relaxed) < build.total, "the hidden build stopped admitting photos");
+        assert_eq!(build.json()["deferred"], !cancel, "only interrupted work can resume");
+
+        s.defer_prep(mode);
+        assert!(s.prep.prepared.is_empty(), "an interrupted build did not prepare the whole view");
+        s.prep_tick(mode, None, false);
+        if cancel {
+            step_through(&mut s, &ids, mode);
+            assert!(same_build(&s, &build), "a user-cancelled view stays stopped");
+        } else {
+            let resumed = s.preview_build.clone().expect("restoring to the grid resumes work");
+            assert!(!same_build(&s, &build) && wait_finished(&resumed));
+            assert!(all_built(&mut s, &ids));
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_explicit_background_build_keeps_running_while_hidden() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, ids) = library("prep-hidden-explicit", 4);
+    let gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(gate.0.clone());
+    s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids), "background": true})).unwrap();
+    let build = s.preview_build.clone().expect("the explicit request started");
+    assert!(gate.0.wait_entered(1), "the explicit build is running");
+    s.defer_prep(crate::prep::Mode::Library);
+    assert!(!build.deferred_for_visibility() && !build.cancel.load(Ordering::Relaxed));
+    drop(gate);
+    assert!(wait_finished(&build) && all_built(&mut s, &ids));
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Ticks on (the user at the third photo) until the plan is done and the build starts.
 fn finish_planning(s: &mut Session, ids: &[PhotoId], mode: crate::prep::Mode) -> std::sync::Arc<crate::cmd::previews::PreviewBuild> {
     for _ in 0..30 {

@@ -2396,19 +2396,21 @@ fn synthetic_modifier_ownership_follows_host_changes_across_frames() {
     assert!(!app.synthetic_mods_release);
 }
 
-/// Background preparation is advanced on every logic pass, the hidden ones too (CodeRabbit on
-/// #3077): a minimised window keeps preparing the view's previews, and a shown frame ticks it once.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn background_preparation_advances_while_the_window_is_hidden() {
+fn background_preparation_advances_once_per_logic_pass_with_visible_or_unknown_visibility() {
     let mut app = app();
     let ctx = egui::Context::default();
     let hidden = viewport_raw(egui::vec2(800.0, 600.0), false);
     let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
     let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
-    assert_eq!(app.prep_ticks, 2, "each hidden pass advances it");
+    assert_eq!(app.prep_ticks, 0, "hidden passes defer speculative preparation");
     let visible = viewport_raw(egui::vec2(800.0, 600.0), true);
     let _ = ctx.run_logic(&visible, |ctx| app.logic(ctx));
-    assert_eq!(app.prep_ticks, 3, "a shown pass advances it once");
+    assert_eq!(app.prep_ticks, 1, "a shown pass advances it once");
+    let unknown = raw(egui::vec2(800.0, 600.0));
+    let _ = ctx.run_logic(&unknown, |ctx| app.logic(ctx));
+    assert_eq!(app.prep_ticks, 2, "unknown visibility advances it once");
 }
 
 /// #3947: the background preparation builds previews at Build Standard-Sized Previews' size (a
@@ -2426,28 +2428,28 @@ fn background_preparation_builds_at_the_standard_build_size() {
 }
 /// CodeRabbit on #3077/#3080: a background build that couldn't start asks for a frame at its retry
 /// time, so the retry happens with no input and no other timed frame.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_build_waiting_to_retry_asks_for_a_frame_at_its_time() {
     let mut app = app();
     let ctx = egui::Context::default();
     let delays = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = delays.clone();
-    ctx.set_request_repaint_callback(move |info| seen.lock().unwrap().push(info.delay));
+    ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.delay));
     let wait = std::time::Duration::from_secs(7);
     let hidden = viewport_raw(egui::vec2(800.0, 600.0), false);
-    // (the first passes ask for frames at once, which would hide a later request)
-    for _ in 0..3 {
-        let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
-    }
-    delays.lock().unwrap().clear();
+    let visible = viewport_raw(egui::vec2(800.0, 600.0), true);
+    let _ = ctx.run_logic(&visible, |ctx| app.logic(ctx));
     app.session.prep.retry_at = Some((0, std::time::Instant::now() + wait));
-    let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
-    let got = delays.lock().unwrap().clone();
-    assert!(got.iter().any(|d| *d > std::time::Duration::from_secs(6) && *d <= wait), "a frame at the retry time: {got:?}");
+    let asks_for_retry = |app: &mut LightcraftApp, raw: &egui::RawInput| {
+        delays.lock().unwrap().clear();
+        let _ = ctx.run_logic(raw, |ctx| app.logic(ctx));
+        delays.lock().unwrap().iter().any(|d| *d > Duration::from_secs(6) && *d <= wait)
+    };
+    assert!(!asks_for_retry(&mut app, &hidden), "no retry wake while hidden");
+    assert!(asks_for_retry(&mut app, &visible), "restoring schedules the retry");
     app.session.prep.retry_at = None;
-    delays.lock().unwrap().clear();
-    let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
-    assert!(!delays.lock().unwrap().iter().any(|d| *d > std::time::Duration::from_secs(6) && *d <= wait), "none without a retry waiting");
+    assert!(!asks_for_retry(&mut app, &visible), "no wake without a retry waiting");
 }
 
 /// A library opened while the app runs waits for its denoise index before its view is prepared
@@ -2455,6 +2457,7 @@ fn a_build_waiting_to_retry_asks_for_a_frame_at_its_time() {
 /// pump and then for the pass that looks at the view. That view was prepared before, so nothing is
 /// built again, and once it was looked at nothing more is asked for. The passes run what
 /// `logic_background` runs for it, in its order, without the app's other timers.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_view_waiting_for_the_denoise_index_is_looked_at_without_further_input() {
     use lightcraft_engine::prep::Mode;
@@ -2494,10 +2497,11 @@ fn a_view_waiting_for_the_denoise_index_is_looked_at_without_further_input() {
     // (every request, also one later than a frame already asked for)
     ctx.set_repaint_observer(move |info| seen.lock().unwrap().push(info.delay));
     let hidden = viewport_raw(egui::vec2(800.0, 600.0), false);
-    let pass = |app: &mut LightcraftApp, now: f64| {
+    let visible = viewport_raw(egui::vec2(800.0, 600.0), true);
+    let pass = |app: &mut LightcraftApp, now: f64, raw: &egui::RawInput| {
         app.set_simulated_clock(Some(now));
         delays.lock().unwrap().clear();
-        let _ = ctx.run_logic(&hidden, |ctx| {
+        let _ = ctx.run_logic(raw, |ctx| {
             app.background_prep(ctx);
             crate::panels::denoise::pump_background(app, ctx, now);
             app.prep_index_wake(ctx, now);
@@ -2506,17 +2510,19 @@ fn a_view_waiting_for_the_denoise_index_is_looked_at_without_further_input() {
     };
     // the app runs (its denoise pump has run) when the library is opened again
     let mut now = 100.0;
-    pass(&mut app, now);
+    pass(&mut app, now, &visible);
     app.session.open_library(&lib, false).unwrap();
     app.ui.view = crate::state::ViewMode::Detail;
     // three photos stepped through in the loupe, a frame each, then no more input
-    let mut next = None;
     for id in &ids[..3] {
         now += 0.05;
         app.session.selection = lightcraft_engine::Selection::single(*id);
-        next = pass(&mut app, now);
+        pass(&mut app, now, &visible);
     }
     assert!(app.session.prep_waits_for_denoise_index(), "the view waits for the index");
+    assert!(pass(&mut app, now, &hidden).is_none(), "the hidden view asks for no index wake");
+    assert!(!app.session.prep_waits_for_denoise_index());
+    let mut next = pass(&mut app, now, &visible);
     // only the frames asked for (bounded: a wake that never ends fails here)
     let mut wakes = 0;
     while let Some(wait) = next {
@@ -2524,7 +2530,7 @@ fn a_view_waiting_for_the_denoise_index_is_looked_at_without_further_input() {
         assert!(wakes < 5, "the window keeps waking: {wait:?}");
         wakes += 1;
         now += wait.as_secs_f64();
-        next = pass(&mut app, now);
+        next = pass(&mut app, now, &visible);
     }
     assert!(wakes > 0, "the window woke with no input");
     assert!(!app.session.prep_waits_for_denoise_index(), "the view was looked at once the index was made");

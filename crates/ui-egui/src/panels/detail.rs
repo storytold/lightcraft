@@ -18,6 +18,8 @@ mod brush;
 mod crop;
 mod filmstrip;
 mod geometry;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod hidden_preview_tests;
 pub(crate) mod host;
 mod info;
 mod lens_blur;
@@ -298,12 +300,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // hovering a preset or profile: the photo with that look, shown instead of the loupe render
     // once it is ready (nothing is committed)
     let hover_key = request_hover(app, &ask, [sw, sh]);
-    if !interacting {
+    // A screenshot can paint a hidden desktop viewport without needing its neighbours.
+    let prepare_neighbours = !interacting && !app.defer_previews(ui.ctx());
+    if prepare_neighbours {
         prefetch_neighbours(app, id, main_area, ppp, texture_side, !crop_tool);
     }
     // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
     request_stand_in(app, id, want, !crop_tool);
-    if !interacting {
+    if prepare_neighbours {
         // (what Settings ▸ Performance lets this mode prepare ahead)
         let prepare = prepare_ahead(app);
         look_ahead(app, id, want.max(8), !crop_tool, prepare);
