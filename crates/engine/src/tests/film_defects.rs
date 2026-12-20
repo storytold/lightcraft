@@ -543,6 +543,40 @@ fn the_crop_area_follows_the_straighten_angle() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
+/// Specks just inside the edges of a straightened crop take their sources from inside it: the render
+/// holds nothing past the crop, so a source there would repeat the pixels of its edge.
+#[test]
+fn a_source_stays_inside_the_crop() {
+    use lightcraft_pipeline::{geometry::Frame, spots};
+    let (angle, rect) = (8.0f64, [0.2, 0.2, 0.8, 0.8]);
+    let back = lightcraft_geom::Affine::rotate_about(-angle.to_radians(), lightcraft_geom::Point::new(W as f64 / 2.0, H as f64 / 2.0));
+    let (x0, y0, x1, y1) = (rect[0] * W as f64 + 12.0, rect[1] * H as f64 + 12.0, rect[2] * W as f64 - 12.0, rect[3] * H as f64 - 12.0);
+    let along = |a: f64, b: f64, k: u32| a + (b - a) * f64::from(k) / 4.0;
+    let edges = (1..4).flat_map(|k| [(along(x0, x1, k), y0), (along(x0, x1, k), y1), (x0, along(y0, y1, k)), (x1, along(y0, y1, k))]);
+    let specks: Vec<(f32, f32)> = edges.map(|(x, y)| back.apply(lightcraft_geom::Point::new(x, y))).map(|p| (p.x as f32, p.y as f32)).collect();
+    let (mut s, id, dir) = session_with("crop-source", scan_of(&specks, false));
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.crop.geometry.rect = lightcraft_geom::Rect::new(rect[0], rect[1], rect[2], rect[3]);
+    d.crop.geometry.angle = angle;
+    s.set_develop(id, d, "crop").unwrap();
+    let r = s.execute("spot.findFilmDefects", &json!({"pxPerMm": 250, "area": "crop"})).unwrap();
+    assert_eq!(r["added"], specks.len(), "every speck has a source inside the crop: {r}");
+    let d = s.develop_of(id).unwrap();
+    let frame = Frame::new(W, H, &d, true);
+    let (w, h) = frame.fit(W, H);
+    for spot in &d.spots {
+        let l = spots::layout(spot, &frame, w, h, frame.px_per_long(w)).expect("a spot in the crop");
+        let ((cx, cy), (dx, dy)) = (l.pts[0], l.offset.unwrap());
+        for (x, y) in (l.by..l.by + l.bh).flat_map(|y| (l.bx..l.bx + l.bw).map(move |x| (x as f32 + 0.5, y as f32 + 0.5))) {
+            if (x - cx).hypot(y - cy) < l.r {
+                let (sx, sy) = (x + dx, y + dy);
+                assert!(sx >= 0.0 && sy >= 0.0 && sx <= w as f32 && sy <= h as f32, "({x}, {y}) of {w} x {h} reads ({sx}, {sy})");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A run is refused while an interaction is open on the photo: its spots would be a preview that
 /// Cancel drops and End commits under the interaction's label.
 #[test]
