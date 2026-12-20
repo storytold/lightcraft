@@ -313,6 +313,10 @@
   which library is opening until it is open (issue #2718). A large library used to open with the menu still on
   screen and no sign of what was happening, so the app looked hung. An error opening it shows as a message.
 
+### Colour labels from a Lightroom in another language
+- Import Lightroom Catalog… and XMP sidecars now keep the colour labels of a Lightroom Classic used in German, French,
+  Spanish or Italian, whose default label set names the colours in that language (`Rot`, `Jaune`, `Verde`, `Viola`…).
+  Before, those photos came in with no label (issue #4560).
 ## 0.23.0 (2026-12-13)
 
 ### Profile XMP files import as profiles
@@ -545,10 +549,34 @@
   three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).
   New photos (and Reset) get it; photos you already edited keep their brushes until Photo ▸ Update to Current Process.
 
+### The rating and label keys can be remapped
+- The rating keys 0–5 and the color-label keys 6–9 are now rows of Help ▸ Keyboard Shortcuts: Clear rating, Rate ★ to
+  Rate ★★★★★, and the Red, Yellow, Green and Blue labels. Each starts on its digit and can be given another key like any
+  command, and Photo ▸ Set Rating and Set Color Label show the key each row has. A rating or label moved to another key
+  answers to that key alone; a digit given to another command is taken from its rating or label, and ↺ gives it back.
+  The new key does what the digit did: it rates or labels the selected photos (the active photo in Compare and Survey)
+  and moves on with Auto Advance. Shift with a digit still rates or labels and moves on, and stays a fixed key, listed
+  under Fixed keys.
+
+### The digit row of French AZERTY keyboards
+- On a French AZERTY keyboard the 4 key types `'` (the 8 key of the macOS French layout types `!`), and pressing it
+  without Shift did nothing: the digit shortcuts only knew the digit. These keys now rate and label like the digits,
+  without Shift and without moving on. `-` (the 6 key of a French PC keyboard) stays Decrease Grid Thumbnail Size and
+  `+` (the 1 key of Czech and Slovak keyboards) stays Increase Grid Thumbnail Size; on those layouts give the label or
+  rating another key in Help ▸ Keyboard Shortcuts.
+
 ### The White Balance Selector picks the spot you click on a corrected photo
 - With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
+### Screen readers name filmstrip thumbnails like the grid's and read thumbnails as selectable items
+- A thumbnail in the filmstrip is now named as the grid's cell for the same photo is: the file name, then its rating,
+  flag and color label ("LC01207.JPG, rating 3 of 5, picked"), and it says whether it is selected. It was named with
+  the file name only, so VoiceOver told you less in Detail than in the grid.
+- A thumbnail, in the grid and in the filmstrip, is also a selectable item now, not a check box: on macOS VoiceOver
+  used to say "checked" or "unchecked" for it; it now reports the photos you have selected as selected and the
+  others as not selected.
 
 ### Rating and flagging from the right-click menu, and P / U in the Crop panel, follow the culling rules
 - In Compare and Survey, choosing Set Rating or Set Flag from a photo's right-click menu changed every selected

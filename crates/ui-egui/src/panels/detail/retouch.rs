@@ -7,7 +7,8 @@ use lightcraft_develop::SpotMode;
 // ------------------------------------------------------------------------ remove
 
 /// What of each Remove spot can be grabbed, as last drawn: `(spot, is source, screen points of
-/// its stroke, radius)`, the selected spot and the photo's long edge on screen (for [`grab_radius`]).
+/// its stroke, radius)`, the selected spot and the screen points per unit of the uncropped photo's
+/// long edge ([`CanvasMap::per_long`], for [`grab_radius`]).
 /// `brush_wheel` finds the spot under the pointer in it.
 #[derive(Clone, Debug, Default)]
 pub(super) struct SpotBodies {
@@ -16,7 +17,7 @@ pub(super) struct SpotBodies {
     pub(super) long: f64,
 }
 
-/// How far from its stroke a spot is drawn (its outline) and can be grabbed, on a photo whose long edge is `long` on screen.
+/// How far from its stroke a spot is drawn (its outline) and can be grabbed, with `long` screen points per unit of the uncropped photo's long edge ([`CanvasMap::per_long`]).
 pub(super) fn grab_radius(s: &lightcraft_develop::Spot, long: f64) -> f32 {
     feather_band(s.mode == SpotMode::Fill, (s.size * long) as f32, s.feather as f32).1 + OUTLINE_GAP
 }
@@ -49,7 +50,8 @@ pub(crate) fn spot_brush(tool: &str) -> Option<&'static str> {
 /// The Tool Overlay mode (Shift+H) says which spots show; a hidden spot can't be grabbed, so a
 /// click there adds a new one.
 pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
-    let long = (map.rect.width().max(map.rect.height())) as f64;
+    // spot sizes are in units of the uncropped photo's long edge, as the render reads them
+    let long = map.per_long() as f64;
     let active = app.session.active_spot.filter(|i| *i < d.spots.len());
     let (mode, live) = (app.ui.tool_overlay, pins_live(app, resp, map));
     // Auto also hides them while a new spot is painted
@@ -278,8 +280,9 @@ fn spot_keys(app: &mut LightcraftApp, ui: &mut egui::Ui, map: &CanvasMap, d: &De
         ui.data_mut(|m| m.insert_temp(key, moved));
     }
     if crate::canvas_keys::has_focus(ui.ctx()) && ui.memory(|m| m.has_focus(crate::canvas_keys::id("spot:new"))) {
-        let r = (app.ui.remove_size as f64 * (map.rect.width().max(map.rect.height())) as f64) as f32;
-        ui.painter().circle_stroke(q, r, Stroke::new(1.0, Color32::WHITE));
+        let r = app.ui.remove_size * map.per_long();
+        // clipped to the canvas like the other Remove overlays: near an edge it can reach past it
+        ui.painter_at(app.canvas_rect.unwrap_or(map.rect)).circle_stroke(q, r, Stroke::new(1.0, Color32::WHITE));
     }
     if keys.activated {
         let _ = app.run(

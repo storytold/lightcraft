@@ -527,6 +527,16 @@ pub fn run_ui_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Option<Re
         // the photos are read in the background (the first search reads the whole library)
         return Some(crate::find_similar::command(app, p));
     }
+    // the rating and color-label keys are commands of their own: they run what the Photo menu's rows run
+    if let Some((command, mut params)) = crate::shortcuts::culling_command(id) {
+        // the caller's own keys (`ids`) go along; the rating or color the command stands for stays its own
+        if let (Some(own), Some(given)) = (params.as_object_mut(), p.as_object()) {
+            for (key, value) in given {
+                own.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        return Some(crate::menubar::run_item(app, command, params));
+    }
     if let Some(language) = language_from_command(id) {
         app.ui.language = language;
         // Immediately, not on the next frame: the reply and anything else run this frame

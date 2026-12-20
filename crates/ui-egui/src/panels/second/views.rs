@@ -99,7 +99,7 @@ pub(super) fn tiles(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
 fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, cell: Rect, slot: Option<Slot>) {
     let Some(photo) = app.session.catalog.photo(id) else { return };
-    let spoken = thumbnails::cell_description(app, photo);
+    let spoken = thumbnails::photo_spoken(&app.session.catalog, photo);
     let painted = (slot.is_some() || ui.is_rect_visible(cell)).then(|| photo.clone()).map(|photo| {
         let status = paint_tile(app, ui, &photo, cell, slot);
         (photo, status)

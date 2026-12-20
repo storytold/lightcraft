@@ -41,6 +41,8 @@ struct HostTarget {
     #[common]
     common: Common,
     drag: bool,
+    /// Announced as a selectable list item (a photo's thumbnail), not a button.
+    list_item: bool,
     #[style_key]
     mode: Mode,
 }
@@ -57,7 +59,7 @@ impl Component for HostTarget {
         TargetStyle { focus: cx.focus_look(), metrics: Metrics::new() }
     }
 
-    const ALT_ROLES: &'static [Role] = &[Role::LABEL];
+    const ALT_ROLES: &'static [Role] = &[Role::LABEL, Role::LIST_ITEM];
 
     fn sense(&self) -> Sense {
         match self.mode {
@@ -71,6 +73,11 @@ impl Component for HostTarget {
 
     fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
         match self.mode {
+            // a list item carries AccessKit's selected state, which macOS reads as "selected"; a button's selected
+            // state is published as toggled, which macOS reads as a check box
+            Mode::Control | Mode::Pointer if self.list_item => {
+                access.role(Role::LIST_ITEM);
+            }
             Mode::Control | Mode::Pointer => {}
             Mode::Hover => {
                 access.role(Role::LABEL);
@@ -149,8 +156,10 @@ pub(crate) struct Target<'a> {
     pub tooltip: String,
     /// Whether a press may become a drag (the host reads `drag_started` from the response).
     pub drag: bool,
-    /// Whether the target reads as the selected one.
+    /// Selection state, when the target is selectable.
     pub selected: Option<bool>,
+    /// Whether it reads as a selectable list item (a photo's thumbnail) rather than a button.
+    pub list_item: bool,
     /// How it takes part in input.
     pub mode: Mode,
     _lifetime: std::marker::PhantomData<&'a ()>,
@@ -158,7 +167,15 @@ pub(crate) struct Target<'a> {
 
 impl<'a> Target<'a> {
     pub fn new(label: impl Into<String>) -> Self {
-        Target { label: label.into(), tooltip: String::new(), drag: false, selected: None, mode: Mode::Control, _lifetime: std::marker::PhantomData }
+        Target {
+            label: label.into(),
+            tooltip: String::new(),
+            drag: false,
+            selected: None,
+            list_item: false,
+            mode: Mode::Control,
+            _lifetime: std::marker::PhantomData,
+        }
     }
 
     pub fn tooltip(mut self, tooltip: impl Into<String>) -> Self {
@@ -182,6 +199,12 @@ impl<'a> Target<'a> {
         self
     }
 
+    /// A photo's thumbnail: a selectable list item, selected or not, as the filmstrip's (`widgets::announce_cell`).
+    pub fn list_item(mut self) -> Self {
+        self.list_item = true;
+        self
+    }
+
     /// Pointer-only: no Tab stop.
     pub fn pointer_only(mut self) -> Self {
         self.mode = Mode::Pointer;
@@ -192,8 +215,10 @@ impl<'a> Target<'a> {
 /// Show a host-painted target over `rect`, named `key` for egui. The caller registers its automation name with
 /// `register_response` when the pass is a live one.
 pub(crate) fn target(ui: &mut Ui, key: impl Hash + std::fmt::Debug, rect: Rect, spec: Target<'_>) -> HostOutput {
-    let mut control =
-        HostTarget { common: Common::new(), drag: spec.drag, mode: spec.mode }.id(egui::Id::unique(key)).label(spec.label).enabled(ui.is_enabled());
+    let mut control = HostTarget { common: Common::new(), drag: spec.drag, list_item: spec.list_item, mode: spec.mode }
+        .id(egui::Id::unique(key))
+        .label(spec.label)
+        .enabled(ui.is_enabled());
     if let Some(selected) = spec.selected {
         control = control.selected(selected);
     }
