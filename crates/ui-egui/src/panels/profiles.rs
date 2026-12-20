@@ -100,6 +100,8 @@ fn show_with_thumbnail(
     if shows_profile_amount(app, &d.profile.id) {
         super::edit::control(app, ui, &d, "profile.amount", true);
         ui.add_space(6.0);
+    } else {
+        super::edit::end_hidden_drag(app, "profile.amount");
     }
     divider(ui);
     // (title, cell tag, imported LUT folder, profiles)

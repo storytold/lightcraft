@@ -289,3 +289,38 @@ fn a_deleted_profile_shows_as_missing_in_the_dropdown() {
     assert!(combo(&h, "Missing Profile") && !combo(&h, "Gone Look") && !combo(&h, "Color"), "deleted: named as missing");
     assert!(widget(&h, "slider:profile.amount").is_none(), "deleted: no Amount");
 }
+
+#[test]
+fn deleting_the_profile_mid_drag_ends_the_amount_drag() {
+    use egui::{Event, Modifiers, PointerButton};
+    let mut h = edit_view(false);
+    h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+        id: "lut:gone".into(),
+        name: "Gone Look".into(),
+        group: FOLDER.into(),
+        file: String::new(),
+        look: Some(Default::default()),
+    });
+    let run = |h: &mut Headless, command: &str| {
+        let r = h.request("engine.execute", json!({"command": command, "params": {"id": "lut:gone"}}), T);
+        assert_eq!(r["ok"], true, "{command}: {r}");
+        h.settle(SETTLE);
+    };
+    run(&mut h, "develop.profile");
+    let from = widget(&h, "slider:profile.amount").expect("Amount slider on screen").center();
+    h.app.synthetic.push(Event::PointerMoved(from));
+    h.app.synthetic.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    for i in 1..=4 {
+        h.app.synthetic.push(Event::PointerMoved(from - egui::vec2(6.0 * i as f32, 0.0)));
+    }
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.dragging_control.as_deref(), Some("profile.amount"));
+    assert!(h.app.session.interaction.is_some(), "the drag began an interaction");
+    // an automation client deletes the profile while the button is still held
+    run(&mut h, "profile.deleteImported");
+    assert!(widget(&h, "slider:profile.amount").is_none(), "the slider is gone");
+    assert_eq!(h.app.ui.dragging_control, None, "the hidden slider's drag is over");
+    assert!(h.app.session.interaction.is_none(), "and its interaction ended, not left open");
+    h.app.synthetic.push(Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.settle(SETTLE);
+}
