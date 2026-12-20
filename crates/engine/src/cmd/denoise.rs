@@ -233,16 +233,25 @@ impl Drop for InstallCleanup {
     }
 }
 
+enum InstallActivation {
+    Explicit(bool),
+    IfUnset,
+}
+
 pub(crate) struct InstallJob {
     id: String,
-    activate: bool,
+    activation: InstallActivation,
     result: mpsc::Receiver<std::result::Result<(Value, Arc<dyn crate::denoise::Model>), String>>,
 }
 
-fn activate_install(s: &mut Session, result: &Value, model: Arc<dyn crate::denoise::Model>, activate: bool) -> Result<Value> {
+fn activate_install(s: &mut Session, result: &Value, model: Arc<dyn crate::denoise::Model>, activation: InstallActivation) -> Result<Value> {
     let dir = models_dir(s, "denoise.models.install")?;
     let id = result["installed"]["id"].as_str().ok_or_else(|| bad("denoise.models.install", "missing installed id"))?;
     let mut st = read_settings(&dir);
+    let activate = match activation {
+        InstallActivation::Explicit(activate) => activate,
+        InstallActivation::IfUnset => st.model.is_none(),
+    };
     if activate {
         st.model = Some(id.to_string());
         write_settings(&dir, &st).map_err(EngineError::Other)?;
@@ -256,7 +265,7 @@ fn activate_install(s: &mut Session, result: &Value, model: Arc<dyn crate::denoi
     Ok(v)
 }
 
-fn start_install(s: &mut Session, src: PathBuf, id: String, activate: bool, verified: bool) -> Result<Value> {
+fn start_install(s: &mut Session, src: PathBuf, id: String, activation: InstallActivation, verified: bool) -> Result<Value> {
     const C: &str = "denoise.models.install";
     if s.denoise.install.is_some() {
         return Err(bad(C, "another model is being installed"));
@@ -282,7 +291,7 @@ fn start_install(s: &mut Session, src: PathBuf, id: String, activate: bool, veri
             let _ = tx.send(outcome);
         })
         .map_err(|e| bad(C, format!("could not start installation: {e}")))?;
-    s.denoise.install = Some(InstallJob { id: id.clone(), activate, result: rx });
+    s.denoise.install = Some(InstallJob { id: id.clone(), activation, result: rx });
     s.denoise.downloads.set_outcome(&id, State::Installing);
     Ok(json!({"started": id}))
 }
@@ -296,7 +305,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the licence has not been accepted: show its terms first"));
     }
     if bool_or(p, "background", false) {
-        return start_install(s, PathBuf::from(path), "local-install".into(), activate, false);
+        return start_install(s, PathBuf::from(path), "local-install".into(), InstallActivation::Explicit(activate), false);
     }
     if s.denoise.install.is_some() {
         return Err(bad(C, "another model is being installed"));
@@ -313,7 +322,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
             verified: false,
         },
     )?;
-    activate_install(s, &result, model, activate)
+    activate_install(s, &result, model, InstallActivation::Explicit(activate))
 }
 
 /// Read only the small adjacent manifest; hashing and execution happen in the install worker.
@@ -364,7 +373,7 @@ pub(crate) fn finish_downloads(s: &mut Session) {
             && let Some(job) = s.denoise.install.take()
         {
             let state = match outcome {
-                Ok((v, model)) => match activate_install(s, &v, model, job.activate) {
+                Ok((v, model)) => match activate_install(s, &v, model, job.activation) {
                     Ok(_) => State::Installed,
                     Err(e) => State::Failed(plain(&e)),
                 },
@@ -375,11 +384,9 @@ pub(crate) fn finish_downloads(s: &mut Session) {
     }
     if s.denoise.install.is_none()
         && let Some((id, path, _sha)) = s.denoise.downloads.finished().into_iter().next()
+        && let Err(e) = start_install(s, path, id.clone(), InstallActivation::IfUnset, true)
     {
-        let activate = s.denoise.models_dir.as_deref().is_none_or(|dir| read_settings(dir).model.is_none());
-        if let Err(e) = start_install(s, path, id.clone(), activate, true) {
-            s.denoise.downloads.set_outcome(&id, State::Failed(plain(&e)));
-        }
+        s.denoise.downloads.set_outcome(&id, State::Failed(plain(&e)));
     }
 }
 

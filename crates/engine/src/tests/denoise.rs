@@ -132,6 +132,48 @@ fn model_installation_keeps_the_frame_pump_responsive_and_reuses_the_loaded_mode
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+fn select_during_download_install(tag: &str, initial: Option<&str>, selection: Option<&str>, expected: &str) {
+    use crate::model_download::State;
+
+    let mut x = setup(tag, true);
+    let select = |s: &mut Session, id: Option<&str>| {
+        let reply = s.execute("denoise.models.select", &json!({"id": id})).unwrap();
+        assert_eq!(reply["model"], json!(id));
+    };
+    select(&mut x.s, initial);
+    let path = model_files(&x.dir, "downloaded");
+    let sha256 = lightcraft_denoise::hash::sha256_file(&path).unwrap();
+    x.s.denoise.downloads.set_outcome("downloaded", State::Done { path, sha256 });
+    let started = x.s.execute("denoise.models.downloads", &json!({})).unwrap();
+    assert_eq!(started["downloads"][0]["state"], "installing");
+
+    // Only the next pump can process the worker's result, so the selection changes first.
+    select(&mut x.s, selection);
+    let deadline = std::time::Instant::now() + denoise_ready_timeout();
+    loop {
+        let status = x.s.execute("denoise.models.downloads", &json!({})).unwrap();
+        match status["downloads"][0]["state"].as_str() {
+            Some("installed") => break,
+            Some("installing") if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => panic!("download did not install: {status}"),
+        }
+    }
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], expected);
+
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn download_activation_keeps_a_default_selected_during_installation() {
+    select_during_download_install("select-during-download", None, Some("stand-in"), "stand-in");
+}
+
+#[test]
+fn download_activation_chooses_the_download_when_the_default_is_cleared_during_installation() {
+    select_during_download_install("clear-during-download", Some("stand-in"), None, "downloaded");
+}
+
 #[test]
 fn failed_model_replacement_preserves_the_installed_model() {
     let mut x = setup("replacement", true);
