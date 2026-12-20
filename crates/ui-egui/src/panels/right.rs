@@ -23,6 +23,7 @@ pub(crate) use crop::{tool_overlay_options, upright_note};
 #[cfg(test)]
 use history::{HistoryRow, history_row, short_time};
 use history::{activity, versions};
+pub(crate) use info::InfoData;
 use info::info;
 #[cfg(test)]
 pub(crate) use info::mixed_meta;
@@ -66,7 +67,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             if app.ui.right == RightPanel::Info && !super::empty_library::shown(&app.session) {
                 header(ui, "Info");
-                let any_gps = lightcraft_engine::cmd::geocode::has_usable_gps(&app.session, &app.session.selected());
+                let any_gps = info::info_data(app, None).any_gps;
                 padded(ui, |ui| super::locations::controls(app, ui, any_gps));
                 return;
             }
