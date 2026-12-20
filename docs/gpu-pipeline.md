@@ -559,10 +559,14 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   24 MP export is about 1.1 GiB before extras) and runs alone; the same exception applies to the
   half-RAM limit. The gate holds each photo's estimate and releases it after encoding; that
   estimate includes its source and output pictures, spot snapshot copies, plus gain-map,
-  high-bit-depth, denoise, AI Defringe and GPU buffers when those paths run. Preparation's hard
-  RAM refusal for enlarged exports checks the CPU-path estimate only; GPU buffers are best-effort
-  and fall back to the CPU on failure, so the conservative GPU allowance does not refuse an
-  export that would fall back to the CPU, even when a unified-memory GPU is active.
+  high-bit-depth, denoise, AI Defringe and GPU buffers when those paths run. Denoise bytes count
+  only when the prepared source actually pairs a denoised picture: the twin is reserved even at
+  amount 0 or with Detail hidden, and the lazy mix only at a partial positive amount; a session
+  without a denoise loader exports the plain source without the charge. Preparation's hard RAM refusal for
+  enlarged exports checks the CPU-path estimate only; GPU buffers are best-effort and fall back
+  to the CPU on failure, so the conservative GPU allowance does not refuse an export that would
+  fall back to the CPU, even when a unified-memory GPU is active. If the GPU allowance would push
+  a CPU-fitting export over known RAM, that export stays on the CPU.
 - On desktop, after 60 s without rendering, the renderer clears per-view CPU and GPU stage
   caches and frees any buffers they return to the pool. The displayed textures stay on screen.
   The next edit rebuilds the stages. Pending work or a zoom window (including Before and

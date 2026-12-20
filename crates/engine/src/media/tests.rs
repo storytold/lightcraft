@@ -1,5 +1,48 @@
 use super::*;
 
+/// Whether a source pairs a denoised twin follows how `load_source` presents it: File with the
+/// spec, Loaded with a twin, Fit only when it is not resampled, never Smart.
+#[test]
+fn source_has_denoised_matches_the_loaded_twin() {
+    let picture = || Arc::new(Rgb32f::new(8, 8));
+    let spec = DenoiseSpec { product: std::path::PathBuf::from("cached.lcdn"), key: "key".into(), make: None };
+    let pair: PairLoader = Arc::new(|_, _, _, _| Err("not decoded".into()));
+    let file = |denoise| SourceRef::File {
+        path: "shot.orf".into(),
+        max_edge: 64,
+        loader: None,
+        fallback: None,
+        denoise,
+        camera_profile: None,
+        outliers: false,
+        lens: None,
+        reduced: None,
+    };
+    assert!(!file(None).has_denoised(), "a plain file has no denoised twin");
+    assert!(file(Some((spec, pair))).has_denoised(), "a paired file loads its denoised twin");
+
+    let mut decoded = DecodedSource::new(picture(), None);
+    let plain = SourceRef::Loaded(Box::new(decoded.clone()));
+    assert!(!plain.has_denoised());
+    assert_eq!(plain.has_denoised(), plain.load_source().unwrap().denoised.is_some());
+    decoded.denoised = Some(Arc::new(Twin::new(picture())));
+    let paired = SourceRef::Loaded(Box::new(decoded));
+    assert!(paired.has_denoised());
+    assert_eq!(paired.has_denoised(), paired.load_source().unwrap().denoised.is_some());
+
+    let loaded = match &paired {
+        SourceRef::Loaded(source) => (**source).clone(),
+        _ => unreachable!(),
+    };
+    let fitting = SourceRef::Fit { from: Box::new(loaded.clone()), max_edge: 8 };
+    assert!(fitting.has_denoised(), "a Fit that is not resampled keeps the twin");
+    assert_eq!(fitting.has_denoised(), fitting.load_source().unwrap().denoised.is_some());
+    let resampled = SourceRef::Fit { from: Box::new(loaded), max_edge: 4 };
+    assert!(!resampled.has_denoised(), "a resampled Fit drops the twin");
+    assert_eq!(resampled.has_denoised(), resampled.load_source().unwrap().denoised.is_some());
+    assert!(!SourceRef::Smart { path: std::path::PathBuf::from("proxy.lcsp") }.has_denoised());
+}
+
 /// An export carries the GPU policy its working memory was reserved for into the render job.
 #[test]
 fn a_fixed_gpu_policy_overrides_the_runtime_gpu_choice() {

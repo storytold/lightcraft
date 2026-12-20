@@ -50,7 +50,7 @@ pub use prepare::{
 };
 #[cfg(test)]
 use prepare::{
-    DefringeWork, charge_denoise, charge_gpu_upload, defringe_weight, defringe_work, denoise_extra_images, export_weight_extras, gpu_weight,
+    DefringeWork, charge_gpu_upload, defringe_weight, defringe_work, denoise_extra_images, export_weight_extras, gpu_weight, gpu_within_ram,
     render_weight, rendered_export_weights, too_big_for_memory,
 };
 #[cfg(test)]

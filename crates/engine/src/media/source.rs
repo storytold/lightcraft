@@ -351,6 +351,17 @@ impl SourceRef {
         self.load_source().map(|s| s.image)
     }
 
+    /// Whether loading this source pairs a denoised picture: the renderer holds the twin (and,
+    /// at a partial amount, its lazy mix) beside the plain picture.
+    pub fn has_denoised(&self) -> bool {
+        match self {
+            SourceRef::File { denoise, .. } => denoise.is_some(),
+            SourceRef::Loaded(source) => source.denoised.is_some(),
+            SourceRef::Fit { from, max_edge } => from.denoised.is_some() && from.image.width.max(from.image.height) <= *max_edge,
+            SourceRef::Demo { .. } | SourceRef::Smart { .. } => false,
+        }
+    }
+
     pub fn load_source(&self) -> Result<DecodedSource, String> {
         let image = match self {
             SourceRef::Loaded(a) => return Ok((**a).clone()),

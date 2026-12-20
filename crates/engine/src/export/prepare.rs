@@ -283,7 +283,6 @@ fn prepare_guarded(
         let (nw, nh) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
         let label = p.file_name.clone();
-        let denoise_images = denoise_extra_images(p);
         let meta = export_metadata(p, &session.catalog, o);
         let mut opts = o.clone();
         if let Some(wm) = &mut opts.watermark {
@@ -293,21 +292,24 @@ fn prepare_guarded(
         let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
-        let gpu_policy = charge_gpu_upload(o.effective_depth(), &job.settings.spots);
-        job.gpu_policy = Some(gpu_policy);
+        let denoise_images = if job.source.has_denoised() { session.catalog.photo(id).map_or(0, |p| denoise_extra_images(p, true)) } else { 0 };
+        let requested_gpu = charge_gpu_upload(o.effective_depth(), &job.settings.spots);
         let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
         let out_px = w.saturating_mul(h);
         let src_px = source_px(full_px, long, job.level);
         let defringe_bytes = defringe_weight(full_px, src_px, defringe_work(job.ai_defringe.as_ref()));
         let extras = export_weight_extras(src_px, out_px, gain_map, o.effective_depth(), denoise_images, false);
-        let gpu_allowance = if gpu_policy { gpu_weight(src_px, out_px) } else { 0 };
+        let gpu_allowance = if requested_gpu { gpu_weight(src_px, out_px) } else { 0 };
         // The hard RAM check counts the CPU path only: GPU buffers are best-effort and fall back
         // to the CPU on failure, while the export gate reserves the GPU allowance separately.
         let weights = rendered_export_weights(render_weight(full_px, long, job.level, out_px), spot_copies, extras, defringe_bytes, gpu_allowance);
-        let weight = weights.reserved();
-        if let Some(why) = too_big_for_memory((w, h), native_px, weights.cpu(), crate::memory::total_ram()) {
+        let ram = crate::memory::total_ram();
+        if let Some(why) = too_big_for_memory((w, h), native_px, weights.cpu(), ram) {
             return Err(format!("{label}: {why}"));
         }
+        let gpu_policy = requested_gpu && gpu_within_ram(weights.cpu(), weights.reserved(), ram);
+        job.gpu_policy = Some(gpu_policy);
+        let weight = if gpu_policy { weights.reserved() } else { weights.cpu() };
         let hdr_job = if gain_map {
             let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
             hdr.request.exact_size = true;
@@ -397,26 +399,16 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
     source_px(full_px, long, level).saturating_mul(12).saturating_add(out_px.saturating_mul(36))
 }
 
-/// Whether this export's weight must reserve source-sized AI-Denoise pictures.
-/// Same gate as [`crate::denoise`]'s `denoise_for_settings` except the session loader: a
-/// positive amount on a photo that can be denoised at all (a raw developed from sensor data on
-/// disk). A JPEG that received Detail via develop.sync never gets a denoise twin, so it must not
-/// hold denoise bytes. Without a denoise loader the actor plain-renders, so this charge is
-/// conservative.
-pub(super) fn charge_denoise(p: &lightcraft_catalog::Photo) -> bool {
-    p.develop.denoise_amount() > 0.0 && crate::denoise::eligible(p)
-}
-
-/// Source-sized pictures AI Denoise retains beside the plain source: none when
-/// [`charge_denoise`] is false, two for a partial Amount (the denoised twin and the
-/// mixed picture kept beside the plain source), and one at full strength (the twin alone).
-pub(super) fn denoise_extra_images(p: &lightcraft_catalog::Photo) -> usize {
-    if !charge_denoise(p) {
+/// Source-sized pictures AI Denoise retains beside the plain source for a prepared export:
+/// none when `source_has_denoised` is false; otherwise the denoised twin alone, plus the lazy
+/// mix at a partial positive amount (`0 < amount < 1`). The twin is held whenever the prepared
+/// source pairs a cached product, even at amount 0 or with the Detail section hidden.
+pub(super) fn denoise_extra_images(p: &lightcraft_catalog::Photo, source_has_denoised: bool) -> usize {
+    if !source_has_denoised {
         0
-    } else if p.develop.denoise_amount() < 1.0 {
-        2
     } else {
-        1
+        let amount = p.develop.denoise_amount();
+        if amount > 0.0 && amount < 1.0 { 2 } else { 1 }
     }
 }
 
@@ -517,6 +509,17 @@ pub(super) fn rendered_export_weights(
     ExportWeights { cpu, reserved }
 }
 
+/// Whether the GPU may run an export that fits the CPU path but whose GPU allowance pushes the
+/// combined reservation over known RAM: such an export stays on the CPU so a shared-memory GPU
+/// allocation cannot exhaust RAM before a recoverable fallback. Unknown RAM and the CPU path
+/// already exceeding RAM keep the GPU policy unchanged.
+pub(super) fn gpu_within_ram(cpu_weight: usize, reserved_weight: usize, ram: Option<usize>) -> bool {
+    match ram {
+        Some(ram) => cpu_weight > ram || reserved_weight <= ram,
+        None => true,
+    }
+}
+
 /// Working memory [`render_weight`] does not count for this export: a gain-map JPEG runs a
 /// second full HDR render while holding the SDR image, a high-bit-depth file keeps float/16-bit
 /// samples beside the 8-bit image, AI Denoise holds the denoised picture and, at a partial amount, its mix with the
@@ -564,8 +567,7 @@ impl PreparedExport {
         }
     }
 
-    /// Estimated working memory, for AI Defringe tests in other engine modules.
-    #[cfg(feature = "denoise")]
+    /// Estimated working memory, for tests in other engine modules.
     pub(crate) fn weight_for_test(&self) -> usize {
         self.weight
     }

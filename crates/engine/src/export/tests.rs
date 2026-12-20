@@ -1103,6 +1103,43 @@ fn enlarged_exports_must_fit_the_computers_memory() {
     assert_eq!(too_big_for_memory((27713, 18475), 24_000_000, 20 * gb, None), None, "unknown memory");
 }
 
+/// When the session has no denoise loader, the prepared renderer uses the plain source, so a
+/// positive Denoise amount must not add denoise bytes to the export weight and hard RAM check.
+#[test]
+fn skipped_denoise_does_not_add_to_the_export_weight_without_a_loader() {
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    use lightcraft_develop::controls;
+    let id = PhotoId(9_701);
+    let mut s = crate::Session::with_demo();
+    let mut photo = Photo::new(id, Source::File { path: "no/such/shot.orf".into() }, "shot.orf", "ORF", 6000, 4000, "2026-12-15T00:00:00");
+    photo.kind = MediaKind::Raw;
+    photo.preview_only = None;
+    controls::set(std::sync::Arc::make_mut(&mut photo.develop), "enhance.denoise", 60.0);
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let options = ExportOptions::from_json(&json!({"format": "jpeg", "width": 400}));
+    let denoised = prepare_export(&mut s, id, &options, 1).unwrap();
+    let mut settings = (*s.catalog.photo(id).unwrap().develop).clone();
+    controls::set(&mut settings, "enhance.denoise", 0.0);
+    s.catalog.apply(Op::SetDevelop { id, settings: std::sync::Arc::new(settings), label: "plain".into(), edited: None }).unwrap();
+    let plain = prepare_export(&mut s, id, &options, 1).unwrap();
+    assert_eq!(denoised.weight_for_test(), plain.weight_for_test(), "skipped denoise adds nothing to the export weight");
+}
+
+/// A GPU policy that fits the CPU path but pushes the combined reservation over known RAM is
+/// dropped so the export stays on the CPU (shared-memory GPU allocation pressure).
+#[test]
+fn gpu_policy_is_dropped_when_only_the_gpu_allowance_exceeds_ram() {
+    let cpu = 900usize << 20;
+    let gpu_allowance = 200usize << 20;
+    let ram = 1usize << 30;
+    let reserved = cpu.saturating_add(gpu_allowance);
+    assert!(reserved > ram && cpu <= ram);
+    assert!(!gpu_within_ram(cpu, reserved, Some(ram)), "the GPU allowance pushes the export over known RAM");
+    assert!(gpu_within_ram(cpu, reserved, Some(reserved)), "fits when RAM covers the reservation");
+    assert!(gpu_within_ram(cpu, reserved, None), "unknown RAM keeps the GPU policy");
+    assert!(gpu_within_ram(reserved, reserved, Some(cpu)), "a CPU path already over RAM does not drop the GPU policy");
+}
+
 /// The hard RAM check counts the CPU path; a conservative GPU allowance that would push an
 /// enlarged export over RAM must not refuse it, while the export gate still reserves it.
 #[test]
@@ -1959,50 +1996,46 @@ fn export_weight_extras_are_relations_not_exact_bytes() {
     assert!(export_weight_extras(usize::MAX, usize::MAX, true, OutputDepth::F32Hdr, 2, true) > 0, "no overflow");
 }
 
-/// The denoise charge must match `denoise::eligible` (the actor), not the amount alone:
-/// a JPEG that received Detail via develop.sync never holds a denoise twin.
+/// Denoise weight follows the prepared source's twin plus the lazy mix only at a partial positive
+/// amount; the twin is held whenever the source pairs a cached product, even at amount 0 or with
+/// the Detail section hidden.
 #[test]
-fn export_charge_denoise_matches_the_actor_gate() {
+fn export_denoise_images_follow_the_prepared_source() {
     use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
     use lightcraft_develop::controls;
     let mut jpeg = Photo::new(PhotoId(1), Source::File { path: "shot.jpg".into() }, "shot.jpg", "JPEG", 6000, 4000, "2026-12-15T00:00:00");
     assert_eq!(jpeg.kind, MediaKind::Image, "Photo::new defaults to Image (JPEGs are not a separate MediaKind)");
     controls::set(std::sync::Arc::make_mut(&mut jpeg.develop), "enhance.denoise", 60.0);
     assert!(jpeg.develop.denoise_amount() > 0.0, "synced Detail leaves a positive amount on the JPEG");
-    assert!(!charge_denoise(&jpeg), "export never denoises a JPEG, so the mix must not be charged");
-    assert_eq!(charge_denoise(&jpeg), crate::denoise::eligible(&jpeg), "same predicate as denoise_for_settings");
-    assert_eq!(denoise_extra_images(&jpeg), 0, "no extra source pictures for a JPEG");
+    assert!(!crate::denoise::eligible(&jpeg), "export never denoises a JPEG");
+    assert_eq!(denoise_extra_images(&jpeg, false), 0, "no cached twin, no extra source pictures for a JPEG");
 
     let mut raw = Photo::new(PhotoId(2), Source::File { path: "shot.orf".into() }, "shot.orf", "ORF", 6000, 4000, "2026-12-15T00:00:00");
     raw.kind = MediaKind::Raw;
     raw.preview_only = None;
     assert_eq!(raw.develop.denoise_amount(), 0.0, "a raw starts without denoise");
-    assert!(!charge_denoise(&raw), "an amount of 0 must not charge denoise buffers");
-    assert_eq!(denoise_extra_images(&raw), 0, "a raw without denoise keeps no extra source pictures");
+    assert_eq!(denoise_extra_images(&raw, false), 0, "a raw without a cached twin keeps no extra source pictures");
+    assert_eq!(denoise_extra_images(&raw, true), 1, "a cached twin is held even at amount 0");
     controls::set(std::sync::Arc::make_mut(&mut raw.develop), "enhance.denoise", 60.0);
     assert!(raw.develop.denoise_amount() > 0.0);
-    assert!(charge_denoise(&raw), "a raw on disk with a positive amount keeps the mix");
-    assert_eq!(charge_denoise(&raw), crate::denoise::eligible(&raw));
-    assert!(denoise_extra_images(&raw) > 1, "a partial amount keeps both the denoised twin and the lazy mix");
+    assert!(denoise_extra_images(&raw, true) > 1, "a partial amount keeps both the denoised twin and the lazy mix");
 
     let mut full = raw.clone();
     controls::set(std::sync::Arc::make_mut(&mut full.develop), "enhance.denoise", 100.0);
     assert!(full.develop.denoise_amount() >= 1.0);
-    assert!(denoise_extra_images(&full) > 0, "full strength still keeps the denoised twin");
-    assert!(denoise_extra_images(&raw) > denoise_extra_images(&full), "full strength does not keep a lazy mix");
+    assert_eq!(denoise_extra_images(&full, true), 1, "full strength keeps only the denoised twin");
+    assert!(denoise_extra_images(&raw, true) > denoise_extra_images(&full, true), "full strength does not keep a lazy mix");
 
     let mut preview = raw.clone();
     preview.set_preview_only(Some("unsupported".into()));
     assert!(preview.develop.denoise_amount() > 0.0);
-    assert!(!charge_denoise(&preview), "a preview-only raw cannot be denoised either");
-    assert_eq!(charge_denoise(&preview), crate::denoise::eligible(&preview));
-    assert_eq!(denoise_extra_images(&preview), 0, "no extra source pictures for a preview-only raw");
+    assert!(!crate::denoise::eligible(&preview), "a preview-only raw cannot be denoised");
+    assert_eq!(denoise_extra_images(&preview, false), 0, "no cached twin, no extra source pictures for a preview-only raw");
 
     let mut detail_off = raw.clone();
     std::sync::Arc::make_mut(&mut detail_off.develop).set_section_enabled("detail", false);
     assert_eq!(detail_off.develop.denoise_amount(), 0.0, "the Detail section eye turns denoise off");
-    assert!(!charge_denoise(&detail_off), "a disabled Detail section must not charge denoise buffers");
-    assert_eq!(denoise_extra_images(&detail_off), 0, "a disabled Detail section keeps no extra source pictures");
+    assert_eq!(denoise_extra_images(&detail_off, true), 1, "a cached twin is still held with Detail hidden");
 }
 
 /// A Fill spot makes `lightcraft_gpu::run` return NotTried before upload — the GPU term

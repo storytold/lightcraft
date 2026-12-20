@@ -14,7 +14,7 @@ use web_time::Duration;
 
 use crate::Session;
 use crate::denoise::{Loader, Model, PhotoState, RunOn};
-use crate::export::{ExportOptions, export_photo};
+use crate::export::{ExportOptions, export_photo, prepare_export};
 use crate::tests_xmp::{synthetic_dng_of, temp_dir};
 
 /// A model that makes every output pixel half of its cell's colour: a picture that is plainly not the plain one.
@@ -743,6 +743,28 @@ fn an_export_makes_its_picture_when_the_queue_has_not_and_never_comes_out_withou
     set_amount(&mut x.s, 0.0);
     assert!(export_photo(&mut x.s, id, &o, 1).is_ok(), "without an amount nothing is asked of the model");
     let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+#[test]
+fn an_export_charges_the_denoise_twin_even_at_amount_zero() {
+    let mut x = setup("export-weight-twin", true);
+    let id = photo(&x.s);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 160, "height": 160}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    set_amount(&mut x.s, 100.0);
+    export_photo(&mut x.s, id, &o, 1).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    set_amount(&mut x.s, 0.0);
+    let at_zero = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert!(at_zero > baseline, "the cached twin is loaded and held even at amount 0");
+    set_amount(&mut x.s, 60.0);
+    let partial = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert!(partial > at_zero, "a partial amount also reserves the lazy mix");
+    set_amount(&mut x.s, 100.0);
+    let full = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert_eq!(full, at_zero, "full strength reserves the twin but not the lazy mix");
+    let _ = std::fs::remove_dir_all(x.dir);
 }
 
 #[test]
