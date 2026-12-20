@@ -633,31 +633,106 @@ struct EraseDependencies {
     watched: HashMap<PathBuf, HashSet<String>>,
     names: HashMap<PathBuf, Option<ListedNames>>,
     uses: HashSet<PathBuf>,
-    folders: HashMap<PathBuf, io::Result<DependencyFolder>>,
+    folders: DependencyFolders,
     entries: HashMap<PathBuf, DependencyEntry>,
 }
 
-#[derive(PartialEq, Eq)]
+type DependencyFolders = HashMap<PathBuf, io::Result<DependencyFolder>>;
+
 struct DependencyFolder {
+    version: DependencyFolderVersion,
+    ordinary: HashSet<OsString>,
+    settled: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct DependencyFolderVersion {
     path: PathBuf,
     #[cfg(unix)]
     identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+    modified: Option<std::time::SystemTime>,
 }
 
-impl DependencyFolder {
+impl DependencyFolderVersion {
     fn read(path: &Path) -> io::Result<Self> {
         let path = path.canonicalize()?;
+        let meta = path.metadata()?;
         #[cfg(unix)]
-        let identity = {
+        let (identity, changed) = {
             use std::os::unix::fs::MetadataExt;
-            let meta = path.metadata()?;
-            (meta.dev(), meta.ino())
+            ((meta.dev(), meta.ino()), (meta.ctime(), meta.ctime_nsec()))
         };
         Ok(Self {
             path,
             #[cfg(unix)]
             identity,
+            #[cfg(unix)]
+            changed,
+            modified: meta.modified().ok(),
         })
+    }
+
+    fn settled(&self) -> bool {
+        #[cfg(unix)]
+        {
+            // A recent directory change can share a timestamp with a later change,
+            // even on a filesystem with subsecond timestamps.
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok();
+            let changed = u64::try_from(self.changed.0).ok();
+            now.zip(changed).is_some_and(|(now, changed)| now.as_secs().saturating_sub(changed) > 2) && self.modified.is_some() && self.changed.1 != 0
+        }
+        #[cfg(not(unix))]
+        false
+    }
+}
+
+impl DependencyFolder {
+    fn observe(&mut self, entry: &Path, name: &std::ffi::OsStr, direct: bool) -> io::Result<(DependencyEntry, bool)> {
+        let cache = cfg!(unix) && direct;
+        if cache && self.ordinary.contains(name) {
+            return Ok((DependencyEntry::Other, true));
+        }
+        let observed = DependencyEntry::read(entry)?;
+        let covered_by_folder = cache && observed == DependencyEntry::Other;
+        if covered_by_folder {
+            self.ordinary.insert(name.to_os_string());
+        }
+        Ok((observed, covered_by_folder))
+    }
+
+    fn ordinary_current(&self, cancel: &AtomicBool) -> bool {
+        if self.ordinary.is_empty() || self.settled {
+            return true;
+        }
+        self.listed_ordinary(cancel).unwrap_or_else(|| {
+            self.ordinary.iter().all(|name| {
+                !cancel.load(Ordering::Relaxed)
+                    && DependencyEntry::read(&self.version.path.join(name)).is_ok_and(|entry| entry == DependencyEntry::Other)
+            })
+        })
+    }
+
+    fn listed_ordinary(&self, cancel: &AtomicBool) -> Option<bool> {
+        let mut matched = 0;
+        for entry in self.version.path.read_dir().ok()? {
+            if cancel.load(Ordering::Relaxed) {
+                return Some(false);
+            }
+            let entry = entry.ok()?;
+            if self.ordinary.contains(&entry.file_name()) {
+                if entry.file_type().ok()?.is_symlink() {
+                    return Some(false);
+                }
+                matched += 1;
+                if matched == self.ordinary.len() {
+                    return Some(true);
+                }
+            }
+        }
+        // If listing cannot confirm a spelling, check the catalog's path directly.
+        None
     }
 }
 
@@ -668,8 +743,21 @@ enum DependencyEntry {
     Other,
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    pub(crate) static DEPENDENCY_ENTRY_READS: std::cell::RefCell<Option<(PathBuf, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
 impl DependencyEntry {
     fn read(path: &Path) -> io::Result<Self> {
+        #[cfg(all(test, unix))]
+        DEPENDENCY_ENTRY_READS.with_borrow_mut(|probe| {
+            if let Some((folder, count)) = probe
+                && path.parent() == Some(folder.as_path())
+            {
+                *count += 1;
+            }
+        });
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.is_symlink() => std::fs::read_link(path).map(Self::Link),
             Ok(_) => Ok(Self::Other),
@@ -680,7 +768,7 @@ impl DependencyEntry {
 }
 
 impl EraseDependencies {
-    fn read(worker: &Worker<'_>) -> Option<Self> {
+    fn read(worker: &Worker<'_>, mut previous_folders: DependencyFolders) -> Option<Self> {
         let mut index =
             Self { watched: HashMap::new(), names: HashMap::new(), uses: HashSet::new(), folders: HashMap::new(), entries: HashMap::new() };
         for p in worker.named.iter().filter(|p| worker.erase.contains(&p.id)) {
@@ -703,32 +791,46 @@ impl EraseDependencies {
             }
         }
         for (path, kept) in paths {
-            index.record(path, kept, worker.cancel).ok()?;
+            index.record(path, kept, &mut previous_folders, worker.cancel).ok()?;
         }
         Some(index)
     }
 
-    fn record(&mut self, path: &Path, kept: bool, cancel: &AtomicBool) -> io::Result<()> {
+    fn record(&mut self, path: &Path, kept: bool, previous_folders: &mut DependencyFolders, cancel: &AtomicBool) -> io::Result<()> {
         let mut next = path.to_path_buf();
+        let mut links = HashSet::new();
         for hop in 0..=MAX_HOPS {
             if cancel.load(Ordering::Relaxed) {
                 return Err(ErrorKind::Interrupted.into());
             }
-            let Some(entry) = self.resolved_entry(&next)? else { return Ok(()) };
-            let observed = DependencyEntry::read(&entry)?;
+            let Some((parent, name)) = next.parent().zip(next.file_name()) else { return Ok(()) };
+            let Some(folder) = self.folder(parent, previous_folders, cancel)? else { return Ok(()) };
+            let entry = folder.version.path.join(name);
+            if links.contains(&entry) {
+                // This link was already observed. The closing hop can also pass through the
+                // catalog path itself, which an approved photo did not count on its first hop.
+                if let Some(key) = self.key(&entry) {
+                    self.uses.insert(key);
+                }
+                return Ok(());
+            }
+            let (observed, covered_by_folder) = folder.observe(&entry, name, hop == 0)?;
             if observed != DependencyEntry::Missing
                 && (kept || hop > 0)
                 && let Some(key) = self.key(&entry)
             {
                 self.uses.insert(key);
             }
-            // A link's own entry and each later hop can change what a catalog path needs.
-            // A surviving path can become a link even if it was a regular file or absent.
             let target = match &observed {
-                DependencyEntry::Link(target) => Some(entry.with_file_name(target)),
+                DependencyEntry::Link(target) => {
+                    links.insert(entry.clone());
+                    Some(entry.with_file_name(target))
+                }
                 _ => None,
             };
-            if kept || hop > 0 || observed != DependencyEntry::Other {
+            // Always recheck the links and their targets. A direct ordinary entry can
+            // become a link too, so reuse it only while its folder version matches.
+            if !covered_by_folder {
                 self.entries.insert(entry, observed);
             }
             match target {
@@ -739,11 +841,21 @@ impl EraseDependencies {
         Err(io::Error::other("could not resolve the photo's link chain"))
     }
 
-    fn resolved_entry(&mut self, path: &Path) -> io::Result<Option<PathBuf>> {
-        let Some((parent, name)) = path.parent().zip(path.file_name()) else { return Ok(None) };
+    fn folder(&mut self, parent: &Path, previous_folders: &mut DependencyFolders, cancel: &AtomicBool) -> io::Result<Option<&mut DependencyFolder>> {
         let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-        match self.folders.entry(parent.to_path_buf()).or_insert_with(|| DependencyFolder::read(parent)) {
-            Ok(folder) => Ok(Some(folder.path.join(name))),
+        let folder = self.folders.entry(parent.to_path_buf()).or_insert_with(|| {
+            let version = DependencyFolderVersion::read(parent)?;
+            if let Some(Ok(previous)) = previous_folders.remove(parent)
+                && previous.version == version
+                && previous.ordinary_current(cancel)
+            {
+                return Ok(previous);
+            }
+            let settled = version.settled();
+            Ok(DependencyFolder { version, ordinary: HashSet::new(), settled })
+        });
+        match folder {
+            Ok(folder) => Ok(Some(folder)),
             Err(e) if missing_folder(e.kind()) => Ok(None),
             Err(e) => Err(e.kind().into()),
         }
@@ -752,14 +864,15 @@ impl EraseDependencies {
     fn current(&self, cancel: &AtomicBool) -> bool {
         let folders_match = self.folders.iter().all(|(path, folder)| {
             !cancel.load(Ordering::Relaxed)
-                && match (folder, DependencyFolder::read(path)) {
-                    (Ok(was), Ok(now)) => *was == now,
+                && match (folder, DependencyFolderVersion::read(path)) {
+                    (Ok(was), Ok(now)) => was.version == now,
                     (Err(was), Err(now)) => missing_folder(was.kind()) && was.kind() == now.kind(),
                     _ => false,
                 }
         });
         folders_match
             && self.entries.iter().all(|(path, entry)| !cancel.load(Ordering::Relaxed) && DependencyEntry::read(path).is_ok_and(|now| now == *entry))
+            && self.folders.values().filter_map(|folder| folder.as_ref().ok()).all(|folder| folder.ordinary_current(cancel))
     }
 
     /// Match case aliases in a watched folder while keeping its individually listed names distinct.
@@ -1078,7 +1191,8 @@ impl<'a> Worker<'a> {
 
     fn check_erase_dependencies(&mut self, p: &Planned, folder: Option<&Path>) -> bool {
         if !self.dependencies.as_ref().is_some_and(|deps| deps.current(self.cancel)) {
-            self.dependencies = EraseDependencies::read(self).filter(|deps| deps.current(self.cancel));
+            let previous_folders = self.dependencies.take().map_or_else(HashMap::new, |deps| deps.folders);
+            self.dependencies = EraseDependencies::read(self, previous_folders).filter(|deps| deps.current(self.cancel));
         }
         if self.stopped_at(p) {
             return false;

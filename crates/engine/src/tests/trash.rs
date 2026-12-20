@@ -1782,6 +1782,46 @@ fn a_selected_photo_without_erase_approval_keeps_the_file_its_folder_now_reaches
 
 #[cfg(unix)]
 #[test]
+fn a_link_cycle_allows_an_unrelated_erase_and_can_later_protect_an_original() {
+    let dir = Scratch::new("erase-link-cycle");
+    let first = dir.file("nas/first.jpg", "FIRST");
+    let original = dir.file("nas/original.jpg", "A");
+    let alias = dir.at("cycle/alias.jpg");
+    let hop = dir.at("cycle/hop.jpg");
+    std::fs::create_dir_all(dir.at("cycle")).unwrap();
+    std::os::unix::fs::symlink("hop.jpg", &alias).unwrap();
+    std::os::unix::fs::symlink("alias.jpg", &hop).unwrap();
+    let mut s = session(&dir);
+    s.trash = Arc::new(Retargeting { inner: FolderBin::default(), link: PathBuf::from(hop), to: PathBuf::from(&original) });
+    let ids = [add(&mut s, &first), add(&mut s, &original)];
+    let survivor = add(&mut s, &alias);
+
+    let r = try_erasing(&mut s, &ids).unwrap();
+    assert_eq!((r["erased"].as_u64(), r["shared"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert!(!exists(&first) && exists(&original) && has(&s, survivor));
+    assert_eq!(std::fs::read_to_string(&alias).unwrap(), "A");
+}
+
+#[cfg(unix)]
+#[test]
+fn successive_erases_reuse_ordinary_entries_in_an_unchanged_folder() {
+    use crate::trash_job::DEPENDENCY_ENTRY_READS;
+
+    let dir = Scratch::new("erase-unchanged-folder");
+    let mut s = session(&dir);
+    let ids = ["a", "b", "c"].map(|name| add(&mut s, &dir.file(&format!("nas/{name}.jpg"), "erase")));
+    let survivors: Vec<_> = (0..32).map(|i| add(&mut s, &dir.file(&format!("other/{i}.jpg"), "keep"))).collect();
+
+    DEPENDENCY_ENTRY_READS.set(Some((PathBuf::from(dir.at("other")), 0)));
+    let r = try_erasing(&mut s, &ids).unwrap();
+    let (_, reads) = DEPENDENCY_ENTRY_READS.take().unwrap();
+    assert_eq!(r["erased"], ids.len(), "{r}");
+    assert!(survivors.iter().all(|id| has(&s, *id)));
+    assert_eq!(reads, survivors.len(), "once per survivor across the whole job");
+}
+
+#[cfg(unix)]
+#[test]
 fn replacing_a_regular_file_with_a_link_after_the_first_erase_protects_its_target() {
     let dir = Scratch::new("erase-new-link");
     let first = dir.file("nas/first.jpg", "FIRST");
