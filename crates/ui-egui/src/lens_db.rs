@@ -31,6 +31,7 @@ pub(crate) struct Lookup {
     done: Arc<AtomicUsize>,
     total: u64,
     found: usize,
+    failed: bool,
     retry_at: Option<Instant>,
 }
 
@@ -170,7 +171,12 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
             launch_batch(app, job, now, start);
             return;
         }
-        if let Some(ctx) = app.tasks.repaint.clone() {
+        if job.failed {
+            app.toast_error_now(crate::i18n::tr_format!(
+                "Could not save the lens profile lookup ({found} found). Reopen the library to try again.",
+                found = job.found
+            ));
+        } else if let Some(ctx) = app.tasks.repaint.clone() {
             match job.found {
                 0 => {}
                 1 => app.toast(&ctx, crate::i18n::tr("1 photo got its lens profile")),
@@ -203,7 +209,7 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = app.session.activity.start("lensLookup", LABEL, Cancel::Flag(cancel.clone()));
     guard.progress(0, total);
-    let job = Lookup { key, plan, probe, guard, cancel, done: Arc::new(AtomicUsize::new(0)), total, found: 0, retry_at: None };
+    let job = Lookup { key, plan, probe, guard, cancel, done: Arc::new(AtomicUsize::new(0)), total, found: 0, failed: false, retry_at: None };
     launch_batch(app, job, now, start);
 }
 
@@ -243,6 +249,7 @@ fn start_batch(app: &mut LightcraftApp, job: &mut Lookup) -> Result<(), String> 
             Ok(found) => job.found += found.len(),
             Err(e) => {
                 log::warn!("lens profile lookup: {e}");
+                job.failed = true;
                 job.cancel.store(true, Relaxed);
             }
         }
