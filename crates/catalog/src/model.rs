@@ -244,6 +244,10 @@ pub struct Meta {
 }
 
 impl Meta {
+    /// What the Info panel and `photo.setMeta` tell the user about [`Meta::country_code`].
+    /// shortcut: files can't carry the code yet, drop this in the craft-libs rev bump for storytold/craft-libs#10190
+    pub const COUNTRY_CODE_LIBRARY_ONLY: &'static str = "Kept in the library only, not saved in files yet";
+
     /// `text` as a country code: blank is none (`Some("")`), two ASCII letters are the code in upper
     /// case, anything else isn't one (`None`).
     pub fn country_code_of(text: &str) -> Option<String> {

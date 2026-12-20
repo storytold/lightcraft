@@ -716,14 +716,23 @@ fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str
     let id = egui::Id::unique(("info-field", key));
     let value = if mixed { "" } else { value };
     let widget = format!("field:{key}");
+    let library_only = (key == "countryCode").then(|| crate::i18n::tr(lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY));
     let (_, edit) = edit_field(ui, id, value, mixed, targets, |ui, text| {
         let field = if lines > 1 {
             crate::text_field::TextField::multiline(&widget, text).rows(lines)
         } else {
             crate::text_field::TextField::singleline(&widget, text)
         };
-        let field = if mixed { field.hint(crate::i18n::tr(MIXED)) } else { field };
-        field.label(crate::i18n::tr(label)).show_control_rows(ui)
+        let field = match (mixed, library_only) {
+            (true, _) => field.hint(crate::i18n::tr(MIXED)),
+            (false, Some(note)) => field.hint(note),
+            (false, None) => field,
+        };
+        let r = field.label(crate::i18n::tr(label)).show_control_rows(ui);
+        if let Some(note) = library_only {
+            let _ = r.response.clone().on_hover_text(note);
+        }
+        r
     });
     if let Some(edit) = edit.filter(|edit| edit.text != edit.start || edit.clears()) {
         let _ = app.run("photo.setMeta", json!({"ids": edit.targets.as_ref(), key: edit.text}));

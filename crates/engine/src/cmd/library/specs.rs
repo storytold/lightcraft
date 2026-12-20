@@ -991,7 +991,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Edit Info",
                 [],
                 None,
-                "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, filmStock?, filmCamera?, filmLens?, location?, city?, state?, country?, countryCode?: two letters (ISO 3166-1, e.g. FR; \"\" clears), gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]}",
+                "{ids?, title?, caption?, altText?, extendedDescription?, copyright?, copyrightStatus?: unknown|copyrighted|publicDomain, usageTerms?, copyrightUrl?, creator?, filmStock?, filmCamera?, filmLens?, location?, city?, state?, country?, countryCode?: two letters (ISO 3166-1, e.g. FR; \"\" clears), gps?: \"lat, lon\" | [lat, lon] | null, keywords?: [..], addKeywords?: [..], removeKeywords?: [..]} → {changed, note?} (note: countryCode is kept in the library only)",
                 has_selection,
                 |s, p| {
                     let strs = |k: &str| {
@@ -1112,7 +1112,11 @@ pub fn specs() -> Vec<CommandSpec> {
                     if n > 0 && !added.is_empty() {
                         crate::cmd::keywords::note_recent(s, &added);
                     }
-                    Ok(json!({"changed": n}))
+                    let mut out = json!({"changed": n});
+                    if country_code.is_some() {
+                        out["note"] = json!(format!("countryCode: {}", lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY));
+                    }
+                    Ok(out)
                 }
             )
         },

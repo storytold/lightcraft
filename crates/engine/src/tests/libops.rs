@@ -21,6 +21,17 @@ fn date_histogram_follows_the_view_even_when_it_is_not_sorted_by_date() {
     assert!(s.execute("library.dateHistogram", &json!({"by":"auto"})).is_err());
 }
 
+/// Files can't carry a country code yet, so setting one says so; other edits say nothing.
+#[test]
+fn set_meta_says_a_country_code_stays_in_the_library() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    let coded = s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "fr"})).unwrap();
+    assert!(coded["note"].as_str().is_some_and(|n| n.contains("countryCode")), "{coded}");
+    let plain = s.execute("photo.setMeta", &json!({"ids": [id], "city": "Paris"})).unwrap();
+    assert!(plain.get("note").is_none(), "{plain}");
+}
+
 /// Date headers follow the grid order and the sort's grouping.
 #[test]
 fn date_groups_follow_sort_and_grouping() {
