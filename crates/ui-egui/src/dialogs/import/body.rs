@@ -131,16 +131,23 @@ pub(super) fn dup_counts(d: &ImportDialog) -> (usize, usize, usize) {
 /// stopped at its limit, folders it couldn't read, files that are not a supported photo type.
 /// `None` when it left nothing out (the review then shows no line at all).
 pub(crate) fn scan_note(d: &ImportDialog) -> Option<String> {
+    scan_summary(d.scan_limited, d.unreadable, d.inaccessible, d.unsupported)
+}
+
+pub(super) fn scan_summary(limited: bool, unreadable: usize, inaccessible: usize, unsupported: usize) -> Option<String> {
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     let mut parts: Vec<String> = Vec::new();
-    if d.scan_limited {
+    if limited {
         parts.push(crate::i18n::tr("Stopped at the scan limit: there may be more photos").to_string());
     }
-    if d.unreadable > 0 {
-        parts.push(crate::i18n::tr_format!("{n} folder{} could not be read", plural(d.unreadable), n = d.unreadable));
+    if unreadable > 0 {
+        parts.push(crate::i18n::tr_format!("{n} folder{} could not be read", plural(unreadable), n = unreadable));
     }
-    if d.unsupported > 0 {
-        parts.push(crate::i18n::tr_format!("{n} file{} skipped (not a supported photo type)", plural(d.unsupported), n = d.unsupported));
+    if inaccessible > 0 {
+        parts.push(crate::i18n::tr_format!("{n} link target{} could not be read", plural(inaccessible), n = inaccessible));
+    }
+    if unsupported > 0 {
+        parts.push(crate::i18n::tr_format!("{n} file{} skipped (not a supported photo type)", plural(unsupported), n = unsupported));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }

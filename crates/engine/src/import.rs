@@ -70,8 +70,8 @@ pub use naming::{IMPORT_TOKENS, file_name, import_tag, uses_event};
 pub use reads::{MAX_SKIPPED, MAX_STUCK_READERS, ReadWatch, STALL_AFTER, StalledRead, StuckReaders};
 pub(crate) use scan::scan_files;
 pub use scan::{
-    ScanInput, ScanOutput, ScanProgress, browse_files, browse_order, browse_path, browse_queue, browse_queue_until, browse_spelling, scan,
-    scan_report, scan_with,
+    ScanInput, ScanOutput, ScanProgress, browse_files, browse_order, browse_path, browse_queue, browse_queue_until, browse_report, browse_spelling,
+    scan, scan_report, scan_with,
 };
 #[cfg(test)]
 use scan::{library_files, library_hashes};

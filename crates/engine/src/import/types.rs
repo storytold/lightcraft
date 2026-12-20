@@ -252,13 +252,16 @@ pub struct FileFacts {
     pub proraw_local_tone: bool,
 }
 
-/// Files an import's folder walk left out ([`super::Expansion::unreadable`], [`super::Expansion::unsupported`]).
+/// What an import's folder walk left out (see [`super::Expansion`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Skipped {
     /// Folders whose contents couldn't be listed.
     pub unreadable: usize,
     /// Files in the folders walked that are not a supported photo type (XMP sidecars not counted).
     pub unsupported: usize,
+    /// Links dropped after a target metadata error other than `NotFound`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub inaccessible: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
