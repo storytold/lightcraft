@@ -21,6 +21,10 @@ use super::{CommandSpec, always, bad, cmd};
 use crate::media::{FileProbe, ProbeInfo};
 use crate::{Result, Session};
 
+// Database stamps start with the lookup rules followed by a colon. This marker means a
+// replacement lookup has yet to read the file, even if it still has a working profile.
+const REPLACEMENT_PENDING: &str = "replacement-pending";
+
 /// A photo to probe again, and its file when listed (a result for a photo moved meanwhile is dropped).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Missing {
@@ -34,6 +38,8 @@ pub struct Missing {
     pub lookup: String,
     /// A routine retry for a partial automatic profile can fill a gap but must never remove an existing correction.
     pub complete_only: bool,
+    /// An unfinished replacement lookup, which can replace or remove an automatic profile.
+    pub replacement: bool,
     /// Listed by a library-wide sweep nobody asked for by photo (`ids` `None`). While the library's format upgrade is
     /// deferred, [`apply`] leaves such a photo alone when its lens data needs that upgrade to be saved, so the sweep
     /// never makes a save write the upgrade (or fail trying); it is listed again once the library is upgraded.
@@ -83,6 +89,10 @@ fn partial(p: &Photo) -> bool {
     p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database && l.warp.is_some() != l.vignette.is_some())
 }
 
+fn replacement_candidate(p: &Photo) -> bool {
+    p.embedded_lens.as_deref().map_or_else(|| p.meta.lens.trim().is_empty(), |l| l.source == LensSource::Database)
+}
+
 /// A name match can rule out a second correction without opening the raw. The fit itself depends on the shot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Coverage {
@@ -114,6 +124,7 @@ pub(crate) fn coverage(db: &lightcraft_lensdb::LensDb, camera: &str, lens_make: 
 /// every time a library opens. Photos asked for by id (Enable Lens Corrections ticked) are read regardless.
 /// A sweep also retries automatic profiles with only warp or only shading if the database offers both. A failed
 /// fit is remembered just like a miss. File corrections and manually chosen profiles never enter this retry.
+/// An unfinished replacement lookup is retried with replacement rules even on an ordinary sweep.
 /// No file-system calls.
 pub fn missing(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Vec<Missing> {
     missing_with(cat, ids, again, &crate::lens_profiles::stamp(db), |camera, lens_make, lens| coverage(db, camera, lens_make, lens))
@@ -152,25 +163,26 @@ fn list_missing(
         .map(|p| p.copy_of.and_then(|c| cat.photo(c)).map_or(&**p, |orig| &**orig))
         .filter(|p| p.develops_raw())
         .filter(|p| seen.insert(p.id))
-        .filter(|&p| {
+        .filter_map(|p| {
+            let path = p.library_file()?;
             let (camera, lens_make, lens) = (p.meta.camera.as_str(), p.meta.lens_make.trim(), p.meta.lens.trim());
             if sweep && p.lens_checked == checked {
-                return false;
+                return None;
             }
+            let replacement = (again || p.lens_checked == REPLACEMENT_PENDING) && replacement_candidate(p);
             let mut candidate = || *triples.entry((camera, lens_make, lens)).or_insert_with(|| known(camera, lens_make, lens));
-            match &p.embedded_lens {
-                None => (lens.is_empty() && again) || candidate() != Coverage::Unknown,
-                Some(l) if again => l.source == LensSource::Database,
-                Some(_) => sweep && partial(p) && candidate() == Coverage::WarpAndVignette,
-            }
-        })
-        .filter_map(|p| {
-            p.library_file().map(|path| Missing {
+            let eligible = replacement
+                || match &p.embedded_lens {
+                    None => candidate() != Coverage::Unknown,
+                    Some(_) => sweep && partial(p) && candidate() == Coverage::WarpAndVignette,
+                };
+            eligible.then(|| Missing {
                 id: p.id,
                 path: path.to_string(),
                 checked: checked.to_string(),
                 lookup: lookup_key(cat, p, copies),
-                complete_only: sweep && p.embedded_lens.is_some(),
+                complete_only: sweep && !replacement && p.embedded_lens.is_some(),
+                replacement,
                 automatic: ids.is_none(),
             })
         })
@@ -187,11 +199,26 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub fn new(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Self {
-        let copies = copies_of(cat);
-        let items =
-            list_missing(cat, ids, again, &crate::lens_profiles::stamp(db), &copies, |camera, lens_make, lens| coverage(db, camera, lens_make, lens));
-        Self { remaining: items.into_iter(), copies, revision: cat.revision }
+    pub fn new(s: &mut Session, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Result<Self> {
+        let copies = copies_of(&s.catalog);
+        let items = list_missing(&s.catalog, ids, again, &crate::lens_profiles::stamp(db), &copies, |camera, lens_make, lens| {
+            coverage(db, camera, lens_make, lens)
+        });
+        if again {
+            // Record the queue before any worker starts so even batches never handed to a
+            // worker stay eligible when this library is opened again.
+            for batch in items.chunks(crate::import::batch_size()) {
+                let ops: Vec<_> = batch
+                    .iter()
+                    .filter(|item| item.replacement && s.catalog.photo(item.id).is_some_and(|p| p.lens_checked != REPLACEMENT_PENDING))
+                    .map(|item| Op::SetLensChecked { id: item.id, checked: REPLACEMENT_PENDING.into() })
+                    .collect();
+                if !ops.is_empty() {
+                    s.apply_system(Op::Batch { ops })?;
+                }
+            }
+        }
+        Ok(Self { remaining: items.into_iter(), copies, revision: s.catalog.revision })
     }
 
     pub fn len(&self) -> usize {
@@ -202,8 +229,17 @@ impl Plan {
         self.len() == 0
     }
 
-    pub fn next_batch(&mut self) -> Vec<Missing> {
+    #[cfg(test)]
+    pub(crate) fn next_batch(&mut self) -> Vec<Missing> {
         self.remaining.by_ref().take(crate::import::batch_size()).collect()
+    }
+
+    /// Hand off the next batch, advancing only if the worker actually started.
+    pub fn try_start_batch<E>(&mut self, start: impl FnOnce(Vec<Missing>) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        let count = self.len().min(crate::import::batch_size());
+        start(self.remaining.as_slice()[..count].to_vec())?;
+        self.remaining.by_ref().take(count).for_each(drop);
+        Ok(())
     }
 
     pub fn apply(&mut self, s: &mut Session, results: Vec<Probed>) -> Result<Vec<PhotoId>> {
@@ -253,12 +289,10 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<Pho
         if s.catalog.photo(item.id).and_then(|p| p.library_file()) != Some(item.path.as_str()) {
             continue;
         }
-        // the file's lookup inputs changed while it was read (a reload cleared the stamp): the result read the old
-        // file, so it can't vouch for the new one. Its lens data still applies; only the stamp is withheld.
+        // The file's lookup inputs changed while it was read, so it can't vouch for the new one.
         let stale = !item.lookup.is_empty() && s.catalog.photo(item.id).is_some_and(|p| lookup_key(&s.catalog, p, copies) != item.lookup);
-        // An ordinary retry is additive. Never downgrade a working correction on an incomplete read,
-        // or overwrite a more recent lookup, a manual choice or a copy that now points elsewhere.
-        if item.complete_only && (stale || info.preview_only.is_some()) {
+        // Retries of working profiles must leave them and any pending marker alone on a preview-only or stale read.
+        if (item.complete_only || item.replacement) && (stale || info.preview_only.is_some()) {
             continue;
         }
         let incomplete = item.complete_only
@@ -266,6 +300,11 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<Pho
         let family = std::iter::once(item.id).chain(copies.get(&item.id).into_iter().flatten().copied());
         for id in family {
             let Some(p) = s.catalog.photo(id) else { continue };
+            if p.embedded_lens.as_deref().is_some_and(|l| l.source != LensSource::Database)
+                || (item.replacement && p.library_file() != Some(item.path.as_str()))
+            {
+                continue;
+            }
             if item.complete_only && !can_complete(p, &item, &info) {
                 // A partial photo whose file changed on disk (another hash or size) can't take this read's data. Stamp it
                 // like a full read that could not complete the profile, or every library open reads the raw again.

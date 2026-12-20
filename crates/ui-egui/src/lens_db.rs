@@ -13,11 +13,14 @@ use lightcraft_engine::activity::{Cancel, TaskGuard};
 use lightcraft_engine::cmd::{lens_refresh, recheck};
 use lightcraft_engine::media::FileProbe;
 use lightcraft_engine::{lens_profiles, lensfun_download};
+use web_time::{Duration, Instant};
 
 use crate::LightcraftApp;
 
 /// The activity stack's label while files are read for their lens.
 pub const LABEL: &str = "Looking up lens profiles";
+// Allow one delayed retry of a batch that could not start.
+const START_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 pub(crate) struct Lookup {
     key: (u64, u64, u64),
@@ -28,6 +31,7 @@ pub(crate) struct Lookup {
     done: Arc<AtomicUsize>,
     total: u64,
     found: usize,
+    retry_at: Option<Instant>,
 }
 
 /// Called every frame.
@@ -138,6 +142,10 @@ pub(crate) fn look_up_again(last: Option<(u64, u64, u64)>, key: (u64, u64, u64))
 
 /// Look the library's raws up again when the database changed, the library changed, or photos asked for it.
 fn refresh(app: &mut LightcraftApp) {
+    refresh_at(app, Instant::now(), start_batch);
+}
+
+fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut LightcraftApp, &mut Lookup) -> Result<(), String>) {
     let key = lookup_key(app);
     if let Some(job) = &app.lens_lookup {
         if job.key != key {
@@ -152,7 +160,14 @@ fn refresh(app: &mut LightcraftApp) {
         && job.key == key
     {
         if !job.guard.is_cancelled() && !job.plan.is_empty() {
-            start_batch(app, job);
+            if let Some(delay) = job.retry_at.and_then(|at| at.checked_duration_since(now)).filter(|d| !d.is_zero()) {
+                if let Some(ctx) = &app.tasks.repaint {
+                    ctx.request_repaint_after(delay);
+                }
+                app.lens_lookup = Some(job);
+                return;
+            }
+            launch_batch(app, job, now, start);
             return;
         }
         if let Some(ctx) = app.tasks.repaint.clone() {
@@ -173,11 +188,14 @@ fn refresh(app: &mut LightcraftApp) {
     app.ui.lens_refreshed = Some(key);
     let Some(probe) = recheck::file_probe(&app.session) else { return };
     let Some(db) = lens_profiles::database() else { return };
-    let plan = lens_refresh::Plan::new(&app.session.catalog, &db, ids.as_deref(), again);
-    start_lookup(app, key, plan, probe);
-}
-
-fn start_lookup(app: &mut LightcraftApp, key: (u64, u64, u64), plan: lens_refresh::Plan, probe: FileProbe) {
+    let plan = match lens_refresh::Plan::new(&mut app.session, &db, ids.as_deref(), again) {
+        Ok(plan) => plan,
+        Err(e) => {
+            log::warn!("lens profile lookup: {e}");
+            app.toast_error_now(crate::i18n::tr("Could not prepare the lens profile lookup."));
+            return;
+        }
+    };
     if plan.is_empty() {
         return;
     }
@@ -185,14 +203,34 @@ fn start_lookup(app: &mut LightcraftApp, key: (u64, u64, u64), plan: lens_refres
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = app.session.activity.start("lensLookup", LABEL, Cancel::Flag(cancel.clone()));
     guard.progress(0, total);
-    let job = Lookup { key, plan, probe, guard, cancel, done: Arc::new(AtomicUsize::new(0)), total, found: 0 };
-    start_batch(app, job);
+    let job = Lookup { key, plan, probe, guard, cancel, done: Arc::new(AtomicUsize::new(0)), total, found: 0, retry_at: None };
+    launch_batch(app, job, now, start);
 }
 
-fn start_batch(app: &mut LightcraftApp, mut job: Lookup) {
-    let batch = job.plan.next_batch();
+fn launch_batch(app: &mut LightcraftApp, mut job: Lookup, now: Instant, start: impl FnOnce(&mut LightcraftApp, &mut Lookup) -> Result<(), String>) {
+    match start(app, &mut job) {
+        Ok(()) => job.retry_at = None,
+        Err(e) => {
+            log::warn!("{e}");
+            if job.retry_at.is_some() {
+                app.toast_error_now(crate::i18n::tr_format!(
+                    "Could not finish looking up lens profiles ({found} found). Reopen the library to try again.",
+                    found = job.found
+                ));
+                return;
+            }
+            job.retry_at = Some(now + START_RETRY_DELAY);
+            app.toast_error_now(crate::i18n::tr("Could not start looking up lens profiles. Retrying shortly."));
+            if let Some(ctx) = &app.tasks.repaint {
+                ctx.request_repaint_after(START_RETRY_DELAY);
+            }
+        }
+    }
+    app.lens_lookup = Some(job);
+}
+
+fn start_batch(app: &mut LightcraftApp, job: &mut Lookup) -> Result<(), String> {
     let (key, probe, done, cancel) = (job.key, job.probe.clone(), job.done.clone(), job.cancel.clone());
-    let work = move || lens_refresh::probe_batch(&probe, batch, &done, &cancel);
     let finish = move |app: &mut LightcraftApp, _: &egui::Context, results| {
         // A library switch or database reload makes the whole batch stale. Cancellation alone
         // still keeps every finished read, including reads that were in progress when asked to stop.
@@ -209,10 +247,10 @@ fn start_batch(app: &mut LightcraftApp, mut job: Lookup) {
             }
         }
     };
-    match crate::tasks::spawn(app, LABEL, None, work, finish) {
-        Ok(()) => app.lens_lookup = Some(job),
-        Err(e) => log::warn!("{e}"),
-    }
+    job.plan.try_start_batch(|batch| {
+        let work = move || lens_refresh::probe_batch(&probe, batch, &done, &cancel);
+        crate::tasks::spawn(app, LABEL, None, work, finish)
+    })
 }
 
 /// The database's name for a lens, remembered per lens and database (the panel asks every frame; a search scores
@@ -271,9 +309,38 @@ pub fn readout(app: &LightcraftApp, p: &lightcraft_catalog::Photo) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::{LightcraftApp, Services};
     use lightcraft_develop::{EmbeddedLens, LensSource};
+
+    pub(crate) fn retry_a_failed_spawn(app: &mut LightcraftApp) {
+        use super::{LABEL, START_RETRY_DELAY, refresh_at, start_batch};
+        use std::sync::atomic::Ordering::Relaxed;
+        use web_time::Instant;
+
+        let job = app.lens_lookup.as_ref().unwrap();
+        let (remaining, done, found) = (job.plan.len(), job.done.load(Relaxed), job.found);
+        assert!(done > 0 && found > 0);
+        let now = Instant::now();
+        let mut unstarted = Vec::new();
+        refresh_at(app, now, |_, job| {
+            job.plan.try_start_batch(|batch| {
+                unstarted = batch;
+                Err("injected spawn failure".into())
+            })
+        });
+        assert!(!app.tasks.is_running(LABEL));
+        assert!(app.ui.toast.as_ref().unwrap().0.contains("Retrying"));
+        let job = app.lens_lookup.as_ref().unwrap();
+        assert_eq!((job.plan.len(), job.done.load(Relaxed), job.found), (remaining, done, found));
+        refresh_at(app, now, |_, _| panic!("retried before the delay"));
+        refresh_at(app, now + START_RETRY_DELAY, |app, job| {
+            assert_eq!(job.plan.try_start_batch(Err), Err(unstarted));
+            start_batch(app, job)
+        });
+        assert!(app.tasks.is_running(LABEL));
+        assert!(app.lens_lookup.as_ref().unwrap().plan.len() < remaining);
+    }
 
     /// The Optics panel says which profile is loaded and from where, or why there is none.
     #[test]

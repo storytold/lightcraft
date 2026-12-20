@@ -34,8 +34,12 @@ run time, never bundled and never committed. Adobe LCP profiles are never used.
 **Looking up lens profiles** shows how many files LightCraft has checked and how many it plans to check.
 To stop the lookup, use the × on its activity row. Reads already in progress can finish. LightCraft saves
 results in batches, so the next time you open the library it can skip files already checked against the same
-database. Files it couldn't read remain eligible for another check. The startup preference controls the offer
-to download the database. Turning it off still lets LightCraft use an installed database.
+database. If you stop the lookup after a database update or an original is offline, LightCraft keeps its existing correction
+and retries the unfinished lookup when you reopen the library. This includes photos with a complete profile
+from the previous database and photos that named no lens.
+
+The startup preference controls the offer to download the database. Turning it off still lets LightCraft
+use an installed database.
 
 When the database arrives (or changes), every library raw without a profile whose lens it knows is read again in the
 background and gets its profile; a photo still as imported gets the correction switched on, as import would, and an

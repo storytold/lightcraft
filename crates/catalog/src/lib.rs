@@ -261,8 +261,8 @@ pub enum Op {
         id: PhotoId,
         lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     },
-    /// Database and lookup rules used in a failed attempt to find or complete a lens profile (see
-    /// [`Photo::lens_checked`]; empty = none). Bookkeeping: nothing a tally or a render depends on.
+    /// Remember a lens lookup miss or pending database replacement (see [`Photo::lens_checked`]).
+    /// This bookkeeping affects neither tallies nor rendering.
     SetLensChecked {
         id: PhotoId,
         #[serde(default, skip_serializing_if = "String::is_empty")]

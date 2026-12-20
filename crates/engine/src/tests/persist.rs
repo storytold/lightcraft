@@ -288,7 +288,7 @@ fn automatic_lens_shading_waits_for_a_deferred_upgrade() {
 
     let result = |s: &Session| {
         let path = s.catalog.photo(id).unwrap().library_file().unwrap().to_string();
-        let item = Missing { id, path, checked: "stamp".into(), lookup: String::new(), complete_only: true, automatic: true };
+        let item = Missing { id, path, checked: "stamp".into(), lookup: String::new(), complete_only: true, replacement: false, automatic: true };
         vec![(item, Ok(ProbeInfo { embedded_lens: Some(complete), ..Default::default() }))]
     };
     let results = result(&s);

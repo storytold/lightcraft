@@ -88,6 +88,7 @@ fn each_result_reaches_its_photos_virtual_copies_and_no_others() {
             checked: String::new(),
             lookup: String::new(),
             complete_only: false,
+            replacement: false,
             automatic: false,
         };
         (m, Ok(crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() }))
@@ -178,6 +179,7 @@ fn photos_get_their_profile_when_the_database_arrives() {
         checked: "stale".into(),
         lookup: String::new(),
         complete_only: false,
+        replacement: false,
         automatic: false,
     };
     let ok = crate::media::ProbeInfo { embedded_lens: Some(lens(-0.01)), ..Default::default() };
@@ -202,7 +204,7 @@ fn cancelling_during_a_batch_keeps_reads_that_started_and_leaves_the_rest_eligib
         s.catalog.apply(Op::AddPhoto { photo: Box::new(raw(id, "50mm F1.8", false)) }).unwrap();
     }
     let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
-    let mut plan = Plan::new(&s.catalog, &db, None, false);
+    let mut plan = Plan::new(&mut s, &db, None, false).unwrap();
     let batch = plan.next_batch();
     let attempts = AtomicUsize::new(0);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -299,6 +301,7 @@ fn a_preview_only_result_is_not_remembered_as_a_lookup() {
         checked: "1:new".into(),
         lookup: String::new(),
         complete_only: false,
+        replacement: false,
         automatic: false,
     };
     let preview = crate::media::ProbeInfo { preview_only: Some("a raw variant we can't decode yet".into()), ..Default::default() };
@@ -1013,6 +1016,81 @@ fn a_replaced_database_looks_up_database_profiles_and_unnamed_photos_again() {
     assert_eq!(s.catalog.photo(PhotoId(3)).unwrap().meta.lens, "50mm F1.8", "the lens's name, read now");
     assert_eq!(lens_of(&s, PhotoId(4)), None, "a profile the database no longer gives is gone");
     assert!(s.undo.is_empty(), "bookkeeping, not an undo step");
+}
+
+#[test]
+fn a_replacement_lookup_resumes_failed_and_unstarted_files_after_reopen() {
+    use crate::cmd::lens_refresh::{Plan, missing};
+    use crate::library::LibraryStores;
+    use crate::media::ProbeInfo;
+    use lightcraft_catalog::{Journal, MemStore};
+
+    let store = MemStore::new();
+    let (mut journal, mut catalog, _) = Journal::open(Box::new(store.clone())).unwrap();
+    let complete = EmbeddedLens { vignette: Some(Default::default()), ..lens(-0.01) };
+    let batch_size = crate::import::batch_size() as u64;
+    let unread_profile = batch_size + 1;
+    let unnamed = batch_size + 2;
+    for n in 1..=unnamed {
+        let p = raw(n, if n == unnamed { "" } else { "50mm F1.8" }, false);
+        let p = if n <= 3 || n == unread_profile { with_lens(p, Some(complete), true) } else { p };
+        catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let original = raw(2, "50mm F1.8", false);
+    for (n, source) in [(unnamed + 1, LensSource::Chosen), (unnamed + 2, LensSource::File)] {
+        let mut copy = with_lens(raw(n, "50mm F1.8", false), Some(EmbeddedLens { source, ..complete }), true);
+        copy.copy_of = Some(original.id);
+        copy.source = original.source.clone();
+        catalog.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    }
+    journal.snapshot(&catalog).unwrap();
+    let open = || {
+        let mut session = Session::new();
+        let stores = LibraryStores { dir: "lens-lookup".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+        session.open_library_in(stores, false).unwrap();
+        session
+    };
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let mut s = open();
+    let mut plan = Plan::new(&mut s, &db, None, true).unwrap();
+    let first = plan.next_batch().into_iter().map(|item| {
+        let result = match item.id.0 {
+            1 => Ok(ProbeInfo { embedded_lens: Some(complete), ..Default::default() }),
+            2 => Err("offline".into()),
+            3 => Ok(ProbeInfo { preview_only: Some("unsupported raw".into()), ..Default::default() }),
+            _ => Ok(ProbeInfo::default()),
+        };
+        (item, result)
+    });
+    plan.apply(&mut s, first.collect()).unwrap();
+    drop(plan); // The rest of the sweep was stopped before another batch started.
+    s.persist().unwrap();
+    s.flush_log().unwrap();
+    drop(s);
+
+    let mut reopened = open();
+    assert_eq!(lens_of(&reopened, PhotoId(2)), Some(complete));
+    assert_eq!(lens_of(&reopened, PhotoId(3)), Some(complete), "a preview read keeps the previous profile");
+    let listed = missing(&reopened.catalog, &db, None, false);
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [2, 3, unread_profile, unnamed]);
+    let mut retry = Plan::new(&mut reopened, &db, None, false).unwrap();
+    let updated = EmbeddedLens { warp: lens(-0.03).warp, ..complete };
+    let results = retry.next_batch().into_iter().map(|item| {
+        let mut info = ProbeInfo::default();
+        match item.id.0 {
+            2 => info.embedded_lens = Some(updated),
+            id if id == unnamed => info.meta.lens = "50mm F1.8".into(),
+            _ => {}
+        }
+        (item, Ok(info))
+    });
+    retry.apply(&mut reopened, results.collect()).unwrap();
+    assert_eq!(lens_of(&reopened, PhotoId(2)), Some(updated), "the ordinary retry can update a complete profile");
+    assert_eq!(lens_of(&reopened, PhotoId(unread_profile)), None, "the ordinary retry can remove a superseded profile");
+    assert_eq!(reopened.catalog.photo(PhotoId(unnamed)).unwrap().meta.lens, "50mm F1.8");
+    assert_eq!(lens_of(&reopened, PhotoId(unnamed + 1)).unwrap().source, LensSource::Chosen);
+    assert_eq!(lens_of(&reopened, PhotoId(unnamed + 2)).unwrap().source, LensSource::File);
+    assert!(missing(&reopened.catalog, &db, None, false).is_empty(), "successful reads are not repeated");
 }
 
 /// Every render of a photo uses the one database profile the catalog holds for it: a fresh decode that looked the lens

@@ -102,7 +102,11 @@ fn cancelling_a_lookup_keeps_the_saved_batch_and_retries_only_unfinished_reads_o
         session
     };
     let mut app = crate::LightcraftApp::new(open(), Default::default());
-    app.session.media.file_probe = Some(Arc::new(|path| if path == "/photos/1.cr3" { Err("offline".into()) } else { Ok(ProbeInfo::default()) }));
+    app.session.media.file_probe = Some(Arc::new(|path| match path {
+        "/photos/1.cr3" => Err("offline".into()),
+        "/photos/2.cr3" => Ok(ProbeInfo { embedded_lens: Some(Default::default()), ..Default::default() }),
+        _ => Ok(ProbeInfo::default()),
+    }));
 
     let ctx = egui::Context::default();
     crate::lens_db::tick(&mut app);
@@ -124,10 +128,15 @@ fn cancelling_a_lookup_keeps_the_saved_batch_and_retries_only_unfinished_reads_o
     assert_eq!(progress.done as usize, catalog.len() - remaining.len() + 1, "count the failed attempt too");
     assert!(app.session.undo.is_empty());
 
+    crate::lens_db::tests::retry_a_failed_spawn(&mut app);
+    assert!(crate::tasks::wait_for(&mut app, &ctx, crate::lens_db::LABEL, Duration::from_secs(10)));
+    let after_retry = lens_refresh::missing(&app.session.catalog, &db, None, false);
+    assert!(after_retry.len() < remaining.len(), "the batch that failed to start was read on retry");
+
     assert_eq!(app.run("activity.cancel", json!({"id": row.id})).unwrap()["cancelled"], 1);
     crate::lens_db::tick(&mut app);
     crate::lens_db::tick(&mut app);
     assert!(app.session.activity.list().is_empty(), "the cancellation ends the lookup without restarting it");
     assert!(app.tasks.is_empty());
-    assert_eq!(lens_refresh::missing(&app.session.catalog, &db, None, false), remaining);
+    assert_eq!(lens_refresh::missing(&app.session.catalog, &db, None, false), after_retry);
 }
