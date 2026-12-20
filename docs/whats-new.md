@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Previews are built once
+- Background preparation now builds previews at the same size as File ▸ Previews ▸ Build Standard-Sized Previews
+  (the Settings → Performance size, else at least 2560 px), so that build skips them instead of rendering every one
+  again (issue #3947).
+- A library whose photos were prepared in the background before this change is prepared once more, at the new size,
+  the first time it is opened.
+
 ### Naming faces no longer makes the window wait
 - In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
   others stay where they are until the new order is ready. The comparisons with the other named people are reused.
