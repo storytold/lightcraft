@@ -1010,17 +1010,24 @@ pub fn detect_where(
             }
         }
     }
-    let mut groups: HashMap<u32, Vec<Cand>> = HashMap::new();
+    // in the order of their first candidates, which findings of equal strength keep when they are sorted:
+    // two runs on one scan cap the same ones
+    let mut groups: Vec<Vec<Cand>> = Vec::new();
+    let mut group_of: HashMap<u32, usize> = HashMap::new();
     for i in 0..cands.len() {
         if i % 8192 == 0 && cancel.load(Ordering::Relaxed) {
             return Found::default();
         }
         let r = dsu.find(i as u32);
-        groups.entry(r).or_default().push(cands[i]);
+        let g = *group_of.entry(r).or_insert(groups.len());
+        if g == groups.len() {
+            groups.push(Vec::new());
+        }
+        groups[g].push(cands[i]);
     }
     let mut skipped = Skipped::default();
     let comps: Vec<Vec<Cand>> = groups
-        .into_values()
+        .into_iter()
         .filter(|g| g.iter().any(|c| c.z >= th.z_hi))
         .filter(|g| {
             let ok = g.len() <= MAX_CANDIDATE;
@@ -1552,6 +1559,30 @@ mod tests {
         assert!(hi.findings.len() >= lo.findings.len() && !lo.findings.is_empty());
         for f in &lo.findings {
             assert!(hi.findings.iter().any(|g| (g.points[0].0 - f.points[0].0).hypot(g.points[0].1 - f.points[0].1) < 3.0), "{f:?}");
+        }
+    }
+
+    /// Equally strong specks keep one order, so a capped run repeats the same findings.
+    #[test]
+    fn equally_strong_findings_keep_their_order_under_the_cap() {
+        // the grain and the specks repeat every 64 pixels, the size of the blocks the noise is measured in
+        let tile = grain(11);
+        let mut img = Rgb32f::from_fn(W, H, |x, y| tile.data[(y % 64) * W + x % 64]);
+        let specks: Vec<(f32, f32)> = (0..6).map(|k| (96.0 + 64.0 * (k % 3) as f32, 96.0 + 64.0 * (k / 3) as f32)).collect();
+        for &(x, y) in &specks {
+            paint(&mut img, disc(x, y, 3.5), 0.6, ALL);
+        }
+        let all = run(&img, 50.0).findings;
+        assert!(all.len() == specks.len() && all.iter().all(|f| f.strength == all[0].strength), "six ties: {all:?}");
+        let capped = || {
+            let options = Options { sensitivity: 50.0, max_findings: 3, ..Default::default() };
+            let found = detect(&img, &options, &AtomicBool::new(false), &|_, _| {});
+            found.findings.iter().map(|f| f.points[0]).collect::<Vec<_>>()
+        };
+        let first = capped();
+        assert_eq!(first.len(), 3);
+        for _ in 0..8 {
+            assert_eq!(capped(), first);
         }
     }
 
