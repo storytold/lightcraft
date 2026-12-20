@@ -43,13 +43,19 @@ pub fn compare_pair(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
             return Some((a, b));
         }
     }
+    let (sel, cand) = pair_for_selection(app)?;
+    app.ui.compare = Some((sel.0, cand.0));
+    Some((sel, cand))
+}
+
+/// A pair for a new comparison, without opening it in the main view.
+pub(super) fn pair_for_selection(app: &mut LightcraftApp) -> Option<(PhotoId, PhotoId)> {
     let vis = app.session.visible_shared().1;
     let sel = app.session.active().or(vis.first().copied())?;
     let cand = app.session.selection.ids.iter().copied().find(|x| *x != sel).or_else(|| {
         let i = vis.iter().position(|x| *x == sel)?;
         vis.get(i + 1).or(i.checked_sub(1).and_then(|j| vis.get(j))).copied()
     })?;
-    app.ui.compare = Some((sel.0, cand.0));
     Some((sel, cand))
 }
 
@@ -59,13 +65,26 @@ pub fn enter_compare(app: &mut LightcraftApp) -> Result<Value, String> {
     let (a, b) = compare_pair(app).ok_or("Compare needs at least two photos")?;
     app.ui.view = ViewMode::Compare;
     // the candidate is active: rating/flag keys judge it against the select
-    select_pair(app, a, b, b);
+    select_pair(app, a, b, b, false)?;
     Ok(json!({"select": a.0, "candidate": b.0}))
 }
 
-fn select_pair(app: &mut LightcraftApp, a: PhotoId, b: PhotoId, active: PhotoId) {
-    app.ui.compare = Some((a.0, b.0));
-    let _ = app.session.execute("library.select", &json!({"ids": [a.0, b.0], "active": active.0}));
+fn select_pair(app: &mut LightcraftApp, a: PhotoId, b: PhotoId, active: PhotoId, keep_selection: bool) -> Result<(), String> {
+    let selection = if keep_selection {
+        // Survey and the second comparison are drawn from this selection. Add both
+        // sides, ending on the rating target, without replacing the other tiles.
+        let other = if active == a { b } else { a };
+        json!({"ids": [other, active], "mode": "add"})
+    } else {
+        json!({"ids": [a, b], "active": active})
+    };
+    let selected = app.session.execute("library.select", &selection);
+    // NotSaved leaves the new selection in memory. Keep the rating target
+    // visible even if saving an automatic version of the previous photo failed.
+    if matches!(selected, Ok(_) | Err(lightcraft_engine::EngineError::NotSaved(_))) {
+        app.ui.compare = Some((a.0, b.0));
+    }
+    selected.map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Move the candidate `d` photos through the view (skipping the select); it becomes active.
@@ -74,21 +93,21 @@ pub fn compare_step(app: &mut LightcraftApp, d: isize) -> Result<Value, String> 
     let vis: Vec<PhotoId> = app.session.visible_cloned().into_iter().filter(|x| *x != sel).collect();
     let Some(i) = vis.iter().position(|x| *x == cand).or(if vis.is_empty() { None } else { Some(0) }) else { return Ok(Value::Null) };
     let j = (i as isize + d).clamp(0, vis.len() as isize - 1) as usize;
-    select_pair(app, sel, vis[j], vis[j]);
+    select_pair(app, sel, vis[j], vis[j], false)?;
     Ok(json!({"candidate": vis[j].0}))
 }
 
 pub fn swap(app: &mut LightcraftApp) -> Result<Value, String> {
     let (a, b) = compare_pair(app).ok_or("nothing to compare")?;
     let active = app.session.active().unwrap_or(b);
-    select_pair(app, b, a, active);
+    select_pair(app, b, a, active, false)?;
     Ok(Value::Null)
 }
 
 /// Show photo `id` on one side of the pair: `side` "select" or "candidate", else the side that is
 /// active (the one the Edit panel and the rating keys act on). A photo already on the other side
 /// swaps the two. The photo becomes the active one, so what is edited is always on screen.
-pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>) -> Result<Value, String> {
+pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>, keep_selection: bool) -> Result<Value, String> {
     if app.session.catalog.photo(id).is_none_or(|p| p.deleted) {
         return Err(format!("no photo {}", id.0));
     }
@@ -105,7 +124,7 @@ pub fn set_photo(app: &mut LightcraftApp, id: PhotoId, side: Option<&str>) -> Re
         (true, false, false) => (id, cand),
         (false, false, false) => (sel, id),
     };
-    select_pair(app, a, b, id);
+    select_pair(app, a, b, id, keep_selection)?;
     Ok(json!({"select": a.0, "candidate": b.0}))
 }
 
@@ -140,23 +159,33 @@ pub fn make_select(app: &mut LightcraftApp) -> Result<Value, String> {
     let vis = app.session.visible_cloned();
     let i = vis.iter().position(|x| *x == b).unwrap_or(0);
     let next = vis.iter().skip(i + 1).chain(vis.iter().take(i).rev()).copied().find(|x| *x != b).ok_or("no next photo")?;
-    select_pair(app, b, next, next);
+    select_pair(app, b, next, next, false)?;
     Ok(json!({"select": b.0, "candidate": next.0}))
 }
 
 /// The photos a survey shows: the selection (in view order), or the active photo alone.
 pub fn survey_photos(app: &mut LightcraftApp) -> Vec<PhotoId> {
-    let vis = app.session.visible_cloned();
+    // Both windows can draw this selection every frame. Stop when the tiles
+    // are full instead of comparing every visible photo with every selection.
+    let vis = app.session.visible_shared().1;
     let sel = &app.session.selection;
-    let mut v: Vec<PhotoId> = vis.iter().copied().filter(|x| sel.contains(*x)).collect();
-    // selected photos hidden in the view (e.g. inside a collapsed stack) come last
-    let hidden: Vec<PhotoId> = sel.ids.iter().copied().filter(|x| !v.contains(x) && app.session.catalog.photo(*x).is_some()).collect();
-    v.extend(hidden);
-    if v.is_empty() {
-        v.extend(app.session.active());
+    let mut remaining: std::collections::HashSet<_> = sel.ids.iter().copied().collect();
+    let mut photos = Vec::new();
+    for &id in vis.iter() {
+        if photos.len() == SURVEY_MAX || remaining.is_empty() {
+            break;
+        }
+        if remaining.remove(&id) {
+            photos.push(id);
+        }
     }
-    v.truncate(SURVEY_MAX);
-    v
+    // Hidden photos (e.g. inside a collapsed stack) follow in selection order.
+    let slots = SURVEY_MAX - photos.len();
+    photos.extend(sel.ids.iter().copied().filter(|&id| remaining.contains(&id) && app.session.catalog.photo(id).is_some()).take(slots));
+    if photos.is_empty() {
+        photos.extend(app.session.active());
+    }
+    photos
 }
 
 /// Move the active photo `d` steps within the survey.
@@ -215,6 +244,7 @@ fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: 
 
 /// Ask for the thumbnail a tile shows until its render is there.
 pub(crate) fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
+    app.renderer.thumbs_in_use.insert(id);
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let bucket = lightcraft_engine::media::thumb_bucket(256);
     // (a thumbnail already failed at this size is not asked again: asking would replace the filmstrip's failure with the same one)
@@ -566,6 +596,33 @@ fn slot_index(s: Slot) -> u8 {
     }
 }
 
+/// The photo whose rating, flag and color label the menu of photo `id` shows and sets: in Compare and Survey `id`
+/// itself (a tile or its filmstrip thumbnail) when it is selected, as the keys judge the active photo; elsewhere the
+/// active photo.
+pub fn menu_photo(app: &LightcraftApp, id: PhotoId) -> Option<PhotoId> {
+    if culling(app) && app.session.selection.contains(id) { Some(id) } else { app.session.active() }
+}
+
+/// Before a rating, flag or color label row of photo `id`'s menu runs in Compare or Survey, make `id` the active
+/// photo when it is selected, so the row judges the photo that was right-clicked and Auto Advance moves on from it.
+/// The selection stays and goes through `library.select`, as a click does (the active mask and spot of the old photo
+/// are dropped). Only a chosen row does this: opening the menu and closing it changes nothing.
+///
+/// Returns whether the row may run: `false` when `id` could not be made active (the refusal is shown), so the row never
+/// judges the photo that was active before. Only ids still in the library are kept: `library.select` refuses the whole
+/// call for one that is gone (a selection can still hold the photos of an import that was undone).
+pub fn activate_for_menu(app: &mut LightcraftApp, ctx: &egui::Context, id: PhotoId) -> bool {
+    if !culling(app) || app.session.active() == Some(id) || !app.session.selection.contains(id) {
+        return true;
+    }
+    let ids: Vec<u64> = app.session.selection.ids.iter().filter(|p| app.session.catalog.photo(**p).is_some()).map(|p| p.0).collect();
+    if let Err(e) = app.run("library.select", json!({"ids": ids, "active": id.0})) {
+        app.toast_error(ctx, e);
+        return false;
+    }
+    app.session.active() == Some(id)
+}
+
 /// Keep automation on the actual SDK response; measuring a popup must not publish hits or act.
 fn compare_action(ui: &mut egui::Ui, id: &'static str, label: &'static str) -> bool {
     let shown = MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(id).enabled(ui.is_enabled()).show(ui);
@@ -606,8 +663,10 @@ pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         if i == 1 {
             app.image_rect = Some(img);
         }
-        if resp.clicked() {
-            select_pair(app, sel, cand, id);
+        if resp.clicked()
+            && let Err(error) = select_pair(app, sel, cand, id, false)
+        {
+            app.toast(ui.ctx(), error);
         }
         if resp.double_clicked() {
             app.ui.zoom = if app.ui.zoom == Zoom::Fit { Zoom::Percent(100.0) } else { Zoom::Fit };

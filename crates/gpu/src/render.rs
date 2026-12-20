@@ -937,6 +937,7 @@ pub fn render(
         hs_range: plan.hs_range,
         space: req.space,
         draft: req.quality == lightcraft_pipeline::Quality::Draft,
+        profile_look_applied: plan.profile_look_applied,
     });
     // soft proofing as the CPU's `finish` sets it up (an output-device table never gets here: see `render`)
     fp.proof = req.proof.map(|pr| pr.params(req.space));
@@ -1048,7 +1049,7 @@ pub fn render(
     // without reporting it — issue #78's all-black exports).
     let unwritten = unwritten(&image.data);
     if unwritten > 0 {
-        fail(FailKind::Fatal, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
+        fail(FailKind::Incomplete, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
         return None;
     }
     let region = plan.keep.map_or((0, 0, w, h), |k| (k.x, k.y, k.w, k.h));
@@ -1099,7 +1100,7 @@ fn read_deep(cx: &mut Cx<'_>, out: &Buf, plan: &Plan<'_>, req: &RenderRequest) -
     }
     let unwritten = words.as_chunks::<3>().0.iter().filter(|p| p.iter().any(|v| v & DEEP_WRITTEN == 0)).count();
     if unwritten > 0 {
-        fail(FailKind::Fatal, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
+        fail(FailKind::Incomplete, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
         return None;
     }
     let samples = words.into_iter().map(|v| f32::from_bits(v & !DEEP_WRITTEN)).collect();
@@ -1130,7 +1131,7 @@ fn to_texture(cx: &mut Cx<'_>, out: &Buf, w: usize, h: usize) -> Option<(Display
         return None;
     }
     if left > 0 {
-        fail(FailKind::Fatal, format!("the GPU returned an incomplete image ({left} of {n} pixels unwritten)"));
+        fail(FailKind::Incomplete, format!("the GPU returned an incomplete image ({left} of {n} pixels unwritten)"));
         return None;
     }
     if n >= 4096 && [&histogram.r, &histogram.g, &histogram.b].iter().all(|c| c.first() == Some(&histogram.total)) {

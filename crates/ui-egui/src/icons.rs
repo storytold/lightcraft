@@ -16,6 +16,8 @@ pub enum Icon {
     Cloud,
     Sliders,
     Crop,
+    LockClosed,
+    LockOpen,
     Eraser,
     Mask,
     Eye,
@@ -79,6 +81,12 @@ pub enum Icon {
     RotateDrag,
     Flip,
     Invert,
+    /// Two overlapping discs, all filled: the mask grows by the new part.
+    MaskAdd,
+    /// A disc with a bite taken out by a second, outlined one: the new part is cut away.
+    MaskSubtract,
+    /// Two outlined discs with the overlap filled: only where both apply.
+    MaskIntersect,
     Dots,
     Video,
     Heart,
@@ -104,6 +112,8 @@ pub enum Icon {
     GradeHighlights,
     /// Appearance Mode ▸ Auto (follow the system): a monitor on its stand.
     Monitor,
+    /// Second display: a monitor on its stand with a vector-drawn numeral 2.
+    SecondWindow,
     /// Appearance Mode ▸ Light: a sun (a disc with eight rays).
     Sun,
     /// Appearance Mode ▸ Dark: a crescent moon.
@@ -114,7 +124,14 @@ pub enum Icon {
     Warning,
     /// A virtual copy: a page with a folded corner.
     VirtualCopy,
+    /// Auto Fix (#4856): a magic wand, a diagonal stick with sparkles round its tip.
+    Wand,
 }
+
+/// The circles of the mask Add, Subtract and Intersect icons: their radius and their centres' x.
+const PAIR_R: f32 = 5.75;
+const PAIR_L: f32 = 7.75;
+const PAIR_R_X: f32 = 12.25;
 
 struct Pen<'a> {
     p: &'a Painter,
@@ -157,6 +174,22 @@ impl Pen<'_> {
     fn rect_fill(&self, x0: f32, y0: f32, x1: f32, y1: f32, round: f32) {
         self.p.rect_filled(Rect::from_min_max(self.pt(x0, y0), self.pt(x1, y1)), round * self.k, self.s.color);
     }
+    /// Points around a circle, for the mask icons, which draw every circle from the same points so that filled and
+    /// outlined circles come out the same size.
+    fn round(&self, cx: f32, cy: f32, r: f32) -> Vec<Pos2> {
+        (0..48)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::TAU / 48.0;
+                self.pt(cx + r * a.cos(), cy + r * a.sin())
+            })
+            .collect()
+    }
+    fn ring(&self, cx: f32, cy: f32, r: f32) {
+        self.p.add(Shape::closed_line(self.round(cx, cy, r), self.s));
+    }
+    fn disc(&self, cx: f32, cy: f32, r: f32) {
+        self.p.add(Shape::convex_polygon(self.round(cx, cy, r), self.s.color, Stroke::NONE));
+    }
     fn arc(&self, cx: f32, cy: f32, r: f32, a0: f32, a1: f32) {
         let n = 24;
         let v: Vec<(f32, f32)> = (0..=n)
@@ -174,6 +207,18 @@ fn star_pts(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
         .map(|i| {
             let a = (-90.0 + i as f32 * 36.0f32).to_radians();
             let rr = if i % 2 == 0 { r } else { r * 0.45 };
+            (cx + rr * a.cos(), cy + rr * a.sin())
+        })
+        .collect()
+}
+
+/// A four-pointed sparkle round (`cx`, `cy`): points of radius `r` up, right, down and left,
+/// pinched to a third of it between them.
+fn sparkle_pts(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
+    (0..8)
+        .map(|i| {
+            let a = (-90.0 + i as f32 * 45.0f32).to_radians();
+            let rr = if i % 2 == 0 { r } else { r * 0.3 };
             (cx + rr * a.cos(), cy + rr * a.sin())
         })
         .collect()
@@ -221,6 +266,12 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.rect(2.5, 3.5, 17.5, 13.5, 1.5);
             pen.line(&[(10.0, 13.5), (10.0, 16.5)]);
             pen.line(&[(6.5, 16.5), (13.5, 16.5)]);
+        }
+        SecondWindow => {
+            pen.rect(1.5, 2.0, 18.5, 15.0, 1.5);
+            pen.line(&[(10.0, 15.0), (10.0, 18.0)]);
+            pen.line(&[(6.0, 18.0), (14.0, 18.0)]);
+            pen.line(&[(7.5, 6.5), (8.5, 5.0), (11.5, 5.0), (12.5, 6.5), (12.5, 8.0), (7.5, 12.0), (12.5, 12.0)]);
         }
         Sun => {
             pen.circle(10.0, 10.0, 3.2);
@@ -280,6 +331,18 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(6.0, 2.5), (6.0, 14.0), (17.5, 14.0)]);
             pen.line(&[(2.5, 6.0), (14.0, 6.0), (14.0, 17.5)]);
             pen.line(&[(15.5, 2.0), (17.5, 4.0), (15.5, 6.0)]);
+        }
+        LockClosed | LockOpen => {
+            pen.rect(3.5, 9.0, 16.5, 17.5, 1.8);
+            pen.dot(10.0, 12.5, 1.1);
+            pen.line(&[(10.0, 12.5), (10.0, 14.5)]);
+            let closed = icon == LockClosed;
+            let x = if closed { 10.0 } else { 6.0 };
+            pen.arc(x, 5.5, 3.5, 180.0, 360.0);
+            pen.line(&[(x + 3.5, 5.5), (x + 3.5, 9.0)]);
+            if closed {
+                pen.line(&[(x - 3.5, 5.5), (x - 3.5, 9.0)]);
+            }
         }
         Eraser => {
             pen.closed(&[(3.0, 12.0), (10.0, 5.0), (16.0, 11.0), (11.0, 16.0), (7.0, 16.0)]);
@@ -371,6 +434,18 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.closed(&[(10.0, 3.0), (17.5, 16.5), (2.5, 16.5)]);
             pen.line(&[(10.0, 8.0), (10.0, 11.8)]);
             pen.dot(10.0, 14.1, 0.9);
+        }
+        Wand => {
+            // the stick, from the bottom left up to its tip, with a band just below the tip
+            pen.line(&[(3.5, 16.5), (11.5, 8.5)]);
+            pen.line(&[(9.6, 8.6), (11.4, 10.4)]);
+            // sparkles: a large one past the tip, two small ones either side
+            for (cx, cy, r) in [(14.5, 5.5, 3.6), (17.2, 11.0, 1.8), (8.8, 3.4, 1.8)] {
+                let pts = sparkle_pts(cx, cy, r);
+                for i in 0..8 {
+                    pen.fill(&[(cx, cy), pts[i], pts[(i + 1) % 8]], color);
+                }
+            }
         }
         VirtualCopy => {
             // a page whose top right corner is folded down
@@ -574,8 +649,11 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.arc(10.0, 16.0, 4.5, 215.0, 325.0);
         }
         Picker => {
-            pen.line(&[(4.0, 16.0), (11.5, 8.5)]);
-            pen.closed(&[(11.0, 5.0), (15.0, 9.0), (17.0, 7.0), (13.0, 3.0)]);
+            // An eyedropper pointing down-left: a round bulb, a collar across the stem, a glass tube and its tip
+            pen.dot(14.8, 5.2, 3.2);
+            pen.line(&[(10.4, 5.2), (14.8, 9.6)]);
+            pen.closed(&[(11.8, 6.6), (13.4, 8.2), (6.2, 15.4), (4.6, 13.8)]);
+            pen.line(&[(5.4, 14.6), (3.0, 17.0)]);
         }
         Rotate => {
             pen.arc(10.0, 10.0, 6.5, 200.0, 470.0);
@@ -593,19 +671,71 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.fill(&[(12.0, 5.0), (12.0, 15.0), (17.0, 15.0)], color);
         }
         Invert => {
-            pen.circle(10.0, 10.0, 7.0);
+            // as tall as the two-circle mask icons beside it
+            pen.ring(10.0, 10.0, PAIR_R);
             pen.p.add(Shape::convex_polygon(
                 (0..=16)
                     .map(|i| {
                         pen.pt(
-                            10.0 + 7.0 * ((90.0 + i as f32 * 180.0 / 16.0f32).to_radians()).cos(),
-                            10.0 + 7.0 * ((90.0 + i as f32 * 180.0 / 16.0f32).to_radians()).sin(),
+                            10.0 + PAIR_R * ((90.0 + i as f32 * 180.0 / 16.0f32).to_radians()).cos(),
+                            10.0 + PAIR_R * ((90.0 + i as f32 * 180.0 / 16.0f32).to_radians()).sin(),
                         )
                     })
                     .collect(),
                 color,
                 Stroke::NONE,
             ));
+        }
+        // The three two-circle icons share one pair of circles, sized so they fill as much of the grid as Invert's
+        // disc. Filled parts reach the outer edge of the outlines (radius plus half the stroke), so a filled
+        // circle looks as big as an outlined one.
+        MaskAdd => {
+            pen.disc(PAIR_L, 10.0, PAIR_R + 0.75);
+            pen.disc(PAIR_R_X, 10.0, PAIR_R + 0.75);
+        }
+        MaskSubtract => {
+            // The left disc less the right one: a strip of triangles between the left circle's outer arc and the right
+            // circle's arc inside it, so no face colour has to be painted over the bite. A mesh has no smoothed edge,
+            // so outlines are drawn over its edges.
+            let theta = ((PAIR_R_X - PAIR_L) / 2.0 / PAIR_R).acos();
+            let n = 32;
+            let at = |cx: f32, from: f32, span: f32, i: usize| {
+                let t = from + span * i as f32 / n as f32;
+                pen.pt(cx + PAIR_R * t.cos(), 10.0 + PAIR_R * t.sin())
+            };
+            let mut mesh = egui::epaint::Mesh::default();
+            for i in 0..=n {
+                mesh.colored_vertex(at(PAIR_L, theta, std::f32::consts::TAU - 2.0 * theta, i), color);
+                mesh.colored_vertex(at(PAIR_R_X, std::f32::consts::PI - theta, 2.0 * theta, i), color);
+            }
+            for i in 0..n as u32 {
+                let q = 2 * i;
+                mesh.add_triangle(q, q + 1, q + 2);
+                mesh.add_triangle(q + 1, q + 2, q + 3);
+            }
+            pen.p.add(Shape::mesh(mesh));
+            // the left circle's outline only outside the right one, so the empty circle has nothing drawn inside it
+            let deg = theta.to_degrees();
+            pen.arc(PAIR_L, 10.0, PAIR_R, deg, 360.0 - deg);
+            pen.ring(PAIR_R_X, 10.0, PAIR_R);
+        }
+        MaskIntersect => {
+            // The lens is convex: the left circle's arc inside the right one, then the right circle's inside the left.
+            let theta = ((PAIR_R_X - PAIR_L) / 2.0 / PAIR_R).acos();
+            let n = 12;
+            let arc = |from: f32, cx: f32| -> Vec<Pos2> {
+                (0..=n)
+                    .map(|i| {
+                        let a = from + 2.0 * theta * i as f32 / n as f32;
+                        pen.pt(cx + PAIR_R * a.cos(), 10.0 + PAIR_R * a.sin())
+                    })
+                    .collect()
+            };
+            let mut lens = arc(-theta, PAIR_L);
+            lens.extend(arc(std::f32::consts::PI - theta, PAIR_R_X));
+            pen.p.add(Shape::convex_polygon(lens, color, Stroke::NONE));
+            pen.ring(PAIR_L, 10.0, PAIR_R);
+            pen.ring(PAIR_R_X, 10.0, PAIR_R);
         }
         Video => {
             pen.rect(2.5, 5.0, 13.0, 15.0, 1.5);
@@ -664,6 +794,24 @@ mod tests {
                 assert!(upper.abs_diff(lower) < upper / 20, "arrowhead must be symmetric at scale {scale}: {upper} above, {lower} below");
             }
         }
+    }
+
+    #[test]
+    fn wand_has_its_stick_and_its_sparkles() {
+        let mut view = crate::headless::HeadlessView::new();
+        let raw = crate::headless::HeadlessView::raw_input(vec2(40.0, 40.0), 1.0, 0.0, vec![]);
+        view.run(raw, |ui| {
+            ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::BLACK);
+            paint(ui.painter(), Rect::from_min_size(pos2(0.0, 0.0), vec2(40.0, 40.0)), Icon::Wand, Color32::WHITE);
+        });
+        let image = view.paint(&Default::default());
+        let w = image.size[0];
+        let lit = |x0: usize, y0: usize, x1: usize, y1: usize| -> u64 {
+            (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).map(|(x, y)| u64::from(image.pixels[y * w + x].r())).sum()
+        };
+        // the stick runs through the bottom left quarter, the large sparkle sits in the top right
+        assert!(lit(4, 22, 18, 36) > 0, "the stick must render");
+        assert!(lit(22, 4, 36, 18) > 0, "the sparkle must render");
     }
 
     /// The targeted-adjustment glyph is a ring with a dot, centred in its box. It used to carry a

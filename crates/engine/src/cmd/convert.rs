@@ -239,7 +239,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             ]));
             continue;
         }
-        let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
+        let packet = s.sidecar_packet_of(&ph);
         // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
         // file), or a deleted record of only having browsed it in Local (restoring that one would do the same),
         // other than this photo and its virtual copies, that is on the DNG.
@@ -1287,7 +1287,7 @@ mod tests {
     fn corpus_reload_corrects_an_rw2_catalogued_without_lens_data() {
         let root = std::env::var_os("LIGHTCRAFT_CORPUS")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
+            .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
         let f = root.join("raw/rw2-panasonic-gx80.rw2");
         if !f.exists() {
             lightcraft_testkit::skip!(Corpus, "{} absent", f.display());

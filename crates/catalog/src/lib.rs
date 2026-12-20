@@ -89,6 +89,21 @@ pub type Result<T> = std::result::Result<T, CatalogError>;
 /// Maximum History entries kept per photo.
 pub const HISTORY_LIMIT: usize = 200;
 
+/// The label of the History step a photo's first edit in History adds at the bottom: the photo's settings before that
+/// edit, to go back to (#4203), marked [`HistoryStep::start`]. Trimming to [`HISTORY_LIMIT`] keeps it and drops the
+/// oldest edits after it. The engine refuses this label for an edit; an older version did not, so its catalogs and
+/// journals can hold an ordinary edit labelled this way, unmarked, which History keeps and trims as an edit.
+pub const IMPORT_STEP: &str = "Import";
+
+/// The History steps to drop so that `history` keeps [`HISTORY_LIMIT`]: the oldest, except a starting step
+/// ([`HistoryStep::start`]) at the bottom, which stays (with a limit of at least two, there is always an edit to drop
+/// instead).
+pub(crate) fn history_overflow(history: &[HistoryStep]) -> std::ops::Range<usize> {
+    let n = history.len().saturating_sub(HISTORY_LIMIT);
+    let from = usize::from(n > 0 && history.first().is_some_and(|s| s.start));
+    from..from + n
+}
+
 /// Every catalog mutation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
@@ -253,6 +268,14 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         checked: String,
     },
+    /// The photo's profile when another app's XMP sidecar (one without LightCraft's develop settings) was last read into
+    /// it ([`Photo::sidecar_read_profile`]; `None` = none since, or a save wrote LightCraft's settings over it).
+    /// Bookkeeping: nothing a tally or a render depends on.
+    SetSidecarReadProfile {
+        id: PhotoId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+    },
     /// A raw's as-shot white balance (Kelvin, tint) as its file reads now: what a decode or Reload finds when the
     /// camera's colour matrices give the file a Kelvin scale it was imported without (issue #730). Bookkeeping,
     /// not an edit: the look does not change, only the As Shot readout.
@@ -382,6 +405,34 @@ impl Aspects {
 
 /// The most photos remembered as touched; older changes are then answered with "anything may have changed".
 const MAX_TOUCHED: usize = 8192;
+
+/// The names Lightroom Classic's default colour label set gives the colours in German, French,
+/// Spanish and Italian, as it writes them into a catalog (`Adobe_images.colorLabels`) and into
+/// `xmp:Label` (issue #4560). The set takes the names in the interface language when it is chosen and
+/// keeps them, so a catalog made in German says `Rot` for red. Observed, not derived: the Spanish and
+/// Italian names are feminine (`Roja`, `Rossa`). No name stands for two colours; Italian green is
+/// Spanish `Verde`.
+const LIGHTROOM_LABEL_NAMES: [(&str, ColorLabel); 19] = [
+    ("Rot", ColorLabel::Red),
+    ("Gelb", ColorLabel::Yellow),
+    ("Grün", ColorLabel::Green),
+    ("Blau", ColorLabel::Blue),
+    ("Lila", ColorLabel::Purple),
+    ("Rouge", ColorLabel::Red),
+    ("Jaune", ColorLabel::Yellow),
+    ("Vert", ColorLabel::Green),
+    ("Bleu", ColorLabel::Blue),
+    ("Violet", ColorLabel::Purple),
+    ("Roja", ColorLabel::Red),
+    ("Amarilla", ColorLabel::Yellow),
+    ("Verde", ColorLabel::Green),
+    ("Azul", ColorLabel::Blue),
+    ("Púrpura", ColorLabel::Purple),
+    ("Rossa", ColorLabel::Red),
+    ("Gialla", ColorLabel::Yellow),
+    ("Blu", ColorLabel::Blue),
+    ("Viola", ColorLabel::Purple),
+];
 
 /// [`Catalog::plans`] as last worked out: derived from the albums, like [`index::Indexes`], so no
 /// part of what a catalog is; a copy starts without it.
@@ -691,16 +742,18 @@ impl Catalog {
         out
     }
 
-    /// A loop through `filter`'s own album field (not its rules): smart album `owner` filtered to
-    /// itself, or to an album that leads back to it.
+    /// What is wrong with `filter`'s own album field (not its rules): it names an album that is
+    /// gone (a view of an album, saved as a smart album, after that album was deleted), or, for
+    /// smart album `owner`, itself or an album that leads back to it.
     pub fn album_filter_problem(&self, filter: &Filter, owner: Option<AlbumId>) -> Option<rules::Problem> {
-        let (a, owner) = (filter.album?, owner?);
-        (a == owner || self.album_reaches(a, owner)).then(|| rules::Problem {
-            path: Vec::new(),
-            field: Some("album".into()),
-            issue: rules::Issue::AlbumLoop,
-            message: format!("its album filter (album {}) would make this album include itself", a.0),
-        })
+        let a = filter.album?;
+        let problem = |issue, message| rules::Problem { path: Vec::new(), field: Some("album".into()), issue, message };
+        if !self.albums.contains_key(&a) {
+            return Some(problem(rules::Issue::NoSuchAlbum, format!("its album filter names album {}, which is gone", a.0)));
+        }
+        let owner = owner?;
+        (a == owner || self.album_reaches(a, owner))
+            .then(|| problem(rules::Issue::AlbumLoop, format!("its album filter (album {}) would make this album include itself", a.0)))
     }
 
     /// The photos of an album: the stored list, or a smart album's current matches (id order).
@@ -761,12 +814,18 @@ impl Catalog {
     pub fn custom_label_name(&self, l: ColorLabel) -> Option<&str> {
         self.label_names.get(&l).map(String::as_str)
     }
-    /// The label a name stands for: a custom name first, then a colour's own name (any case).
+    /// The label a name stands for: a custom name first, then a colour's own name, then the name
+    /// Lightroom's default label set gives it in another language (any case).
     pub fn label_from_name(&self, name: &str) -> Option<ColorLabel> {
         let name = name.trim();
         // any case, accents included (Été / été), as rules compare names
         let name_lower = name.to_lowercase();
-        self.label_names.iter().find(|(_, n)| n.trim().to_lowercase() == name_lower).map(|(l, _)| *l).or_else(|| ColorLabel::parse(name))
+        self.label_names
+            .iter()
+            .find(|(_, n)| n.trim().to_lowercase() == name_lower)
+            .map(|(l, _)| *l)
+            .or_else(|| ColorLabel::parse(name))
+            .or_else(|| LIGHTROOM_LABEL_NAMES.iter().find(|(n, _)| n.to_lowercase() == name_lower).map(|(_, l)| *l))
     }
 
     // ---- writes
@@ -1006,7 +1065,7 @@ impl Catalog {
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
-            Op::SetLensChecked { .. } => self.changes.now = Aspects::NONE,
+            Op::SetLensChecked { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1106,6 +1165,19 @@ impl Catalog {
             }
             Op::PushHistory { id, mut step } => {
                 let p = self.photo_mut(id)?;
+                // a batch naming one photo twice prepares both edits from the same empty History, so its second
+                // Import step repeats the first one, and would hold a state the photo no longer had: skip it. That
+                // happens right after the batch's first edit, so the cursor is at the newest step, and the photo has
+                // moved on from the Import step unless the edit changed nothing, when the newest step holds it too.
+                // Any other step is kept, such as an edit an older version let a caller label Import (unmarked),
+                // replayed from its journal
+                let repeats_import = step.start
+                    && p.history_cursor.is_none()
+                    && p.history.first().is_some_and(|first| first.start && *first.settings == *step.settings)
+                    && (*p.develop != *step.settings || p.history.last().is_some_and(|last| *last.settings == *step.settings));
+                if repeats_import {
+                    return Ok(Op::SetHistory { id, history: p.history.clone() });
+                }
                 shared::Anchor::new(p.develop.clone()).step(&mut step);
                 let old = p.history.clone();
                 let old_cursor = p.history_cursor.take();
@@ -1114,10 +1186,8 @@ impl Catalog {
                     p.history.truncate(c.saturating_add(1));
                 }
                 p.history.push(step);
-                if p.history.len() > HISTORY_LIMIT {
-                    let n = p.history.len() - HISTORY_LIMIT;
-                    p.history.drain(..n);
-                }
+                let drop = history_overflow(&p.history);
+                p.history.drain(drop);
                 if old_cursor.is_none() {
                     Op::SetHistory { id, history: old }
                 } else {
@@ -1296,6 +1366,10 @@ impl Catalog {
             Op::SetLensChecked { id, checked } => {
                 let p = self.photo_mut(id)?;
                 Op::SetLensChecked { id, checked: std::mem::replace(&mut p.lens_checked, checked) }
+            }
+            Op::SetSidecarReadProfile { id, profile } => {
+                let p = self.photo_mut(id)?;
+                Op::SetSidecarReadProfile { id, profile: std::mem::replace(&mut p.sidecar_read_profile, profile) }
             }
             Op::SetAsShotWb { id, wb } => {
                 if wb.is_some_and(|(t, tint)| !(t.is_finite() && tint.is_finite())) {
@@ -1628,6 +1702,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetContent { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetLensChecked { .. }
+        | Op::SetSidecarReadProfile { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetSourceWb { .. }
         | Op::SetRating { .. }
@@ -1801,6 +1876,8 @@ mod tests_log_thread;
 mod tests_looping_albums;
 #[cfg(test)]
 mod tests_opened_folder;
+#[cfg(test)]
+mod tests_policy;
 #[cfg(test)]
 mod tests_repair;
 #[cfg(test)]

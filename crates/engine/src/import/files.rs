@@ -692,6 +692,9 @@ mod prepared_tests {
             sidecar: None,
             placed: None,
             backup: None,
+            written: Vec::new(),
+            auto_read: None,
+            scan: None,
         };
         let mut prepared = Prepared {
             scanned: 2,

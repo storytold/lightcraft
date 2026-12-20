@@ -712,6 +712,73 @@ fn foreign_profile_and_upright_import_diagnostics_are_actionable() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// Unmapped XMP splits into adjustments that may make the photo differ and non-rendering
+/// bookkeeping that cannot: each kind is its own report warning with its own code (#3050).
+#[test]
+fn digests_report_as_skipped_metadata_next_to_real_adjustments() {
+    let src = temp_dir("xmp-metadata-split");
+    let both = src.join("both.png");
+    write_png(&both, 6);
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+        crs:Exposure2012="0.50" crs:ColorVariance="-50" crs:AutoToneDigest="0123456789ABCDEF0123456789ABCDEF"/>
+    </rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(src.join("both.xmp"), xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [both.to_string_lossy()]})).unwrap();
+    let warnings = r["warnings"].as_array().unwrap();
+    let adjustment = warnings.iter().find(|w| w["code"] == "unmappedXmp").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(adjustment["fields"], json!(["ColorVariance"]), "{r}");
+    let metadata = warnings.iter().find(|w| w["code"] == "skippedXmpMetadata").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(metadata["fields"], json!(["AutoToneDigest"]), "{r}");
+    assert_eq!(warnings.len(), 2, "each kind is one warning: {r}");
+
+    // A packet with only bookkeeping never claims an adjustment was dropped.
+    let quiet = src.join("quiet.png");
+    write_png(&quiet, 7);
+    std::fs::write(
+        src.join("quiet.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+        crs:Exposure2012="0.50" crs:AutoToneDigest="FEDCBA9876543210FEDCBA9876543210"
+        crs:AutoToneDigestNoSat="0123456789ABCDEF0123456789ABCDEF"/>
+    </rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let r2 = s.execute("library.import", &json!({"paths": [quiet.to_string_lossy()]})).unwrap();
+    let warnings2 = r2["warnings"].as_array().unwrap();
+    assert!(warnings2.iter().all(|w| w["code"] != "unmappedXmp"), "{r2}");
+    assert!(warnings2.iter().any(|w| w["code"] == "skippedXmpMetadata"), "{r2}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A dropped spot stays an adjustment even when its component happens to be named like a
+/// digest: the rendered photo changes (#3050).
+#[test]
+fn a_dropped_spot_stays_an_adjustment_even_named_like_a_digest() {
+    let src = temp_dir("xmp-spot-digest");
+    let photo = src.join("spot.png");
+    write_png(&photo, 6);
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="0.50"
+        crs:AutoToneDigest="0123456789ABCDEF0123456789ABCDEF">
+       <crs:RetouchAreas><rdf:Seq>
+        <rdf:li><rdf:Description crs:SpotType="heal">
+         <crs:Masks><rdf:Seq><rdf:li crs:What="Mask/FutureDigest" crs:Top="0.48" crs:Left="0.49" crs:Bottom="0.52" crs:Right="0.51"/></rdf:Seq></crs:Masks>
+        </rdf:Description></rdf:li>
+       </rdf:Seq></crs:RetouchAreas>
+      </rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(src.join("spot.xmp"), xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [photo.to_string_lossy()]})).unwrap();
+    let warnings = r["warnings"].as_array().unwrap();
+    let adjustment = warnings.iter().find(|w| w["code"] == "unmappedXmp").unwrap_or_else(|| panic!("{r}"));
+    assert!(adjustment["fields"].as_array().unwrap().iter().any(|f| f == "Spot: FutureDigest"), "{r}");
+    let metadata = warnings.iter().find(|w| w["code"] == "skippedXmpMetadata").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(metadata["fields"], json!(["AutoToneDigest"]), "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 const MWG_REGIONS: &str = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -1865,7 +1932,7 @@ fn all_metadata_lists_exif_and_xmp() {
 fn convert_raw_to_dng() {
     let corpus = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/nef-nikon-d5100-uncompressed.nef");
     let mut s = Session::new().with_fs();
     // a non-raw is skipped
@@ -2768,7 +2835,7 @@ fn foreign_sidecar_gps_stays_for_photos_never_geotagged_here() {
 fn dng_export_compression_choices() {
     let corpus = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/nef-nikon-d5100-uncompressed.nef");
     if !corpus.exists() {
         lightcraft_testkit::skip!(Corpus, "{} absent", corpus.display());
@@ -2860,7 +2927,7 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn write_jpeg(path: &Path, capture: Option<&str>) {
+pub(crate) fn write_jpeg(path: &Path, capture: Option<&str>) {
     let (w, h) = (32usize, 24usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 7) as u8, (i / w * 9) as u8, 90, 255]).collect();
     let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
@@ -3282,4 +3349,75 @@ fn file_commands_act_on_named_photos_without_a_selection() {
     let r = s.execute("photo.reload", &json!({"ids": ids})).unwrap();
     assert_eq!(r["reloaded"], json!([id.0]), "{r}");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Film stock, film camera and film lens: set on several selected photos in one undo step, copied and pasted,
+/// and kept apart from the Exif camera and lens, which still name the device that made the file.
+#[test]
+fn film_fields_are_set_on_several_photos_and_copied() {
+    let src = temp_dir("film-cmds");
+    let lib = temp_dir("film-cmds-lib");
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("b.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    let film = |s: &Session, id: PhotoId| {
+        let m = &s.catalog.photo(id).unwrap().meta;
+        (m.film_stock.clone(), m.film_camera.clone(), m.film_lens.clone())
+    };
+    let camera_before = s.catalog.photo(ids[0]).unwrap().meta.camera.clone();
+    s.execute("library.select", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    s.execute("photo.setMeta", &json!({"filmStock": "Portra 400", "filmCamera": "Pentax K1000", "filmLens": "SMC 50mm f/2"})).unwrap();
+    for id in &ids {
+        assert_eq!(film(&s, *id), ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into()));
+    }
+    assert_eq!(s.catalog.photo(ids[0]).unwrap().meta.camera, camera_before, "the Exif camera is not the film camera");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(ids.iter().all(|id| film(&s, *id) == Default::default()), "one undo step for every photo");
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    s.execute("photo.setMeta", &json!({"ids": [ids[1].0], "filmStock": "", "filmLens": ""})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    let clip = s.execute("photo.copyMetadata", &json!({})).unwrap();
+    assert_eq!(clip["filmStock"], "Portra 400");
+    s.execute("photo.pasteMetadata", &json!({"ids": [ids[1].0], "fields": ["filmStock"]})).unwrap();
+    assert_eq!(film(&s, ids[1]), ("Portra 400".into(), "Pentax K1000".into(), String::new()), "only the field asked for is pasted");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The film fields go to the sidecar as `lc:` properties, come back on a fresh import, and clearing one removes it
+/// from the file while another application's properties stay.
+#[test]
+fn film_fields_round_trip_through_the_sidecar() {
+    let src = temp_dir("film-sidecar");
+    let lib = temp_dir("film-sidecar-lib");
+    write_png(&src.join("a.png"), 1);
+    std::fs::write(src.join("a.xmp"), OTHER_APP_SIDECAR).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "filmStock": "Portra 400", "filmCamera": "Pentax K1000", "filmLens": "SMC 50mm f/2"})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let text = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert!(text.contains("<lc:filmStock>Portra 400</lc:filmStock>") && text.contains("other:Secret"), "{text}");
+
+    drop(s);
+    std::fs::remove_dir_all(&lib).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let m = s.catalog.photo(id).unwrap().meta.clone();
+    assert_eq!((m.film_stock.as_str(), m.film_camera.as_str(), m.film_lens.as_str()), ("Portra 400", "Pentax K1000", "SMC 50mm f/2"));
+
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "filmStock": ""})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let text = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert!(!text.contains("filmStock") && text.contains("lc:filmCamera") && text.contains("other:Secret"), "{text}");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
 }
