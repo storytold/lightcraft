@@ -10,7 +10,7 @@
 //! frames and canvas). Just before each photo is decoded its header is read
 //! again and the plan checked with it ([`holds`]).
 
-use super::{MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE, fit_with_floor, mb, merge_budget, panorama_floor};
+use super::{Memory, MergeKind, PANO_BLEND_BYTES, PANO_TILE_BYTES, PREVIEW_EDGE, fit_with_floor, mb, panorama_floor};
 
 /// Bytes per pixel of a decoded photo held as a frame (32-bit float RGB).
 pub(crate) const FRAME_BYTES: f64 = 12.0;
@@ -274,9 +274,9 @@ fn floor_of(kind: &MergeKind, photos: Option<f64>) -> Option<f64> {
 }
 
 /// Whether a panorama's merge with its peak at `bytes` and a stitch of `stitch` pixels fits in
-/// `room`, its panorama no smaller than `floor` (the plan's estimate, [`floor_of`]).
-fn fits_in(pano: &lightcraft_merge::PanoOptions, (bytes, stitch): (f64, Option<f64>), floor: f64, room: f64) -> bool {
-    bytes <= room && stitch.is_none_or(|px| fit_with_floor(pano, px, floor, room).is_ok())
+/// `memory`, its panorama no smaller than `floor` (the plan's estimate, [`floor_of`]).
+fn fits_in(pano: &lightcraft_merge::PanoOptions, (bytes, stitch): (f64, Option<f64>), floor: f64, memory: Memory) -> bool {
+    bytes <= memory.bytes && stitch.is_none_or(|px| fit_with_floor(pano, px, floor, memory).is_ok())
 }
 
 fn what(kind: &MergeKind, preview: bool) -> &'static str {
@@ -288,8 +288,8 @@ fn what(kind: &MergeKind, preview: bool) -> &'static str {
     }
 }
 
-/// Plan a full-size merge of photos of `sizes` against `room` bytes (the merge's memory,
-/// [`super::merge_memory`]) before any is decoded. `Ok(None)`: their decode and merges fit at full
+/// Plan a full-size merge of photos of `sizes` against `memory` (the merge's memory,
+/// [`super::merge_room`]) before any is decoded. `Ok(None)`: their decode and merges fit at full
 /// size, and it runs as it always did, whatever its panorama's floor (the stitch checks that, from
 /// its canvas). `Ok(Some(edge))`: they don't, and a panorama's (or HDR panorama's) photos are
 /// decoded at most `edge` px on their long side: as large as fits and still leaves the panorama as
@@ -302,15 +302,15 @@ fn what(kind: &MergeKind, preview: bool) -> &'static str {
 /// a smaller canvas, and when overlap puts the real canvas under 40 MP its floor is the canvas's own
 /// size, which any smaller frames fall under ([`super::reaches_floor`]); at full size the stitch
 /// decides as it did before merges were planned.
-pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64) -> Result<Option<usize>, String> {
-    let peak_fits = |edge: Option<usize>| need(kind, sizes, edge).0 <= room;
+pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory) -> Result<Option<usize>, String> {
+    let peak_fits = |edge: Option<usize>| need(kind, sizes, edge).0 <= memory.bytes;
     if peak_fits(None) {
         return Ok(None);
     }
     let (Some(pano), Some(floor)) = (pano_of(kind), floor_of(kind, need(kind, sizes, None).1)) else {
         // an HDR is its photos' resolution: not made smaller than them
         let how = format!("with its {} photos at full size,", sizes.len());
-        return Err(not_enough(what(kind, false), &how, need(kind, sizes, None).0, room));
+        return Err(not_enough(what(kind, false), &how, need(kind, sizes, None).0, memory));
     };
     let long = sizes.iter().map(|s| s.long()).max().unwrap_or(0);
     let small = MIN_PLANNED_EDGE.min(long);
@@ -320,7 +320,7 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64) -> R
         } else {
             format!("with its {} photos at full size,", sizes.len())
         };
-        return Err(not_enough(what(kind, false), &how, need(kind, sizes, Some(small)).0, room));
+        return Err(not_enough(what(kind, false), &how, need(kind, sizes, Some(small)).0, memory));
     }
     // the smallest edge whose frames keep enough pixels for a panorama at its floor (memory bounds
     // the frames' size from above, below; this bounds it from below)
@@ -336,15 +336,15 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64) -> R
         }
     }
     let least = small.max(keeps);
-    let fits = |edge: usize| fits_in(pano, need(kind, sizes, Some(edge)), floor, room);
+    let fits = |edge: usize| fits_in(pano, need(kind, sizes, Some(edge)), floor, memory);
     // the largest edge whose frames fit and leave the stitch as large as it can be (what memory
     // allows for the blend, or the frames' own pixels, or what was asked): beyond it the frames
     // leave less room for the projected tiles ([`fit_with_floor`]), and the panorama comes out
     // smaller than with smaller frames
     let full = |edge: usize| {
         let px = need(kind, sizes, Some(edge)).1.unwrap_or(0.0);
-        let largest = (room / PANO_BLEND_BYTES).min(px).min(pano.max_megapixels * 1e6);
-        (room - px * FRAME_BYTES) / PANO_TILE_BYTES >= largest
+        let largest = (memory.bytes / PANO_BLEND_BYTES).min(px).min(pano.max_megapixels * 1e6);
+        (memory.bytes - px * FRAME_BYTES) / PANO_TILE_BYTES >= largest
     };
     // when the estimated floor fits at no edge, the panorama can be made only when overlap makes
     // its canvas, and its floor, smaller, and that floor is then the canvas's own size, which
@@ -366,23 +366,23 @@ pub(crate) fn plan_memory(kind: &MergeKind, sizes: &[PhotoSize], room: f64) -> R
 /// Plan a preview (its frames are [`PREVIEW_EDGE`] px, but each photo is decoded at full size
 /// first, then merged or stitched): `Ok(true)` decodes `threads` photos at once, `Ok(false)` one at
 /// a time; refused when not even that, or the merge after it, fits.
-pub(crate) fn plan_preview(kind: &MergeKind, sizes: &[PhotoSize], room: f64, threads: usize) -> Result<bool, String> {
-    holds(kind, sizes, room, Some(PREVIEW_EDGE), Some(threads))
+pub(crate) fn plan_preview(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory, threads: usize) -> Result<bool, String> {
+    holds(kind, sizes, memory, Some(PREVIEW_EDGE), Some(threads))
         .map(|()| true)
-        .or_else(|_| holds(kind, sizes, room, Some(PREVIEW_EDGE), Some(1)).map(|()| false))
+        .or_else(|_| holds(kind, sizes, memory, Some(PREVIEW_EDGE), Some(1)).map(|()| false))
 }
 
-/// Whether a merge of photos of `sizes` fits in `room` decoded at most `edge` px long, `threads`
+/// Whether a merge of photos of `sizes` fits in `memory` decoded at most `edge` px long, `threads`
 /// at once for a preview (`None`: a full-size merge, one at a time): the plan, checked again just
 /// before each photo is decoded with its header's size: the decode and merges, a panorama's floor
 /// left to the stitch, which knows its canvas ([`super::check_floor`]). Refused with the memory
 /// needed and allowed.
-pub(crate) fn holds(kind: &MergeKind, sizes: &[PhotoSize], room: f64, edge: Option<usize>, threads: Option<usize>) -> Result<(), String> {
+pub(crate) fn holds(kind: &MergeKind, sizes: &[PhotoSize], memory: Memory, edge: Option<usize>, threads: Option<usize>) -> Result<(), String> {
     let n = match threads {
         Some(t) => need_after(kind, sizes, edge, preview_decode(sizes, t)),
         None => need(kind, sizes, edge),
     };
-    if n.0 <= room {
+    if n.0 <= memory.bytes {
         return Ok(());
     }
     let how = match (threads, edge) {
@@ -391,16 +391,14 @@ pub(crate) fn holds(kind: &MergeKind, sizes: &[PhotoSize], room: f64, edge: Opti
         (None, Some(e)) if sizes.iter().any(|s| s.reduced(Some(e))) => format!("with its photos made {e} px on the long side,"),
         (None, _) => format!("with its {} photos at full size,", sizes.len()),
     };
-    Err(not_enough(what(kind, threads.is_some()), &how, n.0, room))
+    Err(not_enough(what(kind, threads.is_some()), &how, n.0, memory))
 }
 
-/// "not enough memory for this `what`: `how` it needs about N MB, but the merge's budget is M MB
-/// (…); merge fewer or smaller photos" ([`merge_budget`]).
-pub(crate) fn not_enough(what: &str, how: &str, need: f64, room: f64) -> String {
+pub(crate) fn not_enough(what: &str, how: &str, need: f64, memory: Memory) -> String {
     format!(
-        "not enough memory for this {what}: {how} it needs about {:.0} MB, {}; merge fewer or smaller photos",
+        "not enough memory for this {what}: {how} it needs about {:.0} MB, but {}",
         mb(need).ceil(),
-        merge_budget(mb(room.max(0.0)).floor())
+        memory.refusal("merge fewer or smaller photos")
     )
 }
 

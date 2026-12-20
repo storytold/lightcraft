@@ -123,7 +123,7 @@ pub struct MergeJob {
     /// merge is planned against its memory before a photo is decoded ([`plan_memory`]); `None`:
     /// read from the file's header when the merge starts.
     pub sizes: Vec<Option<PhotoSize>>,
-    /// The memory the merge may use; `None`: [`merge_memory`] of this computer (tests set it).
+    /// The memory the merge may use; `None`: [`merge_room`] of this computer (tests set it).
     pub(crate) memory: Option<Memory>,
 }
 
@@ -134,13 +134,21 @@ pub struct MergeJob {
 pub(crate) struct Memory {
     pub(crate) bytes: f64,
     pub(crate) known: bool,
+    pub(crate) limit: Limit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Limit {
+    Total,
+    Free,
 }
 
 impl Memory {
-    /// This computer's: [`merge_memory`] of its RAM, a guess when that can't be read.
+    /// This computer's: [`merge_room`] of its RAM, a guess when that can't be read.
     fn of_this_computer() -> Memory {
         let ram = crate::memory::total_ram();
-        Memory { bytes: merge_memory(ram), known: ram.is_some() }
+        let (bytes, limit) = merge_room(ram, crate::memory::available_ram(), crate::memory::budget());
+        Memory { bytes, known: ram.is_some(), limit }
     }
 }
 
@@ -245,17 +253,16 @@ impl MergeJob {
             // what the plan would have had to allow)
             return Ok((Load { edge: self.preview, parallel: false, orient }, Vec::new()));
         };
-        let room = memory.bytes;
         let load = match self.preview {
             Some(edge) => {
-                let parallel = match plan_preview(&self.kind, &sizes, room, rayon::current_num_threads()) {
+                let parallel = match plan_preview(&self.kind, &sizes, memory, rayon::current_num_threads()) {
                     Err(_) if !memory.known => false,
                     p => p?,
                 };
                 Load { edge: Some(edge), parallel, orient }
             }
             None => {
-                let edge = match plan_memory(&self.kind, &sizes, room) {
+                let edge = match plan_memory(&self.kind, &sizes, memory) {
                     Err(_) if !memory.known => None,
                     e => e?,
                 };
@@ -277,7 +284,6 @@ impl MergeJob {
         }
         let sub = |a: f32, b: f32| move |f: f32, s: &str| progress(a + (b - a) * f, s);
         let memory = self.memory.unwrap_or_else(Memory::of_this_computer);
-        let room = memory.bytes;
         // planned before anything is decoded: it runs as it is, with smaller frames (panoramas), or
         // is refused (never on a guessed memory)
         let (load, planned) = self.plan(memory)?;
@@ -308,7 +314,7 @@ impl MergeJob {
             if let Some(s) = sizes.get_mut(i) {
                 *s = now;
             }
-            let Err(e) = holds(&self.kind, &sizes, room, load.edge, threads) else { return Ok(()) };
+            let Err(e) = holds(&self.kind, &sizes, memory, load.edge, threads) else { return Ok(()) };
             let path = self.sources.get(i).map_or("a photo", |s| s.1.as_str());
             // the cause the user can act on, apart: a file that changed since it was imported
             let changed = if changed_since_import(was, now) {
@@ -560,7 +566,7 @@ fn reaches_floor(r: &lightcraft_merge::PanoResult, floor: &PanoOptions, areas: &
     Err(format!(
         "not enough memory for this panorama: its photos had to be decoded smaller to fit the merge's memory budget, and the panorama of them has {canvas:.1} MP, under the {} MP it is made at the least; {}",
         round_megapixels(floor),
-        pano_remedy(floor, canvas)
+        memory.refusal(&pano_remedy(floor, canvas))
     ))
 }
 
@@ -595,31 +601,43 @@ const PANO_BLEND_BYTES: f64 = 68.0;
 /// What a merge may use of the computer's memory ([`crate::memory::total_ram`]: a cgroup's memory
 /// limit when smaller): three quarters of it (the rest is the system's and the other apps'), less
 /// the app's own memory budget (its caches).
-fn merge_memory(ram: Option<usize>) -> f64 {
+fn merge_memory(ram: Option<usize>, budget: usize) -> f64 {
     // a computer whose memory we can't read (Windows) is taken to have 8 GB
     let ram = ram.unwrap_or(8 << 30) as f64;
-    (ram * 0.75 - crate::memory::budget() as f64).max(0.0)
+    (ram * 0.75 - budget as f64).max(0.0)
 }
 
-/// The panorama size (megapixels) that fits in `room` bytes (the merge's memory, [`merge_memory`])
+/// Leave a quarter of the memory available at the start for other work. The cache
+/// budget is already accounted for in the total-based ceiling.
+fn merge_room(total: Option<usize>, available: Option<u64>, budget: usize) -> (f64, Limit) {
+    let ceiling = merge_memory(total, budget);
+    if let Some(free) = available.map(|bytes| bytes as f64 * 0.75)
+        && free < ceiling
+    {
+        return (free, Limit::Free);
+    }
+    (ceiling, Limit::Total)
+}
+
+/// The panorama size (megapixels) that fits in `room` bytes (the merge's memory, [`merge_room`])
 /// beside its photos (`frame_px` pixels, 12 bytes each, loaded already): five 51 MP photos may
 /// make up to 166 MP on a 16 GB computer, 355 MP on 32 GB.
 fn memory_fit(frame_px: f64, room: f64) -> f64 {
     ((room - frame_px * FRAME_BYTES) / PANO_TILE_BYTES).min(room / PANO_BLEND_BYTES) / 1e6
 }
 
-/// `pano` with its size held to what fits in `room` bytes ([`memory_fit`]). Never above what was
+/// `pano` with its size held to what fits in `memory` ([`memory_fit`]). Never above what was
 /// asked. Between the floor ([`panorama_floor`]) and the full size the result says `limit:
 /// "memory"`. A memory that holds no panorama at all (zero, negative or NaN) is refused here,
 /// before the photos are stitched; whether it holds the floor is [`check_floor`]'s to say once the
 /// stitch has laid out its canvas (issue #3708: the floor used to be kept whatever the memory, and
 /// a 40 MP stitch peaks near 2.7 GB, more than a small computer or a memory limit allows; a
 /// refusal is preferred to a panorama quietly far below it).
-pub(crate) fn fit_in_memory(pano: &PanoOptions, frame_px: f64, room: f64) -> std::result::Result<PanoOptions, String> {
-    let fits = memory_fit(frame_px, room);
-    // a NaN `fits` (a NaN `room`) is refused too
+pub(crate) fn fit_in_memory(pano: &PanoOptions, frame_px: f64, memory: Memory) -> std::result::Result<PanoOptions, String> {
+    let fits = memory_fit(frame_px, memory.bytes);
+    // a NaN `fits` (a NaN byte count) is refused too
     if fits.is_nan() || fits <= 0.0 {
-        return Err(floor_refusal(panorama_floor(pano.max_megapixels, frame_px), frame_px, room, fits));
+        return Err(floor_refusal(panorama_floor(pano.max_megapixels, frame_px), frame_px, memory, fits));
     }
     Ok(PanoOptions { max_megapixels: pano.max_megapixels.min(fits), ..pano.clone() })
 }
@@ -629,37 +647,42 @@ pub(crate) fn fit_in_memory(pano: &PanoOptions, frame_px: f64, room: f64) -> std
 /// photos' resolution, which the stitch knows once its canvas is laid out: photos that overlap make
 /// one smaller than the sum of their pixels (`frame_px`), and a panorama is no larger than its
 /// canvas, so one that fits its memory isn't refused for photos it doesn't repeat.
-pub(crate) fn check_floor(pano: &PanoOptions, frame_px: f64, room: f64, canvas_mp: f64) -> std::result::Result<(), String> {
-    fit_with_floor(pano, frame_px, panorama_floor(pano.max_megapixels, canvas_mp * 1e6), room).map(|_| ())
+pub(crate) fn check_floor(pano: &PanoOptions, frame_px: f64, memory: Memory, canvas_mp: f64) -> std::result::Result<(), String> {
+    fit_with_floor(pano, frame_px, panorama_floor(pano.max_megapixels, canvas_mp * 1e6), memory).map(|_| ())
 }
 
 /// [`fit_in_memory`], refused when its memory can't hold `floor` (megapixels): the floor
 /// [`check_floor`] finds from the canvas, or one the merge's plan takes before there is one.
-pub(crate) fn fit_with_floor(pano: &PanoOptions, frame_px: f64, floor: f64, room: f64) -> std::result::Result<PanoOptions, String> {
-    let fits = memory_fit(frame_px, room);
-    // a NaN `fits` (a NaN `room`) is refused too
+pub(crate) fn fit_with_floor(pano: &PanoOptions, frame_px: f64, floor: f64, memory: Memory) -> std::result::Result<PanoOptions, String> {
+    let fits = memory_fit(frame_px, memory.bytes);
+    // a NaN `fits` (a NaN byte count) is refused too
     if fits.is_nan() || fits < floor {
-        return Err(floor_refusal(floor, frame_px, room, fits));
+        return Err(floor_refusal(floor, frame_px, memory, fits));
     }
-    fit_in_memory(pano, frame_px, room)
+    fit_in_memory(pano, frame_px, memory)
 }
 
-/// The refusal of a panorama whose memory (`room`, `fits` megapixels) can't hold its `floor`.
-fn floor_refusal(floor: f64, frame_px: f64, room: f64, fits: f64) -> String {
+/// The refusal of a panorama whose memory (`fits` megapixels) can't hold its `floor`.
+fn floor_refusal(floor: f64, frame_px: f64, memory: Memory, fits: f64) -> String {
     let need = (frame_px * FRAME_BYTES + floor * 1e6 * PANO_TILE_BYTES).max(floor * 1e6 * PANO_BLEND_BYTES);
     format!(
-        "not enough memory for this panorama: at {} MP, the smallest it is made, it needs about {:.0} MB, its photos included, {}; {}",
+        "not enough memory for this panorama: at {} MP, the smallest it is made, it needs about {:.0} MB, its photos included, but {}",
         round_megapixels(floor),
         mb(need).ceil(),
-        merge_budget(mb(room.max(0.0)).floor()),
-        pano_remedy(floor, fits)
+        memory.refusal(&pano_remedy(floor, fits))
     )
 }
 
-/// How a refusal names the merge's memory (`mb`, [`merge_memory`]): a budget, not the memory free
-/// now, so closing other apps doesn't raise it.
-fn merge_budget(mb: f64) -> String {
-    format!("but the merge's budget is {mb:.0} MB (three quarters of this computer's memory, less the app's caches)")
+impl Memory {
+    fn refusal(self, remedy: &str) -> String {
+        let room = mb(self.bytes.max(0.0)).floor();
+        match self.limit {
+            Limit::Total => format!("the merge's budget is {room:.0} MB (three quarters of this computer's memory, less the app's caches); {remedy}"),
+            Limit::Free => format!(
+                "only about {room:.0} MB is free now (three quarters of the memory free when the merge started); close other apps, or {remedy}"
+            ),
+        }
+    }
 }
 
 /// What a panorama refused for its `floor` can change: fewer or smaller photos, or, when a size
@@ -694,7 +717,7 @@ fn floor_options(pano: &PanoOptions, preview: bool) -> PanoOptions {
 /// its canvas, and are never fewer, so that is never under its real floor.
 fn fit_decoded(pano: &PanoOptions, frame_px: f64, areas: &[(f64, f64)], memory: Memory, preview: bool) -> std::result::Result<PanoOptions, String> {
     if memory.known {
-        return fit_in_memory(pano, frame_px, memory.bytes);
+        return fit_in_memory(pano, frame_px, memory);
     }
     let floor = panorama_floor(floor_options(pano, preview).max_megapixels, photo_pixels(frame_px, areas));
     // `max` ignores a NaN fit
@@ -720,7 +743,7 @@ pub(crate) fn check_decoded(
     // scaled by all the frames: `stitch_with` gives only the canvas's size, not the frames it used
     // (`reaches_floor` checks those after the stitch)
     let own_mp = canvas_mp * (photo_pixels(frame_px, areas) / frame_px.max(1.0)).max(1.0);
-    check_floor(&floor_options(pano, preview), frame_px, memory.bytes, own_mp)
+    check_floor(&floor_options(pano, preview), frame_px, memory, own_mp)
 }
 
 /// The smallest a panorama is made to fit its memory (megapixels): [`MIN_PANORAMA_MEGAPIXELS`],
@@ -1038,7 +1061,34 @@ mod tests {
     /// A computer whose memory we can't read is taken to have 8 GB.
     #[test]
     fn unknown_memory_is_taken_as_8_gb() {
-        assert_eq!(super::merge_memory(None), super::merge_memory(Some(8 << 30)));
+        assert_eq!(super::merge_memory(None, 0), super::merge_memory(Some(8 << 30), 0));
+    }
+
+    #[test]
+    fn less_available_memory_reduces_merge_room() {
+        let room = |free| super::merge_room(Some(8 << 30), Some(free), 1 << 30);
+        let (small, limit) = room(2 << 30);
+        assert!(small < room(4 << 30).0);
+        assert_eq!(small, super::merge_memory(Some(2 << 30), 0), "the same share, without subtracting caches again");
+        assert_eq!(limit, super::Limit::Free);
+    }
+
+    #[test]
+    fn missing_available_memory_keeps_the_merge_budget() {
+        let total = Some(8 << 30);
+        let budget = 1 << 30;
+        let fallback = super::merge_room(total, None, budget);
+        assert!(fallback.0 > super::merge_room(total, Some(2 << 30), budget).0);
+        assert_eq!(fallback, (super::merge_memory(total, budget), super::Limit::Total));
+    }
+
+    #[test]
+    fn plentiful_available_memory_cannot_raise_the_merge_budget() {
+        let total = Some(8 << 30);
+        let budget = 1 << 30;
+        let capped = super::merge_room(total, Some(7 << 30), budget);
+        assert!(capped.0 > super::merge_room(total, Some(6 << 30), budget).0);
+        assert_eq!(capped, (super::merge_memory(total, budget), super::Limit::Total));
     }
 
     /// A cap below 0.1 MP, the smallest the stitch keeps, is refused, not exceeded (#3708).
