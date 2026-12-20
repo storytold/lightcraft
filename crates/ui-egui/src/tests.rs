@@ -138,6 +138,7 @@ mod scan_probes;
 mod scope_space;
 mod scope_tabs;
 mod scroll;
+mod section_edited;
 mod sidebar_folders_import;
 mod sidebar_reveal;
 mod slider_cancel;

@@ -38,7 +38,7 @@ pub(super) fn group_specs(group: &Group) -> impl Iterator<Item = &'static Contro
 pub(super) fn groups(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, m: &Mask) {
     for group in GROUPS {
         let open = app.ui.mask_group_open(group.id);
-        let (head, _) = crate::widgets::section_header(ui, group.id, group.title, open, None);
+        let (head, _) = crate::widgets::section_header(ui, group.id, group.title, open, None, false);
         if !open && group_specs(group).any(|s| local_get(&m.adjust, s.id).abs() > f64::EPSILON) {
             changed_mark(ui, head.rect, group.id);
         }
