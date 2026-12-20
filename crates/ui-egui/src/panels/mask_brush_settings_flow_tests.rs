@@ -265,7 +265,8 @@ fn brush_parent_size_live_pointer_and_keyboard_retain_long_edge_fraction_units()
     let domain = f.domain();
     let before = f.ui();
     let at = f.drag("Size", 15.0 / 99.0, 0.72);
-    let (lo, hi) = crate::state::BRUSH_SIZE;
+    // dragged to about position 72 of 1..100; the bounds are the old test's 0.13 and 0.23 (positions 52 and 92) on the log scale
+    let (lo, hi) = (crate::state::brush_size_at(52.0), crate::state::brush_size_at(92.0));
     assert!(f.app.ui.brush_size > lo && f.app.ui.brush_size < hi, "held Size is a long-edge fraction, not 1..100: {}", f.app.ui.brush_size);
     f.only(&before, &["brushSize"], &domain);
     f.release(at);
