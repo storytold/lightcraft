@@ -44,8 +44,14 @@ fn detail_offers_ai_denoise_for_raw_photos_without_any_set_up() {
     h.app.ui.dialog = Some(Dialog::Settings { tab: "denoise".into() });
     h.settle(SETTLE);
     let listed = h.app.session.execute("denoise.models.list", &json!({})).unwrap();
-    assert_eq!(listed["models"].as_array().unwrap().len(), lightcraft_denoise::known::all().len(), "{listed}");
-    assert!(widgets(&mut h).contains("\"denoise:installFile\""));
+    let shown = listed["models"].as_array().unwrap();
+    let offers: Vec<_> = lightcraft_denoise::known::all().into_iter().filter(|model| model.download.is_some()).collect();
+    assert_eq!(shown.len(), offers.len(), "{listed}");
+    let w = widgets(&mut h);
+    for model in offers {
+        assert!(w.contains(&format!("\"denoise:download:{}\"", model.manifest.id)), "{w}");
+    }
+    assert!(w.contains("\"denoise:installFile\""));
     h.app.ui.dialog = None;
     // a photo that is not raw: no offer
     h.request(
