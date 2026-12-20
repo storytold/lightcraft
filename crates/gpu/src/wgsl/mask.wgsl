@@ -77,7 +77,7 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
         }
         v = 1.0 - sstep(tol * 0.5, tol, best);
     } else if (kind == 4u) {
-        // stroke record: dab offset, dab count, r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto,
+        // stroke record: dab offset, dab count, r, hard, dab stride, density, erase, bbox x0 y0 x1 y1, auto,
         // the edge feathered by stroke (process V16: build-up times the highest dab falloff)
         let px = f32(g.x) + 0.5;
         let py = f32(g.y) + 0.5;
@@ -91,16 +91,25 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
                 continue;
             }
             let off = u32(aux[o]);
-            let cnt = u32(aux[o + 1u]);
-            let r = aux[o + 2u];
-            let hard = aux[o + 3u];
+            let stride = u32(aux[o + 4u]);
+            let end = off + u32(aux[o + 1u]) * stride;
+            let stroke_r = aux[o + 2u];
+            let stroke_hard = aux[o + 3u];
             var keep = 1.0;
             var edge = 0.0;
-            for (var j = 0u; j < cnt; j++) {
-                // dab record: centre x, y and the flow it adds (the stroke's before process V15)
-                let dx = px - aux[off + 3u * j];
-                let dy = py - aux[off + 3u * j + 1u];
-                let flow = aux[off + 3u * j + 2u];
+            for (var j = off; j < end; j += stride) {
+                // dab record: centre x, y, flow, and (with varying pressure) radius and hard core
+                let x = aux[j];
+                let y = aux[j + 1u];
+                let dx = px - x;
+                let dy = py - y;
+                let flow = aux[j + 2u];
+                var r = stroke_r;
+                var hard = stroke_hard;
+                if (stride == 5u) {
+                    r = aux[j + 3u];
+                    hard = aux[j + 4u];
+                }
                 let dd = sqrt(dx * dx + dy * dy);
                 if (dd > r) {
                     continue;
@@ -111,8 +120,8 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
                 }
                 var sim = 1.0;
                 if (auto_mask) {
-                    let rx = min(u32(max(floor(aux[off + 3u * j]), 0.0)), w - 1u);
-                    let ry = min(u32(max(floor(aux[off + 3u * j + 1u]), 0.0)), h - 1u);
+                    let rx = min(u32(max(floor(x), 0.0)), w - 1u);
+                    let ry = min(u32(max(floor(y), 0.0)), h - 1u);
                     let ri = ry * w + rx;
                     sim = auto_similarity(lp, chp, log_l[ri], chroma_at(ri));
                 }

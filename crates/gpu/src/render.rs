@@ -1704,26 +1704,43 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
 /// Most brush dabs the mask kernel evaluates per pixel (more: the CPU rasterizes the brush).
 const MAX_DABS: usize = 4096;
 
-/// The `shape` kernel's brush data for `dabs`: stroke records (13 words: dab offset, dab count,
-/// r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto, the edge feathered by stroke (process
-/// V16, [`lightcraft_pipeline::masks::stroke_feather`])) then each dab's centre and the flow it
-/// adds (3 words; the stroke's flow before process V15, [`lightcraft_pipeline::masks::BrushDabs::dab`]).
+/// The `shape` kernel's brush data: 13-word stroke headers followed by dab records. Each dab
+/// stores x, y and flow, followed by radius and hard core when pressure varies.
 fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Vec<f32> {
-    let mut aux = Vec::new();
-    let mut off = 13 * dabs.len();
-    for d in dabs {
+    const STROKE_WORDS: usize = 13;
+    let mut aux = vec![0.0; STROKE_WORDS * dabs.len()];
+    for (k, d) in dabs.iter().enumerate() {
+        let off = aux.len();
+        let varying = d.pressure.windows(2).any(|p| p[0] != p[1]);
+        let (radius, core, _) = d.dab(0);
+        let stride = if varying { 5 } else { 3 };
+        aux.reserve(stride * d.dabs.len());
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for q in &d.dabs {
+        for (i, q) in d.dabs.iter().enumerate() {
+            // The nominal radius bounds every pressed dab.
             (x0, y0, x1, y1) = (x0.min(q.x - d.r), y0.min(q.y - d.r), x1.max(q.x + d.r), y1.max(q.y + d.r));
+            let (r, hard, flow) = d.dab(i);
+            aux.extend([q.x as f32, q.y as f32, flow]);
+            if varying {
+                aux.extend([r as f32, hard as f32]);
+            }
         }
-        aux.extend([off as f32, d.dabs.len() as f32, d.r as f32, d.hard as f32, d.flow, d.density, (erase && d.erase) as u8 as f32]);
-        aux.extend([x0, y0, x1, y1].map(|v| v as f32));
-        aux.push(d.auto as u8 as f32);
-        aux.push(d.feather_by_stroke as u8 as f32);
-        off += 3 * d.dabs.len();
-    }
-    for d in dabs {
-        aux.extend(d.dabs.iter().enumerate().flat_map(|(i, q)| [q.x as f32, q.y as f32, d.dab(i).2]));
+        let header = &mut aux[STROKE_WORDS * k..STROKE_WORDS * (k + 1)];
+        header.copy_from_slice(&[
+            off as f32,
+            d.dabs.len() as f32,
+            radius as f32,
+            core as f32,
+            stride as f32,
+            d.density,
+            (erase && d.erase) as u8 as f32,
+            x0 as f32,
+            y0 as f32,
+            x1 as f32,
+            y1 as f32,
+            d.auto as u8 as f32,
+            d.feather_by_stroke as u8 as f32,
+        ]);
     }
     aux
 }
@@ -1842,8 +1859,7 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                             d
                         })
                         .collect();
-                    // pen pressure varies radius and flow per dab, which the kernel doesn't take: the CPU rasterizes it
-                    if dabs.iter().map(|d| d.dabs.len()).sum::<usize>() > MAX_DABS || dabs.iter().any(|d| !d.pressure.is_empty()) {
+                    if dabs.iter().map(|d| d.dabs.len()).sum::<usize>() > MAX_DABS {
                         None
                     } else if dabs.iter().any(|d| d.auto) {
                         // Auto Mask: stroke by stroke (each one refined before it's combined)
@@ -1928,6 +1944,81 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_brush_alpha_matches_cpu() {
+        use lightcraft_develop::{BrushStroke, Mask, MaskComponent, MaskOp, MaskShape, Process};
+        use lightcraft_geom::Point;
+        use lightcraft_pipeline::masks::evaluate_one;
+
+        let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gpu) = crate::device() else {
+            let why = crate::unavailable_reason().unwrap_or_default();
+            assert!(!why.contains("kernels failed to build"), "{why}");
+            return lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+        };
+        let _scope = crate::ctx::RenderScope::new(gpu);
+        let (w, h) = (64, 32);
+        // A synthetic colour and luminance edge across the brush path for Auto Mask.
+        let img = Rgb32f::from_fn(w, h, |x, _| if x < 35 { [0.10, 0.12, 0.18] } else { [0.36, 0.31, 0.22] });
+        let log_l = img.map(local::log_lum);
+        let lin = gpu.upload(rgb_words(&img));
+        let req = RenderRequest::fit(w, h);
+        let paint = BrushStroke {
+            points: vec![Point::new(0.125, 0.46875), Point::new(0.375, 0.46875), Point::new(0.875, 0.46875)],
+            pressure: vec![0.0, 1.0, 0.25],
+            size: 0.125,
+            feather: 70.0,
+            flow: 42.0,
+            density: 75.0,
+            ..Default::default()
+        };
+        let erase = BrushStroke {
+            points: vec![Point::new(0.3125, 0.5625), Point::new(0.5625, 0.5625)],
+            pressure: vec![0.8, 0.2],
+            erase: true,
+            ..paint.clone()
+        };
+        let mouse = BrushStroke { points: vec![Point::new(0.375, 0.6875), Point::new(0.75, 0.6875)], pressure: Vec::new(), ..paint.clone() };
+        let auto = BrushStroke { auto_mask: true, ..paint.clone() };
+        let fixed = BrushStroke { pressure: vec![0.6; 3], ..paint.clone() };
+        for process in [Process::V14, Process::V15, Process::V16] {
+            let s = DevelopSettings {
+                process: process.version(),
+                masks: [
+                    vec![paint.clone(), mouse.clone()],
+                    vec![paint.clone(), mouse.clone(), erase.clone()],
+                    vec![auto.clone(), mouse.clone(), erase.clone()],
+                    vec![fixed.clone()],
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(id, strokes)| Mask {
+                    id: id as u32,
+                    components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } }],
+                    ..Default::default()
+                })
+                .collect(),
+                ..Default::default()
+            };
+            let plan = lightcraft_pipeline::plan(&img, &SourceInfo::default(), &s, &req);
+            let mut cx = Cx::new(gpu);
+            let prep = prepare(&mut cx, &lin, &plan, &req, &mut Planes::default());
+            let mut host = Host::default();
+            let (alpha, _) = masks(&mut cx, &lin, &prep, &plan, &mut host);
+            assert!(host.lin.is_none() && host.log_l.is_none(), "{process:?} read back inputs for CPU mask evaluation");
+            let got: Vec<f32> = cx.read(&alpha.expect("brush alpha buffer"), w * h * s.masks.len());
+            let planes = got.chunks_exact(w * h);
+            assert_eq!(planes.len(), s.masks.len());
+            for (m, plane) in s.masks.iter().zip(planes) {
+                let want = evaluate_one(m, &plan.frame, w, h, &img, &log_l, 0.0, None);
+                for (i, (&g, &c)) in plane.iter().zip(&want.data).enumerate() {
+                    assert!((g - c).abs() < 2e-4, "{process:?}, mask {}, pixel {i}: GPU {g}, CPU {c}", m.id);
+                }
+            }
+            assert!(got[..w * h].iter().zip(&got[w * h..2 * w * h]).any(|(&painted, &erased)| painted - erased > 0.01));
+        }
+    }
 
     #[test]
     fn display_rejects_an_unwritten_pixel_outside_the_histogram_grid() {
