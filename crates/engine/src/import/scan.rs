@@ -87,6 +87,8 @@ pub struct ScanOutput {
     pub truncated: bool,
     /// Folders whose contents couldn't be listed.
     pub unreadable: usize,
+    /// Links dropped after a target metadata error other than `NotFound`.
+    pub inaccessible: usize,
     /// Files inside the folders that are not a supported photo type (XMP sidecars not counted).
     pub unsupported: usize,
     /// The folders the scan listed (kept with the probes, for the import that follows).
@@ -330,6 +332,7 @@ pub fn scan_with(mut input: ScanInput, paths: &[String], progress: &ScanProgress
     let mut out = scan_files(input, expansion.files, progress);
     out.truncated = expansion.truncated;
     out.unreadable = expansion.unreadable;
+    out.inaccessible = expansion.inaccessible;
     out.unsupported = expansion.unsupported;
     out
 }
@@ -459,5 +462,5 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         out.push(c);
     }
     // (the walks' diagnostics are [`scan_with`]'s: these files were found already)
-    ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, unsupported: 0, listed: input.listed }
+    ScanOutput { candidates: out, probes: kept, truncated: false, unreadable: 0, inaccessible: 0, unsupported: 0, listed: input.listed }
 }

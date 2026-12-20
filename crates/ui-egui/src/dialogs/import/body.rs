@@ -139,6 +139,9 @@ pub(crate) fn scan_note(d: &ImportDialog) -> Option<String> {
     if d.unreadable > 0 {
         parts.push(crate::i18n::tr_format!("{n} folder{} could not be read", plural(d.unreadable), n = d.unreadable));
     }
+    if d.inaccessible > 0 {
+        parts.push(crate::i18n::tr_format!("{n} link target{} could not be read", plural(d.inaccessible), n = d.inaccessible));
+    }
     if d.unsupported > 0 {
         parts.push(crate::i18n::tr_format!("{n} file{} skipped (not a supported photo type)", plural(d.unsupported), n = d.unsupported));
     }

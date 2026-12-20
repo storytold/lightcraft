@@ -246,6 +246,7 @@ pub fn browse(app: &mut LightcraftApp, path: &str, subfolders: Option<bool>) -> 
             probes: input.take_probes(),
             truncated: false,
             unreadable: 0,
+            inaccessible: 0,
             unsupported: 0,
             listed,
         }));
@@ -368,11 +369,13 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         }
         return;
     }
-    if out.candidates.is_empty() {
-        // (what the scan left out is said here too: a scan that found no photos may have had folders it
-        // could not read, or files that are not photos, and the note is the same one the review shows)
-        let left_out = ImportDialog { scan_limited: out.truncated, unreadable: out.unreadable, unsupported: out.unsupported, ..Default::default() };
-        let text = match super::scan_note(&left_out) {
+    let mut d = ImportDialog::new(out.candidates);
+    d.scan_limited = out.truncated;
+    d.unreadable = out.unreadable;
+    d.inaccessible = out.inaccessible;
+    d.unsupported = out.unsupported;
+    if d.candidates.is_empty() {
+        let text = match super::scan_note(&d) {
             Some(note) => format!("{} · {note}", crate::i18n::tr("No photos found")),
             None => crate::i18n::tr("No photos found").to_string(),
         };
@@ -380,8 +383,6 @@ pub fn poll_scan(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     }
     app.renderer.forget_imports();
-    let mut d = ImportDialog::new(out.candidates);
-    (d.scan_limited, d.unreadable, d.unsupported) = (out.truncated, out.unreadable, out.unsupported);
     let trashed = d
         .candidates
         .iter()

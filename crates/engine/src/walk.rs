@@ -45,6 +45,8 @@ pub struct Walked {
     /// offline): the walk skipped them and carried on. Only a refused listing counts, not an
     /// entry inside a listed folder that couldn't be examined.
     pub unreadable: usize,
+    /// Links dropped because reading the target's metadata failed with an error other than `NotFound`.
+    pub inaccessible: usize,
     /// Files the walk reached that `keep` refused. Hidden entries and the skipped folder are left
     /// out silently and not counted.
     pub skipped: usize,
@@ -118,7 +120,8 @@ fn settled_time(dir: &Path) -> Option<std::time::SystemTime> {
 /// are left out, the walk stays out of what [`keeps_out`] says of the folder `library` (the open
 /// library's: its data folders, and the library reached under another name), and stops at
 /// `limits` (see [`Walked::truncated`]). Unreadable folders are skipped and counted
-/// ([`Walked::unreadable`]), as are the files `keep` refuses ([`Walked::skipped`]).
+/// ([`Walked::unreadable`]), as are inaccessible links ([`Walked::inaccessible`]) and the files
+/// `keep` refuses ([`Walked::skipped`]).
 pub fn files_in(root: &Path, library: Option<&Path>, limits: Limits, keep: impl FnMut(&Path) -> bool) -> Walked {
     walk(root, library, limits, keep, |_| true, None, None)
 }
@@ -437,6 +440,7 @@ fn walk(
                     Ok(_) => false,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                     Err(_) => {
+                        out.inaccessible = out.inaccessible.saturating_add(1);
                         complete = false;
                         continue;
                     }
@@ -636,12 +640,13 @@ mod tests {
         };
         let (walked, complete) = scan();
         assert_eq!(complete, Some(true));
+        assert_eq!(walked.inaccessible, 0);
         assert_eq!(walked.files.as_slice(), std::slice::from_ref(&dangling));
 
         std::os::unix::fs::symlink("loop.jpg", root.join("loop.jpg")).unwrap();
         let (walked, complete) = scan();
         assert_eq!(complete, Some(false));
-        assert_eq!(walked.unreadable, 0);
+        assert_eq!((walked.unreadable, walked.inaccessible), (0, 1));
         assert_eq!(walked.files, [dangling]);
         std::fs::remove_dir_all(root).unwrap();
     }

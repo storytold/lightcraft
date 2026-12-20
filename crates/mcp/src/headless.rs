@@ -220,14 +220,10 @@ pub fn expand_paths(paths: &[String]) -> Vec<String> {
 pub fn expand_startup_paths(paths: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
-    let mut has_candidates = false;
     for input in paths {
         let path = Path::new(input);
         let is_dir = match path.metadata() {
-            Ok(metadata) => {
-                has_candidates |= metadata.is_file();
-                metadata.is_dir()
-            }
+            Ok(metadata) => metadata.is_dir(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(format!("cannot access {input}: {e}")),
         };
@@ -254,10 +250,9 @@ pub fn expand_startup_paths(paths: &[String]) -> Result<(Vec<String>, Vec<String
         } else if incomplete {
             warnings.push(format!("could not read every directory entry in {input}"));
         }
-        has_candidates |= !walked.files.is_empty();
         files.extend(walked.files.iter().map(|f| absolute(f)));
     }
-    if !has_candidates && !warnings.is_empty() {
+    if !warnings.is_empty() && !files.iter().any(|file| Path::new(file).is_file()) {
         return Err(format!("folder scan was incomplete and found no photos ({})", warnings.join(". ")));
     }
     Ok((files, warnings))
@@ -360,6 +355,9 @@ mod tests {
         let folder = dir.join("photos");
         std::fs::create_dir_all(&folder).unwrap();
         std::os::unix::fs::symlink("loop", folder.join("loop")).unwrap();
+        let dangling = folder.join("dangling.jpg");
+        std::os::unix::fs::symlink("missing.jpg", &dangling).unwrap();
+        let dangling = absolute(&dangling);
         let mut inputs = vec![absolute(&dir.join("missing.jpg"))];
         let (paths, warnings) = expand_startup_paths(&inputs).unwrap();
         assert_eq!(paths, inputs);
@@ -373,9 +371,15 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         inputs.push(absolute(&file));
         let (paths, warnings) = expand_startup_paths(&inputs).unwrap();
-        assert_eq!(paths, [inputs[0].as_str(), inputs[2].as_str()]);
+        assert_eq!(paths, [inputs[0].as_str(), dangling.as_str(), inputs[2].as_str()]);
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("could not read every directory entry"), "{warnings:?}");
+
+        let discovered = folder.join("real.jpg");
+        std::fs::write(&discovered, b"x").unwrap();
+        let (paths, discovered_warnings) = expand_startup_paths(&inputs[..2]).unwrap();
+        assert_eq!(paths, [inputs[0].clone(), dangling, absolute(&discovered)]);
+        assert_eq!(discovered_warnings, warnings);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
