@@ -791,7 +791,9 @@ fn darkest_near(scan: &Scan<'_>, c: (f32, f32), reach: f32) -> (f32, f32) {
     for j in -n..=n {
         for i in -n..=n {
             let q = (c.0 + i as f32, c.1 + j as f32);
-            if (i as f32).hypot(j as f32) > reach {
+            // (past the edge the scan repeats its last pixels, as dark as the speck there)
+            let on_scan = q.0 >= 0.0 && q.1 >= 0.0 && q.0 <= scan.src.width as f32 && q.1 <= scan.src.height as f32;
+            if (i as f32).hypot(j as f32) > reach || !on_scan {
                 continue;
             }
             let v =
@@ -1763,6 +1765,20 @@ mod tests {
         assert!(matches!(strongest(cands.clone(), 10), (all, false) if all.len() == 10));
         let (kept, truncated) = strongest(cands, 4);
         assert!(truncated && kept.len() == 4 && kept.iter().all(|c| c.z >= 3.0));
+    }
+
+    /// A speck that the edge of the scan cuts is found with its middle on the scan, at each of the four edges.
+    #[test]
+    fn a_speck_at_the_edge_stays_on_the_scan() {
+        let (w, h) = (W as f32, H as f32);
+        for (x, y) in [(60.0, 1.0), (61.0, h - 1.0), (1.0, 120.0), (w - 1.0, 121.0)] {
+            let mut img = grain(23);
+            paint(&mut img, disc(x, y, 4.0), 0.8, ALL);
+            let found = run(&img, 60.0);
+            let near: Vec<_> = found.findings.iter().flat_map(|f| &f.points).filter(|p| (p.0 - x).hypot(p.1 - y) < 8.0).collect();
+            assert!(!near.is_empty(), "the speck at ({x}, {y}): {found:?}");
+            assert!(near.iter().all(|p| p.0 >= 0.0 && p.1 >= 0.0 && p.0 <= w && p.1 <= h), "({x}, {y}): {near:?}");
+        }
     }
 
     /// Hostile scans give no findings and no panic.
