@@ -486,6 +486,7 @@ fn aspect_picker(app: &mut LightcraftApp, ui: &mut egui::Ui, owner: PhotoId, ori
 /// Guided starts drawing guides on the photo and any other mode stops it.
 pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     use crate::widgets::button::Size;
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
 
     let d = app.session.develop_of(id).unwrap_or_default();
     header(ui, "Crop");
@@ -527,7 +528,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 crate::widgets::register(ui, "cropSize", r.rect);
             });
         }
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         ui.horizontal_wrapped(|ui| {
             if text_button(ui, "cropRotateLeft", crate::i18n::tr("Rotate Left"), false).clicked() {
                 let _ = app.run("photo.rotateLeft", json!({}));
@@ -536,7 +537,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 let _ = app.run("photo.rotateRight", json!({}));
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         ui.horizontal_wrapped(|ui| {
             if text_button(ui, "cropFlipH", crate::i18n::tr("Flip H"), d.crop.flip_h).clicked() {
                 let _ = app.run("photo.flipHorizontal", json!({}));
@@ -761,7 +762,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 .color(Tokens::get(ui.ctx()).text_dim),
             );
         }
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         let mut c = d.geometry.constrain_crop;
         if crop_checkbox(ui, "check:crop.constrain", "Constrain Crop", &mut c) {
             let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
@@ -778,6 +779,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 /// lets spots be selected and moved without painting new ones, Find Dust Spots, the brush settings
 /// (which edit the selected spot too) and the Tool Overlay choice.
 pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     let interactive = real && ui.is_enabled() && app.session.active() == Some(id);
     let gesture_key = egui::Id::unique("remove-brush-interaction-owner");
@@ -818,9 +820,9 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             {
                 app.ui.tool = tool.into();
             }
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             ui.label(crate::i18n::tr_format!("{} spot(s) on this photo", d.spots.len()));
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
             if text_button(ui, "findDust", crate::i18n::tr("Find Dust Spots"), false)
                 .on_hover_text(crate::i18n::tr("Heal the small, soft dark spots sensor dust leaves on smooth areas"))
                 .clicked()
@@ -841,7 +843,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     Err(e) => app.toast(ui.ctx(), e),
                 }
             }
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
             ui.label(
                 egui::RichText::new(crate::i18n::tr("Paint over a distraction on the photo to remove it.")).color(Tokens::get(ui.ctx()).text_dim),
             );
@@ -946,7 +948,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     padded(ui, |ui| {
         tool_overlay_options(app, ui);
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         ui.push_id(("remove-clear", id), |ui| {
             if !d.spots.is_empty() && text_button(ui, "removeClear", crate::i18n::tr("Delete all spots"), false).clicked() && interactive {
                 // Preserve the original reverse indexed commands and their Undo steps.
@@ -1138,6 +1140,7 @@ fn red_eye_epoch(app: &mut LightcraftApp, ui: &mut egui::Ui, selected: Option<Re
 }
 
 pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let d = app.session.develop_of(id).unwrap_or_default();
     // Numeric ownership belongs to the actual bound interaction. The earlier
     // mode/delete controls and commands only gain real-pass action eligibility.
@@ -1154,7 +1157,7 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 }
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         ui.label(
             egui::RichText::new(crate::i18n::tr("Drag over an eye on the photo; the pupil inside is found automatically."))
                 .color(Tokens::get(ui.ctx()).text_dim),
@@ -1229,7 +1232,7 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if crop_checkbox(ui, "check:redeye.catchlight", "Add Catchlight", &mut on) {
                 let _ = app.run("redeye.catchlight", json!({"index": i, "on": on}));
             }
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
         }
         ui.horizontal(|ui| {
             if text_button(ui, "eyeDelete", crate::i18n::tr("Delete"), false).clicked() && interactive {

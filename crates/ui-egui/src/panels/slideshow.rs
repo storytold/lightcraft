@@ -470,7 +470,7 @@ fn controls(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, now: f64) 
     let mut child =
         ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.set_opacity(alpha);
-    child.spacing_mut().item_spacing.x = 4.0;
+    child.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(&child).tokens.space.gap.inline;
     let size = vec2(36.0, 36.0);
     let mut fire = None;
     if icon_button(&mut child, "slideshowPrevious", Icon::ChevronLeft, size, false, true, "Previous slide (←)").clicked() {

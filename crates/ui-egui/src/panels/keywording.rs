@@ -26,7 +26,8 @@ use crate::theme::Tokens;
 pub fn view_switch(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     use crate::state::KeywordingView as V;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+        ui.spacing_mut().item_spacing = egui::vec2(gap.inline, gap.row);
         for (view, id, label) in [
             (V::Enter, "enter", "Enter Keywords"),
             (V::Keywords, "keywords", "Keywords"),
@@ -92,7 +93,7 @@ pub fn names_row(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 }
 
 /// Chips on a line of the grouped box are this far apart.
-const GAP: f32 = 6.0;
+pub(crate) const GAP: f32 = 6.0;
 /// The × at a chip's end is a target this wide, and as tall as the chip.
 const CROSS_W: f32 = 22.0;
 
@@ -223,7 +224,7 @@ pub fn scope(app: &mut LightcraftApp, ui: &mut egui::Ui, selection: &[PhotoId]) 
     if !measuring(ui) {
         crate::widgets::register_response("keywordScope", r.rect, &r);
     }
-    ui.add_space(4.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
 }
 
 /// The selection's keywords as chips: the name (right-click for its menu), and × to take it off
@@ -250,6 +251,7 @@ pub fn chip_row(app: &mut LightcraftApp, ui: &mut egui::Ui, selection: &[PhotoId
 /// The whole-name box: a chip per keyword, side by side, and "+N more" where a long list stops.
 /// A shortened list measures and plans only the chips that can reach its lines.
 fn chip_paths(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[Chip], selection: u64) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let avail = ui.available_width();
     let all = app.ui.keyword_chips_all == Some(selection);
     let planned = if all { chips.len() } else { chips.len().min(measured(avail)) };
@@ -257,7 +259,7 @@ fn chip_paths(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[Chip], select
     for (i, line) in path_lines(widths, chips.len(), avail, GAP, all).into_iter().enumerate() {
         match line {
             Line::Chips(_, row) => {
-                ui.add_space(if i == 0 { 0.0 } else { 4.0 });
+                ui.add_space(if i == 0 { 0.0 } else { gap.row });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = GAP;
                     for c in chips.get(row).into_iter().flatten() {
@@ -290,9 +292,10 @@ pub(crate) fn path_lines(widths: Vec<f32>, total: usize, avail: f32, gap: f32, a
 /// "+N more" under a shortened list (it shows the whole list, for this selection), or "Show fewer"
 /// under a list shown whole.
 fn more_or_fewer(app: &mut LightcraftApp, ui: &mut egui::Ui, line: &Line, selection: u64) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     match line {
         Line::More(n) => {
-            ui.add_space(6.0);
+            ui.add_space(gap.stack);
             let label = crate::i18n::tr_format!("+{n} more", n = n);
             let shown = Button::new(label)
                 .id(egui::Id::unique(("keyword-chips-more", selection)))
@@ -307,7 +310,7 @@ fn more_or_fewer(app: &mut LightcraftApp, ui: &mut egui::Ui, line: &Line, select
             }
         }
         Line::Fewer => {
-            ui.add_space(6.0);
+            ui.add_space(gap.stack);
             let shown = Button::new(crate::i18n::tr("Show fewer"))
                 .id(egui::Id::unique(("keyword-chips-fewer", selection)))
                 .size(craft::theme::ControlSize::Sm)
@@ -370,6 +373,7 @@ pub(crate) fn measured(avail: f32) -> usize {
 /// The grouped box: each group's parent on a line of its own, its chips under it side by side,
 /// and "+N more" where a long list stops.
 fn chip_groups(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Group], selection: u64) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     use egui::{Sense, vec2};
     let avail = ui.available_width();
     // the whole list only for the selection it was asked of
@@ -395,7 +399,7 @@ fn chip_groups(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Group], sel
         match line {
             Line::Heading(g) => {
                 let Some(group) = groups.get(g) else { continue };
-                ui.add_space(if i == 0 { 0.0 } else { 8.0 });
+                ui.add_space(if i == 0 { 0.0 } else { gap.item });
                 let (r, _) = ui.allocate_exact_size(vec2(avail, 18.0), Sense::hover());
                 // (cut short at its start, it says its whole name on hover, as a chip does)
                 let full = group.parent.replace('|', " › ");
@@ -406,7 +410,7 @@ fn chip_groups(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Group], sel
             }
             Line::Chips(g, row) => {
                 let Some(group) = groups.get(g) else { continue };
-                ui.add_space(if i == 0 { 0.0 } else { 4.0 });
+                ui.add_space(if i == 0 { 0.0 } else { gap.row });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = GAP;
                     for (name, c) in group.chips.get(row).into_iter().flatten() {
@@ -586,8 +590,9 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
     } else {
         area.fixed_pos(below.left_bottom() + vec2(0.0, 2.0))
     };
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
     let shown = area.show(ui.ctx(), |ui| {
-        egui::Frame::popup(ui.style()).inner_margin(4.0).show(ui, |ui| {
+        egui::Frame::popup(ui.style()).inner_margin(space.pad.chip).show(ui, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
             // a line: the keyword's own name, then (dimmer, cut from the front) where it is; the framework's
@@ -623,9 +628,9 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
             }
             if let Some(new) = &offers.create {
                 if count > 0 {
-                    ui.add_space(3.0);
+                    ui.add_space(space.gap.inline);
                     Divider::horizontal().show(ui);
-                    ui.add_space(3.0);
+                    ui.add_space(space.gap.inline);
                 }
                 let (place, name) = new.rsplit_once(SEP).unwrap_or(("", new));
                 let whole = new.replace(SEP, " › ");

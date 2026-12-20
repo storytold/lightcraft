@@ -206,15 +206,17 @@ pub fn setup_banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let step = setup(app, ui.ctx());
     let Some((message, button)) = step.prompt() else { return };
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(crate::i18n::tr(message)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
-            let r = quiet_face_button(ui, "faces:setup", button);
-            if r.clicked() {
-                take_step(app, ui.ctx(), step);
-            }
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(craft::theme::Space::S12.px() as i8, craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack as i8))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(crate::i18n::tr(message)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
+                let r = quiet_face_button(ui, "faces:setup", button);
+                if r.clicked() {
+                    take_step(app, ui.ctx(), step);
+                }
+            });
         });
-    });
 }
 
 /// Where the face models run (the GPU only once a check shows it gives the CPU's results faster), and the switch that
@@ -293,6 +295,7 @@ fn open_page(app: &mut LightcraftApp, url: &str) {
 
 /// The Settings ▸ Faces tab.
 pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let list = models(app, ui.ctx());
     heading(ui, t, "Face recognition");
     if list["dir"].is_null() {
@@ -348,7 +351,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     for m in all.iter().filter(|m| m["role"] == "embedder") {
         model_row(app, ui, t, m, downloads.iter().find(|d| d["id"] == m["id"]), runtime);
     }
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     ui.horizontal(|ui| {
         let can = app.services.pick_model_file.is_some();
         let r = face_button(ui, "faces:addModel", "Add a model file…", can);
@@ -362,7 +365,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.add(egui::Label::new(RichText::new(format!("catalog.json: {e}")).font(Tokens::role(ui, TypeRole::Label)).color(t.caution)).wrap());
     }
     if let Some(d) = all.iter().find(|m| m["role"] == "detector") {
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         hint(ui, t, &format!("Faces are found by {} ({}, included).", d["name"].as_str().unwrap_or("the detector"), mb(d["sizeBytes"].as_u64())));
     }
 }
@@ -385,7 +388,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
     let dl_state = if installed { None } else { dl.and_then(|d| d["state"].as_str()) };
     // a build that cannot run recognition models has no use for a download
     let host = if can_run { m["downloadHost"].as_str().unwrap_or("").to_string() } else { String::new() };
-    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 3)).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight as i8)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -506,6 +509,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
 /// The body of the "Add Face Model" dialog: what the file is, its terms, and the accept box.
 /// `info` is the engine's `faces.models.inspect` answer.
 pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info: &Value, accepted: &mut bool) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let kind = info["kind"].as_str().unwrap_or("unsupported");
     let file = info["fileName"].as_str().unwrap_or("");
     if kind == "unsupported" {
@@ -556,7 +560,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         );
     }
     if kind == "draft" {
-        ui.add_space(2.0);
+        ui.add_space(gap.tight);
         ui.label(RichText::new(crate::i18n::tr("LightCraft does not know this model, so it assumed:")).color(t.text_label));
         for a in info["assumptions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim)).wrap());
@@ -567,7 +571,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     {
         open_page(app, url);
     }
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     check(ui, "faceModel.accept", accepted, "I have read these terms and accept them for my own use");
     let closing = if download {
         "Nothing is fetched until you accept. The model is kept on this computer only; LightCraft never uploads or shares it."

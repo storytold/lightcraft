@@ -111,7 +111,8 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             let frame_resp = frame.show(ui, |ui| {
                 let inner = WIDTH - 2.0 * (f32::from(MARGIN) + 1.0);
                 ui.set_width(inner);
-                ui.spacing_mut().item_spacing.y = 3.0;
+                let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+                ui.spacing_mut().item_spacing.y = gap.tight;
                 let mut interactive_hovered = false;
                 // the grip: not a widget, so a drag on it is the area's (moves the stack), never the list's
                 let (grip, _) = ui.allocate_exact_size(vec2(inner, HANDLE_H), Sense::hover());
@@ -124,7 +125,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 egui::ScrollArea::vertical().max_height(max_scroll_h).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, |ui| {
                     for (i, task) in tasks.iter().take(shown).enumerate() {
                         if i > 0 {
-                            ui.add_space(6.0);
+                            ui.add_space(gap.stack);
                         }
                         let (clicked, hovered) = row_with_hover(ui, &t, task, inner);
                         if clicked {
@@ -134,7 +135,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                     }
                 });
                 if has_footer {
-                    ui.add_space(4.0);
+                    ui.add_space(gap.row);
                     let text = if hidden > 0 { tr_format!("+{n} more", n = hidden) } else { tr("Show less").to_string() };
                     let (clicked, hovered) = more_control_with_hover(ui, &t, &text);
                     toggle = clicked;

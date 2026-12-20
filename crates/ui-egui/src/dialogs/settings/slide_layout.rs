@@ -106,7 +106,8 @@ pub fn sections(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     });
 
-    ui.add_space(6.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.stack);
     heading(ui, t, "Options");
     toggle(app, ui, "slideshowZoomToFill", "zoomToFill", s.zoom_to_fill, "Zoom to fill frame");
     if toggle(app, ui, "slideshowStroke", "strokeBorder", s.stroke_border, "Stroke border") {
@@ -124,7 +125,7 @@ pub fn sections(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         row(ui, t, "Angle", |ui| slider(app, ui, "slideshowShadowAngle", "Angle", "shadowAngle", s.shadow_angle, 180.0, Unit::Degrees));
     }
 
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     heading(ui, t, "Backdrop");
     row(ui, t, "Background colour", |ui| colour(app, ui, "slideshowBackdropColor", "Background colour", "backdropColor", s.backdrop_color));
     if toggle(app, ui, "slideshowWash", "colorWash", s.color_wash, "Colour wash") {
@@ -185,7 +186,8 @@ fn background_photo_controls(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tok
 }
 
 fn reset_layout_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
-    ui.add_space(4.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.row);
     if crate::widgets::text_button(ui, "slideshowResetLayout", "Reset layout", false).clicked()
         && ui.is_enabled()
         && !ui.is_sizing_pass()
