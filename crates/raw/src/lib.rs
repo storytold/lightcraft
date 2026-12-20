@@ -56,7 +56,7 @@ pub use craft_raw::{
     embedded_preview_from_range, ljpeg, probe, semantic_masks, stretched_height,
 };
 pub use demosaic::{Method, demosaic};
-pub use dngwrite::{DngCompression, DngWriteOptions, write_dng, write_rendered_dng};
+pub use dngwrite::{DngCompression, DngWriteOptions, write_dng, write_dng_with_size, write_rendered_dng};
 pub use hotpixel::HOT_PIXEL_MAX_SHARE;
 pub use lens_metadata::LensMetadata;
 pub use lightcraft_color::Mat3;
@@ -210,6 +210,15 @@ pub struct ColorData {
     /// matrices a Kelvin scale ([`kelvin_presets`]). Not a DNG tag: nothing else reads it.
     #[serde(default)]
     pub kelvin_presets: Option<kelvin_presets::KelvinPresets>,
+    /// The as-shot multipliers (green = 1) the samples were already balanced with: Sony's downsized lossless (M / S)
+    /// ARWs store white-balanced linear YCbCr, so their `wb_multipliers` are unit and render as delivered. A white
+    /// balance scale reads As Shot from these instead. Not a DNG tag.
+    ///
+    /// Preparatory (issue #4078): nothing sets this for a decoded file yet. The RAW converter (`convert::color`)
+    /// passes `None` until LightCraft's `craft-raw` pin includes craft-libs#1413 and a follow-up maps its value, so
+    /// real M / S files still read As Shot from their unit multipliers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balanced_with: Option<[f32; 3]>,
 }
 
 /// A decoded raw image.

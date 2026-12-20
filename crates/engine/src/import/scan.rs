@@ -286,7 +286,7 @@ fn browse_order_until(files: &mut [String], sort: &lightcraft_catalog::Sort, can
             // (nanoseconds since the epoch fit a u64 until 2554; earlier times count as the epoch)
             Some(t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)))
         }),
-        SortKey::ImportDate | SortKey::EditDate | SortKey::Rating | SortKey::FileName => {
+        SortKey::ImportDate | SortKey::EditDate | SortKey::Rating | SortKey::Flag | SortKey::FileName => {
             files.sort_by(|a, b| directed(cmp_name(&name(a), &name(b))));
             !cancel.load(Relaxed)
         }
@@ -362,7 +362,17 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
             }
         }
     }
-    let todo: Vec<String> = files.iter().filter(|f| !by_path.contains_key(Path::new(f))).cloned().collect();
+    let mut todo = Vec::new();
+    for file in &files {
+        if let Some((id, ..)) = by_path.get(Path::new(file)) {
+            if !input.library.photo(*id).is_some_and(|p| p.deleted) {
+                continue;
+            }
+            // Import as new will use the current file, not the trashed record.
+            input.cache.remove(file);
+        }
+        todo.push(file.clone());
+    }
     progress.total.store(todo.len(), Relaxed);
     // probes from a preceding `scan` are reused when the file is unchanged (same size); a file that
     // can't be looked at counts as unchanged (✕ set while they are checked: no more round trips to the
@@ -396,6 +406,13 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         if let Some((_, c, hash)) = by_path.get(Path::new(&f)) {
             let mut c = c.clone();
             c.name = Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
+            // A stored capture time can be the file date. Read its provenance
+            // for the layout example, without preventing a restore on error.
+            if let Some(Ok(info)) = probes.remove(&f) {
+                c.date_from_file = info.captured.is_none() && info.file_modified.is_some();
+                c.captured = info.captured.clone().or_else(|| info.file_modified.clone());
+                kept.insert(f.clone(), info);
+            }
             // a browsed file the library has the content of (or an earlier file here promotes) is a duplicate
             if c.local
                 && let Some(h) = hash
@@ -423,6 +440,7 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
                 (c.format, c.kind, c.width, c.height, c.file_size, c.captured) =
                     (info.format.clone(), info.kind, info.width, info.height, info.file_size, info.captured.clone());
                 // as the import will date it (a sidecar's date, when there is one, still wins there)
+                c.date_from_file = c.captured.is_none() && info.file_modified.is_some();
                 c.captured = c.captured.or_else(|| info.file_modified.clone());
                 c.preview_only = info.preview_only.clone();
                 if let Some(h) = &info.content_hash {
