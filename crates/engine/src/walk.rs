@@ -42,12 +42,79 @@ pub struct Walked {
     /// Directory entries looked at.
     pub entries: usize,
     /// Folders whose contents couldn't be listed (permissions, a folder that vanished or went
-    /// offline): the walk skipped them and carried on. Only a refused listing counts, not an
-    /// entry inside a listed folder that couldn't be examined.
+    /// offline): the walk skipped them and carried on. See [`Self::unexamined`] for entries
+    /// inside a listed folder that couldn't be read or examined.
     pub unreadable: usize,
+    /// Entries inside a listed folder whose directory iteration or file-type check failed: the
+    /// walk skipped them and carried on with readable siblings.
+    pub unexamined: usize,
     /// Files the walk reached that `keep` refused. Hidden entries and the skipped folder are left
     /// out silently and not counted.
     pub skipped: usize,
+}
+
+impl Walked {
+    /// Why a folder walk did not finish everything under the folder, when any subfolder or
+    /// directory entry couldn't be read or a [`Limits`] bound stopped it.
+    pub fn incomplete_reason(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        match self.unreadable {
+            0 => {}
+            1 => parts.push("1 subfolder couldn't be read".to_string()),
+            n => parts.push(format!("{n} subfolders couldn't be read")),
+        }
+        match self.unexamined {
+            0 => {}
+            1 => parts.push("1 entry couldn't be read".to_string()),
+            n => parts.push(format!("{n} entries couldn't be read")),
+        }
+        if self.truncated {
+            parts.push("stopped at the folder limit".to_string());
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+}
+
+/// Short display name for a folder path in import reports.
+pub(crate) fn folder_label(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
+}
+
+/// Canonical key for a folder path so different spellings of the same directory (`D` and `D/`)
+/// deduplicate in import reports.
+pub(crate) fn folder_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Tracks folders whose incomplete walk has already been reported during one import, keyed by
+/// canonical path so different spellings (`D` and `D/`) report once while every matching input
+/// path is still remembered for UI deduplication.
+#[derive(Default)]
+pub(crate) struct ReportedDirs {
+    keys: std::collections::HashSet<PathBuf>,
+    paths: Vec<String>,
+}
+
+impl ReportedDirs {
+    /// Records an incomplete walk for input `raw`; returns `true` only the first time this
+    /// folder (by canonical path) is seen.
+    pub(crate) fn record(&mut self, raw: &str, path: &Path) -> bool {
+        let first = self.keys.insert(folder_key(path));
+        if !self.paths.iter().any(|p| p == raw) {
+            self.paths.push(raw.to_owned());
+        }
+        first
+    }
+
+    /// Whether any incomplete folder walk has been recorded.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// All input folder strings whose incomplete walk was recorded.
+    pub(crate) fn into_paths(self) -> Vec<String> {
+        self.paths
+    }
 }
 
 /// Whether the entry has a dot-prefixed name or a Windows or macOS hidden attribute.
@@ -328,25 +395,92 @@ pub fn files_in_noting_timed(root: &Path, library: Option<&Path>, limits: Limits
     walk(root, library, limits, keep, |_| true, Some((note, true)), None)
 }
 
+/// Classification of one directory entry as reported by `file_type()`.
+#[derive(Clone, Copy)]
+enum RawKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+}
+
+/// One entry yielded by a folder listing; implemented for [`std::fs::DirEntry`] and test fakes.
+trait WalkEntry {
+    fn path(&self) -> PathBuf;
+    fn file_name(&self) -> std::ffi::OsString;
+    fn metadata(&self) -> std::io::Result<std::fs::Metadata>;
+    fn entry_kind(&self) -> std::io::Result<RawKind>;
+}
+
+impl WalkEntry for std::fs::DirEntry {
+    fn path(&self) -> PathBuf {
+        std::fs::DirEntry::path(self)
+    }
+
+    fn file_name(&self) -> std::ffi::OsString {
+        std::fs::DirEntry::file_name(self)
+    }
+
+    fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        std::fs::DirEntry::metadata(self)
+    }
+
+    fn entry_kind(&self) -> std::io::Result<RawKind> {
+        let ft = std::fs::DirEntry::file_type(self)?;
+        Ok(if ft.is_symlink() {
+            RawKind::Symlink
+        } else if ft.is_dir() {
+            RawKind::Dir
+        } else if ft.is_file() {
+            RawKind::File
+        } else {
+            RawKind::Other
+        })
+    }
+}
+
+/// Root folder, optional library exclusion, and bounds for a walk.
+struct WalkCfg<'a> {
+    root: &'a Path,
+    library: Option<&'a Path>,
+    limits: Limits,
+}
+
 fn walk(
     root: &Path,
     library: Option<&Path>,
     limits: Limits,
+    keep: impl FnMut(&Path) -> bool,
+    enter: impl FnMut(&Path) -> bool,
+    note: Option<(NoteFolder, bool)>,
+    list_only: Option<&dyn Fn(&Path) -> bool>,
+) -> Walked {
+    walk_with(WalkCfg { root, library, limits }, keep, enter, note, list_only, |p: &Path| std::fs::read_dir(p))
+}
+
+/// Runs the bounded depth-first folder walk using `read_dir` to list each directory.
+fn walk_with<E, I>(
+    cfg: WalkCfg<'_>,
     mut keep: impl FnMut(&Path) -> bool,
     mut enter: impl FnMut(&Path) -> bool,
     mut note: Option<(NoteFolder, bool)>,
     list_only: Option<&dyn Fn(&Path) -> bool>,
-) -> Walked {
+    mut read_dir: impl FnMut(&Path) -> std::io::Result<I>,
+) -> Walked
+where
+    E: WalkEntry,
+    I: Iterator<Item = std::io::Result<E>>,
+{
     let mut out = Walked::default();
     // canonical folders reached through a link, so a link loop is walked at most once
     let mut linked: HashSet<PathBuf> = HashSet::new();
-    if let Ok(c) = std::fs::canonicalize(root) {
+    if let Ok(c) = std::fs::canonicalize(cfg.root) {
         linked.insert(c);
     }
     // (resolved once: every folder of the walk is compared with it, aliases to it included)
-    let library = library.map(LibraryFolder::new);
+    let library = cfg.library.map(LibraryFolder::new);
     // (path, depth of the folder it is in, is a folder); popped in path order
-    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, true)];
+    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(cfg.root.to_path_buf(), 0, true)];
     while let Some((path, depth, is_dir)) = stack.pop() {
         if !is_dir {
             if keep(&path) {
@@ -359,12 +493,12 @@ fn walk(
         if library.as_ref().is_some_and(|l| l.keeps_out(&path)) {
             continue;
         }
-        if depth >= limits.max_depth {
+        if depth >= cfg.limits.max_depth {
             out.truncated = true;
             continue;
         }
         let modified = if note.as_ref().is_some_and(|n| n.1) { settled_time(&path) } else { None };
-        let Ok(rd) = std::fs::read_dir(&path) else {
+        let Ok(rd) = read_dir(&path) else {
             out.unreadable = out.unreadable.saturating_add(1);
             continue;
         };
@@ -374,10 +508,11 @@ fn walk(
         let mut complete = true;
         for e in rd {
             let Ok(e) = e else {
+                out.unexamined = out.unexamined.saturating_add(1);
                 complete = false;
                 continue;
             };
-            if out.entries >= limits.max_entries {
+            if out.entries >= cfg.limits.max_entries {
                 out.truncated = true;
                 complete = false;
                 break;
@@ -388,7 +523,7 @@ fn walk(
             // entry's is asked once)
             if let (Some(list_only), Some(listed)) = (list_only, listed.as_mut())
                 && list_only(&p)
-                && e.file_type().is_ok_and(|t| t.is_file())
+                && e.entry_kind().is_ok_and(|t| matches!(t, RawKind::File))
             {
                 listed.push((e.file_name(), EntryKind::File(None)));
                 continue;
@@ -402,47 +537,53 @@ fn walk(
             if is_hidden && listed.is_none() {
                 continue;
             }
-            let ft = e.file_type();
+            let ft = e.entry_kind();
             if let Some(listed) = listed.as_mut() {
-                let kind = match &ft {
-                    Ok(t) if t.is_symlink() => EntryKind::Other,
-                    Ok(t) if t.is_dir() => EntryKind::Folder,
-                    Ok(t) if t.is_file() => EntryKind::File(size),
-                    _ => EntryKind::Other,
+                let kind = match ft {
+                    Ok(RawKind::Symlink) => EntryKind::Other,
+                    Ok(RawKind::Dir) => EntryKind::Folder,
+                    Ok(RawKind::File) => EntryKind::File(size),
+                    Ok(RawKind::Other) | Err(_) => EntryKind::Other,
                 };
                 listed.push((e.file_name(), kind));
             }
             if is_hidden {
                 continue;
             }
-            let Ok(ft) = ft else { continue };
-            let dir = if ft.is_symlink() {
-                if library.as_ref().is_some_and(|l| l.keeps_file_out(&p)) {
-                    continue;
-                }
-                // a link (or a Windows junction): a folder is entered once, a file is a file
-                match std::fs::metadata(&p) {
-                    Ok(m) if m.is_dir() => {
-                        // (asked before the folder is marked as entered, so a folder turned down
-                        // here can still be entered through another link to it)
-                        if !enter(&p) {
-                            continue;
-                        }
-                        let Ok(c) = std::fs::canonicalize(&p) else { continue };
-                        if !linked.insert(c) {
-                            continue;
-                        }
-                        true
+            let Ok(ft) = ft else {
+                out.unexamined = out.unexamined.saturating_add(1);
+                complete = false;
+                continue;
+            };
+            let dir = match ft {
+                RawKind::Symlink => {
+                    if library.as_ref().is_some_and(|l| l.keeps_file_out(&p)) {
+                        continue;
                     }
-                    _ => false,
+                    // a link (or a Windows junction): a folder is entered once, a file is a file
+                    match std::fs::metadata(&p) {
+                        Ok(m) if m.is_dir() => {
+                            // (asked before the folder is marked as entered, so a folder turned down
+                            // here can still be entered through another link to it)
+                            if !enter(&p) {
+                                continue;
+                            }
+                            let Ok(c) = std::fs::canonicalize(&p) else { continue };
+                            if !linked.insert(c) {
+                                continue;
+                            }
+                            true
+                        }
+                        _ => false,
+                    }
                 }
-            } else if ft.is_dir() {
-                if !enter(&p) {
-                    continue;
+                RawKind::Dir => {
+                    if !enter(&p) {
+                        continue;
+                    }
+                    true
                 }
-                true
-            } else {
-                false
+                RawKind::File | RawKind::Other => false,
             };
             children.push((p, dir));
         }
@@ -1084,5 +1225,115 @@ mod tests {
         assert!(w.files.len() <= 2, "{w:?}");
         assert!(w.files.iter().any(|p| p.ends_with("a/b/p.jpg")), "{w:?}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn incomplete_reason_names_unreadable_subfolders_and_limit() {
+        assert_eq!(Walked::default().incomplete_reason(), None);
+        assert_eq!(Walked { unreadable: 1, ..Walked::default() }.incomplete_reason().as_deref(), Some("1 subfolder couldn't be read"));
+        assert_eq!(Walked { unreadable: 3, ..Walked::default() }.incomplete_reason().as_deref(), Some("3 subfolders couldn't be read"));
+        assert_eq!(Walked { unexamined: 1, ..Walked::default() }.incomplete_reason().as_deref(), Some("1 entry couldn't be read"));
+        assert_eq!(Walked { unexamined: 2, ..Walked::default() }.incomplete_reason().as_deref(), Some("2 entries couldn't be read"));
+        assert_eq!(Walked { truncated: true, ..Walked::default() }.incomplete_reason().as_deref(), Some("stopped at the folder limit"));
+        assert_eq!(
+            Walked { unreadable: 2, truncated: true, ..Walked::default() }.incomplete_reason().as_deref(),
+            Some("2 subfolders couldn't be read; stopped at the folder limit")
+        );
+        assert_eq!(
+            Walked { unreadable: 1, unexamined: 2, truncated: true, ..Walked::default() }.incomplete_reason().as_deref(),
+            Some("1 subfolder couldn't be read; 2 entries couldn't be read; stopped at the folder limit")
+        );
+    }
+
+    struct FakeEntry {
+        path: PathBuf,
+        kind: Option<RawKind>,
+    }
+
+    impl WalkEntry for FakeEntry {
+        fn path(&self) -> PathBuf {
+            self.path.clone()
+        }
+
+        fn file_name(&self) -> std::ffi::OsString {
+            self.path.file_name().unwrap_or_default().to_os_string()
+        }
+
+        fn metadata(&self) -> std::io::Result<std::fs::Metadata> {
+            std::fs::metadata(&self.path)
+        }
+
+        fn entry_kind(&self) -> std::io::Result<RawKind> {
+            self.kind.ok_or_else(|| std::io::Error::other("injected file_type error"))
+        }
+    }
+
+    /// A mid-listing `read_dir` error after a valid file still returns readable siblings and
+    /// marks the walk incomplete through `Walked::unexamined` / `incomplete_reason`.
+    #[test]
+    fn mid_listing_read_dir_error_is_reported_while_readable_siblings_still_walk() {
+        let root = tmp("mid-read-dir-err");
+        let first = root.join("a.cube");
+        let second = root.join("b.cube");
+        std::fs::write(&first, "a").unwrap();
+        std::fs::write(&second, "b").unwrap();
+
+        let mut noted_complete = None;
+        let mut note = |_: &Path, _: Vec<(std::ffi::OsString, EntryKind)>, complete: bool, _: Option<std::time::SystemTime>| {
+            noted_complete = Some(complete);
+            true
+        };
+        let w = walk_with(
+            WalkCfg { root: &root, library: None, limits: Limits::default() },
+            |p| p.extension().is_some_and(|e| e == "cube"),
+            |_| true,
+            Some((&mut note, false)),
+            None,
+            |_| {
+                Ok(vec![
+                    Ok(FakeEntry { path: first.clone(), kind: Some(RawKind::File) }),
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected mid-listing error")),
+                    Ok(FakeEntry { path: second.clone(), kind: Some(RawKind::File) }),
+                ]
+                .into_iter())
+            },
+        );
+
+        assert_eq!(w.files, vec![first, second], "readable siblings are still kept");
+        assert_eq!((w.unreadable, w.unexamined, w.truncated), (0, 1, false), "{w:?}");
+        assert_eq!(w.incomplete_reason().as_deref(), Some("1 entry couldn't be read"));
+        assert_eq!(noted_complete, Some(false));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A failed `file_type()` check skips that entry, keeps readable siblings, and reports the
+    /// folder walk as incomplete.
+    #[test]
+    fn failed_file_type_entry_is_reported_while_readable_siblings_still_walk() {
+        let root = tmp("file-type-err");
+        let good = root.join("good.cube");
+        let bad = root.join("mystery.cube");
+        std::fs::write(&good, "ok").unwrap();
+        std::fs::write(&bad, "bad").unwrap();
+
+        let mut noted_complete = None;
+        let mut note = |_: &Path, _: Vec<(std::ffi::OsString, EntryKind)>, complete: bool, _: Option<std::time::SystemTime>| {
+            noted_complete = Some(complete);
+            true
+        };
+        let w = walk_with(
+            WalkCfg { root: &root, library: None, limits: Limits::default() },
+            |p| p.extension().is_some_and(|e| e == "cube"),
+            |_| true,
+            Some((&mut note, false)),
+            None,
+            |_| Ok(vec![Ok(FakeEntry { path: good.clone(), kind: Some(RawKind::File) }), Ok(FakeEntry { path: bad.clone(), kind: None })].into_iter()),
+        );
+
+        assert_eq!(w.files, vec![good], "readable sibling is still kept");
+        assert_eq!((w.unreadable, w.unexamined, w.truncated), (0, 1, false), "{w:?}");
+        assert_eq!(w.incomplete_reason().as_deref(), Some("1 entry couldn't be read"));
+        assert_eq!(noted_complete, Some(false));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

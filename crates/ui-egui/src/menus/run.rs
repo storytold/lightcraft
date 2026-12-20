@@ -3037,6 +3037,9 @@ struct ImportNews {
     /// The profile half's `not imported` rows (among `problems`): the preset half reading the same zip or folder
     /// reports them again, and they are said once.
     refused: Vec<String>,
+    /// Input folder paths whose incomplete walk the profile half already reported: suppressed by
+    /// path identity in the preset half even if the folder changes or disappears between halves.
+    reported_folders: std::collections::HashSet<String>,
     /// The profiles imported (one row per profile id, both halves': [`merge_profile_rows`]), said once both halves have
     /// run ([`say_profiles`]).
     profile_rows: Vec<Value>,
@@ -3185,6 +3188,9 @@ fn import_luts(app: &mut LightcraftApp, lut_paths: &[&String], news: &mut Import
             news.profile_at = Some(news.parts.len());
             merge_profile_rows(&mut news.profile_rows, v["imported"].as_array().map_or(&[], Vec::as_slice));
             news.problems.extend(failed_files(&v));
+            if let Some(dirs) = v["incompleteFolders"].as_array() {
+                news.reported_folders.extend(dirs.iter().filter_map(Value::as_str).map(str::to_owned));
+            }
             // a file left out (`not imported`) is not imported: said with the failures, never passed over
             news.refused = refused_files(&v["skipped"]).collect();
             news.problems.extend(news.refused.iter().cloned());
@@ -3263,13 +3269,16 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
             }
         }
         let profile_news = !news.parts.is_empty() || !news.problems.is_empty();
-        // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
+        // a zip or folder goes to both halves: one the profile half already listed as a problem is not counted again (#6016, #5763)
         let mut shown = v.clone();
         if let Some(failed) = shown["failed"].as_array_mut() {
-            // (the profile half names a file by its stem, this half by its path)
+            // folders are suppressed by the exact input paths reported by the profile half; zips by stem + reason
             failed.retain(|f| {
-                let path = f.get(0).and_then(Value::as_str).map(std::path::Path::new);
-                // only a zip is sent to both halves: another file of the same name is another file
+                let raw = f.get(0).and_then(Value::as_str);
+                if raw.is_some_and(|p| news.reported_folders.contains(p)) {
+                    return false;
+                }
+                let path = raw.map(std::path::Path::new);
                 let zip = path.and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("zip"));
                 let stem = path.and_then(|p| p.file_stem()).and_then(|s| s.to_str());
                 let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();

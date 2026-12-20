@@ -469,20 +469,34 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
     warnings
 }
 
+struct CubeScan {
+    files: Vec<(String, String, Option<String>)>,
+    failed: Vec<Value>,
+    failed_zips: std::collections::HashSet<String>,
+    reported_dirs: crate::walk::ReportedDirs,
+}
+
 /// `.cube` files in `paths` (folders searched, zip bundles opened), the files that couldn't be read with the reason
-/// (`[name, reason]`), and the zips among `paths` that couldn't be read or unpacked (reported here, so the profile XMP
-/// half doesn't read them again).
-fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<Value>, std::collections::HashSet<String>) {
+/// (`[name, reason]`), the zips among `paths` that couldn't be read or unpacked (reported here, so the profile XMP
+/// half doesn't read them again), and the folders whose incomplete walk was already reported.
+fn cube_files(paths: &[String]) -> CubeScan {
     // (name, text, group)
     let mut out = Vec::new();
     let mut failed = Vec::new();
     let mut failed_zips = std::collections::HashSet::new();
+    let mut reported_dirs = crate::walk::ReportedDirs::default();
     let stem = |f: &Path| f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
             let cube = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("cube"));
-            for ep in crate::walk::files_in(path, None, crate::walk::Limits::default(), cube).files {
+            let walked = crate::walk::files_in(path, None, crate::walk::Limits::default(), cube);
+            if let Some(reason) = walked.incomplete_reason()
+                && reported_dirs.record(p, path)
+            {
+                failed.push(json!([crate::walk::folder_label(path), reason]));
+            }
+            for ep in walked.files {
                 match read_cube(&ep) {
                     Ok(t) => {
                         let group = ep.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string());
@@ -543,7 +557,7 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
             failed.push(json!([stem(path), "not a .cube, .dcp, .xmp or .zip file"]));
         }
     }
-    (out, failed, failed_zips)
+    CubeScan { files: out, failed, failed_zips, reported_dirs }
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
@@ -556,7 +570,7 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them)
     let dir_error = ready_profiles_dir(dir.as_deref());
-    let (files, mut failed, failed_zips) = cube_files(&paths);
+    let CubeScan { files, mut failed, failed_zips, mut reported_dirs } = cube_files(&paths);
     let mut imported: Vec<Value> = Vec::new();
     // the ids taken and the next suffix per slug: a bundle of same-titled LUTs doesn't probe the
     // whole list from 2 for each one
@@ -629,21 +643,27 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // is reported once, by it: it isn't read again. (Not by comparing rows: two files with the same name failing the
     // same way are two rows.)
     let look_paths: Vec<String> = paths.iter().filter(|p| !failed_zips.contains(*p)).cloned().collect();
-    let (looks, look_failed) = crate::look_profiles::files(&look_paths);
+    let (looks, look_failed) = crate::look_profiles::files_with_walk_dedup(&look_paths, &mut reported_dirs);
     failed.extend(look_failed);
     let looks = crate::look_profiles::add(s, looks, false)?;
     imported.extend(looks.rows);
     failed.extend(looks.failed);
     let skipped = looks.skipped;
     // camera profiles (.dcp) among them
-    let (cameras, camera_failed) = super::dcp_profiles::import_files(s, &paths)?;
+    let (cameras, camera_failed) = super::dcp_profiles::import_files_with_walk_dedup(s, &paths, &mut reported_dirs)?;
     imported.extend(cameras);
     failed.extend(camera_failed);
     // presets that name these profiles use them now, also when the list can't be saved (the profiles are this
     // session's either way; the failed save is the command's error)
     crate::profile_refs::refresh(s);
     s.save_prefs()?;
-    Ok(json!({"imported": imported, "failed": failed, "skipped": skipped}))
+    let mut out = json!({"imported": imported, "failed": failed, "skipped": skipped});
+    if !reported_dirs.is_empty()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("incompleteFolders".into(), json!(reported_dirs.into_paths()));
+    }
+    Ok(out)
 }
 
 /// A required text parameter: trimmed and not empty.
