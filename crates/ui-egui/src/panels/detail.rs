@@ -66,8 +66,8 @@ pub(crate) use look_ahead::{Prepare, look_ahead, thumbs_around};
 use masks::{RegionContext, RegionEdit, color_range_pick, mask_overlay, region_overlay};
 pub(crate) use retouch::spot_brush;
 use retouch::{eye_overlay, remove_overlay};
-pub(crate) use window::overlay_supports_window;
 use window::{WindowCtx, WindowView, draw_window, request_window};
+pub(crate) use window::{WindowScope, overlay_supports_window};
 
 /// An in-progress on-canvas gesture.
 #[derive(Clone, Debug)]
@@ -236,7 +236,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let before_img = in_pane(areas[0], img_rect);
     let before_target = in_pane(areas[0], target_rect);
     app.image_rect = Some(img_rect);
-    app.after_pane = Some(if split { main_area } else { canvas });
+    let after_pane = if split { main_area } else { canvas };
+    app.after_pane = Some(after_pane);
     // request renders: the loupe at display resolution (drafts during drags)
     let interacting = app.session.interaction.is_some();
     let overlay = view_overlay(app, &d);
@@ -251,7 +252,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let native_long = native[0].max(native[1]);
     let drawn_long = target_rect.width().max(target_rect.height()) * ppp;
     // the whole frame at about canvas size; the zoomed part of it is a window render (below)
-    let look = d.hash64();
+    let window_scope = WindowScope { id, look: d.hash64(), pan: app.ui.pan, crop_tool, pane_size: after_pane.size() * ppp, drawn_long };
     // Diagnostic views that need whole-frame context, or reads too far for one window, still
     // render the whole frame at the size it is drawn. Mask overlays and soft proofing (both act
     // pixel by pixel) are window-safe.
@@ -263,7 +264,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let windows = !transformed && overlay_supports_window(overlay);
     let sizes =
         crate::region::ViewSizes { drawn_long, canvas_long: canvas.width().max(canvas.height()) * ppp, native_long, texture_side, draft, windows };
-    let plan = loupe_plan(app, id, look, sizes);
+    let plan = loupe_plan(app, window_scope, sizes);
     // time the full-size drafts where they are what shows: under a window the whole-frame draft
     // is small anyway, and the frame's time is the window's upload
     if let Some((key, ms)) = shown.filter(|_| plan.window_edge.is_none()) {
@@ -315,16 +316,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // soft proofing use the same window; diagnostic overlays that need whole-frame context do not.
     let windowable_view = windows && hover_key.is_none() && crate::region::same_aspect(display_aspect, aspect);
     let window_ctx = WindowCtx {
-        id,
+        scope: window_scope,
         overlay,
         frame_edge: plan.window_edge.filter(|_| windowable_view),
-        drawn_long,
         aspect,
         ppp,
         texture_side,
-        crop_tool,
         interacting,
-        look,
         holding: navigating || app.size_hold.holding(now),
     };
     // (stepping fast: no window is asked for until the photo stays, as for the frame above)
@@ -1058,10 +1056,10 @@ fn tool_interaction(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Res
     }
 }
 
-/// The loupe's render plan, without a window for a view the GPU already refused one for.
-fn loupe_plan(app: &LightcraftApp, id: PhotoId, look: u64, sizes: crate::region::ViewSizes) -> crate::region::LoupePlan {
+/// The loupe's render plan, using the whole frame when the view's window was refused.
+fn loupe_plan(app: &LightcraftApp, scope: WindowScope, sizes: crate::region::ViewSizes) -> crate::region::LoupePlan {
     let plan = crate::region::plan(&app.ui.settings, sizes);
-    if plan.window_edge.is_some_and(|edge| app.window_refused == Some((id, look, edge))) {
+    if plan.window_edge.is_some_and(|edge| app.window_refused == Some((scope, edge))) {
         return crate::region::plan(&app.ui.settings, crate::region::ViewSizes { windows: false, ..sizes });
     }
     plan

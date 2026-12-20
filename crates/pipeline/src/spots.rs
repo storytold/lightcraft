@@ -260,11 +260,11 @@ impl SourceProxy {
 
     /// [`SourceProxy::pick`] for a new or refreshed source. A stroke of several points gets the offset
     /// that keeps the stroke's box (what it writes, clipped to the photo) inside the photo, keeps the
-    /// shifted stroke two radii off its own path at the proxy and native sizes, with clearance for
-    /// rounding between them, and matches best along the stroke. When the nearby rings overlap
-    /// the stroke, rings sized to the stroke are tried if the entire native frame fits the read
-    /// window. For single points or when no clear source fits, pick the best source from the
-    /// first point that takes the box inside the photo. Near an edge,
+    /// shifted stroke two radii off its own path at the proxy and native sizes, and matches along
+    /// the stroke. Whole-pixel sources prefer clearance down to half the proxy size. When the
+    /// nearby rings overlap the stroke, rings sized to the stroke are tried, checking each
+    /// candidate against the native read window. For single points or when no clear source fits,
+    /// pick the best source from the first point that takes the box inside the photo. Near an edge,
     /// pick the candidate with the smallest overrun, then the best score in the photo.
     /// Prefer candidates that fit the native read window. A nearby fallback keeps the source
     /// draggable when the read window cannot hold the target and any candidate.
@@ -331,20 +331,43 @@ impl SourceProxy {
             let check_rounding = method == HealMethod::Pinned && (fw > img.width || fh > img.height);
             let proxy_clearance = 2.0 * r;
             let native_clearance = 2.0 * f64::from(full.r);
+            let proxy_offset = |d| pixel_offset(s.to_out, s.offset(first, d));
             let clear = |d: &(f32, f32)| {
-                let proxy_offset = pixel_offset(s.to_out, s.offset(first, *d));
+                let offset = proxy_offset(*d);
                 inside(d)
-                    && !overlaps_itself(&proxy_path, read_offset(proxy_offset, method), proxy_clearance)
-                    && (!check_rounding || !overlaps_itself(&proxy_path, proxy_offset, proxy_clearance + 0.5_f64.sqrt()))
+                    && !overlaps_itself(&proxy_path, read_offset(offset, method), proxy_clearance)
+                    && (!check_rounding || !overlaps_itself(&proxy_path, offset, proxy_clearance + 0.5_f64.sqrt()))
                     && !overlaps_itself(&native_path, read_offset(full_offset(*d), method), native_clearance)
             };
-            if let Some(d) = best_along_stroke(img, s.r, &pts, nearby, &clear) {
+            if method == HealMethod::Pinned {
+                // In proxy pixels, half-size rendering needs four pixels for two minimum radii
+                // and up to one pixel per axis for rounding.
+                let reduced_clearance = proxy_clearance.max(4.0) + std::f64::consts::SQRT_2;
+                let safe_to_reduce = |d: &(f32, f32)| !overlaps_itself(&proxy_path, proxy_offset(*d), reduced_clearance) && clear(d);
+                if let Some(d) = best_along_stroke(img, s.r, &pts, &nearby, &safe_to_reduce) {
+                    return Some(s.offset(first, d));
+                }
+                let half_size = img.width.max(img.height).div_ceil(2);
+                let (hw, hh) = self.frame.fit(half_size, half_size);
+                let to_half = self.frame.norm_to_out(hw, hh);
+                let half_pts = collision_path(spot.points.iter().map(|&p| {
+                    let p = to_half.apply(p);
+                    Point::new(f64::from(p.x as f32), f64::from(p.y as f32))
+                }));
+                let half_path = collision_groups(&half_pts);
+                let half_clearance = 2.0 * f64::from(radius_px(spot.size, self.frame.px_per_long(hw)) as f32);
+                let clear_at_half = |d: &(f32, f32)| {
+                    let offset = read_offset(pixel_offset(to_half, s.offset(first, *d)), method);
+                    !overlaps_itself(&half_path, offset, half_clearance) && clear(d)
+                };
+                if let Some(d) = best_along_stroke(img, s.r, &pts, &nearby, &clear_at_half) {
+                    return Some(s.offset(first, d));
+                }
+            }
+            if let Some(d) = best_along_stroke(img, s.r, &pts, &nearby, &clear) {
                 return Some(s.offset(first, d));
             }
-            if fw <= MAX_SPOT_SPAN
-                && fh <= MAX_SPOT_SPAN
-                && let Some(d) = best_along_stroke(img, s.r, &pts, far_candidates(s.r, &pts), &clear)
-            {
+            if let Some(d) = best_along_stroke(img, s.r, &pts, &far_candidates(s.r, &pts), &|d| fits(d) && clear(d)) {
                 return Some(s.offset(first, d));
             }
         }
@@ -490,7 +513,7 @@ fn far_candidates(r: f32, path: &[Point]) -> Vec<(f32, f32)> {
 
 /// The candidate that passes `ok` and scores best, averaged over up to `SCORED_DABS` of the
 /// stroke's dabs (including the first and last). Ties go to the earlier candidate.
-fn best_along_stroke(img: &Rgb32f, r: f32, pts: &[Point], cands: Vec<(f32, f32)>, ok: &dyn Fn(&(f32, f32)) -> bool) -> Option<(f32, f32)> {
+fn best_along_stroke(img: &Rgb32f, r: f32, pts: &[Point], cands: &[(f32, f32)], ok: &dyn Fn(&(f32, f32)) -> bool) -> Option<(f32, f32)> {
     let m = pts.len().min(SCORED_DABS);
     let dabs: Vec<(f32, f32)> = (0..m)
         .map(|k| {
@@ -499,7 +522,7 @@ fn best_along_stroke(img: &Rgb32f, r: f32, pts: &[Point], cands: Vec<(f32, f32)>
         })
         .collect();
     let mut best: Option<(f32, (f32, f32))> = None;
-    for d in cands.into_iter().filter(ok) {
+    for d in cands.iter().copied().filter(ok) {
         let scores: Vec<f32> = dabs.iter().map(|p| score_partial(img, *p, (p.0 + d.0, p.1 + d.1), r)).filter(|s| *s < f32::MAX).collect();
         if scores.is_empty() {
             continue;
@@ -1486,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn far_stroke_sources_require_both_native_frame_axes_to_fit() {
+    fn far_stroke_sources_can_fit_a_read_window_in_a_larger_frame() {
         let span = MAX_SPOT_SPAN;
         let d = DevelopSettings::default();
         let spot = Spot {
@@ -1496,18 +1519,20 @@ mod tests {
         };
         for ((w, h), (fw, fh)) in [((512, 256), (2 * span, span)), ((256, 512), (span, 2 * span))] {
             let img = Rgb32f::from_fn(w, h, |_, _| [0.0; 3]);
-            let is_nearby = |off: Point| (off.x * w as f64).hypot(off.y * h as f64) <= 4.21 * 512.0 * spot.size;
-            let off = pick_source(&img, &crate::SourceInfo::default(), &d, &spot, None).expect("a far source fits the thumbnail");
-            assert!(!is_nearby(off));
+            let info = crate::SourceInfo { native_size: Some((fw, fh)), ..Default::default() };
+            let off = pick_source(&img, &info, &d, &spot, None).expect("a far source fits at native size");
+            assert!((off.x * w as f64).hypot(off.y * h as f64) > 4.21 * 512.0 * spot.size, "a far source fits for {fw} × {fh}: {off:?}");
             let frame = Frame::new(fw, fh, &d, true);
             let ppl = frame.px_per_long(fw);
-            let l = layout(&spot, &frame, fw, fh, ppl).expect("the stroke is in frame");
-            let win = crate::PixelWindow { x: l.bx, y: l.by, w: l.bw, h: l.bh };
             let with_source = with_spots(vec![Spot { source_offset: Some(off), ..spot.clone() }]);
+            let l = layout(&with_source.spots[0], &frame, fw, fh, ppl).expect("the stroke is in frame");
+            let (dx, dy) = read_offset(l.offset.expect("the chosen offset"), HealMethod::of(&d));
+            let (x0, y0) = l.pts[0];
+            let (x1, y1) = l.pts[2];
+            let clearance = (dx.abs() - (x1 - x0)).max(0.0).hypot((dy.abs() - (y1 - y0)).max(0.0));
+            assert!(clearance >= 2.0 * l.r, "the far source clears the loop for {fw} × {fh}: {off:?}");
+            let win = crate::PixelWindow { x: l.bx, y: l.by, w: l.bw, h: l.bh };
             assert!(window_for_reads_checked(&with_source, &frame, fw, fh, ppl, win).is_some(), "the far source fits the native read window");
-            let info = crate::SourceInfo { native_size: Some((fw, fh)), ..Default::default() };
-            let off = pick_source(&img, &info, &d, &spot, None).expect("the source handle stays available");
-            assert!(is_nearby(off), "the source stays on a nearby ring for {fw} × {fh}: {off:?}");
         }
     }
 
@@ -1602,6 +1627,22 @@ mod tests {
                 assert!(clearance >= 2.0 * radius, "at {size} px, the rounded source shift ({dx}, {dy}) clears the stroke by {clearance} px");
             }
         }
+    }
+
+    #[test]
+    fn a_pinned_stroke_source_stays_clear_at_half_the_proxy_size() {
+        let img = Rgb32f::from_fn(512, 512, |_, _| [0.0; 3]);
+        let mut spot = Spot {
+            points: vec![Point::new(200.0 / 512.0, 100.0 / 512.0), Point::new(200.0 / 512.0, 450.0 / 512.0)],
+            size: 1.0 / 512.0,
+            ..Default::default()
+        };
+        let d = DevelopSettings { process: Process::V14.version(), ..Default::default() };
+        spot.source_offset = pick_source(&img, &crate::SourceInfo::default(), &d, &spot, None);
+        let frame = Frame::new(512, 512, &d, true);
+        let l = layout(&spot, &frame, 256, 256, frame.px_per_long(256)).expect("the stroke is in frame");
+        let (dx, _) = read_offset(l.offset.expect("a clear source fits"), HealMethod::of(&d));
+        assert!(dx.abs() >= 2.0 * l.r, "the rounded source shift {dx} px must clear the stroke at half size");
     }
 
     #[test]

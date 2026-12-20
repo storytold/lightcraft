@@ -1394,19 +1394,33 @@ mod in_the_loupe {
     }
 
     // Given a window the photo's spots make too big for one render (refused), the loupe falls back
-    // to the whole frame at the drawn size, and tries windows again when the look changes
+    // to the whole frame at the drawn size, and retries when the view or look changes.
     #[test]
     fn a_refused_window_falls_back_to_a_full_size_render() {
         let (_fx, mut h, native) = detail();
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.settle(SETTLE);
-        assert!(h.app.region_view.is_some());
+        let window = h.app.region_view.expect("a window before the refusal").window;
         let id = h.app.session.active().unwrap();
         let look = h.app.session.develop_of(id).unwrap().hash64();
-        h.app.window_refused = Some((id, look, native));
+        let scope = crate::panels::detail::WindowScope {
+            id,
+            look,
+            pan: h.app.ui.pan,
+            crop_tool: false,
+            pane_size: h.app.after_pane.unwrap().size(),
+            drawn_long: native as f32,
+        };
+        h.app.window_refused = Some((scope, native));
         h.settle(SETTLE);
         assert_eq!(h.app.region_view, None);
         assert_eq!(rendered_long_edge(&h), native);
+
+        h.app.ui.pan = (0.8, 0.5);
+        h.settle(SETTLE);
+        assert_ne!(h.app.region_view.expect("panning tries a window again").window, window);
+
+        h.app.ui.pan = scope.pan;
         h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), T);
         h.settle(SETTLE);
         assert!(h.app.region_view.is_some(), "a new look tries a window again");
