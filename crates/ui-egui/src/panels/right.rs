@@ -23,6 +23,7 @@ pub(crate) use crop::{tool_overlay_options, upright_note};
 #[cfg(test)]
 use history::{HistoryRow, history_row, short_time};
 use history::{activity, versions};
+pub(crate) use info::InfoData;
 use info::info;
 #[cfg(test)]
 pub(crate) use info::mixed_meta;
@@ -66,7 +67,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             }
             if app.ui.right == RightPanel::Info && !super::empty_library::shown(&app.session) {
                 header(ui, "Info");
-                let any_gps = lightcraft_engine::cmd::geocode::has_usable_gps(&app.session, &app.session.selected());
+                let any_gps = info::info_data(app, None).any_gps;
                 padded(ui, |ui| super::locations::controls(app, ui, any_gps));
                 return;
             }
@@ -165,6 +166,11 @@ fn held_offset(ctx: &egui::Context) -> Option<f32> {
 }
 
 pub fn header(ui: &mut egui::Ui, title: &str) {
+    header_rect(ui, title);
+}
+
+/// [`header`], answering with the room the title row takes, for a panel that puts a control on the same line.
+fn header_rect(ui: &mut egui::Ui, title: &str) -> Rect {
     let t = Tokens::get(ui.ctx());
     let title = crate::i18n::tr(title);
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
@@ -183,6 +189,7 @@ pub fn header(ui: &mut egui::Ui, title: &str) {
         node.clear_value();
         node.set_label(title);
     });
+    r
 }
 
 /// A panel title that folds its section shut and open again (`section:{id}`; kept in

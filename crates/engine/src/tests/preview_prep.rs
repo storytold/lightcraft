@@ -338,6 +338,160 @@ fn the_background_preparation_starts_when_culling_and_can_be_stopped() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// #3947: the background build makes standard previews at the size the frontend's Build
+/// Standard-Sized Previews asks for, so that build skips them instead of rendering every one again.
+#[test]
+fn the_background_build_makes_previews_at_the_frontends_standard_size() {
+    let (mut s, root, ids) = library("prep-edge", 3);
+    s.prep.edge = 300;
+    let mode = crate::prep::Mode::Library;
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let b = s.preview_build.clone().expect("culling: the view is prepared");
+    assert!(b.background);
+    assert!(wait_finished(&b), "built");
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    for id in &ids {
+        let p = s.catalog.photo(*id).unwrap().clone();
+        let (w, h) = s.media.rendered.disk().expect("a disk cache").dims(s.view_key(&p, true)).expect("on disk");
+        assert_eq!(w.max(h), 300, "built at the frontend's standard size");
+    }
+    let r = s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids), "edge": 300, "wait": true})).unwrap();
+    assert_eq!(r["skipped"], 3, "the build asked for skips what the background made {r}");
+    // Review on #4096: a new size in the same view is prepared again, at that size
+    let first = s.preview_build.clone().expect("the build asked for");
+    s.prep.edge = 500;
+    s.prep_tick(mode, Some(ids[2]), false);
+    let bigger = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &first)).expect("built again at the new size");
+    assert!(bigger.background);
+    assert!(wait_finished(&bigger), "built");
+    for id in &ids {
+        let p = s.catalog.photo(*id).unwrap().clone();
+        let (w, h) = s.media.rendered.disk().expect("a disk cache").dims(s.view_key(&p, true)).expect("on disk");
+        assert!(w.max(h) > 300, "bigger than the size before");
+    }
+    // a stop from its row still holds for the view, whatever size comes next
+    let hold = crate::prep::TestHold::new();
+    s.prep.edge = 800;
+    s.prep_tick(mode, Some(ids[2]), false);
+    let stopped = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &bigger)).expect("started at the next size");
+    stopped.cancel.store(true, Ordering::Relaxed);
+    drop(hold);
+    assert!(wait_finished(&stopped), "a cancelled build stops");
+    s.prep_tick(mode, Some(ids[2]), false);
+    s.prep.edge = 900;
+    s.prep_tick(mode, Some(ids[1]), false);
+    assert!(same_build(&s, &stopped), "not started again in the view it was stopped in");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Review on #4096: a smaller size (or one within 1 %) is covered by the build that runs: the
+/// same build goes on, and no pass starts over the view once it has finished.
+#[test]
+fn a_smaller_size_keeps_the_running_build_and_starts_no_new_pass() {
+    let (mut s, root, ids) = library("prep-edge-shrink", 3);
+    s.prep.edge = 300;
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let b = s.preview_build.clone().expect("the view is prepared");
+    assert!(b.running());
+    for edge in [299, 200] {
+        s.prep.edge = edge;
+        s.prep_tick(mode, Some(ids[2]), false);
+        assert!(b.running() && !b.cancel.load(Ordering::Relaxed), "a smaller size ({edge}) doesn't stop the build");
+        assert!(same_build(&s, &b), "the same build goes on at {edge}");
+    }
+    drop(hold);
+    assert!(wait_finished(&b), "built");
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    for k in 0..3 {
+        s.prep_tick(mode, Some(ids[k]), false);
+    }
+    assert!(same_build(&s, &b), "no new pass after it finished");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A stop in one view is not forgotten when a new size cancels the pass of another view: going back
+/// to the view stopped in doesn't prepare it again.
+#[test]
+fn a_stop_in_one_view_survives_a_size_change_cancelling_another_views_pass() {
+    let (mut s, root, ids) = library("prep-edge-decline", 4);
+    s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+    let mode = crate::prep::Mode::Library;
+    let tick = |s: &mut Session, k: usize| s.prep_tick(mode, Some(ids[k % 3]), false);
+    // view A (the photos marked): its pass is stopped from its row
+    s.execute("photo.rate", &json!({"ids": [ids[1].0], "rating": 3})).unwrap();
+    let hold = crate::prep::TestHold::new();
+    for k in 0..3 {
+        tick(&mut s, k);
+    }
+    let a = s.preview_build.clone().expect("view A is prepared");
+    a.cancel.store(true, Ordering::Relaxed);
+    drop(hold);
+    assert!(wait_finished(&a), "a cancelled build stops");
+    tick(&mut s, 0);
+    // view B (another photo marked): its pass starts
+    s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 2})).unwrap();
+    let hold = crate::prep::TestHold::new();
+    for k in 0..3 {
+        tick(&mut s, k);
+    }
+    let b = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &a)).expect("view B is prepared");
+    assert!(b.running());
+    // a bigger size cancels B's pass (not the user)
+    s.prep.edge = 500;
+    tick(&mut s, 0);
+    assert!(b.cancel.load(Ordering::Relaxed), "the new size cancelled the pass");
+    drop(hold);
+    assert!(wait_finished(&b), "a cancelled build stops");
+    // back in view A, where the user stopped: not prepared again
+    s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 0})).unwrap();
+    for k in 0..6 {
+        tick(&mut s, k);
+    }
+    assert!(same_build(&s, &b), "view A isn't prepared again after the stop");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// CodeRabbit on #4096: a size that changes while a stopped build is still finishing its photos
+/// doesn't undo the stop: the view it was stopped in isn't prepared again at the new size.
+#[test]
+fn a_stop_holds_when_the_size_changes_while_the_build_winds_down() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+    let (mut s, root, ids) = library("prep-edge-stop", 3);
+    s.prep.edge = 300;
+    let mode = crate::prep::Mode::Library;
+    // a lane parked at the gate keeps the build unfinished whatever `cancel` says (the foreground
+    // hold doesn't: its wait gives up once `cancel` is set), so the stop is still winding down
+    // when the size changes; the gate also opens if an assertion below fails
+    let gate = PreviewGate::new();
+    let release = ReleaseOnDrop(gate.clone());
+    test_gate::install(gate.clone());
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let b = s.preview_build.clone().expect("the view is prepared");
+    assert!(gate.wait_entered(1), "a lane reached its first photo");
+    b.cancel.store(true, Ordering::Relaxed);
+    s.prep.edge = 500;
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(b.running(), "the size changed while the stopped build was still winding down");
+    drop(release);
+    assert!(wait_finished(&b), "a cancelled build stops");
+    for k in 0..3 {
+        s.prep_tick(mode, Some(ids[k]), false);
+    }
+    assert!(same_build(&s, &b), "not started again at the new size in the view it was stopped in");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A library whose view was prepared isn't gone over again when it is opened (issue #5138): a
 /// spread of its previews is looked at, not every photo's. A preview lost outside that spread
 /// doesn't start the whole background build again; the photo is rendered when it is shown.
@@ -1584,5 +1738,443 @@ fn a_tick_over_an_unchanged_view_neither_copies_nor_hashes_it() {
     b.cancel.store(true, Ordering::Relaxed);
     assert!(wait_finished(&b), "a cancelled build stops");
     drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #5466: while the face scan has photos left (its row in the activity stack), the background preparation, which
+/// develops every photo of the view too, plans and builds nothing beside it: a plan under way is given up, and no row
+/// sits there without moving. Once the scan is done the view is prepared, though the user is back in the grid by then
+/// and edited a photo meanwhile.
+#[test]
+fn the_background_preparation_waits_for_the_face_scan_then_prepares_the_view() {
+    let (mut s, root, ids) = library("prep-faces", 4);
+    let mode = crate::prep::Mode::Library;
+    start_planning(&mut s, &ids, mode);
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    let planned = s.prep.planned;
+    for _ in 0..5 {
+        s.prep_tick(mode, Some(ids[2]), false);
+    }
+    let preparing = s.activity.list().iter().any(|t| t.label == "Preparing photos in the background");
+    assert!(s.preview_build.is_none() && !preparing, "nothing is planned or built while faces are being found");
+    assert!(!s.prep_planning(), "and no frames are asked for to plan it");
+    // back in the grid, edits, and then the scan ends
+    let signatures = s.prep.signatures;
+    s.prep_tick(mode, None, false);
+    s.execute("photo.rate", &json!({"ids": [ids[1].0], "rating": 3})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    for _ in 0..5 {
+        s.prep_tick(mode, None, false);
+    }
+    assert_eq!(s.prep.planned, planned, "no photo was planned during the scan");
+    assert_eq!(s.prep.signatures, signatures, "the grid doesn't look at the view during the scan");
+    drop(scan);
+    let mut built = None;
+    for _ in 0..30 {
+        s.prep_tick(mode, None, false);
+        if let Some(b) = &s.preview_build {
+            built = Some(b.clone());
+            break;
+        }
+    }
+    let b = built.expect("the view is prepared once the scan is done");
+    assert!(wait_finished(&b), "the build ends");
+    assert_eq!((b.done.load(Ordering::Relaxed), b.failed.load(Ordering::Relaxed)), (4, 0));
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A rating can change the marked view on the tick a scan interrupts planning, or after the
+/// loupe has requested preparation during a scan. Both cases should resume in the grid.
+#[test]
+fn preparation_after_a_face_scan_uses_the_current_marked_view() {
+    let mode = crate::prep::Mode::Library;
+    for interrupted in [true, false] {
+        let (mut s, root, ids) = library("prep-faces-marked", 5);
+        s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids_json(&ids[..3]), "rating": 3})).unwrap();
+        if interrupted {
+            start_planning(&mut s, &ids, mode);
+        }
+        let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+        if !interrupted {
+            step_through(&mut s, &ids, mode);
+        }
+        s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 3})).unwrap();
+        s.prep_tick(mode, None, false);
+        assert!(s.preview_build.is_none() && !s.prep_planning() && prep_rows(&s).is_empty());
+        drop(scan);
+
+        for _ in 0..30 {
+            s.prep_tick(mode, None, false);
+            if s.preview_build.is_some() {
+                break;
+            }
+        }
+        let b = s.preview_build.clone().expect("the grid resumes preparation after the scan");
+        assert!(wait_finished(&b));
+        assert_eq!(b.total, 4, "only the currently marked photos are prepared");
+        assert!(all_built(&mut s, &ids[..4]));
+        drop(s);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn a_resumed_marked_view_restarts_in_the_grid_after_its_marks_change() {
+    let mode = crate::prep::Mode::Library;
+    for busy in [false, true] {
+        let (mut s, root, ids) = library("prep-faces-resumed-marked", 5);
+        s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids_json(&ids[..3]), "rating": 3})).unwrap();
+        start_planning(&mut s, &ids, mode);
+        let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+        s.prep_tick(mode, None, false);
+        drop(scan);
+        s.prep_tick(mode, None, false);
+        assert!(s.prep_planning(), "the marked plan resumes in the grid");
+
+        let explicit = busy.then(|| {
+            let build = std::sync::Arc::new(crate::cmd::previews::PreviewBuild::default());
+            s.preview_build = Some(build.clone());
+            s.prep_tick(mode, None, false);
+            assert!(!s.prep_planning(), "the plan gives way to explicit work");
+            build
+        });
+        s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 3})).unwrap();
+        s.prep_tick(mode, None, false);
+        if let Some(b) = &explicit {
+            assert!(!s.prep_planning() && same_build(&s, b), "explicit work still has priority after the mark changes");
+            b.finished.store(true, Ordering::Release);
+        }
+        for _ in &ids {
+            s.prep_tick(mode, None, false);
+            if s.preview_build.as_ref().is_some_and(|b| b.background) {
+                break;
+            }
+        }
+        let b = s.preview_build.clone().filter(|b| b.background).expect("the revised marked view is prepared from the grid");
+        assert!(wait_finished(&b));
+        assert_eq!(b.total, 4, "only the currently marked photos are prepared");
+        assert!(all_built(&mut s, &ids[..4]));
+        drop(s);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn editing_a_planned_photo_after_a_face_scan_restarts_the_plan_in_the_grid() {
+    let (mut s, root, ids) = library("prep-faces-resumed-edit", 4);
+    let mode = crate::prep::Mode::Library;
+    start_planning(&mut s, &ids, mode);
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    assert!(!s.prep_planning());
+    drop(scan);
+    s.prep_tick(mode, None, false);
+    assert!(s.prep_planning(), "the scan-deferred plan resumes in the grid");
+
+    let first = s.visible_cloned()[0];
+    s.selection = crate::Selection::single(first);
+    let before = s.catalog.photo(first).unwrap().develop.hash64();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+    assert_ne!(s.catalog.photo(first).unwrap().develop.hash64(), before, "the planned photo was edited");
+    for _ in &ids {
+        s.prep_tick(mode, None, false);
+        if s.preview_build.is_some() {
+            break;
+        }
+    }
+    let b = s.preview_build.clone().expect("the plan restarts in the grid after the edit");
+    assert!(wait_finished(&b));
+    assert!(all_built(&mut s, &ids), "the current previews are built for the whole view");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_plan_resumed_after_a_face_scan_gives_way_then_restarts_in_the_grid() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for edited in [false, true] {
+        let (mut s, root, ids) = library("prep-faces-explicit", 4);
+        start_planning(&mut s, &ids, mode);
+        let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+        s.prep_tick(mode, None, false);
+        drop(scan);
+        s.prep_tick(mode, None, false);
+        assert!(s.prep_planning(), "preparation resumed in the grid");
+
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids[2..]), "edge": 256})).unwrap();
+        let explicit = s.preview_build.clone().expect("the explicit subset build started");
+        assert!(gate.0.wait_entered(1), "the explicit build has reached its first photo");
+        if edited {
+            let first = s.visible_cloned()[0];
+            s.selection = crate::Selection::single(first);
+            s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5})).unwrap();
+        }
+        let planned = s.prep.planned;
+        for _ in 0..3 {
+            s.prep_tick(mode, None, false);
+            assert!(!s.prep_planning() && same_build(&s, &explicit), "the explicit build has priority");
+        }
+        assert_eq!(s.prep.planned, planned, "preparation waits while the explicit build runs");
+        if !edited {
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+            assert!(explicit.cancel.load(Ordering::Relaxed), "the cancel command targets the running build");
+        }
+        drop(gate);
+        assert!(wait_finished(&explicit));
+
+        for _ in &ids {
+            s.prep_tick(mode, None, false);
+            if !same_build(&s, &explicit) {
+                break;
+            }
+        }
+        let b = s.preview_build.clone().filter(|b| b.background).expect("preparation restarted in the grid");
+        assert!(wait_finished(&b));
+        assert!(all_built(&mut s, &ids), "the whole view has current previews");
+        drop(s);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn cancelling_previews_during_a_face_scan_declines_the_deferred_view() {
+    let (mut s, root, ids) = library("prep-faces-cancel", 4);
+    let mode = crate::prep::Mode::Library;
+    start_planning(&mut s, &ids, mode);
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    assert!(s.preview_build.is_none() && prep_rows(&s).is_empty(), "there is no running build or plan row");
+    let planned = s.prep.planned;
+
+    s.execute("library.cancelPreviews", &json!({})).unwrap();
+    drop(scan);
+    s.prep_tick(mode, None, false);
+    step_through(&mut s, &ids, mode);
+    assert_eq!(s.prep.planned, planned, "the declined view is not planned again in the grid or loupe");
+    assert!(s.preview_build.is_none() && prep_rows(&s).is_empty());
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The view deferred by a face scan stays eligible only in the view the user was in: switching to another view while
+/// faces are found plans nothing there afterwards, in the grid or after a step in the loupe.
+#[test]
+fn a_view_the_user_switched_to_during_a_face_scan_is_not_prepared_after_it() {
+    let (mut s, root, ids) = library("prep-faces-other-view", 4);
+    let mode = crate::prep::Mode::Library;
+    start_planning(&mut s, &ids, mode);
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    assert!(!s.prep_planning(), "the plan was given up for the scan");
+    // another view: one photo found by name
+    s.filter.text = "p01".into();
+    assert_eq!(s.visible().len(), 1, "the filter shows another view");
+    s.prep_tick(mode, None, false);
+    drop(scan);
+    let planned = s.prep.planned;
+    for _ in 0..5 {
+        s.prep_tick(mode, None, false);
+    }
+    s.prep_tick(mode, Some(ids[1]), false);
+    assert_eq!(s.prep.planned, planned, "nothing of the other view is planned");
+    assert!(s.preview_build.is_none() && !s.prep_planning() && prep_rows(&s).is_empty());
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn wait_for_scan_hold(b: &crate::cmd::previews::PreviewBuild) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    b.scan_ack.set(tx).expect("the acknowledgement is requested once per build");
+    rx.recv_timeout(std::time::Duration::from_secs(30)).expect("the build has drained and is waiting for the scan");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_face_scan_hold_reports_held_after_admitted_photos_finish() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, ids) = library("prep-faces-draining", 4);
+    let mode = crate::prep::Mode::Library;
+    let gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(gate.0.clone());
+    step_through(&mut s, &ids, mode);
+    let build = s.preview_build.clone().expect("the background build started");
+    assert!(gate.0.wait_entered(1), "a photo was admitted before the scan");
+
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    assert_eq!(build.json()["held"], false, "the admitted photo is still running");
+    let before = build.done.load(Ordering::Relaxed) as u64;
+
+    drop(gate);
+    wait_for_scan_hold(&build);
+    let progress = build.json();
+    assert_eq!(progress["held"], true, "the lanes have drained");
+    let done = progress["done"].as_u64().unwrap();
+    assert!(done > before && done < build.total as u64, "admitted photos finished and work remains: {progress}");
+    s.prep_tick(mode, None, false);
+    assert_eq!(build.json(), progress, "progress stays frozen during the hold");
+    assert_eq!(prep_rows(&s)[0].done, done, "the activity row includes the drained photos");
+
+    drop(scan);
+    s.prep_tick(mode, None, false);
+    assert!(wait_finished(&build), "the same build finishes after release");
+    assert_eq!(build.done.load(Ordering::Relaxed), ids.len());
+    assert_eq!(build.json()["held"], false);
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Issue #5466: a background build that runs when the face scan begins (recognition switched on, photos added) is held
+/// while the scan has photos left, not stopped, and says so: its photos aren't planned again, and the same build goes on
+/// once the scan is done, also in the grid.
+#[test]
+fn a_running_background_build_is_held_while_faces_are_found_then_goes_on() {
+    let (mut s, root, ids) = library("prep-faces-held", 4);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    step_through(&mut s, &ids, mode);
+    let b = s.preview_build.clone().expect("the view is prepared");
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    // the photo on screen is no longer being made: only the scan holds the build back
+    drop(hold);
+    wait_for_scan_hold(&b);
+    assert!(b.running() && !b.cancel.load(Ordering::Relaxed), "held, not stopped");
+    assert_eq!(b.done.load(Ordering::Relaxed), 0, "nothing is built while faces are being found");
+    assert_eq!(b.json()["held"], true, "and the build says so");
+    drop(scan);
+    for _ in 0..600 {
+        s.prep_tick(mode, None, false);
+        if !b.running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(same_build(&s, &b), "the same build, not one planned again");
+    assert!(wait_finished(&b), "it ends");
+    assert_eq!((b.done.load(Ordering::Relaxed), b.failed.load(Ordering::Relaxed)), (4, 0));
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_mark_changed_while_a_worker_is_held_restarts_the_current_view() {
+    let (mut s, root, ids) = library("prep-faces-held-marked", 4);
+    let mode = crate::prep::Mode::Library;
+    s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids_json(&ids[..3]), "rating": 3})).unwrap();
+    let hold = crate::prep::TestHold::new();
+    step_through(&mut s, &ids, mode);
+    let held = s.preview_build.clone().unwrap();
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    drop(hold);
+    wait_for_scan_hold(&held);
+    s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 3})).unwrap();
+    drop(scan);
+    s.prep_tick(mode, None, false);
+    assert!(wait_finished(&held) && held.cancel.load(Ordering::Relaxed));
+    s.prep_tick(mode, None, false);
+    let resumed = s.preview_build.clone().unwrap();
+    assert!(!same_build(&s, &held) && wait_finished(&resumed));
+    assert!(all_built(&mut s, &ids));
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn explicit_builds_replace_scan_held_preparation_and_the_grid_finishes_the_view() {
+    use crate::cmd::previews::test_gate::fail_next_spawn;
+
+    let mode = crate::prep::Mode::Library;
+    for (command, wait) in [("library.buildPreviews", true), ("library.buildPreviews", false), ("library.smartPreviews", false)] {
+        let (mut s, root, ids) = library("prep-faces-held-replaced", 4);
+        let hold = crate::prep::TestHold::new();
+        step_through(&mut s, &ids, mode);
+        let held = s.preview_build.clone().expect("the background build started");
+        let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+        s.prep_tick(mode, None, false);
+        drop(hold);
+        wait_for_scan_hold(&held);
+
+        let subset = ids_json(&ids[..1]);
+        let params =
+            if command == "library.smartPreviews" { json!({"ids": subset, "background": true}) } else { json!({"ids": subset, "wait": wait}) };
+        if !wait {
+            fail_next_spawn();
+            assert!(s.execute(command, &params).is_err());
+            assert!(same_build(&s, &held) && held.running() && !held.cancel.load(Ordering::Relaxed), "a failed takeover leaves the scan hold intact");
+        }
+        s.execute(command, &params).unwrap();
+        let explicit = s.preview_build.clone().expect("the requested build started");
+        assert!(!same_build(&s, &held) && !explicit.background && explicit.total == 1);
+        assert!(held.cancel.load(Ordering::Relaxed), "the held build gave way");
+        drop(scan);
+        assert!(wait_finished(&held) && wait_finished(&explicit));
+        assert_eq!(explicit.done.load(Ordering::Relaxed), 1);
+        assert_eq!(explicit.failed.load(Ordering::Relaxed), 0);
+
+        s.prep_tick(mode, None, false);
+        let resumed = s.preview_build.clone().filter(|b| b.background).expect("the grid resumes preparation after the takeover");
+        assert!(wait_finished(&resumed));
+        assert!(all_built(&mut s, &ids), "the rest of the view is prepared");
+        drop(s);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+/// A held build that is cancelled ends: its progress no longer says "held", also after the scan is done.
+#[test]
+fn a_cancelled_held_build_does_not_report_held() {
+    let (mut s, root, ids) = library("prep-faces-held-cancelled", 4);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    step_through(&mut s, &ids, mode);
+    let b = s.preview_build.clone().expect("the view is prepared");
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    drop(hold);
+    wait_for_scan_hold(&b);
+    assert_eq!(b.json()["held"], true, "a live build waiting for the scan says so");
+    b.cancel.store(true, Ordering::Relaxed);
+    assert!(wait_finished(&b), "the cancelled build ends");
+    drop(scan);
+    s.prep_tick(mode, None, false);
+    assert_eq!(b.json()["held"], false, "a build that ended is not waiting");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn dropping_the_session_stops_its_scan_held_build() {
+    let (mut s, root, ids) = library("prep-faces-held-drop", 4);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    step_through(&mut s, &ids, mode);
+    let b = s.preview_build.clone().expect("the view is prepared");
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    drop(hold);
+    wait_for_scan_hold(&b);
+
+    drop(s);
+    let cancelled_on_drop = b.cancel.load(Ordering::Relaxed);
+    if !cancelled_on_drop {
+        // Let the detached worker exit even if the drop failed to cancel it.
+        b.cancel.store(true, Ordering::Relaxed);
+    }
+    assert!(wait_finished(&b), "the worker exits while the scan still holds it");
+    assert!(cancelled_on_drop, "dropping the session cancelled its held build");
+    drop(scan);
     std::fs::remove_dir_all(&root).unwrap();
 }

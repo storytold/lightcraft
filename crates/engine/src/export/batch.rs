@@ -39,6 +39,9 @@ pub fn run_batch(
 /// the desktop (issue #1726). Windows reports no RAM without native calls, so it keeps the
 /// core-based lane count (see `crate::memory::total_ram`).
 pub fn export_parallelism(n: usize) -> usize {
+    if cfg!(target_arch = "wasm32") {
+        return 1;
+    }
     let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
     export_parallelism_with(n, crate::memory::total_ram(), cores)
 }

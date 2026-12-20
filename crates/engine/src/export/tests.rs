@@ -173,6 +173,49 @@ fn size_limit_respected() {
     assert!(b.len() <= kb as usize * 1024);
 }
 
+/// The quantisation tables of a JPEG: what its quality sets, whatever the pixels.
+fn quant_tables(jpeg: &[u8]) -> Vec<u8> {
+    let (mut i, mut tables) = (2, Vec::new());
+    while jpeg[i] == 0xFF && jpeg[i + 1] != 0xDA {
+        let len = usize::from(u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]));
+        if jpeg[i + 1] == 0xDB {
+            tables.extend_from_slice(&jpeg[i + 4..i + 2 + len]);
+        }
+        i += 2 + len;
+    }
+    assert!(!tables.is_empty(), "no quantisation tables");
+    tables
+}
+
+// Issue #3033: a size limit can cut the quality far below the requested one, so each file says
+// what it settled on; without a limit the file is written at the requested quality and says nothing
+#[test]
+fn a_size_limit_reports_the_quality_it_settled_on() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(1).collect();
+    let limited = ExportOptions::from_json(&json!({"format": "jpeg", "quality": 90, "limitKb": 8, "width": 512}));
+    let (files, written, _) = lanes_batch(&mut s, &ids, &limited, 1, true, usize::MAX);
+    let files = files.unwrap();
+    let q = files[0]["quality"].as_u64().unwrap_or_else(|| panic!("no quality: {files:?}"));
+    assert!((1..90).contains(&q), "{files:?}");
+    assert!(files[0]["bytes"].as_u64().unwrap() <= 8 * 1024, "{files:?}");
+    // the number is the file's: it has the tables that quality writes (not the same bytes: a GPU
+    // render may differ from a CPU one by an LSB, see `shape`)
+    let at_q = encode_image(&test_image(), &ExportOptions { quality: q as u8, ..Default::default() }).unwrap();
+    assert_eq!(quant_tables(&written[0].1), quant_tables(&at_q), "reported quality {q}");
+    let plain = ExportOptions::from_json(&json!({"format": "jpeg", "quality": 90, "width": 512}));
+    let (files, _, _) = lanes_batch(&mut s, &ids, &plain, 1, true, usize::MAX);
+    assert!(files.unwrap()[0].get("quality").is_none());
+}
+
+#[test]
+fn a_size_limit_is_tight_below_half_a_bit_per_pixel() {
+    assert!(size_limit_is_tight(1024, 5152 * 7728), "1 MB over 40 MP is about 0.2 bits per pixel");
+    assert!(!size_limit_is_tight(1024, 1365 * 2048), "about 3 bits per pixel");
+    assert!(!size_limit_is_tight(200, 1365 * 2048), "0.6 bits per pixel: a smooth demo scene fits at quality 87");
+    assert!(!size_limit_is_tight(1024, 0));
+}
+
 #[test]
 fn hdr_jpeg_size_limit_respected() {
     let img = Rgba8::from_fn(256, 192, |x, y| {
@@ -188,8 +231,9 @@ fn hdr_jpeg_size_limit_respected() {
     let opts = ExportOptions { hdr: true, quality: 100, limit_kb: Some(u32::MAX), ..Default::default() };
     let full = encode_gain_map_jpeg(&img, &hdr, &opts, None).unwrap();
     let kb = (full.len() / 2048) as u32;
-    let limited = encode_gain_map_jpeg(&img, &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None).unwrap();
+    let (limited, q) = encoding::encode_gain_map_with_quality(&img, &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None).unwrap();
     assert!(limited.len() <= kb as usize * 1024, "{} bytes exceeds {kb} KB", limited.len());
+    assert!(q.is_some_and(|q| q < 100), "the limit lowered the quality: {q:?}");
     let decoded = lightcraft_codecs::gainmap::read_jpeg(&limited).unwrap();
     assert!(decoded.meta.alternate_headroom > 1.0, "the gain map must survive size limiting");
     let impossible = encode_gain_map_jpeg(&img, &hdr, &ExportOptions { limit_kb: Some(1), ..opts }, None);
@@ -1951,15 +1995,70 @@ fn export_charge_gpu_upload_excludes_fill_spots() {
     assert!(!charge_gpu_upload(OutputDepth::F32Hdr, &[remove.clone(), fill.clone()]), "any Fill blocks the charge");
     // Without Fill the charge is exactly enabled() && handles(depth) — the same two predicates
     // `gpu::run` checks first, so a device that cannot render this depth still pays nothing.
-    let expected_no_fill = lightcraft_gpu::enabled() && lightcraft_gpu::handles(OutputDepth::U8, false, lightcraft_pipeline::Overlay::None);
+    let expected_no_fill = !cfg!(target_arch = "wasm32")
+        && lightcraft_gpu::enabled()
+        && lightcraft_gpu::handles(OutputDepth::U8, false, lightcraft_pipeline::Overlay::None);
     assert_eq!(
         charge_gpu_upload(OutputDepth::U8, std::slice::from_ref(&remove)),
         expected_no_fill,
         "empty/Remove spots keep the enabled && handles term"
     );
-    let expected_u16 = lightcraft_gpu::enabled() && lightcraft_gpu::handles(OutputDepth::U16, false, lightcraft_pipeline::Overlay::None);
+    let expected_u16 = !cfg!(target_arch = "wasm32")
+        && lightcraft_gpu::enabled()
+        && lightcraft_gpu::handles(OutputDepth::U16, false, lightcraft_pipeline::Overlay::None);
     assert!(!expected_u16, "the GPU never handles U16 — an unsupported depth must not charge");
     assert_eq!(charge_gpu_upload(OutputDepth::U16, &[remove]), expected_u16);
+}
+
+/// The export's render jobs carry the same GPU policy its weight was charged for, so a queued
+/// export cannot later try a GPU path its reservation did not count.
+#[test]
+fn prepared_export_fixes_the_gpu_policy_on_its_render_jobs() {
+    let mut s = crate::Session::with_demo();
+    let id = s.visible()[0];
+    let options = ExportOptions::from_json(&json!({"format": "jpeg", "width": 64}));
+    let prepared = prepare_export(&mut s, id, &options, 1).unwrap();
+    let expected = charge_gpu_upload(OutputDepth::U8, &[]);
+    let (main, extra) = prepared.gpu_policies_for_test().unwrap();
+    assert_eq!(main, Some(expected), "the render job follows the weight's GPU decision");
+    assert!(extra.is_empty(), "an SDR JPEG has no HDR render job");
+    let deep = ExportOptions::from_json(&json!({"format": "tiff", "bitDepth": 16, "width": 64}));
+    let prepared = prepare_export(&mut s, id, &deep, 1).unwrap();
+    let (main, extra) = prepared.gpu_policies_for_test().unwrap();
+    assert_eq!(main, Some(false), "a U16 export never tries the GPU");
+    assert!(extra.is_empty());
+    let hdr_id = s.catalog.photos().find(|p| p.meta.title == "Golden horizon").map(|p| p.id).unwrap();
+    s.execute("library.select", &json!({"ids": [hdr_id.0]})).unwrap();
+    s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 2})).unwrap();
+    let gain_options = ExportOptions::from_json(&json!({"format": "jpeg", "hdr": true, "width": 64}));
+    let prepared = prepare_export(&mut s, hdr_id, &gain_options, 1).unwrap();
+    let (main, extra) = prepared.gpu_policies_for_test().unwrap();
+    assert_eq!(main, Some(expected), "the SDR render of a gain-map JPEG keeps the fixed policy");
+    assert_eq!(extra, vec![Some(expected)], "its HDR render job shares the same fixed policy");
+}
+
+/// AI Defringe adds a source-level clone and gain map for a ready correction, or the full-size
+/// decode and model tile scratch when the export makes the correction first.
+#[test]
+fn export_defringe_weight_separates_ready_and_make_work() {
+    let small_src = 2048 * 1365;
+    let full = 6000 * 4000;
+    let tile = 2 << 20;
+    let make = |bytes_per_tile| DefringeWork::Make { bytes_per_tile };
+    assert_eq!(defringe_work(None), DefringeWork::None);
+    assert_eq!(defringe_weight(full, small_src, DefringeWork::None), 0);
+    let ready_small = defringe_weight(full, small_src, DefringeWork::Ready);
+    let ready_full = defringe_weight(full, full, DefringeWork::Ready);
+    assert!(ready_small > 0);
+    assert!(ready_full > ready_small, "a ready correction scales with the export source");
+    assert_eq!(defringe_weight(1, small_src, DefringeWork::Ready), ready_small, "ready work ignores the native size");
+    let make_small = defringe_weight(full, small_src, make(tile));
+    assert!(make_small > ready_small, "making also decodes the full original and holds model scratch");
+    assert!(defringe_weight(full * 2, small_src, make(tile)) > make_small, "make work scales with the full size");
+    assert!(defringe_weight(full, small_src, make(tile * 2)) > make_small, "larger model tiles charge more");
+    assert_eq!(defringe_weight(0, small_src, make(tile)), 0, "no full-size pixels, no make charge");
+    assert!(defringe_weight(full, 0, DefringeWork::Ready) == 0, "no source pixels, no ready charge");
+    assert!(defringe_weight(usize::MAX, usize::MAX, make(usize::MAX)) > 0, "no overflow");
 }
 
 #[test]
@@ -2306,6 +2405,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         sidecars: vec![("xmp", bytes.to_vec())],
         gpu_fallback: None,
         location_removed: None,
+        limit_quality: None,
     };
     for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2341,6 +2441,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         sidecars: Vec::new(),
         gpu_fallback: None,
         location_removed: None,
+        limit_quality: None,
     };
     for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2387,6 +2488,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
             sidecars: Vec::new(),
             gpu_fallback: None,
             location_removed: None,
+            limit_quality: None,
         };
         placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
     }
@@ -2520,6 +2622,7 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
                 sidecars: Vec::new(),
                 gpu_fallback: None,
                 location_removed: None,
+                limit_quality: None,
             };
             placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
         }

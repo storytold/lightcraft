@@ -62,6 +62,10 @@ pub struct RenderJob {
     /// [`VIEW_REUSE_SLACK`]). It doesn't change [`Self::request`] or the size rendered
     /// ([`Self::with_source_edge`]).
     pub source_edge: Option<usize>,
+    /// For an export, whether its render may try the GPU, fixed when the export's working memory
+    /// was estimated so a queued export renders on the same path its reservation counted. `None`
+    /// uses the process-wide GPU policy when the job runs.
+    pub gpu_policy: Option<bool>,
 }
 
 /// The original's keys while this job's keys are salted for an offline Smart Preview; read first, never written.
@@ -328,6 +332,12 @@ impl RenderJob {
         crate::guard::catch("the render", || self.run_unguarded()).unwrap_or_else(|e| RenderResult { rendered: Err(e), ..failed })
     }
 
+    /// Whether this job may try the GPU: the export policy fixed when its memory was reserved,
+    /// or for other jobs the view/thumbnail rule against the process-wide GPU state.
+    pub(super) fn uses_gpu(&self) -> bool {
+        self.gpu_policy.unwrap_or(self.cache.is_none() || lightcraft_gpu::ready())
+    }
+
     /// This job's result when it fails with `e`.
     fn failed(&self, e: String) -> RenderResult {
         RenderResult {
@@ -504,6 +514,13 @@ impl RenderJob {
                     st.keep_source(corrected.clone().filter(|c| !std::sync::Arc::ptr_eq(c, src)));
                 }
                 let src = corrected.as_ref().unwrap_or(src);
+                // Views and exports use the GPU when there is one (waiting for the device if it is
+                // still being created), except that an export follows the policy its weight was
+                // reserved for. Thumbnails (grid, filmstrip, preset and profile previews) use it
+                // once it is ready - ~20-30 % faster than the CPU at 256 px with six jobs side by
+                // side (`crates/gpu/tests/it/thumbs_bench.rs`), and the cores stay free for
+                // decoding - but never wait for it: at startup they render on the CPU.
+                let gpu = self.uses_gpu();
                 let info = source.info_or(self.info);
                 if let Some(input) = self.curve_input {
                     // (an over-budget brush mask fails here, as below, rather than sampling a mask missing its later strokes)
@@ -523,12 +540,6 @@ impl RenderJob {
                         slide_photo: None,
                     };
                 }
-                // Views and exports use the GPU when there is one (waiting for the device if it is
-                // still being created). Thumbnails (grid, filmstrip, preset and profile previews)
-                // use it once it is ready - ~20-30 % faster than the CPU at 256 px with six jobs
-                // side by side (`crates/gpu/tests/it/thumbs_bench.rs`), and the cores stay free for
-                // decoding - but never wait for it: at startup they render on the CPU.
-                let gpu = self.cache.is_none() || lightcraft_gpu::ready();
                 // a clipping preview tests sRGB values, like the histogram: rendered in sRGB, then
                 // converted for the display below
                 let clip_view = self.request.overlay.is_clipping();

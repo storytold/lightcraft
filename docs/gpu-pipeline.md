@@ -228,7 +228,9 @@ walks the drive.
 ## Where it is used
 - `lightcraft_engine::media::develop` (called by every `RenderJob`): loupe / before / compare views,
   `render_now` (CLI, MCP, control channel renders) and exports render on the GPU when one is
-  available. Thumbnails (grid, filmstrip, preset and profile previews, faces) render on the GPU
+  available (an export fixes that choice with its working-memory reservation when prepared: a
+  queued export keeps the reservation if the preference changes, and a later switch-off still
+  renders on the CPU). Thumbnails (grid, filmstrip, preset and profile previews, faces) render on the GPU
   once the device is ready (`lightcraft_gpu::ready()`) and on the CPU until then, so they never
   wait for device creation at startup. Six workers rendering 256 px thumbnails: 3.6 ms each on an
   RTX 5070 vs 4.3–5.2 ms on 32 CPU threads (`crates/gpu/tests/it/thumbs_bench.rs`), and the cores stay
@@ -544,11 +546,21 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   and cgroup limits: on Linux it is the smaller of `MemTotal` and the process's cgroup memory limit
   (`memory.max`, walking the process's cgroup and up to 64 ancestor levels towards the mount point;
   v1 `memory.limit_in_bytes`), as is merge's 75 %.
+- Exports hold their estimated working memory from a separate gate (`memory::export_gate`): at
+  most 1 GiB on machines ≤ 8 GiB whose RAM is known (one export lane; Linux, macOS, FreeBSD),
+  else `min(2 × budget, RAM / 2)` when RAM is known; Windows reports no RAM, so it keeps
+  `2 × budget` and core-based lanes. The gate holds each photo's estimate and releases it after
+  encoding; that estimate includes its source and output pictures plus gain-map, high-bit-depth,
+  denoise, AI Defringe and GPU buffers when those paths run.
+- On desktop, after 60 s without rendering, the renderer clears per-view CPU and GPU stage
+  caches and frees any buffers they return to the pool. The displayed textures stay on screen.
+  The next edit rebuilds the stages. Pending work or a zoom window (including Before and
+  Compare) prevents both idle trims so the next pan can reuse the uploaded original.
 - Decodes free the file's bytes and the raw samples as soon as they are consumed and colour /
   crop / orient in place. macOS keeps freed large blocks resident ("reusable") until the system
   is short of memory, so the resident size climbed with every photo decoded; the apps install
-  `malloc_zone_pressure_relief` as `memory::set_release_hook`, called after each decode, import
-  and idle trim.
+  `malloc_zone_pressure_relief` as `memory::set_release_hook`, called after each decode, import,
+  exported photo and idle trim.
 - Result (M4 Pro, 14 raws, loupe, 12 steps): peak RSS 1.9–2.3 GB → 0.83–0.99 GB, peak footprint
   2.5–2.6 GB → 0.91–0.96 GB, heap peak 930 → ~600 MB; stepping median ~13 ms (unchanged).
 

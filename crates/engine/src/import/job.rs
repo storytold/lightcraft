@@ -851,6 +851,7 @@ impl Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
+            gpu_policy: None,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),

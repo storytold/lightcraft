@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::Session;
 use crate::aidefringe::{CONTRACT, MANIFEST, PhotoState};
-use crate::export::{ExportOptions, export_photo};
+use crate::export::{ExportOptions, export_photo, prepare_export};
 use crate::tests_xmp::{synthetic_dng_of, temp_dir};
 
 /// A raw whose left part is bright, with a 4 px magenta stripe on its edge, then mid grey.
@@ -267,6 +267,33 @@ fn an_export_makes_the_correction_when_it_is_missing_and_never_comes_out_without
     // without a model it fails rather than export without the correction
     x.s.execute("aiDefringe.models.remove", &json!({})).unwrap();
     assert!(export_photo(&mut x.s, id, &o, 1).is_err());
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+#[test]
+fn an_export_reserves_ai_defringe_make_and_ready_work() {
+    let mut x = setup("adf-export-weight");
+    let id = photo(&x.s);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 320, "height": 320}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    install(&mut x);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    let making = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert!(making > baseline, "making the correction reserves the full-size decode and model tiles");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        x.s.execute("aiDefringe.pump", &json!({})).unwrap();
+        match x.s.aidefringe_state(id) {
+            PhotoState::Ready { .. } => break,
+            PhotoState::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+        assert!(std::time::Instant::now() < deadline, "the correction never came");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let ready = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert!(ready > baseline, "a ready correction reserves its corrected copy");
+    assert!(ready < making, "a ready correction reserves less than making it");
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 

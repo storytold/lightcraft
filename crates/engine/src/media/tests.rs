@@ -1,5 +1,19 @@
 use super::*;
 
+/// An export carries the GPU policy its working memory was reserved for into the render job.
+#[test]
+fn a_fixed_gpu_policy_overrides_the_runtime_gpu_choice() {
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    let mut job = s.render_job(id, 64, 64, false, true).unwrap();
+    job.gpu_policy = Some(false);
+    assert!(!job.uses_gpu(), "a job fixed to CPU must not try the GPU");
+    job.gpu_policy = Some(true);
+    assert!(job.uses_gpu(), "a job fixed to GPU may try it");
+    job.gpu_policy = None;
+    assert!(job.uses_gpu(), "a view job without a fixed policy uses the GPU when available");
+}
+
 /// A loupe job with a display fit returns its image shrunk to the drawn size, aspect kept;
 /// a draft, and a render no larger than the drawn size, are left as rendered.
 #[test]

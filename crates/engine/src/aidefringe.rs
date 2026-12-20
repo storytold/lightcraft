@@ -262,6 +262,14 @@ pub type Model = lightcraft_denoise::defringe::Model;
 #[cfg(not(feature = "denoise"))]
 pub struct Model;
 
+#[cfg(not(feature = "denoise"))]
+impl Model {
+    /// No model can run in this build, so it needs no tile workspace.
+    pub fn bytes_per_tile(&self) -> usize {
+        0
+    }
+}
+
 #[cfg(feature = "denoise")]
 fn load_model(bytes: &[u8]) -> Result<Model, String> {
     let net = lightcraft_denoise::onnx::read_bytes(bytes).map_err(|e| e.to_string())?;
@@ -644,6 +652,16 @@ impl ForRender {
         match self {
             ForRender::Ready(c, _) => c.key,
             ForRender::Make(r, _) => r.key,
+        }
+    }
+
+    /// Working memory each concurrent model tile needs while making the correction: the model's
+    /// workspace plus its 20×128×128 f32 input and 3×256×256 f32 output (2 MiB). `None` when the
+    /// correction is already ready.
+    pub(crate) fn make_tile_bytes(&self) -> Option<usize> {
+        match self {
+            ForRender::Ready(..) => None,
+            ForRender::Make(recipe, _) => Some(recipe.model.bytes_per_tile().saturating_add(2 << 20)),
         }
     }
 }
