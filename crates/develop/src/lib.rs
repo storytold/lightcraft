@@ -18,6 +18,21 @@ pub use settings::*;
 
 use serde_json::Value;
 
+/// The settings sections behind an Edit-panel section (its eye switches them all off); none for an unknown panel.
+pub fn panel_sections(panel: &str) -> &'static [Section] {
+    match panel {
+        "light" => &[Section::Light, Section::Curve],
+        "color" => &[Section::Color, Section::Mixer, Section::BwMix, Section::Grading, Section::PointColor],
+        "effects" => &[Section::Effects, Section::Vignette, Section::Grain],
+        "detail" => &[Section::Detail],
+        "optics" => &[Section::Optics],
+        "lensBlur" => &[Section::LensBlur],
+        "channelMixer" => &[Section::ChannelMixer],
+        "calibration" => &[Section::Calibration],
+        _ => &[],
+    }
+}
+
 impl DevelopSettings {
     /// Settings for a freshly imported raw file (Lightroom applies capture sharpening and colour
     /// noise reduction by default to raw files).
@@ -292,6 +307,78 @@ impl DevelopSettings {
             // conversion goes back to off
             Section::Negative => self.negative = Negative::default(),
             _ => {}
+        }
+    }
+
+    /// Whether control `id` differs from the same control in `base`. White balance differs when the mode does; As Shot
+    /// on both sides never differs (its numbers are the file's own). A control that either side lacks (an indexed one,
+    /// such as a Point Color sample) counts as the control's default. An unknown id differs in nothing.
+    pub fn control_differs(&self, base: &DevelopSettings, id: &str) -> bool {
+        let Some(spec) = controls::find(id) else { return false };
+        if id.starts_with("wb.") {
+            if self.wb.mode != base.wb.mode {
+                return true;
+            }
+            if self.wb.mode == WbMode::AsShot {
+                return false;
+            }
+        }
+        let v = controls::get(self, id).unwrap_or(spec.default);
+        let b = controls::get(base, id).unwrap_or(spec.default);
+        (v - b).abs() > 1e-9
+    }
+
+    /// Whether the Edit-panel section `panel` (`light`, `color`, `effects`, `detail`, `optics`, `lensBlur`,
+    /// `channelMixer` or `calibration`) holds a change from `base`, such as the photo's starting settings. An unknown
+    /// panel holds none.
+    pub fn panel_differs(&self, base: &DevelopSettings, panel: &str) -> bool {
+        panel_sections(panel).iter().any(|&s| self.section_differs(base, s))
+    }
+
+    /// Whether `section` differs from `base`: any of its sliders, and the settings of the section that are not sliders
+    /// (the ones [`Self::reset_section`] and the panel own, apart from the section's on/off switch and the rendering
+    /// process, which are not edits).
+    pub fn section_differs(&self, base: &DevelopSettings, section: Section) -> bool {
+        if controls::in_section(section).any(|c| self.control_differs(base, c.id)) {
+            return true;
+        }
+        match section {
+            Section::Light => self.hdr.enabled != base.hdr.enabled,
+            Section::Curve => {
+                let (a, b) = (&self.curve, &base.curve);
+                // lists that are equal, or that both draw the identity, render the same
+                let same = |x: &[lightcraft_geom::Point], y: &[lightcraft_geom::Point]| {
+                    x == y || (ToneCurve::point_curve_is_identity(x) && ToneCurve::point_curve_is_identity(y))
+                };
+                !(same(&a.master, &b.master) && same(&a.red, &b.red) && same(&a.green, &b.green) && same(&a.blue, &b.blue))
+            }
+            Section::Color => self.treatment != base.treatment || self.wb.mode != base.wb.mode,
+            Section::PointColor => self.point_colors != base.point_colors,
+            // the style only shows once the vignette has an amount
+            Section::Vignette => self.vignette.style != base.vignette.style && (self.vignette.amount != 0.0 || base.vignette.amount != 0.0),
+            Section::Detail => {
+                // the switch counts by what it does: an unset one follows the amount
+                self.enhance.denoise_enabled() != base.enhance.denoise_enabled()
+                    // the remembered model is not an edit while AI Denoise contributes nothing
+                    || (self.enhance.denoise_model != base.enhance.denoise_model && self.enhance.denoise_enabled())
+                    || self.detail.nr_outliers != base.detail.nr_outliers
+            }
+            Section::Optics => {
+                self.optics.remove_ca != base.optics.remove_ca
+                    || self.optics.lens_profile != base.optics.lens_profile
+                    // the switch counts by what it does: an unset one follows the amount
+                    || self.optics.ai_defringe_enabled() != base.optics.ai_defringe_enabled()
+            }
+            Section::LensBlur => {
+                let (a, b) = (&self.lens_blur, &base.lens_blur);
+                a.enabled != b.enabled
+                    || a.focus_mask != b.focus_mask
+                    || a.focus_strokes != b.focus_strokes
+                    || a.blur_strokes != b.blur_strokes
+                    || a.shape != b.shape
+                    || a.area != b.area
+            }
+            _ => false,
         }
     }
 
@@ -739,5 +826,53 @@ mod tests {
         let next = s.next_mask_id();
         assert!(!s.masks.iter().any(|m| m.id == next), "{next}");
         assert_eq!(next, 2);
+    }
+
+    /// The Edit panel marks a section that holds a change from the photo's starting settings (issue #5674), and only
+    /// that one.
+    #[test]
+    fn panels_differ_where_the_settings_differ() {
+        const PANELS: [&str; 8] = ["light", "color", "effects", "detail", "optics", "lensBlur", "channelMixer", "calibration"];
+        let base = DevelopSettings::for_raw(5200.0, 4.0);
+        let marked = |s: &DevelopSettings| PANELS.into_iter().filter(|p| s.panel_differs(&base, p)).collect::<Vec<_>>();
+        assert!(marked(&base).is_empty(), "the starting settings differ from themselves nowhere");
+
+        let mut exposed = base.clone();
+        exposed.light.exposure = 0.5;
+        assert_eq!(marked(&exposed), ["light"]);
+        exposed.light.exposure = 0.0;
+        assert!(marked(&exposed).is_empty(), "the mark goes with the last change");
+
+        let mut curved = base.clone();
+        curved.curve.master =
+            vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.6), lightcraft_geom::Point::new(1.0, 1.0)];
+        assert_eq!(marked(&curved), ["light"], "a tone curve edit belongs to Light");
+
+        // a point curve that still draws the identity is not an edit
+        let mut straight = base.clone();
+        straight.curve.master =
+            vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.5), lightcraft_geom::Point::new(1.0, 1.0)];
+        assert!(marked(&straight).is_empty());
+
+        // a switch left explicitly off at amount 0 renders as the unset one
+        let mut switched = base.clone();
+        switched.enhance.denoise_on = Some(false);
+        switched.optics.ai_defringe_on = Some(false);
+        assert!(marked(&switched).is_empty());
+
+        // As Shot is the file's own numbers: they are not an edit; leaving As Shot is
+        let mut other_numbers = base.clone();
+        other_numbers.wb.temp = 3000.0;
+        other_numbers.wb.tint = -40.0;
+        assert!(!other_numbers.panel_differs(&base, "color"));
+        let mut daylight = base.clone();
+        daylight.wb.mode = WbMode::Daylight;
+        assert!(daylight.panel_differs(&base, "color"));
+
+        assert!(!exposed.panel_differs(&base, "nonsense"));
+        let mut all = base.clone();
+        all.light.exposure = 1.0;
+        all.wb.mode = WbMode::Daylight;
+        assert!(!all.panel_differs(&base, "nonsense") && !all.panel_differs(&base, ""));
     }
 }

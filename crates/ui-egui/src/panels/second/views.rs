@@ -196,11 +196,8 @@ fn paint_status(app: &LightcraftApp, ui: &mut egui::Ui, photo: &lightcraft_catal
             let now = ui.input(|i| i.time);
             // (the wait belongs to the photo in the tile: one moved in starts its own)
             let rendering = ui.ctx().data_mut(|d| {
-                let (shown, wait) = d.get_temp_mut_or(egui::Id::unique(("second-rendering", slot)), (id, None));
-                if *shown != id {
-                    (*shown, *wait) = (id, None);
-                }
-                detail::rendering_overdue(wait, [key, None, None, None], coming, now)
+                let state = d.get_temp_mut_or(egui::Id::unique(("second-rendering", slot)), (id, None));
+                detail::rendering_overdue_for(state, id, [key, None, None, None], coming, now, detail::RENDERING_AFTER_SECS)
             });
             let failed = requested
                 .filter(|&wanted| !rendering && key != Some(wanted) && (!r.is_pending(slot) || r.retrying(slot)))
