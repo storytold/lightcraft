@@ -1716,6 +1716,21 @@ impl Renderer {
         };
         self.thumb_inputs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
         self.embedded_thumbs.retain(|_, (photo, ..)| photo.upgrade().is_none_or(|p| !changed(&p)));
+        // a thumbnail that failed under the old content may not fail under the new: its failure goes too, or Compare
+        // and Survey, which skip a thumbnail that failed as is ([`Self::thumb_failed_as_is`]), never asked again
+        let mut stale = Vec::new();
+        self.thumb_failed_at.retain(|id, (photo, _)| {
+            let keep = photo.upgrade().is_none_or(|p| !changed(&p));
+            if !keep {
+                stale.push(*id);
+            }
+            keep
+        });
+        for id in stale {
+            for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
+                self.failed.remove(&slot);
+            }
+        }
         self.profiles_seen = Some(profiles.clone());
     }
 
