@@ -182,6 +182,7 @@ impl GrainModel {
             | Process::V22
             | Process::V23
             | Process::V24
+            | Process::V26
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -198,7 +199,8 @@ impl GrainModel {
             | Process::V19
             | Process::V22
             | Process::V23
-            | Process::V24 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V24
+            | Process::V26 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -298,8 +300,18 @@ pub fn mask_terms(j: &LocalAdjustments) -> [f32; MASK_TERMS] {
 /// Everything the per-pixel stage computes once per render: the CPU loop below and the GPU kernel
 /// (`lightcraft-gpu`) both read their parameters from here, so the two cannot drift apart.
 pub struct FinishParams {
-    /// A LUT profile and its amount (0..2), applied to the display-encoded colour.
-    pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
+    /// A `.cube` LUT profile and its amount (0..2), applied to the display-encoded colour. Private:
+    /// the LUT a render applies is [`Self::lut`] (this one, else the profile's colour table baked
+    /// on first use), so no reader can take this field for the whole answer.
+    cube: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
+    /// The colour table of the profile and the Amount it is baked at: [`Self::lut`] resamples it
+    /// for `to_out` with its Amount baked in (amount 1), once `to_out` is final.
+    pub table: Option<TableAt>,
+    /// [`Self::table`]'s bake, made on first use ([`Self::lut`]) and forgotten when `to_out` changes
+    /// ([`Self::for_display`]): a bake per Amount is what an Amount drag costs, so parameters built for
+    /// the output space and then turned to a display's (or never asked for their LUT: colour
+    /// sampling, curve input) don't bake one they don't use.
+    baked: std::sync::OnceLock<Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>>,
     pub tone: ToneMap,
     /// The tone map applies hue preserving on linear ProPhoto channels ([`crate::default_tone::rgb_tone`]) instead
     /// of scaling by luminance: process V18 with the fitted default curve ([`crate::default_tone`]), or process V23
@@ -391,12 +403,15 @@ pub struct FinishParamsInput<'a> {
     pub space: OutputSpace,
     /// A draft render (a drag, [`crate::Quality::Draft`]): see [`GrainModel::new`].
     pub draft: bool,
+    /// The profile's imported look put something in `settings` ([`crate::Plan::profile_look_applied`]).
+    pub profile_look_applied: bool,
 }
 
 impl FinishParams {
     /// Parameters for a `w × h` render into `space`; `ev`/`air_pre` as in [`crate::Prepared`].
     pub fn new(input: FinishParamsInput<'_>) -> FinishParams {
-        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, hs_range, space, draft } = input;
+        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, hs_range, space, draft, profile_look_applied } =
+            input;
         let effects = s.section_enabled("effects");
         let (clar, tex, dehaze) = if effects {
             ((s.effects.clarity / 100.0) as f32, texture_slider(s.effects.texture, s.process.process()), (s.effects.dehaze / 100.0) as f32)
@@ -421,6 +436,10 @@ impl FinishParams {
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
+        // (from the job's snapshot of the imported profiles, never a later lookup)
+        let cube = info.profiles.lut(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32));
+        let table = if cube.is_some() { None } else { table_at(s, info) };
+        let to_out = space.from_working();
         // from V23; `base_tone` takes the camera curve exactly when the source is a raw with one
         let profile_rgb = s.process.process() >= Process::V23 && info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
         FinishParams {
@@ -431,8 +450,9 @@ impl FinishParams {
             tone: base_tone(s, info, peak),
             rgb_tone: profile_rgb || crate::default_tone::for_source(s, info).is_some(),
             light: crate::light_v3::LightOps::new(s, info),
-            // (from the job's snapshot of the imported profiles, never a later lookup)
-            lut: info.profiles.lut(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
+            cube,
+            table,
+            baked: std::sync::OnceLock::new(),
             ops: ColorOps::new(s),
             curves: if s.process.process() < Process::V18 { curve_luts(&s.curve) } else { None },
             mixer_stage: crate::mixer_stage::MixerStage::new(s),
@@ -444,12 +464,13 @@ impl FinishParams {
                 // headroom above it, from the job's snapshot of the imported profiles; only while the profile is in
                 // the render: at an Amount that applies none of it, or when the photo's own point curve blocks all of
                 // it, the photo's own vignette is as without it)
-                let sdr_only = peak > 1.0 && info.profiles.get(&s.profile.id).is_some_and(|p| p.sdr_only && p.applied_to(s, s.profile.amount));
+                let sdr_only = peak > 1.0
+                    && info.profiles.get(&s.profile.id).is_some_and(|p| p.sdr_only && p.applied_to(profile_look_applied, s.profile.amount));
                 vignette(s).map(|v| Vig { keep_headroom: sdr_only, ..v })
             } else {
                 None
             },
-            to_out: space.from_working(),
+            to_out,
             out_luma: space.luma(),
             out_trc: space.trc(),
             proof: None,
@@ -493,7 +514,62 @@ impl FinishParams {
         self.out_luma = d.luma;
         self.out_trc = OutputTrc::Srgb;
         self.proof = proof.map(|pr| pr.params_display(d));
+        // (the table is baked for the display when the render reads it)
+        self.baked = std::sync::OnceLock::new();
     }
+
+    /// The LUT the render applies, with its amount: the `.cube` profile's, else the colour table's baked
+    /// for `to_out` ([`crate::color_table::ColorTable::bake`]), made on first use.
+    pub fn lut(&self) -> Option<&(std::sync::Arc<crate::lut::Lut3d>, f32)> {
+        self.cube.as_ref().or_else(|| {
+            self.baked.get_or_init(|| self.table.as_ref().and_then(|t| t.table.bake(&self.to_out, t.k, t.top(self.peak))).map(|l| (l, 1.0))).as_ref()
+        })
+    }
+}
+
+impl FinishParams {
+    /// Whether `lut` is a colour table that clips to its space ([`crate::color_table::Gamut::Clip`]):
+    /// in HDR its result stays as it is (within the table's space), where a `.cube` LUT or an
+    /// extending table carries the part of the colour above SDR white over. A profile made for
+    /// SDR only ([`crate::imported::Registration::sdr_only`]) never clips the headroom away: its
+    /// table shapes the range up to SDR white and the part above is carried over.
+    pub fn lut_clips(&self) -> bool {
+        self.table.as_ref().is_some_and(|t| !t.sdr_only && t.table.gamut == crate::color_table::Gamut::Clip)
+    }
+
+    /// For a colour table that clips ([`Self::lut_clips`]): the matrices an HDR render holds a colour to the table's
+    /// space with before the lookup ([`crate::color_table::ClipSpace::hold`]); `None` for any other LUT.
+    pub fn lut_clip_space(&self) -> Option<crate::color_table::ClipSpace> {
+        self.table.as_ref().filter(|_| self.lut_clips()).map(|t| t.table.clip_space(&self.to_out))
+    }
+}
+
+/// A profile's colour table as a render applies it.
+pub struct TableAt {
+    pub table: std::sync::Arc<crate::color_table::ColorTable>,
+    /// The Amount it is baked at.
+    pub k: f64,
+    /// Its profile is made for SDR only (see [`FinishParams::lut_clips`]).
+    pub sdr_only: bool,
+}
+
+impl TableAt {
+    /// The brightest linear output its bake covers in a render whose peak is `peak`
+    /// ([`crate::color_table::ColorTable::bake`]): the peak, so a table that clips keeps the
+    /// headroom of colours inside its space; SDR white for a profile made for SDR only (its table
+    /// sees SDR values and the part above is carried over).
+    pub fn top(&self, peak: f32) -> f32 {
+        if self.sdr_only { 1.0 } else { peak }
+    }
+}
+
+/// The colour table of `s`'s profile (from `info`'s snapshot of the imported profiles) and the
+/// Amount it applies at (`None` at an Amount of 0).
+fn table_at(s: &DevelopSettings, info: &SourceInfo) -> Option<TableAt> {
+    let p = info.profiles.get(&s.profile.id)?;
+    let t = p.table.clone()?;
+    let k = t.amount_fraction(s.profile.amount);
+    (k > 0.0).then_some(TableAt { table: t, k, sdr_only: p.sdr_only })
 }
 
 /// How much a full global Shadows (−100 or +100) eases off from V6's strength under V13: it acts at
@@ -633,7 +709,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
-        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 => {
+        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 => {
             match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
                 Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
                 None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -657,7 +733,8 @@ pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool) -> Option<crate
 }
 
 /// Finish the prepared pipeline stages into an 8-bit RGBA image in `space` (or `display`).
-pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &SourceInfo, req: &crate::RenderRequest) -> Rgba8 {
+pub(crate) fn finish(p: &Prepared, plan: &crate::Plan<'_>, info: &SourceInfo, req: &crate::RenderRequest) -> Rgba8 {
+    let (s, frame) = (&*plan.settings, &plan.frame);
     let (space, display, proof) = (req.space, req.display.as_ref(), req.proof);
     let (w, h) = (p.img.width, p.img.height);
     let draft = req.quality == crate::Quality::Draft;
@@ -671,6 +748,7 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
         hs_range: p.hs_range,
         space,
         draft,
+        profile_look_applied: plan.profile_look_applied,
     });
     fp.proof = proof.map(|pr| pr.params(space));
     if let Some(d) = display {
@@ -691,7 +769,8 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
 }
 
 /// [`finish`] into 16-bit display-encoded or 32-bit float linear samples (output primaries).
-pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &SourceInfo, req: &crate::RenderRequest) -> DeepImage {
+pub(crate) fn finish_deep(p: &Prepared, plan: &crate::Plan<'_>, info: &SourceInfo, req: &crate::RenderRequest) -> DeepImage {
+    let (s, frame) = (&*plan.settings, &plan.frame);
     use lightcraft_color::transfer::srgb_to_linear;
     let (space, depth, proof) = (req.space, req.depth, req.proof);
     let (w, h) = (p.img.width, p.img.height);
@@ -706,6 +785,7 @@ pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info
         hs_range: p.hs_range,
         space,
         draft,
+        profile_look_applied: plan.profile_look_applied,
     });
     fp.proof = proof.map(|pr| pr.params(space));
     let trc = fp.out_trc;
@@ -766,7 +846,14 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
     store: impl Fn(usize, usize, [f32; 3]) -> T + Sync + Send,
 ) -> Vec<T> {
     let (w, h) = (p.img.width, p.img.height);
-    let p_lut = fp.lut.as_ref();
+    // (only a render to the output applies the LUT: curve samples and colour probes stop before it, so they never
+    // decode or bake a profile's colour table they don't use)
+    let p_lut = if stop == Stop::Output { fp.lut().cloned() } else { None };
+    let lut_clip = fp.lut_clip_space();
+    let lut_knees = p_lut.as_ref().map_or((0, 0), |(l, _)| {
+        let (k0, k1) = crate::color_table::hdr_knees(l.size, &l.domain_min, &l.domain_max);
+        (k0 as u32, k1 as u32)
+    });
     let FinishParams { light, curves, vig, to_out, out_luma, .. } = fp;
     let terms: Vec<[f32; MASK_TERMS]> = p.masks.iter().map(|m| mask_terms(&m.adjust)).collect();
     let [vx, vy, vw, vh] = fp.view;
@@ -933,13 +1020,8 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             if !GLOBAL_ONLY {
                 e = add_grain(fp, &crystal_row, x, y, e, hdr);
             }
-            let e = match p_lut {
-                Some((l, k)) if hdr => {
-                    // the LUT sees SDR values; the part above SDR white is carried over
-                    let c = e.map(|v| v.clamp(0.0, 1.0));
-                    let m = l.apply(c);
-                    [e[0] + (m[0] - c[0]) * k, e[1] + (m[1] - c[1]) * k, e[2] + (m[2] - c[2]) * k]
-                }
+            let e = match &p_lut {
+                Some((l, k)) if hdr => lut_hdr(l, *k, e, lut_clip.as_ref(), lut_knees),
                 Some((l, k)) => {
                     let m = l.apply(e.map(|v| v.clamp(0.0, 1.0)));
                     [e[0] + (m[0] - e[0]) * k, e[1] + (m[1] - e[1]) * k, e[2] + (m[2] - e[2]) * k]
@@ -950,6 +1032,38 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
         }
     });
     out
+}
+
+/// LUT `l` at `k` on an HDR render's encoded colour `e` (above 1: above SDR white). A `.cube` LUT
+/// or a table that extends its space sees SDR values and the part above SDR white is carried
+/// over. A colour table that clips to its space (`clip`: the matrices to and from its space) gives all there is: its
+/// bake covers its own space past SDR white and below 0 ([`crate::color_table::ColorTable::domain`],
+/// [`crate::color_table::ColorTable::domain_below`]), so the colour is held to that space
+/// ([`crate::color_table::ClipSpace::hold`]: never to the output's 0–1, nor to the bake's domain channel by channel,
+/// first) and the table clips only what its space can't hold.
+///
+/// `knees` are where the bake's grid reaches 0 and SDR white ([`crate::color_table::hdr_knees`] of `l`, worked out
+/// once per render).
+pub(crate) fn lut_hdr(l: &crate::lut::Lut3d, k: f32, e: [f32; 3], clip: Option<&crate::color_table::ClipSpace>, knees: (u32, u32)) -> [f32; 3] {
+    let clips = clip.is_some();
+    let c: [f32; 3] = match clip {
+        // (held to the table's space, which lies within the bake's domain; the domain still bounds a colour brighter
+        // than the render's peak)
+        Some(space) => {
+            let h = space.hold(e);
+            std::array::from_fn(|i| h[i].clamp(l.domain_min[i], l.domain_max[i].max(l.domain_min[i])))
+        }
+        None => e.map(|v| v.clamp(0.0, 1.0)),
+    };
+    // (a bake past SDR white has the SDR bake's grid up to it and a coarser one above: the colour is placed on it)
+    let at = if clips && crate::color_table::hdr_grid(&l.domain_min, &l.domain_max) {
+        std::array::from_fn(|i| crate::color_table::hdr_axis(c[i], l.size as u32, knees, l.domain_min[i], l.domain_max[i]))
+    } else {
+        c
+    };
+    let m = l.apply(at);
+    let base = if clips { c } else { e };
+    [base[0] + (m[0] - c[0]) * k, base[1] + (m[1] - c[1]) * k, base[2] + (m[2] - c[2]) * k]
 }
 
 #[inline]
@@ -1555,6 +1669,7 @@ mod tests {
                 hs_range: None,
                 space: OutputSpace::Srgb,
                 draft: false,
+                profile_look_applied: false,
             })
             .expo_knee
         };
@@ -1742,6 +1857,7 @@ mod tests {
                 hs_range: None,
                 space: OutputSpace::Srgb,
                 draft: false,
+                profile_look_applied: false,
             });
             (fp.hl, fp.sh)
         };

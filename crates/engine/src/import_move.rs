@@ -30,6 +30,8 @@ use std::path::{Path, PathBuf};
 pub(crate) struct Placed {
     pub src: PathBuf,
     pub dst: PathBuf,
+    /// The file [`place`] made at `dst`, to tell it from one that replaced it since ([`rollback`]).
+    pub made: Option<FileId>,
     pub sidecars: Vec<PlacedSidecar>,
 }
 
@@ -39,8 +41,36 @@ pub(crate) struct PlacedSidecar {
     pub dst: PathBuf,
     /// `false`: an identical sidecar was already there (the other half of a raw + JPEG pair).
     pub created: bool,
+    /// The file [`place`] made at `dst` (when `created`).
+    pub made: Option<FileId>,
     /// Named after the photo's stem (`IMG_1.xmp`), so possibly shared with a sibling photo.
     pub stem: bool,
+}
+
+/// Which file a path held when [`place`] made it: its inode on Unix, else its size and modification time. A file another
+/// process put at the same path afterwards has another one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FileId {
+    #[cfg(unix)]
+    inode: (u64, u64),
+    #[cfg(not(unix))]
+    made: (u64, Option<std::time::SystemTime>),
+}
+
+impl FileId {
+    /// The identity of the file at `path`, as it is now (`None`: it can't be read).
+    pub(crate) fn of(path: &Path) -> Option<FileId> {
+        let m = fs::symlink_metadata(path).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(FileId { inode: (m.dev(), m.ino()) })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(FileId { made: (m.len(), m.modified().ok()) })
+        }
+    }
 }
 
 /// Test-only fault injection (per thread), to exercise the failure paths.
@@ -108,6 +138,33 @@ fn injected(f: Fault) -> bool {
         let _ = f;
         false
     }
+}
+
+/// Create each level of a watched layout only after checking its parent.
+/// The chosen root can itself be a link. A layout must stay below its target.
+pub(crate) fn prepare_directory(root: &Path, dir: &Path) -> io::Result<()> {
+    let outside = || io::Error::other(format!("{} is outside the chosen import folder {}", dir.display(), root.display()));
+    let relative = dir.strip_prefix(root).map_err(|_| outside())?;
+    fs::create_dir_all(root)?;
+    if relative.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let base = fs::canonicalize(root)?;
+    let mut parent = base.clone();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else { return Err(outside()) };
+        let child = parent.join(name);
+        if let Err(e) = fs::create_dir(&child)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        parent = fs::canonicalize(child)?;
+        if !parent.starts_with(&base) {
+            return Err(outside());
+        }
+    }
+    Ok(())
 }
 
 /// Is `path` inside `dir` (as written, or once symlinks and `..` are resolved)?
@@ -232,7 +289,7 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
         }
     }
     let Some(dst) = dst else { return Err(format!("move {}: no free name in {}", src.display(), dir.display())) };
-    let mut placed = Placed { src: src.to_path_buf(), dst, sidecars: Vec::new() };
+    let mut placed = Placed { src: src.to_path_buf(), made: FileId::of(&dst), dst, sidecars: Vec::new() };
     for (sc, stem_named) in sidecars_of(src).into_iter().filter(|(_, stem_named)| owns_stem || !stem_named) {
         let sc_ext = sc.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "xmp".into());
         let sc_dst =
@@ -247,7 +304,13 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
             link_or_copy(&sc, &sc_dst).map(|()| true).map_err(|e| format!("move {}: {e} (the original is kept)", sc.display()))
         };
         match r {
-            Ok(created) => placed.sidecars.push(PlacedSidecar { src: sc, dst: sc_dst, created, stem: stem_named }),
+            Ok(created) => placed.sidecars.push(PlacedSidecar {
+                src: sc,
+                made: created.then(|| FileId::of(&sc_dst)).flatten(),
+                dst: sc_dst,
+                created,
+                stem: stem_named,
+            }),
             Err(e) => {
                 rollback(&placed);
                 return Err(e);
@@ -289,8 +352,9 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
 /// name, so the backup mirrors the destination. It gets the checks of [`copy_new`] (a new file,
 /// synced to disk, verified against `expect` or byte for byte against `file`; a bad copy is
 /// removed), but never another name: a file already there with the same bytes counts as the
-/// backup, and one with other bytes is left alone and reported. Returns the backup's path.
-pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<PathBuf, String> {
+/// backup, and one with other bytes is left alone and reported. Returns the backup's path, and whether this call made
+/// it (`false`: an identical file was already there).
+pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, bool), String> {
     let rel = file.strip_prefix(root).map_err(|_| format!("{} is not inside {}: no backup copy was made", file.display(), root.display()))?;
     let dst = backup.join(rel);
     if let Some(dir) = dst.parent() {
@@ -309,9 +373,9 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
         inject(Fault::CorruptBackup);
     }
     match r {
-        Ok(()) => Ok(dst),
+        Ok(()) => Ok((dst, true)),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match same_bytes(file, &dst) {
-            Ok(true) => Ok(dst),
+            Ok(true) => Ok((dst, false)),
             Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
             Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),
         },
@@ -339,12 +403,48 @@ pub(crate) fn backup_intact(p: &Placed, backup: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Undo a [`place`]: remove what it created at the destination (the sources were never touched).
+/// Undo a [`place`]: remove what it created at the destination (the sources were never touched). A file that is
+/// not the one placed (another process replaced it since) is left where it is.
 pub(crate) fn rollback(p: &Placed) {
+    let remove = |path: &Path, made: &Option<FileId>| {
+        if made.is_some() && FileId::of(path) == *made {
+            let _ = fs::remove_file(path);
+        } else {
+            log::warn!("import: {} is not the file placed there any more: left in place", path.display());
+        }
+    };
     for sc in p.sidecars.iter().filter(|s| s.created) {
-        let _ = fs::remove_file(&sc.dst);
+        remove(&sc.dst, &sc.made);
     }
-    let _ = fs::remove_file(&p.dst);
+    remove(&p.dst, &p.made);
+}
+
+/// A file an import wrote at `path` (a Copy's photo, a backup copy), with its identity as written.
+#[derive(Clone, Debug)]
+pub(crate) struct Written {
+    pub path: PathBuf,
+    pub made: FileId,
+}
+
+impl Written {
+    /// The file at `path`, as it is now, just written by the caller (`None`: it can't be read).
+    pub(crate) fn of(path: &Path) -> Option<Written> {
+        Some(Written { path: path.to_path_buf(), made: FileId::of(path)? })
+    }
+}
+
+/// Undo what an import wrote with [`Written`]: remove each file that is still the one written. A file another process
+/// put there since is left where it is.
+pub(crate) fn remove_written(files: &[Written]) {
+    for w in files {
+        if FileId::of(&w.path).as_ref() == Some(&w.made) {
+            if let Err(e) = fs::remove_file(&w.path) {
+                log::warn!("import: {} could not be removed after the cancel: {e}", w.path.display());
+            }
+        } else {
+            log::warn!("import: {} is not the file written there any more: left in place", w.path.display());
+        }
+    }
 }
 
 /// Remove a placed photo's source (its catalog record is committed and saved): only when the
@@ -477,7 +577,7 @@ pub(crate) fn copy_in_chunks<W: Write>(from: &mut impl Read, to: &mut W) -> io::
 }
 
 /// [`lightcraft_preview::hash_bytes`] of a file's content, read in chunks.
-fn hash_file(path: &Path) -> io::Result<lightcraft_preview::Hash128> {
+pub(crate) fn hash_file(path: &Path) -> io::Result<lightcraft_preview::Hash128> {
     let (mut f, _) = open_input(path)?;
     let mut h = lightcraft_preview::Hasher128::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -503,11 +603,18 @@ fn open_input(path: &Path) -> io::Result<(File, u64)> {
 
 /// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.
 pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    same_probed_bytes(a, b, None)
+}
+
+/// When the probe supplied a hash, verify it in the same pass. Two matching
+/// files alone cannot prove that the probe saw those bytes.
+pub(crate) fn same_probed_bytes(a: &Path, b: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<bool> {
     let (mut fa, len_a) = open_input(a)?;
     let (mut fb, len_b) = open_input(b)?;
     if len_a != len_b {
         return Ok(false);
     }
+    let mut digest = expect.map(|_| lightcraft_preview::Hasher128::new());
     let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
         let (na, nb) = (fill(&mut fa, &mut ba)?, fill(&mut fb, &mut bb)?);
@@ -515,7 +622,10 @@ pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
             return Ok(false);
         }
         if na == 0 {
-            return Ok(true);
+            return Ok(digest.map(|h| h.finish()) == expect);
+        }
+        if let Some(hash) = &mut digest {
+            hash.update(ba.get(..na).unwrap_or(&[]));
         }
     }
 }

@@ -170,6 +170,86 @@ fn the_manual_adjustments_fold_shows_and_hides_the_seven_sliders() {
     assert!(MANUAL.iter().all(|name| !has(&h, name)));
 }
 
+fn hold_slider_drag(h: &mut Headless, control: &str) {
+    let start = rect(h, &format!("sliderThumb:{control}")).expect("slider thumb").center();
+    h.events.extend([
+        egui::Event::PointerMoved(start),
+        egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.step();
+    h.events.push(egui::Event::PointerMoved(start + egui::vec2(30.0, 0.0)));
+    h.step();
+    assert_eq!(h.app.ui.dragging_control.as_deref(), Some(control));
+    assert!(h.app.session.interaction.is_some(), "the pointer is still held");
+}
+
+#[test]
+fn closing_manual_adjustments_commits_its_live_drag() {
+    for close_through_control in [true, false] {
+        let mut h = panel(crate::state::RIGHT_WIDTH.default, Locale::En);
+        h.view.ctx.enable_accesskit();
+        click(&mut h, "section:cropManual");
+        let id = h.app.session.active().expect("the photo");
+        let vertical = |h: &Headless| h.app.session.develop_of(id).unwrap_or_default().geometry.vertical;
+        let (before, undo) = (vertical(&h), h.app.session.undo.len());
+        hold_slider_drag(&mut h, "geometry.vertical");
+        let live = vertical(&h);
+        assert_ne!(live, before, "the drag changed the photo");
+        if close_through_control {
+            let r = h.request("ui.set", json!({"cropManualOpen": false}), T);
+            assert_eq!(r["ok"], true, "{r}");
+        } else {
+            // Activate the disclosure while the pointer still belongs to the slider.
+            let (_, hit) = h.app.widget_hits.iter().rev().find(|(name, _)| name == "section:cropManual").expect("the disclosure");
+            h.events.push(egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: hit.id.accesskit_id(),
+                data: None,
+            }));
+            h.step();
+        }
+        assert!(!h.app.ui.crop_manual_open);
+        assert!(h.app.ui.dragging_control.is_none() && h.app.session.interaction.is_none());
+        assert_eq!(vertical(&h), live);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+    }
+}
+
+#[test]
+fn closing_manual_adjustments_keeps_straighten_dragging() {
+    let mut h = panel(crate::state::RIGHT_WIDTH.default, Locale::En);
+    click(&mut h, "section:cropManual");
+    hold_slider_drag(&mut h, "crop.angle");
+    let interaction = h.app.session.interaction_serial();
+    let r = h.request("ui.set", json!({"cropManualOpen": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(!h.app.ui.crop_manual_open);
+    assert_eq!(h.app.session.interaction_serial(), interaction);
+    assert_eq!(h.app.ui.dragging_control.as_deref(), Some("crop.angle"));
+}
+
+#[test]
+fn a_straighten_draft_cannot_edit_the_next_photo() {
+    let mut h = panel(crate::state::RIGHT_WIDTH.default, Locale::En);
+    let first = h.app.session.active().expect("the first photo");
+    let next = h.app.session.visible_cloned().into_iter().find(|id| *id != first).expect("another photo");
+    click(&mut h, "cropAngleField");
+    for (method, params) in [("ui.key", json!({"key": "a", "cmd": true})), ("ui.text", json!({"text": "12"}))] {
+        let r = h.request(method, params, T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    assert!(has(&h, "sliderField:crop.angle"), "the first photo has a draft");
+    execute(&mut h, "library.select", json!({"ids": [next.0], "active": next.0}));
+    assert!(has(&h, "cropAngleField"), "the second photo has a Straighten value");
+    assert!(!has(&h, "sliderField:crop.angle"), "the first photo's editor did not carry over");
+    let r = h.request("ui.key", json!({"key": "Enter"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for id in [first, next] {
+        assert_eq!(h.app.session.develop_of(id).unwrap_or_default().crop.geometry.angle, 0.0);
+    }
+}
+
 /// The Changed dot is there, shut or open, once a manual adjustment is off its default, and not before.
 #[test]
 fn a_dot_says_a_manual_adjustment_is_changed() {

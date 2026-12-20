@@ -483,20 +483,19 @@ fn merge_develop(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profil
 /// given ([`unresolved_id`]), never the id as it is: a profile of this library with that id is not the one named (the
 /// reference would have found it), and one imported later may be given it (ids are minted from names here). The photo
 /// renders without a profile until the named one is imported and the sidecar read again, and a later save keeps the
-/// reference ([`Session::profile_reference_known`]). Settings that name one of our built-in profiles are left as they
-/// are.
+/// reference ([`Session::profile_reference_known`]). Settings that name one of our built-in profiles or a `.cube`
+/// profile of this library are left as they are (a reference beside them is another app's), and so are settings beside
+/// a reference to one of the other app's own profiles, which ours never writes.
 fn resolved_develop<'a>(sc: &'a SidecarData, luts: &[crate::cmd::lut_profiles::LutProfile]) -> std::borrow::Cow<'a, Option<DevelopPatch>> {
     if let (Some(look), Some(DevelopPatch::Full(s))) = (&sc.look, &sc.develop)
         && s.profile.id.starts_with("lut:")
+        // a `.cube` profile of this library never has a reference of ours beside it: a `crs:Look` there is another app's
+        && !luts.iter().any(|p| p.id == s.profile.id && p.look.is_none())
     {
-        // a `.cube` profile of this library never has a reference of ours (only a profile read from XMP is written with
-        // one), so a reference beside it is another app's: the settings stand
-        if luts.iter().any(|p| p.id == s.profile.id && p.look.is_none()) {
-            return std::borrow::Cow::Borrowed(&sc.develop);
-        }
         let id = match crate::profile_refs::resolve(look, luts) {
             crate::profile_refs::Resolved::Imported(id) => id,
-            // (a reference to one of the other app's own profiles is not one of ours either: the settings stand)
+            // one of the other app's own profiles: ours never writes a reference for those, so it is not ours and the
+            // settings stay as they are
             crate::profile_refs::Resolved::BuiltIn(_) | crate::profile_refs::Resolved::OtherAppBuiltIn => {
                 return std::borrow::Cow::Borrowed(&sc.develop);
             }
@@ -530,6 +529,39 @@ fn unresolved_id(look: &serde_json::Value) -> String {
 }
 
 impl SidecarData {
+    /// Whether the develop settings it carries state a white balance of their own: complete settings, or a partial that
+    /// names numbers or a mode other than Auto. These are this photo's, whatever a preset brought before. A partial
+    /// that names Auto alone (what a `crs:` Auto becomes) carries no numbers: Auto is then to be worked out.
+    pub(crate) fn names_wb(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(_)) => true,
+            Some(DevelopPatch::Partial(v)) => v
+                .get("wb")
+                .and_then(Value::as_object)
+                .is_some_and(|w| ["temp", "tint", "scale"].iter().any(|k| w.contains_key(*k)) || w.get("mode").is_some_and(|m| m != "auto")),
+            None => false,
+        }
+    }
+
+    /// Whether the develop settings it carries select Auto white balance without numbers (a partial that names the mode
+    /// `auto` alone): the Auto is this photo's own only once worked out on its pixels.
+    pub(crate) fn selects_auto_alone(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Partial(v)) => !self.names_wb() && v.get("wb").and_then(|w| w.get("mode")).is_some_and(|m| m == "auto"),
+            _ => false,
+        }
+    }
+
+    /// Whether the develop settings it carries may convert a negative (a complete settings with the conversion on, or a
+    /// partial that names a `negative` object).
+    pub(crate) fn converts_negative(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(d)) => lightcraft_pipeline::negative::enabled(d),
+            Some(DevelopPatch::Partial(v)) => v.get("negative").is_some(),
+            None => false,
+        }
+    }
+
     /// Read the label through the catalog's label names: other editors write the label's name
     /// (a custom set's "To Do" as well as "Red"); unknown names clear the label.
     pub fn resolve_label(mut self, cat: &lightcraft_catalog::Catalog) -> Self {
@@ -1833,9 +1865,19 @@ impl Session {
 
     /// Like [`Session::read_sidecar_op`], retaining transient diagnostics for the command report.
     pub fn read_sidecar_op_with_warnings(&self, id: PhotoId) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
+        self.read_sidecar_op_named(id, self.sidecar_lookup(id))
+    }
+
+    /// [`Session::read_sidecar_op_with_warnings`] with the sidecar lookup already worked out ([`Session::sidecar_lookups`]): a
+    /// folder of photos knows its owners once, instead of one pass over the catalog per photo.
+    pub(crate) fn read_sidecar_op_named(
+        &self,
+        id: PhotoId,
+        lookup: SidecarLookup,
+    ) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
-        let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)).map_err(EngineError::Other)? else { return Ok(None) };
+        let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
         let sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         let sc = sc.with_file_orientation(orig);

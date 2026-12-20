@@ -643,9 +643,10 @@ fn ratio_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &ligh
 
 /// The Straighten slider (its value is the angle, typed or dragged: `cropAngleField` too), then the Straighten Tool and
 /// Auto buttons.
-fn straighten_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings) {
+fn straighten_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &lightcraft_develop::DevelopSettings) {
     let Some(spec) = lightcraft_develop::controls::find("crop.angle").copied() else { return };
-    let out = slider(ui, &spec, d.crop.geometry.angle, true, Some("Straighten"));
+    let out =
+        crate::widgets::slider_salted(ui, &spec, d.crop.geometry.angle, app.session.active() == Some(id), Some("Straighten"), egui::Id::unique(id));
     // A slider drag re-enters `crop.straighten` on every step. Without the crop the drag began
     // with, each step measures against the previous step's shrunken crop and it never grows
     // back (issue #1794, the same gap the rotate handle closes with `Gesture::CropRotate`). A
@@ -894,6 +895,21 @@ fn manual_specs() -> impl Iterator<Item = &'static lightcraft_develop::ControlSp
     lightcraft_develop::controls::in_section(lightcraft_develop::Section::Geometry).filter(|c| c.id != "crop.angle")
 }
 
+impl LightcraftApp {
+    /// Commit the slider drag hidden by closing Manual Adjustments, if it still owns the engine interaction.
+    pub(crate) fn finish_crop_manual_drag(&mut self) -> Result<(), String> {
+        if !manual_specs().any(|spec| self.ui.dragging_control.as_deref() == Some(spec.id)) {
+            return Ok(());
+        }
+        if self.ui.dragging_interaction.as_ref().is_some_and(|owner| owner.is_live(&self.session)) {
+            self.try_end_drag()?;
+        }
+        self.ui.dragging_control = None;
+        self.ui.dragging_interaction = None;
+        Ok(())
+    }
+}
+
 /// "Manual Adjustments": a fold (`section:cropManual`, kept in `crop_manual_open`) over the seven sliders. A dot named
 /// Changed marks it, open or shut, while one of them is off its default.
 fn manual_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings) {
@@ -926,10 +942,14 @@ fn manual_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_devel
             }
         }
         if aspect_real(ui) && fold.clicked() {
-            app.ui.crop_manual_open = !open;
+            if open && let Err(error) = app.finish_crop_manual_drag() {
+                app.toast_error(ui.ctx(), error);
+            } else {
+                app.ui.crop_manual_open = !open;
+            }
         }
     });
-    if !open {
+    if !app.ui.crop_manual_open {
         ui.add_space(GAP);
         return;
     }
@@ -950,12 +970,14 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     ui.add_space(2.0);
     ratio_block(app, ui, id, &d);
     ui.add_space(16.0);
-    straighten_block(app, ui, &d);
+    straighten_block(app, ui, id, &d);
     ui.add_space(16.0);
     transform_row(app, ui, &d);
     ui.add_space(16.0);
     overlay_block(app, ui, id);
     ui.add_space(16.0);
+    divider(ui);
+    padded(ui, |ui| crate::crop_suggestions::show(app, ui, id));
     divider(ui);
     geometry_block(app, ui, &d);
     manual_block(app, ui, &d);

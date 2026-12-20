@@ -1125,6 +1125,178 @@ fn cmp_name_ignores_case_without_allocating() {
     assert_eq!(cmp_name("a", "ab"), Less);
 }
 
+/// What `cmp_name` was before it compared ASCII names byte by byte: every character of both names lower-cased by the
+/// Unicode tables, then compared in name order (numbers by value). The reference the fast path must agree with on
+/// every name.
+fn cmp_name_folded(a: &str, b: &str) -> std::cmp::Ordering {
+    crate::query::cmp_natural(a.chars().flat_map(char::to_lowercase), b.chars().flat_map(char::to_lowercase))
+}
+
+/// Characters that tell the fast path from the tables: ASCII letters, digits and punctuation; letters whose cases share
+/// a leading byte (Ä ä, É é); one that lower-cases to two characters (İ), to ASCII (the Kelvin sign) or to another
+/// letter that has its own upper case (ẞ → ß, the Angstrom sign); a titlecase digraph; the three sigmas; a wide
+/// character, one of four bytes, and NUL.
+const NAME_CHARS: &[char] = &[
+    'a', 'A', 'b', 'k', 'K', 'i', 'I', 'z', '0', '9', '_', '.', ' ', 'Ä', 'ä', 'É', 'é', 'ß', 'ẞ', 'İ', 'ı', '\u{212A}', '\u{212B}', 'å', 'ǅ', 'ǆ',
+    'Σ', 'σ', 'ς', '日', '😀', '\0',
+];
+
+/// Every pair of names of up to two characters, from [`NAME_CHARS`]: the fast path orders them as the tables do.
+#[test]
+fn cmp_name_orders_every_short_name_as_lower_cased_characters_do() {
+    let mut names = vec![String::new()];
+    for &c in NAME_CHARS {
+        names.push(c.to_string());
+        names.extend(NAME_CHARS.iter().map(|d| format!("{c}{d}")));
+    }
+    for a in &names {
+        for b in &names {
+            assert_eq!(crate::query::cmp_name(a, b), cmp_name_folded(a, b), "{a:?} against {b:?}");
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4000))]
+    /// Two spellings of one run of [`NAME_CHARS`] (each character in its lower or upper case) with an ending of their own
+    /// each, so that the names tie for a while and differ after: at the end, at an ASCII letter, or at a character the
+    /// tables must fold.
+    #[test]
+    fn cmp_name_orders_names_as_lower_cased_characters_do(
+        base in proptest::collection::vec(proptest::sample::select(NAME_CHARS), 0..8),
+        flips in proptest::collection::vec(proptest::bool::ANY, 16),
+        tail_a in proptest::collection::vec(proptest::sample::select(NAME_CHARS), 0..3),
+        tail_b in proptest::collection::vec(proptest::sample::select(NAME_CHARS), 0..3),
+    ) {
+        let spell = |flips: &[bool], tail: &[char]| {
+            let mut s = String::new();
+            for (c, upper) in base.iter().zip(flips) {
+                if *upper { s.extend(c.to_uppercase()) } else { s.push(*c) }
+            }
+            s.extend(tail);
+            s
+        };
+        let (a, b) = (spell(&flips[..8], &tail_a), spell(&flips[8..], &tail_b));
+        proptest::prop_assert_eq!(crate::query::cmp_name(&a, &b), cmp_name_folded(&a, &b), "{:?} against {:?}", a, b);
+    }
+}
+
+/// How many of the comparisons `f` makes were handed to the Unicode tables.
+fn folded_by(f: impl FnOnce()) -> usize {
+    let count = || crate::query::CASE_FOLDED.with(std::cell::Cell::get);
+    let before = count();
+    f();
+    count() - before
+}
+
+/// A big library's sort compares file names at most of its comparisons (a burst, an import batch tie on their
+/// dates), and there the names are ASCII: walking `char::to_lowercase` for each of them is what such a sort spent most
+/// of its time on. ASCII names must not reach the tables; a name with another letter still does, from that letter on.
+#[test]
+fn ascii_names_are_compared_without_the_unicode_tables() {
+    use crate::query::cmp_name;
+    for (a, b) in [
+        ("IMG_0001.CR3", "img_0002.cr3"),
+        ("IMG_0001.CR3", "IMG_0001.cr3"),
+        ("IMG_0001", "IMG_00010"),
+        ("DSC_9.ARW", "DSC_10.ARW"),
+        ("", ""),
+        ("", "a"),
+    ] {
+        assert_eq!(folded_by(|| _ = cmp_name(a, b)), 0, "{a:?} against {b:?}");
+    }
+    for (a, b) in [("Ärger.jpg", "ärger.jpg"), ("IMG_Ä.jpg", "img_ä.jpg"), ("IMG_1", "IMG_É"), ("IMG_Ä", "IMG_A")] {
+        assert_eq!(folded_by(|| _ = cmp_name(a, b)), 1, "{a:?} against {b:?}");
+    }
+}
+
+/// The sort itself: photos of one second and one import batch (names in any case, ids against the names) are put in
+/// file name order, for the date and import date keys and the name key, up and down, with no name folded.
+#[test]
+fn sorting_a_batch_of_ascii_names_folds_none() {
+    let mut c = Catalog::new();
+    let names: Vec<String> = (0..60).map(|n| format!("{}{:04}.{}", ["IMG_", "img_", "DSC_"][n % 3], 97 * n % 60, ["CR3", "cr3"][n % 2])).collect();
+    let mut by_name = Vec::new();
+    for (n, name) in names.iter().enumerate() {
+        let id = PhotoId(1000 - n as u64);
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, name, "RAW", 6000, 4000, "2026-09-30T10:00:00");
+        p.captured = Some("2026-10-01T12:00:00".into());
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        by_name.push((name.to_lowercase(), id));
+    }
+    by_name.sort();
+    let by_name: Vec<PhotoId> = by_name.into_iter().map(|(_, id)| id).collect();
+    for key in [SortKey::CaptureDate, SortKey::ImportDate, SortKey::FileName] {
+        for ascending in [true, false] {
+            let sort = Sort { key, ascending, ..Default::default() };
+            let mut got = Vec::new();
+            assert_eq!(folded_by(|| got = c.query(&Filter::default(), &sort)), 0, "{key:?} {ascending}");
+            let mut want = by_name.clone();
+            if !ascending {
+                want.reverse();
+            }
+            assert_eq!(got, want, "{key:?} {ascending}");
+        }
+    }
+}
+
+/// The `FileName` branch of `query_keeping` (cached lower-case keys) gives the order `Sort::order`
+/// gives, ascending and descending, with duplicate names so the id tie-break decides. Ids are
+/// scrambled against insertion order so an order that leaned on insertion order would show.
+#[test]
+fn file_name_sort_through_query_keeping_matches_sort_order() {
+    use std::collections::HashSet;
+
+    let names = [
+        "IMG_0001.dng",
+        "img_0001.DNG",
+        "IMG_0001.dng",
+        "img_0002.dng",
+        "Ärger.jpg",
+        "ärger.jpg",
+        "Ärger.jpg",
+        "Zoë.png",
+        "İstanbul.jpg",
+        "istanbul.jpg",
+        "ΣΑΣ.jpg",
+        "σας.jpg",
+        "σασ.jpg",
+        "ς.jpg",
+        "",
+        "a b",
+        "a_b",
+        "a_b",
+        "日本.jpg",
+        "日本.jpg",
+    ];
+    let mut c = Catalog::new();
+    for (i, &name) in names.iter().enumerate() {
+        // 7 and 31 are coprime: unique ids 1..=31, in an order unrelated to the names
+        let id = PhotoId(((i * 7) % 31) as u64 + 1);
+        let p = Photo::new(id, Source::Demo { scene: 1 }, name, "JPEG", 10, 10, "2026-10-10T09:00:00");
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+
+    let mut expected_asc = Vec::new();
+    for ascending in [true, false] {
+        let sort = Sort { key: SortKey::FileName, ascending, ..Default::default() };
+        let mut photos: Vec<&Photo> = c.photos().map(|p| p.as_ref()).collect();
+        photos.sort_by(|a, b| sort.order(a, b));
+        let expected: Vec<PhotoId> = photos.into_iter().map(|p| p.id).collect();
+
+        let actual = c.query_keeping(&Filter::default(), &sort, &HashSet::new(), &Filter::default());
+        assert_eq!(actual, expected, "ascending = {ascending}");
+        assert_eq!(actual, c.query(&Filter::default(), &sort), "query is query_keeping with nothing kept");
+
+        if ascending {
+            expected_asc = expected;
+        } else {
+            expected_asc.reverse();
+            assert_eq!(actual, expected_asc, "descending is the exact reverse, ids included");
+        }
+    }
+}
+
 /// Sorted by file name, numbered files follow their numbers, not their characters: `example2` comes
 /// before `example10` (#4881), in both directions.
 #[test]
@@ -1173,8 +1345,9 @@ proptest::proptest! {
     /// arguments reverses the answer, and it is transitive, on names mixing case, padding and digits.
     #[test]
     fn cmp_name_is_a_total_order(a in "[aB0-9_.]{0,8}", b in "[aB0-9_.]{0,8}", c in "[aB0-9_.]{0,8}") {
-        use crate::query::cmp_name;
+        use crate::query::{cmp_name, NameKey};
         proptest::prop_assert_eq!(cmp_name(&a, &b), cmp_name(&b, &a).reverse());
+        proptest::prop_assert_eq!(NameKey::new(&a).cmp(&NameKey::new(&b)), cmp_name(&a, &b));
         if cmp_name(&a, &b).is_le() && cmp_name(&b, &c).is_le() {
             proptest::prop_assert!(cmp_name(&a, &c).is_le(), "{a} <= {b} <= {c}");
         }
@@ -1616,6 +1789,53 @@ fn boxed_embedded_lens_serializes_like_the_bare_lens() {
     assert_eq!(back.embedded_lens.as_deref(), Some(&lens));
     p.embedded_lens = None;
     assert!(serde_json::to_value(&p).unwrap().get("embedded_lens").is_none(), "no lens, no field");
+}
+
+/// A Lightroom made in another language names its default colour labels in that language and keeps
+/// those names in its catalog and sidecars (`Rot`, `Rouge`, `Roja`, `Rossa`), so they stand for the
+/// colours too; a custom name still comes first, and a name no table has stays no label.
+#[test]
+fn lightroom_default_label_names_in_other_languages_stand_for_their_colours() {
+    let mut c = Catalog::new();
+    for (name, label) in [
+        ("Rot", ColorLabel::Red),
+        ("Jaune", ColorLabel::Yellow),
+        ("Grün", ColorLabel::Green),
+        ("Azul", ColorLabel::Blue),
+        ("Púrpura", ColorLabel::Purple),
+        ("Rossa", ColorLabel::Red),
+        ("gialla", ColorLabel::Yellow),
+        ("VIOLET", ColorLabel::Purple),
+    ] {
+        assert_eq!(c.label_from_name(name), Some(label), "{name}");
+    }
+    assert_eq!(c.label_from_name("Orange"), None);
+    c.apply(Op::SetLabelName { label: ColorLabel::Blue, name: Some("Rot".into()) }).unwrap();
+    assert_eq!(c.label_from_name("Rot"), Some(ColorLabel::Blue), "a custom name comes first");
+}
+
+/// A rule the check accepts with a Lightroom label name (`label is Rot`) picks the photos with that
+/// colour, and `isNot` leaves them out, as with the English name.
+#[test]
+fn a_label_rule_with_a_lightroom_name_matches_its_colour() {
+    let mut c = Catalog::new();
+    let mut add = |label: Option<ColorLabel>| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, "p.jpg", "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+        p.label = label;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let red = add(Some(ColorLabel::Red));
+    let blue = add(Some(ColorLabel::Blue));
+    let none = add(None);
+    let matched = |c: &Catalog, op: &str| {
+        let rules: RuleSet = serde_json::from_value(serde_json::json!({"rules": [{"field": "label", "op": op, "value": "Rot"}]})).unwrap();
+        assert!(rules.check(c).is_empty(), "{:?}", rules.check(c));
+        c.photos().filter(|p| rules.matches(p, c)).map(|p| p.id).collect::<Vec<_>>()
+    };
+    assert_eq!(matched(&c, "is"), vec![red]);
+    assert_eq!(matched(&c, "isNot"), vec![blue, none]);
 }
 
 /// `contains_lowered` answers as lower-casing the haystack and searching for a lower-cased needle does, for ASCII and other text.

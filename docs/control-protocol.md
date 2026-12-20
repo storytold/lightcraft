@@ -447,6 +447,37 @@ to drag on a single photo or enter the four edges as percentages. **Done** close
 and keeps the measurement live during edits. **Whole Photo** clears it. Pixel Values continues
 to read anywhere on the photo.
 
+## Crop suggestions
+
+`crop.suggest` reads the active photo and returns up to three suggestions. It uses the current
+crop's shape by default. Pass `{"aspect":[4,3],"maxTrim":0.4}` to request a width-to-height
+ratio of 4 to 3 while keeping at least 60% of the original area. The maximum fraction removed
+defaults to 0.45 and may range from 0 to 0.8.
+
+Each entry in `suggestions` contains a normalized `rect`, the fraction `kept` and a
+`suggestionFor` object with the photo ID and an opaque edit identifier. Pass the entire
+entry to `crop.applySuggestion`, the `applyCommand` in the response. An older backend
+will reject the command. Do not retry with `crop.set`, which older versions treat as
+a manual crop. The optional `initialAspect` pair locks the shape of an untouched crop.
+
+The command refuses a changed session, photo, edit or set of face boxes. Request new
+suggestions after reopening the library or reconnecting to a new backend. If imported
+settings specify automatic perspective correction without a stored transform, run
+`geometry.upright` with that mode before requesting suggestions. Finish any active
+edit first. With Auto Sync on, select only one photo
+before applying a suggestion. The crop has been checked only for that photo.
+
+The top-level `faces` count refers to face regions already recorded on
+the photo, including results of `faces.detect`. Suggestions use the preview and leave edits
+and face regions intact. Automatic color-fringe correction can vary with the export
+size. Suggestions reserve room for the correction at smaller sizes as well, so some
+edge-to-edge crops may be unavailable. An empty list includes a `reason`, for example when the requested
+aspect ratio would remove too much of the picture.
+
+On desktop, **Crop Suggestions** in the Crop panel shows the outlines. Click one or focus it
+and press Enter to apply it. Drag the handles to refine it or use Undo to return to the
+previous crop. The desktop preview runs in the background.
+
 ## External controllers
 
 External apps can use this channel to send commands and poll the running desktop app for feedback
@@ -627,6 +658,24 @@ confirmation instead of submitting the deleted ID.
 or initializes that name, edited through `field:importAlbumName`. Choosing an existing album clears
 the pending name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
 `library.import` parameters `album` and `albumName` are unchanged.
+
+## Add to Album menus
+
+Photo → Add to Album and the photo context menu share the sidebar's album-folder hierarchy and
+custom sibling order. Only ordinary albums are destinations; folders with no ordinary descendant
+are omitted. New Album… stays at the top level. User-entered folder and album names are never
+translated.
+
+`ui.menu.tree` adds an optional, opaque, nonempty string `id` to user-named submenu
+nodes. This is a backward-compatible addition to the unversioned control channel.
+Built-in submenus keep their existing shape. See the [menu tree result schema](control-menu-tree.schema.json).
+The menu includes album destinations at depth 0 through 64, with top-level entries at depth 0.
+Deeper descendants are omitted without hiding other branches.
+
+Use the returned submenu ID as the suffix of `menusub:<id>` to hover the submenu. Treat it
+as a whole string, even when it resembles `albumFolder:<number>`. Destination rows have
+`menuitem:album.addPhotos|{"id":<id>}` and the existing `button:contextAlbum:<id>` alias on both
+surfaces. `button:contextNewAlbum` opens New Album… on either surface.
 
 ## Panel docking
 

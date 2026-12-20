@@ -848,6 +848,12 @@ pub struct UiState {
     /// Transient toast text, expiry (seconds of app time), and optional colour-label styling.
     #[serde(skip)]
     pub toast: Option<(String, f64, Option<lightcraft_catalog::ColorLabel>)>,
+    /// This session already said that Sky ran without SAM 3.
+    #[serde(skip)]
+    pub legacy_sky_noticed: bool,
+    /// Subject / Background said once this session that they ran without SAM 3.
+    #[serde(skip)]
+    pub legacy_subject_noticed: bool,
     /// The "Auto white balance kept" warning a command left, with its expiry. It is drawn (and announced) under the
     /// toast, each while it has not expired: a toast set meanwhile does not replace it or shorten it.
     #[serde(skip)]
@@ -1204,6 +1210,8 @@ impl Default for UiState {
             compare_top_bottom: false,
             reference: None,
             toast: None,
+            legacy_sky_noticed: false,
+            legacy_subject_noticed: false,
             kept_wb_toast: None,
             metadata_failed_toast: None,
             last_find_missing: None,
@@ -1458,22 +1466,20 @@ fn lenient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D:
 /// the control's id alone would then restore the client's settings instead of the drag's, and close its edit.
 #[derive(Clone, Debug)]
 pub struct InteractionOwner {
-    photo: lightcraft_catalog::PhotoId,
-    label: String,
-    /// The settings the interaction began from. The interaction never replaces them, and holding a clone keeps
-    /// their address from being reused, so two interactions are told apart by where they hold them.
+    serial: u64,
+    /// Serials are session-local. Keep the original settings to distinguish sessions too.
     original: std::sync::Arc<lightcraft_develop::DevelopSettings>,
 }
 
 impl InteractionOwner {
     /// The owner of `interaction`, for the gesture that began it.
     pub fn of(interaction: &lightcraft_engine::Interaction) -> Self {
-        Self { photo: interaction.photo, label: interaction.label.clone(), original: interaction.original.clone() }
+        Self { serial: interaction.serial, original: interaction.original.clone() }
     }
 
     /// Whether `interaction` is the one this owner began.
     pub fn owns(&self, interaction: &lightcraft_engine::Interaction) -> bool {
-        interaction.photo == self.photo && interaction.label == self.label && std::sync::Arc::ptr_eq(&interaction.original, &self.original)
+        interaction.serial == self.serial && std::sync::Arc::ptr_eq(&interaction.original, &self.original)
     }
 
     /// Whether the session's live interaction is this one. `false` once another client replaced it, so the

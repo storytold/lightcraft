@@ -31,7 +31,7 @@ fn panel(width: f32) -> (Vec<egui::epaint::TextShape>, Vec<(String, Rect)>) {
     // identity table
     let identity = lightcraft_pipeline::lut::Lut3d::parse_cube("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
     let p = app.session.lut_profiles.last().cloned().unwrap();
-    p.publish(&mut app.session.media.imported_profiles, Some(identity));
+    p.publish(&mut app.session.media.imported_profiles, Some(identity), None);
     app.run("develop.profile", json!({"id": LONG_ID})).unwrap();
     let photo = app.session.active().unwrap();
     let drawn = draw(&mut app, photo, width);
