@@ -408,7 +408,9 @@ pub struct Photo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     /// Database and lookup rules last used to read this raw without finding a profile or completing a partial one.
-    /// Empty until such a read. Opening the library skips that retry until the database or rules change (#3767).
+    /// An ordinary sweep skips a matching stamp (#3767). A pending replacement marker requests a retry
+    /// even for a complete database profile. A pending replacement and a miss from another database
+    /// can coexist. Empty when neither applies.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lens_checked: String,
     /// An Apple ProRAW carrying its camera's local tone mapping (DNG `ProfileGainTableMap`): new

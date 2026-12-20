@@ -172,11 +172,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             ops.push(Op::SetEmbeddedLens { id, lens: info.embedded_lens.map(Box::new) });
         }
     }
-    // a lens lookup remembered against the old file ([`lightcraft_catalog::Photo::lens_checked`]) says
-    // nothing about the replacement: a later sweep reads it. Only a successful probe that finds the same
-    // content hash (the usual moved-file relink) keeps the stamp; a replacement that could not be read, or
-    // whose content is unknown, has not been shown to match, so its stamp goes too. The photos that refer to
-    // the same file (the original and its copies) were looked up against it as one, so theirs go with it.
+    // Only a verified match keeps the remembered lens miss for the original and its copies.
+    // Pending database replacements still need a read at the new path.
     if !confirmed {
         ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, [id]));
     }
