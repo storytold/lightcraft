@@ -2586,6 +2586,8 @@ fn cube_profiles_follow_a_moved_library() {
     s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
     let err = s.execute("develop.profile", &json!({"id": id})).unwrap_err();
     assert!(err.to_string().contains("missing or damaged"), "{err}");
+    let reported = s.execute("develop.get", &json!({"id": photo.0})).unwrap()["profile"].clone();
+    assert!(reported["id"] == id.as_str() && reported["missing"] == true, "the photo that uses it reports it missing: {reported}");
     drop(s);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&new);
