@@ -186,6 +186,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("local.addRoot", "Add Folder to Local", None, ""),
     ("local.hide", "Remove from Local", None, ""),
     ("local.restoreHidden", "Show Hidden Local Locations", None, ""),
+    ("folder.expandAll", "Expand All Subfolders", Some("Cmd+Right"), ""),
+    ("folder.collapseAll", "Collapse All Subfolders", Some("Cmd+Left"), ""),
     // {on?}: the Info panel's Target Photo / Selected Photos choice (on = Selected Photos)
     ("view.infoSelectedPhotos", "Show Metadata for Selected Photos", None, ""),
     ("view.fullScreenPreview", "Full Screen Preview", Some("F"), "View"),
@@ -302,6 +304,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.importLightroom", "Import Lightroom Catalog…", None, "File"),
     ("file.addFromDevice", "Import from Device", None, ""),
     ("file.findMissing", "Find Missing Photos…", None, "File"),
+    ("file.findMissingOnOtherDrives", "Find Missing Photos on Other Drives", None, "File"),
     ("file.backupLibrary", "Back Up Library…", None, "File"),
     ("file.restoreLibrary", "Restore Library from Backup…", None, "File"),
     ("photo.locate", "Locate Missing File…", None, ""),
@@ -310,6 +313,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.keywordShortcut", "Set Keyword Shortcut…", Some("Cmd+Alt+Shift+K"), ""),
     ("app.quit", "Quit LightCraft", Some("Cmd+Q"), "File"),
     ("file.importPresets", "Import Profiles & Presets…", None, "File"),
+    // the profile menu's and browser's Import Profiles…: only .cube and .dcp files (alone or in a folder; a zip for its .cube files)
+    ("file.importProfiles", "Import Profiles…", None, ""),
     ("file.exportPresets", "Export Presets…", None, "File"),
     // Masking panel ▸ Effect menu
     ("dialog.saveMaskEffect", "Save Current Settings as New Effect Preset…", None, ""),
@@ -356,4 +361,16 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // the active photo is a film negative: switch the conversion on and open its panel
     ("photo.convertNegative", "Convert Negative", None, "Photo"),
     ("app.exportPrevious", "Export with Previous", Some("Cmd+Alt+Shift+E"), "File"),
+    // the rating keys (0–5) and the color-label keys (6–9), a command each so each can have another key in Help ▸ Keyboard
+    // Shortcuts; they run `photo.rate` / `photo.label` as the Photo menu's rows do (`crate::shortcuts::culling_command`)
+    ("photo.rate0", "Clear rating", Some("0"), ""),
+    ("photo.rate1", "Rate ★", Some("1"), ""),
+    ("photo.rate2", "Rate ★★", Some("2"), ""),
+    ("photo.rate3", "Rate ★★★", Some("3"), ""),
+    ("photo.rate4", "Rate ★★★★", Some("4"), ""),
+    ("photo.rate5", "Rate ★★★★★", Some("5"), ""),
+    ("photo.labelRed", "Red label", Some("6"), ""),
+    ("photo.labelYellow", "Yellow label", Some("7"), ""),
+    ("photo.labelGreen", "Green label", Some("8"), ""),
+    ("photo.labelBlue", "Blue label", Some("9"), ""),
 ];

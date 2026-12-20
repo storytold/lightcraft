@@ -43,7 +43,7 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
         LibrarySource::Album(a) => s.catalog.album(a).and_then(|a| a.smart.as_deref().cloned()),
         _ => None,
     };
-    match smart {
+    let mut rules = match smart {
         Some(base) => {
             // Exactly or at most zero selects only zero. Keep the album's saved rating
             // and represent an impossible intersection explicitly instead of widening the view.
@@ -104,7 +104,12 @@ pub(super) fn view_rules(s: &Session) -> lightcraft_catalog::Filter {
             }
             f
         }
+    };
+    // a view of a smart album limited to an album that is gone is saved without that limit
+    if rules.album.is_some_and(|a| s.catalog.album(a).is_none()) {
+        rules.album = None;
     }
+    rules
 }
 
 impl Session {

@@ -2377,5 +2377,6 @@
   "Export time (HHMM)": "Hora de exportação (HHMM)",
   "Insert variable": "Inserir variável",
   "Insert…": "Inserir…",
-  "none  ({album}, {date}, {hour})": "nenhum  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "nenhum  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "O assunto foi selecionado com detecção básica. Instale o modelo SAM 3 para obter resultados melhores."
 }

@@ -289,7 +289,14 @@ fn a_failed_prefs_save_still_resolves_the_presets_naming_a_profile() {
         assert_eq!(named(&s), Some(json!(p.id)), "{cmd}: the preset uses the profile the session has");
         let r = s.execute("profile.deleteImported", &json!({"id": p.id}));
         assert!(r.is_err(), "{r:?}");
+        // a failed save changes nothing: the profile is still there, and the preset still names it
+        assert_eq!(the_profile(&s).id, p.id, "{cmd}: the profile stayed");
+        assert_eq!(named(&s), Some(json!(p.id)), "{cmd}: the preset still names the profile that stayed");
+        // delete it with the save working, so the next round starts without it
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        s.execute("profile.deleteImported", &json!({"id": p.id})).unwrap();
         assert_eq!(named(&s), None, "{cmd}: the preset no longer names the deleted profile");
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let _ = std::fs::remove_dir_all(&src);
 }
@@ -2715,6 +2722,44 @@ fn a_large_batch_of_profiles_groups_in_linear_time() {
     eprintln!("{N} files, three batches: {took:?}");
 }
 
+/// The batches a large pack can make that leave files out with a reason: thousands of versions of one UUID whose names
+/// are those of as many different profiles of the library without a UUID (none of them the one), and thousands of files
+/// without a UUID that share a name and group with thousands of UUIDs. Each file has exactly one row, and each reason
+/// names a short sample and the count, worked out once for its group. Before, each row listed every candidate (and the
+/// group's targets were sorted and copied for every member): rows times candidates, gigabytes at 10 000 each.
+#[test]
+fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
+    const N: usize = 3_000;
+    let bound = |rows: &[Value]| {
+        let longest = rows.iter().filter_map(|r| r[1].as_str()).map(str::len).max().unwrap_or(0);
+        assert!(longest < 600, "a reason stays short: {longest} bytes");
+    };
+    let mut s = Session::with_demo();
+    s.lut_profiles.extend((0..N).map(|i| crate::cmd::lut_profiles::LutProfile {
+        id: format!("lut:lib-{i}"),
+        name: format!("Lib {i}"),
+        group: "Big Pack".into(),
+        file: String::new(),
+        look: Some(batch_file(i, "", "").info),
+    }));
+    let started = std::time::Instant::now();
+    let versions: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Lib {i}"), "5768")).collect();
+    let r = crate::look_profiles::add(&mut s, versions, true).unwrap();
+    assert_eq!((r.rows.len(), r.skipped.len()), (0, N), "one row per file");
+    bound(&r.skipped);
+    let why = r.skipped[0][1].as_str().unwrap();
+    assert!(why.contains(&format!("replace {N} different profiles")) && why.contains("Big Pack / Lib 0") && why.contains("more"), "{why}");
+    let mut s = Session::with_demo();
+    let namesakes: Vec<_> =
+        (0..2 * N).map(|i| if i < N { batch_file(i, "Shared", &format!("{i:032x}")) } else { batch_file(i, "Shared", "") }).collect();
+    let r = crate::look_profiles::add(&mut s, namesakes, true).unwrap();
+    assert_eq!((r.rows.len(), r.skipped.len()), (N, N), "one row per file");
+    bound(&r.skipped);
+    let why = r.skipped[0][1].as_str().unwrap();
+    assert!(why.starts_with(&format!("not imported: {N} profiles with different UUIDs")) && why.contains("more"), "{why}");
+    eprintln!("{N} files, two batches: {:?}", started.elapsed());
+}
+
 /// A profile browser tile (a variant job: settings that can't change, naming one profile) holds just that profile in
 /// its snapshot, looked up, even with a profile made for another camera in the library. Before, each tile built the
 /// photo's whole catalogue without the other camera's profiles: a pass over every profile per tile.
@@ -3040,6 +3085,25 @@ fn kept_profile_photos_are_dropped_after_the_outermost_command() {
         .unwrap();
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
     assert!(s.take_kept_own_profile().is_empty());
+}
+
+/// A carry is a no-op only when this carry kept the photo's own profile, not when an earlier step of the same command
+/// did (issue #6075): the command-wide set of kept photos is for the report. Before, a repeat carry of a photo's own
+/// settings, recorded as asked, became a no-op once any earlier step had kept that photo's profile.
+#[test]
+fn a_carry_is_a_noop_only_when_it_kept_the_profile_itself() {
+    let mut s = Session::with_demo();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute_fn("outer", |s| {
+        // an earlier step of the command kept this photo's profile
+        s.note_kept_own_profile(id);
+        let own = (*s.develop_of(id).unwrap()).clone();
+        let keep = crate::LensBlurKeep::default();
+        assert!(s.develop_op_carried(id, own.clone(), "Paste Settings", keep, false).is_some(), "a carry that kept nothing is recorded");
+        assert!(s.develop_op_carried(id, own, "Paste Settings", keep, true).is_none(), "a carry that kept the profile is a no-op");
+        Ok(json!({}))
+    })
+    .unwrap();
 }
 
 /// A profile without a UUID, group or cluster at the root of a zip with a generic name (`Film Pack/presets.zip`) goes to

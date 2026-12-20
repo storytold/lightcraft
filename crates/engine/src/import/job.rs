@@ -101,6 +101,8 @@ pub(super) enum PreparedItem {
         file: Option<Box<FileFacts>>,
     },
     Failed(String, String),
+    /// The file was readable but the destination could not accept it.
+    TransferFailed(String, String),
     /// A file a Cancel stopped before its Auto white balance or scan was read: what the import wrote for it is removed,
     /// and it is neither imported nor reported as a failure (the file is as good as it was).
     Cancelled,
@@ -402,9 +404,15 @@ impl ImportJob {
     /// of the shared stem sidecars they read ([`crate::sidecar::ImportStems`]).
     fn look_up_library(&mut self) -> Option<lightcraft_catalog::Catalog> {
         let (library, fresh) = self.library.take()?;
+        let mut trashed = std::collections::HashSet::new();
         for p in library.photos() {
             // a trashed photo is replaced by a fresh import, so it doesn't count as a duplicate
             if p.deleted && fresh {
+                if !self.cache.is_empty()
+                    && let Source::File { path } = &p.source
+                {
+                    trashed.insert(Path::new(path));
+                }
                 continue;
             }
             if let Source::File { path } = &p.source {
@@ -419,6 +427,11 @@ impl ImportJob {
             {
                 self.by_hash.insert(h.clone(), Some(p.id));
             }
+        }
+        // Review matches path components. A replacement of the same size
+        // must be read again even if the caller used a spelling such as a/./b.
+        if !trashed.is_empty() {
+            self.cache.retain(|file, _| !trashed.contains(Path::new(file)));
         }
         Some(library)
     }
@@ -630,6 +643,7 @@ impl ImportJob {
             if info.captured.is_none() {
                 info.captured = sidecar.as_ref().and_then(|sc| sc.captured.clone());
             }
+            let has_capture = info.captured.is_some();
             // no date in the file or its sidecar: the file's own date, as Lightroom does
             if info.captured.is_none() {
                 info.captured = info.file_modified.clone();
@@ -676,13 +690,14 @@ impl ImportJob {
                             continue;
                         };
                         self.seq = seq.checked_add(1);
-                        Some(crate::rename::expand(template, &q, seq))
+                        Some(super::file_name(template, &q, seq, &opts.event))
                     } else {
                         None
                     };
-                    let folders = opts.organize.folders(&q);
+                    let folders = opts.organize.import_folders(&q, &opts.event, has_capture, opts.missing_date);
                     let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
-                    let backup = self.backup_root.clone().map(|b| (root.to_path_buf(), b));
+                    let root = root.to_path_buf();
+                    let backup = self.backup_root.clone();
                     // the name this file gets depends on what a pending transfer of a like-named file
                     // into the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
@@ -694,7 +709,12 @@ impl ImportJob {
                             break;
                         }
                     }
-                    let how = if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
+                    let how = if let Some(watch) = &opts.watch {
+                        // The earlier copy can also have been added manually.
+                        let previous = watch.previous(&path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
+                        let calendar = matches!(opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
+                        How::Watched { previous, calendar }
+                    } else if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
                         How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
                     } else {
                         if mode == ImportMode::Move {
@@ -709,7 +729,7 @@ impl ImportJob {
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
                     plan.pending_hashes.extend(info.content_hash.clone());
-                    plan.transfers.push(Transfer { path, info, sidecar, dir, how, dng, backup });
+                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
                     continue;
                 }
                 (ImportMode::Move, _) => {
@@ -742,13 +762,9 @@ impl ImportJob {
         }
         self.run_plan(&mut plan, &mut out, cancel);
         // (the slow part of Auto white balance for the preset's photos: here, not in the commit on the session's thread)
-        if self.auto_reader.read(&mut out.items, cancel) {
-            out.cut_short = true;
-        }
+        out.cut_short |= self.auto_reader.read(&mut out.items, cancel);
         // (and the measurement of the scans the import converts, which Auto white balance is worked out after)
-        if self.scan_reader.read(&self.auto_reader, &mut out.items, cancel) {
-            out.cut_short = true;
-        }
+        out.cut_short |= self.scan_reader.read(&self.auto_reader, &mut out.items, cancel);
         // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
         // have been set after the last one was)
         out

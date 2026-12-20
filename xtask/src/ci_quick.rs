@@ -151,6 +151,16 @@ fn parse_paths_z(out: &str) -> impl Iterator<Item = Changed> + '_ {
 /// The files changed since the merge base with `base` (default `origin/main`, else `main`):
 /// committed, staged, unstaged and untracked. Returns the base description and the files.
 pub fn changed_files(root: &Path, base: Option<&str>) -> Result<(String, Vec<Changed>), String> {
+    changes(root, base, true)
+}
+
+/// [`changed_files`] without the untracked files: what CI's `--affected` compares, where anything
+/// untracked was made by the job (a checkout of another repository, generated files), not changed.
+pub fn tracked_changes(root: &Path, base: Option<&str>) -> Result<(String, Vec<Changed>), String> {
+    changes(root, base, false)
+}
+
+fn changes(root: &Path, base: Option<&str>, untracked: bool) -> Result<(String, Vec<Changed>), String> {
     let base = match base {
         Some(b) => b.to_owned(),
         None => ["origin/main", "main"]
@@ -161,7 +171,9 @@ pub fn changed_files(root: &Path, base: Option<&str>) -> Result<(String, Vec<Cha
     };
     let merge_base = git(root, &["merge-base", "HEAD", &base])?.trim().to_owned();
     let mut files = parse_name_status(&git(root, &["diff", "--name-status", "-z", "-M", &merge_base])?);
-    files.extend(parse_paths_z(&git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?));
+    if untracked {
+        files.extend(parse_paths_z(&git(root, &["ls-files", "-z", "--others", "--exclude-standard"])?));
+    }
     let short: String = merge_base.chars().take(10).collect();
     Ok((format!("{base} (merge base {short})"), files))
 }
