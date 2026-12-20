@@ -434,7 +434,12 @@ fn walk(
                         }
                         true
                     }
-                    _ => false,
+                    Ok(_) => false,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => {
+                        complete = false;
+                        continue;
+                    }
                 }
             } else if ft.is_dir() {
                 if !enter(&p) {
@@ -613,6 +618,32 @@ mod tests {
         assert!(walked.truncated);
         assert_eq!(cut.first().map(|(dir, n, complete)| (dir.clone(), *n, *complete)), Some((root.clone(), 2, false)));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_target_error_marks_the_listing_incomplete() {
+        let root = tmp("symlink-target-error");
+        let dangling = root.join("dangling.jpg");
+        std::os::unix::fs::symlink("missing.jpg", &dangling).unwrap();
+        let scan = || {
+            let mut complete = None;
+            let walked = files_in_noting(&root, None, Limits::default(), |_| true, &mut |_, _, all, _| {
+                complete = Some(all);
+                true
+            });
+            (walked, complete)
+        };
+        let (walked, complete) = scan();
+        assert_eq!(complete, Some(true));
+        assert_eq!(walked.files.as_slice(), std::slice::from_ref(&dangling));
+
+        std::os::unix::fs::symlink("loop.jpg", root.join("loop.jpg")).unwrap();
+        let (walked, complete) = scan();
+        assert_eq!(complete, Some(false));
+        assert_eq!(walked.unreadable, 0);
+        assert_eq!(walked.files, [dangling]);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

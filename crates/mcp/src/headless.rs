@@ -215,14 +215,19 @@ pub fn expand_paths(paths: &[String]) -> Vec<String> {
 }
 
 /// Expand MCP startup inputs, returning the files and warnings for partial folder scans.
-/// An unreadable input folder, or an incomplete scan that found no files, prevents startup.
+/// An unreadable input folder prevents startup. An incomplete scan requires a file from an
+/// explicit input or a folder listing.
 pub fn expand_startup_paths(paths: &[String]) -> Result<(Vec<String>, Vec<String>), String> {
     let mut files = Vec::new();
     let mut warnings = Vec::new();
+    let mut has_candidates = false;
     for input in paths {
         let path = Path::new(input);
         let is_dir = match path.metadata() {
-            Ok(metadata) => metadata.is_dir(),
+            Ok(metadata) => {
+                has_candidates |= metadata.is_file();
+                metadata.is_dir()
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => return Err(format!("cannot access {input}: {e}")),
         };
@@ -249,9 +254,10 @@ pub fn expand_startup_paths(paths: &[String]) -> Result<(Vec<String>, Vec<String
         } else if incomplete {
             warnings.push(format!("could not read every directory entry in {input}"));
         }
+        has_candidates |= !walked.files.is_empty();
         files.extend(walked.files.iter().map(|f| absolute(f)));
     }
-    if files.is_empty() && !warnings.is_empty() {
+    if !has_candidates && !warnings.is_empty() {
         return Err(format!("folder scan was incomplete and found no photos ({})", warnings.join(". ")));
     }
     Ok((files, warnings))
@@ -344,6 +350,33 @@ mod tests {
         let mut want: Vec<String> = lightcraft_engine::import::EXTENSIONS.iter().map(|e| e.to_string()).chain(["HEIC".to_string()]).collect();
         want.sort();
         assert_eq!(got, want);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_requires_a_candidate_when_a_folder_scan_is_incomplete() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-startup-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let folder = dir.join("photos");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink("loop", folder.join("loop")).unwrap();
+        let mut inputs = vec![absolute(&dir.join("missing.jpg"))];
+        let (paths, warnings) = expand_startup_paths(&inputs).unwrap();
+        assert_eq!(paths, inputs);
+        assert!(warnings.is_empty());
+
+        inputs.push(absolute(&folder));
+        let error = expand_startup_paths(&inputs).unwrap_err();
+        assert!(error.contains("folder scan was incomplete and found no photos"), "{error}");
+
+        let file = dir.join("explicit.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        inputs.push(absolute(&file));
+        let (paths, warnings) = expand_startup_paths(&inputs).unwrap();
+        assert_eq!(paths, [inputs[0].as_str(), inputs[2].as_str()]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("could not read every directory entry"), "{warnings:?}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A headless session stamps imports and edits with the system clock, not the engine's fixed test clock.
