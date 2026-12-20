@@ -1305,11 +1305,7 @@ fn sidecar_contents(
         old.contains("WebStatement")
             && lightcraft_meta::parse_xmp(old.strip_prefix('\u{feff}').unwrap_or(old)).ok().is_some_and(|d| {
                 d.metadata.copyright_url.as_deref().is_some_and(|raw| crate::cmd::metadata::validate_url(raw).is_err())
-                    || d.properties
-                        .get("xmpRights:WebStatement")
-                        .into_iter()
-                        .flatten()
-                        .any(|raw| crate::cmd::metadata::validate_url(raw).is_err())
+                    || d.properties.get("xmpRights:WebStatement").into_iter().flatten().any(|raw| crate::cmd::metadata::validate_url(raw).is_err())
             })
     });
     let mut owned_if_present: Vec<&str> = OWNED_IF_STATED.to_vec();
