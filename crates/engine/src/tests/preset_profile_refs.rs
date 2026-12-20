@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::Session;
-use crate::tests_xmp::temp_dir;
+use crate::tests::TestDir;
 
 /// A 2-point `.cube` table that scales red by `red`.
 fn cube(red: f32) -> String {
@@ -62,14 +62,14 @@ fn id_of(s: &Session, name: &str, group: &str) -> String {
 
 #[test]
 fn an_xmp_preset_keeps_its_profile_when_the_profile_is_renamed_or_moved() {
-    let src = temp_dir("refs-src");
-    let lib = temp_dir("refs-lib");
+    let src = TestDir::new("refs-src");
+    let lib = TestDir::new("refs-lib");
     // a namesake in another pack, so a lost reference shows as the wrong profile, not only as none
     let a = write(&src, "Pack A", "Portra.cube", &cube(0.5));
     let b = write(&src, "Pack B", "Portra.cube", &cube(0.9));
     let preset = write(&src, "Presets", "portra.xmp", PRESET);
     let mut s = Session::new().with_fs();
-    s.open_library(&lib, true).unwrap();
+    s.open_library(&*lib, true).unwrap();
     // (folders: a folder gives its profiles its name as group)
     let folder = |f: &str| Path::new(f).parent().unwrap().to_string_lossy().to_string();
     s.execute("profile.import", &json!({"paths": [folder(&a), folder(&b)]})).unwrap();
@@ -113,10 +113,32 @@ fn an_xmp_preset_keeps_its_profile_when_the_profile_is_renamed_or_moved() {
     drop(s);
     std::fs::write(lib.join("prefs.json"), "not a profile list").unwrap();
     let mut s = Session::new().with_fs();
-    s.open_library(&lib, false).unwrap();
+    s.open_library(&*lib, false).unwrap();
     assert_eq!(applied(&s), Some(json!(ours)), "a damaged prefs.json");
-    let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A `.cube` profile whose library copy is gone is not loaded: a preset that resolved to it finds a loaded profile of the
+/// same file instead, though that one has another name.
+#[test]
+fn a_profile_that_is_not_loaded_does_not_keep_a_presets_fingerprint() {
+    let src = TestDir::new("refs-gonesrc");
+    let lib = TestDir::new("refs-gonelib");
+    let b = write(&src, "Pack B", "Portra.cube", &cube(0.9));
+    let preset = write(&src, "Presets", "portra.xmp", PRESET);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    let pack = Path::new(&b).parent().unwrap().to_string_lossy().to_string();
+    s.execute("profile.import", &json!({"paths": [&pack]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
+    let gone = id_of(&s, "Portra", "Pack B");
+    s.execute("profile.renameImported", &json!({"id": gone, "name": "Portra Warm"})).unwrap();
+    let copy = s.lut_profiles.iter().find(|p| p.id == gone).map(|p| p.file.clone()).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    let mut s = reopen(s, &lib);
+    s.execute("profile.import", &json!({"paths": [&pack]})).unwrap();
+    let again = id_of(&s, "Portra", "Pack B");
+    assert_ne!(again, gone, "imported again under a new id");
+    assert_eq!(applied(&s), Some(json!(again)), "the loaded profile of the same file");
 }
 
 /// The digest of profile `id`'s file (`None`: not known).
@@ -138,12 +160,12 @@ fn set_digest(prefs: &mut Value, id: &str, digest: Option<Value>) {
 /// in another library (the same file imported there), so a preset's reference to it keeps working in both.
 #[test]
 fn a_profile_files_fingerprint_is_the_same_after_a_restart_and_in_another_library() {
-    let src = temp_dir("refs-xmpsrc");
-    let lib = temp_dir("refs-xmplib");
+    let src = TestDir::new("refs-xmpsrc");
+    let lib = TestDir::new("refs-xmplib");
     let xmp = crate::tests::look_profiles::look_xmp("Fingerprinted", Some("Print Pack"), "F1F2", r#"crs:Contrast2012="+20""#, None);
     let f = write(&src, "Looks", "fingerprinted.xmp", &xmp);
     let mut s = Session::new().with_fs();
-    s.open_library(&lib, true).unwrap();
+    s.open_library(&*lib, true).unwrap();
     s.execute("profile.import", &json!({"paths": [&f]})).unwrap();
     let id = id_of(&s, "Fingerprinted", "Print Pack");
     let imported = digest_of(&s, &id);
@@ -154,20 +176,24 @@ fn a_profile_files_fingerprint_is_the_same_after_a_restart_and_in_another_librar
     assert!(std::fs::read_to_string(lib.join("prefs.json")).unwrap().contains(&hex), "saved");
     // a list saved before profiles kept their file's digest, or with one that isn't a digest: made from the library's
     // copy
-    for kept in [None, Some(json!("not a digest"))] {
+    // (and a saved path outside the library is not read for a digest)
+    for (kept, file, expected) in [(None, None, imported), (Some(json!("not a digest")), None, imported), (None, Some(&f), None)] {
         s.close_library().unwrap();
         drop(s);
         let prefs = lib.join("prefs.json");
         let mut saved: Value = serde_json::from_str(&std::fs::read_to_string(&prefs).unwrap()).unwrap();
         set_digest(&mut saved, &id, kept.clone());
+        if let Some(file) = file {
+            let list = saved["lutProfiles"].as_array_mut().unwrap();
+            list.iter_mut().find(|p| p["id"] == id.as_str()).unwrap()["file"] = json!(file);
+        }
         std::fs::write(&prefs, saved.to_string()).unwrap();
         s = Session::new().with_fs();
-        s.open_library(&lib, false).unwrap();
-        assert_eq!(digest_of(&s, &id), imported, "read from the library's copy ({kept:?} kept)");
+        s.open_library(&*lib, false).unwrap();
+        assert_eq!(digest_of(&s, &id), expected, "{kept:?} kept, file {file:?}");
     }
+    drop(s);
     let mut t = Session::with_demo();
     t.execute("profile.import", &json!({"paths": [&f]})).unwrap();
     assert_eq!(digest_of(&t, &id_of(&t, "Fingerprinted", "Print Pack")), imported, "another library");
-    let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }

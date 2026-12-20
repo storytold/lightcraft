@@ -223,10 +223,10 @@ impl LutProfile {
     ///
     /// A profile saved before profiles kept their file's digest ([`LutProfile::digest`]), or whose saved digest
     /// isn't one, gets it from the copy here, so its copy is read even without a table (once: the list keeps it from
-    /// its next save).
-    fn reload_table(&mut self) -> Option<lightcraft_pipeline::color_table::ColorTable> {
+    /// its next save). Only a file in the library's profiles folder (`in_library`) is read for it.
+    fn reload_table(&mut self, in_library: bool) -> Option<lightcraft_pipeline::color_table::ColorTable> {
         let wants_table = self.look.as_ref().is_some_and(|l| l.color_table != ColorTable::None);
-        let wants_digest = self.digest.is_none();
+        let wants_digest = in_library && self.digest.is_none();
         if !wants_table && !wants_digest {
             return None;
         }
@@ -489,9 +489,10 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
     let mut catalogue = lightcraft_pipeline::imported::ImportedProfiles::default();
     let mut warnings = Vec::new();
     for p in &mut s.lut_profiles {
+        let in_library = profiles.is_some_and(|d| Path::new(&p.file).parent() == Some(d));
         if p.look.is_some() {
             // its settings are in the list; its colour table is read again from its file
-            let table = p.reload_table();
+            let table = p.reload_table(in_library);
             p.publish(&mut catalogue, None, table);
             if let Some(l) = p.look.as_ref().filter(|l| l.color_table == ColorTable::Unreadable) {
                 warnings.push(format!(
@@ -507,8 +508,9 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
         }
         // a file that can't be read leaves the profile unloaded (nothing under its id)
         let text = read_cube(Path::new(&p.file)).ok();
-        // (the text is the file's bytes, read as UTF-8 unchanged; made again each time, as the text is read anyway)
-        p.digest = text.as_deref().map(|t| file_digest(t.as_bytes())).or(p.digest);
+        // (the text is the file's bytes, read as UTF-8 unchanged, and the digest is made again at each open. Only the
+        // library's own copy gets one; a profile not loaded has none, so a preset's fingerprint finds a loaded one)
+        p.digest = text.as_deref().filter(|_| in_library).map(|t| file_digest(t.as_bytes()));
         let lut = text.and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
         p.publish(&mut catalogue, lut, None);
     }
