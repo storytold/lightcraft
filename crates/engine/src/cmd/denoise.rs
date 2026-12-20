@@ -102,7 +102,7 @@ struct Source {
     size_bytes: u64,
 }
 
-fn identify(path: &Path, c: &str) -> Result<Source> {
+fn identify(path: &Path, c: &str, verified_download: bool) -> Result<Source> {
     let meta = std::fs::metadata(path).map_err(|e| bad(c, format!("cannot read `{}`: {e}", path.display())))?;
     if !meta.is_file() {
         return Err(bad(c, format!("`{}` is not a file", path.display())));
@@ -112,7 +112,11 @@ fn identify(path: &Path, c: &str) -> Result<Source> {
     }
     let size_bytes = meta.len();
     let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    if known::matches_known_file_size(size_bytes) {
+    let onnx = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
+    let sibling = path.with_file_name("denoise-model.json");
+    // A local sidecar can restore an identity already pinned in a photo.
+    // The pinned download instead uses the catalog description shown for that download.
+    if (verified_download || !onnx || !sibling.is_file()) && known::matches_known_file_size(size_bytes) {
         let hash = std::fs::File::open(path)
             .and_then(|file| sha256_reader(file.take(size_bytes + 1)))
             .map_err(|e| fail(&format!("could not read {}", path.display()), e))?;
@@ -123,13 +127,12 @@ fn identify(path: &Path, c: &str) -> Result<Source> {
             return Ok(Source { manifest, entry: None, file_name, size_bytes });
         }
     }
-    if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx")) {
+    if !onnx {
         return Err(bad(
             c,
             "LightCraft does not know this file. Choose an ONNX file with a denoise-model.json beside it or a recognized model archive (see docs/denoise.md).",
         ));
     }
-    let sibling = path.with_file_name("denoise-model.json");
     let Some(bytes) = read_capped(&sibling, MAX_MANIFEST_BYTES) else {
         let why = if sibling.is_file() {
             "denoise-model.json could not be read or is too large"
@@ -163,7 +166,7 @@ struct InstallFile<'a> {
 
 fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Result<(Value, Arc<dyn crate::denoise::Model>)> {
     let InstallFile { dir, run_on, accepted_at, command: c, src, acknowledged, verified, inspected_model } = request;
-    let ident = identify(src, c)?;
+    let ident = identify(src, c, verified)?;
     let m = ident.manifest;
     if inspected_model.is_some_and(|shown| shown != &m) {
         return Err(bad(c, "the model description changed after inspection; reopen the file to review its terms"));
@@ -367,7 +370,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.models.inspect";
     let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
-    let source = identify(Path::new(path), C)?;
+    let source = identify(Path::new(path), C, false)?;
     let dir = models_dir(s, C)?;
     Ok(json!({
         "kind": "model", "domain": "denoise", "path": path, "fileName": source.file_name,
