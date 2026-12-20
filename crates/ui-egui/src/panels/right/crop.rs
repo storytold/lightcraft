@@ -571,15 +571,19 @@ fn heading(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 }
 
 /// "Aspect Ratio" with the size the crop gives in pixels at the end of the same line, kept up to date while the crop is
-/// dragged (issue #4106). Where the two do not fit side by side, even with the widest size a photo has, the size has a
-/// line of its own: it is decided by the room, not by the digits, so dragging never moves the row below.
+/// dragged (issue #4106). Reserve room for the photo's largest possible size text so dragging never moves the row below.
 fn ratio_caption(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let font = t.font(12.0);
     let label = crate::i18n::tr("Aspect Ratio");
     let size = crate::panels::detail::crop_size_text(app, id);
-    let one_line = size.as_deref().is_none_or(|text| {
-        let widest = text_width(ui, text, &font).max(text_width(ui, "0000 × 0000 px", &font));
+    let one_line = app.session.catalog.photo(id).is_none_or(|photo| {
+        // Even a straightened crop fits within the photo's diagonal on either axis.
+        let diagonal = f64::from(photo.width.max(1)).hypot(f64::from(photo.height.max(1))).round() as u64;
+        let digits = diagonal.ilog10() + 1;
+        let digit_width = ui.fonts_mut(|fonts| ('0'..='9').map(|digit| fonts.glyph_width(&font, digit)).fold(0.0, f32::max));
+        // crop_size_text formats two rounded dimensions as "W × H px".
+        let widest = 2.0 * digits as f32 * digit_width + text_width(ui, " ×  px", &font);
         text_width(ui, label, &font) + 8.0 + widest <= ui.available_width()
     });
     let show_size = |ui: &mut egui::Ui, text: &str| {
