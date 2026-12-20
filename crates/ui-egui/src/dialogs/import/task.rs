@@ -781,18 +781,24 @@ fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask)
         }
         app.toast_for(ctx, msg, 8.0);
     } else if !notes.is_empty() {
+        // A browse's unreadable photos are said first, as without notes; the notes are about the photos read (#6289).
+        let failed = not_readable_text(task).map(|t| format!("{t}\n\n")).unwrap_or_default();
         let kept = crate::app::kept_own_profile_text(task.kept_own_profile).map(|t| format!("{t}\n\n")).unwrap_or_default();
-        app.toast_for(ctx, kept + &notes, 8.0);
+        app.toast_for(ctx, failed + &kept + &notes, 8.0);
     } else if task.auto && task.imported > 0 {
         let added = crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported));
         app.toast(ctx, added + &kept_own_profile_text(task));
-    } else if !task.auto && task.failed > 0 {
-        let failed = crate::i18n::tr_format!("{} photo{} not readable", task.failed, crate::i18n::plural_s(task.failed));
+    } else if let Some(failed) = not_readable_text(task) {
         app.toast(ctx, failed + &kept_own_profile_text(task));
     } else if let Some(kept) = crate::app::kept_own_profile_text(task.kept_own_profile) {
         // (a browse adds nothing to the library: the count is said alone, not as photos imported)
         app.toast(ctx, kept);
     }
+}
+
+/// How many photos a browse could not read. An Auto Import skips files that are not photos on purpose, so it says none.
+fn not_readable_text(task: &ImportTask) -> Option<String> {
+    (!task.auto && task.failed > 0).then(|| crate::i18n::tr_format!("{} photo{} not readable", task.failed, crate::i18n::plural_s(task.failed)))
 }
 
 /// What an import did, in a sentence.
@@ -946,5 +952,28 @@ mod kept_profile_tests {
         // nothing to say: no toast
         (browse.failed, browse.kept_own_profile) = (0, 0);
         assert_eq!(toast_of(&mut app, &browse), "");
+    }
+
+    /// A browse with warnings and photos it could not read says both: the count first, then the rest. Before, the
+    /// warnings took the toast and the unreadable photos went unmentioned (#6289).
+    #[test]
+    fn a_browse_with_warnings_still_says_which_photos_were_not_readable() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, true);
+        (browse.imported, browse.failed, browse.kept_own_profile) = (3, 2, 1);
+        browse.warnings.push(ImportWarning {
+            path: "/photos/a.jpg".into(),
+            code: ImportWarningCode::UnmappedXmp,
+            profile: None,
+            mode: None,
+            fields: vec!["Foo".into()],
+        });
+        browse.not_measured.push("too dark".into());
+        quiet_finish(&mut app, &ctx, &browse);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        let at = |text: &str| toast.find(text).unwrap_or_else(|| panic!("no “{text}” in {toast}"));
+        let order = [at("2 photos not readable"), at("kept its own profile"), at("Import warnings"), at("could not be measured")];
+        assert!(order.is_sorted(), "the count, then the kept profile, the warnings and the scan note: {toast}");
     }
 }
