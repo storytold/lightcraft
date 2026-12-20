@@ -9,7 +9,7 @@ use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
 use crate::state::RightPanel;
 use crate::theme::Tokens;
-use crate::widgets::{divider, register, slider, text_button};
+use crate::widgets::{divider, register, slider, text_button, text_button_quiet};
 
 mod crop;
 mod history;
@@ -17,9 +17,9 @@ mod info;
 mod keywords;
 
 #[cfg(test)]
-use crop::aspect_label;
-pub(crate) use crop::tool_overlay_options;
+pub(crate) use crop::aspect_label;
 use crop::{crop, red_eye, remove};
+pub(crate) use crop::{tool_overlay_options, upright_note};
 #[cfg(test)]
 use history::{HistoryRow, history_row, short_time};
 use history::{activity, versions};
@@ -37,6 +37,7 @@ fn scroll_salt(panel: RightPanel) -> (&'static str, RightPanel) {
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let panel_rect = ui.max_rect();
     let frame = egui::Frame::NONE.fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider));
     frame.show(ui, |ui| {
         // the bursts are the view's, not a photo's: they are there without a selection
@@ -45,7 +46,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             return;
         }
         // (taken on every pass the panel is drawn; one from earlier than the pass before is forgotten)
-        let held = held_offset(ui.ctx());
+        // (a sizing or measuring run in the pass leaves it for the real draw, which would else find it gone)
+        let held = if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) { None } else { held_offset(ui.ctx()) };
         let Some(id) = app.session.active() else {
             // the Keyword List is the library's, not a photo's: it is there without a selection
             if app.ui.right == RightPanel::Keywords {
@@ -62,7 +64,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 });
                 return;
             }
+            if app.ui.right == RightPanel::Info && !super::empty_library::shown(&app.session) {
+                header(ui, "Info");
+                let any_gps = lightcraft_engine::cmd::geocode::has_usable_gps(&app.session, &app.session.selected());
+                padded(ui, |ui| super::locations::controls(app, ui, any_gps));
+                return;
+            }
             let r = ui.max_rect();
+            // the panel's frame goes round the whole panel, as it does round a photo's tools: with nothing allocated it
+            // drew its border round an empty rect, a stray dot under the tab
+            ui.allocate_rect(r, egui::Sense::hover());
             // every tab (Edit, Info, Versions…) says it: nothing to show until photos come in
             if super::empty_library::shown(&app.session) {
                 super::empty_message(ui, r, "No photos yet", "Import photos to get started");
@@ -76,6 +87,16 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ui.spacing_mut().item_spacing.y = 0.0;
             super::edit::histogram(app, ui, id);
         }
+        // under it, also above the scrolling sliders: the values of the pixel under the pointer
+        // (Window ▸ Pixel Values) and the scope chosen in Window ▸ Vectorscope
+        if app.ui.right == RightPanel::Edit {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            super::scopes::request_frame(app, ui, id);
+            if app.ui.pixel_values {
+                super::pixel_values::show(app, ui, id);
+            }
+            super::scopes::show(app, ui, id);
+        }
         // each panel keeps its own scroll position: Edit is where it was after Masking or Crop
         let mut area = egui::ScrollArea::vertical().id_salt(scroll_salt(app.ui.right)).auto_shrink([false, false]);
         if let Some(offset) = held {
@@ -83,13 +104,19 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         // (where the pass starts: by its end egui may have pulled a shrunken panel's offset back)
         let area_id = ui.data(|d| d.get_temp::<egui::Id>(egui::Id::unique(AREA)));
-        let start = held.or_else(|| area_id.and_then(|a| egui::scroll_area::State::load(ui.ctx(), a)).map(|s| s.clamped_offset().y));
-        ui.data_mut(|d| match start {
-            Some(o) => {
-                d.insert_temp(egui::Id::unique(OFFSET), o);
-            }
-            None => d.remove::<f32>(egui::Id::unique(OFFSET)),
-        });
+        let ended = ui.data(|d| d.get_temp::<f32>(egui::Id::unique(ENDED)));
+        let start = held.or(ended).or_else(|| area_id.and_then(|a| egui::scroll_area::State::load(ui.ctx(), a)).map(|s| s.clamped_offset().y));
+        // (only a real pass says where it started: a sizing or measuring run in the next pass would write the offset
+        // the last pass ended at, which egui has already pulled back as the content shrank, and the hold would count that
+        // change twice)
+        if !(ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())) {
+            ui.data_mut(|d| match start {
+                Some(o) => {
+                    d.insert_temp(egui::Id::unique(OFFSET), o);
+                }
+                None => d.remove::<f32>(egui::Id::unique(OFFSET)),
+            });
+        }
         let scrolled = area.show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match app.ui.right {
@@ -97,16 +124,24 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 RightPanel::Profiles => super::profiles::show(app, ui, id),
                 RightPanel::Crop => crop(app, ui, id),
                 RightPanel::Remove => remove(app, ui, id),
-                RightPanel::Masking => super::masking::show(app, ui, id),
+                RightPanel::Masking => super::masking::show_in_panel(app, ui, id, panel_rect),
                 RightPanel::RedEye => red_eye(app, ui, id),
+                RightPanel::Negative => super::negative::show(app, ui, id),
                 RightPanel::Info => info(app, ui, id),
                 RightPanel::Keywords => keywords(app, ui, id),
                 RightPanel::Versions => versions(app, ui, id),
                 RightPanel::Activity => activity(app, ui, id),
                 RightPanel::Bursts | RightPanel::None => {}
             }
+            // Tab and focus requests keep the focused control in view
+            super::scroll_focus::reveal_focus(ui, egui::Id::unique("right-scroll-focus"));
         });
         ui.data_mut(|d| d.insert_temp(egui::Id::unique(AREA), scrolled.id));
+        // (the offset this real pass ended at: the next pass holds from it, not from the state a sizing or
+        // measuring run in between may already have pulled back as the content shrank)
+        if !(ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())) {
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique(ENDED), scrolled.state.clamped_offset().y));
+        }
     });
 }
 
@@ -115,6 +150,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 const AREA: &str = "right-scroll-id";
 const OFFSET: &str = "right-scroll-offset";
 const HOLD: &str = "right-scroll-hold";
+const ENDED: &str = "right-scroll-ended";
 
 /// Where [`hold_list_in_place`] holds the panel: its offset as the pass before started, moved by as much as
 /// the Keywords box grew. Set on the scroll area as it starts, so the pass drawn again shows the list
@@ -130,15 +166,31 @@ fn held_offset(ctx: &egui::Context) -> Option<f32> {
 
 pub fn header(ui: &mut egui::Ui, title: &str) {
     let t = Tokens::get(ui.ctx());
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
-    ui.painter().text(pos2(r.left() + 24.0, r.center().y + 2.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.semibold(15.0), t.text);
+    let title = crate::i18n::tr(title);
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
+    ui.painter().text(
+        pos2(r.left() + 24.0, r.center().y + 2.0),
+        Align2::LEFT_CENTER,
+        title,
+        Tokens::role(ui, craft::theme::TypeRole::Heading),
+        t.text,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+    // Keep the label's bounds, and expose the title as a heading with a single spoken name.
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::Heading);
+        node.set_level(2);
+        node.clear_value();
+        node.set_label(title);
+    });
 }
 
 /// A panel title that folds its section shut and open again (`section:{id}`; kept in
 /// [`crate::state::UiState::folded_sections`]). Says whether the section is open.
 pub fn fold_header(app: &mut LightcraftApp, ui: &mut egui::Ui, id: &str, title: &str) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
+    let (_, r) = ui.allocate_space(vec2(ui.available_width(), 46.0));
     let title = crate::i18n::tr(title);
+    let resp = crate::panels::detail::host::target(ui, ("fold-header", id), r, crate::panels::detail::host::Target::new(title));
     fold_title(app, ui, id, r, &resp, title)
 }
 
@@ -155,10 +207,10 @@ pub fn fold_title(app: &mut LightcraftApp, ui: &egui::Ui, id: &str, r: Rect, res
     if resp.has_focus() {
         p.rect_stroke(r.shrink(2.0), 4.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
     }
-    p.text(pos2(r.left() + 24.0, r.center().y + 2.0), Align2::LEFT_CENTER, title, t.semibold(15.0), t.text);
+    p.text(pos2(r.left() + 24.0, r.center().y + 2.0), Align2::LEFT_CENTER, title, Tokens::role(ui, craft::theme::TypeRole::Heading), t.text);
     let chevron = Rect::from_center_size(pos2(r.right() - 30.0, r.center().y + 2.0), vec2(14.0, 14.0));
     paint(p, chevron, if open { Icon::ChevronDown } else { Icon::ChevronRight }, t.icon);
-    if resp.clicked() {
+    if craft::ui::contract::clicked(resp) {
         app.ui.toggle_folded(id);
     }
     open

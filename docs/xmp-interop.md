@@ -9,15 +9,24 @@ other tools), and let LightCraft pick up edits made elsewhere.
 | | |
 |---|---|
 | Name | `<stem>.xmp` by default (`IMG_0001.CR3` → `IMG_0001.xmp`); `<file>.xmp` (`IMG_0001.CR3.xmp`) with `naming: "full"`. Reading accepts either (preferred first) and `.XMP`. With stem naming, files sharing a stem don't share a sidecar: see *Shared names* below. |
-| Write | `photo.saveMetadataToFile {ids?}` (Photo ▸ Metadata ▸ Save Metadata to File, ⌘S), or automatically after every change with `library.xmpPreferences {autoWrite: true}` (File ▸ Automatically Write Changes into XMP). Slider drags are written once, when the drag ends; undo/redo rewrite the sidecar. An existing sidecar is **merged into, never replaced** (see *Saving into an existing sidecar*). Written atomically (temp file, fsync, rename). The result lists `written`, `merged` and `backups`. |
-| Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). Manual rereading uses embedded XMP in raw/DNG and JPEG files when no sidecar exists. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
-| Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full}`, stored in the library's `prefs.json`. |
+| Write | `photo.saveMetadataToFile {ids?}` (Photo ▸ Metadata ▸ Save Metadata to File, ⌘S), or automatically after every change with `library.xmpPreferences {autoWrite: true}` (File ▸ Automatically Write Changes into XMP). Slider drags are written once, when the drag ends; undo/redo rewrite the sidecar. An existing sidecar is **merged into, never replaced** (see *Saving into an existing sidecar*). Written atomically (temp file, fsync, rename). The result lists `written`, `merged` and `backups`. `folder.saveMetadata {path, background?}` does the same for every library photo imported from a folder and the folders inside it (not Local-only browse records, Recently Deleted or virtual copies), with a row in the activity stack; a photo whose file can't be written lands in `failed` and the rest go on. Plain, it does every photo before it returns; with `background: true` it only plans the work and `folder.metadataPump` (a frontend calls it every frame) does it a few milliseconds at a time, so the row shows its count and its ✕ stops it between photos (the sidecars already written stay, `cancelled: true`). |
+| Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). Manual rereading uses embedded XMP in raw/DNG and JPEG files when no sidecar exists. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). `folder.readMetadata {path, background?}` reads every library photo of a folder and the folders inside it the same way (one undo step, never writes the sidecars; a photo without a readable sidecar, or edited while a background read waited, is in `failed` while the rest are read; stopped, it commits what it had read). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
+| Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full, regionFrame?: detect\|stored}`, stored in the library's `prefs.json` (an older file without `regionFrame`, or one whose `regionFrame` isn't one of these, reads as `detect`; the other preferences still load). Every value given is checked first: an unknown value or a wrong type anywhere refuses the whole call, and nothing is changed. `regionFrame` is only about reading face regions: see *Orientation* under Face regions. |
+
+During a slider drag, automatic writes and retries for that photo wait until the preview ends.
+If you cancel or return the slider to its starting value, a rating or other edit committed during
+the drag still reaches XMP with the restored settings. Edits and retries for other photos
+continue during the drag, even when one command changes several photos.
+
+When switching libraries, LightCraft retries waiting writes against the previous library.
+If any still fail, it reports them and stops retrying. Reopen that library and use
+**Save Metadata to File** when the folder is writable.
 
 What we write (standard namespaces, so other tools can read the metadata):
 
 | Field | XMP property |
 |---|---|
-| Rating 0–5 | `xmp:Rating` |
+| Rating 0–5 | `xmp:Rating` (`-1` for a reject with no stars, the XMP convention other apps read) |
 | Colour label | `xmp:Label` (`Red`, `Yellow`, `Green`, `Blue`, `Purple`) |
 | Title / caption / copyright / creator | `dc:title` / `dc:description` / `dc:rights` / `dc:creator` |
 | Copyright status | `xmpRights:Marked` (`True` copyrighted, `False` public domain, absent = unknown) |
@@ -26,9 +35,29 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
 | Location | `lc:location` |
+| Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
 
 `lc:` is `http://ns.lightcraft.app/lc/1.0/`.
+
+The film fields record what exposed a scanned negative. No XMP, Exif or IPTC property for a film stock, or for the
+film camera and lens, is documented by the Exif specification or by ExifTool's tag lists, so they live in `lc:`
+and other applications do not read them. Exif `Make`, `Model` and `LensModel` keep naming the device that made the
+file (a scanner, or the camera that copied the negative). Reading a sidecar takes the three properties like any
+other field it states; clearing a field in LightCraft removes its property on the next save.
+An image whose own embedded XMP holds a film field is the exception: clearing the field removes it from the catalog and
+the sidecar, but importing the unchanged file again as a new photo reads the embedded value back.
+
+Exports embed the three properties in the file's XMP under the metadata policies All (all three) and No camera
+(the film stock only); Copyright and None write none. The XMP sidecar of an Original export and the XMP embedded in a DNG export follow the same policy for the film fields. Exif `Make`, `Model` and `LensModel` are not changed, unless the export option
+`filmCameraAsExif` is on (Export dialog: Film camera and lens in Exif; default off, only with All). It applies to the rendered formats except AVIF (JPEG, PNG, TIFF, PSD, WebP, JPEG XL and `rendereddng`). `original` and `dng` copy the source file's own Exif and do not use it; an AVIF file has no XMP to keep the replaced device in.
+Then `Model` and `LensModel` carry the film camera and film lens (`Make` and `LensMake` are left out), and the
+device they replace is written to `lc:scanCamera` and `lc:scanLens` (the names as the catalog keeps them, maker
+included) with the makers apart in `lc:scanMake` and `lc:scanLensMake`. Reading such a file puts those two back as the
+photo's camera, lens and their makers, exactly as they were before the export (a replaced camera or lens name that was blank is written as an empty `lc:scanCamera` or `lc:scanLens` property, so reading the file back leaves it blank instead of taking the film camera as the device; a blank maker is not written at all and reads back blank, and a lens maker is restored without a lens name), and takes the film camera and lens from `lc:filmCamera` and `lc:filmLens`. No documentation
+of another application's handling of Make and Model for scanned film was found.
+
+AVIF exports (SDR and HDR) embed Exif only: the encoder (`ravif` through craft-libs) has no XMP item, so the film fields, like the other `lc:` properties, are not in an AVIF file. With `filmCameraAsExif` on, an AVIF export leaves the Exif `Make`, `Model`, `LensMake` and `LensModel` as the scanner's, because nothing in the file could record the device they would replace.
 
 Reading merges into the catalog with the **sidecar winning** for every field it states; fields it doesn't state are
 kept. The one exception is the **capture time**: a valid time embedded in the file (EXIF/IPTC) wins. Invalid EXIF
@@ -37,12 +66,20 @@ has no valid capture time, the sidecar's `exif:DateTimeOriginal`, else `photosho
 (ISO 8601) is used — on import (it then also files a copied photo in its date folder) and by
 `photo.readMetadataFromFile` (undoable). An incomplete or malformed XMP timestamp is not projected as a capture time,
 remains available in the raw property map, and does not prevent the next valid capture-time property from being used.
-`xmp:Rating="-1"` (the XMP convention for rejected) sets the reject flag. Develop settings come from
+`xmp:Rating="-1"` (the XMP convention for rejected) sets the reject flag, also when the sidecar still holds an `lc:flag`
+LightCraft wrote before another app rejected the photo. Develop settings come from
 `lc:settings` when present (exact); otherwise from the `crs:` fields below (approximate).
 
 When foreign `crs:` settings are only partly transferable, `library.import` includes per-photo `warnings` in its
 report. Warnings identify unsupported profile names, saved Upright geometry that will be recalculated, and other
-unmapped adjustments; they do not change the source packet or become catalog edits.
+unmapped adjustments. Non-rendering bookkeeping — digests of state LightCraft does not reuse, that is, any
+`crs:` field named around a digest such as `crs:AutoToneDigest` or `crs:AutoToneDigestNoSat` — is reported
+separately as skipped metadata that cannot make the photo differ from Lightroom. Warnings do not change the source packet or become catalog edits. The toast at the end of the
+import groups warnings that say the same thing about different photos into one counted line. It lists at most six
+lines and eight field names per line, each list ending in “+N more”. A counted line names no photos: every warning,
+with its photo’s path, is also written to the log (Help ▸ Open Log Folder), and `library.import`’s report lists them
+all. Pressing the toast dismisses it, and the press does not reach what is under it. Its ✕ button is reachable with
+Tab and responds to Return or Space (#3050).
 
 Manual rereading and undo leave the JPEG original unchanged. Manual rereading also leaves sidecar files unchanged,
 even with automatic XMP writing on. With automatic XMP writing off (the default), undo/redo leave sidecars unchanged;
@@ -108,9 +145,32 @@ library share a stem, the stem sidecar belongs to one of them — a raw first, o
 the others write and read `<file>.xmp` (`IMG_0001.JPG.xmp`), falling back to the stem sidecar for reading when they
 have none. So saving one photo never overwrites the other's metadata (`Session::sidecar_naming`).
 
+With stem naming, Rename Photos and Move to Folder refuse a destination where the arriving photo would take
+another catalogued photo's existing stem sidecar. For example, if `b.jpg` already owns `b.xmp`, choose a different
+name for an incoming RAW instead of renaming it to `b.dng`. Undo and redo check again because a sidecar may
+have appeared since the original move. If the JPEG acquired `b.xmp` while the RAW was away, rename `b.xmp`
+to `b.jpg.xmp` in the same folder and retry Undo or Redo. If `b.jpg.xmp` already exists, preserve it and move
+`b.xmp` to a safe location outside the folder before retrying.
+
 An import ranks the files it is adding the same way, before they are catalogued: a TIFF or JPEG arriving beside a
 raw of its stem reads its own `<file>.xmp` and takes nothing from the raw's `IMG_0001.xmp`, whether it arrives
 with the raw or after it (issue #1905).
+
+Files share a stem whatever the case of their paths and whichever separator spells them: a Windows library can
+hold `S:\Photos\2025\P6650.DNG` beside `S:/Photos\2025\P6650.JPG` (one from an import, one from a folder
+synchronization), and the two are still a pair, so the JPEG writes `P6650.JPG.xmp` (issue #4466).
+
+Rename Photos, Move to Folder and their undo and redo follow the same ownership. The file that owns the stem sidecar
+takes it along; the other file takes only its own `<file>.xmp` and leaves the stem sidecar where it is, so no copy of
+its sibling's packet appears under its new name, and the file left behind never finds a copy of the owner's packet
+beside it either (issue #4713). Only a file that is the one file of its stem in the library copies a stem sidecar
+that another file on disk (not in the library) still shares, rather than taking it from that file (issue #92).
+A file that owns its stem sidecar, or is the one file of its stem in the library, renamed or moved to a name where
+another library file ranks first for the stem sidecar (by the same order: a raw first, otherwise the first by file
+name, so a TIFF renamed `IMG_0002.tif` beside `IMG_0002.jpg` as much as beside `IMG_0002.CR3`) takes its packet
+under its own `<file>.xmp` name instead, so it neither lands in that file's sidecar nor is left behind when the photo
+is renamed again (copied, not taken, when another file on disk still shares it); undo moves it back to the stem
+sidecar.
 
 ## Face regions (MWG)
 
@@ -135,8 +195,20 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
   one). The exception is a raw with a sidecar that has no `mwg-rs:Regions`: its boxes come from the file and the size
   its Exif states decides, and with no such size they are taken as written. A square photo or size looks the same both
   ways and is taken as written. Boxes follow LightCraft's own Rotate Left/Right and flips.
+  The `regionFrame` setting (Settings ▸ Import ▸ Face regions in files are drawn on; `library.xmpPreferences`) decides
+  this for boxes without a `mwg-rs:Rotation`. **Detect** (the default) is the shape-based rule above. **Stored** reads
+  such boxes as drawn on the photo as stored, so they are turned by the orientation the photo is shown by for every
+  orientation but the normal one (including a half turn, a mirror, a square photo, and a sidecar without
+  `mwg-rs:AppliedToDimensions`), except that a quarter-turn photo whose `mwg-rs:AppliedToDimensions` has the upright
+  shape is still read as upright. That orientation is the file's own Exif orientation tag (a raw's decoder), never one
+  that only an XMP packet states (the sidecar's, the file's, or the one in the Exif's tag 700); on a Lightroom catalog
+  import it is the catalog's orientation, not the packet's `tiff:Orientation`. When any box in a packet has a
+  `mwg-rs:Rotation` (Lightroom's), none of the packet's boxes is turned by this rule under either setting. It applies
+  when a photo is imported (a Lightroom catalog import too) or its metadata is read from the file
+  (`photo.readMetadataFromFile`, Read Metadata from File, and a sync of a folder), and each of these takes the same
+  orientation; photos already in the library are not changed until then, and nothing is ever written.
 - **Re-reading**: a sidecar that has `mwg-rs:Regions` — even with an empty list — replaces the photo's regions, so
-  regions removed in another application go away here too. A sidecar without `mwg-rs:Regions` (an application that
+  regions removed in another application go away here too. The size the replaced regions were drawn on goes with them, so a replacement that states none is not turned by the earlier packet's. A sidecar without `mwg-rs:Regions` (an application that
   doesn't do regions) leaves the photo's regions as they are.
 
 ## Reading `crs:` develop fields
@@ -144,13 +216,20 @@ write them, from sidecars and from XMP embedded in the file. Named faces become 
 Many raw developers store edits as `crs:` properties (`http://ns.adobe.com/camera-raw-settings/1.0/`) in sidecars, in
 DNG files and in XMP presets. LightCraft reads the common ones and maps them to its own controls. We implemented this
 from the public XMP specification and by observing what each field does; no third-party code or preset files were used.
-Our pipeline renders differently, so **values carry over but the look is approximate**.
+Our pipeline renders differently, so **values carry over but the look is approximate**. One exception: on Apple
+ProRAW from process V17 the Light sliders (Exposure, Contrast, Highlights, Shadows, Whites, Blacks) run Lightroom
+Classic's own tone chain, fitted to its renders of a CC0 iPhone 12 Pro file ([process versions](process-versions.md)),
+so there their values give Lightroom's look closely.
 
 We read these fields; we never write them. Only fields in the packet are applied: the result is a partial settings
 object that gets merged like a preset, so everything else keeps its current or default value. Packets marked
-`crs:AlreadyApplied="True"` are skipped, because those pixels already contain the edit. Only process-version 2012+ field
-names are read (e.g. `Exposure2012`, not the older `Exposure`). `crs:ProcessVersion` itself numbers the other
-application's renderer and is ignored: the photo keeps LightCraft's own process, the latest for a newly imported photo
+`crs:AlreadyApplied="True"` are skipped, because those pixels already contain the edit. Lightroom keeps two sets of
+Light sliders, the process-version 2012+ ones (`Exposure2012` …) and the older ones (`Exposure`, `Contrast`, `FillLight`,
+`HighlightRecovery`, `Shadows`, `Brightness`, `Clarity`), and newer versions store both on every photo; it renders with
+the set of the photo's process version and ignores the other. So do we: under `crs:ProcessVersion` 6.6 and later the
+2012 fields are read, below it the older ones, approximated with today's sliders; a packet without a process version
+(such as a preset) is older when it has no `…2012` fields. Beyond that, `crs:ProcessVersion` numbers the other
+application's renderer and is not mapped: the photo keeps LightCraft's own process, the latest for a newly imported photo
 ([process-versions.md](process-versions.md)).
 
 | `crs:` field(s) | LightCraft control | Notes |
@@ -160,7 +239,7 @@ application's renderer and is ignored: the photo keeps LightCraft's own process,
 | `HDREditMode` | `hdr.enabled` | `1` / `True` = HDR editing on, `0` / `False` off |
 | `WhiteBalance` | `wb.mode` | `As Shot`, `Auto`, `Daylight`, `Cloudy`, `Shade`, `Tungsten`, `Fluorescent`, `Flash`; other names → custom |
 | `Temperature`, `Tint` | `wb.temp`, `wb.tint` (+ `wb.scale: kelvin`) | Kelvin / tint as written for raws with colour matrices — in the file (DNG) or measured for the camera (`lightcraft_raw::spectral`: ILCE-7M3, D850, EOS 5D Mark III…, issue #730) or read from its white-balance presets (`lightcraft_raw::kelvin_presets`: ILCA-99M2, ILCA-77M2…) — and for presets; the mapped settings say `"scale": "kelvin"` so the value stays Kelvin wherever it lands. Raws LightCraft develops relative to their as-shot look (ARW, NEF, RW2, RAF, CR3, CR2, PEF, SRW of other cameras: 6500 K / 0 means as shot) take the same mired shift from the packet's `AsShotTemperature` / `AsShotTint` instead; without that reference a custom Kelvin stays As Shot and is reported (`Temperature, Tint (custom white balance without AsShotTemperature: kept As Shot)`), because read on the relative scale it would be a large colour cast (issue #510). Note that LightCraft's Kelvin for a camera comes from its measured matrices, Lightroom's from Adobe's: the two scales differ (about 7–10 % on the ILCE-7M3), so the number is carried over, not the exact look |
-| `IncrementalTemperature`, `IncrementalTint` | `wb.temp`, `wb.tint` | rendered files: −100..100 on our relative scale (mired shift around 6500 K, same as the Temp slider); a rendered file with only `Temperature` shifts from `AsShotTemperature` like the raws above when it is present |
+| `IncrementalTemperature`, `IncrementalTint` | `wb.temp`, `wb.tint` | rendered files: −100..100, 100 K per step from 6500 K (−15 → 5000 K), never below 2000 K; a rendered file with only `Temperature` shifts from `AsShotTemperature` like the raws above when it is present |
 | `Vibrance`, `Saturation` | `color.vibrance`, `color.saturation` | 1:1 |
 | `Texture`, `Clarity2012`, `Dehaze` | `effects.texture`, `effects.clarity`, `effects.dehaze` | 1:1 |
 | `HueAdjustment<Band>`, `SaturationAdjustment<Band>`, `LuminanceAdjustment<Band>` | `mixer.<band>.hue/sat/lum` | bands Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta |
@@ -170,11 +249,12 @@ application's renderer and is ignored: the photo keeps LightCraft's own process,
 | `ParametricShadowSplit`, `ParametricMidtoneSplit`, `ParametricHighlightSplit` | `curve.split_shadows/split_mid/split_highlights` | |
 | `CurveRefineSaturation` | `curve.refine_saturation` | 0..100 (100 = curve saturation unchanged) |
 | `ToneCurvePV2012`, `ToneCurvePV2012Red/Green/Blue` | `curve.master/red/green/blue` | `"x, y"` points in 0..255 → 0..1; a straight 0→255 line = no curve; the red / green / blue curves are read only when `ToneCurvePV2012` and all three channel curves are present (Lightroom Classic ignores them otherwise: a master + red-only packet renders without the red curve) |
+| `ToneCurve` (older process versions) | `curve.master` | as `ToneCurvePV2012`, read only when the packet has no `ToneCurvePV2012`; on a raw, a curve named `Medium Contrast` (`ToneCurveName`) is the older process versions' untouched default, like their Contrast 25, Blacks 5 and Brightness 50, and comes in as no curve (see `Sharpness` for the other older default that isn't an edit), so an unedited raw keeps its import look (a rendered file's default was `Linear`, and a preset's curve is read as named) |
 | `SplitToningShadowHue/Saturation`, `SplitToningHighlightHue/Saturation` | `grading.shadows/highlights.hue/sat` | |
 | `ColorGradeShadowLum`, `ColorGradeHighlightLum` | `grading.shadows/highlights.lum` | |
 | `ColorGradeMidtoneHue/Sat/Lum`, `ColorGradeGlobalHue/Sat/Lum` | `grading.midtones/global.*` | |
 | `ColorGradeBlending`, `SplitToningBalance` | `grading.blending`, `grading.balance` | |
-| `Sharpness`, `SharpenRadius`, `SharpenDetail`, `SharpenEdgeMasking` | `detail.sharpen_*` | |
+| `Sharpness`, `SharpenRadius`, `SharpenDetail`, `SharpenEdgeMasking` | `detail.sharpen_*` | a raw's `Sharpness` of 25 under an older process version (`ProcessVersion` below 6.6, or with none, no `…2012` fields) is that version's untouched default and leaves our raw default in place; anywhere else 25 is read as written |
 | `LuminanceSmoothing`, `LuminanceNoiseReductionDetail`, `LuminanceNoiseReductionContrast` | `detail.nr_luminance/nr_detail/nr_contrast` | |
 | `ColorNoiseReduction`, `ColorNoiseReductionDetail`, `ColorNoiseReductionSmoothness` | `detail.nr_color/nr_color_detail/nr_color_smoothness` | |
 | `PostCropVignetteAmount/Midpoint/Roundness/Feather/HighlightContrast` | `vignette.amount/midpoint/roundness/feather/highlights` | |
@@ -186,25 +266,44 @@ application's renderer and is ignored: the photo keeps LightCraft's own process,
 | `ShadowTint`, `RedHue/Saturation`, `GreenHue/Saturation`, `BlueHue/Saturation` | `calibration.shadows_tint`, `calibration.red_hue/red_sat`, … | Calibration panel, 1:1 |
 | `PerspectiveVertical/Horizontal/Rotate/Scale/Aspect/X/Y` | `geometry.vertical/horizontal/rotate/scale/aspect/offset_x/offset_y` | |
 | `PerspectiveUpright` | `geometry.upright` | 0 off, 1 auto, 2 level, 3 vertical, 4 full, 5 guided; saved `UprightTransform_*` matrices are not imported, so photo import reports that Lightroom geometry was not preserved and the selected mode will be recalculated |
-| `HasCrop`, `CropLeft/Top/Right/Bottom`, `CropAngle` | `crop.geometry` | normalized edges → rect; angle in degrees; `HasCrop="False"` → no crop |
+| `HasCrop`, `CropLeft/Top/Right/Bottom`, `CropAngle` | `crop.geometry` | normalized edges → rect; angle in degrees; `HasCrop="False"` → no crop; the output dimensions other tools write beside it (`CropHeight` / `CropWidth` in `CropUnit` units) are ignored while the crop is consumed - the edges carry the rect - and `CropUnit` / `CropUnits` are unit labels only |
 
 Values pass through our control specs, so anything outside our slider ranges gets clamped.
+Lightroom's deferred numeric value `-999999` is omitted before mapping or clamping, including in
+white-balance conversions, numeric modes, curves and local adjustments. Unread global fields are
+included in the import report; an invalid crop leaves existing geometry unchanged.
+Without `HasCrop`, sidecars follow the same rule as catalog import: any valid crop edge or angle
+supplies a crop, a missing edge is the frame's own edge and a missing angle is zero. `0/0/1/1` at
+angle zero is the full image, and an explicit `HasCrop="False"` always clears the crop.
 
 `crs:CameraProfile` is kept as the selected name in the photo's import warning and the active profile is left as it is: the name carries no rendering data and never selects an Adobe profile. Import reports such a profile as not applied (colours may differ from Lightroom), except Lightroom's default profiles (`Adobe Standard`, `Adobe Color`), which every sidecar names and which LightCraft's own starting look stands in for.
 
 **Profiles named by presets (`Look`, issue #1001).** A preset keeps the profile it names (`crs:Look`: `Name`, `Group`,
 `UUID`, `Amount`; in `.lrtemplate` files the `Look` table) as `profile.look` in its settings. When the user has imported
-a profile of that name (`profile.import`; the name compared ignoring case and repeated spaces, the group breaking
-ties), applying the preset selects it at the look's amount (`Amount` 1 = 100 %). Lightroom's basic profiles map to our
+a profile it names (`profile.import`, or a profile XMP file among the presets: see *Profiles written as XMP* below; the
+profile with the same `UUID` first when both have one, else the name compared ignoring case and repeated spaces, the
+group breaking ties), applying the preset selects it at the look's amount (`Amount` 1 = 100 %). Lightroom's basic profiles map to our
 own (`Adobe Color` → Color, `Adobe Neutral`, `Adobe Vivid`, `Adobe Landscape`, `Adobe Portrait`, `Adobe Monochrome`
 → Monochrome). Any other `Adobe …` / `Camera …` profile and the numbered creative ones (`Artistic 01`, `B&W 05`,
 `Modern 10`, `Vintage 02`) can't be used here, and a third-party profile not imported yet leaves the photo's profile as it
 is; import reports either per preset (`Profile “Name” (Lightroom's own)` / `(not imported yet)` in `unmapped`).
 References are resolved again whenever profiles are imported or deleted, so a pack's profiles and presets can come in
-either order. The look's embedded `Parameters` are not read.
+either order. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP with a colour table that
+can't be used says so in `unmapped` (`Profile “Name” (its colour table can't be used: <reason>)`).
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
-process-version 2010 field names, and AI features. Local adjustments and spot removal are read as described below.
+process-version 2010 field names, AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
+own settings). Local adjustments and spot removal are read as described below.
+
+**Reported, not applied:** the legacy leftovers (`Defringe`, `Smoothness`, the process-version 2010 channel curves
+`ToneCurveRed/Green/Blue` - the old master `ToneCurve` is read when the packet has no 2012 curve), the ACR HDR display fields (`SDRBlend` and its siblings, `HDRMaxValue`,
+`ToneMapStrength`), `ChromaticAberrationR/B`, `MoireFilter`, `ToggleStyleAmount` / `ToggleStyleDigest`, the
+lens-profile strengths away from their default (`LensProfileDistortionScale`, `LensProfileVignettingScale`,
+`LensProfileChromaticAberrationScale`), a used `PointColors` set, `LookName`, `Highlight2012`,
+`DepthBasedCorrections` / `DepthMapInfo` and a stray top-level `RangeMaskMapInfo` reach the import report as
+unmapped adjustments. The packet bookkeeping beside them
+(auto-defaults, preview cache, file handling, profile match keys, `Converter`, `What`) is ignored silently. The
+coverage test in `crates/engine/src/crs/tests.rs` keeps every field of the Adobe registry in one of those buckets.
 
 ## Spot removal
 
@@ -287,7 +386,7 @@ mask's kind: the next brush / linear / radial / … mask starts with it (`mask.t
 |---|---|
 | Ours: `.lcpreset` | JSON `{"format": "lightcraft.preset", "version": 1, "presets": [{id, name, group, settings}]}`, where `settings` is a partial develop-settings object (only the groups the preset includes). A file can hold one preset or many, and every preset keeps its group. Import also accepts a bare preset object or an array of them. |
 | Export | `preset.export {path, ids?, group?}`: all user presets by default, or the given ids or one group. In the app: File ▸ Export Presets…, Presets panel ▸ ⋯ ▸ Export User Presets…, or right-click a group ▸ Export Group…. |
-| Import | `preset.import {paths, group?, dryRun?}`: files or folders (recursive): `.lcpreset`, `.xmp`, classic `.lrtemplate` (a Lua table: `value.settings` holds the same field names as `crs:`), photos that carry their edits in XMP ("DNG presets" from mobile apps; their crop, geometry and custom white balance are left out) and `.zip` bundles of any of these. Local adjustment (brush) presets — Lightroom Classic's `.lrtemplate` with `type = "LocalizedAdjustmentPreset"`, Camera Raw's local-correction `.xmp`, our `.lceffect`, also inside zips — become mask effects (`mask.effects`) instead (see *Local adjustment presets* below); the result lists them under `effects`, and divider presets under `effectDividers`. Presets in a folder (or a folder inside a zip) go to a group named after it, unless the file names its own group. The result lists, per preset, the settings that couldn't be carried over (`unmapped`, e.g. `CameraProfile`, a profile named by `Look` that isn't imported, local masks), and the app's toast names them; fields that only describe the preset or the photo (`Cluster`, `SortName`, `Description`, `SupportsAmount2`, `RequiresRGBTables`, `CropConstrainToWarp`, `OverrideLookVignette`, `AsShotTemperature` / `AsShotTint`, empty `PointColors` slots) aren't listed. Older (process version 2010) fields — `Exposure`, `Contrast`, `FillLight`, `HighlightRecovery`, `Shadows`, `Brightness`, `Clarity`, `ToneCurve` — are approximated with today's sliders when a preset has no 2012-era fields. Dropping preset files on the window imports them too. In the app: File ▸ Import Presets…, or Presets panel ▸ ⋯ ▸ Import Presets…. A preset that's already there (same name, group and settings) is skipped. If an id clashes, the import gets a fresh `user.*` id, and built-in presets are never replaced. |
+| Import | `preset.import {paths, group?, dryRun?}`: files or folders (recursive): `.lcpreset`, `.xmp`, classic `.lrtemplate` (a Lua table: `value.settings` holds the same field names as `crs:`), photos that carry their edits in XMP ("DNG presets" from mobile apps; their crop, geometry and custom white balance are left out) and `.zip` bundles of any of these. Local adjustment (brush) presets — Lightroom Classic's `.lrtemplate` with `type = "LocalizedAdjustmentPreset"`, Camera Raw's local-correction `.xmp`, our `.lceffect`, also inside zips — become mask effects (`mask.effects`) instead (see *Local adjustment presets* below); the result lists them under `effects`, and divider presets under `effectDividers`. Presets in a folder (or a folder inside a zip) go to a group named after it, unless the file names its own group. The result lists, per preset, the settings that couldn't be carried over (`unmapped`, e.g. `CameraProfile`, a profile named by `Look` that isn't imported, local masks), and the app's toast names them; fields that only describe the preset or the photo (`Cluster`, `SortName`, `Description`, `SupportsAmount2`, `RequiresRGBTables`, `CropConstrainToWarp`, `OverrideLookVignette`, `AsShotTemperature` / `AsShotTint`, empty `PointColors` slots) aren't listed. Older (process version 2010) fields — `Exposure`, `Contrast`, `FillLight`, `HighlightRecovery`, `Shadows`, `Brightness`, `Clarity` — are approximated with today's sliders when the preset's process version is older than 2012 (6.6), or, without one, when it has no 2012-era fields. The older `ToneCurve` is read when the preset has no `ToneCurvePV2012`, as for photos (see the curve rows above). Dropping preset files on the window imports them too. In the app: File ▸ Import Presets…, or Presets panel ▸ ⋯ ▸ Import Presets…. A preset that's already there (same name, group and settings) is skipped. If an id clashes, the import gets a fresh `user.*` id, and built-in presets are never replaced. |
 | XMP presets | Read with the `crs:` table above, with `crs:Name` as the name (falling back to the file name) and `crs:Group` as the group (falling back to "Imported Presets"). Only the fields the preset sets are included, so applying it leaves everything else alone and the Amount slider scales it like any other preset. We only read XMP presets; we don't write them. |
 
 LightCraft ships no third-party presets. Its built-in presets are its own values (`crates/engine/src/presets.rs`).
@@ -307,7 +406,7 @@ with a blend mode other than Normal or with a mask are reported, not applied. Bi
 |---|---|
 | Develop / Light / Exposure `Exposure` (±100) | `light.exposure` (±4 EV — the scale is our reading, not documented) |
 | `Contrast`, `Highlights`, `Shadows`, `Whites`, `Blacks` | `light.*` (same scale) |
-| `Temperature`, `Tint` (relative) | white balance shift as `crs:IncrementalTemperature` / `IncrementalTint`; values above 1000 as Kelvin |
+| `Temperature`, `Tint` (relative) | relative `Temperature` keeps our mired-shift scale (0.8 mired per step around 6500 K, +20 → about 7250 K), not the 100 K per step of `crs:IncrementalTemperature`; `Tint` as `IncrementalTint`; values above 1000 as Kelvin |
 | `Saturation`, `Vibrance` | `color.saturation`, `color.vibrance` |
 | Clarity `Clarity`, Structure / AI Structure `Amount` | `effects.clarity` (summed) |
 | Dehaze `Amount` | `effects.dehaze` |
@@ -322,8 +421,171 @@ with a blend mode other than Normal or with a mask are reported, not applied. Bi
 or `.zip` bundles — as creative profiles: they appear in the profile browser under their folder's (or zip's) name and
 take the Amount slider (0–200 %) like the built-in looks. The LUT is applied to the finished, display-encoded colour
 (trilinear; `DOMAIN_MIN` / `DOMAIN_MAX` honoured; 1D LUTs are not supported); photos with a LUT profile render on the
-CPU. A library on disk keeps a copy of each file in its `Profiles/` folder. XMP camera/creative profiles with embedded
-tables are not read.
+CPU. A library on disk keeps a copy of each file in its `Profiles/` folder.
+
+## Profiles written as XMP (`PresetType="Look"`)
+
+A third-party creative profile is an XMP file with `crs:PresetType="Look"`. Both `profile.import` and `preset.import`
+(single files, folders and `.zip` packs, which mix presets and profiles) make it an imported profile, never a preset:
+its name (`crs:Name`, else the file name), group (`crs:Group`, else `crs:Cluster`, else the folder, named as both commands
+name a folder's presets' group), `UUID` and `SupportsAmount` are kept (characters XML can't hold are dropped from the
+name, group and UUID, which photos' sidecars carry; a profile file larger than 64 MB, a zip's entry too, is refused as
+its file's failure, since the library couldn't read its copy back) with its develop settings (mapped like a preset's), which apply on top of the photo's sliders in proportion to the
+profile's Amount (0–200 %; only a profile with `SupportsAmount="False"` applies fully, whatever the Amount: one
+that doesn't state it scales with it), like the built-in looks: sliders move by
+the profile's difference from their defaults, a black-and-white profile turns the photo black and white, and its point
+curves apply when the photo has none of its own, and its post-crop vignette keeps its style (the default style too,
+when the file states it). White balance, crop,
+geometry and process version in such a file are ignored; other settings a look can't apply (Point Color, masks, lens
+corrections…) are listed in the import row's `unmapped` and named in the app's toast.
+
+Its colour table (`crs:RGBTable` naming a `crs:Table_<id>` field) is read and applied
+(`crates/pipeline/src/color_table.rs`; the layout below was worked out from test profiles built from our own synthetic
+tables):
+
+- the text is base-85 (5 characters → 4 bytes; alphabet `0-9 a-z A-Z` then ``.-:+=^!/*?`'|()[]{}@%$#``; the first
+  character of a group is the least significant digit, the 32-bit value little-endian; a last group of k characters
+  gives k − 1 bytes; whitespace skipped), holding a `u32` length and a zlib stream of that many bytes;
+- that holds a header `1, 1, 3, N` (N points per axis, 2–64), N³ entries of three `u16` (red index slowest, blue
+  fastest), each the output minus the grid point's identity value `round(i · 65535 / (N − 1))` modulo 2¹⁶, then the
+  table's space: primaries (sRGB, AdobeRGB-compatible (1998) primaries, ProPhoto/ROMM, Display P3, Rec.2020), tone
+  curve (sRGB, gamma 1.8, gamma 563/256, and for Rec.2020 the BT.709/BT.2020 curve, which is an **assumption**: no test
+  profile pinned it down), gamut handling (clip / extend) and the least and greatest Amount (fractions; 1 and 1 lock
+  the profile at 100 %).
+
+The table maps colour encoded in its space to encoded colour in the same space. It applies where a `.cube` LUT
+profile does, at the end of the per-pixel stage: for each render it is resampled into a LUT over the output encoding
+(through linear Rec.2020, Bradford-adapted to D50 for ProPhoto), so previews, exports in any output space and the GPU
+renderer share it. The Amount blends between the colour and the table's result *in the table's encoding*, held to the
+file's range (and the slider's 0–200 %); a profile with `SupportsAmount="False"` applies it fully. *Clip* clamps the
+table's input and result to 0–1 of its space; *extend* looks up the clamped colour and carries the part outside 0–1
+over unchanged (also when rendering in HDR: a *clip* table clips only what falls outside its own space — a colour
+above SDR white of the output that its space still holds, such as an sRGB red of 1.2 through a Rec.2020 table, keeps
+its headroom, the table being resampled over as much of the output encoding as its space reaches, up to the render's
+peak and below 0 (a colour of a wider space than the output's, such as a saturated Rec.2020 colour in sRGB, has
+negative output components, and reaches the table as it is), on an SDR render's grid from 0 to SDR white and coarser
+ones beyond it, so a colour in SDR range comes out the same in an HDR render as in an SDR one — while an *extend* table carries the part above SDR white over; a profile marked `SupportsHighDynamicRange="False"` never
+clips the headroom, whatever its table's rule). The import row says `colorTable: "supported"` — with
+`curveAssumed: true` and the note "its colour table applies with an assumed tone curve (Rec. 2020's)" for a
+Rec.2020-curve table; a table that can't be used (damaged, or with a value not listed above) leaves the profile with
+its settings, the row says `colorTable: "notSupported"`, `tableError` (the reason) and the note "its colour table
+can't be used: <reason>" (`"missing"` when the file names a table it doesn't hold). `profiles.list` and
+`profiles.menu` items carry the same fields and `note`; the app's profile browser puts the note in the tile's
+accessible description and its hover text, and marks the tile with a warning only when the profile loses something
+(`notSupported`, `missing`, `unreadable`; not for an assumed curve or a camera restriction), and the import toast builds its sentence from the state and the reason. The table isn't saved
+in the preferences: it is read again from the library's copy of the file when the library opens (lists saved before
+tables were read, which say `notSupported` of every table, pick them up that way). A copy that can't be read then (an
+offline volume, permissions) gives `colorTable: "unreadable"` — not `notSupported`: nothing is judged about the
+table — with the note "its colour table can't be read now: <reason>", and a notice once when the library opens; the
+profile renders without its table, and a later open that can read the copy decodes it again. A library that isn't
+stored on disk (browser storage) keeps no copy at all: once reopened, its profiles with a table say `unreadable`, with
+the reason that the library keeps no copy of the file, and are imported again to use the table.
+
+Tables are kept small in memory: a profile keeps only its table's text and facts. Reading a table (an import, a library
+opening) checks its layout — stated length, header, grid size, the data ending where the grid says, the facts after it
+— without decoding its values; the first render that needs them decodes them. Should that fail, the profile renders
+without its table and its rows say `notSupported` with the reason, once, without decoding again for every render. The
+cache is keyed by each table's whole text (never by a hash of it), and a table's fingerprint is a 128-bit digest. The
+decoded table, and what renders
+bake from it (its values resampled for an output space at an Amount), live in one cache shared by all tables and
+bounded by bytes (96 MB), least recently used first out, so a library with many profiles holds only the tables in
+use; a table that left the cache is decoded again when a render needs it. Nothing is computed under the cache's lock:
+bakes on several threads never wait on one another. On the web, a render worker gets the job's snapshot of its
+profile with the job (content and fingerprint; a worker keeps the last few profiles it was sent, so a large table
+crosses once), so a worker's render and the main thread's inline one are the same pixels under the same keys.
+The same profile imported again (same `UUID`, else same name and group) keeps its id and is replaced in place — name,
+group, settings, colour table and the library's copy of the file are the new file's — and reported as `existing`, so a
+pack given to both commands is imported once. A batch holding two versions of one profile keeps the last one read, in a
+dry run (`preset.import`'s `dryRun`: `profile.import` has none) as in the import: one profile row, describing that
+version, and the pack's presets resolve against it. A version without
+a UUID is the profile with its name and group and keeps that profile's UUID, so presets naming it by its UUID still
+find it. One without a UUID whose name and group two profiles with different UUIDs share (in the library or the
+batch) could be either: a file is left out (`[file, "not imported: …"]`), and a profile of the library is replaced by
+neither file (each is added). The files a batch takes for one profile are decided together: the version kept (the
+last one read) takes the profile's UUID and replaces the profile of the library its files replace; when they replace
+two (one by its UUID, another by its name) it replaces the one with its UUID, and when neither has it, none of them
+is imported (`[file, "not imported: …"]`). Which profiles the library a batch leaves holds (by their UUIDs), and which
+profile of the library each replaces, is therefore the same in any order of its files, no two of its profiles share a
+UUID, and no profile with a UUID is lost to a namesake. Which version is kept does follow the order (the last one
+read), and with it the profile's name and group, and the id of a profile the batch adds (minted from them). Importing the files one at a time can give other profiles, as each file then meets the
+library the files before it left: a profile of the library without a UUID that two files with different UUIDs both
+match by name and group is replaced by the first one imported (a batch replaces it with neither), and a file without
+a UUID imported before the version that renames its profile to its name is added on its own (a batch takes it for
+that profile).
+Every file read has one row: each file a later one stands in for is listed in `skipped` (`profile.import`) or
+`lookProfilesSkipped` (`preset.import`) as `[file, "replaced by <file>"]`; when that file then can't be imported
+(its copy can't be written), nothing replaced it, and the row says `[file, "not imported: the file that replaces it
+(<file>) couldn't be imported"]`. A dry run (`preset.import {dryRun: true}`; `profile.import` has no dry run) reports
+(and resolves the pack's presets against) the profile as it would be, changing nothing. The declared type wins: a file typed `Look` is a profile even when it also carries top-level
+`crs:Local…` fields (it never becomes a mask effect), and a file typed anything but `Local` is never a local
+adjustment preset. An XMP file in a folder or zip that can't be read is listed in `failed` (preset XMP files there are
+passed over), and each damaged entry of a zip is listed in `failed` (as `zip/entry`) next to the presets, profiles and
+mask effects the zip gave, even when the rest of it could be read (`profile.import` lists a zip with an entry that
+can't be unpacked once, under the zip's name). A file whose copy in `Profiles/` can't be written (disk full, no
+access, or the folder itself can't be made) is listed in `failed` under its file name, for `.cube`, XMP and `.dcp`
+files alike; the rest of the batch is imported and saved. Every copy is a new file renamed into place. Every imported profile's id (`.cube`, XMP
+or `.dcp`) is minted by one rule: a slug of at most 96 bytes, then `-2`, `-3`… to keep it unique, of the profile's
+group and name (`.cube` and XMP) or of its camera model and file name (`.dcp`: profiles with the same name stay apart),
+so any title gives an id that names its copy. A copy whose name Windows keeps for a device (`con`, `prn`, `aux`,
+`nul`, `com1`–`com9`, `lpt1`–`lpt9`, also before a `.`; e.g. `NUL.dcp` from a camera model with no ASCII letters)
+gets a `_` after it (`nul_.dcp`), a name no other id's copy has. When the library opens, a saved id of another shape than the app ever
+minted (a prefs file edited by hand: `lut:../x`, `lut:My LUT`) is left out with a note; a long id saved by an earlier
+version (whose slugs had no cap) loads as it is, and a new copy for it is named by the start of its slug and a hash of
+the id. A copy is never written through an id.
+
+`crs:CameraModelRestriction` names the camera a profile is made for: the profile is then offered (`profiles.menu`, the
+app's profile dropdown and browser, their Favorites and Recent too — the favourite itself is kept) only while the photo
+is from that camera (the catalog's camera name, case and spacing ignored; a restriction without the maker is the
+photo's model exactly, after the maker the photo records: `S1` is not the `Testmaker Mini S1`; for a photo added before
+the maker was recorded, which words are the maker's isn't known and is never guessed, so the restriction is the end of
+the name: `Nikon Z 8` is the `NIKON CORPORATION NIKON Z 8`), or from a camera that isn't
+recorded: a camera that isn't known is not another camera, so a photo without one (an offline catalog record, a file
+whose metadata names no camera) keeps, renders and is offered the profile rather than losing it. A request that names it
+for one photo from another camera (`develop.profile`, Apply Settings JSON `develop.merge`) is refused with a message
+naming the camera: the caller asked for exactly that profile there, and success would be untrue. Everything that
+carries settings onto photos — Auto Sync, Sync Settings, Paste, Paste from Previous, `preset.apply`, importing with a
+preset or a default preset, and reading a sidecar — carries it only to photos from that camera: the others keep their
+own profile and Amount (also when the edit carried only the Amount; the raw's own local tone mapping switch is not the
+profile's and is carried) and take the rest of the edit, in the same undo step (a photo that keeping its own profile leaves
+as it was gets no History entry, and an edit that so changes no photo makes no undo step; a carry no camera rule touched
+is recorded as asked, a repeat paste of the photo's own settings included), since refusing would hold back the rest of the edit from every photo. The decision is
+whether the carried profile fits the photo, made in one place for all of them; the command's result (and the import's
+report, a catalog import's too) counts those photos as `keptOwnProfile` and the app says so, in one wording: in a toast,
+the file import's summary, or the catalog import's result window. A photo from another camera that names
+it anyway (settings written by an earlier version, or a profile imported again made for another camera, which an edit
+leaves as it is) renders without it; the import row and `profiles.list` carry
+`cameraModel` and the row's note says so. `crs:SupportsHighDynamicRange="False"` marks a profile made for standard
+dynamic range: in an HDR render it shapes the range up to SDR white and never clips the headroom above it away (its
+settings are slider offsets, which work in HDR as in SDR; a darkening post-crop vignette darkens the part up to SDR
+white and leaves the excess above it). `SupportsNormalDynamicRange`, `SupportsColor` and
+`SupportsMonochrome` are informational: a profile applies the same way to colour and black-and-white photos.
+
+A session keeps its own catalogue of what its imported profiles render with (a `.cube` LUT, or a look with its colour
+table or without one, never a mix under one id), built anew from the library's list when a library opens; there is no process-wide registry, so two
+sessions (or two libraries) giving one id to different profiles never see each other's. A render or export job takes a
+snapshot of that catalogue when it is built and renders from it: a library opened, or a profile deleted or imported
+again, while an export is under way changes neither the frames still to render nor their cache keys. What a profile
+renders with (settings and colour table) is fingerprinted from the same snapshot, and the fingerprint is part of every render, view and thumbnail
+cache key: a profile replaced with other content renders afresh, one imported again unchanged keeps its cached
+renders.
+
+A photo whose profile is one read from XMP writes the profile's reference into its sidecar as `crs:Look` (name,
+group, `UUID`, amount as a fraction — the fields presets name a profile with), so the other app and LightCraft's own
+import find the profile again. The reference stands beside LightCraft's develop settings (`lc:settings`), so it is
+LightCraft's whenever a save writes them: written when the photo's profile has one, removed when it hasn't (a photo
+switched to another profile leaves no stale reference behind, also none another app wrote); only a packet without
+LightCraft's develop settings leaves another app's `crs:Look` as it is, and so does a save of a photo whose profile is
+an imported one this library doesn't have (the reference is then all that names it: it stays until the profile is
+imported or the photo is given another profile). Read back (import, Read Metadata from File,
+Synchronize Folder), the reference is resolved against this library's imported profiles by UUID first, then name and
+group, like a preset's (a reference naming a UUID never binds by name to a profile with another UUID), and wins over
+the imported-profile id in `lc:settings`, which is only unique within the library that wrote it. A reference that finds
+no profile here gives the photo an id no import can give (the settings' id may be another profile's here, or be given
+to one imported later): the photo renders without a profile until the named one is imported and the sidecar read
+again, and a save keeps the reference.
+`preset.import` lists these profiles under
+`lookProfiles`, and imports them before resolving the pack's presets. A library on disk keeps a copy of each file in
+`Profiles/`, and the list (with the settings) in its preferences.
 
 ## Profiles: camera profiles (`.dcp`)
 

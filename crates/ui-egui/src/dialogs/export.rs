@@ -1,5 +1,95 @@
-use super::frame::{choice_combo, num};
+use self::core::{check, choice_combo, num};
 use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
+
+mod core;
+
+/// Copy the active photo with the current draft. Leave the file export open and unchanged.
+pub(super) fn copy_photo(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &super::Dialog) {
+    use lightcraft_engine::export::{ExportOptions, MetadataPolicy};
+
+    let super::Dialog::Export { opts, full_size, resize, photos: None, .. } = dlg else { return };
+    if !opts.format.is_rendered() {
+        return;
+    }
+    // The clipboard never receives file metadata, destinations or naming preferences.
+    let pixels = ExportOptions { metadata: MetadataPolicy::None, ..opts.clone() };
+    let mut params = export_dialog_params(&pixels, *full_size, resize, 0);
+    if let Some(fields) = params.as_object_mut() {
+        fields.retain(|key, _| crate::export_task::clipboard_option(key));
+    }
+    if let Err(e) = app.run("app.copyPhoto", params) {
+        app.toast_error(ctx, e);
+    }
+}
+
+/// How many watermark previews for `ctx` are still rendering on their worker threads. The headless
+/// harness waits for them ([`crate::headless::Headless::busy`]): a render that lands after a test has
+/// scrolled to a field moves every row under the preview, and the field is no longer where the test clicks.
+/// Counted per context, so one harness's preview does not hold up another harness running in the same process.
+pub(crate) fn previews_rendering(ctx: &egui::Context) -> bool {
+    previews_counter(ctx).load(std::sync::atomic::Ordering::SeqCst) > 0
+}
+
+/// The counter behind [`previews_rendering`], kept in `ctx`'s temporary data.
+fn previews_counter(ctx: &egui::Context) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<std::sync::Arc<std::sync::atomic::AtomicUsize>>(egui::Id::unique("watermark-previews-rendering")).clone()
+    })
+}
+
+/// One preview render on its worker, counted from the start of the render until the worker
+/// ends. A thread that fails to start drops the closure unrun, which ends the count too.
+struct PreviewRender(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl PreviewRender {
+    fn start(ctx: &egui::Context) -> Self {
+        let counter = previews_counter(ctx);
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for PreviewRender {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod preview_rendering_tests {
+    use super::{PreviewRender, previews_rendering};
+
+    #[test]
+    fn a_preview_rendering_in_one_context_is_not_pending_work_in_another() {
+        let (rendering_ctx, other_ctx) = (egui::Context::default(), egui::Context::default());
+        let rendering = PreviewRender::start(&rendering_ctx);
+        assert!(previews_rendering(&rendering_ctx), "the preview's own context sees its render");
+        assert!(!previews_rendering(&other_ctx), "another context's harness is not held up by it");
+        drop(rendering);
+        assert!(!previews_rendering(&rendering_ctx), "the render is no longer pending once it ends");
+    }
+}
+
+/// SDK export settings over the existing dialog draft. Measuring never mutates the live draft.
+pub(super) fn export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, tokens: &Tokens, dialog: &mut super::Dialog) {
+    // The host already supplies the SDK theme mode in app::shell::prepare. This legacy
+    // dialog owns its egui labelled rows; wrapping them in an SDK Stack supplies an
+    // inherited `offered` width to each native child Ui and counts LABEL_W twice
+    // (`layout::open_room` restores the parent's offered width). Keep one layout owner.
+    // The controls themselves remain real SDK components, mounted in those row rects.
+    let popup = craft::ui::runtime::overlay::top(ui.ctx())
+        .and_then(|id| craft::ui::runtime::overlay::entry(ui.ctx(), id))
+        .is_some_and(|entry| entry.rank == craft::ui::runtime::overlay::Rank::Popup);
+    if popup && ui.is_enabled() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        crate::widgets::take_escape(ui.ctx());
+    }
+    let measuring = craft::ui::runtime::measure::active(ui.ctx());
+    let mut draft = dialog.clone();
+    core::body(app, ui, tokens, &mut draft);
+    if !measuring {
+        *dialog = draft;
+    }
+}
 
 /// The Export dialog's watermark preview: the first exported photo, as wide as the dialog whatever
 /// its shape, with the watermark drawn on it as the file will have it at size `resize` (`None` =
@@ -10,16 +100,38 @@ use super::{ControlSpec, LightcraftApp, Section, SettingsGroup, Tokens, Track};
 pub(super) fn watermark_preview(
     app: &mut LightcraftApp,
     ui: &mut egui::Ui,
-    wm: &lightcraft_engine::export::Watermark,
+    opts: &lightcraft_engine::export::ExportOptions,
     resize: Option<lightcraft_engine::export::Resize>,
+    id: lightcraft_catalog::PhotoId,
 ) {
     use std::hash::{Hash, Hasher};
     // (pictures received so far: 1 the thumbnail, 2 the sharp render; the latest, or why none came)
     type Base = std::sync::Arc<std::sync::Mutex<(u8, Option<Result<lightcraft_raster::Rgba8, String>>)>>;
     type Shown = (u64, u8, lightcraft_engine::export::Watermark, usize, egui::TextureHandle);
     let t = Tokens::get(ui.ctx());
-    let Some(&id) = app.session.selected().first() else { return };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
+    let (base_id, shown_id) = (egui::Id::unique("export-wm-preview-base"), egui::Id::unique("export-wm-preview-shown"));
+    // The measuring pass starts no render and draws nothing, but takes the room the real pass will: the picture
+    // last shown, at this width, or a line of text while none has come. Without it the rows under the preview
+    // ran past the end of the dialog's scroll (#5663).
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        let width = ui.available_width();
+        let height = match ui.ctx().data(|d| d.get_temp::<Shown>(shown_id)) {
+            Some((.., tex)) => tex.size_vec2().y * width / tex.size_vec2().x.max(1.0),
+            None => ui.text_style_height(&egui::TextStyle::Body),
+        };
+        ui.allocate_space(egui::vec2(width, height));
+        return;
+    }
+    let Some(mut wm) = opts.watermark.clone() else { return };
+    wm.expand_text(&photo, opts.rights.as_deref());
+    let label = if !wm.image.trim().is_empty() {
+        crate::i18n::tr("Watermark preview with graphic").to_owned()
+    } else if wm.text.trim().is_empty() {
+        crate::i18n::tr("Watermark preview without text for this photo").to_owned()
+    } else {
+        crate::i18n::tr_format!("Watermark preview with “{}”", wm.text.trim())
+    };
     let (out_w, out_h) = lightcraft_engine::export::output_size(&photo, &lightcraft_engine::export::ExportOptions { resize, ..Default::default() });
     let export_short = out_w.min(out_h);
     // pixels across the dialog, in steps so a scroll bar or a point of layout doesn't re-render
@@ -29,7 +141,6 @@ pub(super) fn watermark_preview(
     (id, app.session.catalog.revision, px).hash(&mut h);
     let key = h.finish();
     let ctx = ui.ctx().clone();
-    let (base_id, shown_id) = (egui::Id::unique("export-wm-preview-base"), egui::Id::unique("export-wm-preview-shown"));
     let base = match ctx.data(|d| d.get_temp::<(u64, Base)>(base_id)) {
         Some((k, base)) if k == key => base,
         _ => {
@@ -43,7 +154,10 @@ pub(super) fn watermark_preview(
                 *base.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (1, Some(Err("no such photo".into())));
             } else {
                 let (out, repaint) = (base.clone(), ctx.clone());
+                let rendering = PreviewRender::start(&ctx);
                 let work = move || {
+                    // (counted until the last picture is stored, or the thread never starts)
+                    let _rendering = rendering;
                     for job in jobs {
                         // (a panic in the render is its failure: `RenderJob::run`)
                         let r = job.run().rendered.map(|r| r.image);
@@ -69,7 +183,7 @@ pub(super) fn watermark_preview(
     let shown = ctx.data(|d| d.get_temp::<Shown>(shown_id));
     let stage = base.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0;
     let tex = match shown {
-        Some((k, g, w, s, tex)) if k == key && g == stage && &w == wm && s == export_short => tex,
+        Some((k, g, w, s, tex)) if k == key && g == stage && w == wm && s == export_short => tex,
         _ => {
             let photo_px = match &base.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 {
                 Some(Ok(img)) => Ok(img.clone()),
@@ -94,7 +208,7 @@ pub(super) fn watermark_preview(
                     return;
                 }
             };
-            lightcraft_engine::export::draw_watermark_preview(&mut img, wm, export_short);
+            lightcraft_engine::export::draw_watermark_preview(&mut img, &wm, export_short);
             // shown through the monitor profile like every other preview
             if let Some(d) = app.renderer.display()
                 && let Err(e) = d.profile.from_srgb(&mut img)
@@ -109,13 +223,14 @@ pub(super) fn watermark_preview(
                 }
                 None => ctx.load_texture("export-wm-preview", color, egui::TextureOptions::LINEAR),
             };
-            ctx.data_mut(|d| d.insert_temp(shown_id, (key, stage, wm.clone(), export_short, tex.clone())));
+            ctx.data_mut(|d| d.insert_temp(shown_id, (key, stage, wm, export_short, tex.clone())));
             tex
         }
     };
     let size = tex.size_vec2();
     let scale = ui.available_width() / size.x.max(1.0);
     let r = ui.vertical_centered(|ui| ui.add(egui::Image::new((tex.id(), size * scale)))).inner;
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &label));
     crate::widgets::register(ui, "image:exportWatermarkPreview", r.rect);
 }
 
@@ -149,9 +264,16 @@ pub(super) fn export_dialog_params(
     resize: &lightcraft_engine::export::Resize,
     limit_kb: u32,
 ) -> serde_json::Value {
+    // With no embedded metadata, a preset can still supply the visible attribution.
+    let rights = if opts.format.is_rendered() && opts.metadata == lightcraft_engine::export::MetadataPolicy::None {
+        opts.watermark_rights()
+    } else {
+        opts.rights.clone()
+    };
     let o = lightcraft_engine::export::ExportOptions {
         resize: (!full_size).then_some(*resize),
         limit_kb: (limit_kb > 0).then_some(limit_kb),
+        rights,
         ..opts.clone()
     };
     o.to_json()
@@ -161,14 +283,41 @@ pub(super) fn export_dialog_params(
 
 /// Two columns of settings-group checkboxes (Copy Settings, Create Preset) plus All / None.
 pub(super) fn group_checklist(ui: &mut egui::Ui, tag: &str, groups: &mut Vec<String>) {
+    use craft::behavior::Proposal;
+    use craft::ui::buttons::Button;
+    use craft::ui::choice::Checkbox;
+    use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Sizing};
+    use craft::ui::layout_components::Row;
+
+    let measuring = ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx());
+    let enabled = ui.is_enabled();
     let key_of = |g: &SettingsGroup| serde_json::to_value(g).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     ui.columns(2, |cols| {
         for (i, g) in SettingsGroup::ALL.iter().enumerate() {
             let key = key_of(g);
-            let mut on = groups.contains(&key);
-            let r = cols[i % 2].checkbox(&mut on, crate::i18n::tr(g.label()));
-            crate::widgets::register_response(format!("{tag}:{key}"), r.rect, &r);
-            if r.changed() {
+            let current = groups.contains(&key);
+            let item = || {
+                Checkbox::new(Bind::given(current))
+                    .id_salt(("settings-group-checklist", tag, *g))
+                    .label(crate::i18n::tr(g.label()).to_owned())
+                    .sizing(Sizing::FillWidth)
+            };
+            let column = &mut cols[i % 2];
+            if measuring {
+                // Measure the labelled flow, not just the Checkbox's indicator. This is an ordinary invisible
+                // public sizing run: no live target, draft edit or deferred gesture is published here.
+                let child = column.new_child(egui::UiBuilder::new().max_rect(column.available_rect_before_wrap()).sizing_pass().invisible());
+                let size = Row::new().measure_in(&child, Proposal::Ideal, |ui, _| item().show(ui));
+                column.allocate_exact_size(size, egui::Sense::hover());
+                continue;
+            }
+            let out = item().show(column);
+            // The whole labelled row is the checkbox's hit (box and label): register that, not the box alone.
+            crate::widgets::register_response(format!("{tag}:{key}"), out.response.interact_rect, &out.response);
+            if let Some(&on) = out.events.committed()
+                && enabled
+                && on != current
+            {
                 if on {
                     groups.push(key);
                 } else {
@@ -178,14 +327,18 @@ pub(super) fn group_checklist(ui: &mut egui::Ui, tag: &str, groups: &mut Vec<Str
         }
     });
     ui.horizontal(|ui| {
-        let all = ui.small_button(crate::i18n::tr("All"));
-        crate::widgets::register(ui, format!("{tag}:all"), all.rect);
-        if all.clicked() {
+        let all = Button::new(crate::i18n::tr("All").to_owned()).id_salt(("settings-group-checklist-action", tag, "all")).show(ui);
+        if !measuring {
+            crate::widgets::register_response(format!("{tag}:all"), all.response.rect, &all.response);
+        }
+        if !measuring && enabled && all.clicked() {
             *groups = SettingsGroup::ALL.iter().map(key_of).collect();
         }
-        let none = ui.small_button(crate::i18n::tr("None"));
-        crate::widgets::register(ui, format!("{tag}:none"), none.rect);
-        if none.clicked() {
+        let none = Button::new(crate::i18n::tr("None").to_owned()).id_salt(("settings-group-checklist-action", tag, "none")).show(ui);
+        if !measuring {
+            crate::widgets::register_response(format!("{tag}:none"), none.response.rect, &none.response);
+        }
+        if !measuring && enabled && none.clicked() {
             groups.clear();
         }
     });
@@ -230,12 +383,12 @@ pub(super) fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut lightcraft
         (R::Megapixels, "Megapixels", "megapixels"),
         (R::Percent, "Percentage", "percent"),
     ];
-    let r_full = ui.checkbox(full, crate::i18n::tr("Full size"));
-    crate::widgets::register(ui, "check:exportFullSize", r_full.rect);
+    check(ui, "check:exportFullSize", "Full size", full);
     if !*full {
         let before = r.mode;
-        if choice_combo(ui, "Resize to", "exportResizeMode", &MODES, &mut r.mode) {
-            // a sensible value for the new unit
+        choice_combo(ui, "Resize to", "exportResizeMode", &MODES, &mut r.mode);
+        if r.mode != before {
+            // A sensible value for the new unit.
             r.value = match r.mode {
                 R::Megapixels => 12.0,
                 R::Percent => 50.0,
@@ -262,8 +415,7 @@ pub(super) fn export_size(ui: &mut egui::Ui, full: &mut bool, r: &mut lightcraft
                 r.height = h as u32;
             }
         }
-        let c = ui.checkbox(&mut r.dont_enlarge, crate::i18n::tr("Don't enlarge"));
-        crate::widgets::register(ui, "check:exportDontEnlarge", c.rect);
+        check(ui, "check:exportDontEnlarge", "Don't enlarge", &mut r.dont_enlarge);
     }
     let mut p = *ppi as f64;
     if num(ui, &PPI, &mut p) {
@@ -420,3 +572,11 @@ mod tiff_lzw_note_tests {
         assert!(note_rect(&h).is_none(), "back to ZIP: the note goes");
     }
 }
+
+#[cfg(test)]
+#[path = "export/size_controls_flow_tests.rs"]
+mod size_controls_flow_tests;
+
+#[cfg(test)]
+#[path = "settings_group_checklist_flow_tests.rs"]
+mod settings_group_checklist_flow_tests;

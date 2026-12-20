@@ -241,7 +241,7 @@ fn step_set(s: &mut Session, step: isize) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "keyword.sets", "Keyword Sets", [], None, "{} → {sets: [{name, keywords}], current, keywords: the nine ⌥1–⌥9 apply}", always, |s, _| Ok(keyword_sets_json(s))),
+        cmd!(read "keyword.sets", "Keyword Sets", [], None, "{} → {sets: [{name, keywords}], current, keywords: the nine ⌥1–⌥9 apply}", always, |s, _| Ok(keyword_sets_json(s))),
         cmd!("keyword.useSet", "Use Keyword Set", [], None, "{name} (\"Recent Keywords\" = the recently added ones)", always, |s, p| {
             let name = str_param(p, "name").map(str::trim).unwrap_or(RECENT);
             s.keyword_set = if same_set(name, RECENT) || name.is_empty() {
@@ -431,7 +431,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(r)
             }
         ),
-        cmd!(query "keyword.list", "Keywords", [], None, "{} → [{name, path, count, children}] keyword tree (`a|b|c` keywords are hierarchical)", always, |s, _| {
+        cmd!(read "keyword.list", "Keywords", [], None, "{} → [{name, path, count, children}] keyword tree (`a|b|c` keywords are hierarchical)", always, |s, _| {
             Ok(serde_json::to_value(s.catalog.keyword_tree()).unwrap_or_default())
         }),
         cmd!(
@@ -508,7 +508,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Keyword",
             [],
             None,
-            "{keyword, name?: its new name (one level, not ending in `*`), synonyms?, includeOnExport?, exportContaining?, exportSynonyms?, person?} — what isn't given keeps its value",
+            "{keyword, name?: its new name (one level, not ending in `*`), synonyms?, includeOnExport?, exportContaining?, exportSynonyms?, person?} — what isn't given keeps its value. Text searches include synonyms even with exportSynonyms off. Use keyword: with a quoted phrase to match a whole synonym.",
             always,
             |s, p| {
                 let from = named_keyword(s, p, "keyword.edit")?;
