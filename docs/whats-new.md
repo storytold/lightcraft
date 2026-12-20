@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Profile Browser search
+- The Profile Browser has a search box pinned above its scrolling grid. It filters groups and cells by
+  the profile name or group shown, and Escape clears the filter (issue #5607).
+
 ### Previews are built once
 - Background preparation now builds previews at the same size as File ▸ Previews ▸ Build Standard-Sized Previews
   (the Settings → Performance size, else at least 2560 px), so that build skips them instead of rendering every one

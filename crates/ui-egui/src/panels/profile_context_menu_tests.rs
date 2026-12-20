@@ -28,6 +28,9 @@ fn harness() -> (Harness<'static, LightcraftApp>, String) {
             crate::widgets::take_registries(ui.ctx());
             app.hover_preview = None;
             let id = app.session.active().unwrap();
+            // the header (back, Import Profiles…, applied profile and search) sits above the scroll
+            // area, as in right.rs
+            crate::panels::profiles::chrome(app, ui, id);
             egui::ScrollArea::vertical().show(ui, |ui| show_with_thumbnail(app, ui, id, |_, _, _, _, _, _| {}));
             (app.widgets, app.widget_hits) = crate::widgets::take_registries(ui.ctx());
         },

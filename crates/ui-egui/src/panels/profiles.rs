@@ -17,6 +17,32 @@ use crate::{HoverPreview, LightcraftApp};
 
 /// Thumbnail columns.
 const COLUMNS: usize = 2;
+/// Widget id of the search field (registered for tests and the control channel).
+const SEARCH: &str = "profileSearch";
+
+/// The browser's search text, kept from one pass of the open panel to the next.
+#[derive(Clone, Default)]
+struct ProfileSearch {
+    query: String,
+    /// The last pass in which the field drew, so closing the panel forgets the filter.
+    pass: u64,
+}
+
+fn search_state_id() -> egui::Id {
+    egui::Id::unique("profileBrowserSearch")
+}
+
+/// The browser's search state for this pass: kept only across adjacent passes, so closing the
+/// panel for a pass forgets the filter; its pass is stamped to the current one.
+fn search_state(ui: &egui::Ui) -> ProfileSearch {
+    let pass = ui.ctx().cumulative_pass_nr();
+    let mut search = ui
+        .data(|m| m.get_temp::<ProfileSearch>(search_state_id()))
+        .filter(|search| search.pass == pass || search.pass.checked_add(1) == Some(pass))
+        .unwrap_or_default();
+    search.pass = pass;
+    search
+}
 
 /// Texture long edge (px) for a `cw` × `th`-point cell at `ppp`, for the photo's **shown** size
 /// `w` × `h` (`Photo::shown_size`: orientation and crop applied, as `variant_job` renders), snapped
@@ -64,16 +90,10 @@ impl Held {
     }
 }
 
-pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
-    show_with_thumbnail(app, ui, id, paint_thumbnail);
-}
-
-fn show_with_thumbnail(
-    app: &mut LightcraftApp,
-    ui: &mut egui::Ui,
-    id: PhotoId,
-    thumbnail: impl Fn(&mut LightcraftApp, &egui::Painter, PhotoId, &DevelopSettings, Rect, usize),
-) {
+/// The Profile Browser's chrome: back + title, the applied profile and its amount, and the
+/// search field. Drawn above the panel's `ScrollArea` (see `right.rs`), so the search stays at
+/// the top of the window while a film pack scrolls beneath it.
+pub fn chrome(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let d = (*app.session.develop_of(id).unwrap_or_default()).clone();
     // header: back + title
@@ -103,21 +123,94 @@ fn show_with_thumbnail(
         ui.add_space(6.0);
     }
     divider(ui);
+    // search: narrows the groups and cells by name or group (a film pack is hundreds of rows)
+    search_field(ui);
+}
+
+/// The search field inside the browser chrome.
+fn search_field(ui: &mut egui::Ui) {
+    let field_id = crate::text_field::id(SEARCH);
+    let mut search = search_state(ui);
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.add_space(crate::widgets::PANEL_LEFT);
+        let search_width = (ui.available_width() - crate::widgets::PANEL_RIGHT).max(80.0);
+        let response = crate::text_field::TextField::singleline(SEARCH, &mut search.query)
+            .hint(crate::i18n::tr("Search Profiles"))
+            .width(search_width)
+            .select_on_focus(true)
+            .show(ui);
+        if real {
+            // Escape clears the filter (issue #5607), not only the in-progress edit: TextField
+            // restores the pre-edit string, and a committed query with no edit left reports no
+            // ending at all (the Cancel intent stays with the focused stop), so accept both.
+            let escaped =
+                response.cancelled() || crate::shortcuts::take_focused_cancel(ui.ctx(), |rec| rec.stop.id == field_id || rec.stop.root == field_id);
+            if escaped {
+                search.query.clear();
+                crate::text_field::blur(ui.ctx(), SEARCH);
+            }
+            ui.data_mut(|m| m.insert_temp(search_state_id(), search.clone()));
+        }
+    });
+    ui.add_space(6.0);
+}
+
+/// Context-free case folding: per-character lowercasing avoids the Greek final-sigma context
+/// rule, and a final sigma (`ς`) folds to `σ`, so the query and displayed labels compare under
+/// the same folding.
+fn fold_case(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect()
+}
+
+fn query_from(ui: &egui::Ui) -> String {
+    fold_case(search_state(ui).query.trim())
+}
+
+pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    show_with_thumbnail(app, ui, id, paint_thumbnail);
+}
+
+/// The scrolling body: group headers and virtualized cells. The chrome (title, applied
+/// profile, search) is drawn above the scroll area — see [`chrome`].
+fn show_with_thumbnail(
+    app: &mut LightcraftApp,
+    ui: &mut egui::Ui,
+    id: PhotoId,
+    thumbnail: impl Fn(&mut LightcraftApp, &egui::Painter, PhotoId, &DevelopSettings, Rect, usize),
+) {
+    let d = (*app.session.develop_of(id).unwrap_or_default()).clone();
+    let query = query_from(ui);
+    // Match what the cells show: built-in names and groups are translated (`profile_label` /
+    // `builtin_label`); imported LUT names and folders stay as written on disk.
+    let matches = |p_id: &str, name: &str, group: &str| -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        let builtin = lightcraft_engine::presets::profile(p_id).is_some();
+        let shown_name = crate::i18n::profile_label(p_id, name);
+        let shown_group = crate::i18n::builtin_label(group, builtin);
+        fold_case(shown_name).contains(&query) || fold_case(shown_group).contains(&query)
+    };
     // (title, cell tag, imported LUT folder, profiles)
     let mut sections: Vec<(&str, &str, bool, Vec<(String, String, String)>)> = Vec::new();
     // (the profiles this photo can take: an imported one made for another camera is left out, its favourite kept for
     // a photo from its camera)
-    let favs = app.session.offered_shortcuts(&app.session.profile_favorites);
+    let favs: Vec<(String, String, String)> =
+        app.session.offered_shortcuts(&app.session.profile_favorites).into_iter().filter(|(p_id, name, group)| matches(p_id, name, group)).collect();
     if !favs.is_empty() {
         sections.push(("Favorites", "fav", false, favs));
     }
     for g in profile_groups() {
-        sections.push((
-            g,
-            "",
-            false,
-            PROFILES.iter().filter(|p| p.group == g).map(|p| (p.id.to_string(), p.name.to_string(), p.group.to_string())).collect(),
-        ));
+        let list: Vec<(String, String, String)> = PROFILES
+            .iter()
+            .filter(|p| p.group == g)
+            .filter(|p| matches(p.id, p.name, p.group))
+            .map(|p| (p.id.to_string(), p.name.to_string(), p.group.to_string()))
+            .collect();
+        if !list.is_empty() {
+            sections.push((g, "", false, list));
+        }
     }
     // imported profile groups: LUT folders, then camera profiles (those made for another camera than this photo's left
     // out)
@@ -129,8 +222,11 @@ fn show_with_thumbnail(
         }
     }
     for g in &lut_groups {
-        let profiles = imported.iter().filter(|p| &p.2 == g).cloned().collect();
-        sections.push((g.as_str(), "", true, profiles));
+        let profiles: Vec<(String, String, String)> =
+            imported.iter().filter(|p| &p.2 == g).filter(|(p_id, name, group)| matches(p_id, name, group)).cloned().collect();
+        if !profiles.is_empty() {
+            sections.push((g.as_str(), "", true, profiles));
+        }
     }
     // Only the cells in view are laid out and given thumbnails: a film pack of a few hundred
     // imported LUTs would otherwise build and hash a variant job for every profile every frame.
@@ -209,21 +305,24 @@ fn show_with_thumbnail(
     let last_hover_id = egui::Id::unique("last-profile-hover");
     let pointer_in_profiles = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| ui.max_rect().contains(pos));
     if pointer_in_profiles {
+        // A profile the browser no longer offers the photo (re-imported for another camera since,
+        // deleted) or the search filter hides must not come back in the loupe: the cell that
+        // saved the hover is gone, so nothing would clear the entry otherwise.
         if app.hover_preview.is_none()
             && let Some((saved_id, saved_profile_id)) = ui.data(|m| m.get_temp::<(PhotoId, String)>(last_hover_id))
             && saved_id == id
         {
-            // (only a profile the browser still offers this photo: one imported again for another camera since, or
-            // deleted, is no longer in the list, so its preview and label go with it)
-            match app.session.profile_info(&saved_profile_id).filter(|_| app.session.profile_fits_photo(&saved_profile_id, id)) {
-                Some((p_name, _)) => {
-                    let s = with_profile_id(&d, &saved_profile_id);
-                    app.hover_preview = Some(HoverPreview {
-                        label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(&saved_profile_id, p_name)),
-                        settings: s,
-                    });
-                }
-                None => ui.data_mut(|m| m.remove::<(PhotoId, String)>(last_hover_id)),
+            if let Some((p_name, p_group)) = app.session.profile_info(&saved_profile_id)
+                && app.session.profile_fits_photo(&saved_profile_id, id)
+                && matches(&saved_profile_id, p_name, p_group)
+            {
+                let s = with_profile_id(&d, &saved_profile_id);
+                app.hover_preview = Some(HoverPreview {
+                    label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(&saved_profile_id, p_name)),
+                    settings: s,
+                });
+            } else {
+                ui.data_mut(|m| m.remove::<(PhotoId, String)>(last_hover_id));
             }
         }
     } else {
