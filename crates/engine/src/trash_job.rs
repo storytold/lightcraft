@@ -38,7 +38,7 @@ use crate::availability::Availability;
 use crate::cmd::bad;
 use crate::rename::MoveFs;
 use crate::sidecar::{SidecarNaming, sidecar_path};
-use crate::trash::{Bin, BinError, Listing, Ran, SidecarOwners, Taken, TrashHere, TrashStep, Trashed, Whereabouts, proven_alias};
+use crate::trash::{Bin, BinError, Listing, Ran, SharedRestore, SidecarOwners, Taken, TrashHere, TrashStep, Trashed, Whereabouts, proven_alias};
 use crate::{EngineError, Result, Session};
 
 /// From this many originals gone from one folder, the folder is listed once instead of probed per
@@ -1396,6 +1396,7 @@ impl TrashWork {
                 }
             }
         }
+        let mut retained = HashSet::new();
         for id in &removed {
             let Some(group) = groups.get_mut(id) else { continue };
             if group.original.now == Whereabouts::Erased {
@@ -1411,16 +1412,28 @@ impl TrashWork {
             let (restored, note) = group.restore_shared(&candidates, bin, &mut back);
             moved.availability.files_found(&back);
             if let Some(why) = note {
-                unconfirmed += group.files().filter(|t| matches!(t.now, Whereabouts::At { .. }) && !t.still_trashed()).count();
                 failed.push(json!({"id": id.0, "path": group.original.from, "why": why}));
-            }
-            if restored {
-                shared.insert(*id);
-                if group.sidecars.is_empty() {
-                    groups.remove(id);
+                if !matches!(restored, SharedRestore::Retained) {
+                    unconfirmed += group.files().filter(|t| matches!(t.now, Whereabouts::At { .. }) && !t.still_trashed()).count();
                 }
             }
+            match restored {
+                SharedRestore::Retained => {
+                    // A group may have passed to an heir above. Keep everyone who was to leave with it.
+                    retained.insert(*owner.get(id).unwrap_or(id));
+                    stranded += group.files().filter(|t| t.still_trashed()).count();
+                    groups.remove(id);
+                }
+                SharedRestore::Shared => {
+                    shared.insert(*id);
+                    if group.sidecars.is_empty() {
+                        groups.remove(id);
+                    }
+                }
+                SharedRestore::Unshared => {}
+            }
         }
+        removed.retain(|id| !retained.contains(owner.get(id).unwrap_or(id)));
         let taken: Vec<Taken> = removed.iter().filter_map(|id| groups.remove(id)).collect();
         // (whatever is left belongs to no photo leaving: back where it was)
         for (id, group) in groups {
@@ -1440,7 +1453,7 @@ impl TrashWork {
         if removed.is_empty() {
             // Report files that remain out even when no photos left the library. A stop or
             // a disk without a Trash also returns a result so the caller can report it.
-            if failed.is_empty() || !no_trash.is_empty() || erased > 0 || trashed > 0 || rollback_problem.is_some() {
+            if failed.is_empty() || !no_trash.is_empty() || erased > 0 || trashed > 0 || rollback_problem.is_some() || !retained.is_empty() {
                 return Ok(json!({
                     "removed": 0, "trashed": trashed, "erased": erased, "missing": 0, "shared": 0, "sidecarsLeft": 0,
                     "noTrash": no_trash, "failed": failed, "skipped": browsed, "stopped": stopped

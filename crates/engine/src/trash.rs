@@ -307,6 +307,14 @@ pub(crate) struct Taken {
     pub sidecars: Vec<Trashed>,
 }
 
+pub(crate) enum SharedRestore {
+    /// No alias was proved and the original remains out.
+    Unshared,
+    Shared,
+    /// The probe put the original back and the second move failed. Its photos stay.
+    Retained,
+}
+
 impl Taken {
     /// The original, then its sidecars.
     pub(crate) fn files(&self) -> impl Iterator<Item = &Trashed> {
@@ -315,11 +323,11 @@ impl Taken {
 
     /// Put the original back to verify that a surviving photo can use it. The candidates may
     /// include case variants whose identity can only be checked once the entry exists again.
-    pub(crate) fn restore_shared(&mut self, candidates: &[PathBuf], bin: &dyn Bin, back: &mut Vec<PathBuf>) -> (bool, Option<String>) {
+    pub(crate) fn restore_shared(&mut self, candidates: &[PathBuf], bin: &dyn Bin, back: &mut Vec<PathBuf>) -> (SharedRestore, Option<String>) {
         let mut undone = Undone::default();
         let mut found = Vec::new();
         let Place::Back(original) = undone.put(&self.original, &self.aliases, bin, &mut found) else {
-            return (false, undone.note());
+            return (SharedRestore::Unshared, undone.note());
         };
         let mut shared = false;
         for path in candidates.iter().filter(|path| proven_alias(&original.origin, path)) {
@@ -330,7 +338,7 @@ impl Taken {
             let (taken, went) = take_again(&original, bin);
             self.original = taken;
             if went {
-                return (false, None);
+                return (SharedRestore::Unshared, None);
             }
             back.extend(found);
             for sidecar in &mut self.sidecars {
@@ -342,12 +350,12 @@ impl Taken {
             if let Some(note) = undone.note() {
                 why.push_str(&format!("; {note}"));
             }
-            return (false, Some(why));
+            return (SharedRestore::Retained, Some(why));
         }
         back.extend(found);
         self.original.now = Whereabouts::Shared;
         self.sidecars.retain(|sidecar| matches!(undone.put(sidecar, &[], bin, back), Place::Out(_)));
-        (true, undone.note())
+        (SharedRestore::Shared, undone.note())
     }
 }
 
@@ -386,7 +394,7 @@ pub(crate) struct Ran {
     pub next: TrashStep,
     /// A sentence saying what was not done, when not everything was.
     pub note: Option<String>,
-    /// The files it really put back where they were (not those that never left).
+    /// Paths to refresh after a successful put-back.
     pub back: Vec<PathBuf>,
     /// Files a put-back operation left in the Trash.
     pub still_trashed: usize,
@@ -421,7 +429,13 @@ impl Undone {
                 match put {
                     Ok(()) => {
                         back.push(t.origin.clone());
-                        back.extend(std::iter::once(&t.from).chain(aliases).filter(|p| **p != t.origin && proven_alias(&t.origin, p)).cloned());
+                        // A catalog spelling may still be missing if the restored entry is a dangling link.
+                        back.extend(
+                            std::iter::once(&t.from)
+                                .chain(aliases)
+                                .filter(|p| **p != t.origin && (proven_alias(&t.origin, p) || !p.exists()))
+                                .cloned(),
+                        );
                         return Place::Back(Restored::at(t));
                     }
                     Err(e) => {

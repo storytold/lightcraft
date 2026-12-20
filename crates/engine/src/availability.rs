@@ -157,28 +157,35 @@ impl Availability {
     /// keeping a "gone" answer until the next check. Wakes the UI when that changes an answer.
     /// No effect in synchronous mode, which checks every time.
     pub fn found(&self, path: &str) {
+        self.record_presence(path, true);
+    }
+
+    fn record_presence(&self, path: &str, present: bool) {
         let Some(wake) = &self.background else { return };
         let changed = {
             let mut st = lock(&self.state);
             if st.in_flight.as_deref() == Some(path) {
                 st.in_flight = None;
             }
-            let was_gone = st.gone.remove(path);
-            if was_gone {
+            let gone_changed = if present { st.gone.remove(path) } else { st.gone.insert(path.to_string()) };
+            if gone_changed {
                 st.gone_generation += 1;
             }
-            let before = st.known.insert(path.to_string(), (true, std::time::Instant::now()));
-            was_gone || before.map_or_else(|| st.queued.get(path) == Some(&true), |(there, _)| !there)
+            let before = st.known.insert(path.to_string(), (present, std::time::Instant::now()));
+            gone_changed || before.map_or_else(|| st.queued.get(path) == Some(&true), |(there, _)| there != present)
         };
         if changed {
             wake();
         }
     }
 
-    /// Publish the paths that a file operation successfully restored.
+    /// Refresh availability after a restore. A restored symlink may have lost its target.
     pub(crate) fn files_found(&self, paths: &[std::path::PathBuf]) {
+        if self.background.is_none() {
+            return;
+        }
         for path in paths.iter().filter_map(|p| p.to_str()) {
-            self.found(path);
+            self.record_presence(path, fs_exists(path));
         }
     }
 

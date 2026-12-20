@@ -1380,6 +1380,35 @@ fn an_undo_that_puts_a_file_back_says_so_to_the_availability_cache() {
     assert_ne!(s.media.availability.gone_generation(), before, "what the grid shows is redrawn");
 }
 
+#[cfg(unix)]
+#[test]
+fn undo_restores_a_dangling_symlink_and_reports_its_photo_missing() {
+    let dir = Scratch::new("undo-dangling-link");
+    let target = dir.file("target.jpg", "A");
+    std::fs::create_dir(dir.at("real")).unwrap();
+    std::os::unix::fs::symlink(dir.at("real"), dir.at("linked")).unwrap();
+    let origin = dir.at("real/a.jpg");
+    let linked = dir.at("linked/a.jpg");
+    std::os::unix::fs::symlink(&target, &origin).unwrap();
+    let mut s = session(&dir);
+    s.media.availability.run_in_background(Arc::new(|| {}));
+    s.media.availability.found(&linked);
+    let id = add(&mut s, &linked);
+    assert_eq!(trash(&mut s, &[id])["trashed"], 1);
+    std::fs::remove_file(&target).unwrap();
+    cache_missing(&s, std::slice::from_ref(&origin));
+
+    assert_eq!(s.execute("edit.undo", &json!({})).unwrap()["undone"], "Move Photo's Files to Trash");
+    assert!(has(&s, id));
+    assert_eq!(std::fs::read_link(&linked).unwrap(), PathBuf::from(target));
+    assert!(s.media.availability.is_gone(&origin));
+    assert!(s.media.availability.is_offline(&linked));
+
+    assert_eq!(s.execute("edit.redo", &json!({})).unwrap()["redone"], "Move Photo's Files to Trash");
+    assert!(!has(&s, id) && std::fs::symlink_metadata(&linked).is_err());
+    assert_eq!(in_bin(&dir).len(), 1);
+}
+
 /// A Trash that stops the work after a chosen file went to it.
 struct CancelOnTrash {
     inner: FolderBin,
@@ -2182,6 +2211,45 @@ fn a_new_missing_case_variant_keeps_an_original_only_on_a_case_insensitive_disk(
     assert_eq!((r["shared"].as_u64(), r["trashed"].as_u64()), (Some(u64::from(is_alias)), Some(u64::from(!is_alias))), "{r}");
     assert_eq!(exists(&upper), is_alias);
     assert!(has(&s, other) && !has(&s, id.0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_second_move_after_an_alias_probe_keeps_all_photos_of_the_original() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("failed-case-probe");
+    let original = dir.file("IMG.jpg", "original");
+    let sidecar = dir.file("IMG.xmp", "sidecar");
+    let blocked = dir.file("IMG.jpg.xmp", "old sidecar");
+    let lower = dir.at("img.jpg");
+    assert!(!exists(&lower));
+    let bin = bin(&dir);
+    let mut s = Session::new();
+    s.trash = bin.clone();
+    let ids = [PhotoId(add(&mut s, &original)), PhotoId(add(&mut s, &original))];
+    let stop = AtomicBool::new(false);
+    let mut plan = TrashPlan::new(&s, &ids, C).unwrap();
+    let survey = plan.survey(&stop, None);
+    plan.resolve(&s, &survey).unwrap();
+    let work = plan.work_real(survey, &HashSet::new(), &stop, None);
+    assert_eq!(in_bin(&dir).len(), 3);
+    let other = add(&mut s, &lower);
+    let before = s.undo.len();
+    std::fs::write(&blocked, "new sidecar").unwrap();
+    bin.closed.store(true, Ordering::Relaxed);
+
+    let r = work.finish(&mut s, C).unwrap();
+    assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64(), r["shared"].as_u64()), (Some(0), Some(1), Some(0)), "{r}");
+    let why = r["failed"][0]["why"].as_str().unwrap();
+    assert!(why.contains("could not be moved to the Trash again") && why.contains("1 file could not be put back"), "{r}");
+    assert!(ids.iter().all(|id| has(&s, id.0)) && has(&s, other));
+    assert_eq!(s.undo.len(), before);
+    assert_eq!(std::fs::read_to_string(&original).unwrap(), "original");
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "sidecar");
+    assert_eq!(std::fs::read_to_string(&blocked).unwrap(), "new sidecar");
+    let left = in_bin(&dir);
+    assert_eq!(left.len(), 1);
+    assert!(left[0].ends_with("IMG.jpg.xmp"));
 }
 
 #[cfg(unix)]
