@@ -38,17 +38,18 @@ plane. For a 24 MP global blur this transfers 96 MB instead of reading and
 writing 288 MB of scene-linear RGB each way. A linear-stage cache hit skips
 the pass entirely.
 
-The GPU builds one weighted grid at a time, filters it with a disc and blends
-adjacent levels into the output. Grids follow the full image origin when the
-renderer zooms. The two reusable grid buffers take 28 bytes per cell of the
-largest grid. The strength plane and output take another 16 bytes per pixel.
-These figures exclude the input, staging buffers and pooled allocations.
+The GPU reuses one weighted grid to build four disc-filtered levels. The grids
+follow the full image origin when the renderer zooms. A single pass samples
+the two levels around each pixel’s blur strength and writes the result back
+to the linear image. The strength plane takes 4 bytes per pixel, the weighted
+grid takes 16 bytes per cell of the largest level, and the filtered levels
+take 12 bytes per cell in total. These figures exclude the input, staging
+buffers and pooled allocations.
 
-Masks run in order. The renderer keeps the original RGB until the last pass
-succeeds. If an edit needs the current image to evaluate a mask (for example
-a luminance range or Auto Mask), or a grid exceeds device limits, the CPU
-replays the stack from that original. This preserves the result when a later
-mask depends on pixels changed by an earlier blur.
+Masks run in order. A single blur pass checks its buffer limits before
+changing any pixels. With multiple passes the renderer also keeps one RGB
+copy, so if a later mask needs image data (for example a luminance range
+or Auto Mask), the CPU can replay the stack from the original.
 
 ## Backends, environment variables and troubleshooting (issue #136)
 wgpu loads the driver of **every** backend in an instance's set while it enumerates adapters — even

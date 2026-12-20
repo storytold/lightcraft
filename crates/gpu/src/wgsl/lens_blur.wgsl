@@ -1,13 +1,24 @@
 // Weighted cells, fractional disc blur, and reconstruction for pipeline/src/lens_blur.rs.
-// P holds the batch bounds, image and grid dimensions, grid scale and shift, level
-// and level count, CoC weight bounds, highlight gain, minimum weight, and disc radius.
+// P starts with batch bounds and image width. Gather and disc then take image height,
+// one grid, CoC weight bounds, gain, minimum weight and radius. Compose takes the
+// level count followed by all grid parameters in level order.
+
+struct LensGrid {
+    size: vec2<u32>,
+    scale: u32,
+    shift: vec2<u32>,
+    offset: u32,
+}
+
+fn lens_grid(at: u32) -> LensGrid {
+    return LensGrid(vec2<u32>(pu(at), pu(at + 1u)), pu(at + 2u), vec2<u32>(pu(at + 3u), pu(at + 4u)), pu(at + 5u));
+}
 
 fn cell_bounds(i: u32) -> vec4<u32> {
-    let cell = vec2<u32>(i % pu(4), i / pu(4));
-    let scale = pu(6);
-    let shift = vec2<u32>(pu(7), pu(8));
-    let lo = max(cell * scale, shift) - shift;
-    let hi = min((cell + vec2<u32>(1u)) * scale - shift, vec2<u32>(pu(2), pu(3)));
+    let g = lens_grid(4u);
+    let cell = vec2<u32>(i % g.size.x, i / g.size.x);
+    let lo = max(cell * g.scale, g.shift) - g.shift;
+    let hi = min((cell + vec2<u32>(1u)) * g.scale - g.shift, vec2<u32>(pu(2), pu(3)));
     return vec4<u32>(lo, hi);
 }
 
@@ -19,8 +30,8 @@ fn weighted_pixel(i: u32) -> vec4<f32> {
     if any((bitcast<vec3<u32>>(rgb) & exponent) == exponent) {
         return vec4<f32>(0.0);
     }
-    let weight = pf(14) + sstep(pf(11), pf(12), coc[i]);
-    let gain = 1.0 + pf(13) * sstep(0.5, 1.0, lum2020(rgb));
+    let weight = pf(13) + sstep(pf(10), pf(11), coc[i]);
+    let gain = 1.0 + pf(12) * sstep(0.5, 1.0, lum2020(rgb));
     return vec4<f32>(rgb * (gain * weight), weight);
 }
 
@@ -75,11 +86,12 @@ fn lens_disc(@builtin(global_invocation_id) id: vec3<u32>) {
     if i >= pu(1) {
         return;
     }
-    let w = i32(pu(4));
-    let h = i32(pu(5));
-    let x = i32(i % pu(4));
-    let y = i32(i / pu(4));
-    let rho = pf(15);
+    let g = lens_grid(4u);
+    let w = i32(g.size.x);
+    let h = i32(g.size.y);
+    let x = i32(i % g.size.x);
+    let y = i32(i / g.size.x);
+    let rho = pf(14);
     let n = i32(floor(rho));
     var acc = vec4<f32>(0.0);
     for (var dy = max(-n, -y); dy <= min(n, h - 1 - y); dy++) {
@@ -106,29 +118,30 @@ fn lens_disc(@builtin(global_invocation_id) id: vec3<u32>) {
     if acc.w > 0.0 {
         rgb = acc.xyz / acc.w;
     }
-    let j = 3u * i;
+    let j = g.offset + 3u * i;
     blurred[j] = rgb.x;
     blurred[j + 1u] = rgb.y;
     blurred[j + 2u] = rgb.z;
 }
 
-fn grid_rgb(p: vec2<i32>) -> vec3<f32> {
-    let last = vec2<i32>(i32(pu(4)), i32(pu(5))) - vec2<i32>(1);
+fn grid_rgb(p: vec2<i32>, g: LensGrid) -> vec3<f32> {
+    let last = vec2<i32>(g.size) - vec2<i32>(1);
     let q = vec2<u32>(clamp(p, vec2<i32>(0), last));
-    let j = 3u * (q.y * pu(4) + q.x);
+    let j = g.offset + 3u * (q.y * g.size.x + q.x);
     return vec3<f32>(blurred[j], blurred[j + 1u], blurred[j + 2u]);
 }
 
-fn sample_level(p: vec2<u32>) -> vec3<f32> {
-    let center = vec2<f32>(p + vec2<u32>(pu(7), pu(8))) + vec2<f32>(0.5);
-    let at = center / f32(pu(6)) - vec2<f32>(0.5);
+fn sample_level(p: vec2<u32>, level: u32) -> vec3<f32> {
+    let g = lens_grid(4u + 6u * (level - 1u));
+    let center = vec2<f32>(p + g.shift) + vec2<f32>(0.5);
+    let at = center / f32(g.scale) - vec2<f32>(0.5);
     let base = floor(at);
     let frac = at - base;
     let xy = vec2<i32>(base);
-    let a = grid_rgb(xy);
-    let b = grid_rgb(xy + vec2<i32>(1, 0));
-    let c = grid_rgb(xy + vec2<i32>(0, 1));
-    let d = grid_rgb(xy + vec2<i32>(1, 1));
+    let a = grid_rgb(xy, g);
+    let b = grid_rgb(xy + vec2<i32>(1, 0), g);
+    let c = grid_rgb(xy + vec2<i32>(0, 1), g);
+    let d = grid_rgb(xy + vec2<i32>(1, 1), g);
     let top = a + (b - a) * frac.x;
     let bottom = c + (d - c) * frac.x;
     return top + (bottom - top) * frac.y;
@@ -140,25 +153,30 @@ fn lens_compose(@builtin(global_invocation_id) id: vec3<u32>) {
     if i >= pu(1) {
         return;
     }
-    let level = pu(9);
-    let t = clamp(coc[i], 0.0, 1.0) * f32(pu(10));
-    let lower = min(u32(t), pu(10) - 1u);
-    if level != lower && level != lower + 1u {
+    let levels = pu(3);
+    let t = clamp(coc[i], 0.0, 1.0) * f32(levels);
+    if t == 0.0 {
         return;
     }
     let j = 3u * i;
-    var rgb = sample_level(vec2<u32>(i % pu(2), i / pu(2)));
-    // Keep the lower sample in the output until the next level supplies the upper sample.
-    if level == lower + 1u {
-        var a: vec3<f32>;
+    let p = vec2<u32>(i % pu(2), i / pu(2));
+    var rgb: vec3<f32>;
+    if t == f32(levels) {
+        rgb = sample_level(p, levels);
+    } else {
+        let lower = min(u32(t), levels - 1u);
         if lower == 0u {
-            a = vec3<f32>(src[j], src[j + 1u], src[j + 2u]);
+            rgb = vec3<f32>(src[j], src[j + 1u], src[j + 2u]);
         } else {
-            a = vec3<f32>(dst[j], dst[j + 1u], dst[j + 2u]);
+            rgb = sample_level(p, lower);
         }
-        rgb = a + (rgb - a) * (t - f32(lower));
+        let blend = t - f32(lower);
+        if blend != 0.0 {
+            let upper = sample_level(p, lower + 1u);
+            rgb = rgb + (upper - rgb) * blend;
+        }
     }
-    dst[j] = rgb.x;
-    dst[j + 1u] = rgb.y;
-    dst[j + 2u] = rgb.z;
+    src[j] = rgb.x;
+    src[j + 1u] = rgb.y;
+    src[j + 2u] = rgb.z;
 }

@@ -1222,20 +1222,21 @@ fn linear(
     if !lightcraft_pipeline::lens_blur::renders(s, lightcraft_pipeline::masks::max_masks(&plan.frame, w, h)) {
         return img;
     }
-    // Keep the original until every mask succeeds. A later image-dependent mask
-    // must see the earlier passes exactly once when we replay the stack on the CPU.
     device_lens_blur(cx, img, plan).unwrap_or_else(|original| host_lens_blur(cx, &original, plan))
 }
 
-/// A supported stack can still be a no-op at preview scale (all radii below half a pixel).
-fn device_lens_blur(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Result<Buf, Buf> {
-    let (w, h) = (plan.w, plan.h);
-    let mut result = None;
+/// The linear image is private until it enters the cache. A single pass can overwrite it
+/// after preflight. For a stack, preserve the original so a later image-dependent mask
+/// can replay the whole stack on the CPU without applying earlier passes twice.
+fn device_lens_blur(cx: &mut Cx<'_>, mut img: Buf, plan: &Plan<'_>) -> Result<Buf, Buf> {
+    let mut original = None;
     let supported = lightcraft_pipeline::lens_blur::for_each_blur(plan, |coc, radius, boost, origin| {
-        result = lens_blur::blur(cx, result.as_ref().unwrap_or(&img), (w, h), coc, radius, boost, origin);
-        result.is_some()
+        if original.is_none() && lightcraft_pipeline::lens_blur::multiple_passes(plan) {
+            original = Some(cx.copy(&img));
+        }
+        lens_blur::blur(cx, &mut img, (plan.w, plan.h), coc, radius, boost, origin)
     });
-    if supported { Ok(result.unwrap_or(img)) } else { Err(img) }
+    if supported { Ok(img) } else { Err(original.unwrap_or(img)) }
 }
 
 fn host_lens_blur(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> Buf {
@@ -1964,15 +1965,18 @@ mod tests {
         let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
         lightcraft_pipeline::lens_blur::apply(&mut expected, &s, &plan.frame, plan.px_per_long, None);
         assert_ne!(expected.data, src.data);
-        let max_error = rgb_words(&actual).iter().zip(rgb_words(&expected)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
-        assert!(max_error < 1e-4, "linear RGB error {max_error}");
+        assert_eq!(actual.data.len(), expected.data.len());
+        for (a, b) in rgb_words(&actual).iter().zip(rgb_words(&expected)) {
+            assert!((a - b).abs() < 1e-4, "linear RGB mismatch: {a} vs {b}");
+        }
 
         // At a small radius RGB fits this limit, but the four-channel cell sums do not.
         s.lens_blur.amount = 5.0;
         {
             let _limit = crate::ctx::LimitOverride::new((w * h * 12) as u64);
-            assert!(run(&mut cx, &s).is_err());
+            let original = run(&mut cx, &s).err().expect("the grid exceeds the device limit");
             assert!(!crate::ctx::failed(), "preflight should leave the device usable");
+            assert_eq!(cx.read_rgb(&original, w, h).data, src.data);
         }
 
         let shape = MaskShape::LuminanceRange { lo: 0.2, hi: 0.8, lo_feather: 0.1, hi_feather: 0.1 };

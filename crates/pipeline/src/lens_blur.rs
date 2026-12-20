@@ -35,6 +35,8 @@ use crate::masks::{self, Mattes};
 
 /// The largest circle of confusion (Blur Amount 100), as a fraction of the long edge.
 pub const MAX_RADIUS: f64 = 0.035;
+/// The smallest blur radius that emits a pass, in output pixels.
+const MIN_RADIUS: f32 = 0.5;
 /// How far from the focus the blur reaches its full size at Transition 100, as a fraction of the
 /// long edge (a stand-in for depth: what is near the subject in the picture is usually near it in
 /// the scene too, as a lens renders a floor or a wall running away from it).
@@ -90,6 +92,10 @@ fn blurring_masks(s: &DevelopSettings, limit: usize) -> impl Iterator<Item = &Ma
 fn mask_radius_px(m: &Mask, px_per_long: f64) -> f32 {
     let r = m.adjust.lens_blur.clamp(0.0, 100.0) / 100.0 * MAX_RADIUS * px_per_long;
     if r.is_finite() { r.max(0.0) as f32 } else { 0.0 }
+}
+
+fn mask_passes(s: &DevelopSettings, limit: usize, px_per_long: f64) -> impl Iterator<Item = (&Mask, f32)> {
+    blurring_masks(s, limit).map(move |m| (m, mask_radius_px(m, px_per_long))).filter(|&(_, r)| r >= MIN_RADIUS)
 }
 
 /// The distance from the focus (output pixels) at which the blur is full; 0: a sharp cut.
@@ -360,6 +366,18 @@ pub fn apply_with(
     });
 }
 
+/// Whether the plan can emit multiple blur passes. An in-place GPU caller needs the original
+/// image for CPU fallback if a later pass fails after an earlier one changes the image.
+pub fn multiple_passes(plan: &crate::Plan<'_>) -> bool {
+    if plan.w.checked_mul(plan.h).is_none_or(|pixels| pixels == 0) {
+        return false;
+    }
+    let s = &plan.settings;
+    let limit = masks::max_masks(&plan.frame, plan.w, plan.h);
+    let mut local = mask_passes(s, limit, plan.px_per_long);
+    local.next().is_some() && (radius_px(s, plan.px_per_long) >= MIN_RADIUS || local.next().is_some())
+}
+
 /// Stream the global blur, then the ordered mask blurs, without reading the rendered image.
 ///
 /// Each pass receives a row-major plane of normalized circles of confusion, the maximum radius
@@ -403,25 +421,19 @@ impl BlurPasses<'_> {
         let at = |v: f64| if v.is_finite() && v > 0.0 { v.round() as usize } else { 0 };
         let origin = frame.view.map_or((0, 0), |v| (at(v.x), at(v.y)));
         let r = radius_px(s, px_per_long);
-        if r >= 0.5 {
+        if r >= MIN_RADIUS {
             let Some(mut focus) = crate::timed("lens blur focus", || focus_with((w, h), img.as_deref(), s, frame, mattes, subject)) else {
                 return false;
             };
             // The blur grows with the distance from what is in focus, as with depth.
             let ramp = crate::timed("lens blur transition", || transition_ramp(&focus, transition_px(s, px_per_long), px_per_long, origin));
-            for (i, f) in focus.data.iter_mut().enumerate() {
-                *f = (1.0 - *f) * ramp.as_ref().map_or(1.0, |r| r.at(i));
-            }
+            apply_ramp(&mut focus, ramp.as_ref(), |f| 1.0 - f);
             if !pass(img.as_deref_mut(), &focus.data, r, boost_of(s.lens_blur.boost), origin) {
                 return false;
             }
         }
         let ev = s.light.exposure as f32;
-        for m in blurring_masks(s, masks::max_masks(frame, w, h)) {
-            let r = mask_radius_px(m, px_per_long);
-            if r < 0.5 {
-                continue;
-            }
+        for (m, r) in mask_passes(s, masks::max_masks(frame, w, h), px_per_long) {
             let coc = {
                 let input = img.as_deref();
                 let log_l = input.map(|img| img.map(crate::local::log_lum));
@@ -434,15 +446,15 @@ impl BlurPasses<'_> {
             // blur is proportional to how far the strength is below Amount.
             let a = &m.adjust;
             let top = if a.amount.is_finite() { (a.amount / 100.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
-            for c in &mut coc.data {
+            coc.map_in_place(|c| {
                 let v = if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 };
-                *c = if a.lens_blur_outside { (top - v).max(0.0) } else { v };
-            }
+                if a.lens_blur_outside { (top - v).max(0.0) } else { v }
+            });
             let distance = transition_of(a.lens_blur_transition, px_per_long);
             if distance > 0.5 {
                 let sharp = coc.map(|c| 1.0 - c);
                 if let Some(ramp) = transition_ramp(&sharp, distance, px_per_long, origin) {
-                    coc.data.iter_mut().enumerate().for_each(|(i, c)| *c *= ramp.at(i));
+                    apply_ramp(&mut coc, Some(&ramp), |c| c);
                 }
             }
             if !pass(img.as_deref_mut(), &coc.data, r, boost_of(a.lens_blur_boost), origin) {
@@ -453,6 +465,16 @@ impl BlurPasses<'_> {
     }
 }
 
+/// Convert focus or mask coverage to blur strength and apply the distance falloff in one pass.
+fn apply_ramp(plane: &mut Plane, ramp: Option<&Ramp>, strength: impl Fn(f32) -> f32 + Sync + Send) {
+    crate::for_rows(&mut plane.data, plane.width, |y, row| {
+        for (x, value) in row.iter_mut().enumerate() {
+            let c = strength(*value);
+            *value = if c == 0.0 { 0.0 } else { c * ramp.map_or(1.0, |r| r.at(x, y)) };
+        }
+    });
+}
+
 /// How much of the full blur each pixel gets for its distance from the focus: [`EDGE_BLUR`] at
 /// the focus's edge, growing smoothly to all of it `d` pixels away.
 struct Ramp {
@@ -460,16 +482,15 @@ struct Ramp {
     dist: Plane,
     /// Pixels per cell.
     g: usize,
-    w: usize,
     d: f32,
     /// Where pixel (0, 0) sits in the grid (the grid follows the whole output's cells).
     shift: (usize, usize),
 }
 
 impl Ramp {
-    /// The share of the full blur pixel `i` (row-major in the window) gets.
-    fn at(&self, i: usize) -> f32 {
-        let (x, y) = (i % self.w.max(1) + self.shift.0, i / self.w.max(1) + self.shift.1);
+    /// The share of the full blur pixel `(x, y)` in the window gets.
+    fn at(&self, x: usize, y: usize) -> f32 {
+        let (x, y) = (x + self.shift.0, y + self.shift.1);
         let g = self.g as f32;
         // bilinear in the grid, cell centres at +0.5
         let (fx, fy) = (((x as f32 + 0.5) / g - 0.5).max(0.0), ((y as f32 + 0.5) / g - 0.5).max(0.0));
@@ -503,25 +524,27 @@ fn transition_ramp(focus: &Plane, d: f32, px_per_long: f64, origin: (usize, usiz
     // the grid covers the window shifted into the whole output's cells
     let (gw, gh) = ((w + shift.0).div_ceil(g), (h + shift.1).div_ceil(g));
     let mut dist = Plane::new(gw, gh);
-    let mut any = false;
-    for cy in 0..gh {
-        for cx in 0..gw {
-            let (mut sum, mut n) = (0.0f32, 0usize);
-            for vy in cy * g..((cy + 1) * g).min(h + shift.1) {
-                for vx in cx * g..((cx + 1) * g).min(w + shift.0) {
-                    let (Some(x), Some(y)) = (vx.checked_sub(shift.0), vy.checked_sub(shift.1)) else { continue };
-                    sum += focus.data.get(y * w + x).copied().unwrap_or(0.0);
-                    n += 1;
+    // Each grid cell averages a disjoint patch. Keep the row-major accumulation
+    // order within each cell so threshold decisions agree across thread counts.
+    crate::for_rows(&mut dist.data, gw, |cy, row| {
+        let y0 = (cy * g).saturating_sub(shift.1);
+        let y1 = ((cy + 1) * g - shift.1).min(h);
+        for (cx, cell) in row.iter_mut().enumerate() {
+            let x0 = (cx * g).saturating_sub(shift.0);
+            let x1 = ((cx + 1) * g - shift.0).min(w);
+            let mut sum = 0.0f32;
+            for y in y0..y1 {
+                if let Some(values) = focus.data.get(y * w + x0..y * w + x1) {
+                    for value in values {
+                        sum += value;
+                    }
                 }
             }
-            let inside = n > 0 && sum / n as f32 > 0.5;
-            any |= inside;
-            if let Some(c) = dist.data.get_mut(cy * gw + cx) {
-                *c = if inside { 0.0 } else { f32::MAX };
-            }
+            let count = (x1 - x0) * (y1 - y0);
+            *cell = if sum / count as f32 > 0.5 { 0.0 } else { f32::MAX };
         }
-    }
-    if !any {
+    });
+    if !dist.data.contains(&0.0) {
         return None;
     }
     let diag = std::f32::consts::SQRT_2;
@@ -557,7 +580,7 @@ fn transition_ramp(focus: &Plane, d: f32, px_per_long: f64, origin: (usize, usiz
             }
         }
     }
-    Some(Ramp { dist, g, w, d, shift })
+    Some(Ramp { dist, g, d, shift })
 }
 
 /// Blur `img` by a circle of confusion `coc · r` pixels per pixel (`coc` 0..1, one per pixel),

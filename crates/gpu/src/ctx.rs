@@ -34,7 +34,7 @@ const MODULES: &[Module] = &[
     },
     Module {
         src: include_str!("wgsl/lens_blur.wgsl"),
-        bindings: &[("src", false, "f32"), ("coc", false, "f32"), ("cells", true, "vec4<f32>"), ("blurred", true, "f32"), ("dst", true, "f32")],
+        bindings: &[("src", true, "f32"), ("coc", false, "f32"), ("cells", true, "vec4<f32>"), ("blurred", true, "f32")],
         entries: &["lens_gather", "lens_gather_group", "lens_disc", "lens_compose"],
     },
     Module {
