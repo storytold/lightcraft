@@ -1354,6 +1354,7 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
                     app.toast(ctx, crate::i18n::tr(if enabled { "Constrain Crop On" } else { "Constrain Crop Off" }));
                 }
             }
+            Err(_) if app.session.active().is_none() => {}
             Err(e) => app.toast_error(ctx, e),
         }
         return;
