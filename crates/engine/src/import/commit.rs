@@ -26,15 +26,18 @@ pub(super) struct Transfer {
     pub(super) path: String,
     pub(super) info: ProbeInfo,
     pub(super) sidecar: Option<crate::sidecar::SidecarData>,
+    pub(super) root: PathBuf,
     pub(super) dir: PathBuf,
     pub(super) how: How,
     /// Copy as DNG.
     pub(super) dng: bool,
-    /// [`ImportOptions::backup`]: (the destination root `dir` is inside, the backup folder).
-    pub(super) backup: Option<(PathBuf, PathBuf)>,
+    /// [`ImportOptions::backup`]: the backup folder.
+    pub(super) backup: Option<PathBuf>,
 }
 
 pub(super) enum How {
+    /// Auto Import may already have placed this file before a catalog error.
+    Watched { previous: Option<super::watch::Placement>, calendar: bool },
     /// A verified copy, under `name` (default: the file's own).
     Copy { name: Option<String> },
     /// Move: placed (linked or copied) without touching the source; with the shared stem sidecar
@@ -95,7 +98,7 @@ pub(super) fn run_transfers(
         }
         let path = t.path.clone();
         // last-resort guard: a panic is this file's failure, not the import's
-        let item = crate::guard::catch("import", || run_transfer(t, file_bytes)).unwrap_or_else(|e| PreparedItem::Failed(path, e));
+        let item = crate::guard::catch("import", || run_transfer(t, file_bytes)).unwrap_or_else(|e| PreparedItem::TransferFailed(path, e));
         done.fetch_add(1, Relaxed);
         Some(item)
     };
@@ -142,7 +145,7 @@ pub(super) fn run_transfers(
 
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
-    let Transfer { path, mut info, sidecar, dir, how, dng, backup } = t;
+    let Transfer { path, mut info, sidecar, root, dir, how, dng, backup } = t;
     let mut placed = None;
     let mut converted = false;
     let copied = matches!(how, How::Copy { .. });
@@ -153,11 +156,15 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
                 placed = Some(pl);
                 dst
             }
-            Err(e) => return PreparedItem::Failed(path, e),
+            Err(e) => return PreparedItem::TransferFailed(path, e),
+        },
+        How::Watched { previous, calendar } => match super::watch::copy(&path, &root, &dir, previous, info.content_hash.as_deref(), calendar) {
+            Ok(p) => p,
+            Err(e) => return PreparedItem::TransferFailed(path, e),
         },
         How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
             Ok(p) => p,
-            Err(e) => return PreparedItem::Failed(path, e),
+            Err(e) => return PreparedItem::TransferFailed(path, e),
         },
     };
     if dng {
@@ -182,9 +189,8 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
     if copied {
         written.extend(crate::import_move::Written::of(Path::new(&stored)));
     }
-    let backup = backup.map(|(root, to)| {
-        back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }, &mut written)
-    });
+    let backup = backup
+        .map(|to| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }, &mut written));
     PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read: None, scan: None }))
 }
 
@@ -310,6 +316,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
     let mut restored = std::collections::HashSet::new();
     let mut existing_by_hash = None;
     let mut held_paths = None;
+    let finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
     for it in prepared.items {
         match it {
             PreparedItem::Promote(id, fresh) => {
@@ -381,7 +388,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     }
                 }
             }
-            PreparedItem::Failed(path, e) => report.failed.push((path, e)),
+            PreparedItem::Failed(path, e) | PreparedItem::TransferFailed(path, e) => report.failed.push((path, e)),
             PreparedItem::Cancelled => {}
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
@@ -510,6 +517,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
         placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
         return Err(e);
     }
+    // A failed catalog commit must not mark the source as complete.
+    s.complete_watched_copies(finished);
     if !placed.is_empty() {
         finish_moves(s, placed, log0, &mut report);
     }

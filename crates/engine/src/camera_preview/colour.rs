@@ -97,7 +97,7 @@ pub(super) fn starting_colour_for_with(
             if !file_local_look(raw.format) {
                 return None;
             }
-            let (sensor, reference, clipped) = look_proxies(raw, bytes, t, lens, embedded)?;
+            let (sensor, reference, clipped, _) = look_proxies(raw, bytes, t, lens, embedded)?;
             fit_dark_tone(&sensor, &reference, &clipped)
         },
     );

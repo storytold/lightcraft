@@ -28,6 +28,7 @@ pub mod cloud_files;
 pub mod cmd;
 pub mod config;
 pub mod contact_sheet;
+pub mod crop_suggest;
 pub mod crs;
 pub mod crs_masks;
 pub mod demo;
@@ -40,6 +41,8 @@ mod errors;
 pub mod export;
 pub mod face_download;
 pub mod face_tiles;
+#[cfg(not(target_arch = "wasm32"))]
+mod faces_arrange;
 #[cfg(not(target_arch = "wasm32"))]
 mod faces_index;
 #[cfg(not(target_arch = "wasm32"))]
@@ -104,6 +107,7 @@ mod view;
 pub mod walk;
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
 pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
@@ -425,6 +429,8 @@ pub(crate) enum AutoWb {
 
 pub struct Session {
     library_generation: u64,
+    /// Opaque crop choices can outlive the process, whose library counter restarts.
+    crop_session: u64,
     /// Auto Sync: edits to the active photo also change the other selected photos (the settings
     /// that changed, nothing else).
     pub auto_sync: bool,
@@ -493,6 +499,8 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// The folder metadata save or read waiting for `folder.metadataPump` ([`cmd::folder_metadata`]); dropped when another library opens.
+    pub(crate) folder_metadata: Option<cmd::folder_metadata::FolderMetadataJob>,
     /// The photos whose Auto white balance a command left as it was because their pixels didn't load
     /// ([`Session::refresh_auto_wb_in`]); the command's result names them (`autoWbKept`).
     pub(crate) auto_wb_kept: Vec<PhotoId>,
@@ -651,6 +659,8 @@ pub struct Session {
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
     /// its size held between two scans).
     pub auto_import_seen: std::collections::HashMap<String, u64>,
+    /// Copies handed to an importer and placements awaiting a catalog retry.
+    pub(crate) watched_copies: import::WatchedCopies,
     /// Keyword sets (⌥1–⌥9 apply the current set's keywords), the one in use (`None` = Recent
     /// Keywords) and the recently added keywords, newest first.
     pub keyword_sets: Vec<cmd::keywords::KeywordSet>,
@@ -745,6 +755,7 @@ impl Session {
     pub fn new() -> Session {
         Session {
             library_generation: LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            crop_session: RandomState::new().hash_one(web_time::SystemTime::now()),
             auto_sync: false,
             kept_own_profile: Default::default(),
             names_wb: false,
@@ -777,6 +788,7 @@ impl Session {
             interaction: None,
             interaction_serial: 0,
             skip_auto_write: false,
+            folder_metadata: None,
             auto_wb_kept: Vec::new(),
             auto_wb_memo: Vec::new(),
             auto_wb_memo_at: 0,
@@ -842,6 +854,7 @@ impl Session {
             captured_edited: Default::default(),
             captured_unconfirmed: Default::default(),
             auto_import_seen: Default::default(),
+            watched_copies: Default::default(),
             keyword_sets: Vec::new(),
             keyword_set: None,
             recent_keywords: Vec::new(),
@@ -1024,6 +1037,11 @@ impl Session {
             }
         }
         self.depth -= 1;
+        // (a command that removed a waiting Subject / Background mask or component, Reset Edits or a paste
+        // included, must not leave its request to fill a later mask that takes the same id)
+        if self.depth == 0 {
+            self.forget_stale_subject_requests();
+        }
         // an Auto white balance that stayed as it was (its photo's pixels didn't load) is told, not only logged
         if self.depth == 0 && !self.auto_wb_kept.is_empty() {
             let mut kept: Vec<u64> = std::mem::take(&mut self.auto_wb_kept).iter().map(|p| p.0).collect();
@@ -1058,6 +1076,10 @@ impl Session {
             if r.is_ok() && !skip && self.xmp.auto_write && self.pending_log.len() > log_start {
                 self.auto_write_sidecars_since(log_start);
             }
+        }
+        if self.depth == 0 {
+            // whatever the command changed, and however it ended: the view points at what is there
+            self.reconcile_view();
         }
         if self.depth == 0 && self.library.is_some() {
             // Make the command durable before reporting success (natively: handed to the catalog
@@ -1608,6 +1630,8 @@ impl Session {
         };
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         self.show_undone(&e.op);
+        self.reconcile_view();
+        self.forget_stale_subject_requests();
         self.pending_log.push(e.op);
         self.redo.push(UndoEntry {
             label: e.label.clone(),
@@ -1677,6 +1701,8 @@ impl Session {
         // white balance from before the redo back)
         self.follow_edit_in_interaction(&e.op);
         self.show_undone(&e.op);
+        self.reconcile_view();
+        self.forget_stale_subject_requests();
         self.pending_log.push(e.op);
         self.undo.push(UndoEntry {
             label: e.label.clone(),
@@ -2171,7 +2197,7 @@ impl Session {
             .filter_map(|(x, d)| {
                 // a profile made for another camera than this photo's stays off it: it keeps its own profile and
                 // Amount, also when the edit changed only the active photo's Amount
-                let mut synced = self.carried_onto(x, Some(&new.profile.id), &d, &delta);
+                let (mut synced, _) = self.carried_onto(x, Some(&new.profile.id), &d, &delta);
                 // a choice sent without a measurement leaves a measured photo's pair together
                 let choice_only = delta.get("negative").and_then(Value::as_object).is_some_and(|n| !n.contains_key("measured"));
                 if choice_only && d.negative.measured.is_some() {
@@ -2223,7 +2249,7 @@ impl Session {
     /// command's `keptOwnProfile`). A request naming such a profile for one photo is refused before it gets here
     /// ([`Session::profile_misfit`]); edits that carry settings leave it out first ([`Session::carried_onto`]).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
-        self.develop_op_with(id, settings, label, false, LensBlurKeep::default())
+        self.develop_op_with(id, settings, label, None, LensBlurKeep::default())
     }
 
     /// [`Session::develop_op`] for an edit that may bring Lens Blur geometry in (a paste, sync,
@@ -2231,29 +2257,29 @@ impl Session {
     /// frame they came in, while the others (kept from the photo's own settings) turn with an
     /// orientation change like the photo does.
     pub(crate) fn develop_op_with_lens_blur(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep) -> Option<Op> {
-        self.develop_op_with(id, settings, label, false, keep)
+        self.develop_op_with(id, settings, label, None, keep)
     }
 
     /// [`Self::develop_op_with_lens_blur`] for an edit that carries settings to photos (Paste, Paste from Previous,
-    /// Sync, a preset), or `None` when the camera rule made the carry a no-op: the photo kept its own profile (the
-    /// carried one is made for another camera, [`presets::fit_profile`] / [`Session::carried_onto`], counted for
-    /// `keptOwnProfile`) and so the settings it would set are its own already. Such a photo gets no History entry, and
+    /// Sync, a preset), or `None` when the camera rule made the carry a no-op: this carry kept the photo's own profile
+    /// (`kept`: the carried one is made for another camera, [`presets::fit_profile`] / [`Session::carried_onto`],
+    /// counted for `keptOwnProfile`) and so the settings it would set are its own already. What another step of the
+    /// command did to the photo doesn't decide it: the command-wide set ([`Session::kept_own_profile`]) is for the
+    /// report only. Such a photo gets no History entry, and
     /// an edit that changes no photo so makes no undo step (which would clear the redo history). A carry the camera
     /// rule didn't touch is recorded as asked, even when it sets the photo's own settings again (a repeat paste is a
     /// History entry and an undo step).
-    pub(crate) fn develop_op_carried(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep) -> Option<Op> {
-        self.develop_op_with(id, settings, label, true, keep)
+    pub(crate) fn develop_op_carried(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep, kept: bool) -> Option<Op> {
+        self.develop_op_with(id, settings, label, Some(kept), keep)
     }
 
-    /// Whether photo `id` kept its own profile in the running command ([`Self::note_kept_own_profile`]).
-    fn kept_own_profile_now(&self, id: PhotoId) -> bool {
-        self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id)
-    }
-
-    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: bool, keep: LensBlurKeep) -> Option<Op> {
+    /// `carried`: `None` for an edit that sets settings, `Some(kept)` for one that carries them, `kept` telling whether
+    /// the carry kept the photo's own profile ([`Self::develop_op_carried`]).
+    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, keep: LensBlurKeep) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
-        if presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings) {
+        let fit_kept = presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings);
+        if fit_kept {
             self.note_kept_own_profile(id);
         }
         self.pin_denoiser(id, &mut settings);
@@ -2336,8 +2362,9 @@ impl Session {
                 }
             }
         }
-        // (only the camera rule makes a carry a no-op: a carry of the photo's own settings without it is recorded)
-        if carried && self.kept_own_profile_now(id) && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
+        // (only the camera rule makes a carry a no-op, and only when it kept this photo's profile in this carry: a carry of
+        // the photo's own settings without it is recorded)
+        if carried.is_some_and(|kept| kept || fit_kept) && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
             return None;
         }
         let settings = Arc::new(settings);
@@ -2510,6 +2537,36 @@ impl Session {
         self.shelved_filter.is_some()
     }
 
+    /// Makes the view show only albums the library holds: one that is gone is no longer the
+    /// source (All Photos is) or the filter's album. THE place this is checked: commands, undo
+    /// and redo, opening a library and every look at the grid run it, so whatever removed an
+    /// album (a command, an undo, a background task) or named one (a saved filter, a saved view)
+    /// need not know. Two lookups: it runs every time.
+    ///
+    /// An album that comes back (its deletion undone) is not shown again by itself, as after
+    /// `album.delete` and undo before: the grid stays where the person was put.
+    ///
+    /// What is only looked up when it is used is left as it is, and so comes back with an undo:
+    /// the target album (a missing one means the Quick Collection) and the selection (`active`
+    /// and `targets` leave out photos that are gone).
+    pub fn reconcile_view(&mut self) {
+        let cat = &self.catalog;
+        let gone = |a: &lightcraft_catalog::AlbumId| cat.album(*a).is_none();
+        if matches!(&self.source, LibrarySource::Album(a) if gone(a)) {
+            self.source = LibrarySource::All;
+        }
+        if self.filter.album.as_ref().is_some_and(gone) {
+            self.filter.album = None;
+        }
+        // the filter Enable Filters put aside is checked the same way, or turning filters back
+        // on would bring back an album that returned by undo
+        if let Some(f) = self.shelved_filter.as_mut()
+            && f.album.as_ref().is_some_and(gone)
+        {
+            f.album = None;
+        }
+    }
+
     /// Photos shown in the grid/filmstrip for the current source, filter and sort, narrowed by
     /// [`Session::narrow`] when a view sets it.
     pub fn visible(&mut self) -> &[PhotoId] {
@@ -2536,6 +2593,7 @@ impl Session {
 
     /// The current source, filter and sort's photos, without [`Session::narrow`].
     fn visible_unnarrowed(&mut self) -> &[PhotoId] {
+        self.reconcile_view();
         let mut key =
             (self.catalog.revision, format!("{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder));
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
@@ -2757,6 +2815,7 @@ impl Session {
     /// Photos in the current source (folder, album, …) before the filter bar and search narrow
     /// them; `None` where that is not a separate number (Missing Photos).
     pub fn source_total(&mut self) -> Option<usize> {
+        self.reconcile_view();
         if self.source == LibrarySource::Missing {
             return None;
         }
@@ -2850,8 +2909,15 @@ impl Session {
     }
 
     /// The photos commands act on when a call names none: the selection, else the active photo.
+    /// As far as its photos are there: one taken away by undo stays selected for the redo, and is
+    /// acted on by nothing meanwhile.
     pub fn selected(&self) -> Vec<PhotoId> {
-        if self.selection.ids.is_empty() { self.selection.active.into_iter().collect() } else { self.selection.ids.clone() }
+        let there = |id: &PhotoId| self.catalog.photo(*id).is_some();
+        if self.selection.ids.is_empty() {
+            self.selection.active.into_iter().filter(there).collect()
+        } else {
+            self.selection.ids.iter().copied().filter(there).collect()
+        }
     }
 
     /// [`Self::selected`] as album commands take it: a collapsed stack shows as one photo, but the

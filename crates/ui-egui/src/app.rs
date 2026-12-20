@@ -14,6 +14,7 @@ mod completion;
 mod control;
 mod frame;
 mod input;
+mod paste;
 mod prefs;
 mod screenshot;
 mod shell;
@@ -23,6 +24,9 @@ pub(crate) use frame::FullscreenCursor;
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
+
+/// How long the Sky fallback notice stays up, in seconds.
+const LEGACY_SKY_NOTICE_SECONDS: f64 = 6.0;
 
 /// Installs the framework runtime for a context without a native menu service, such as a headless view.
 pub(crate) fn install_runtime(ctx: &egui::Context) -> Result<(), String> {
@@ -99,6 +103,7 @@ impl LightcraftApp {
             headless_host: false,
             notices: vec![],
             updates_rt: Default::default(),
+            auto_import_retries: Default::default(),
             quit_prompt: None,
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
@@ -125,6 +130,8 @@ impl LightcraftApp {
             synthetic_edits: false,
             synthetic_input_len: 0,
             held_input: Vec::new(),
+            after_folder_shortcut: Vec::new(),
+            folder_shortcut_prefix_len: None,
             host_clipboard: false,
             client_pastes_asked: 0,
             host_pastes: 0,
@@ -202,6 +209,8 @@ impl LightcraftApp {
             sync_run: None,
             lightroom: None,
             lightroom_last: None,
+            other_drives_waiting: Vec::new(),
+            other_drives_waiting_in: 0,
             lightroom_waiting: Vec::new(),
             lightroom_queue: None,
             lightroom_results: Vec::new(),
@@ -544,6 +553,7 @@ impl LightcraftApp {
                 self.ui.tool.clear();
             }
         }
+        self.legacy_mask_notice(id, r);
         // (a mask's sliders don't switch the overlay off, and creating or picking a mask doesn't
         // switch it on: one rule decides when it shows, see `panels::detail::overlay_mask`)
         if r.is_ok() && !self.ui.mask_overlay_hidden.is_empty() {
@@ -612,6 +622,9 @@ impl LightcraftApp {
                 }
             }
             Ok(_) => {}
+        }
+        if matches!(id, "develop.paste" | "develop.pastePrevious") {
+            self.paste_feedback(r);
         }
     }
 
@@ -824,6 +837,44 @@ impl LightcraftApp {
         self.toast_for(ctx, text, TOAST_SECONDS);
     }
 
+    /// Says once per session when a mask selection fell back to legacy detection.
+    fn legacy_mask_notice(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        if !matches!(id, "mask.add" | "mask.addComponent") {
+            return;
+        }
+        let legacy = |key: &str| r.as_ref().is_ok_and(|v| v.get(key) == Some(&Value::Bool(true)));
+        if legacy("legacySky") {
+            self.legacy_sky_notice();
+        }
+        if legacy("legacySubject") {
+            self.legacy_subject_notice();
+        }
+    }
+
+    /// Say once per session that Sky ran without SAM 3: nothing else tells a legacy selection from
+    /// a SAM one. Not in a build that can't use the model, or while it is already downloading.
+    fn legacy_sky_notice(&mut self) {
+        use lightcraft_engine::segment::Segmenter;
+        if self.ui.legacy_sky_noticed || !Segmenter::AVAILABLE || self.session.segmenter.download_status().running {
+            return;
+        }
+        self.ui.legacy_sky_noticed = true;
+        // long enough to read: a sentence with something to do, unlike a one-word confirmation
+        let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
+        self.ui.toast = Some((i18n::tr("Sky used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
+    }
+
+    /// As [`Self::legacy_sky_notice`], for Subject and Background (once per session).
+    fn legacy_subject_notice(&mut self) {
+        use lightcraft_engine::segment::Segmenter;
+        if self.ui.legacy_subject_noticed || !Segmenter::AVAILABLE || self.session.segmenter.download_status().running {
+            return;
+        }
+        self.ui.legacy_subject_noticed = true;
+        let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
+        self.ui.toast = Some((i18n::tr("Subject used basic detection. Install the SAM 3 model for better results.").to_string(), until, None));
+    }
+
     /// Auto straighten (the crop panel's Auto, a double-click with the Straighten tool), saying so
     /// when it finds nothing to level by instead of leaving the photo as it is without a word.
     pub fn auto_straighten(&mut self, ctx: &egui::Context) {
@@ -926,12 +977,11 @@ impl LightcraftApp {
         }
     }
 
-    /// AI masks: apply finished background requests (clicks, descriptions, detail passes) and
-    /// show their errors; start a zoomed-in detail pass once the clicking stops
-    /// (`ui.detail_due`); watch the model download. Never waits for the model.
-    fn ai_mask_detail(&mut self, ctx: &egui::Context, now: f64) {
-        let polled = self.session.segment_poll();
+    fn apply_ai_mask_results(&mut self, ctx: &egui::Context, now: f64, polled: lightcraft_engine::segment::Polled) {
         if polled.changed {
+            if !self.ui.mask_overlay_hidden.is_empty() {
+                crate::panels::masking::forget_missing_overlays(self);
+            }
             ctx.request_repaint();
         }
         if let Some(mask) = polled.refine {
@@ -942,6 +992,14 @@ impl LightcraftApp {
         if let Some(e) = polled.messages.into_iter().last() {
             self.ai_error(ctx, e, None);
         }
+    }
+
+    /// AI masks: apply finished background requests (clicks, descriptions, detail passes) and
+    /// show their errors; start a zoomed-in detail pass once the clicking stops
+    /// (`ui.detail_due`); watch the model download. Never waits for the model.
+    fn ai_mask_detail(&mut self, ctx: &egui::Context, now: f64) {
+        let polled = self.session.segment_poll();
+        self.apply_ai_mask_results(ctx, now, polled);
         let seg = &self.session.segmenter;
         if seg.busy() || seg.pending_clicks().is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -1059,6 +1117,8 @@ impl LightcraftApp {
         // (also here, for a view changed without a command)
         self.forget_person_from_outside_loupe();
         self.logic_background(ctx);
+        // A Local browse visit can change even while the Library panel is hidden.
+        crate::panels::left::observe_browse(self, ctx);
         self.perf.logic_ms = monotonic_ms() - t0;
     }
 
@@ -1164,6 +1224,8 @@ impl LightcraftApp {
         self.ui_pass(&ctx);
         self.draw_window(ui);
         crate::shortcuts::finish_deferred(self, &ctx);
+        // Capture for the next input pass using the sidebar visibility and focus just drawn.
+        crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
         self.capture_ui_completion(&ctx);
     }
 }

@@ -2532,5 +2532,6 @@
   "Export time (HHMM)": "書き出し時刻 (HHMM)",
   "Insert variable": "変数を挿入",
   "Insert…": "挿入…",
-  "none  ({album}, {date}, {hour})": "なし  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "なし  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "被写体は簡易検出で選択されました。より良い結果を得るには SAM 3 モデルをインストールしてください。"
 }

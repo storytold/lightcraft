@@ -183,6 +183,7 @@ impl GrainModel {
             | Process::V23
             | Process::V24
             | Process::V25
+            | Process::V26
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -200,7 +201,8 @@ impl GrainModel {
             | Process::V22
             | Process::V23
             | Process::V24
-            | Process::V25 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V25
+            | Process::V26 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -404,12 +406,15 @@ pub struct FinishParamsInput<'a> {
     pub space: OutputSpace,
     /// A draft render (a drag, [`crate::Quality::Draft`]): see [`GrainModel::new`].
     pub draft: bool,
+    /// The profile's imported look put something in `settings` ([`crate::Plan::profile_look_applied`]).
+    pub profile_look_applied: bool,
 }
 
 impl FinishParams {
     /// Parameters for a `w × h` render into `space`; `ev`/`air_pre` as in [`crate::Prepared`].
     pub fn new(input: FinishParamsInput<'_>) -> FinishParams {
-        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, hs_range, space, draft } = input;
+        let FinishParamsInput { settings: s, frame, info, image_size: (w, h), px_per_long, air_pre, hs_range, space, draft, profile_look_applied } =
+            input;
         let effects = s.section_enabled("effects");
         let (clar, tex, dehaze) = if effects {
             ((s.effects.clarity / 100.0) as f32, texture_slider(s.effects.texture, s.process.process()), (s.effects.dehaze / 100.0) as f32)
@@ -462,7 +467,8 @@ impl FinishParams {
                 // headroom above it, from the job's snapshot of the imported profiles; only while the profile is in
                 // the render: at an Amount that applies none of it, or when the photo's own point curve blocks all of
                 // it, the photo's own vignette is as without it)
-                let sdr_only = peak > 1.0 && info.profiles.get(&s.profile.id).is_some_and(|p| p.sdr_only && p.applied_to(s, s.profile.amount));
+                let sdr_only = peak > 1.0
+                    && info.profiles.get(&s.profile.id).is_some_and(|p| p.sdr_only && p.applied_to(profile_look_applied, s.profile.amount));
                 vignette(s).map(|v| Vig { keep_headroom: sdr_only, ..v })
             } else {
                 None
@@ -708,7 +714,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
         // V25 (issue #1371): global Blacks on a generic raw leaves the tone map for the even operator that follows it
         // (`crate::light_v3::even_blacks`), as on a camera or default curve.
-        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V25 => {
+        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V25 | Process::V26 => {
             match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
                 Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
                 None if crate::light_v3::even_blacks(s, info) => ToneMap::rolloff_hdr(l.contrast, 0.0, 0.0, peak),
@@ -733,7 +739,8 @@ pub(crate) fn curve_stage_for(s: &DevelopSettings, proraw: bool) -> Option<crate
 }
 
 /// Finish the prepared pipeline stages into an 8-bit RGBA image in `space` (or `display`).
-pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &SourceInfo, req: &crate::RenderRequest) -> Rgba8 {
+pub(crate) fn finish(p: &Prepared, plan: &crate::Plan<'_>, info: &SourceInfo, req: &crate::RenderRequest) -> Rgba8 {
+    let (s, frame) = (&*plan.settings, &plan.frame);
     let (space, display, proof) = (req.space, req.display.as_ref(), req.proof);
     let (w, h) = (p.img.width, p.img.height);
     let draft = req.quality == crate::Quality::Draft;
@@ -747,6 +754,7 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
         hs_range: p.hs_range,
         space,
         draft,
+        profile_look_applied: plan.profile_look_applied,
     });
     fp.proof = proof.map(|pr| pr.params(space));
     if let Some(d) = display {
@@ -767,7 +775,8 @@ pub(crate) fn finish(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &So
 }
 
 /// [`finish`] into 16-bit display-encoded or 32-bit float linear samples (output primaries).
-pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info: &SourceInfo, req: &crate::RenderRequest) -> DeepImage {
+pub(crate) fn finish_deep(p: &Prepared, plan: &crate::Plan<'_>, info: &SourceInfo, req: &crate::RenderRequest) -> DeepImage {
+    let (s, frame) = (&*plan.settings, &plan.frame);
     use lightcraft_color::transfer::srgb_to_linear;
     let (space, depth, proof) = (req.space, req.depth, req.proof);
     let (w, h) = (p.img.width, p.img.height);
@@ -782,6 +791,7 @@ pub(crate) fn finish_deep(p: &Prepared, s: &DevelopSettings, frame: &Frame, info
         hs_range: p.hs_range,
         space,
         draft,
+        profile_look_applied: plan.profile_look_applied,
     });
     fp.proof = proof.map(|pr| pr.params(space));
     let trc = fp.out_trc;
@@ -1665,6 +1675,7 @@ mod tests {
                 hs_range: None,
                 space: OutputSpace::Srgb,
                 draft: false,
+                profile_look_applied: false,
             })
             .expo_knee
         };
@@ -1852,6 +1863,7 @@ mod tests {
                 hs_range: None,
                 space: OutputSpace::Srgb,
                 draft: false,
+                profile_look_applied: false,
             });
             (fp.hl, fp.sh)
         };

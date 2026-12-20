@@ -155,12 +155,14 @@ pub enum Process {
     /// Contrast that scales the fitted Blacks displacements in proportion to the slider
     /// (`lightcraft_pipeline::light_v3`, issue #1371); V1 to V24 keep their Blacks.
     V25,
+    /// V24 with a positive cone-response floor for Bradford white balance at extreme tint (issue #5615).
+    V26,
 }
 
 impl Process {
     /// Every process, oldest first (`ProcessVersion(9)` names none and renders as V8; 11 and 12 name none and
     /// render as V10; 20 and 21 name none and render as V19).
-    pub const ALL: [Process; 20] = [
+    pub const ALL: [Process; 21] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -181,8 +183,9 @@ impl Process {
         Process::V23,
         Process::V24,
         Process::V25,
+        Process::V26,
     ];
-    pub const LATEST: Process = Process::V25;
+    pub const LATEST: Process = Process::V26;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -206,6 +209,7 @@ impl Process {
             Process::V23 => ProcessVersion(23),
             Process::V24 => ProcessVersion(24),
             Process::V25 => ProcessVersion(25),
+            Process::V26 => ProcessVersion(26),
         }
     }
 }
@@ -263,12 +267,6 @@ pub struct DevelopSettings {
     pub channel_mixer: ChannelMixer,
     /// Section on/off toggles (the "eye" buttons on panel headers): section id → enabled.
     pub disabled_sections: Vec<String>,
-    /// Set only on the settings a render resolves (the pipeline's `profiles::effective`): the profile's imported look
-    /// put something of its own in them. A look's point curve applies only where the photo has none of its own, so
-    /// whether it applied can't be read from the resolved curve (the photo's own may equal it); the resolution step
-    /// records it here. Never stored (not serialized) and `false` on any settings a photo holds.
-    #[serde(skip)]
-    pub profile_look_applied: bool,
 }
 
 impl Default for DevelopSettings {
@@ -304,7 +302,6 @@ impl Default for DevelopSettings {
             calibration: Calibration::default(),
             channel_mixer: ChannelMixer::default(),
             disabled_sections: Vec::new(),
-            profile_look_applied: false,
         }
     }
 }

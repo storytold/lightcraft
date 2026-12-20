@@ -36,6 +36,15 @@ pub(crate) fn albums_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, reveal: Op
     let selected = meta.iter().find(|(_, m)| !m.album.folder && app.session.source == LibrarySource::Album(m.album.id)).map(|(key, _)| key.clone());
     let spec = SideSpec::new(salt, crate::i18n::tr("Albums"), app.ui.show_counts).selected(selected.as_deref()).album_drag();
     let out = side_list(ui, spec, rows);
+    if salt == SIDEBAR_ALBUMS
+        && let Some(key) = out.focused_key.as_deref()
+    {
+        let target = meta
+            .get(key)
+            .and_then(|m| m.open_id.map(|open_id| super::FocusedFolder::Branch { kind: "albumFolder", key: m.album.id.0.to_string(), open_id }))
+            .unwrap_or(super::FocusedFolder::SectionLeaf(super::SidebarSection::Albums));
+        super::set_focused_folder(ui.ctx(), target);
+    }
     let mut request = None;
     for event in &out.events {
         match event {
@@ -239,7 +248,9 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
     if !a.folder && !a.is_smart() {
         add_selected_item(app, ui, a);
         import_menu(app, ui, a);
-        let is_target = app.session.target_album == Some(a.id) || (app.session.target_album.is_none() && a.quick);
+        // looked up, as the row's "+" is: a target that is gone means the Quick Collection
+        let target = app.session.target_album.filter(|t| app.session.catalog.album(*t).is_some());
+        let is_target = target == Some(a.id) || (target.is_none() && a.quick);
         if !is_target && entry("album", crate::i18n::tr("Set as Target Album (B adds to it)")).show(ui) {
             let _ = app.run("album.setTarget", json!({"id": if a.quick { serde_json::Value::Null } else { json!(a.id.0) }}));
         }

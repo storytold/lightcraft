@@ -294,6 +294,22 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             let _ = app.run("develop.hdr", json!({"enabled": !d.hdr.enabled}));
         }
         reset_clicked = clicks.reset;
+        // Auto Fix (#4856) on a row of its own: one more header button would push Reset onto a second row.
+        // The wand and a wider button make it the panel's one-click start, not one more toggle.
+        ui.add_space(6.0);
+        if crate::button::Button::new("Auto Fix")
+            .icon(Icon::Wand)
+            .small()
+            .widget("button:fix")
+            .tooltip("Correct light and colour cast in one step")
+            .show(ui)
+            .clicked()
+        {
+            // (a second one while the first runs is refused: say so, as the white balance picker does)
+            if let Err(e) = app.run("develop.autoFix", json!({})) {
+                app.toast(ui.ctx(), e);
+            }
+        }
     });
     if let Some(why) = &preview_only {
         let reload =
@@ -672,10 +688,10 @@ fn lens_profile_choice(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, 
         // reason is in English)
         Ok(r) => {
             if let Some(why) = r["skipped"].as_array().and_then(|a| a.first()).and_then(|s| s["why"].as_str()) {
-                app.ui.status = crate::i18n::tr_format!("{name} wasn't applied: {why}", name = name, why = why);
+                app.toast_error(ui.ctx(), crate::i18n::tr_format!("{name} wasn't applied: {why}", name = name, why = why));
             }
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => app.toast_error(ui.ctx(), e),
     }
 }
 

@@ -140,6 +140,33 @@ fn injected(f: Fault) -> bool {
     }
 }
 
+/// Create each level of a watched layout only after checking its parent.
+/// The chosen root can itself be a link. A layout must stay below its target.
+pub(crate) fn prepare_directory(root: &Path, dir: &Path) -> io::Result<()> {
+    let outside = || io::Error::other(format!("{} is outside the chosen import folder {}", dir.display(), root.display()));
+    let relative = dir.strip_prefix(root).map_err(|_| outside())?;
+    fs::create_dir_all(root)?;
+    if relative.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let base = fs::canonicalize(root)?;
+    let mut parent = base.clone();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else { return Err(outside()) };
+        let child = parent.join(name);
+        if let Err(e) = fs::create_dir(&child)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        parent = fs::canonicalize(child)?;
+        if !parent.starts_with(&base) {
+            return Err(outside());
+        }
+    }
+    Ok(())
+}
+
 /// Is `path` inside `dir` (as written, or once symlinks and `..` are resolved)?
 pub(crate) fn inside(path: &Path, dir: &Path) -> bool {
     if path.starts_with(dir) {
@@ -550,7 +577,7 @@ pub(crate) fn copy_in_chunks<W: Write>(from: &mut impl Read, to: &mut W) -> io::
 }
 
 /// [`lightcraft_preview::hash_bytes`] of a file's content, read in chunks.
-fn hash_file(path: &Path) -> io::Result<lightcraft_preview::Hash128> {
+pub(crate) fn hash_file(path: &Path) -> io::Result<lightcraft_preview::Hash128> {
     let (mut f, _) = open_input(path)?;
     let mut h = lightcraft_preview::Hasher128::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -576,11 +603,18 @@ fn open_input(path: &Path) -> io::Result<(File, u64)> {
 
 /// Do two files hold the same bytes? Compare lengths on the opened handles, then 1 MiB chunks.
 pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    same_probed_bytes(a, b, None)
+}
+
+/// When the probe supplied a hash, verify it in the same pass. Two matching
+/// files alone cannot prove that the probe saw those bytes.
+pub(crate) fn same_probed_bytes(a: &Path, b: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<bool> {
     let (mut fa, len_a) = open_input(a)?;
     let (mut fb, len_b) = open_input(b)?;
     if len_a != len_b {
         return Ok(false);
     }
+    let mut digest = expect.map(|_| lightcraft_preview::Hasher128::new());
     let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
         let (na, nb) = (fill(&mut fa, &mut ba)?, fill(&mut fb, &mut bb)?);
@@ -588,7 +622,10 @@ pub(crate) fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
             return Ok(false);
         }
         if na == 0 {
-            return Ok(true);
+            return Ok(digest.map(|h| h.finish()) == expect);
+        }
+        if let Some(hash) = &mut digest {
+            hash.update(ba.get(..na).unwrap_or(&[]));
         }
     }
 }
