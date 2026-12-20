@@ -548,7 +548,9 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
             vec2(2.0 * EDITED_DOT_RADIUS, 2.0 * EDITED_DOT_RADIUS),
         );
         ui.painter().circle_filled(dot.center(), EDITED_DOT_RADIUS, t.focus);
-        register(ui, format!("sectionEdited:{id}"), dot);
+        if !measuring(ui) {
+            register(ui, format!("sectionEdited:{id}"), dot);
+        }
     }
     let mut toggled = None;
     // shown while the pointer is anywhere on the header: `resp.hovered()` turns false as soon as the

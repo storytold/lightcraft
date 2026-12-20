@@ -346,14 +346,19 @@ impl DevelopSettings {
             Section::Light => self.hdr.enabled != base.hdr.enabled,
             Section::Curve => {
                 let (a, b) = (&self.curve, &base.curve);
-                a.master != b.master || a.red != b.red || a.green != b.green || a.blue != b.blue
+                // lists that are equal, or that both draw the identity, render the same
+                let same = |x: &[lightcraft_geom::Point], y: &[lightcraft_geom::Point]| {
+                    x == y || (ToneCurve::point_curve_is_identity(x) && ToneCurve::point_curve_is_identity(y))
+                };
+                !(same(&a.master, &b.master) && same(&a.red, &b.red) && same(&a.green, &b.green) && same(&a.blue, &b.blue))
             }
             Section::Color => self.treatment != base.treatment || self.wb.mode != base.wb.mode,
             Section::PointColor => self.point_colors != base.point_colors,
             // the style only shows once the vignette has an amount
             Section::Vignette => self.vignette.style != base.vignette.style && (self.vignette.amount != 0.0 || base.vignette.amount != 0.0),
             Section::Detail => {
-                self.enhance.denoise_on != base.enhance.denoise_on
+                // the switch counts by what it does: an unset one follows the amount
+                self.enhance.denoise_enabled() != base.enhance.denoise_enabled()
                     // the remembered model is not an edit while AI Denoise contributes nothing
                     || (self.enhance.denoise_model != base.enhance.denoise_model && self.enhance.denoise_enabled())
                     || self.detail.nr_outliers != base.detail.nr_outliers
@@ -361,7 +366,8 @@ impl DevelopSettings {
             Section::Optics => {
                 self.optics.remove_ca != base.optics.remove_ca
                     || self.optics.lens_profile != base.optics.lens_profile
-                    || self.optics.ai_defringe_on != base.optics.ai_defringe_on
+                    // the switch counts by what it does: an unset one follows the amount
+                    || self.optics.ai_defringe_enabled() != base.optics.ai_defringe_enabled()
             }
             Section::LensBlur => {
                 let (a, b) = (&self.lens_blur, &base.lens_blur);
@@ -841,6 +847,18 @@ mod tests {
         curved.curve.master =
             vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.6), lightcraft_geom::Point::new(1.0, 1.0)];
         assert_eq!(marked(&curved), ["light"], "a tone curve edit belongs to Light");
+
+        // a point curve that still draws the identity is not an edit
+        let mut straight = base.clone();
+        straight.curve.master =
+            vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.5), lightcraft_geom::Point::new(1.0, 1.0)];
+        assert!(marked(&straight).is_empty());
+
+        // a switch left explicitly off at amount 0 renders as the unset one
+        let mut switched = base.clone();
+        switched.enhance.denoise_on = Some(false);
+        switched.optics.ai_defringe_on = Some(false);
+        assert!(marked(&switched).is_empty());
 
         // As Shot is the file's own numbers: they are not an edit; leaving As Shot is
         let mut other_numbers = base.clone();

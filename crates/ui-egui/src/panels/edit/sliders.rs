@@ -280,8 +280,14 @@ pub(super) fn section(
 
     let open = app.ui.section_open(id);
     // a dot after the title shows a section that differs from the photo's starting settings (issue #5674)
-    let edited =
-        app.session.active().and_then(|photo| app.session.catalog.photo(photo)).is_some_and(|photo| d.panel_differs(&photo.import_defaults(), id));
+    let edited = app.session.active().and_then(|photo| app.session.catalog.photo(photo)).is_some_and(|photo| {
+        let mut base = photo.import_defaults();
+        // as `Photo::is_edited`: a photo without an import look doesn't record which Remove Hot Pixels default it got
+        if photo.import_look.is_none() {
+            base.detail.nr_outliers = d.detail.nr_outliers;
+        }
+        d.panel_differs(&base, id)
+    });
     let (resp, toggled) = section_header(ui, id, title, open, Some(d.section_enabled(id)), edited);
     if let Some(on) = toggled {
         let _ = app.run("develop.sectionEnabled", json!({"section": id, "enabled": on}));
