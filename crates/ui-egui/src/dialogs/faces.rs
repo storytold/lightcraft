@@ -826,6 +826,8 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     app.caches.faces_pace = pace;
     app.caches.faces_in_front = in_front;
     let Ok(v) = app.session.execute("faces.pump", &json!({"pace": pace, "refillMs": BACKGROUND_REFRESH.as_millis()})) else { return };
+    let was_active = app.caches.faces_active;
+    let was_pending = app.caches.faces_pending > 0;
     app.caches.faces_active = v["active"] == true;
     app.caches.faces_indexed = v["indexedFaces"].as_u64().unwrap_or(0);
     app.caches.faces_pending = v["pendingPhotos"].as_u64().unwrap_or(0);
@@ -845,6 +847,10 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     // the progress bar's whole: the most photos that were left at once since the scan last finished (the engine keeps
     // it, so Settings and the activity stack agree)
     app.caches.faces_peak = v["peak"].as_u64().unwrap_or(0);
+    // Repaint when the scan ends or fails so background preparation can plan its deferred view.
+    if (was_pending && app.caches.faces_pending == 0) || (was_active && !app.caches.faces_active) {
+        ctx.request_repaint();
+    }
     // Take results sooner when something else is already drawing frames, including
     // while the last batch is still running.
     app.caches.faces_next_pump = now
