@@ -215,7 +215,7 @@ pub struct PrepState {
     /// The background build this preparation started.
     build: Option<Arc<PreviewBuild>>,
     /// The view (its signature) whose build was started, with the [`Self::edge`] it builds at: a
-    /// new size in the same view is built again (vangel76 on #4096). And the view the user stopped
+    /// new size in the same view is built again (review on #4096). And the view the user stopped
     /// it in, which holds whatever the size.
     started_for: Option<(u64, usize)>,
     declined_for: Option<u64>,

@@ -312,7 +312,7 @@ fn the_background_build_makes_previews_at_the_frontends_standard_size() {
     }
     let r = s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids), "edge": 300, "wait": true})).unwrap();
     assert_eq!(r["skipped"], 3, "the build asked for skips what the background made {r}");
-    // vangel76 on #4096: a new size in the same view is prepared again, at that size
+    // Review on #4096: a new size in the same view is prepared again, at that size
     let first = s.preview_build.clone().expect("the build asked for");
     s.prep.edge = 500;
     s.prep_tick(mode, Some(ids[2]), false);
@@ -339,7 +339,7 @@ fn the_background_build_makes_previews_at_the_frontends_standard_size() {
     let _ = std::fs::remove_dir_all(root);
 }
 
-/// wanikhawar on #4096: a smaller size (or one within 1 %) is covered by the build that runs: the
+/// Review on #4096: a smaller size (or one within 1 %) is covered by the build that runs: the
 /// same build goes on, and no pass starts over the view once it has finished.
 #[test]
 fn a_smaller_size_keeps_the_running_build_and_starts_no_new_pass() {
