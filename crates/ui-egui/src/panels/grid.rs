@@ -1838,8 +1838,9 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
                 row = row.tooltip(crate::i18n::tr(note));
             }
             if row.show(ui) {
+                let o = lightcraft_engine::export::ExportOptions::from_json(&p.params);
                 let r = app.run("app.export", json!({"preset": p.name, "background": true}));
-                preset_export_done(app, ui.ctx(), r);
+                preset_export_done(app, ui.ctx(), r, o.limit_kb.map(|_| o.quality));
             }
         }
     });
@@ -1847,13 +1848,19 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
 }
 
 /// What Export with Preset says once `app.export` returns. A background export says it when it finishes; one that
-/// ran here (no background writer) says it now, with its `warning`, which this toast would otherwise replace.
-pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>) {
+/// ran here (no background writer) says it now, with its `warning`, which this toast would otherwise replace, and
+/// the quality a size limit settled on. `limit_from` is the preset's quality when it sets a size limit.
+pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>, limit_from: Option<u8>) {
     match r {
         Ok(r) if r.get("background").is_some() => {}
         Ok(r) => {
-            let n = r["files"].as_array().map_or(0, Vec::len);
+            let files = r["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let n = files.len();
             let mut m = crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+            if let Some(note) = limit_from.and_then(|q| crate::export_task::limit_quality_note(files, q)) {
+                m += " · ";
+                m += &note;
+            }
             if let Some(w) = r["warning"].as_str() {
                 m += " · ";
                 m += crate::i18n::tr(w);
