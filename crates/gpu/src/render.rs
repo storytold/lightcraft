@@ -964,7 +964,7 @@ pub fn render(
     };
     let out = finish.dispatch(&mut cx, &inputs, 0..h, fault)?;
     if finish.deep {
-        let rendered = deep_output(read_samples(&mut cx, &out, n)?, &plan, req);
+        let rendered = deep_output(read_samples(&mut cx, &out, n, None)?, &plan, req);
         lap("finish + readback (deep)", &mut t, &mut cx);
         return rendered.map(Output::Image).map(verified);
     }
@@ -1000,7 +1000,7 @@ pub fn render(
     } else {
         None
     };
-    let image = Rgba8 { width: w, height: h, data: read_pixels(&mut cx, &out, n)? };
+    let image = Rgba8 { width: w, height: h, data: read_pixels(&mut cx, &out, n, None)? };
     lap("finish + readback", &mut t, &mut cx);
     let region = plan.keep.map_or((0, 0, w, h), |k| (k.x, k.y, k.w, k.h));
     let histogram = histogram(&mut cx, &out, w, region);
@@ -1035,25 +1035,38 @@ pub fn render(
 
 // The output was cleared. A missing marker means a driver silently dropped
 // work (#78). Reject the whole render as soon as one band fails.
-fn read_pixels(cx: &mut Cx<'_>, out: &Buf, n: usize) -> Option<Vec<[u8; 4]>> {
+fn read_pixels(cx: &mut Cx<'_>, out: &Buf, n: usize, band: Option<Band>) -> Option<Vec<[u8; 4]>> {
     let pixels = cx.read(out, n);
-    written(unwritten(&pixels), n)?;
+    written(unwritten(&pixels), n, band)?;
     Some(pixels)
 }
 
-fn read_samples(cx: &mut Cx<'_>, out: &Buf, n: usize) -> Option<Vec<f32>> {
+fn read_samples(cx: &mut Cx<'_>, out: &Buf, n: usize, band: Option<Band>) -> Option<Vec<f32>> {
     let words = cx.read::<u32>(out, n * 3);
     let missing = words.as_chunks::<3>().0.iter().filter(|p| p.iter().any(|v| v & DEEP_WRITTEN == 0)).count();
-    written(missing, n)?;
+    written(missing, n, band)?;
     Some(words.into_iter().map(|v| f32::from_bits(v & !DEEP_WRITTEN)).collect())
 }
 
-fn written(unwritten: usize, n: usize) -> Option<()> {
+/// The rows of a `width`×`height` frame that one banded readback covers.
+#[derive(Clone, Copy)]
+struct Band {
+    y: usize,
+    rows: usize,
+    width: usize,
+    height: usize,
+}
+
+fn written(unwritten: usize, n: usize, band: Option<Band>) -> Option<()> {
     if crate::ctx::failed() {
         return None;
     }
     if unwritten > 0 {
-        fail(FailKind::Fatal, format!("the GPU returned an incomplete image ({unwritten} of {n} pixels unwritten)"));
+        let what = match band.filter(|b| b.rows < b.height) {
+            Some(b) => format!("{unwritten} of {n} pixels unwritten in rows {}..{} of the {}×{} image", b.y, b.y + b.rows, b.width, b.height),
+            None => format!("{unwritten} of {n} pixels unwritten"),
+        };
+        fail(FailKind::Fatal, format!("the GPU returned an incomplete image ({what})"));
         return None;
     }
     Some(())
@@ -1285,10 +1298,11 @@ fn banded(
         // Exercise the partial-result case on injected failures, after earlier bands succeeded.
         let last_fault = fault.filter(|_| y + height == h);
         let out = finish.dispatch(&mut cx, &inputs, y..y + height, last_fault)?;
+        let band = Some(Band { y, rows: height, width: w, height: h });
         if finish.deep {
-            samples.extend(read_samples(&mut cx, &out, n)?);
+            samples.extend(read_samples(&mut cx, &out, n, band)?);
         } else {
-            pixels.extend(read_pixels(&mut cx, &out, n)?);
+            pixels.extend(read_pixels(&mut cx, &out, n, band)?);
         }
     }
     drop(p);
@@ -1331,7 +1345,7 @@ fn to_texture(cx: &mut Cx<'_>, out: &Buf, w: usize, h: usize) -> Option<(Display
     cx.run("unwritten", &[n as u32], &[Some(out), None, Some(&unwritten)], groups1(n));
     let histogram = histogram(cx, out, w, (0, 0, w, h));
     let left = cx.read::<u32>(&unwritten, 1).first().copied().unwrap_or(0);
-    written(left as usize, n)?;
+    written(left as usize, n, None)?;
     nonblank(&histogram, n)?;
     // texture copies take rows of a multiple of 256 bytes: pad them unless they already are
     let stride = w.next_multiple_of(64);
@@ -2150,7 +2164,11 @@ mod tests {
             crate::inject_fault(crate::Fault::DropWork);
             let result = crate::try_render(&src, &info, &s, &req, None);
             crate::reset_failures();
-            assert!(matches!(result, Err(crate::Fallback::Failed(ref why)) if why.contains("1536 of 1536 pixels unwritten")), "{:?}", result.err());
+            assert!(
+                matches!(result, Err(crate::Fallback::Failed(ref why)) if why.contains("1536 of 1536 pixels unwritten in rows 340..343 of the 512×343 image")),
+                "{:?}",
+                result.err()
+            );
             assert!(crate::try_render(&src, &info, &s, &req, None).is_ok());
         }
     }

@@ -219,9 +219,12 @@ walks the drive.
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
-  command (runtime preference; `ui.inspect` → `perf.gpu` shows the adapter), a buffer larger than
-  the device's storage-buffer limit, or a render the device did not complete correctly (see
-  [Limits, failures and the CPU fallback](#limits-failures-and-the-cpu-fallback)).
+  command (runtime preference; `ui.inspect` → `perf.gpu` shows the adapter), a view render (with a
+  stage cache), an overlay, a row, or an auxiliary table larger than the device's storage-buffer
+  limit, or a render the device did not complete correctly (see
+  [Limits, failures and the CPU fallback](#limits-failures-and-the-cpu-fallback)). An export whose
+  frame buffers exceed that limit does not fall back: the GPU finishes it in row bands (see
+  [Limits](#limits-failures-and-the-cpu-fallback)).
 - wasm32: the crate compiles to the CPU fallback (WebGPU needs asynchronous device creation and a
   device shared with the canvas — open item below).
 
@@ -705,9 +708,10 @@ on the GPU. Settings ▸ Performance ▸ AI masks ▸ Run on: CPU keeps all of i
 ## Open items
 - WebGPU in the browser build (async init, single device per canvas).
 - Sky/Subject heuristics (replaced by the segmenter in M12); the ProRAW local tone map.
-- Tiling for sources / outputs beyond the buffer limit (24 MP+ on WebGPU-default limits, 60 MP+
-  on most desktop adapters; these render on the CPU now): tile with overlap equal to the largest
-  filter radius, with global values (airlight) from a first pass.
+- Streaming or tiled export, and whole-frame GPU preparation, for outputs beyond the buffer limit
+  (24 MP+ on WebGPU-default limits, 60 MP+ on most desktop adapters): these now prepare on the
+  CPU and finish on the GPU in row bands, with host memory still scaling with the frame. Tile with
+  overlap equal to the largest filter radius, with global values (airlight) from a first pass.
 - Integrated GPUs much slower than the CPU (issue #78's GT1): a measured per-device choice of the
   faster path for exports.
 - Large-radius blurs at full size (dehaze dark channel at 24 MP) dominate the export: a summed-area
