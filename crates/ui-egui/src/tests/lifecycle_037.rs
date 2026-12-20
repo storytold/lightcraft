@@ -2464,6 +2464,8 @@ fn a_view_waiting_for_the_denoise_index_is_looked_at_without_further_input() {
     let paths: Vec<String> = photos.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
     // the view prepared in an earlier session, and remembered
     let mut s = lightcraft_engine::Session::new().with_fs();
+    // (at the size the app asks for: `background_prep` sets it on every pass, #3947)
+    s.prep.edge = crate::state::STANDARD_PREVIEW_EDGE as usize;
     s.open_library(&lib, false).unwrap();
     s.execute("library.import", &serde_json::json!({"paths": paths})).unwrap();
     s.execute("denoise.pump", &serde_json::json!({"pace": "pause"})).unwrap();
