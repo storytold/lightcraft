@@ -154,6 +154,9 @@ pub enum EngineError {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+/// Internal `edit.redo` parameter set by automation frontends that restrict Trash replay.
+pub const REDO_WITHOUT_TRASH: &str = "_withoutTrash";
+
 /// The most undo steps the history keeps; a commit past it drops the oldest.
 const UNDO_LIMIT: usize = 1000;
 
@@ -1734,6 +1737,13 @@ impl Session {
 
     pub fn redo_step(&mut self) -> Result<String> {
         self.redo_step_with(&rename::RealFs)
+    }
+
+    pub(crate) fn redo_step_without_trash(&mut self) -> Result<String> {
+        if self.redo.last().is_some_and(|entry| entry.trash.is_some()) {
+            return Err(EngineError::Disabled("edit.redo".into(), "Redoing a Trash operation requires --allow-trash-files".into()));
+        }
+        self.redo_step()
     }
 
     pub(crate) fn redo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {

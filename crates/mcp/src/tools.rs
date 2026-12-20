@@ -7,6 +7,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lightcraft_engine::REDO_WITHOUT_TRASH;
 use serde_json::{Map, Value, json};
 
 use crate::backend::Backend;
@@ -855,11 +856,19 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
 
 pub(crate) fn call_tool_with_access(b: &mut dyn Backend, name: &str, args: &Value, allow_trash: bool) -> ToolResult {
     // All user-specified command IDs, including generated tools and batch steps, go through here.
-    let run_command = |b: &mut dyn Backend, id: &str, params: Value| {
+    let run_command = |b: &mut dyn Backend, id: &str, mut params: Value| {
         if !allow_trash
             && (matches!(id, "photo.trashFiles" | "dialog.trashFiles") || (id == "library.emptyRecentlyDeleted" && params["files"] == "trash"))
         {
             return Err("Removing original files requires starting the MCP server with --allow-trash-files".to_string());
+        }
+        if id == "edit.redo" {
+            let params = params.as_object_mut().ok_or("edit.redo parameters must be an object")?;
+            if allow_trash {
+                params.remove(REDO_WITHOUT_TRASH);
+            } else {
+                params.insert(REDO_WITHOUT_TRASH.into(), Value::Bool(true));
+            }
         }
         exec(b, id, params)
     };

@@ -271,12 +271,14 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 
 ### Helpers
 
-By default, MCP refuses `photo.trashFiles`, `dialog.trashFiles`, and `library.emptyRecentlyDeleted` with
-`files: "trash"`. Start `lightcraft-cli mcp` with **`--allow-trash-files`** only for clients you trust
-to move originals and their sidecars to the system Trash. The grant also permits permanent erasure
-on disks without a Trash when the command explicitly requests `noTrash: "delete"`.
-Ordinary Empty Recently Deleted still leaves files on disk. This option covers direct command calls,
-including batches and generated tools. A client with desktop input access can still operate the UI.
+Start `lightcraft-cli mcp` with **`--allow-trash-files`** only for clients you trust to move originals
+and their sidecars to the system Trash. The grant covers `photo.trashFiles`, `dialog.trashFiles`,
+`library.emptyRecentlyDeleted` with `files: "trash"`, and `edit.redo` when the next history entry is
+a Trash operation. It also permits permanent erasure on disks without a Trash when the command
+explicitly requests `noTrash: "delete"`. Ordinary redo and Empty Recently Deleted without file
+removal remain available by default. This option covers direct command calls, including batches and
+generated tools. For connected sessions, update the desktop app too so its engine checks the redo
+entry. A client with desktop input access can still operate the UI.
 
 | Tool | Does |
 |---|---|

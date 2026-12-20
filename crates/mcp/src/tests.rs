@@ -1061,3 +1061,42 @@ fn removing_originals_requires_a_server_grant_across_command_routes() {
     assert_eq!(run(&mut s, json!({"id":"library.emptyRecentlyDeleted"}))["result"]["isError"], false);
     assert_eq!(run(&mut s.with_trash_files(true), trash)["result"]["isError"], false);
 }
+
+#[test]
+fn trash_redo_requires_a_server_grant_across_command_routes() {
+    use lightcraft_engine::trash::{Bin, BinError};
+    use std::path::{Path, PathBuf};
+
+    // Demo photos have no files. A stand-in Trash lets them exercise history on every platform.
+    struct DemoBin;
+    impl Bin for DemoBin {
+        fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+            panic!("demo photos have no files to trash: {}", path.display());
+        }
+    }
+
+    let mut session = lightcraft_engine::Session::with_demo();
+    session.trash = std::sync::Arc::new(DemoBin);
+    let id = session.active().unwrap().0;
+    session.execute("photo.rate", &json!({"rating": 1})).unwrap();
+    assert_eq!(session.execute("photo.trashFiles", &json!({"ids": [id]})).unwrap()["removed"], 1);
+    session.execute("edit.undo", &json!({})).unwrap();
+    session.execute("edit.undo", &json!({})).unwrap();
+    let mut s = Server::new(Box::new(Headless::new(session)));
+    let call = |s: &mut Server, name: &str, args: Value| rpc(s, 1, "tools/call", json!({"name": name, "arguments": args}))["result"].clone();
+    let spoof = json!({(lightcraft_engine::REDO_WITHOUT_TRASH): false});
+    let redo = json!({"id": "edit.redo", "params": spoof});
+
+    // Two steps in one request see different redo entries. Only the rating is applied.
+    let batch = call(&mut s, "command_batch", json!({"steps": [redo, redo]}));
+    assert_eq!(batch["structuredContent"]["completed"], 1, "{batch}");
+    assert_eq!(batch["structuredContent"]["failed"], 1, "{batch}");
+    assert!(batch["structuredContent"]["results"][1]["error"].as_str().unwrap().contains("--allow-trash-files"), "{batch}");
+
+    for (name, args) in [("command_run", redo), ("run_command", json!({"command": "edit.redo", "params": spoof})), ("cmd_edit_redo", spoof)] {
+        let result = call(&mut s, name, args);
+        assert!(result["isError"] == true && result.to_string().contains("--allow-trash-files"), "{result}");
+    }
+    let result = call(&mut s.with_trash_files(true), "cmd_edit_redo", json!({(lightcraft_engine::REDO_WITHOUT_TRASH): true}));
+    assert_eq!(result["isError"], false, "{result}");
+}

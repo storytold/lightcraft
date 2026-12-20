@@ -237,6 +237,11 @@ fn a_photo_s_file_and_sidecar_go_to_the_trash_and_undo_puts_them_back() {
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "A");
     assert_eq!(s.catalog.photo(PhotoId(ia)).unwrap().rating, 4);
     assert!(!s.catalog.photo(PhotoId(ia)).unwrap().deleted);
+    let history = (s.undo.len(), s.redo.len());
+    let err = s.execute("edit.redo", &json!({(crate::REDO_WITHOUT_TRASH): true})).unwrap_err().to_string();
+    assert!(err.contains("--allow-trash-files"), "{err}");
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+    assert!(has(&s, ia) && exists(&a) && exists(&sidecar) && in_bin(&dir).is_empty());
     // redo: to the Trash again; undo once more brings them back again
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(!has(&s, ia) && !exists(&a) && !exists(&sidecar));
