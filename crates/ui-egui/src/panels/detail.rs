@@ -814,16 +814,21 @@ fn window_views(mode: ViewMode, v: &Views) -> Vec<WindowView> {
 /// that it is rendering. A failed Before render shows only its error: the photo itself may open
 /// fine (the After pane beside it can show it), so the "can't be opened" heading is for Main; under
 /// the error, where to go from there, and both for screen readers.
-/// With View Options' Show message when loading or rendering photos off, Main's "Rendering…" waits
-/// until the canvas has been empty for [`SLOW_RENDERING_AFTER_SECS`], so a slow render isn't a blank canvas.
+/// With View Options' Show message when loading or rendering photos off, the "Rendering…" of Main
+/// and of Before waits until the canvas has been empty for [`SLOW_RENDERING_AFTER_SECS`], so a slow
+/// render isn't a blank canvas.
 /// It returns whether Main's canvas is waiting for a render (no failure to show).
 fn none_message(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: Rect, id: PhotoId, slot: Slot, shown: &str) -> bool {
     if shown != "none" {
+        if slot != Slot::Main {
+            // Main's wait is ended by `end_empty_wait`; this slot's next empty canvas starts its own
+            empty_rendering_overdue(ui.ctx(), slot, id, false, ui.input(|i| i.time));
+        }
         return false;
     }
     let t = Tokens::get(ui.ctx());
     let failure = app.renderer.failure_of(slot, id);
-    let overdue = slot == Slot::Main && empty_rendering_overdue(ui.ctx(), id, failure.is_none(), ui.input(|i| i.time));
+    let overdue = empty_rendering_overdue(ui.ctx(), slot, id, failure.is_none(), ui.input(|i| i.time));
     match failure {
         Some(e) if slot == Slot::Before => before_failed(app, ui, p, canvas, id, e),
         Some(e) => {
@@ -841,10 +846,10 @@ fn none_message(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, canvas: R
 
 /// Whether the empty canvas has waited [`SLOW_RENDERING_AFTER_SECS`] for a render (`coming`; false
 /// forgets the wait, so the next empty canvas starts its own).
-fn empty_rendering_overdue(ctx: &egui::Context, id: PhotoId, coming: bool, now: f64) -> bool {
+fn empty_rendering_overdue(ctx: &egui::Context, slot: Slot, id: PhotoId, coming: bool, now: f64) -> bool {
     ctx.data_mut(|d| {
         rendering_overdue_for(
-            d.get_temp_mut_or(egui::Id::unique("loupe-empty-rendering"), (id, None)),
+            d.get_temp_mut_or(egui::Id::unique(("loupe-empty-rendering", slot)), (id, None)),
             id,
             [None; 4],
             coming,
@@ -859,11 +864,12 @@ fn empty_rendering_overdue(ctx: &egui::Context, id: PhotoId, coming: bool, now: 
 /// empty it runs the wait and returns nothing.
 fn end_empty_wait(ctx: &egui::Context, id: PhotoId, still_empty: bool, now: f64) -> Option<(f64, bool)> {
     if still_empty {
-        empty_rendering_overdue(ctx, id, true, now);
+        empty_rendering_overdue(ctx, Slot::Main, id, true, now);
         return None;
     }
-    let ended: (PhotoId, info::RenderingWait) = ctx.data_mut(|d| *d.get_temp_mut_or(egui::Id::unique("loupe-empty-rendering"), (id, None)));
-    empty_rendering_overdue(ctx, id, false, now);
+    let ended: (PhotoId, info::RenderingWait) =
+        ctx.data_mut(|d| *d.get_temp_mut_or(egui::Id::unique(("loupe-empty-rendering", Slot::Main)), (id, None)));
+    empty_rendering_overdue(ctx, Slot::Main, id, false, now);
     (ended.0 == id).then_some(ended.1).flatten().map(|(_, since, up)| (since, up))
 }
 
