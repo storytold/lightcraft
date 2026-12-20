@@ -80,11 +80,11 @@ pub(super) fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
 
 /// `.dcp` files under `paths` (folders searched), each once, as first given.
 pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
-    dcp_files_with_walk_dedup(paths, &mut std::collections::HashSet::new()).0
+    dcp_files_with_walk_dedup(paths, &mut crate::walk::ReportedDirs::default()).0
 }
 
 /// Collects `.dcp` files under `paths` and records incomplete-folder failure rows for folders not yet in `reported_dirs`.
-fn dcp_files_with_walk_dedup(paths: &[String], reported_dirs: &mut std::collections::HashSet<String>) -> (Vec<PathBuf>, Vec<Value>) {
+fn dcp_files_with_walk_dedup(paths: &[String], reported_dirs: &mut crate::walk::ReportedDirs) -> (Vec<PathBuf>, Vec<Value>) {
     let is_dcp = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
     let mut out = Vec::new();
     let mut walk_failed = Vec::new();
@@ -93,7 +93,7 @@ fn dcp_files_with_walk_dedup(paths: &[String], reported_dirs: &mut std::collecti
         if path.is_dir() {
             let walked = crate::walk::files_in(path, None, crate::walk::Limits::default(), is_dcp);
             if let Some(reason) = walked.incomplete_reason()
-                && reported_dirs.insert(p.clone())
+                && reported_dirs.record(p, path)
             {
                 walk_failed.push(json!([crate::walk::folder_label(path), reason]));
             }
@@ -111,14 +111,14 @@ fn dcp_files_with_walk_dedup(paths: &[String], reported_dirs: &mut std::collecti
 /// Import the `.dcp` files under `paths` → (imported `[{id, name, cameraModel}]`, failed `[[file, error]]`).
 /// A profile already imported (same name, camera and bytes) is not added twice.
 pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Vec<Value>)> {
-    import_files_with_walk_dedup(s, paths, &mut std::collections::HashSet::new())
+    import_files_with_walk_dedup(s, paths, &mut crate::walk::ReportedDirs::default())
 }
 
-/// As [`import_files`], skipping incomplete-folder failure rows for folder paths already in `reported_dirs`.
+/// As [`import_files`], skipping incomplete-folder failure rows for folders already in `reported_dirs`.
 pub(super) fn import_files_with_walk_dedup(
     s: &mut Session,
     paths: &[String],
-    reported_dirs: &mut std::collections::HashSet<String>,
+    reported_dirs: &mut crate::walk::ReportedDirs,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them, as for `.cube` and XMP profiles)

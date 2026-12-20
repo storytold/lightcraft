@@ -206,12 +206,12 @@ fn is_xmp(p: &Path) -> bool {
 /// that couldn't be read (`[name, reason]`). In folders and zips, XMP files that aren't profiles
 /// (presets) are passed over; a single one is reported.
 pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
-    files_with_walk_dedup(paths, &mut std::collections::HashSet::new())
+    files_with_walk_dedup(paths, &mut crate::walk::ReportedDirs::default())
 }
 
-/// As [`files`], skipping an incomplete-folder failure row for any folder path already in
-/// `reported_dirs` (and inserting any newly reported folder).
-pub(crate) fn files_with_walk_dedup(paths: &[String], reported_dirs: &mut std::collections::HashSet<String>) -> (Vec<LookFile>, Vec<Value>) {
+/// As [`files`], skipping an incomplete-folder failure row for any folder already recorded in
+/// `reported_dirs` (and recording any newly reported folder).
+pub(crate) fn files_with_walk_dedup(paths: &[String], reported_dirs: &mut crate::walk::ReportedDirs) -> (Vec<LookFile>, Vec<Value>) {
     let mut out = Vec::new();
     let mut failed = Vec::new();
     let stem = |f: &Path| f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -223,7 +223,7 @@ pub(crate) fn files_with_walk_dedup(paths: &[String], reported_dirs: &mut std::c
         if path.is_dir() {
             let walked = crate::walk::files_in(path, None, crate::walk::Limits::default(), is_xmp);
             if let Some(reason) = walked.incomplete_reason()
-                && reported_dirs.insert(p.clone())
+                && reported_dirs.record(p, path)
             {
                 failed.push(json!([crate::walk::folder_label(path), reason]));
             }

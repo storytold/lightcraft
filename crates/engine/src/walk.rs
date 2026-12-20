@@ -73,6 +73,43 @@ pub(crate) fn folder_label(path: &Path) -> String {
     path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.display().to_string())
 }
 
+/// Canonical key for a folder path so different spellings of the same directory (`D` and `D/`)
+/// deduplicate in import reports.
+pub(crate) fn folder_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Tracks folders whose incomplete walk has already been reported during one import, keyed by
+/// canonical path so different spellings (`D` and `D/`) report once while every matching input
+/// path is still remembered for UI deduplication.
+#[derive(Default)]
+pub(crate) struct ReportedDirs {
+    keys: std::collections::HashSet<PathBuf>,
+    paths: Vec<String>,
+}
+
+impl ReportedDirs {
+    /// Records an incomplete walk for input `raw`; returns `true` only the first time this
+    /// folder (by canonical path) is seen.
+    pub(crate) fn record(&mut self, raw: &str, path: &Path) -> bool {
+        let first = self.keys.insert(folder_key(path));
+        if !self.paths.iter().any(|p| p == raw) {
+            self.paths.push(raw.to_owned());
+        }
+        first
+    }
+
+    /// Whether any incomplete folder walk has been recorded.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// All input folder strings whose incomplete walk was recorded.
+    pub(crate) fn into_paths(self) -> Vec<String> {
+        self.paths
+    }
+}
+
 /// Whether the entry has a dot-prefixed name or a Windows or macOS hidden attribute.
 pub fn is_hidden_entry(entry: &std::fs::DirEntry) -> bool {
     hidden_with_metadata(&entry.path(), || entry.metadata())

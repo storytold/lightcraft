@@ -28,9 +28,10 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut found: Vec<(crate::preset_import::Imported, String)> = Vec::new();
     // profiles written as XMP among them (issue #1001): they go to the imported profiles
     let mut profiles = Vec::new();
+    let mut reported_dirs = crate::walk::ReportedDirs::default();
     for top in &paths {
         let from_dir = std::path::Path::new(top).is_dir();
-        let (expanded, walk_failed) = expand_preset_paths_checked(std::slice::from_ref(top));
+        let (expanded, walk_failed) = expand_preset_paths_checked(std::slice::from_ref(top), &mut reported_dirs);
         failed.extend(walk_failed);
         for f in expanded {
             // presets in a folder go to a group named after it (unless the file names its own)

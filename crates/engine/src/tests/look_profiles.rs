@@ -3195,15 +3195,18 @@ fn incomplete_folder_walks_are_reported_once_while_found_files_still_import() {
     let (_, dcp_failed) = crate::cmd::dcp_profiles::import_files(&mut dcp_session, std::slice::from_ref(&pack_str)).unwrap();
     assert_eq!(dcp_failed, vec![json!(["DeepPack", "stopped at the folder limit"])]);
 
-    // `profile.import` runs cube, look and dcp readers over the folder and reports the incomplete walk once.
+    // `profile.import` runs cube, look and dcp readers over the folder and reports the incomplete walk once,
+    // even when two spellings of the same folder (`DeepPack` and `DeepPack/`) are passed together.
+    let pack_slash = format!("{pack_str}{}", std::path::MAIN_SEPARATOR);
     let mut s = Session::with_demo();
-    let r = s.execute("profile.import", &json!({"paths": [&pack_str]})).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [&pack_str, &pack_slash]})).unwrap();
     assert_eq!(r["imported"].as_array().map(Vec::len), Some(2), "both .cube and .xmp profiles still import: {r}");
     assert_eq!(r["failed"], json!([["DeepPack", "stopped at the folder limit"]]), "folder reported once: {r}");
+    assert_eq!(r["incompleteFolders"], json!([&pack_str, &pack_slash]), "both spellings recorded for UI dedup: {r}");
 
-    // `preset.import` still imports the preset and reports the incomplete folder walk.
+    // `preset.import` still imports the preset and reports the incomplete folder walk once.
     let mut ps = Session::with_demo();
-    let pr = ps.execute("preset.import", &json!({"paths": [&pack_str]})).unwrap();
+    let pr = ps.execute("preset.import", &json!({"paths": [&pack_str, &pack_slash]})).unwrap();
     assert_eq!(pr["imported"].as_array().map(Vec::len), Some(1), "preset still imports: {pr}");
     assert_eq!(pr["failed"], json!([[&pack_str, "stopped at the folder limit"]]), "{pr}");
 

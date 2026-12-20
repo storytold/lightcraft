@@ -473,7 +473,7 @@ struct CubeScan {
     files: Vec<(String, String, Option<String>)>,
     failed: Vec<Value>,
     failed_zips: std::collections::HashSet<String>,
-    reported_dirs: std::collections::HashSet<String>,
+    reported_dirs: crate::walk::ReportedDirs,
 }
 
 /// `.cube` files in `paths` (folders searched, zip bundles opened), the files that couldn't be read with the reason
@@ -484,7 +484,7 @@ fn cube_files(paths: &[String]) -> CubeScan {
     let mut out = Vec::new();
     let mut failed = Vec::new();
     let mut failed_zips = std::collections::HashSet::new();
-    let mut reported_dirs = std::collections::HashSet::new();
+    let mut reported_dirs = crate::walk::ReportedDirs::default();
     let stem = |f: &Path| f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     for p in paths {
         let path = Path::new(p);
@@ -492,7 +492,7 @@ fn cube_files(paths: &[String]) -> CubeScan {
             let cube = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("cube"));
             let walked = crate::walk::files_in(path, None, crate::walk::Limits::default(), cube);
             if let Some(reason) = walked.incomplete_reason()
-                && reported_dirs.insert(p.clone())
+                && reported_dirs.record(p, path)
             {
                 failed.push(json!([crate::walk::folder_label(path), reason]));
             }
@@ -657,7 +657,13 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // session's either way; the failed save is the command's error)
     crate::profile_refs::refresh(s);
     s.save_prefs()?;
-    Ok(json!({"imported": imported, "failed": failed, "skipped": skipped}))
+    let mut out = json!({"imported": imported, "failed": failed, "skipped": skipped});
+    if !reported_dirs.is_empty()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("incompleteFolders".into(), json!(reported_dirs.into_paths()));
+    }
+    Ok(out)
 }
 
 /// A required text parameter: trimmed and not empty.
