@@ -166,6 +166,11 @@ fn held_offset(ctx: &egui::Context) -> Option<f32> {
 }
 
 pub fn header(ui: &mut egui::Ui, title: &str) {
+    header_rect(ui, title);
+}
+
+/// [`header`], answering with the room the title row takes, for a panel that puts a control on the same line.
+fn header_rect(ui: &mut egui::Ui, title: &str) -> Rect {
     let t = Tokens::get(ui.ctx());
     let title = crate::i18n::tr(title);
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::hover());
@@ -184,6 +189,7 @@ pub fn header(ui: &mut egui::Ui, title: &str) {
         node.clear_value();
         node.set_label(title);
     });
+    r
 }
 
 /// A panel title that folds its section shut and open again (`section:{id}`; kept in
