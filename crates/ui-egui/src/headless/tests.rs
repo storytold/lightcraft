@@ -1672,6 +1672,48 @@ fn profile_browser_search_narrows_the_list() {
     h.settle(SETTLE);
 }
 
+/// Case folding is context-free for both the query and displayed labels: a final sigma in a
+/// profile name or group still matches a search for capital sigma, which context-sensitive
+/// whole-string lowercasing would hide.
+#[test]
+fn profile_browser_search_folds_case_without_context() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    for (id, name, group) in [
+        ("lut:sigma-name", "ΟΣ", "Sigma Names"),
+        ("lut:sigma-group", "Plain", "ΟΣ"),
+        ("lut:sigma-lower-name", "ος", "Lower Names"),
+        ("lut:sigma-lower-group", "Plain Two", "ος"),
+    ] {
+        h.app.session.lut_profiles.push(lightcraft_engine::cmd::lut_profiles::LutProfile {
+            id: id.into(),
+            name: name.into(),
+            group: group.into(),
+            file: String::new(),
+            look: None,
+        });
+    }
+    h.request("ui.set", json!({"view": "detail"}), t);
+    h.request("engine.execute", json!({"command": "panel.profiles"}), t);
+    h.settle(SETTLE);
+    h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| w == "profileSearch"));
+    let cells = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("profileCell:")).map(|(w, _)| w.clone()).collect::<Vec<_>>();
+    for query in ["Σ", "σ", "ς"] {
+        h.request("ui.clickWidget", json!({"id": "profileSearch"}), t);
+        h.settle(SETTLE);
+        h.request("ui.text", json!({"text": query}), t);
+        h.settle(SETTLE);
+        h.step();
+        let found = cells(&h);
+        for id in ["lut:sigma-name", "lut:sigma-group", "lut:sigma-lower-name", "lut:sigma-lower-group"] {
+            assert!(found.iter().any(|w| w.contains(id)), "query {query} matches {id}: {found:?}");
+        }
+        h.request("ui.key", json!({"key": "esc"}), t);
+        h.settle(SETTLE);
+        h.step();
+    }
+}
+
 /// Escape clears a committed query too, not only an edit that started empty: TextField restores
 /// the pre-edit string on Esc, which would leave the previous filter in place (CodeRabbit on #5608).
 #[test]

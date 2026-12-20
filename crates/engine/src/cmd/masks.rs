@@ -1050,7 +1050,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Remove Spot",
             [],
             None,
-            "{mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot; returns {index}",
+            "{mode?: remove|heal|clone|fill (content-aware), points: [[x,y],…], size?: fraction of long edge, feather?, opacity?, source?: [dx,dy] (default: the best match nearby)} — selects the new spot and returns {index, sourceResolved?}. For remove, heal and clone, sourceResolved is false when the spot was saved without a fixed source offset. Fill omits the field.",
             has_active,
             |s, p| {
                 let mode: SpotMode =
@@ -1075,15 +1075,20 @@ pub fn specs() -> Vec<CommandSpec> {
                     source_offset: point(p, "source"),
                 };
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
-                if spot.source_offset.is_none() && spot.mode != SpotMode::Fill {
+                let uses_source = mode != SpotMode::Fill;
+                if uses_source && spot.source_offset.is_none() {
                     // resolve the automatic source now: it gets a pin and stays put at every size
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                 }
+                let index = dd.spots.len();
+                let mut result = json!({"index": index});
+                if uses_source {
+                    result["sourceResolved"] = json!(spot.source_offset.is_some());
+                }
                 dd.spots.push(spot);
-                let n = dd.spots.len();
                 s.set_develop(id, dd, "Remove")?;
-                s.active_spot = Some(n - 1);
-                Ok(json!({"index": n - 1}))
+                s.active_spot = Some(index);
+                Ok(result)
             }
         ),
         cmd!("spot.select", "Select Spot", [], None, "{index|null}", has_active, |s, p| {

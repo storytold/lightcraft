@@ -156,8 +156,15 @@ fn search_field(ui: &mut egui::Ui) {
     ui.add_space(6.0);
 }
 
+/// Context-free case folding: per-character lowercasing avoids the Greek final-sigma context
+/// rule, and a final sigma (`ς`) folds to `σ`, so the query and displayed labels compare under
+/// the same folding.
+fn fold_case(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect()
+}
+
 fn query_from(ui: &egui::Ui) -> String {
-    search_state(ui).query.trim().to_lowercase()
+    fold_case(search_state(ui).query.trim())
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
@@ -183,7 +190,7 @@ fn show_with_thumbnail(
         let builtin = lightcraft_engine::presets::profile(p_id).is_some();
         let shown_name = crate::i18n::profile_label(p_id, name);
         let shown_group = crate::i18n::builtin_label(group, builtin);
-        shown_name.to_lowercase().contains(&query) || shown_group.to_lowercase().contains(&query)
+        fold_case(shown_name).contains(&query) || fold_case(shown_group).contains(&query)
     };
     // (title, cell tag, imported LUT folder, profiles)
     let mut sections: Vec<(&str, &str, bool, Vec<(String, String, String)>)> = Vec::new();
@@ -298,14 +305,17 @@ fn show_with_thumbnail(
     let last_hover_id = egui::Id::unique("last-profile-hover");
     let pointer_in_profiles = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| ui.max_rect().contains(pos));
     if pointer_in_profiles {
-        // A profile the search filter hides must not come back in the loupe: the cell that saved
-        // the hover is gone, so nothing would clear the entry as the query narrows.
+        // A profile the browser no longer offers the photo (re-imported for another camera since,
+        // deleted) or the search filter hides must not come back in the loupe: the cell that
+        // saved the hover is gone, so nothing would clear the entry otherwise.
         if app.hover_preview.is_none()
             && let Some((saved_id, saved_profile_id)) = ui.data(|m| m.get_temp::<(PhotoId, String)>(last_hover_id))
             && saved_id == id
-            && let Some((p_name, p_group)) = app.session.profile_info(&saved_profile_id)
         {
-            if matches(&saved_profile_id, p_name, p_group) {
+            if let Some((p_name, p_group)) = app.session.profile_info(&saved_profile_id)
+                && app.session.profile_fits_photo(&saved_profile_id, id)
+                && matches(&saved_profile_id, p_name, p_group)
+            {
                 let s = with_profile_id(&d, &saved_profile_id);
                 app.hover_preview = Some(HoverPreview {
                     label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(&saved_profile_id, p_name)),

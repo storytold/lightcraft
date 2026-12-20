@@ -54,12 +54,12 @@ impl Session {
         if copied_ai > 0 {
             self.check_paste_queue(ids, copied_ai)?;
         }
-        let (targets, failed) = crate::cmd::paste_items(self, ids, source, &partial);
+        let (targets, kept, failed) = crate::cmd::paste_items(self, ids, source, &partial);
         let keep = crate::LensBlurKeep::of_partial(&partial);
         // Settings that did not include Masking must not recompute or discard existing masks.
         if copied_ai == 0 || targets.is_empty() {
-            // (a photo the camera rule leaves as it was, its own profile kept, gets no History entry)
-            let ops: Vec<_> = targets.into_iter().filter_map(|(id, d)| self.develop_op_carried(id, d, label, keep)).collect();
+            // (a photo the camera rule leaves it as it was, its own profile kept, gets no History entry)
+            let ops: Vec<_> = targets.into_iter().filter_map(|(id, d)| self.develop_op_carried(id, d, label, keep, kept.contains(&id))).collect();
             let changed = ops.len();
             // nothing to change: no empty undo step, which would clear the redo history
             if changed > 0 {
@@ -73,6 +73,9 @@ impl Session {
         {
             let listed = failed.listed.clone();
             let mut pending = Pending::new(self, targets, label).map_err(crate::EngineError::Other)?;
+            for target in &mut pending.targets {
+                target.kept_own_profile = kept.contains(&target.id);
+            }
             pending.keep = keep;
             pending.failed = failed;
             let targets = pending.targets.len();
@@ -150,6 +153,8 @@ struct Target {
     /// The model input's key and settings ([`Session::segment_key_for`]), built at this target's
     /// first selection. Selections change only masks, which the model input leaves out.
     model: Option<(u64, DevelopSettings)>,
+    /// Whether this carry kept the photo's own profile (decided by `paste_items`).
+    kept_own_profile: bool,
 }
 
 #[cfg(feature = "sam")]
@@ -279,7 +284,14 @@ impl Pending {
                 let drawn = settings.clone();
                 s.attach_masks(id, &drawn, &mut settings);
             }
-            targets.push(Target { id, before: photo.develop.clone(), content: crate::media::content_key(photo), settings, model: None });
+            targets.push(Target {
+                id,
+                before: photo.develop.clone(),
+                content: crate::media::content_key(photo),
+                settings,
+                model: None,
+                kept_own_profile: false,
+            });
         }
         let task = s.activity.start("segment", "Recomputing AI masks", Cancel::Yes);
         if let Some(photo) = targets.first().and_then(|t| s.catalog.photo(t.id)) {
@@ -414,7 +426,8 @@ impl Pending {
         }
         // Always revalidate the whole batch just before changing any settings.
         self.check_current(s, &self.targets)?;
-        let ops: Vec<_> = self.targets.into_iter().filter_map(|t| s.develop_op_carried(t.id, t.settings, &self.label, self.keep)).collect();
+        let ops: Vec<_> =
+            self.targets.into_iter().filter_map(|t| s.develop_op_carried(t.id, t.settings, &self.label, self.keep, t.kept_own_profile)).collect();
         let changed = ops.len();
         // nothing to change: no empty undo step, which would clear the redo history
         if changed > 0 {
