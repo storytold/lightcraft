@@ -94,6 +94,18 @@ pub fn detect(img: &Plane, max: usize) -> Features {
     f
 }
 
+/// Indices of the `max` most evenly spread of `points`, by the same suppression as [`detect`].
+/// [`detect`] returns its points in that order only when it had more candidates than it keeps
+/// (otherwise strongest first), so a caller that wants a spread subset of any [`Features`] asks
+/// here instead of taking a prefix.
+pub(crate) fn spread_subset(points: &[Keypoint], max: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..points.len()).collect();
+    let strength = |i: usize| points.get(i).map_or(f32::NEG_INFINITY, |p| p.strength);
+    order.sort_by(|&a, &b| strength(b).total_cmp(&strength(a)).then(a.cmp(&b)));
+    let sorted: Vec<Keypoint> = order.iter().filter_map(|&i| points.get(i).copied()).collect();
+    anms(&sorted, max).into_iter().filter_map(|k| order.get(k).copied()).collect()
+}
+
 fn gradients(p: &Plane) -> (Plane, Plane) {
     let (w, h) = (p.width, p.height);
     let gx = Plane::from_fn(w, h, |x, y| (p.get_clamped(x as isize + 1, y as isize) - p.get_clamped(x as isize - 1, y as isize)) * 0.5);
@@ -341,37 +353,65 @@ fn dist2(a: &[f32; DESC_LEN], b: &[f32; DESC_LEN]) -> f32 {
     s
 }
 
-/// Nearest and second-nearest neighbour of each descriptor of `a` in `b`: (index, d1², d2²).
-fn nearest(a: &Features, b: &Features) -> Vec<(usize, f32, f32)> {
-    a.desc
-        .par_iter()
-        .map(|da| {
-            let (mut bi, mut d1, mut d2) = (usize::MAX, f32::INFINITY, f32::INFINITY);
-            for (j, db) in b.desc.iter().enumerate() {
-                let d = dist2(da, db);
-                if d < d1 {
-                    d2 = d1;
-                    d1 = d;
-                    bi = j;
-                } else if d < d2 {
-                    d2 = d;
-                }
-            }
-            (bi, d1, d2)
-        })
-        .collect()
-}
+/// Rows per parallel work item in [`match_features`].
+const MATCH_CHUNK: usize = 64;
+
+/// Per-row result: (index of nearest in `b`, d1², d2²); per-column best: (d², row index in `a`).
+type RowBest = (usize, f32, f32);
+type ColBest = (f32, usize);
 
 /// Putative matches `(index in a, index in b)`: ratio test (`ratio` on distances) and mutual
-/// consistency.
+/// consistency. One pass over the distances yields both each row's nearest two and each column's
+/// nearest row; the first minimum wins on ties.
 pub fn match_features(a: &Features, b: &Features, ratio: f32) -> Vec<(usize, usize)> {
     if a.is_empty() || b.is_empty() {
         return vec![];
     }
-    let ab = nearest(a, b);
-    let ba = nearest(b, a);
+    let nb = b.desc.len();
+    let (rows, cols): (Vec<RowBest>, Vec<ColBest>) = a
+        .desc
+        .par_chunks(MATCH_CHUNK)
+        .enumerate()
+        .map(|(c, chunk)| {
+            let mut rows: Vec<RowBest> = Vec::with_capacity(chunk.len());
+            let mut cols: Vec<ColBest> = vec![(f32::INFINITY, usize::MAX); nb];
+            for (k, da) in chunk.iter().enumerate() {
+                let i = c * MATCH_CHUNK + k;
+                let (mut bi, mut d1, mut d2) = (usize::MAX, f32::INFINITY, f32::INFINITY);
+                for (j, (db, col)) in b.desc.iter().zip(cols.iter_mut()).enumerate() {
+                    let d = dist2(da, db);
+                    if d < d1 {
+                        d2 = d1;
+                        d1 = d;
+                        bi = j;
+                    } else if d < d2 {
+                        d2 = d;
+                    }
+                    if d < col.0 {
+                        *col = (d, i);
+                    }
+                }
+                rows.push((bi, d1, d2));
+            }
+            (rows, cols)
+        })
+        .reduce(
+            || (Vec::new(), Vec::new()),
+            |(mut ra, ca), (rb, cb)| {
+                ra.extend(rb);
+                // (an empty side is the identity: zipping with it would drop every column)
+                let cols = if ca.is_empty() {
+                    cb
+                } else if cb.is_empty() {
+                    ca
+                } else {
+                    ca.into_iter().zip(cb).map(|(x, y)| if y.0 < x.0 || (y.0 == x.0 && y.1 < x.1) { y } else { x }).collect()
+                };
+                (ra, cols)
+            },
+        );
     let r2 = ratio * ratio;
-    ab.iter().enumerate().filter(|(i, (j, d1, d2))| *j != usize::MAX && *d1 < r2 * *d2 && ba[*j].0 == *i).map(|(i, (j, _, _))| (i, *j)).collect()
+    rows.iter().enumerate().filter(|(i, (j, d1, d2))| *j != usize::MAX && *d1 < r2 * *d2 && cols[*j].1 == *i).map(|(i, (j, _, _))| (i, *j)).collect()
 }
 
 #[cfg(test)]
@@ -465,5 +505,74 @@ mod tests {
             })
             .count();
         assert!(good as f32 > m.len() as f32 * 0.8, "{good}/{}", m.len());
+    }
+
+    /// Reference: the former two-pass search (nearest each way, then mutual check).
+    fn nearest(a: &Features, b: &Features) -> Vec<(usize, f32, f32)> {
+        a.desc
+            .iter()
+            .map(|da| {
+                let (mut bi, mut d1, mut d2) = (usize::MAX, f32::INFINITY, f32::INFINITY);
+                for (j, db) in b.desc.iter().enumerate() {
+                    let d = dist2(da, db);
+                    if d < d1 {
+                        d2 = d1;
+                        d1 = d;
+                        bi = j;
+                    } else if d < d2 {
+                        d2 = d;
+                    }
+                }
+                (bi, d1, d2)
+            })
+            .collect()
+    }
+
+    fn random_features(n: usize, seed: u64, dup_every: usize) -> Features {
+        let mut state = seed;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut desc: Vec<[f32; DESC_LEN]> = Vec::with_capacity(n);
+        for i in 0..n {
+            if i > 0 && i % dup_every == 0 {
+                let prev = desc[i - 1];
+                desc.push(prev);
+            } else {
+                let mut d = [0.0; DESC_LEN];
+                d.iter_mut().for_each(|v| *v = next());
+                desc.push(d);
+            }
+        }
+        let points = vec![Keypoint { x: 0.0, y: 0.0, level: 0, angle: 0.0, strength: 1.0 }; n];
+        Features { points, desc }
+    }
+
+    #[test]
+    fn one_pass_matching_equals_two_way_nearest_search() {
+        let a = random_features(150, 0x9e37_79b9_7f4a_7c15, 7);
+        let mut b = random_features(203, 0xd1b5_4a32_d192_ed03, 5);
+        // Make some of `a`'s descriptors reappear in `b` (near-copies, plus exact duplicates).
+        for k in 0..60 {
+            let mut d = a.desc[k * 2];
+            if k % 3 != 0 {
+                d[0] += 0.01;
+            }
+            b.desc[k * 3] = d;
+        }
+        let ab = nearest(&a, &b);
+        let ba = nearest(&b, &a);
+        let r2 = 0.95f32 * 0.95;
+        let expected: Vec<(usize, usize)> = ab
+            .iter()
+            .enumerate()
+            .filter(|(i, (j, d1, d2))| *j != usize::MAX && *d1 < r2 * *d2 && ba[*j].0 == *i)
+            .map(|(i, (j, _, _))| (i, *j))
+            .collect();
+        assert!(!expected.is_empty());
+        assert_eq!(match_features(&a, &b, 0.95), expected);
     }
 }

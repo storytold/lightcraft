@@ -150,6 +150,32 @@ fn run(files: &[FileSpec<'_>], mirrors: &[String], dir: &Path, cancel: &AtomicBo
 }
 
 #[test]
+fn early_hints_are_followed_by_the_final_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/early", listener.local_addr().unwrap());
+    let body = payload();
+    let served = body.clone();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        while request.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+            line.clear();
+        }
+        stream.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len()).as_bytes()).unwrap();
+        stream.write_all(&served).unwrap();
+    });
+    let dir = tmp("early-hints");
+    let (result, _) = run(&[pinned()], &[url], &dir, &AtomicBool::new(false));
+    worker.join().unwrap();
+    result.unwrap();
+    assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), body);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn falls_back_to_the_next_mirror_and_verifies() {
     let srv = server();
     let dir = tmp("fallback");
@@ -232,6 +258,25 @@ fn a_link_at_the_partial_name_is_never_written_through() {
         assert_eq!(std::fs::read(&victim).unwrap(), before, "the linked file is untouched");
         assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), payload());
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #6006: appending refuses a link even when it appears after the check, since the open itself doesn't follow one.
+#[cfg(unix)]
+#[test]
+fn the_append_open_refuses_a_link() {
+    let dir = tmp("append-link");
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, b"keep").unwrap();
+    let part = part_path(&dir, "model.bin");
+    std::os::unix::fs::symlink(&victim, &part).unwrap();
+    assert!(open_append(&part).is_err(), "a link was followed");
+    std::fs::remove_file(&part).unwrap();
+    std::fs::write(&part, b"abc").unwrap();
+    std::io::Write::write_all(&mut open_append(&part).unwrap(), b"def").unwrap();
+    assert_eq!(std::fs::read(&part).unwrap(), b"abcdef", "a plain file is appended to");
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -556,4 +601,37 @@ fn names_differing_only_in_case_are_one_file() {
     let spec = |name| FileSpec { name, size: Some(1), sha256: None, max: 1 };
     assert!(super::validate_files(&[spec("Model.bin")]).is_ok());
     assert!(super::validate_files(&[spec("Model.bin"), spec("model.BIN")]).is_err());
+}
+
+/// A caller's `User-Agent` replaces the default one instead of adding a second header.
+#[test]
+fn a_callers_user_agent_replaces_the_default() {
+    fn user_agents(headers: &[(&str, String)]) -> Vec<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = crate::http::Url::parse(&format!("http://{}/t", listener.local_addr().unwrap())).unwrap();
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(socket.try_clone().unwrap());
+            let mut agents = Vec::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("user-agent")
+                {
+                    agents.push(v.trim().to_string());
+                }
+            }
+            socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+            agents
+        });
+        let cancel = AtomicBool::new(false);
+        let limits = crate::http::Limits { connect: Duration::from_secs(5), stall: Duration::from_secs(5), cancel: &cancel, deadline: None };
+        assert_eq!(crate::http::get(&url, headers, &limits).unwrap().status, 204);
+        worker.join().unwrap()
+    }
+    assert_eq!(user_agents(&[]), vec![format!("LightCraft/{}", env!("CARGO_PKG_VERSION"))]);
+    assert_eq!(user_agents(&[("User-Agent", "LightCraft/1 (+https://example.org)".into())]), vec!["LightCraft/1 (+https://example.org)"]);
 }

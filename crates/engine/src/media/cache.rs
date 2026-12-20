@@ -1,6 +1,7 @@
 use super::settings_hash::SettingsHashes;
 use super::source::{DecodedSource, DenoiseSpec, PairLoader, RENDERED_MEM_BYTES, SourceLevel, SourceRef, THUMB_SOURCE_BYTES};
 use super::{Arc, DcpProfile, DevelopSettings, HashMap, Hasher128, Lru, MediaCache, Photo, PhotoId, PreviewCache, Rgb32f, Source, SourceInfo};
+use lightcraft_develop::EmbeddedLens;
 use lightcraft_preview::WriteGate;
 
 /// The photos that have a cached denoised picture for the denoise model in use. Only memory: nothing here touches the
@@ -56,6 +57,7 @@ impl Default for MediaCache {
             settings_hashes: SettingsHashes::default(),
             thumbs: Lru::new(THUMB_SOURCE_BYTES.min(budget)),
             previews: Vec::new(),
+            unmeasurable_scans: HashMap::new(),
             full: Vec::new(),
             full_capacity: 1,
             on_screen: None,
@@ -65,6 +67,7 @@ impl Default for MediaCache {
             reduced_loader: None,
             file_probe: None,
             preview_loader: None,
+            online_only: crate::cloud_files::path_is_placeholder,
             file_bytes: None,
             smart_dir: None,
             availability: Default::default(),
@@ -72,8 +75,46 @@ impl Default for MediaCache {
             rendered: Arc::new(PreviewCache::memory(rendered_budget(budget))),
             denoise: DenoiseIndex::default(),
             camera_profiles: HashMap::new(),
+            imported_profiles: Default::default(),
         }
     }
+}
+
+/// A batch can finish after the preview has changed. Remember which pixels
+/// failed without retaining the images of every frame in the batch.
+pub(crate) struct FailedScan {
+    image: std::sync::Weak<Rgb32f>,
+    hash: lightcraft_preview::Hash128,
+}
+
+impl FailedScan {
+    pub(crate) fn of(image: &Arc<Rgb32f>) -> Self {
+        Self { image: Arc::downgrade(image), hash: scan_fingerprint(image) }
+    }
+
+    fn matches(&self, image: &Arc<Rgb32f>) -> bool {
+        self.image.ptr_eq(&Arc::downgrade(image)) || self.hash == scan_fingerprint(image)
+    }
+}
+
+/// A cached preview (or a built-in scene) is still available. A detached
+/// file scan may only be reused after reading it and comparing the pixels.
+pub(crate) enum FlatScan {
+    Available,
+    Check(lightcraft_preview::Hash128),
+}
+
+/// What identifies a scan's pixels without holding them ([`MediaCache::remember_unmeasurable_frame`]).
+pub(crate) fn scan_fingerprint(image: &Rgb32f) -> lightcraft_preview::Hash128 {
+    let mut h = Hasher128::new();
+    h.u64(image.width as u64).u64(image.height as u64);
+    let mut buf = Vec::with_capacity(4096 * 12);
+    for chunk in image.data.chunks(4096) {
+        buf.clear();
+        buf.extend(chunk.iter().flatten().flat_map(|v| v.to_le_bytes()));
+        h.update(&buf);
+    }
+    h.finish()
 }
 
 /// Memory for rendered previews out of the cache share: a quarter of it, so a big budget keeps
@@ -112,6 +153,7 @@ impl MediaCache {
         self.settings_hashes = SettingsHashes::default();
         self.thumbs = Lru::new(THUMB_SOURCE_BYTES.min(self.budget));
         self.previews.clear();
+        self.unmeasurable_scans.clear();
         self.full.clear();
     }
 
@@ -212,15 +254,16 @@ impl MediaCache {
 
     /// The facts of photo `id`'s cached sources: the decoder's when one has them, else `header`
     /// (with a smart preview's stored camera tone curve). Only sources developed with `profile` (the photo's imported
-    /// camera profile tag, [`Self::camera_profile_of`], or none) count: one made with another profile has its facts.
-    pub(super) fn source_facts(&self, id: PhotoId, header: SourceInfo, profile: Option<&str>) -> SourceInfo {
+    /// camera profile tag, [`Self::camera_profile_of`], or none) and with the profile chosen by hand `lens`
+    /// ([`chosen_lens`]) count: one made with another has its facts.
+    pub(super) fn source_facts(&self, id: PhotoId, header: SourceInfo, profile: Option<&str>, lens: Option<&EmbeddedLens>) -> SourceInfo {
         let cached = || {
             self.thumbs
                 .peek(&id)
                 .into_iter()
                 .chain(self.previews.iter().filter(|e| e.0 == id).map(|e| &e.1))
                 .chain(self.full.iter().filter(|e| e.0 == id).map(|e| &e.1))
-                .filter(|s| s.camera_profile.as_deref() == profile)
+                .filter(|s| s.camera_profile.as_deref() == profile && s.fits_lens(lens))
         };
         match cached().find(|s| s.info.is_some()).or_else(|| cached().next()) {
             Some(s) => s.info_or(header),
@@ -238,6 +281,53 @@ impl MediaCache {
         self.insert_source(id, level, DecodedSource::new(img, Some(info)));
     }
 
+    pub(crate) fn unmeasurable(&self, id: PhotoId, frame: super::NegativeFrame) -> bool {
+        self.unmeasurable_preview(id, frame).is_some() || self.unmeasurable_scans.get(&id).is_some_and(|(failed, _)| *failed == frame)
+    }
+
+    pub(crate) fn unmeasurable_preview(&self, id: PhotoId, frame: super::NegativeFrame) -> Option<&Arc<Rgb32f>> {
+        self.previews.iter().find(|entry| entry.0 == id && entry.3 == Some(frame)).map(|entry| &entry.1.image)
+    }
+
+    pub(crate) fn flat_scan(&mut self, photo: &Photo, frame: super::NegativeFrame) -> Option<FlatScan> {
+        if !self.unmeasurable(photo.id, frame) {
+            return None;
+        }
+        if self.has_source(photo.id, SourceLevel::Preview) {
+            // A changed camera profile or raw decode setting can disqualify this preview.
+            return matches!(self.source_ref(photo, SourceLevel::Preview), SourceRef::Loaded(_)).then_some(FlatScan::Available);
+        }
+        match photo.source {
+            Source::Demo { .. } => Some(FlatScan::Available),
+            Source::File { .. } => self.unmeasurable_scans.get(&photo.id).map(|(_, hash)| FlatScan::Check(*hash)),
+        }
+    }
+
+    /// Retry after a change of raw decode inputs or conversion state.
+    pub(crate) fn forget_unmeasurable(&mut self, id: PhotoId) {
+        for entry in self.previews.iter_mut().filter(|e| e.0 == id) {
+            entry.3 = None;
+        }
+        self.unmeasurable_scans.remove(&id);
+    }
+
+    /// [`Self::remember_unmeasurable`] for a failure found on a read that may not be in the cache: it holds whether
+    /// or not the photo has a cached preview, until one with other pixels than `scan` ([`scan_fingerprint`]) arrives.
+    pub(crate) fn remember_unmeasurable_frame(&mut self, id: PhotoId, frame: super::NegativeFrame, scan: &FailedScan) {
+        if let Some(entry) = self.previews.iter().find(|e| e.0 == id)
+            && !scan.matches(&entry.1.image)
+        {
+            return;
+        }
+        self.unmeasurable_scans.insert(id, (frame, scan.hash));
+    }
+
+    pub(crate) fn remember_unmeasurable(&mut self, id: PhotoId, image: &Arc<Rgb32f>, frame: super::NegativeFrame) {
+        if let Some(entry) = self.previews.iter_mut().find(|e| e.0 == id && Arc::ptr_eq(&e.1.image, image)) {
+            entry.3 = Some(frame);
+        }
+    }
+
     pub(crate) fn insert_source(&mut self, id: PhotoId, level: SourceLevel, img: DecodedSource) {
         let tick = lightcraft_preview::next_tick();
         match level {
@@ -246,8 +336,21 @@ impl MediaCache {
                 self.thumbs.insert(id, img, cost);
             }
             SourceLevel::Preview => {
+                // source_now reinserts even a cache hit, and a decode of the same file gives equal pixels in a new
+                // allocation. Only those pixels keep the result (the same allocation needs no comparison).
+                let failed = self
+                    .previews
+                    .iter()
+                    .find(|e| e.0 == id && (Arc::ptr_eq(&e.1.image, &img.image) || (e.3.is_some() && *e.1.image == *img.image)))
+                    .and_then(|e| e.3);
+                if let Some((_, scan)) = self.unmeasurable_scans.get(&id)
+                    && !self.previews.iter().any(|e| e.0 == id && Arc::ptr_eq(&e.1.image, &img.image))
+                    && *scan != scan_fingerprint(&img.image)
+                {
+                    self.unmeasurable_scans.remove(&id);
+                }
                 self.previews.retain(|e| e.0 != id);
-                self.previews.push((id, img, tick));
+                self.previews.push((id, img, tick, failed));
                 let cap = if self.preview_capacity == 0 { 4 } else { self.preview_capacity };
                 while self.previews.len() > cap {
                     let oldest = self.previews.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i).unwrap_or(0);
@@ -267,6 +370,7 @@ impl MediaCache {
     pub fn forget(&mut self, id: PhotoId) {
         self.thumbs.remove(&id);
         self.previews.retain(|e| e.0 != id);
+        self.unmeasurable_scans.remove(&id);
         self.full.retain(|e| e.0 != id);
     }
 
@@ -341,11 +445,14 @@ impl MediaCache {
 
     fn source_ref_plain(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
         let outliers = p.develop.removes_hot_pixels();
+        let lens = chosen_lens(p);
         // (a source developed with another camera profile, or none, doesn't stand in; a smart preview
         // has no camera profile, so a cached proxy source only stands in while the original is offline —
         // both profiles being none is not a match)
         if cached
-            && let Some(a) = self.get_source(p.id, level).filter(|a| a.fits_outliers(outliers) && self.cached_source_stands_in(a, p, wanted.as_ref()))
+            && let Some(a) = self
+                .get_source(p.id, level)
+                .filter(|a| a.fits_outliers(outliers) && a.fits_lens(lens.as_deref()) && self.cached_source_stands_in(a, p, wanted.as_ref()))
         {
             return SourceRef::Loaded(Box::new(a));
         }
@@ -355,7 +462,8 @@ impl MediaCache {
             && level == SourceLevel::Thumb
             && self.denoise.spec(p.id).is_none()
             && let Some(big) = [SourceLevel::Preview, SourceLevel::Full].into_iter().find_map(|level| {
-                self.get_source(p.id, level).filter(|b| b.fits_outliers(outliers) && self.cached_source_stands_in(b, p, wanted.as_ref()))
+                self.get_source(p.id, level)
+                    .filter(|b| b.fits_outliers(outliers) && b.fits_lens(lens.as_deref()) && self.cached_source_stands_in(b, p, wanted.as_ref()))
             })
         {
             return SourceRef::Fit { from: Box::new(big), max_edge: level.max_edge() };
@@ -379,38 +487,88 @@ impl MediaCache {
                 return SourceRef::Smart { path: sp };
             }
             let mut r = self.origin_ref(&p.source, max_edge);
-            if let SourceRef::File { fallback, camera_profile, outliers: o, .. } = &mut r {
+            if let SourceRef::File { fallback, camera_profile, outliers: o, lens: l, .. } = &mut r {
                 *fallback = Some(sp);
                 *camera_profile = wanted;
                 *o = outliers;
+                *l = lens;
             }
             return r;
         }
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { camera_profile, outliers: o, .. } = &mut r {
+        if let SourceRef::File { camera_profile, outliers: o, lens: l, .. } = &mut r {
             *camera_profile = wanted;
             *o = outliers;
+            *l = lens;
         }
         r
+    }
+
+    /// `info` with a snapshot of this session's imported creative profiles: what a render job built now resolves an
+    /// imported profile with, whatever the session holds when the job runs.
+    pub fn with_profiles(&self, info: SourceInfo) -> SourceInfo {
+        SourceInfo { profiles: self.imported_profiles.clone(), ..info }
+    }
+
+    /// [`Self::with_profiles`] for a render of photo `p`: without the profiles made for another camera than its own
+    /// (`crs:CameraModelRestriction`).
+    pub fn with_profiles_for(&self, p: &Photo, info: SourceInfo) -> SourceInfo {
+        SourceInfo { profiles: self.imported_profiles.for_camera(crate::presets::photo_camera(&p.meta)), ..info }
+    }
+
+    /// [`Self::with_profiles_for`] for a job whose settings are fixed and name profile `id` (a variant tile of the
+    /// profile and preset browsers): only that profile is in its snapshot, looked up, so a browser of many tiles
+    /// never builds the photo's whole catalogue per tile.
+    pub fn with_profile_for(&self, p: &Photo, id: &str, info: SourceInfo) -> SourceInfo {
+        SourceInfo { profiles: self.imported_profiles.for_profile(id, crate::presets::photo_camera(&p.meta)), ..info }
     }
 
     /// The imported camera profile photo `p` develops with, when its profile setting names one this library has: what a
     /// source decoded with it is tagged with (its id and the file's fingerprint), and the profile.
     pub fn camera_profile_of(&self, p: &Photo) -> Option<(String, Arc<DcpProfile>)> {
-        let id = &p.develop.profile.id;
+        self.camera_profile_named(&p.develop.profile.id)
+    }
+
+    /// [`MediaCache::camera_profile_of`] for the profile setting `id`.
+    pub fn camera_profile_named(&self, id: &str) -> Option<(String, Arc<DcpProfile>)> {
         if !crate::cmd::dcp_profiles::is_dcp_id(id) {
             return None;
         }
         self.camera_profiles.get(id).map(|d| (format!("{id}#{:016x}", d.fingerprint), d.profile.clone()))
     }
 
-    /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, 0
-    /// for any other profile and for a camera profile this library no longer has (it renders without it).
-    pub fn camera_profile_salt(&self, profile_id: &str) -> u64 {
+    /// Every imported camera profile as [`MediaCache::camera_profile_named`] gives it, by id: what an import's worker
+    /// decodes with, as the session would.
+    pub(crate) fn camera_profiles_by_id(&self) -> HashMap<String, (String, Arc<DcpProfile>)> {
+        self.camera_profiles.keys().filter_map(|id| self.camera_profile_named(id).map(|found| (id.clone(), found))).collect()
+    }
+
+    /// What the imported camera profiles decode to, as one number: it changes when a profile is added, removed or
+    /// replaced by other data under the same id, whatever the catalog did.
+    pub fn camera_profiles_stamp(&self) -> u64 {
+        self.camera_profiles.iter().fold(0u64, |a, (id, d)| a.wrapping_add(Hasher128::new().str(id).u64(d.fingerprint).finish().0 as u64))
+    }
+
+    /// What a render with profile `profile_id` adds to its cache keys: the imported camera profile's fingerprint, or
+    /// the fingerprint of what an imported creative profile (`.cube` LUT, profile read from XMP) renders with in
+    /// [`Self::imported_profiles`] (the same for the same content, so a profile imported again unchanged keeps its
+    /// cached renders, and a new one when it is replaced or removed); 0 for any other profile and for a camera
+    /// profile this library no longer has (it renders without it), and for a creative profile made for another camera
+    /// than photo `p`'s (it renders without it). A render job reads it while it takes its snapshot of the imported
+    /// profiles ([`Self::with_profiles_for`]), so its key and its pixels come from the same content.
+    pub fn camera_profile_salt(&self, p: &Photo, profile_id: &str) -> u128 {
         if !crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
-            return 0;
+            return self.imported_profiles.fingerprint_for(profile_id, crate::presets::photo_camera(&p.meta));
         }
-        self.camera_profiles.get(profile_id).map_or(0, |d| d.fingerprint)
+        self.camera_profiles.get(profile_id).map_or(0, |d| u128::from(d.fingerprint))
+    }
+
+    /// Whether `a` was decoded as settings of photo `p` that have the profile setting `profile_id` need: with the camera
+    /// profile it names and the lens chosen by hand for `p` (a raw's Remove Hot Pixels, which moves a single photosite,
+    /// is not asked). The import look of a photo may name another camera profile than its settings do.
+    pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo, profile_id: &str) -> bool {
+        let wanted = self.camera_profile_named(profile_id);
+        a.camera_profile.as_deref() == wanted.as_ref().map(|(id, _)| id.as_str()) && a.fits_lens(chosen_lens(p).as_deref())
     }
 
     /// A cached decoded source may stand in for photo `p` developed with camera profile `wanted`.
@@ -421,11 +579,12 @@ impl MediaCache {
     }
 
     /// How to load photo `p`'s original at most `max_edge` pixels long, with the photo's Remove Hot
-    /// Pixels setting (the opening smart-preview refresh must not drop that correction).
+    /// Pixels setting and its profile chosen by hand (the opening smart-preview refresh must not drop either).
     pub fn origin_ref_of(&mut self, p: &Photo, max_edge: usize) -> SourceRef {
         let mut r = self.origin_ref(&p.source, max_edge);
-        if let SourceRef::File { outliers: o, .. } = &mut r {
+        if let SourceRef::File { outliers: o, lens, .. } = &mut r {
             *o = p.develop.removes_hot_pixels();
+            *lens = chosen_lens(p);
         }
         r
     }
@@ -448,6 +607,7 @@ impl MediaCache {
                         denoise: None,
                         camera_profile: None,
                         outliers: false,
+                        lens: None,
                         reduced: None,
                     },
                 }
@@ -460,8 +620,15 @@ impl MediaCache {
                 denoise: None,
                 camera_profile: None,
                 outliers: false,
+                lens: None,
                 reduced: None,
             },
         }
     }
+}
+
+/// The profile chosen by hand for photo `p` ([`lightcraft_develop::LensSource::Chosen`], issue #1049), which its raw is
+/// decoded with ([`super::RawDecode::lens`]); `None` for a profile the file or the lens database gave it.
+pub fn chosen_lens(p: &Photo) -> Option<Box<EmbeddedLens>> {
+    p.embedded_lens.clone().filter(|l| l.source == lightcraft_develop::LensSource::Chosen)
 }

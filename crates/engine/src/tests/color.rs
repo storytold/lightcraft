@@ -119,7 +119,9 @@ fn targeted_adjustment_on_curve_and_mixer() {
     // a second step moves the same point
     s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.5, "y": 0.35, "delta": 12.75})).unwrap();
     assert_eq!(active_dev(&s).curve.master.len(), 3);
-    // colour mixer: the purple sky's bands lose saturation, the dominant one by the full delta
+    // colour mixer: the purple sky's bands lose saturation, the dominant one by the full delta (on V17, whose mixer
+    // bands the B&W mix below shares; V18's are `targeted_mixer_follows_the_v18_bands`)
+    s.execute("develop.merge", &json!({"settings": {"process": lightcraft_develop::Process::V17.version().0}})).unwrap();
     let r = s.execute("develop.targeted", &json!({"target": "sat", "x": 0.5, "y": 0.1, "delta": -30})).unwrap();
     let o = r.as_object().unwrap();
     assert!(!o.is_empty() && o.keys().all(|k| k.starts_with("mixer.") && k.ends_with(".sat")), "{r}");
@@ -138,8 +140,8 @@ fn targeted_adjustment_on_curve_and_mixer() {
     assert!(!o.is_empty() && o.keys().all(|k| k.starts_with("bw.")), "{r}");
     // ... the band of the sky's own colour, not of the grey the profile renders
     assert_eq!(top_band(o), sky_band, "{r}");
-    // the B&W mix comes after the colour mixer: a mixer hue shift moves the colour the B&W mix sees there, so the
-    // same drag shares itself out over the bands differently
+    // a B&W photo ignores a colour mixer left over from colour mode: the B&W mix sees the same colours, so the same
+    // drag shares itself out over the bands the same way
     let neutral = o.clone();
     let zero: serde_json::Map<String, serde_json::Value> = neutral.keys().map(|k| (k.clone(), json!(0))).collect();
     s.execute("develop.set", &json!({ "values": zero })).unwrap();
@@ -149,7 +151,7 @@ fn targeted_adjustment_on_curve_and_mixer() {
     let r = s.execute("develop.targeted", &json!({"target": "lum", "x": 0.5, "y": 0.1, "delta": 10})).unwrap();
     let shifted = r.as_object().unwrap();
     assert!(shifted.keys().all(|k| k.starts_with("bw.")), "{r}");
-    assert_ne!(shifted, &neutral, "the mixer's hue shift is part of what the B&W mix sees");
+    assert_eq!(shifted, &neutral, "a leftover colour mixer does not change what the B&W mix sees");
 }
 
 /// Issue #730: on a raw whose camera has measured colour matrices the white-balance commands write Kelvin, mark
@@ -171,7 +173,7 @@ fn white_balance_commands_write_kelvin_on_raws_whose_camera_has_matrices() {
         id
     };
     let kelvin = add(&mut s, "a.arw", "SONY ILCE-7M3", (4986.0, -2.0));
-    let relative = add(&mut s, "b.arw", "SONY ILCE-7M2", (6500.0, 0.0));
+    let relative = add(&mut s, "b.arw", "SONY DSC-R1", (6500.0, 0.0));
     let dev = |s: &Session, id| (*s.develop_of(id).unwrap()).clone();
     assert_eq!((dev(&s, kelvin).wb.scale, dev(&s, relative).wb.scale), (WbScale::Kelvin, WbScale::Legacy));
 
@@ -260,9 +262,9 @@ fn one_field_wb_partial_merge_keeps_the_other_field_on_its_scale() {
     use lightcraft_catalog::{MediaKind, Op, Photo, Source};
     use lightcraft_develop::{DevelopSettings, WbMode, WbScale};
     let mut s = Session::new();
-    let add = |s: &mut Session, name: &str, camera: &str, as_shot: (f64, f64)| {
+    let add = |s: &mut Session, name: &str, format: &str, camera: &str, as_shot: (f64, f64)| {
         let id = s.catalog.alloc_photo_id();
-        let mut p = Photo::new(id, Source::File { path: format!("/photos/{name}") }, name, "ARW", 64, 64, "2026-01-01T00:00:00");
+        let mut p = Photo::new(id, Source::File { path: format!("/photos/{name}") }, name, format, 64, 64, "2026-01-01T00:00:00");
         p.kind = MediaKind::Raw;
         p.meta.camera = camera.into();
         p.as_shot_wb = Some(as_shot);
@@ -271,8 +273,8 @@ fn one_field_wb_partial_merge_keeps_the_other_field_on_its_scale() {
         id
     };
     let as_shot = (4986.0, -2.0);
-    let kelvin = add(&mut s, "a.arw", "SONY ILCE-7M3", as_shot);
-    let relative = add(&mut s, "b.arw", "SONY ILCE-200", (6500.0, 0.0));
+    let kelvin = add(&mut s, "a.arw", "ARW", "SONY ILCE-7M3", as_shot);
+    let relative = add(&mut s, "b.sr2", "SR2", "SONY DSC-R1", (6500.0, 0.0));
     let dev = |s: &Session, id| (*s.develop_of(id).unwrap()).clone();
     let l2k = |t, ti| lightcraft_pipeline::local::legacy_to_kelvin(t, ti, as_shot);
     let k2l = |t, ti| lightcraft_pipeline::local::kelvin_to_legacy(t, ti, as_shot).unwrap();
@@ -364,7 +366,8 @@ fn one_field_wb_partial_merge_keeps_the_other_field_on_its_scale() {
         wb: lightcraft_develop::WhiteBalance { mode: WbMode::Auto, temp: 5100.0, tint: 3.0, scale: WbScale::Kelvin },
         ..DevelopSettings::for_raw(as_shot.0, as_shot.1)
     };
-    s.set_develop(kelvin, auto_photo, "auto").unwrap();
+    // (stored as given: Auto numbers set this way are not worked out on the photo, which has no pixels here)
+    s.set_develop_keeping_wb(kelvin, auto_photo, "auto").unwrap();
     s.execute("develop.merge", &json!({"settings": {"wb": {"temp": 5800.0, "scale": "kelvin"}}})).unwrap();
     let d = dev(&s, kelvin);
     assert_eq!((d.wb.mode, d.wb.temp, d.wb.tint), (WbMode::Auto, 5800.0, 3.0), "{:?}", d.wb);
@@ -599,11 +602,199 @@ fn zero_amount_preset_keeps_as_shot_mode_and_settings() {
     let before = (*s.develop_of(id).unwrap()).clone();
     assert_eq!(before.wb.mode, WbMode::AsShot);
     for amount in [0.0, -1.0, f64::NAN] {
-        assert_eq!(crate::presets::apply_preset_to_photo(&preset, &before, None, amount, &s.source_info(id)), before, "preview at {amount}");
+        assert_eq!(
+            crate::presets::apply_preset_to_photo(&preset, &before, None, amount, &s.source_info(id), &|_| true).0,
+            before,
+            "preview at {amount}"
+        );
         assert_eq!(s.preset_applied(id, &preset, amount).unwrap(), before, "panel preview at {amount}");
     }
     s.execute("preset.apply", &json!({"id": preset.id, "amount": 0})).unwrap();
     let after = (*s.develop_of(id).unwrap()).clone();
     assert_eq!(after, before);
     assert_eq!(after.wb.mode, WbMode::AsShot);
+}
+
+/// Process V18's curves read the curve stage (before Saturation, Vibrance and grading): a targeted drag puts its
+/// point at that input, so the colour tools do not move it. Up to V17 the curves act on the output, and they do.
+#[test]
+fn targeted_curve_samples_where_the_process_applies_its_curves() {
+    use lightcraft_develop::Process;
+    let point_x = |process: Process, saturation: f64| {
+        let mut s = demo();
+        let merge = json!({"settings": {"process": process.version().0, "color": {"saturation": saturation}}});
+        s.execute("develop.merge", &merge).unwrap();
+        s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.5, "y": 0.1, "delta": 12.75})).unwrap();
+        active_dev(&s).curve.master[1].x
+    };
+    let (plain, saturated) = (point_x(Process::V18, 0.0), point_x(Process::V18, 100.0));
+    assert!((plain - saturated).abs() < 1.5 / 255.0, "V18: {plain} vs {saturated}");
+    let (plain, saturated) = (point_x(Process::V17, 0.0), point_x(Process::V17, 100.0));
+    assert!((plain - saturated).abs() > 1.5 / 255.0, "V17 samples the output: {plain} vs {saturated}");
+}
+
+/// Process V18's mixer has bands of its own shape (Orange centred near OkLCh hue 52, Red narrower): a targeted drag
+/// on a reddish skin tone (hue about 40) moves mostly Orange, the band that renders it under V18, where the earlier
+/// bands also moved Red by about 0.7 of it (review on #4081).
+#[test]
+fn targeted_mixer_follows_the_v18_bands() {
+    use lightcraft_develop::Process;
+    let mut s = demo();
+    s.execute("develop.merge", &json!({"settings": {"process": Process::V18.version().0}})).unwrap();
+    // a saturated pixel of reddish skin-tone hue in the demo photo
+    let img = s.render_now(s.active().unwrap(), 384, 384).unwrap().image;
+    let (w, h) = (img.width, img.height);
+    let at = (0..w * h)
+        .find(|&i| {
+            let p = img.data[i];
+            let e = [p[0], p[1], p[2]].map(|v| lightcraft_color::transfer::srgb_to_linear(v as f32 / 255.0));
+            let lin = lightcraft_color::SRGB.to_space(&lightcraft_color::REC2020).apply_f32(e);
+            let [_, c, hue] = lightcraft_color::perceptual::lab_to_lch(lightcraft_color::perceptual::oklab_from_2020(lin));
+            c > 0.04 && (37.0..41.0).contains(&hue.to_degrees().rem_euclid(360.0))
+        })
+        .expect("the demo photo has a skin-tone hue");
+    let (x, y) = (((at % w) as f64 + 0.5) / w as f64, ((at / w) as f64 + 0.5) / h as f64);
+    let r = s.execute("develop.targeted", &json!({"target": "sat", "x": x, "y": y, "delta": -30})).unwrap();
+    let o = r.as_object().unwrap();
+    let top = o.iter().max_by(|a, b| a.1.as_f64().unwrap().abs().total_cmp(&b.1.as_f64().unwrap().abs())).unwrap().0;
+    assert_eq!(top, "mixer.orange.sat", "{r}");
+    // V18's Red is narrower than the earlier one: it takes well under half of what Orange takes there (the earlier
+    // bands give it about 0.7 of Orange's)
+    let share = |band: &str| o.get(&format!("mixer.{band}.sat")).and_then(|v| v.as_f64()).unwrap_or(0.0).abs();
+    assert!(share("red") < 0.5 * share("orange"), "{r}");
+}
+
+/// Turn the demo's purple sky green with RGB curves. From V18 the colour tools
+/// see green. Earlier processes apply the curves only after the colour tools.
+fn sky_session(process: lightcraft_develop::Process, green: bool) -> Session {
+    use lightcraft_geom::Point;
+    let mut s = demo();
+    let mut d = active_dev(&s);
+    d.process = process.version();
+    if green {
+        let flat = |level| vec![Point::new(0.0, level), Point::new(1.0, level)];
+        d.curve.red = flat(0.55);
+        d.curve.green = flat(0.75);
+        d.curve.blue = flat(0.5);
+    }
+    s.set_develop(s.active().unwrap(), d, "Green sky").unwrap();
+    s
+}
+
+#[test]
+fn point_color_picks_the_hue_after_v18_curves() {
+    use lightcraft_develop::Process;
+    let pick = |mut s: Session| {
+        s.execute("pointColor.pick", &json!({"x": 0.5, "y": 0.1})).unwrap();
+        active_dev(&s).point_colors[0].hue
+    };
+    let sky = pick(sky_session(Process::V17, false));
+    assert_eq!(pick(sky_session(Process::V17, true)), sky);
+    let hue = pick(sky_session(Process::V18, true));
+    assert!((120.0..165.0).contains(&hue), "expected green, got {hue} degrees (original {sky})");
+}
+
+/// The mixer drags by the hue its own stage sees. Up to V17 the curves act on the output, after the mixer; with the
+/// measured mixer stage V18's mixer comes before its curves, so under both it reads the sky as it is, not the
+/// curves' green (the V18 mixer used to follow the curves, before the mixer stage).
+#[test]
+fn targeted_mixer_uses_the_hue_after_v18_curves() {
+    use lightcraft_develop::Process;
+    let drag = |mut s: Session, target: &str| s.execute("develop.targeted", &json!({"target":target, "x":0.5, "y":0.1, "delta":10})).unwrap();
+    for process in [Process::V17, Process::V18] {
+        for target in ["hue", "sat", "lum"] {
+            assert_eq!(drag(sky_session(process, true), target), drag(sky_session(process, false), target), "{process:?} {target}");
+        }
+    }
+}
+
+fn masked_sky(hue: f64, saturation: f64, color_sat: f64, exposure: f64) -> Session {
+    use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape, Process};
+    let mut s = sky_session(Process::V18, false);
+    let mut d = active_dev(&s);
+    let mut mask = Mask::default();
+    mask.components.push(MaskComponent {
+        name: None,
+        op: MaskOp::Add,
+        invert: false,
+        shape: MaskShape::Radial { center: lightcraft_geom::Point::new(0.5, 0.1), rx: 0.25, ry: 0.25, angle: 0.0, feather: 0.0, invert: false },
+    });
+    mask.adjust.hue = hue;
+    mask.adjust.saturation = saturation;
+    mask.adjust.color_sat = color_sat;
+    mask.adjust.exposure = exposure;
+    d.masks.push(mask);
+    s.set_develop(s.active().unwrap(), d, "Masked sky").unwrap();
+    s
+}
+
+#[test]
+fn color_tools_sample_before_local_color_but_after_local_exposure() {
+    let sample = |mut s: Session| {
+        let pick = s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap();
+        let drag = s.execute("develop.targeted", &json!({"target":"sat","x":0.5,"y":0.1,"delta":10})).unwrap();
+        (pick, drag)
+    };
+    let plain = sample(masked_sky(0., 0., 0., 0.));
+    for (h, s, t) in [(120., 0., 0.), (0., -80., 0.), (0., 0., 100.)] {
+        assert_eq!(sample(masked_sky(h, s, t, 0.)), plain);
+    }
+    assert_ne!(sample(masked_sky(0., 0., 0., -2.)).0["lum"], plain.0["lum"]);
+}
+
+#[test]
+fn point_color_samples_the_input_to_each_successive_point() {
+    let mut s = sky_session(lightcraft_develop::Process::V18, true);
+    let pick = |s: &mut Session| s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap()["hue"].as_f64().unwrap();
+    let first = pick(&mut s);
+    let mut d = active_dev(&s);
+    d.point_colors[0].hue_shift = 60.;
+    s.set_develop(s.active().unwrap(), d, "Shift first point").unwrap();
+    let second = pick(&mut s);
+    assert!((second - first - 0.3_f64.to_degrees()).abs() < 0.1, "{first} -> {second}");
+}
+
+#[test]
+fn targeted_bw_includes_local_hue_but_excludes_the_later_overlay() {
+    let drag = |mut s: Session| {
+        s.execute("develop.profile", &json!({"id":"lc.bw.mono-rich"})).unwrap();
+        s.execute("develop.targeted", &json!({"target":"lum","x":0.5,"y":0.1,"delta":10})).unwrap()
+    };
+    let plain = drag(masked_sky(0., 0., 0., 0.));
+    let shifted = drag(masked_sky(120., 0., 0., 0.));
+    assert_ne!(plain, shifted);
+    assert_eq!(shifted, drag(masked_sky(120., 0., 100., 0.)));
+}
+
+#[test]
+fn future_process_samples_follow_the_resolved_render_order() {
+    for version in [19, 20, 21, u32::MAX] {
+        let mut s = sky_session(lightcraft_develop::Process::V18, true);
+        let mut d = active_dev(&s);
+        d.process = lightcraft_develop::ProcessVersion(version);
+        s.set_develop(s.active().unwrap(), d, "Process").unwrap();
+        let pick = s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap();
+        assert!((120.0..165.0).contains(&pick["hue"].as_f64().unwrap()), "{version} {pick}");
+    }
+}
+
+#[test]
+fn point_color_preserves_out_of_srgb_curve_output() {
+    use lightcraft_color::perceptual::{lab_to_lch, oklab_from_2020};
+    use lightcraft_geom::Point;
+    let mut s = sky_session(lightcraft_develop::Process::V18, true);
+    let mut d = active_dev(&s);
+    let flat = |v| vec![Point::new(0., v), Point::new(1., v)];
+    d.curve.red = flat(0.1);
+    d.curve.green = flat(0.9);
+    d.curve.blue = flat(0.1);
+    // Constant channel curves give the same ProPhoto green throughout this patch.
+    let rgb = lightcraft_pipeline::curve_stage::CurveStage::new(&d).unwrap().apply([0.2; 3]);
+    let [l, c, h] = lab_to_lch(oklab_from_2020(rgb));
+    s.set_develop(s.active().unwrap(), d, "Wide green").unwrap();
+    s.execute("pointColor.pick", &json!({"x":0.5,"y":0.1})).unwrap();
+    let p = active_dev(&s).point_colors[0];
+    assert!((p.chroma - c as f64).abs() < 1e-4, "{} vs {c}", p.chroma);
+    assert!((p.lum - l as f64).abs() < 1e-4);
+    assert!((p.hue - h.to_degrees() as f64).abs() < 0.01);
 }
