@@ -3694,7 +3694,7 @@ fn the_sky_button_shows_the_legacy_notice_long_enough_to_read() {
 fn sam_sky_component_rows_read_sky_like_legacy_ones() {
     use crate::panels::masking::component_label;
     use lightcraft_develop::{MaskComponent, MaskOp};
-    let comp = |shape| MaskComponent { name: None, op: MaskOp::Add, invert: false, shape };
+    let comp = |shape| MaskComponent { from_stroke: false, name: None, op: MaskOp::Add, invert: false, shape };
     let prompt = |text: &str| MaskShape::Prompt { text: text.into(), seg: None, detail: vec![], edge: 0.0 };
     assert_eq!(component_label(&comp(MaskShape::Sky)), "Sky");
     assert_eq!(component_label(&comp(prompt("sky"))), "Sky");
@@ -4420,6 +4420,7 @@ fn legacy_subject_says_so_once_per_session() {
 fn a_sam_subject_reads_subject_and_inverted_background() {
     use lightcraft_develop::{MaskComponent, MaskOp};
     let c = |invert| MaskComponent {
+        from_stroke: false,
         name: None,
         op: MaskOp::Add,
         invert,

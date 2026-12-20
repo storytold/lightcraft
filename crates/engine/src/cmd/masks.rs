@@ -121,6 +121,7 @@ fn add_sam_subject(s: &mut Session, kind: &str, p: &Value, into: Option<(u32, Ma
     // (not inverted while it waits: an inverted empty component would select the whole photo;
     // the result sets it)
     let waiting = MaskComponent {
+        from_stroke: false,
         name: None,
         op: into.map_or(MaskOp::Add, |(_, op)| op),
         invert: false,
