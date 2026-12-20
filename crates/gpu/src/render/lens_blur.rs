@@ -71,9 +71,9 @@ pub(super) fn blur(cx: &mut Cx<'_>, img: &mut Buf, (w, h): (usize, usize), coc: 
     compose[2] = w as u32;
     compose[3] = LEVELS as u32;
     let mut offset = 0;
-    for (i, (g, geometry)) in grids.iter().zip(compose[4..].chunks_exact_mut(GRID_WORDS)).enumerate() {
+    for (i, (g, geometry)) in grids.iter().zip(compose[4..].as_chunks_mut::<GRID_WORDS>().0).enumerate() {
         let n = g.cells();
-        geometry.copy_from_slice(&[g.w as u32, g.h as u32, g.scale as u32, g.shift.0 as u32, g.shift.1 as u32, offset]);
+        *geometry = [g.w as u32, g.h as u32, g.scale as u32, g.shift.0 as u32, g.shift.1 as u32, offset];
         offset += 3 * n as u32;
         let mut p = [0; 4 + GRID_WORDS + 5];
         p[..4].copy_from_slice(&[0, 0, w as u32, h as u32]);
