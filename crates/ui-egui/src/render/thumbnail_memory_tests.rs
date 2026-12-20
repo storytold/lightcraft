@@ -303,6 +303,80 @@ fn the_second_window_notes_the_photo_whose_thumbnail_it_falls_back_on() {
     assert!(app.renderer.thumbs_asked.contains(&PhotoId(2)));
 }
 
+// Given Compare under a small budget, its filmstrip scrolled through a large library batch after
+// batch, the thumbnails and the failures the strip passed are trimmed as in the grid: when the next
+// batch's arrive, over the share and over the failures kept, the batch before it has gone, with the
+// failures of the photos passed between them, while the cells the strip shows and the two tiles keep
+// theirs. Before, only the grid and the loupe trimmed: Compare kept everything it passed until the
+// view changed.
+#[test]
+fn scrolling_the_filmstrip_in_compare_trims_the_thumbnails_and_failures_it_passed() {
+    let _turn = BudgetGuard::hold();
+    memory::set_budget(64 * MB); // (a share of 16 MiB: five thumbnails of 4 MiB are over it)
+    let n = MAX_FAILED_THUMBS as u64 + 400;
+    let (mut app, _ctx) = unreadable_library(n);
+    app.session.sort.key = lightcraft_catalog::SortKey::FileName;
+    app.session.sort.ascending = true;
+    app.session.execute("library.select", &serde_json::json!({"ids": [1, 2], "active": 1})).unwrap();
+    crate::panels::compare::enter_compare(&mut app).unwrap();
+    let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+    for _ in 0..3 {
+        h.step(); // (the fonts are made, then frames are laid out)
+    }
+    let ctx = h.view.ctx.clone();
+    let tiles = on_screen([1, 2]);
+    for id in &tiles {
+        h.app.renderer.textures.insert(Slot::Thumb(*id), tex(&ctx, id.0, [256, 256]));
+    }
+    let film = h.app.widgets.iter().find(|(w, _)| w == "filmstrip").map(|(_, r)| *r).expect("Compare shows the filmstrip");
+    h.events.push(egui::Event::PointerMoved(film.center()));
+    h.step();
+    let held = |r: &Renderer, id: PhotoId| r.textures.contains_key(&Slot::Thumb(id)) || r.failed.contains_key(&Slot::Thumb(id));
+    let mut passed: HashSet<PhotoId> = HashSet::new();
+    for batch in 0..4 {
+        // what the strip draws now (the last frame's asks, less the tiles')
+        let strip: HashSet<PhotoId> = h.app.renderer.thumbs_asked_last.difference(&tiles).copied().collect();
+        assert!(strip.len() > 5 && strip.iter().all(|id| id.0 < 400), "batch {batch}: the strip draws {strip:?}");
+        assert!(strip.is_disjoint(&passed), "batch {batch}: the batches are disjoint: {strip:?}");
+        // its thumbnails arrive, half of them a picture of 4 MiB, half a failure; and the photos at
+        // the far end, which the strip passed on its way, failed: more failures than are kept
+        for id in &strip {
+            if id.0 % 2 == 0 {
+                h.app.renderer.textures.insert(Slot::Thumb(*id), tex(&ctx, id.0, [1024, 1024]));
+            } else {
+                fail(&mut h.app.renderer, Slot::Thumb(*id), id.0);
+            }
+        }
+        for id in 400..=n {
+            fail(&mut h.app.renderer, Slot::Thumb(PhotoId(id)), id);
+        }
+        assert!(h.app.renderer.thumb_bytes() > h.app.renderer.thumb_budget() && h.app.renderer.failed_thumbs() > MAX_FAILED_THUMBS);
+        h.step();
+        assert!(strip.iter().chain(&tiles).all(|id| held(&h.app.renderer, *id)), "batch {batch}: what is on screen stays, over the limits");
+        assert!(tiles.iter().all(|id| h.app.renderer.thumb(*id).is_some()), "batch {batch}: the tiles keep the thumbnails they show");
+        let left: Vec<u64> = passed.iter().filter(|id| held(&h.app.renderer, **id)).map(|id| id.0).collect();
+        assert!(left.is_empty(), "batch {batch}: the pictures and failures scrolled away have gone: {left:?}");
+        assert!((400..=n).all(|id| !held(&h.app.renderer, PhotoId(id))), "batch {batch}: and the failures passed on the way");
+
+        // scroll the strip on past what it draws
+        passed.extend(&strip);
+        let x = h.app.film_scroll;
+        for _ in 0..8 {
+            h.events.push(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -1.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+        }
+        h.step();
+        h.step();
+        assert!(h.app.film_scroll > x, "batch {batch}: the strip scrolled ({x:?} → {:?})", h.app.film_scroll);
+    }
+}
+
 // Given thumbnails over their share of the budget, or more remembered failures than are kept, the
 // loupe trims them, as the grid does while scrolling.
 #[test]
