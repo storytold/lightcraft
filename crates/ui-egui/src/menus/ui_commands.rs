@@ -187,6 +187,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("local.addRoot", "Add Folder to Local", None, ""),
     ("local.hide", "Remove from Local", None, ""),
     ("local.restoreHidden", "Show Hidden Local Locations", None, ""),
+    ("folder.expandAll", "Expand All Subfolders", Some("Cmd+Right"), ""),
+    ("folder.collapseAll", "Collapse All Subfolders", Some("Cmd+Left"), ""),
     // {on?}: the Info panel's Target Photo / Selected Photos choice (on = Selected Photos)
     ("view.infoSelectedPhotos", "Show Metadata for Selected Photos", None, ""),
     ("view.fullScreenPreview", "Full Screen Preview", Some("F"), "View"),
@@ -303,6 +305,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.importLightroom", "Import Lightroom Catalog…", None, "File"),
     ("file.addFromDevice", "Import from Device", None, ""),
     ("file.findMissing", "Find Missing Photos…", None, "File"),
+    ("file.findMissingOnOtherDrives", "Find Missing Photos on Other Drives", None, "File"),
     ("file.backupLibrary", "Back Up Library…", None, "File"),
     ("file.restoreLibrary", "Restore Library from Backup…", None, "File"),
     ("photo.locate", "Locate Missing File…", None, ""),

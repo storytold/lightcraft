@@ -443,6 +443,32 @@ fn edit_version(s: &mut Session, p: &Value, c: &str, label: &str, f: impl FnOnce
     ok()
 }
 
+/// Where to look for photo `id`'s subject: the camera's focus point when the file records it
+/// (`"camera"`), else the likeliest subject in the photo (`"photo"`,
+/// [`lightcraft_pipeline::lens_blur::subject_point`]). Normalized, on the upright photo.
+pub(super) fn subject_point(s: &mut Session, id: PhotoId, c: &str) -> Result<(Point, &'static str)> {
+    let d = s.develop_of(id).unwrap_or_default();
+    let camera = s.catalog.photo(id).and_then(|p| p.meta.focus.clone());
+    let (point, from) = match camera {
+        // stored on the upright photo: the user's Rotate / Flip on top, as masks are
+        Some(f) => {
+            let r = d.orientation.map_norm_rect(f.rect);
+            (Point::new((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0), "camera")
+        }
+        None => {
+            let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(c, e))?;
+            let info = s.source_info(id);
+            let p = lightcraft_pipeline::lens_blur::subject_point(&src, &d, info.mattes.as_deref())
+                .ok_or_else(|| bad(c, "the photo has no picture to look for a subject in"))?;
+            (p, "photo")
+        }
+    };
+    if !(point.x.is_finite() && point.y.is_finite()) {
+        return Err(bad(c, "the camera's focus point is not usable"));
+    }
+    Ok((Point::new(point.x.clamp(0.0, 1.0), point.y.clamp(0.0, 1.0)), from))
+}
+
 /// Parameterized edits and fixed-mode shortcuts share analysis, feedback and one undo record.
 fn correct_perspective(s: &mut Session, command: &str, mode: Upright) -> Result<Value> {
     let id = active(s, command)?;
@@ -762,26 +788,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, _| {
                 const C: &str = "lensBlur.findSubject";
                 let id = active(s, C)?;
-                let d = s.develop_of(id).unwrap_or_default();
-                let camera = s.catalog.photo(id).and_then(|p| p.meta.focus.clone());
-                let (point, from) = match camera {
-                    // stored on the upright photo: the user's Rotate / Flip on top, as masks are
-                    Some(f) => {
-                        let r = d.orientation.map_norm_rect(f.rect);
-                        (Point::new((r.x0 + r.x1) / 2.0, (r.y0 + r.y1) / 2.0), "camera")
-                    }
-                    None => {
-                        let src = s.source_now(id, SourceLevel::Thumb).map_err(|e| bad(C, e))?;
-                        let info = s.source_info(id);
-                        let p = lightcraft_pipeline::lens_blur::subject_point(&src, &d, info.mattes.as_deref())
-                            .ok_or_else(|| bad(C, "the photo has no picture to look for a subject in"))?;
-                        (p, "photo")
-                    }
-                };
-                if !(point.x.is_finite() && point.y.is_finite()) {
-                    return Err(bad(C, "the camera's focus point is not usable"));
-                }
-                let point = Point::new(point.x.clamp(0.0, 1.0), point.y.clamp(0.0, 1.0));
+                let (point, from) = subject_point(s, id, C)?;
                 // an Object waiting for the subject (the photo is analyzed meanwhile); the
                 // segmenter fills it with the people / animals the focus falls on, or the object
                 // at the point
@@ -792,7 +799,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or_else(|| bad(C, "the subject mask was not created"))?;
                 let focus = (from == "camera").then_some(point);
-                if let Err(e) = s.segment_subject_later(id, mask, 0, point, focus) {
+                if let Err(e) = s.segment_subject_later(id, mask, 0, point, focus, None) {
                     // nothing half-made: the empty mask goes again
                     let _ = s.execute("edit.undo", &json!({}));
                     return Err(crate::EngineError::Other(e));
@@ -926,6 +933,45 @@ pub fn specs() -> Vec<CommandSpec> {
                     s.commit("Auto", Op::Batch { ops })?;
                 }
                 Ok(first.unwrap_or_default())
+            })
+        },
+        // (a call that names its photos needs no selection: they are checked by the command itself)
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("develop.autoFix", "Auto Fix", ["Photo"], Some("Alt+Shift+A"), "{ids?}", has_selection, |s, p| {
+                // Auto Settings plus the colour cast, in one undo step (#4856)
+                const C: &str = "develop.autoFix";
+                let ids = s.targets(p)?;
+                if let Some(id) = ids.iter().find(|id| s.catalog.photo(**id).is_none()) {
+                    return Err(bad(C, format!("no such photo: {}", id.0)));
+                }
+                let mut ops: Vec<Op> = Vec::new();
+                let (mut fixed, mut failed, mut skipped) = (0usize, None, 0usize);
+                for id in ids {
+                    // a photo that can't be read (offline, no decoder) is left out, not the whole selection
+                    let src = match s.source_now(id, SourceLevel::Thumb) {
+                        Ok(src) => src,
+                        Err(e) => {
+                            failed.get_or_insert(e);
+                            skipped += 1;
+                            continue;
+                        }
+                    };
+                    let info = s.source_info(id);
+                    let d = s.develop_of(id).unwrap_or_default();
+                    let nd = lightcraft_pipeline::auto::auto_fix(&src, &info, &d);
+                    fixed += 1;
+                    if let Some(op) = s.develop_op(id, nd, "Auto Fix") {
+                        ops.push(op);
+                    }
+                }
+                if let (0, Some(e)) = (fixed, failed) {
+                    return Err(bad(C, e));
+                }
+                if !ops.is_empty() {
+                    s.commit("Auto Fix", Op::Batch { ops })?;
+                }
+                Ok(json!({"fixed": fixed, "skipped": skipped}))
             })
         },
         cmd!(

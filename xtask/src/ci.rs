@@ -1,7 +1,9 @@
 use super::layers::cmd_layers;
 use super::raw_samples::RAW_SAMPLES;
 use super::wasm::{cmd_wasm, cmd_wasm_for};
-use super::{Command, PathBuf, USAGE, assets, cargo, ci_lock, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test, use_ci_caps};
+use super::{
+    Command, PathBuf, USAGE, assets, cargo, ci_affected, ci_lock, ci_quick, ci_report, metadata, parity, root, roots, run, shard, test, use_ci_caps,
+};
 
 /// CI build jobs: one per 1.5 GB of RAM available when CI starts, at most one per CPU, 4 when it
 /// is unknown. With line-table debuginfo, 4 jobs measured about 3 GB of RAM in use and 2 jobs
@@ -157,6 +159,37 @@ fn package_args(args: &[&str]) -> Result<(std::collections::BTreeSet<String>, Ve
     Ok((packages, values))
 }
 
+fn step_status(result: &Result<(), String>, listed_tests: Option<usize>, runs_doctests: bool) -> &'static str {
+    match (result, listed_tests) {
+        (Err(_), _) => "fail",
+        (Ok(()), Some(0)) if !runs_doctests => "nothing to run",
+        (Ok(()), _) => "ok",
+    }
+}
+
+type Step<'a> = (&'static str, Box<dyn Fn() -> Result<(), String> + 'a>);
+
+fn print_summary(steps: &[Step<'_>], completed: usize, failure: Option<&(&str, String)>, nothing_to_run: bool) {
+    let (done, remaining) = steps.split_at(completed);
+    match failure {
+        Some((name, e)) => {
+            println!("\nCI summary:");
+            for (n, _) in done.iter().filter(|(n, _)| n != name) {
+                println!("  ok    {n}");
+            }
+            println!("  FAIL  {name}: {e}");
+            for (n, _) in remaining {
+                println!("  skip  {n}");
+            }
+        }
+        None if nothing_to_run => println!("\nCI summary: nothing to run"),
+        None => {
+            let names: Vec<_> = done.iter().map(|(n, _)| *n).collect();
+            println!("\nCI summary: all {} steps passed ({})", names.len(), names.join(", "));
+        }
+    }
+}
+
 pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let hardware = args.contains(&"--hardware");
     let print_md = args.contains(&"--summary-md");
@@ -167,9 +200,10 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let shard_at = args.iter().position(|a| *a == "--shard");
     let shard =
         shard_at.map(|i| args.get(i + 1).copied().ok_or_else(|| "ci: --shard needs k/N".to_owned()).and_then(shard::parse_shard)).transpose()?;
+    let affected = args.contains(&"--affected");
     let (packages, package_values) = package_args(args)?;
     let unknown = args.iter().enumerate().find(|(i, a)| {
-        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard" | "-p" | "--package")
+        !matches!(**a, "--hardware" | "--summary-md" | "--quick" | "--base" | "--lint" | "--shard" | "--affected" | "-p" | "--package")
             && base_at.is_none_or(|b| *i != b + 1)
             && shard_at.is_none_or(|s| *i != s + 1)
             && !package_values.contains(i)
@@ -177,8 +211,11 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     if let Some((_, other)) = unknown {
         return Err(format!("ci: unknown option `{other}`\n\n{USAGE}"));
     }
-    if base.is_some() && !quick {
-        return Err("ci: --base only applies to --quick".into());
+    if base.is_some() && !quick && !affected {
+        return Err("ci: --base only applies to --quick and --affected".into());
+    }
+    if affected && shard.is_none() {
+        return Err("ci: --affected only applies to --shard".into());
     }
     if !packages.is_empty() && shard.is_none() {
         return Err("ci: -p only applies to --shard".into());
@@ -202,6 +239,10 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     // held until ci returns: one run at a time per machine (ci_lock.rs)
     let slot = ci_lock::acquire(&root, &command)?;
     use_ci_caps(&slot);
+    // `--affected`: the packages to test (`None`: the full shard); empty: nothing to run
+    let scope = if affected { ci_affected::scope(&root, base, &packages)? } else { None };
+    let none_affected = scope.as_ref().is_some_and(std::collections::BTreeSet::is_empty);
+    let listed_tests = std::cell::Cell::new(None);
     let plan = if quick {
         let (base, files) = ci_quick::changed_files(&root, base)?;
         let plan = ci_quick::plan(&files, &ci_quick::packages(&root, &metadata()?), base);
@@ -215,6 +256,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     } else {
         None
     };
+    let workspace_extras = plan.is_none() && packages.is_empty() && !none_affected && shard.is_none_or(|s| s.k == 1);
     let report_dir = ci_report::prepare(&root)?;
     let started = std::time::Instant::now();
     let started_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -238,7 +280,6 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         }
     };
 
-    type Step<'a> = (&'static str, Box<dyn Fn() -> Result<(), String> + 'a>);
     // `--quick`: which steps apply (all of them in a full run) and the packages to test
     let wants = |step: &str| match &plan {
         None => true,
@@ -289,8 +330,15 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
                 // shard 1 also runs the doctests, as the probe and the translation gaps below; -p
                 // limits the shard to the named packages, so the workspace-wide extras don't run
                 _ => match shard {
-                    Some(s) => shard::run_shard(&root, s, &packages, &ci_report::skip_log(&root, "test"))
-                        .and_then(|()| if s.k == 1 && packages.is_empty() { test(doctests(), "test") } else { Ok(()) }),
+                    Some(_) if none_affected => {
+                        listed_tests.set(Some(0));
+                        Ok(())
+                    }
+                    Some(s) => {
+                        let count = shard::run_shard(&root, s, &packages, scope.as_ref(), &ci_report::skip_log(&root, "test"))?;
+                        listed_tests.set(Some(count));
+                        if workspace_extras { test(doctests(), "test") } else { Ok(()) }
+                    }
                     None => test(tests(&with_test_targets(&["--workspace"])), "test").and_then(|()| test(doctests(), "test")),
                 },
             }),
@@ -349,13 +397,18 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
 
     let mut results = Vec::new();
     let mut failure = None;
+    let mut nothing_to_run = false;
     for (name, f) in &steps {
         eprintln!("\n=== ci: {name} ===");
         let t = std::time::Instant::now();
         let r = f();
-        let status = if r.is_ok() { "ok" } else { "fail" };
+        let status = step_status(&r, listed_tests.get(), workspace_extras);
+        nothing_to_run = status == "nothing to run";
+        if let Some(s) = shard.filter(|_| affected && nothing_to_run) {
+            eprintln!("{}", ci_affected::nothing_to_run(s.k, s.n));
+        }
         results.push(serde_json::json!({"name": name, "status": status, "seconds": t.elapsed().as_secs_f64()}));
-        if *name == "test" && plan.is_none() && packages.is_empty() && shard.is_none_or(|s| s.k == 1) {
+        if *name == "test" && workspace_extras {
             // right after the workspace tests, before parity and wasm build other feature sets
             probe();
             translation_gaps();
@@ -368,26 +421,14 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     if gpu.borrow().is_null() {
         let why = match shard {
             _ if plan.is_some() => "not probed: --quick",
+            Some(_) if none_affected => "not probed: --affected, nothing to test",
             Some(_) if !packages.is_empty() => "not probed: ci --shard -p",
             Some(_) => "not probed: shard 1 probes",
             None => "not probed: the test step did not run",
         };
         *gpu.borrow_mut() = serde_json::json!({"error": why});
     }
-    let done: Vec<&str> = steps.iter().take(results.len()).map(|(n, _)| *n).collect();
-    match &failure {
-        Some((name, e)) => {
-            println!("\nCI summary:");
-            for d in done.iter().filter(|d| *d != name) {
-                println!("  ok    {d}");
-            }
-            println!("  FAIL  {name}: {e}");
-            for (n, _) in steps.iter().skip(results.len()) {
-                println!("  skip  {n}");
-            }
-        }
-        None => println!("\nCI summary: all {} steps passed ({})", done.len(), done.join(", ")),
-    }
+    print_summary(&steps, results.len(), failure.as_ref(), nothing_to_run);
     for (n, _) in steps.iter().skip(results.len()) {
         results.push(serde_json::json!({"name": n, "status": "not run"}));
     }
@@ -452,8 +493,25 @@ fn probe_gpu(backend: Option<&str>) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod ci_jobs_tests {
-    use super::ci_jobs;
+mod tests {
+    use super::{ci_jobs, step_status};
+
+    #[test]
+    fn affected_packages_can_list_no_tests_for_this_shard() {
+        use crate::shard::{Shard, select};
+
+        // One affected package with a single test binary, all its tests assigned to shard 2.
+        let modules = std::collections::BTreeMap::from([("paint".to_owned(), 2)]);
+        let listed = |k| {
+            let selection = select(Some(&modules), Shard { k, n: 3 });
+            ["paint::fill", "paint::stroke"].iter().filter(|t| selection.as_ref().is_some_and(|s| s.selects(t))).count()
+        };
+        assert_eq!(step_status(&Ok(()), Some(listed(1)), false), "nothing to run");
+        assert_eq!(step_status(&Ok(()), Some(listed(1)), true), "ok");
+        assert_eq!(step_status(&Ok(()), Some(listed(2)), false), "ok");
+        assert_eq!(step_status(&Err("doctests failed".into()), Some(0), true), "fail");
+        assert_eq!(step_status(&Ok(()), None, false), "ok");
+    }
 
     #[test]
     fn jobs_follow_available_ram_and_never_exceed_the_cpus() {
