@@ -144,20 +144,74 @@ pub fn binaries(stdout: &str, packages: &BTreeMap<String, Package>) -> Vec<Binar
 /// line saying what runs `then`. Building with `-p` instead would resolve features per selection:
 /// different artifacts from `ci`'s workspace build, so it would recompile ~130 crates.
 pub fn build(packages: &BTreeMap<String, Package>, then: Option<&str>) -> Result<Vec<Binary>, String> {
-    let what = "cargo test --workspace --no-run --lib --bins --tests";
+    build_scoped(packages, &["--workspace"], then)
+}
+
+/// Build only the test targets of `packages` (`-p` each) and return their test binaries: for a
+/// fresh runner that tests a few packages (`ci --shard -p`), where no workspace build is there to
+/// reuse and building every crate would cost more than the per-selection features do.
+pub fn build_only(packages: &BTreeMap<String, Package>) -> Result<Vec<Binary>, String> {
+    let scope: Vec<&str> = packages.values().flat_map(|p| ["-p", p.name.as_str()]).collect();
+    build_scoped(packages, &scope, None)
+}
+
+fn build_args<'a>(packages: &BTreeMap<String, Package>, scope: &[&'a str]) -> Vec<&'a str> {
+    // Cargo rejects --lib for a binary-only selection. A workspace build filters binaries only after building.
+    let include_lib = scope == ["--workspace"] || packages.values().any(|p| p.lib);
+    let targets = crate::ci::TEST_TARGETS.into_iter().filter(|&target| include_lib || target != "--lib");
+    ["test"].into_iter().chain(scope.iter().copied()).chain(["--no-run"]).chain(targets).collect()
+}
+
+fn build_scoped(packages: &BTreeMap<String, Package>, scope: &[&str], then: Option<&str>) -> Result<Vec<Binary>, String> {
+    let args = build_args(packages, scope);
+    let what = format!("cargo {}", args.join(" "));
     match then {
         Some(then) => eprintln!("$ {what} (then {then})"),
         None => eprintln!("$ {what}"),
     }
     let out = super::cargo()
-        .args(crate::ci::with_test_targets(&["test", "--workspace", "--no-run", "--message-format=json-render-diagnostics"]))
+        .args(args)
+        .arg("--message-format=json-render-diagnostics")
         .stderr(std::process::Stdio::inherit())
         .output()
         .map_err(|e| format!("{what}: failed to spawn: {e}"))?;
     if !out.status.success() {
         return Err(format!("{what}: exited with {}", out.status));
     }
-    Ok(binaries(&String::from_utf8_lossy(&out.stdout), packages))
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    record_units(&stdout);
+    Ok(binaries(&stdout, packages))
+}
+
+/// Record xtask's own build units: `cargo xtask` builds it before anything can record, and the
+/// trim would drop an unrecorded unit from the entry, so every run would rebuild it. The build is
+/// fresh, so this only prints the messages.
+pub fn record_xtask() {
+    if std::env::var_os("CRAFT_CACHE_UNITS").is_none_or(|p| p.is_empty()) {
+        return;
+    }
+    let out = super::cargo()
+        .args(["build", "--package", "xtask", "--message-format=json-render-diagnostics"])
+        .stderr(std::process::Stdio::inherit())
+        .output();
+    match out {
+        Ok(out) if out.status.success() => record_units(&String::from_utf8_lossy(&out.stdout)),
+        Ok(out) => eprintln!("note: recording xtask's build units: cargo build exited with {}", out.status),
+        Err(e) => eprintln!("note: recording xtask's build units: {e}"),
+    }
+}
+
+/// Append cargo's JSON messages from `stdout` to the file `CRAFT_CACHE_UNITS` names, where the
+/// gate's cache trim reads which build units this run used. A failed write only warns: without
+/// the record the trim goes by package name and the saved entry is bigger.
+fn record_units(stdout: &str) {
+    let Some(path) = std::env::var_os("CRAFT_CACHE_UNITS").filter(|p| !p.is_empty()) else { return };
+    let lines: String = stdout.lines().filter(|l| l.starts_with("{\"reason\":")).flat_map(|l| [l, "\n"]).collect();
+    let written =
+        std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, lines.as_bytes()));
+    if let Err(e) = written {
+        eprintln!("note: could not record build units in {}: {e}", Path::new(&path).display());
+    }
 }
 
 fn names<'a>(packages: impl Iterator<Item = &'a Package>) -> String {
@@ -434,6 +488,17 @@ mod tests {
             {"name": "b", "manifest_path": "/w/b/Cargo.toml", "targets": [{"kind": ["bin"]}]},
             {"name": "c", "manifest_path": "/w/c/Cargo.toml", "targets": [{"kind": ["proc-macro"]}]},
         ]})
+    }
+
+    #[test]
+    fn binary_only_selection_omits_lib_only_when_building_selected_packages() {
+        let binary = packages(&metadata(), &["b".to_owned()].into()).unwrap();
+        let args = build_args(&binary, &["-p", "b"]);
+        assert!(!args.contains(&"--lib"));
+        assert!(args.contains(&"--bins") && args.contains(&"--tests"));
+        assert!(build_args(&binary, &["--workspace"]).contains(&"--lib"));
+        let mixed = packages(&metadata(), &["a".to_owned(), "b".to_owned()].into()).unwrap();
+        assert!(build_args(&mixed, &["-p", "a", "-p", "b"]).contains(&"--lib"));
     }
 
     #[test]

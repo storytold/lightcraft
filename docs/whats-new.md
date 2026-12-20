@@ -2,6 +2,45 @@
 
 ## Unreleased
 
+### Auto Fix: light and colour in one click
+- Photo ▸ Auto Fix (Alt+Shift+A, also in the grid's right-click menu) does what Auto Settings does and also removes a
+  clear colour cast with the automatic white balance, in one undo step, on every selected photo it can read: a photo
+  that can't be read (offline, no decoder) is left out and reported. A photo that is already neutral keeps its white
+  balance, and a second Auto Fix changes nothing. Auto Settings is unchanged
+  (`develop.autoFix`, issue #4856).
+
+### An empty Folders section offers the import
+- The sidebar's Folders section, when it has no imported folders yet, now offers Import Photos… and (in the desktop
+  app) Import from Folder… as rows under "No imported folders yet", instead of only saying it is empty. Folders' header
+  also has a + like Albums' and Keywords', with the same two items, so the import is there when Folders is not empty
+  either. Hovering Local's header now says what it is: "Folders on this computer, browsed without adding them".
+
+### Find missing photos on another drive
+- File ▸ Find Missing Photos on Other Drives looks for each missing photo at the same path on the other drives: another
+  drive letter on Windows, or another disk under /Volumes, /media or /mnt. A library whose drive letter changed, or whose
+  photos are on a copy of the disk, finds them again without searching folder by folder. A file is relinked only when
+  something proves it is the photo: its content matches (the whole-file comparison, on by default, when the library
+  knows it), or both its size and the capture time in its header match. A content match wins over a capture time edited
+  since. A file that only has the right name or another capture time, and look-alikes on several drives, are reported
+  as not sure and left for you to confirm, never guessed. The relink is one undo step.
+- After a Lightroom catalog import, the originals it couldn't find are looked for this way automatically. Both are
+  in Settings ▸ General ▸ Missing photos. A catalog gives no file size or content for an original the import couldn't
+  read, so a file found for one of those is reported as not confirmed, for you to check with Locate, not relinked.
+
+### Large libraries
+- Saving follows what changed, not the size of the library: the catalog file is rewritten once there are at least 2000
+  changes since the last rewrite and they have grown to a quarter of its size, where it used to be rewritten every
+  2000 changes. Importing 100,000 photos rewrote it 50 times (9.4 GB written); it is now 15 times (2.1 GB). Quitting no
+  longer rewrites a large catalog for a handful of changes. In the browser, where every save rewrites the whole log,
+  the catalog is still rewritten every 2000 changes. Numbers and the measurements behind them: `docs/catalog-persistence.md`.
+  A session that ends without a quit can leave up to 256 MB of log to replay at the next open.
+
+### Moving a folder says where it went
+- After Move Folder To…, the message now says where the folder went in plain words, for example Moved “Trip” into
+  “Archive”. Edit → Undo moves it back. When library photos went with the folder, it adds “Photos: 12”. The Folders
+  tree and Local show the same message, which replaces “Moved; 12 photo(s) relinked” in both. The new message is
+  English until its translations are added.
+
 ### Save or read the metadata of a whole folder from a script
 - `folder.saveMetadata {path}` and `folder.readMetadata {path}` (CLI and MCP) do what Save Metadata to File and Read
   Metadata from File do for the selection, for every library photo imported from a folder and the folders inside it.
@@ -1522,7 +1561,6 @@
   in a flat area the noise alone decided which. Where neither guess is clearly better it now blends the two, so the
   noise looks like grain. Edges are as sharp as before. Thumbnails and previews that LightCraft rendered from a raw
   are redrawn; the camera's own embedded preview, shown for an unedited raw until its render is ready, is unchanged.
-
 
 ### Tab leaves the name field in New Album, New Smart Album and the name prompts
 - In New Album, New Smart Album, Save Metadata Preset and the other dialogs with one name field, the field has the

@@ -23,6 +23,7 @@ pub mod canvas_keys;
 pub mod channel;
 mod command_error;
 pub mod control;
+mod crop_suggestions;
 pub mod destination;
 pub mod dialogs;
 pub mod docking;
@@ -187,6 +188,8 @@ pub struct LightcraftApp {
     /// upgraded library…, issues #103 and #5658).
     pub notices: Vec<panels::notices::Notice>,
     pub(crate) updates_rt: updates_ui::Runtime,
+    /// Per-arrival delays after repeated failures to place a watched copy.
+    auto_import_retries: import::AutoRetries,
     /// Quitting was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
     /// Keyboard/focus/input state for the prompt above, including its one-frame creation barrier.
@@ -245,6 +248,10 @@ pub struct LightcraftApp {
     /// The user's input held back from a pass a batch a hidden logic tick took goes into
     /// ([`LightcraftApp::raw_input_hook`]).
     held_input: Vec<egui::Event>,
+    /// Later host events separated from a folder shortcut until the sidebar draws.
+    after_folder_shortcut: Vec<egui::Event>,
+    /// A hidden logic tick's host requeues its delivered prefix before newly arrived input.
+    folder_shortcut_prefix_len: Option<usize>,
     /// The host's input for this pass cuts or pastes (the framework takes those events before a
     /// field's caller sees them).
     host_clipboard: bool,
@@ -419,6 +426,11 @@ pub struct LightcraftApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
+    /// Settings ▸ Missing photos: the originals finished Lightroom imports couldn't find, waiting to be looked for on
+    /// the other drives while a search for missing photos (on the other drives or in a folder) runs or a Lightroom
+    /// import is under way ([`lightroom_import::search_other_drives`]), and the library (its generation) they are in.
+    pub other_drives_waiting: Vec<Value>,
+    pub other_drives_waiting_in: u64,
     /// Control requests that asked to `wait` for the Lightroom task: answered with its result when it ends (#6003).
     pub lightroom_waiting: Vec<std::sync::mpsc::Sender<Value>>,
     /// File ▸ Import Lightroom Catalog… with several catalogs chosen and the first one's destination confirmed:
@@ -693,6 +705,7 @@ pub fn split_presets(dropped: Vec<String>) -> (Vec<String>, Vec<String>) {
 /// Results recomputed only when the catalog (or their inputs) change.
 #[derive(Default)]
 pub struct Caches {
+    crop_suggestions: Option<crop_suggestions::State>,
     keyword_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>)>,
     /// The Bursts panel's bursts, by the view's generation.
     bursts: Option<(u64, panels::bursts::Shown)>,

@@ -361,6 +361,11 @@ fn a_model_is_installed_chosen_and_removed_with_the_terms_accepted() {
     let r = x.s.execute("denoise.models.list", &json!({})).unwrap();
     assert_eq!(r["model"], Value::Null);
     assert_eq!(r["runtime"], cfg!(feature = "denoise"));
+    for known in lightcraft_denoise::known::all() {
+        let model = r["models"].as_array().unwrap().iter().find(|m| m["id"] == known.manifest.id.as_str()).unwrap();
+        assert_eq!(model["sizeBytes"].as_u64(), known.manifest.size_bytes);
+        assert_eq!(model["downloadSizeBytes"], json!(known.download.map(|d| d.size_bytes)));
+    }
     // a file with no manifest is not guessed at
     let stray = x.dir.join("stray.onnx");
     std::fs::write(&stray, b"who knows").unwrap();
@@ -369,6 +374,7 @@ fn a_model_is_installed_chosen_and_removed_with_the_terms_accepted() {
     // installed, it is the model in use
     let r = x.s.execute("denoise.models.install", &json!({"path": onnx.to_string_lossy(), "acknowledged": true})).unwrap();
     assert_eq!((r["installed"]["id"].clone(), r["model"].clone()), (json!("stand-in"), json!("stand-in")), "{r}");
+    assert_eq!(r["installed"].get("downloadSizeBytes"), Some(&Value::Null));
     assert!(r["installed"]["accepted"]["sha256"].as_str().is_some_and(|h| h.len() == 64), "the file's hash is recorded: {r}");
     assert!(x.s.denoise.active.is_some());
     assert_eq!(x.s.execute("denoise.status", &json!({})).unwrap()["model"]["id"], "stand-in");

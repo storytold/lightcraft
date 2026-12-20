@@ -697,8 +697,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let pre_nr_key = hash_of((
         geo,
         [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
-        // the process picks checked vs legacy Bradford WB (Update to Current Process, undo)
-        local::checked_wb(s),
+        // Updating or undoing the process can switch between legacy, checked and bounded Bradford WB.
+        (local::checked_wb(s), local::smooth_wb_tint(s)),
         format!("{:?}", s.spots),
         // the process picks how spots heal (Update to Current Process, undo)
         (!s.spots.is_empty()).then(|| spots::HealMethod::of(s)),

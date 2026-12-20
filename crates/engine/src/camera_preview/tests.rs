@@ -1,6 +1,8 @@
+use super::pairs::{EDGE_CONTRAST, MAX_MIDTONE_LOSS, Pair};
 use super::proxy::{align_profile_geometry, resample_correspondence, sample_correspondence, sample_cr3_correspondence};
 use super::tone::{ELASTICITY_BLACK, MAX_TONE_ELASTICITY, TONE_REPAIR_ELASTICITY, limit_elasticity};
 use super::*;
+use lightcraft_color::SRGB;
 use lightcraft_raw::profile::{HsvTableApply, ProfileLookHueSat};
 
 fn steep_toe_scene() -> (Rgb32f, Rgb32f) {
@@ -937,7 +939,7 @@ fn the_sensor_proxy_follows_the_cameras_lens_warp() {
 fn corpus_lens_corrected_jpegs_pair_with_the_warped_sensor() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         eprintln!("skip: no corpus at {}", dir.display());
@@ -955,7 +957,7 @@ fn corpus_lens_corrected_jpegs_pair_with_the_warped_sensor() {
         }
         raw.opcodes.list3.retain(|op| !op.is_lens_correction());
         let t = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
-        let (Some((plain, reference, _)), Some((chosen, chosen_reference, _))) =
+        let (Some((plain, reference, _, _)), Some((chosen, chosen_reference, _, _))) =
             (proxies(&raw, &bytes, &t, PROXY, 0.0, None, None), proxies(&raw, &bytes, &t, PROXY, 0.0, Some(&lens), None))
         else {
             continue;
@@ -1176,7 +1178,7 @@ fn a_camera_outside_the_table_keeps_the_fallback() {
 fn corpus_colour_precedence() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     for name in ["arw-sony-a7m4-14bit.arw", "cr2-canon-5d3.cr2", "nef-nikon-d5100-lossless.nef", "cr2-canon-7d.cr2", "dng-canon-5d3-16bit.dng"] {
         let Ok(bytes) = std::fs::read(dir.join(name)) else {
@@ -1728,8 +1730,8 @@ fn external_profile_geometry_reaches_file_and_pooled_pairs_in_the_default_crop()
     let file = shot(&target, Some((tags::LENS_MODEL, Value::Ascii("Synthetic 18mm".into()))));
     let mut cr3 = raw.clone();
     cr3.format = RawFormat::Cr3;
-    let (plain, reference, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, None).unwrap();
-    let (mut aligned, _, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, Some(&lens)).unwrap();
+    let (plain, reference, _, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, None).unwrap();
+    let (mut aligned, _, _, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, Some(&lens)).unwrap();
     let mut plain_render = plain;
     plain_render.map_in_place(|p| p.map(|v| v.powf(0.7)));
     aligned.map_in_place(|p| p.map(|v| v.powf(0.7)));
@@ -1924,8 +1926,8 @@ fn cr3_profile_geometry_reaches_file_and_pooled_pairs_in_the_default_crop() {
     let mut target = profile_geometry_target(&sensor, &lens, Cr3Framing { scale: 0.95, offset: [0.006, -0.004] });
     target.map_in_place(|p| p.map(|v| v.powf(0.7)));
     let file = profile_geometry_file(&target, craft_tiff::IfdBuilder::new());
-    let (plain, reference, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, None).unwrap();
-    let (mut aligned, _, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, Some(&lens)).unwrap();
+    let (plain, reference, _, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, None).unwrap();
+    let (mut aligned, _, _, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, Some(&lens)).unwrap();
     let mut plain_render = plain;
     plain_render.map_in_place(|p| p.map(|v| v.powf(0.7)));
     aligned.map_in_place(|p| p.map(|v| v.powf(0.7)));
@@ -2018,7 +2020,7 @@ fn check_cr3_profile_geometry_orientation(vignetted: bool) {
         let orientation = lightcraft_geom::Orientation::from_exif(exif);
         raw.orientation = orientation;
         let oriented_lens = lightcraft_pipeline::optics::reorient_lens(&lens, orientation, 384.0, 256.0);
-        let (aligned, reference, clipped) = proxies(&raw, &file, &transform, PROFILE_PROXY, 0.0, None, Some(&oriented_lens)).unwrap();
+        let (aligned, reference, clipped, _) = proxies(&raw, &file, &transform, PROFILE_PROXY, 0.0, None, Some(&oriented_lens)).unwrap();
         if vignetted && exif == 6 {
             let sensor = without_clipped(&aligned, &clipped).unwrap_or_else(|| aligned.clone());
             let to_camera = transform.matrix.inverse().unwrap();
@@ -2038,13 +2040,13 @@ fn check_cr3_profile_geometry_orientation(vignetted: bool) {
             k[0] *= 2.0;
             let vignette = *vignette;
             let warp_only = lightcraft_develop::EmbeddedLens { vignette: None, ..database };
-            let (unshaded, jpeg, mask, frame) =
+            let (unshaded, jpeg, mask, frame, _) =
                 super::proxy::framed_proxies(&raw, &file, &transform, PROXY, 0.0, None, super::proxy::ProxyLens::PerFile(Some(&warp_only))).unwrap();
             assert!(frame.lens.is_some(), "the lens warp wins before measuring its shading");
             let framing = frame.framing.unwrap();
             let amount = camera_vignetting_amount(&unshaded, &jpeg, &mask, &vignette, frame);
             assert!((0.3..=0.7).contains(&amount), "partially corrected JPEG, measured {amount}");
-            let (measured, _, _) = super::look_fit::look_proxies(&raw, &file, &transform, None, Some(&database)).unwrap();
+            let (measured, _, _, _) = super::look_fit::look_proxies(&raw, &file, &transform, None, Some(&database)).unwrap();
             let (w, h) = (unshaded.width, unshaded.height);
             let mut warp = lightcraft_pipeline::optics::Warp::identity(w as f64, h as f64);
             warp.lens = Some(database);
@@ -2059,7 +2061,7 @@ fn check_cr3_profile_geometry_orientation(vignetted: bool) {
         }
         let mut no_warp = oriented_lens;
         no_warp.warp = None;
-        let (baseline, _, _) = proxies(&raw, &file, &transform, PROFILE_PROXY, 0.0, None, Some(&no_warp)).unwrap();
+        let (baseline, _, _, _) = proxies(&raw, &file, &transform, PROFILE_PROXY, 0.0, None, Some(&no_warp)).unwrap();
         assert!(
             aligned.data.iter().flatten().zip(baseline.data.iter().flatten()).any(|(a, b)| a.to_bits() != b.to_bits()),
             "orientation {exif}: profile geometry must be accepted with identical vignetting on both routes"
@@ -2072,8 +2074,8 @@ fn check_cr3_profile_geometry_orientation(vignetted: bool) {
         let expected = reference_at(&oriented_target, &aligned);
         assert!(geometry_rms(&displayed, &expected) < 0.009, "orientation {exif}: absolute oriented ground truth");
         // Missing geometry must take the same established CR3 framing path as a rejected profile.
-        let (plain, plain_ref, plain_clip) = proxies(&raw, &file, &transform, PROXY, 0.0, None, None).unwrap();
-        let (fallback, fallback_ref, fallback_clip) = proxies(&raw, &file, &transform, PROXY, 0.0, None, Some(&Default::default())).unwrap();
+        let (plain, plain_ref, plain_clip, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, None).unwrap();
+        let (fallback, fallback_ref, fallback_clip, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, Some(&Default::default())).unwrap();
         assert_eq!(plain.data, fallback.data);
         assert_eq!(plain_ref.data, fallback_ref.data);
         assert_eq!(plain_clip, fallback_clip);
@@ -2081,7 +2083,7 @@ fn check_cr3_profile_geometry_orientation(vignetted: bool) {
 }
 
 /// Sensor, JPEG and clipping samples returned by the diagnostic proxy calls.
-type DiagnosticProxy = (Rgb32f, Rgb32f, Vec<bool>);
+type DiagnosticProxy = (Rgb32f, Rgb32f, Vec<bool>, Option<lightcraft_codecs::NamedSpace>);
 
 /// Keep diagnostic TSV fields single-line and reversible, including literal backslashes.
 fn diagnostic_tsv_field(value: &str) -> String {
@@ -2296,7 +2298,7 @@ fn corpus_cr3_profile_geometry_diagnostics() {
         let framed_scores = super::proxy::geometry_framed_scores();
         let original_scores = if profile_warp { super::proxy::geometry_gate_scores() } else { None };
         let accepted = plain.0.data.iter().flatten().zip(chosen.0.data.iter().flatten()).any(|(a, b)| a.to_bits() != b.to_bits());
-        let pairs = |v: &(Rgb32f, Rgb32f, Vec<bool>)| {
+        let pairs = |v: &(Rgb32f, Rgb32f, Vec<bool>, Option<lightcraft_codecs::NamedSpace>)| {
             let sensor = without_clipped(&v.0, &v.2).unwrap_or_else(|| v.0.clone());
             collect_pairs(&sensor, &v.1, 0.05, None, false).map_or(0, |v| v.0.len())
         };
@@ -2355,8 +2357,8 @@ fn cr3_rejected_profile_preserves_accepted_framing_fallback() {
     let file = profile_geometry_file(&target, craft_tiff::IfdBuilder::new());
     let original_only = align_profile_geometry(&sensor, &Rgb32f::new(384, 256), &target, &lens, lightcraft_geom::Orientation::Normal);
     assert!(original_only.is_some(), "this moderate wrong-lens proposal clears original-only gates, so the framed guard is necessary");
-    let (plain, reference, mask) = proxies(&raw, &file, &transform, PROXY, 0.0, None, None).unwrap();
-    let (fallback, fallback_reference, fallback_mask) = proxies(&raw, &file, &transform, PROXY, 0.0, None, Some(&lens)).unwrap();
+    let (plain, reference, mask, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, None).unwrap();
+    let (fallback, fallback_reference, fallback_mask, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, Some(&lens)).unwrap();
     let mut comparison = plain.clone();
     comparison.map_in_place(|p| p.map(|v| v.powf(0.7)));
     assert!(geometry_rms(&comparison, &reference) < 0.009, "existing framing fallback still aligns this JPEG");
@@ -2398,7 +2400,7 @@ fn cr3_rejected_profile_preserves_accepted_framing_fallback() {
 fn corpus_cr3_gets_a_framing_aligned_camera_look() {
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/cr3-canon-r100-raw.cr3");
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
@@ -2434,7 +2436,7 @@ fn corpus_cr3_gets_a_framing_aligned_camera_look() {
 fn corpus_uses_the_bundled_profile(file: &str, model: &str) {
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw")
         .join(file);
     let bytes = match std::fs::read(&path) {
@@ -2509,7 +2511,7 @@ fn corpus_d90_uses_the_bundled_profile() {
 fn corpus_nef_gets_a_camera_look() {
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/nef-nikon-d7500-lossless14.nef");
     let Ok(bytes) = std::fs::read(&path) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", path.display());
@@ -2526,7 +2528,7 @@ fn corpus_nef_gets_a_camera_look() {
 fn corpus_a7cr_codings_get_a_camera_look() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     for name in ["arw-sony-a7cr-lossless-l.arw", "arw-sony-a7cr-lossless-m.arw", "arw-sony-a7cr-compressed.arw"] {
         let bytes = match std::fs::read(dir.join(name)) {
@@ -2550,7 +2552,7 @@ fn corpus_a7cr_codings_get_a_camera_look() {
 fn corpus_rw2_with_an_in_camera_crop_gets_a_camera_look() {
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/rw2-panasonic-fz1000m2-4x3.rw2");
     let Ok(bytes) = std::fs::read(&path) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", path.display());
@@ -2569,7 +2571,7 @@ fn corpus_rw2_with_an_in_camera_crop_gets_a_camera_look() {
 fn corpus_arw_with_a_lens_corrected_preview_gets_a_camera_look() {
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/arw-sony-a7rm2-12bit-uncompressed.arw");
     let Ok(bytes) = std::fs::read(&path) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", path.display());
@@ -3050,7 +3052,7 @@ fn the_lowered_curve_stays_below_the_fitted_one_past_its_last_knot() {
 fn corpus_arw_with_dro_is_lowered_to_the_dro_off_tone() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let samples = [
         ("arw-sony-a7rm2-12bit-uncompressed.arw", true, [0.01, 0.05, 0.1]),
@@ -3073,7 +3075,7 @@ fn corpus_arw_with_dro_is_lowered_to_the_dro_off_tone() {
         let transform = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
         let look = fit_preview(&raw, &bytes, &transform, None, None).0.expect("a camera look");
         // the look fitted to the JPEG, as before this change
-        let (sensor, reference, clipped) = proxies(&raw, &bytes, &transform, PROXY, 0.0, None, None).unwrap();
+        let (sensor, reference, clipped, _) = proxies(&raw, &bytes, &transform, PROXY, 0.0, None, None).unwrap();
         let profile = raw.metadata.model.as_deref().and_then(crate::camera_profiles::get);
         let colour = profile.as_ref().and_then(|p| Some((p.matrix().mul(&transform.matrix.inverse()?), p.hue_sat.clone())));
         let fitted = fit_look(&sensor, &reference, &clipped, colour).unwrap();
@@ -3145,7 +3147,7 @@ fn fits_a_slightly_misaligned_camera_jpeg_away_from_edges() {
 fn corpus_raf_colour_and_white_balance() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     // (the GFX100S shares the GFX 100's measured sensor, so its white balance is in Kelvin through those
     // matrices; the X-T2 and X-T20 have none but read Kelvin from the RAF's own Illuminant A / D65 neutral pair, #730)
@@ -3176,7 +3178,7 @@ fn corpus_raf_colour_and_white_balance() {
 fn corpus_arw_white_balance_in_kelvin_through_the_presets() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     for (name, kelvin) in [("arw-sony-a3500-5600k.arw", 5600.0), ("arw-sony-a7s-shade.arw", 7500.0), ("arw-sony-a33.arw", 5311.0)] {
         let Ok(bytes) = std::fs::read(dir.join(name)) else {
@@ -3364,7 +3366,7 @@ fn clipped_fit_falls_back_to_all_pixels() {
     let none = fit_look(&sensor, &reference, &vec![false; sensor.data.len()], None).unwrap();
     assert_eq!((none.matrix.0, none.tone), (all.matrix.0, all.tone));
     // without clipped pixels the refit keeps the accepted attempt (here: all pixels, own colour, quantile tone)
-    let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
+    let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
     let (_, attempt) = search_ordered(&sensor, &reference, None, TONE_FITS, &check).unwrap();
     assert_eq!(attempt, Attempt { tone: ToneFit::Quantile, profile: false, away_from_edges: false, dark: false });
     assert!(without_clipped(&sensor, &[true; 3]).is_none(), "a mask of another size is ignored");
@@ -3797,6 +3799,198 @@ fn partial_look_brightens_a_dull_scene_without_learning_colour() {
     assert!(lightness(&neutral) < target * 0.6, "the neutral fallback is far darker");
 }
 
+/// Paired sensor and camera JPEG proxies for a bright overcast sky with dark branches.
+fn bright_sky_scene() -> (Rgb32f, Rgb32f) {
+    let (w, h) = (96usize, 64usize);
+    let neutral = ToneMap::new(0.0, 0.0, 0.0);
+    let (mut sensor, mut reference) = (Rgb32f::new(w, h), Rgb32f::new(w, h));
+    for (i, (s, r)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i % 10 != 0 {
+            // the sky: unclipped, varied, near white in the camera JPEG
+            let k = (i * 7919 % 5521) as f32 / 5521.0;
+            *s = [0.40 + 0.10 * k; 3];
+            *r = [0.91 + 0.04 * k; 3];
+        } else {
+            // the branches: dark, a few tinted, as the fallback renders them
+            let ev = 0.02 + (i % 37) as f32 * 0.0011;
+            let tint = if i % 30 == 0 { 1.3 } else { 1.0 };
+            *s = [ev * tint, ev, ev * (2.0 - tint)];
+            *r = displayed(s.map(f64::from), &neutral).map(|v| v as f32);
+        }
+    }
+    (sensor, reference)
+}
+
+/// Per-channel root mean square error of the rendered held-out pairs against the JPEG.
+fn held_out_render_error(pairs: &[Pair], map: &ToneMap, matrix: Mat3, encode: impl Fn(f64) -> f64) -> f64 {
+    let error = pairs
+        .iter()
+        .step_by(3)
+        .map(|(x, y)| {
+            let render = displayed(matrix.apply(*x), map);
+            render.into_iter().zip(y).map(|(a, b)| (encode(a) - encode(*b)).powi(2)).sum::<f64>()
+        })
+        .sum::<f64>();
+    (error / (3 * pairs.len().div_ceil(3)) as f64).sqrt()
+}
+
+/// For the bright-overcast case from #631, the midtones already match the neutral fallback.
+/// The bright retry should bring the sky closer to the JPEG while keeping those midtones.
+#[test]
+fn a_mostly_bright_frame_gets_its_sky_from_the_bright_pairs() {
+    let (sensor, reference) = bright_sky_scene();
+    let none = vec![false; sensor.data.len()];
+    let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
+    let midtones_only = [None, Some(EDGE_CONTRAST)].into_iter().find_map(|e| fit_partial_on(&sensor, &reference, e, &check, true, false));
+    assert!(midtones_only.is_none(), "on the midtones alone the look is no clear gain");
+    let look = fit_look(&sensor, &reference, &none, None).expect("a partial look from the bright pairs");
+    let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+    let neutral = ToneMap::new(0.0, 0.0, 0.0);
+    let (midtones, bright) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+    let (sky, _) = super::pairs::bright_tone_pairs(&bright, None);
+    let before = held_out_render_error(&sky, &neutral, Mat3::IDENTITY, |v| v);
+    let after = held_out_render_error(&sky, &tone, look.matrix, |v| v);
+    assert!(after.powi(2) < before.powi(2) * super::pairs::MIN_IMPROVEMENT, "sky RMS {before} to {after}");
+    let encode = |v: f64| v.max(0.0).powf(1.0 / 2.2);
+    let before = held_out_render_error(&midtones, &neutral, Mat3::IDENTITY, encode);
+    let after = held_out_render_error(&midtones, &tone, look.matrix, encode);
+    assert!(after <= before + MAX_MIDTONE_LOSS, "midtone RMS {before} to {after}");
+}
+
+#[test]
+fn a_uniform_bright_sky_keeps_the_neutral_fallback() {
+    let (mut sensor, mut reference) = bright_sky_scene();
+    let (sensor_sky, reference_sky) = (sensor.data[1], reference.data[1]);
+    sensor.data.fill(sensor_sky);
+    reference.data.fill(reference_sky);
+    let none = vec![false; sensor.data.len()];
+    assert!(fit_look(&sensor, &reference, &none, None).is_none(), "a uniform sky cannot constrain a look");
+}
+
+#[test]
+fn a_sky_with_all_bright_sensor_samples_clipped_keeps_the_neutral_fallback() {
+    let (sensor, reference) = bright_sky_scene();
+    // A proxy sample is marked clipped when any of the sensor sites it averages clipped.
+    let clipped: Vec<_> = reference.data.iter().map(|p| luminance_2020(*p) >= 0.85).collect();
+    assert!(fit_look(&sensor, &reference, &clipped, None).is_none(), "a clipped sky cannot train the retry");
+}
+
+/// Codex review of #631's bird: the second attempt (with bright pairs) must not buy its sky with
+/// the midtones (here darker branches the fallback already renders right, and a dimmer sky), must
+/// not darken a clipped sky its bright pairs leave out, and must not take a JPEG pixel clipped in
+/// its own encoding for tone evidence.
+#[test]
+fn the_bright_pairs_attempt_keeps_midtones_clipped_sky_and_clipping() {
+    let (w, h) = (96usize, 64usize);
+    let neutral = ToneMap::new(0.0, 0.0, 0.0);
+    // (sky sensor range, share of the sky that is clipped)
+    for (case, sky_lo, sky_hi, clipped_share) in [
+        ("dim sky", 0.10, 0.20, 0usize),
+        ("half the sky clipped", 0.40, 0.50, 2),
+        ("clipped sky below brighter unclipped sky", 1.20, 1.40, 2),
+        ("a small clipped region", 1.20, 1.40, 9),
+    ] {
+        let (mut sensor, mut reference) = (Rgb32f::new(w, h), Rgb32f::new(w, h));
+        let mut clipped = vec![false; w * h];
+        for (i, (s, r)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+            if i % 10 != 0 {
+                let k = (i * 7919 % 5521) as f32 / 5521.0;
+                if clipped_share > 0 && i % clipped_share == 0 {
+                    *s = [1.0; 3];
+                    clipped[i] = true;
+                    *r = [0.93; 3];
+                } else {
+                    *s = [sky_lo + (sky_hi - sky_lo) * k; 3];
+                    *r = [0.91 + 0.04 * k; 3];
+                }
+            } else {
+                let ev = 0.02 + (i % 37) as f32 * 0.0017;
+                let tint = if i % 30 == 0 { 1.3 } else { 1.0 };
+                *s = [ev * tint, ev, ev * (2.0 - tint)];
+                *r = displayed(s.map(f64::from), &neutral).map(|v| v as f32);
+            }
+        }
+        assert!(fit_look(&sensor, &reference, &clipped, None).is_none(), "{case}: the guards must reject the fit and keep the fallback");
+    }
+    // clipped in the JPEG's sRGB, though no Rec.2020 channel reaches 0.98
+    let to_2020 = REC2020.from_xyz().mul(&SRGB.to_xyz());
+    let red_clipped = to_2020.apply([1.0, 0.9, 0.8]);
+    assert!(red_clipped.iter().all(|v| *v < 0.98) && jpeg_clipped(red_clipped, None), "{red_clipped:?}");
+    assert!(!jpeg_clipped(to_2020.apply([0.94, 0.93, 0.92]), None), "a bright, unclipped JPEG pixel");
+}
+
+/// The camera toe (#1307) in the bright pairs' attempt: a frame that is mostly bright sky, with
+/// branches from deep shadow to the midtones that the camera renders through a steep toe. The
+/// bright pairs give the curve its sky and the dark pairs its toe, in the same curve; without
+/// the dark pairs it runs in a straight line to black and lifts them.
+#[test]
+fn the_bright_pairs_attempt_follows_the_camera_toe() {
+    let (w, h) = (96usize, 64usize);
+    let (mut sensor, mut reference) = (Rgb32f::new(w, h), Rgb32f::new(w, h));
+    let mut dark = Vec::new();
+    for (i, (s, r)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+        if i % 10 != 0 {
+            let k = (i * 7919 % 5521) as f32 / 5521.0;
+            *s = [0.40 + 0.10 * k; 3];
+            *r = [0.91 + 0.04 * k; 3];
+        } else {
+            // scene luminance 0.004 to 0.1, half of it below the colour pairs' JPEG floor of 0.015
+            let y = 0.004 * 25f32.powf((i * 7919 % 4093) as f32 / 4093.0);
+            let rgb = [0.8 + (i % 11) as f32 * 0.04, 1.0, 0.8 + (i % 17) as f32 * 0.025];
+            *s = rgb.map(|v| v * y / luminance_2020(rgb));
+            let display = 3.0 * y * (y / (y + 0.02)).powi(2);
+            *r = s.map(|v| v * display / y);
+            if display < 0.015 {
+                dark.push(i);
+            }
+        }
+    }
+    assert!(dark.len() > 200);
+    let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
+    let mut without_dark = sensor.clone();
+    for &i in &dark {
+        without_dark.data[i] = [f32::NAN; 3];
+    }
+    let with_toe = fit_partial_on(&sensor, &reference, None, &check, true, true).expect("a partial look from the bright pairs");
+    let straight = fit_partial_on(&without_dark, &reference, None, &check, true, true).expect("the same look without the dark pairs");
+    let scene = |look: &CameraLook, x: [f32; 3]| look.tone.apply(luma(look.matrix.apply(x.map(f64::from))) as f32);
+    let before = held_out_render_error(&check.pairs, &ToneMap::new(0.0, 0.0, 0.0), Mat3::IDENTITY, |v| v);
+    for look in [&with_toe, &straight] {
+        let after = held_out_render_error(&check.pairs, &ToneMap::camera(&look.tone, 0.0, 0.0, 0.0), look.matrix, |v| v);
+        assert!(after < before, "sky RMS {before} to {after}");
+    }
+    let error = |look: &CameraLook| {
+        dark.iter().map(|&i| (scene(look, sensor.data[i]) - luminance_2020(reference.data[i])).abs()).sum::<f32>() / dark.len() as f32
+    };
+    let (toe, line) = (error(&with_toe), error(&straight));
+    assert!(toe < 0.001 && toe < line * 0.5, "deep-shadow luminance error {toe} with the dark pairs, {line} without");
+}
+
+/// The bright pairs' held-out third stays out of both curves' training in the camera toe's fit,
+/// as the colour pairs' does: it is the bright pairs' attempt's held-out check.
+#[test]
+fn bright_holdouts_stay_out_of_the_wider_tone_training() {
+    let (sensor, reference) = steep_toe_scene();
+    let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+    let sky: Vec<Pair> = (0..600)
+        .map(|i| {
+            let k = (i * 7919 % 601) as f64 / 601.0;
+            ([0.30 + 0.10 * k; 3], [0.91 + 0.04 * k; 3])
+        })
+        .collect();
+    let fit = |sky: &[Pair]| {
+        let extras = ToneExtras { tone_only: sky, ..ToneExtras::default() };
+        fit_tone_choices(ToneFit::Quantile, &pairs, extras, &sensor, &reference, None, |x| x).unwrap().0
+    };
+    let expected = fit(&sky);
+    assert_ne!(expected, fit(&[]), "the bright pairs train the curve");
+    let mut changed = sky.clone();
+    changed.iter_mut().step_by(3).for_each(|(_, y)| *y = y.map(|v| v * 0.95));
+    assert_eq!(fit(&changed), expected, "a held-out bright pair trained the curve");
+    changed.iter_mut().skip(1).step_by(3).for_each(|(_, y)| *y = y.map(|v| v * 0.95));
+    assert_ne!(fit(&changed), expected, "the training bright pairs train the curve");
+}
+
 /// When the neutral fallback already matches the camera JPEG, or the JPEG is unrelated or
 /// monochrome, the partial look isn't clearly better and the photo keeps the neutral fallback.
 #[test]
@@ -3812,7 +4006,7 @@ fn partial_look_only_when_clearly_better_than_the_neutral_fallback() {
     let neutral = ToneMap::new(0.0, 0.0, 0.0);
     let mut reference = sensor.clone();
     reference.map_in_place(|p| displayed(p.map(f64::from), &neutral).map(|v| v as f32));
-    let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
+    let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
     assert!(fit_partial(&sensor, &reference, &check).is_none(), "no clear gain over the fallback");
     // an unrelated picture
     for (i, p) in reference.data.iter_mut().enumerate() {
@@ -4123,8 +4317,8 @@ fn the_vignetting_correction_is_applied_before_the_lens_warp() {
         let sensor = |x: usize, y: usize| texture(x as f64, y as f64) / if vignetted { gain(x, y) } else { 1.0 };
         let (raw, bytes) = grey_raw_with_jpeg((w, h), sensor, jpeg, [1.0; 3]);
         let t = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
-        let (plain, _, _) = proxies(&raw, &bytes, &t, PROXY, 0.0, None, embedded).unwrap();
-        let (sensor, _, _) = proxies(&raw, &bytes, &t, PROXY, 0.0, Some(&warp), embedded).unwrap();
+        let (plain, _, _, _) = proxies(&raw, &bytes, &t, PROXY, 0.0, None, embedded).unwrap();
+        let (sensor, _, _, _) = proxies(&raw, &bytes, &t, PROXY, 0.0, Some(&warp), embedded).unwrap();
         assert!(sensor.data.iter().zip(&plain.data).any(|(a, b)| a != b), "the warped candidate is chosen");
         sensor
     };
@@ -4180,7 +4374,7 @@ fn corpus_arw6_full_frame_gets_a_camera_look() {
     const { assert!(FIT_PREVIEW_MAX_PIXELS >= 100_000_000) };
     let path = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/arw6-sony-ilce7rm6-ff-land-c.arw");
     let Ok(bytes) = std::fs::read(&path) else {
         eprintln!("skip: {} absent", path.display());
@@ -4241,7 +4435,7 @@ fn dng_tone_fit_keeps_the_files_colour_and_follows_the_camera_tone() {
         }
     }
     let colour = Some((Mat3::IDENTITY, None));
-    let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
+    let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
     let look =
         fit_attempt(&sensor, &reference, &colour, Attempt { tone: ToneFit::Quantile, profile: true, away_from_edges: false, dark: true }, &check)
             .expect("tone fitted");
@@ -4699,7 +4893,7 @@ fn a_narrow_curve_is_checked_as_lowered_for_dro() {
         *dst = p.map(|v| v * (0.6 + (y - 0.07) * 0.25) / y);
     }
     let neutral = luma(displayed([0.9; 3], &ToneMap::new(0.0, 0.0, 0.0)));
-    if let Some(look) = fit_look_with(&sensor, &reference, &vec![false; sensor.data.len()], None, true) {
+    if let Some(look) = fit_look_with(&sensor, &reference, &vec![false; sensor.data.len()], None, true, None) {
         let look = with_dro_off_tone(look);
         let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
         let correction = look.hue_sat.as_ref().and_then(HueSat::new);
@@ -4750,6 +4944,160 @@ fn a_narrow_black_and_white_curve_that_darkens_the_bright_areas_is_refused() {
         let sky = luma(displayed(look.matrix.apply([0.9; 3]), &ToneMap::camera(&look.tone, 0.0, 0.0, 0.0)));
         assert!(sky > 0.8, "an accepted curve must not darken what the camera renders at 0.93: {sky}");
     }
+}
+
+#[test]
+fn bright_pairs_use_the_effective_jpeg_colour_space() {
+    use super::pairs::bright_tone_pairs;
+    use lightcraft_codecs::NamedSpace;
+    let to_working = REC2020.from_xyz().mul(&lightcraft_color::ADOBE_RGB.to_xyz());
+    let valid_adobe = to_working.apply([0.93, 0.80, 0.96]);
+    assert!(luma(valid_adobe) >= 0.85);
+    let bright = [([0.4; 3], valid_adobe)];
+    assert_eq!(bright_tone_pairs(&bright, Some(NamedSpace::AdobeRgb)).0, bright, "valid Adobe RGB tone evidence must survive");
+    assert!(bright_tone_pairs(&bright, Some(NamedSpace::Srgb)).0.is_empty(), "the same working pixel clips in sRGB");
+    assert!(bright_tone_pairs(&bright, None).0.is_empty(), "unknown primaries keep the conservative check");
+    let clipped_adobe = to_working.apply([1.0, 0.90, 0.80]);
+    assert!(jpeg_clipped(clipped_adobe, Some(NamedSpace::AdobeRgb)), "a clipped Adobe RGB channel stays out");
+}
+
+#[test]
+fn look_proxies_keep_the_decoders_effective_jpeg_primaries() {
+    use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, NamedSpace, Samples};
+    let (w, h) = (192usize, 128usize);
+    let (raw, tiff) = grey_raw_with_jpeg((w, h), |_, _| 0.2, |_, _| 0.2, [1.0; 3]);
+    let t = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw));
+    assert_eq!(proxies(&raw, &tiff, &t, PROXY, 0.0, None, None).unwrap().3, None);
+    let pixels = vec![230u8; w * h * 3];
+    let image = EncodeImage::new(w as u32, h as u32, 3, Samples::U8(&pixels));
+    for space in NamedSpace::ALL {
+        let icc = lightcraft_codecs::icc::write_named(space);
+        let jpeg =
+            lightcraft_codecs::encode_jpeg(&image, 95, ChromaSubsampling::S444, &EncodeMeta { icc: Some(&icc), ..Default::default() }).unwrap();
+        let mut tagged = tiff[..38].to_vec();
+        tagged[30..34].copy_from_slice(&(jpeg.len() as u32).to_le_bytes());
+        tagged.extend(jpeg);
+        let decoded = crate::files::decode_raw_preview(&tagged, Default::default(), None).unwrap();
+        assert_eq!(decoded.space.named, Some(space));
+        assert_eq!(decoded.space.origin, lightcraft_codecs::SpaceOrigin::IccMatrixTrc);
+        let (_, _, _, effective) = proxies(&raw, &tagged, &t, PROXY, 0.0, None, None).unwrap();
+        assert_eq!(effective, Some(space), "the fit must use the decoded ICC primaries");
+    }
+}
+
+/// Filtering the first bright pair shifts every retry holdout into the old chroma training set.
+/// Changing only those holdouts must leave the trained curve unchanged.
+#[test]
+fn filtered_bright_holdouts_cannot_train_the_chroma_curve() {
+    let knots = std::array::from_fn(|i| {
+        let x = 0.001 + 0.979 * i as f32 / 31.0;
+        [x, x]
+    });
+    let look = CameraLook { matrix: Mat3::IDENTITY, tone: CameraTone::new(knots).unwrap(), hue_sat: None };
+    let map = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
+    let tint = [0.88, 1.0, 1.12];
+    let bright: Vec<Pair> = (0..600)
+        .map(|i| {
+            let y = 0.86 + 0.02 * ((i * 7919 % 601) as f64 / 601.0);
+            let x = tint.map(|v| v * y / luma(tint));
+            let p = displayed(x, &map);
+            let py = luma(p);
+            let target = if i == 0 { [0.8; 3] } else { p.map(|v| py + (v - py) * 0.25) };
+            (x, target)
+        })
+        .collect();
+    let (extra, held) = super::pairs::bright_tone_pairs(&bright, None);
+    assert_eq!(held.len(), bright.len());
+    assert_eq!(extra.len(), bright.len() - 1, "only the first pair is filtered out");
+    assert!(held[1] && !held[3], "the filtered and original holdout indices must differ");
+    let fit = |pairs: &[Pair]| super::hue_sat::fit_chroma_excluding(pairs, &look, &held).expect("enough measured chroma to fit");
+    let expected = fit(&bright);
+    let changed = |select: &dyn Fn(usize) -> bool| {
+        bright
+            .iter()
+            .enumerate()
+            .map(|(i, (x, target))| {
+                let y = luma(*target);
+                (*x, if select(i) { target.map(|v| y + (v - y) * 2.0) } else { *target })
+            })
+            .collect::<Vec<Pair>>()
+    };
+    let holdouts_changed = changed(&|i| held[i]);
+    assert_eq!(super::pairs::bright_tone_pairs(&holdouts_changed, None).1, held, "holdout edits must retain eligibility and the split");
+    assert_eq!(fit(&holdouts_changed), expected, "a retry holdout changed the trained chroma curve");
+    let training_changed = changed(&|i| i % 3 != 0 && !held[i]);
+    assert_ne!(fit(&training_changed), expected, "the remaining training samples must still train chroma");
+}
+
+#[test]
+fn known_jpeg_spaces_use_their_own_clipping_bounds() {
+    use lightcraft_codecs::NamedSpace;
+    for space in NamedSpace::ALL {
+        let rgb = space.rgb_space();
+        let to_working = REC2020.from_xyz().mul(&lightcraft_color::bradford(rgb.white, REC2020.white)).mul(&rgb.to_xyz());
+        let valid = to_working.apply([0.97, 0.88, 0.88]);
+        assert!(luma(valid) >= 0.85, "bright fixture in {space:?}");
+        assert!(!jpeg_clipped(valid, Some(space)), "valid {space:?} bright pixel was discarded: {valid:?}");
+        assert!(jpeg_clipped(to_working.apply([1.0, 0.9, 0.8]), Some(space)), "a clipped {space:?} channel must stay out");
+    }
+}
+
+#[test]
+fn dro_bright_retries_keep_their_rendered_midtones() {
+    let (w, h) = (96usize, 64usize);
+    let neutral = ToneMap::new(0.0, 0.0, 0.0);
+    let encoded = |v: f64| v.max(0.0).powf(1.0 / 2.2);
+    let mut accepted = 0;
+    for sky_lo in [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.2] {
+        for target_lo in [0.86, 0.88, 0.90, 0.92] {
+            for branch_lo in [0.005, 0.01, 0.02, 0.04] {
+                for branch_step in [0.0005, 0.0011, 0.0017] {
+                    let (mut sensor, mut reference) = (Rgb32f::new(w, h), Rgb32f::new(w, h));
+                    for (i, (s, r)) in sensor.data.iter_mut().zip(&mut reference.data).enumerate() {
+                        if i % 10 != 0 {
+                            let k = (i * 7919 % 5521) as f32 / 5521.0;
+                            *s = [sky_lo + 0.1 * k; 3];
+                            *r = [target_lo + 0.04 * k; 3];
+                        } else {
+                            let ev = branch_lo + (i % 37) as f32 * branch_step;
+                            let tint = if i % 30 == 0 { 1.3 } else { 1.0 };
+                            *s = [ev * tint, ev, ev * (2.0 - tint)];
+                            *r = displayed(s.map(f64::from), &neutral).map(|v| v as f32);
+                        }
+                    }
+                    let check =
+                        HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: true, grey: false };
+                    if [None, Some(EDGE_CONTRAST)].into_iter().any(|edge| fit_partial_on(&sensor, &reference, edge, &check, true, false).is_some()) {
+                        continue;
+                    }
+                    if fit_pairs(&sensor, &reference).is_some() {
+                        continue;
+                    }
+                    let Some(look) = fit_look_with(&sensor, &reference, &vec![false; w * h], None, true, None) else { continue };
+                    accepted += 1;
+                    let used = super::look_fit::dro_off(&look.tone);
+                    let map = ToneMap::camera(&used, 0.0, 0.0, 0.0);
+                    let (pairs, _) = collect_pairs(&sensor, &reference, 0.005, None, false).unwrap();
+                    let (mut before, mut after, mut n) = (0.0, 0.0, 0.0);
+                    for (x, target) in pairs.iter().step_by(3) {
+                        let fallback = displayed(*x, &neutral);
+                        let rendered = displayed(look.matrix.apply(*x), &map);
+                        for c in 0..3 {
+                            before += (encoded(fallback[c]) - encoded(target[c])).powi(2);
+                            after += (encoded(rendered[c]) - encoded(target[c])).powi(2);
+                            n += 1.0;
+                        }
+                    }
+                    let (before, after) = ((before / n).sqrt(), (after / n).sqrt());
+                    assert!(
+                        after <= before + MAX_MIDTONE_LOSS + 1e-5,
+                        "DRO retry exceeded rendered midtone loss: sky={sky_lo}, target={target_lo}, branches={branch_lo}+i*{branch_step}, rms {before}->{after}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(accepted > 0, "the fixtures must exercise accepted DRO bright retries");
 }
 
 /// #3973 / #3452: a fitted matrix whose row is led by another channel's input is refused, so a
@@ -4869,10 +5217,10 @@ fn external_profile_vignetting_precedes_geometry_in_every_orientation() {
             let orientation = lightcraft_geom::Orientation::from_exif(exif);
             raw.orientation = orientation;
             let oriented_lens = lightcraft_pipeline::optics::reorient_lens(&lens, orientation, 384.0, 256.0);
-            let (aligned, reference, _) = super::look_fit::look_proxies(&raw, &file, &transform, None, Some(&oriented_lens)).unwrap();
+            let (aligned, reference, _, _) = super::look_fit::look_proxies(&raw, &file, &transform, None, Some(&oriented_lens)).unwrap();
             let mut no_warp = oriented_lens;
             no_warp.warp = None;
-            let (baseline, _, _) = super::look_fit::look_proxies(&raw, &file, &transform, None, Some(&no_warp)).unwrap();
+            let (baseline, _, _, _) = super::look_fit::look_proxies(&raw, &file, &transform, None, Some(&no_warp)).unwrap();
             assert!(
                 aligned.data.iter().flatten().zip(baseline.data.iter().flatten()).any(|(a, b)| a.to_bits() != b.to_bits()),
                 "orientation {exif}: profile geometry must be accepted with identical vignetting on both routes"
@@ -4904,8 +5252,8 @@ fn external_profile_vignetting_precedes_geometry_in_every_orientation() {
             assert!(colour_error.sqrt() < 0.009, "orientation {exif}, share {share}: pooled colour RMS {}", colour_error.sqrt());
             assert!(tone_error.sqrt() < 0.009, "orientation {exif}, share {share}: pooled tone RMS {}", tone_error.sqrt());
             // Missing geometry must retain the existing unaligned correspondence path.
-            let (plain, plain_ref, plain_clip) = proxies(&raw, &file, &transform, PROXY, 0.0, None, None).unwrap();
-            let (fallback, fallback_ref, fallback_clip) = proxies(&raw, &file, &transform, PROXY, 0.0, None, Some(&Default::default())).unwrap();
+            let (plain, plain_ref, plain_clip, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, None).unwrap();
+            let (fallback, fallback_ref, fallback_clip, _) = proxies(&raw, &file, &transform, PROXY, 0.0, None, Some(&Default::default())).unwrap();
             assert_eq!(plain.data, fallback.data);
             assert_eq!(plain_ref.data, fallback_ref.data);
             assert_eq!(plain_clip, fallback_clip);
@@ -5177,7 +5525,7 @@ fn unprofiled_partial_look_checks_the_subject_colour_after_fitting_chroma() {
             let out = (0.017 + y * 1.6) * if wall(i) { 1.2 } else { 1.0 };
             *t = target.map(|c| c * out / luminance_2020(target));
         }
-        let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
+        let check = HighlightCheck { jpeg_space: None, pairs: highlights(&sensor, &reference), clipped: Vec::new(), dro: false, grey: false };
         let filtered = fit_partial_with(&sensor, &reference, &check, false).unwrap();
         let selected = fit_partial(&sensor, &reference, &check).unwrap();
         if colour_matches {
