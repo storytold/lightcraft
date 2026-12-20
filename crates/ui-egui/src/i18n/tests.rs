@@ -359,9 +359,10 @@ fn interface_symbols_are_paintable() {
 
 /// Symbols a translation must not carry, because the craft-fonts faces of at least one shipped
 /// script have no glyph for them and egui's bundled fonts do not either: the menu triangles,
-/// and the heavy multiplication X (U+2715) that Noto Sans Georgian lacks — `×` (U+00D7) reads
-/// the same and every face has it.
-const UNPAINTABLE: [char; 3] = ['▸', '▾', '✕'];
+/// the heavy multiplication X (U+2715) that Noto Sans Georgian lacks — `×` (U+00D7) reads
+/// the same and every face has it — and the midline ellipsis (U+22EF) of the Presets panel's
+/// button, which Georgian and every face the web build embeds lack: write `…` (U+2026).
+const UNPAINTABLE: [char; 4] = ['▸', '▾', '✕', '⋯'];
 
 #[test]
 fn translated_catalogs_do_not_use_missing_menu_triangles() {
