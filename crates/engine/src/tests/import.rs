@@ -2639,7 +2639,8 @@ fn a_truncated_profile_zip_is_reported_as_failed() {
 
 /// Importing a LUT that is already imported (same name, group and table) returns the profile
 /// there is, with no second entry or copy (#4901), also from a file without a TITLE line named
-/// like the title; a changed table under the same title is a new profile.
+/// like the title, and after the profile or its group was renamed; a changed table under the
+/// same title is a new profile.
 #[test]
 fn cube_imported_twice_is_one_profile() {
     let src = temp_dir("cubetwice");
@@ -2680,6 +2681,18 @@ fn cube_imported_twice_is_one_profile() {
     assert_eq!(r["imported"][0]["id"], id.as_str(), "the profile there is: {r}");
     assert_eq!(s.lut_profiles.len(), 1, "one entry: {:?}", s.lut_profiles);
     assert_eq!(copies(), 1, "one copy in Profiles/");
+    // renamed since, then its group renamed: still the profile there is, with the names the user gave it
+    let group = s.lut_profiles[0].group.clone();
+    s.execute("profile.renameImported", &json!({"id": id, "name": "My Twice"})).unwrap();
+    let renamed = import(&mut s);
+    assert_eq!(renamed["imported"][0]["id"], id.as_str(), "the profile there is: {renamed}");
+    assert_eq!(renamed["imported"][0]["existing"], true, "{renamed}");
+    s.execute("profile.renameImported", &json!({"id": id, "name": "Twice Test"})).unwrap();
+    s.execute("profile.renameGroup", &json!({"group": group, "name": "Mine"})).unwrap();
+    let regrouped = import(&mut s);
+    assert_eq!(regrouped["imported"][0]["id"], id.as_str(), "the profile there is: {regrouped}");
+    assert_eq!(s.profile_info(&id), Some(("Twice Test", "Mine")));
+    assert_eq!((s.lut_profiles.len(), copies()), (1, 1));
     // a different table under the same title and group is another profile
     std::fs::write(src.join("Twice Looks/look.cube"), cube(0.5)).unwrap();
     let changed = import(&mut s);
@@ -2701,6 +2714,29 @@ fn cube_imported_twice_is_one_profile() {
     drop(s);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// A LUT renamed or moved since is found again by its table on a new import, while a LUT of another pack that only
+/// shares the table (another name in another group) is a profile of its own, so that pack's presets find it.
+#[test]
+fn cube_of_another_pack_with_the_same_table_is_its_own_profile() {
+    let src = temp_dir("cubepacks");
+    let table = "LUT_3D_SIZE 2\n0 0 0\n0.8 0 0\n0 1 0\n0.8 1 0\n0 0 1\n0.8 0 1\n0 1 1\n0.8 1 1\n";
+    for (pack, title) in [("Pack A", "Warm"), ("Pack B", "Sunny")] {
+        std::fs::create_dir_all(src.join(pack)).unwrap();
+        std::fs::write(src.join(pack).join("look.cube"), format!("TITLE \"{title}\"\n{table}")).unwrap();
+    }
+    let import = |s: &mut Session, pack: &str| s.execute("profile.import", &json!({"paths": [src.join(pack).to_string_lossy()]})).unwrap();
+    // no library on disk: the catalogue's table counts
+    let mut s = Session::new();
+    let id = import(&mut s, "Pack A")["imported"][0]["id"].as_str().unwrap().to_string();
+    s.execute("profile.moveImported", &json!({"id": id, "group": "Mine"})).unwrap();
+    let moved = import(&mut s, "Pack A");
+    assert_eq!(moved["imported"][0]["id"], id.as_str(), "moved since: the profile there is: {moved}");
+    let other = import(&mut s, "Pack B");
+    assert_ne!(other["imported"][0]["existing"], true, "{other}");
+    assert_eq!(s.lut_profiles.len(), 2, "{:?}", s.lut_profiles);
+    let _ = std::fs::remove_dir_all(&src);
 }
 
 /// Folder rename / move on disk: files and sidecars go along, the photos are relinked and

@@ -97,7 +97,7 @@ pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
 }
 
 /// Import the `.dcp` files under `paths` → (imported `[{id, name, cameraModel}]`, failed `[[file, error]]`).
-/// A profile already imported (same name, camera and bytes) is not added twice.
+/// A profile already imported (same camera and bytes, whatever it is named now) is not added twice.
 pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Vec<Value>)> {
     let dir = profiles_dir(s);
     // (a folder that can't be made fails each file's copy, reported with them, as for `.cube` and XMP profiles)
@@ -124,9 +124,12 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
         let profile = loaded.profile.clone();
         let stem = f.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Camera Profile".into());
         let name = if profile.name.trim().is_empty() { stem.clone() } else { profile.name.trim().to_string() };
-        // the same profile imported again: keep the one there is
+        // the same profile imported again: keep the one there is, also when it was renamed since (the camera and
+        // the file's bytes tell, not the name the user can change; the loaded fingerprint rules out the others before
+        // a copy is read)
+        let loaded_same = |p: &DcpEntry| s.media.camera_profiles.get(&p.id).is_some_and(|c| c.fingerprint == loaded.fingerprint);
         let same = s.dcp_profiles.iter().find(|p| {
-            p.name == name && p.camera_model == profile.camera_model && lightcraft_raw::dcp::read_dcp(Path::new(&p.file)).is_ok_and(|b| b == bytes)
+            p.camera_model == profile.camera_model && loaded_same(p) && lightcraft_raw::dcp::read_dcp(Path::new(&p.file)).is_ok_and(|b| b == bytes)
         });
         if let Some(p) = same {
             imported.push(json!({"id": p.id, "name": p.name, "cameraModel": p.camera_model, "existing": true}));

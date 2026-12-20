@@ -196,6 +196,25 @@ fn import_choose_cache_persist_and_delete() {
 /// Hovering a camera profile (the loupe's preview, the browser's thumbnails) develops the photo with
 /// it, and hovering a built-in profile while one is applied develops without it. Before, both used
 /// the photo's own decode: a camera profile's colour never showed in a hover.
+/// A camera profile renamed since is found again when its file is imported again: no second entry or copy.
+#[test]
+fn a_renamed_camera_profile_imported_again_is_the_profile_there_is() {
+    let dir = temp_dir("renamed");
+    let (lib, file) = (dir.join("lib"), dir.join("Swap.dcp"));
+    std::fs::write(&file, write_dcp(&swapping_profile("Swap")).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let import = |s: &mut Session| s.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = import(&mut s)["imported"][0]["id"].as_str().unwrap().to_string();
+    s.execute("profile.renameImported", &json!({"id": id, "name": "My Swap"})).unwrap();
+    let again = import(&mut s);
+    assert_eq!(again["imported"][0]["id"], id.as_str(), "the profile there is: {again}");
+    assert_eq!(again["imported"][0]["existing"], true, "{again}");
+    assert_eq!(s.dcp_profiles.len(), 1);
+    assert_eq!(s.profile_info(&id).map(|(n, _)| n), Some("My Swap"), "the name the user gave it stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn hover_previews_and_browser_thumbnails_decode_with_the_hovered_camera_profile() {
     let dir = temp_dir("hover");

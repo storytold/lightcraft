@@ -562,6 +562,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     // whole list from 2 for each one
     let mut taken: std::collections::HashSet<String> = s.lut_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next_suffix: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    // the profiles there were before this batch: one of them renamed or moved since is still found by its table
+    let before = s.lut_profiles.len();
     for (name, text, group) in files {
         let lut = match lightcraft_pipeline::lut::Lut3d::parse_cube(&text) {
             Ok(l) => l,
@@ -588,7 +590,19 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
                 s.media.imported_profiles.lut(&p.id).is_some_and(|l| same_table(&l))
             }
         };
-        let same = s.lut_profiles.iter().find(|p| p.look.is_none() && p.name == display && p.group == group && same_copy(p));
+        let same = s.lut_profiles.iter().find(|p| p.look.is_none() && p.name == display && p.group == group && same_copy(p)).or_else(|| {
+            // else one of the library's renamed (same group) or moved since or its group renamed (same name); a LUT of
+            // another pack that only shares the table is its own profile, as its presets name it. The registered
+            // fingerprint rules out the others before a copy is read
+            let reg = lightcraft_pipeline::imported::Registration { lut: Some(lut.clone()), look: None, table: None, camera: None, sdr_only: false };
+            let fingerprint = reg.fingerprint();
+            s.lut_profiles[..before].iter().find(|p| {
+                p.look.is_none()
+                    && (p.name == display || p.group == group)
+                    && s.media.imported_profiles.fingerprint(&p.id) == fingerprint
+                    && same_copy(p)
+            })
+        });
         if let Some(p) = same {
             // twice in one batch (a folder and its zip): one entry
             if !imported.iter().any(|i| i["id"] == p.id.as_str()) {
