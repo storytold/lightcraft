@@ -197,14 +197,15 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             let names = app.ui.settings.film_names || resp.contains_pointer() || resp.has_focus();
             if let Some(ph) = app.session.catalog.photo(*id).filter(|_| names) {
                 let name = ph.file_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&ph.file_name);
-                p.text(
-                    pos2(cr.left() + 8.0, cr.top() + 10.0),
-                    Align2::LEFT_CENTER,
-                    film_label(name),
-                    Tokens::role(ui, TypeRole::Caption),
-                    t.text_dim,
-                );
-                p.text(pos2(cr.right() - 8.0, cr.top() + 10.0), Align2::RIGHT_CENTER, &ph.format, Tokens::role(ui, TypeRole::Caption), t.text_dim);
+                let font = Tokens::role(ui, TypeRole::Caption);
+                // the format is laid out first, right-aligned; the name is cut to the width that remains, so the two
+                // never overlap in a cell of the usual width
+                let format = p.layout_no_wrap(ph.format.clone(), font.clone(), t.text_dim);
+                p.galley(pos2(cr.right() - 8.0 - format.size().x, cr.top() + 10.0 - format.size().y / 2.0), format.clone(), t.text_dim);
+                let room = (cr.width() - 16.0 - format.size().x - 6.0).max(0.0);
+                let shown =
+                    crate::widgets::elide_head(&film_label(name), room, |s| p.layout_no_wrap(s.to_string(), font.clone(), t.text_dim).size().x);
+                p.text(pos2(cr.left() + 8.0, cr.top() + 10.0), Align2::LEFT_CENTER, shown, font, t.text_dim);
             }
             let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
             // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big
