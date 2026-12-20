@@ -544,6 +544,10 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   and cgroup limits: on Linux it is the smaller of `MemTotal` and the process's cgroup memory limit
   (`memory.max`, walking the process's cgroup and up to 64 ancestor levels towards the mount point;
   v1 `memory.limit_in_bytes`), as is merge's 75 %.
+- On desktop, after 60 s without rendering, the renderer clears per-view CPU and GPU stage
+  caches and frees any buffers they return to the pool. The displayed textures stay on screen.
+  The next edit rebuilds the stages. Pending work or a zoom window (including Before and
+  Compare) prevents both idle trims so the next pan can reuse the uploaded original.
 - Decodes free the file's bytes and the raw samples as soon as they are consumed and colour /
   crop / orient in place. macOS keeps freed large blocks resident ("reusable") until the system
   is short of memory, so the resident size climbed with every photo decoded; the apps install
