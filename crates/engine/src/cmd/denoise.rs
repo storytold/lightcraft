@@ -69,7 +69,11 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let mut models: Vec<Value> = Vec::new();
     for k in known::all() {
         let found = on_disk(&k.manifest.id);
-        models.push(row(&k.manifest, found.is_some(), chosen(&k.manifest.id), found.map_or(&Value::Null, |f| &f.accepted)));
+        if let Some(i) = found {
+            models.push(row(&i.manifest, true, chosen(&i.manifest.id), &i.accepted));
+        } else if k.download.is_some() {
+            models.push(row(&k.manifest, false, false, &Value::Null));
+        }
     }
     for i in installed.iter().filter(|i| known::find(&i.manifest.id).is_none()) {
         models.push(row(&i.manifest, true, chosen(&i.manifest.id), &i.accepted));
@@ -110,7 +114,7 @@ fn identify(path: &Path, c: &str, sha_known: Option<&str>) -> Result<Source> {
     };
     let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // an archive LightCraft knows (the file darktable publishes the model in)
-    if let Some(k) = known::all().into_iter().find(|k| k.download.as_ref().is_some_and(|d| d.sha256 == sha256)) {
+    if let Some(k) = known::by_archive_sha256(&sha256) {
         return Ok(Source { manifest: k.manifest, entry: k.entry, file_name });
     }
     // the `.onnx` of a known model
@@ -131,7 +135,7 @@ fn identify(path: &Path, c: &str, sha_known: Option<&str>) -> Result<Source> {
     Err(bad(
         c,
         "LightCraft does not know this file. A denoise model is an .onnx file with a denoise-model.json beside it that says how to use it \
-         (see docs/denoise.md), or an archive LightCraft can fetch itself (`denoise.models.download`)",
+         (see docs/denoise.md), or a recognized archive",
     ))
 }
 
@@ -347,8 +351,8 @@ fn plain(e: &EngineError) -> String {
     }
 }
 
-/// Install every download that has arrived: each was accepted when it was started, so it is installed and chosen without
-/// another question. Called by `denoise.models.downloads` and by every frame's `denoise.pump`.
+/// Install accepted downloads and choose the first downloaded model if no default was set.
+/// Called by `denoise.models.downloads` and by every frame's `denoise.pump`.
 pub(crate) fn finish_downloads(s: &mut Session) {
     if let Some(job) = &s.denoise.install {
         let outcome = match job.result.try_recv() {
@@ -371,9 +375,11 @@ pub(crate) fn finish_downloads(s: &mut Session) {
     }
     if s.denoise.install.is_none()
         && let Some((id, path, _sha)) = s.denoise.downloads.finished().into_iter().next()
-        && let Err(e) = start_install(s, path, id.clone(), true, true)
     {
-        s.denoise.downloads.set_outcome(&id, State::Failed(plain(&e)));
+        let activate = s.denoise.models_dir.as_deref().is_none_or(|dir| read_settings(dir).model.is_none());
+        if let Err(e) = start_install(s, path, id.clone(), activate, true) {
+            s.denoise.downloads.set_outcome(&id, State::Failed(plain(&e)));
+        }
     }
 }
 
@@ -707,7 +713,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "denoise.models.list", "Denoise Models", [], None, "{} → {dir, productsDir, model, runtime, auto, cacheGb, threads, runOn, models: [{id, name, version, licence{name, commercial, url, notice}, provenance, source, sizeBytes, sha256, tile, known, downloadHost, downloadSizeBytes, installed, selected, accepted}]} — `sizeBytes` is the ONNX model size. `downloadSizeBytes` is the transfer size, or null when there is no pinned download", always, list),
         cmd!(query "denoise.models.inspect", "Inspect Denoise Model", [], None, "{path} → model terms from an adjacent manifest; never executes the file", always, inspect),
         cmd!(query "denoise.models.install", "Install Denoise Model", [], None, "{path, acknowledged: true, activate?: true, background?: false} → {installed, model} or {started} — install a denoise model from a file: an .onnx with a denoise-model.json beside it, or an archive LightCraft knows (the darktable `.dtmodel`). `acknowledged` must be true: the user has been shown the model's licence and accepted it. Unless `activate` is false it becomes the default for new denoise edits", always, install),
-        cmd!(query "denoise.models.download", "Download Denoise Model", [], None, "{id, acknowledged: true} → {started, from} — fetch a model LightCraft has a pinned address for (see `downloadHost` in the list) in the background over HTTPS with lightcraft-fetch. `acknowledged` must be true: the user has been shown the model's terms and accepted them. It is checked against its size and SHA-256, installed and chosen by itself; `denoise.models.downloads` shows how far it is", always, download),
+        cmd!(query "denoise.models.download", "Download Denoise Model", [], None, "{id, acknowledged: true} → {started, from} — fetch a model LightCraft has a pinned address for (see `downloadHost` in the list) in the background over HTTPS with lightcraft-fetch. `acknowledged` must be true: the user has been shown the model's terms and accepted them. It is checked against its size and SHA-256, installed and chosen if no default model is set; `denoise.models.downloads` shows how far it is", always, download),
         cmd!(query "denoise.models.downloads", "Denoise Model Downloads", [], None, "{} → {running, downloads: [{id, state: running | done | installed | failed | cancelled, bytes, total, error, from}]} — also installs any download that has arrived", always, downloads),
         cmd!(query "denoise.models.downloadCancel", "Cancel Denoise Model Download", [], None, "{id} → {discarded} — stop a download, or delete a finished one that was not installed", always, download_cancel),
         cmd!(query "denoise.models.test", "Test Denoise Model", [], None, "{id} → {ok, result} — load an installed model and check it gives sensible pictures; needs the denoise runtime", always, test),

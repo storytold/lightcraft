@@ -169,16 +169,18 @@ Terms must be acknowledged before installation or
 download. Downloads use the shared pure-Rust `lightcraft-fetch` client, with resume,
 progress, cancellation, size limits and SHA-256 verification.
 
-RawNIND's optional ONNX weights ("RawNIND" by Benoit Brummer) are dual-licensed by their
-author under **GPL-3.0 and CC BY 4.0** ([rawnind_jddc](https://github.com/trougnouf/rawnind_jddc),
-issue #1760); the pinned model catalog offers them under **CC BY 4.0**, which allows any use,
-commercial use included, and asks for credit, a link to the licence and a note of any changes.
-The terms shown before the download give that credit. The file fetched is not the author's own
-checkpoint but a converted copy: the ONNX conversion made by the darktable-ai project, packed in
-its release archive, and the terms shown say so. The terms of that conversion are for its maintainers
-and the author to confirm. The weights are downloaded separately after consent and read by our own Rust executor;
-none are bundled. No GPL decoder or neural runtime code is included. Model metadata is in
-`crates/denoise-core/src/known.rs`.
+The Bayer download is the [RAWmakase ONNX conversion][rawnind-card] of Benoit Brummer's
+RawNIND UtNet2 checkpoint 4350000, distributed under **CC BY 4.0**. Its [attribution notice][rawnind-notice]
+covers the conversion and the terms are shown before download. The weights are downloaded
+separately and read by LightCraft's Rust executor.
+
+The download uses model ID `rawnind-bayer-rawmakase`. Existing `rawnind-bayer` installs
+and photo assignments still refer to the darktable export. A download keeps any configured
+default model. The darktable ONNX file and the recognized
+`rawdenoise-nind.dtmodel` archive can still be installed from a local file.
+
+[rawnind-card]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/MODEL_CARD.md
+[rawnind-notice]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/NOTICE
 
 Installation checks the manifest, model hash and size, then runs a synthetic self-test:
 finite output of the promised shape, repeatability, the declared scale and reduced

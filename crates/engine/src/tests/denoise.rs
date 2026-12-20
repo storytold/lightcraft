@@ -362,9 +362,14 @@ fn a_model_is_installed_chosen_and_removed_with_the_terms_accepted() {
     assert_eq!(r["model"], Value::Null);
     assert_eq!(r["runtime"], cfg!(feature = "denoise"));
     for known in lightcraft_denoise::known::all() {
-        let model = r["models"].as_array().unwrap().iter().find(|m| m["id"] == known.manifest.id.as_str()).unwrap();
-        assert_eq!(model["sizeBytes"].as_u64(), known.manifest.size_bytes);
-        assert_eq!(model["downloadSizeBytes"], json!(known.download.map(|d| d.size_bytes)));
+        let model = r["models"].as_array().unwrap().iter().find(|m| m["id"] == known.manifest.id.as_str());
+        if let Some(download) = known.download {
+            let model = model.unwrap();
+            assert_eq!(model["sizeBytes"].as_u64(), known.manifest.size_bytes);
+            assert_eq!(model["downloadSizeBytes"], json!(download.size_bytes));
+        } else {
+            assert!(model.is_none(), "a local-only model is listed only when installed");
+        }
     }
     // a file with no manifest is not guessed at
     let stray = x.dir.join("stray.onnx");

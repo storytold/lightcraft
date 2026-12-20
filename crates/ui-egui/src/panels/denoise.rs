@@ -840,7 +840,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                             if !host.is_empty() {
                                 let label = if dl_state == Some("failed") { "Try again" } else { "Download" };
                                 let tip = tr_format!(
-                                    "Shows the model's terms, then downloads {} from {host}, installs it and sets it as the default. Nothing else is sent.",
+                                    "Shows the model's terms, then downloads and installs {} from {host}. Nothing else is sent.",
                                     mb(m["downloadSizeBytes"].as_u64()),
                                     host = host
                                 );
@@ -1001,7 +1001,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     let download = info["download"].is_string();
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
-        let after = if info["domain"] == "denoise" { "sets it as the default for AI Denoise" } else { "makes AI Denoise available" };
+        let after = if info["domain"] == "denoise" { "keeping your current default if set" } else { "makes AI Denoise available" };
         ui.add(
             egui::Label::new(
                 RichText::new(tr_format!(
