@@ -259,10 +259,15 @@ jobs:
           fetch-depth: ${{ inputs.affected && 2 || 1 }}
 
       - name: Download Windows test binaries
+        id: download
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: windows-tests
           path: ${{ runner.temp }}/wintests
+
+      - name: Explain how to recover an expired bundle
+        if: failure() && steps.download.outcome == 'failure'
+        run: echo "::error::Windows test binaries expire after one day. If the artifact expired, re-run all jobs to rebuild it."
 
       - name: Run Windows test shard ${{ matrix.shard }}/4
         shell: bash

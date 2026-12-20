@@ -75,9 +75,9 @@ commands:
                   translation gaps report. Prints how many tests each binary lists (includes ignored tests).
                   -p limits the shard to the named packages (shard 1's workspace-wide extras are then skipped)
   ci --build-tests DIR --target TRIPLE -p PKG...
-                  build the packages' test targets for TRIPLE (a cross build) and collect the test executables
-                  (and the packages' own binaries) in DIR/bin/ with their list in DIR/tests.json, for `ci --shard --prebuilt` on another machine
-                  (the Windows gate builds on Linux and runs on Windows); goes alone
+                  build test targets for TRIPLE in a CI slot. Collects test and package executables in
+                  DIR/bin/ and their list in DIR/tests.json for `ci --shard --prebuilt`.
+                  DIR must have neither bin/ nor tests.json
   ci --shard K/N --prebuilt DIR -p PKG... [--affected [--base REF]]
                   the same shard, run from the test binaries in DIR (made by --build-tests) instead of building:
                   no cargo build; the tests get NEXTEST_BIN_EXE_<name> for the binaries in DIR; -p is required and limits the shard to those packages of DIR. Outside

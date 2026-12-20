@@ -18,6 +18,7 @@
 
 use crate::test::{self, Binary};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// The manifest's file name in the directory.
@@ -70,6 +71,15 @@ pub(crate) fn cmd_build_tests(root: &Path, args: &[&str]) -> Result<(), String> 
         return Err(format!("ci: --build-tests takes only --target and -p, not `{other}`"));
     }
     let dir = std::path::absolute(dir).map_err(|e| format!("ci: --build-tests {dir}: {e}"))?;
+    let (_slot, _) = crate::ci::acquire_ci_slot(root, args)?;
+    let (bin, manifest) = (dir.join(BIN), dir.join(MANIFEST));
+    for path in [&bin, &manifest] {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => return Err(format!("ci: {} already exists; use a fresh bundle directory", path.display())),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("ci: cannot inspect {}: {e}", path.display())),
+        }
+    }
     let metadata = crate::metadata()?;
     let selected = test::packages(&metadata, &packages)?;
     let (binaries, bins) = test::build_only_with_bins(&selected, &["--target", target])?;
@@ -79,8 +89,9 @@ pub(crate) fn cmd_build_tests(root: &Path, args: &[&str]) -> Result<(), String> 
         targets.entry(b.package.clone()).or_default().insert(b.key.clone());
     }
     check_targets(&targets, &binaries, &packages)?;
-    let bin = dir.join(BIN);
-    std::fs::create_dir_all(&bin).map_err(|e| format!("{}: {e}", bin.display()))?;
+    let json = to_json(root, &binaries, &bins, &targets)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("ci: cannot create {}: {e}", dir.display()))?;
+    std::fs::create_dir(&bin).map_err(|e| format!("ci: cannot create {}: {e}", bin.display()))?;
     for b in &binaries {
         let name = Path::new(&b.exe).file_name().ok_or_else(|| format!("{}: not a file", b.exe))?;
         std::fs::copy(&b.exe, bin.join(name)).map_err(|e| format!("copy {}: {e}", b.exe))?;
@@ -89,8 +100,9 @@ pub(crate) fn cmd_build_tests(root: &Path, args: &[&str]) -> Result<(), String> 
         let name = Path::new(exe).file_name().ok_or_else(|| format!("{exe}: not a file"))?;
         std::fs::copy(exe, bin.join(name)).map_err(|e| format!("copy {exe}: {e}"))?;
     }
-    let manifest = dir.join(MANIFEST);
-    std::fs::write(&manifest, to_json(root, &binaries, &bins, &targets)?).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    std::fs::File::create_new(&manifest)
+        .and_then(|mut file| file.write_all(json.as_bytes()))
+        .map_err(|e| format!("ci: cannot write {}: {e}", manifest.display()))?;
     println!("wrote {} test binaries to {} and their list to {}", binaries.len(), bin.display(), manifest.display());
     Ok(())
 }

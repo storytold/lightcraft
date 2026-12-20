@@ -191,6 +191,14 @@ fn print_summary(steps: &[Step<'_>], completed: usize, failure: Option<&(&str, S
     }
 }
 
+/// Take the machine-wide CI slot and enable resource caps for the commands it guards.
+pub(crate) fn acquire_ci_slot(root: &std::path::Path, args: &[&str]) -> Result<(Option<ci_lock::Held>, String), String> {
+    let command = std::iter::once("cargo xtask ci").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
+    let slot = ci_lock::acquire(root, &command)?;
+    use_ci_caps(&slot);
+    Ok((slot, command))
+}
+
 pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
     let hardware = args.contains(&"--hardware");
     let print_md = args.contains(&"--summary-md");
@@ -237,10 +245,7 @@ pub(crate) fn cmd_ci(args: &[&str]) -> Result<(), String> {
         );
     }
     let root = root();
-    let command = std::iter::once("cargo xtask ci").chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
-    // held until ci returns: one run at a time per machine (ci_lock.rs)
-    let slot = ci_lock::acquire(&root, &command)?;
-    use_ci_caps(&slot);
+    let (_slot, command) = acquire_ci_slot(&root, args)?;
     // `--affected`: the packages to test (`None`: the full shard); empty: nothing to run
     let scope = if affected { ci_affected::scope(&root, base, &packages)? } else { None };
     let none_affected = scope.as_ref().is_some_and(std::collections::BTreeSet::is_empty);
