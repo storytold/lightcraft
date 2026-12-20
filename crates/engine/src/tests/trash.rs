@@ -2208,3 +2208,44 @@ fn a_new_alias_through_another_directory_keeps_the_original_and_sidecar() {
     assert_eq!(std::fs::read_to_string(&linked).unwrap(), "A");
     assert!(!s.media.availability.is_gone(&linked));
 }
+
+#[cfg(unix)]
+#[test]
+fn expired_trash_history_checks_only_new_or_relinked_file_sources() {
+    use lightcraft_catalog::Aspects;
+
+    use crate::trash_job::changed_file_ids;
+
+    let dir = Scratch::new("expired-trash-history");
+    let original = dir.file("original/a.jpg", "A");
+    let old_path = dir.file("elsewhere/old.jpg", "B");
+    let mut s = session(&dir);
+    let id = PhotoId(add(&mut s, &original));
+    let relinked = PhotoId(add(&mut s, &old_path));
+    let unrelated = PhotoId(add(&mut s, &dir.at("offline/unrelated.jpg")));
+    let before: Vec<_> = s.catalog.photos().cloned().collect();
+    let revision = s.catalog.revision;
+    let stop = AtomicBool::new(false);
+    let mut plan = TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
+    let survey = plan.survey(&stop, None);
+    plan.resolve(&s, &survey).unwrap();
+    let work = plan.work_real(survey, &HashSet::new(), &stop, None);
+    assert!(!exists(&original));
+
+    let linked = dir.at("elsewhere/different-name.jpg");
+    std::os::unix::fs::symlink(&original, &linked).unwrap();
+    s.commit("Relink", Op::SetFile { id: relinked, file_name: "different-name.jpg".into(), source: Source::File { path: linked.clone() } }).unwrap();
+    let another_link = dir.at("elsewhere/added.jpg");
+    std::os::unix::fs::symlink(&original, &another_link).unwrap();
+    let added = PhotoId(add(&mut s, &another_link));
+
+    // Enough photo edits to evict the file changes, while the unrelated file source stays the same.
+    s.catalog.apply(Op::Batch { ops: vec![Op::SetRating { id: unrelated, rating: 3 }; 9_000] }).unwrap();
+    assert!(s.catalog.photos_changed_since(revision, Aspects::FILE).is_none());
+    assert_eq!(changed_file_ids(&s.catalog, revision, &before).into_iter().collect::<HashSet<_>>(), HashSet::from([relinked, added]));
+
+    let r = work.finish(&mut s, "photo.trashFiles").unwrap();
+    assert_eq!((r["shared"].as_u64(), r["trashed"].as_u64()), (Some(1), Some(0)), "{r}");
+    assert_eq!(std::fs::read_to_string(&linked).unwrap(), "A");
+    assert!(!has(&s, id.0) && has(&s, relinked.0) && has(&s, added.0));
+}

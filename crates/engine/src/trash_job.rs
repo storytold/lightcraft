@@ -8,7 +8,7 @@
 //! 2. [`TrashPlan::survey`] (any thread): each folder's real path, and whether its disk has a
 //!    Trash, before any file moves, so the person can be asked about erasing first.
 //! 3. [`TrashPlan::resolve`] (session): the photos recorded under a folder's real path count as
-//!    being in that folder too. Snapshot the file records for the erase dependency check.
+//!    being in that folder too. Snapshot the file records for the erase dependency and finish checks.
 //! 4. [`TrashPlan::work`] (any thread, never the catalog): the files go, one by one, until it is
 //!    cancelled; then the sidecars of those that went, unless cancelled.
 //! 5. [`TrashWork::finish`] (session): the photos whose files went leave the library, as one undo
@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use lightcraft_catalog::{Aspects, Photo, PhotoId, Source, file_name_index_key, folder_index_key, photo_folder_index_key};
+use lightcraft_catalog::{Aspects, Catalog, Photo, PhotoId, Source, file_name_index_key, folder_index_key, photo_folder_index_key};
 use serde_json::{Value, json};
 
 use crate::activity::TaskHandle;
@@ -372,6 +372,7 @@ impl TrashPlan {
             return Err(bad(&self.command, "another library was opened meanwhile: nothing was moved to the Trash"));
         }
         self.file_records = s.catalog.photos().filter(|p| matches!(p.source, Source::File { .. })).cloned().collect();
+        self.revision = s.catalog.revision;
         let mut done: HashSet<&Path> = HashSet::new();
         for p in &self.named {
             if !done.insert(&p.folder) {
@@ -526,6 +527,7 @@ impl TrashPlan {
             browsed,
             library,
             revision,
+            file_records,
             // (before the lease: the files are back when another run may start)
             _lease: lease,
         }
@@ -1244,8 +1246,22 @@ pub struct TrashWork {
     browsed: usize,
     library: Arc<()>,
     revision: u64,
+    file_records: Vec<Arc<Photo>>,
     /// Last, so that it is freed after the files above are back, when they have to be.
     _lease: TrashLease,
+}
+
+/// When the recent change history has expired, compare file sources in memory before probing
+/// any paths. A metadata edit may replace a photo record without changing its source.
+pub(crate) fn changed_file_ids(catalog: &Catalog, revision: u64, file_records: &[Arc<Photo>]) -> Vec<PhotoId> {
+    catalog.photos_changed_since(revision, Aspects::FILE).unwrap_or_else(|| {
+        let before: HashMap<_, _> = file_records.iter().map(|p| (p.id, p)).collect();
+        catalog
+            .photos()
+            .filter(|p| matches!(p.source, Source::File { .. }) && before.get(&p.id).is_none_or(|old| !Arc::ptr_eq(old, p) && old.source != p.source))
+            .map(|p| p.id)
+            .collect()
+    })
 }
 
 /// Resolve the parent and follow leaf links, including links to a file now in the Trash.
@@ -1311,6 +1327,7 @@ impl TrashWork {
             owner,
             library,
             revision,
+            file_records,
             _lease,
         } = self;
         if !Arc::ptr_eq(&library, &s.library_identity) {
@@ -1370,7 +1387,7 @@ impl TrashWork {
         let mut other_paths: HashMap<_, Vec<_>> = HashMap::new();
         let mut unconfirmed = 0;
         if !groups.is_empty() {
-            let changed = s.catalog.photos_changed_since(revision, Aspects::FILE).unwrap_or_else(|| s.catalog.photos().map(|p| p.id).collect());
+            let changed = changed_file_ids(&s.catalog, revision, &file_records);
             for path in changed.into_iter().filter(|id| !leaving.contains(id)).filter_map(|id| file_of(s, id)).map(Path::new) {
                 if let Some(entry) = alias_entry(path)
                     && let Some(key) = entry_key(&entry)
