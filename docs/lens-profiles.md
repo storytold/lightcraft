@@ -38,7 +38,8 @@ database. If you stop the lookup after a database update or an original is offli
 existing correction. The desktop app retries unfinished replacements when you reopen the library with the
 same database contents and lookup rules, even after you relocate a folder or relink an original. This
 includes photos with a complete profile from the previous database and photos that named no lens.
-If enabling lens corrections finishes the lookup for a photo first, reopening skips that work.
+If enabling lens corrections finishes the lookup for a photo and its same-file virtual copies, reopening
+skips that work. A copy that still needs its database correction replaced keeps the lookup queued.
 
 The startup preference controls the offer to download the database. Turning it off still lets LightCraft
 use an installed database.
@@ -65,8 +66,9 @@ Strong shading that these library-wide checks find is not saved while the librar
 tried again after the upgrade.
 
 For automation, `library.refreshLensProfiles` requires `all: true` to replace or remove an existing database
-correction, even when the desktop app has an unfinished replacement for that photo. Use `lens.downloadDatabase`
-to download and select the database and `lens.databaseStatus` to check its status.
+correction, even when the desktop app has an unfinished replacement for that photo. A successful replacement
+supersedes the older queued lookup, including when the command uses a different database.
+Use `lens.downloadDatabase` to download and select the database and `lens.databaseStatus` to check its status.
 
 A database profile is pinned to the photo: every render (fresh decode, cached preview, thumbnail, export) uses the
 profile the catalog holds, never one a decode looked up in a newer database, and the profile is part of the render

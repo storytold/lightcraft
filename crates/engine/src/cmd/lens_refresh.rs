@@ -79,8 +79,8 @@ fn copies_of(cat: &Catalog) -> HashMap<PhotoId, Vec<PhotoId>> {
     copies
 }
 
-/// Lookup inputs for the original and each copy with distinct inputs. Creating an identical same-file copy leaves
-/// the key alone, so it can share a read already in progress.
+/// The original's lookup inputs followed by the distinct inputs of its copies. Duplicating any family member
+/// leaves the key alone, so the new copy can share a read already in progress.
 fn lookup_key(cat: &Catalog, p: &Photo, copies: &HashMap<PhotoId, Vec<PhotoId>>) -> String {
     let inputs = lookup_inputs(p);
     let mut distinct: Vec<_> = copies
@@ -88,17 +88,14 @@ fn lookup_key(cat: &Catalog, p: &Photo, copies: &HashMap<PhotoId, Vec<PhotoId>>)
         .into_iter()
         .flatten()
         .filter_map(|id| cat.photo(*id))
-        .filter_map(|copy| {
-            let key = lookup_inputs(copy);
-            (key != inputs).then_some((copy.id, key))
-        })
+        .map(|copy| lookup_inputs(copy))
+        .filter(|copy| *copy != inputs)
         .collect();
-    distinct.sort_unstable_by_key(|(id, _)| *id);
+    distinct.sort_unstable();
+    distinct.dedup();
     let mut key = inputs;
-    for (id, copy) in distinct {
+    for copy in distinct {
         key.push(';');
-        key.push_str(&id.0.to_string());
-        key.push('|');
         key.push_str(&copy);
     }
     key
@@ -121,6 +118,10 @@ fn lookup_inputs(p: &Photo) -> String {
 
 fn partial(p: &Photo) -> bool {
     p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database && l.warp.is_some() != l.vignette.is_some())
+}
+
+fn database_profile(p: &Photo) -> bool {
+    p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database)
 }
 
 /// A name match can rule out a second correction without opening the raw. The fit itself depends on the shot.
@@ -197,11 +198,17 @@ fn list_missing(
             let path = p.library_file()?;
             let (camera, lens_make, lens) = (p.meta.camera.as_str(), p.meta.lens_make.trim(), p.meta.lens.trim());
             let (pending, miss) = lens_checks(&p.lens_checked);
-            let pending = resume_pending && pending == Some(checked);
-            let replacement = match p.embedded_lens.as_deref() {
-                Some(profile) => (again || pending) && profile.source == LensSource::Database,
-                None => pending || (again && lens.is_empty()),
-            };
+            let resume = resume_pending && pending == Some(checked);
+            // An ordinary read can leave an old database profile on a same-file copy even if the root has none.
+            let replacement = (again || resume)
+                && (database_profile(p)
+                    || (p.embedded_lens.is_none() && (pending.is_some() || lens.is_empty()))
+                    || copies
+                        .get(&p.id)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| cat.photo(*id))
+                        .any(|copy| copy.library_file() == Some(path) && database_profile(copy)));
             if sweep && !replacement && miss == checked {
                 return None;
             }
@@ -332,55 +339,65 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<Pho
     for (item, info) in results {
         let Ok(info) = info else { continue };
         // the photo moved or left the library while its file was read: the result is stale, for its copies too
-        if s.catalog.photo(item.id).and_then(|p| p.library_file()) != Some(item.path.as_str()) {
+        let Some(root) = s.catalog.photo(item.id).filter(|p| p.library_file() == Some(item.path.as_str())) else {
             continue;
-        }
+        };
         // The file's lookup inputs changed while it was read, so it can't vouch for the new one.
-        let stale = !item.lookup.is_empty() && s.catalog.photo(item.id).is_some_and(|p| lookup_key(&s.catalog, p, copies) != item.lookup);
+        let stale = !item.lookup.is_empty() && lookup_key(&s.catalog, root, copies) != item.lookup;
+        let fresh = !stale && info.preview_only.is_none();
         // Retries of working profiles must leave them and any pending marker alone on a preview-only or stale read.
-        if (item.complete_only || item.replacement) && (stale || info.preview_only.is_some()) {
+        if (item.complete_only || item.replacement) && !fresh {
             continue;
         }
         let incomplete = item.complete_only
             && !info.embedded_lens.as_ref().is_some_and(|l| l.source == LensSource::Database && l.warp.is_some() && l.vignette.is_some());
         let family = std::iter::once(item.id).chain(copies.get(&item.id).into_iter().flatten().copied());
+        let mut root_miss = None;
+        let mut family_complete = true;
         for id in family {
             let Some(p) = s.catalog.photo(id) else { continue };
-            if p.embedded_lens.as_deref().is_some_and(|l| l.source != LensSource::Database || !(item.complete_only || item.replacement))
-                || (item.replacement && p.library_file() != Some(item.path.as_str()))
-            {
+            let same_file = p.library_file() == Some(item.path.as_str());
+            let from_database = database_profile(p);
+            if item.replacement && !same_file {
                 continue;
             }
-            if item.complete_only && !can_complete(p, &item, &info) {
-                // A partial photo whose file changed on disk (another hash or size) can't take this read's data. Stamp it
-                // like a full read that could not complete the profile, or every library open reads the raw again.
-                if partial(p) {
-                    record_lookup(p, &item, true, true, &mut ops);
+            if p.embedded_lens.is_some() && !(from_database && (item.complete_only || item.replacement)) {
+                family_complete &= !(same_file && from_database);
+                if id == item.id && item.replacement {
+                    root_miss = Some(info.embedded_lens.is_none());
                 }
                 continue;
             }
-            // nothing found for a photo without a database profile: a file's own correction is Reload's business
-            let from_database = p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database);
-            if !incomplete && (info.embedded_lens.is_some() || from_database) {
-                let mine = crate::cmd::convert::lens_ops(id, p, &info);
-                if item.automatic && s.library.as_ref().is_some_and(|lib| lib.journal().needs_snapshot_for(&mine)) {
+            let can_apply = !item.complete_only || can_complete(p, &item, &info);
+            if can_apply {
+                let Some(lens_changed) = apply_photo_lookup(s, p, &info, item.automatic, incomplete, &mut ops) else {
+                    family_complete &= !same_file;
                     continue;
-                }
-                if !mine.is_empty() {
-                    ops.extend(mine);
+                };
+                if lens_changed {
                     changed.push(id);
                     if info.embedded_lens.is_some() {
                         found.push(id);
                     }
                 }
+            } else {
+                family_complete &= !(same_file && from_database);
+                // A partial photo whose file changed on disk (another hash or size) can't take this read's data. Stamp it
+                // like a full read that could not complete the profile, or every library open reads the raw again.
+                if !partial(p) {
+                    continue;
+                }
             }
-            let named = info.meta.lens.trim();
-            if p.meta.lens.trim().is_empty() && !named.is_empty() {
-                let mut meta = p.meta.clone();
-                meta.lens = named.to_string();
-                ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+            let missed = !can_apply || incomplete || info.embedded_lens.is_none();
+            if id == item.id {
+                root_miss = Some(missed);
+            } else {
+                record_lookup(p, &item, missed, fresh, can_apply, &mut ops);
             }
-            record_lookup(p, &item, incomplete || info.embedded_lens.is_none(), !stale && info.preview_only.is_none(), &mut ops);
+        }
+        // The root's pending replacement includes any database profiles the read left alone on same-file copies.
+        if let Some(missed) = root_miss {
+            record_lookup(root, &item, missed, fresh, family_complete, &mut ops);
         }
     }
     if !ops.is_empty() {
@@ -392,20 +409,35 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<Pho
     Ok(found)
 }
 
-fn record_lookup(p: &Photo, item: &Missing, missed: bool, fresh: bool, ops: &mut Vec<Op>) {
+/// Append lens and name changes. A deferred journal upgrade leaves the photo untouched.
+fn apply_photo_lookup(s: &Session, p: &Photo, info: &ProbeInfo, automatic: bool, incomplete: bool, ops: &mut Vec<Op>) -> Option<bool> {
+    let lens = if incomplete { Vec::new() } else { crate::cmd::convert::lens_ops(p.id, p, info) };
+    if automatic && !lens.is_empty() && s.library.as_ref().is_some_and(|lib| lib.journal().needs_snapshot_for(&lens)) {
+        return None;
+    }
+    let changed = !lens.is_empty();
+    ops.extend(lens);
+    let named = info.meta.lens.trim();
+    if p.meta.lens.trim().is_empty() && !named.is_empty() {
+        let mut meta = p.meta.clone();
+        meta.lens = named.to_string();
+        ops.push(Op::SetMeta { id: p.id, meta: Box::new(meta) });
+    }
+    Some(changed)
+}
+
+fn record_lookup(p: &Photo, item: &Missing, missed: bool, fresh: bool, replacement_complete: bool, ops: &mut Vec<Op>) {
     if p.library_file() != Some(item.path.as_str()) {
         return;
     }
     let (mut pending, _) = lens_checks(&p.lens_checked);
-    // Only a full read can settle a pending replacement. A completion-only miss leaves the
-    // pending lookup eligible to replace or remove the old profile.
-    if pending.is_some() && !fresh {
+    let matching = pending == Some(item.checked.as_str());
+    let settled = fresh && replacement_complete && !(item.complete_only && missed);
+    // A full replacement can supersede an older database's queue. Ordinary reads can only finish a matching one.
+    if (pending.is_some() && !fresh) || (matching && !settled) {
         return;
     }
-    if pending == Some(item.checked.as_str()) {
-        if item.complete_only && missed {
-            return;
-        }
+    if settled && (item.replacement || matching) {
         pending = None;
     }
     let miss = if fresh && missed { item.checked.as_str() } else { "" };
