@@ -94,6 +94,7 @@ pub(crate) fn expand_noting(
 
 /// What expanding import sources found, and what the walks left out ([`expand_report`]), so a
 /// review can say that it did not see everything.
+/// Skip counts add up over the sources, so a folder named twice (or inside another source) counts twice.
 #[derive(Clone, Debug, Default)]
 pub struct Expansion {
     /// Supported files, folders walked recursively and deduplicated by path, in walk order.
@@ -102,10 +103,11 @@ pub struct Expansion {
     pub truncated: bool,
     /// Folders whose contents couldn't be listed (permissions, a folder that vanished or went offline).
     pub unreadable: usize,
+    /// Links whose target metadata could not be read (an error other than `NotFound`); they are still listed.
+    pub inaccessible: usize,
     /// Files found inside the folders walked that are not a supported type (see [`is_supported`]),
     /// not counting XMP sidecars, which the import reads with their photos. A file named directly
-    /// is attempted whatever its extension and is never counted here. Both counts add up over the
-    /// sources, so a folder named twice (or inside another source) counts twice.
+    /// is attempted whatever its extension and is never counted here.
     pub unsupported: usize,
 }
 
@@ -186,6 +188,7 @@ fn expand_filtered(
             }
             out.truncated |= w.truncated;
             out.unreadable = out.unreadable.saturating_add(w.unreadable);
+            out.inaccessible = out.inaccessible.saturating_add(w.inaccessible);
             out.unsupported = out.unsupported.saturating_add(w.skipped.saturating_sub(sidecars));
             out.files.extend(w.files.into_iter().map(|f| f.to_string_lossy().to_string()));
         } else {

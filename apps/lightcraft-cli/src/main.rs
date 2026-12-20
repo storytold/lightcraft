@@ -24,7 +24,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use lightcraft_engine::Session;
-use lightcraft_mcp::{Backend, DEFAULT_ADDR, Headless, Remote, Server, expand_paths};
+use lightcraft_mcp::{Backend, DEFAULT_ADDR, Headless, Remote, Server, expand_paths, expand_startup_paths};
 use serde_json::{Value, json};
 
 const USAGE: &str = "\
@@ -438,6 +438,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
             Box::new(live::Live::new(config))
         }
         (None, None) => {
+            let (paths, warnings) = expand_startup_paths(&files).inspect_err(|message| Server::reject_stdio(message))?;
             let mut h = match &library {
                 Some(dir) => {
                     let mut h = Headless::default();
@@ -454,8 +455,10 @@ fn mcp(args: &[String]) -> Result<(), String> {
                 None if demo => Headless::demo(),
                 None => Headless::default(),
             };
+            for warning in warnings {
+                eprintln!("lightcraft-cli mcp: warning: {warning}");
+            }
             if !files.is_empty() {
-                let paths = expand_paths(&files);
                 // A folder with no photos yet still serves (photos come later through `import`);
                 // `library.import` refuses an empty list, which would end the server before it starts.
                 if paths.is_empty() {

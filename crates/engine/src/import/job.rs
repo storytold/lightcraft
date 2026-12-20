@@ -351,7 +351,7 @@ impl ImportJob {
     pub fn prepare(&mut self, paths: &[String], cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         let found = self.expand_report(paths);
         let mut prepared = self.prepare_files(found.files, cancel);
-        prepared.skipped = super::types::Skipped { unreadable: found.unreadable, unsupported: found.unsupported };
+        prepared.skipped = super::types::Skipped { unreadable: found.unreadable, unsupported: found.unsupported, inaccessible: found.inaccessible };
         prepared
     }
 
