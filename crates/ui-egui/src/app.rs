@@ -435,6 +435,18 @@ impl LightcraftApp {
 
     /// The toast for a command that measured several frames: how many could not be measured (a conversion of a
     /// selection, a paste or a sync), or how many a roll measurement used.
+    /// A keyboard move in a Custom Order with nothing to move says so, instead of looking like it did nothing.
+    fn toast_unmoved(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        if let Ok(v) = r
+            && matches!(id, "album.moveEarlier" | "album.moveLater")
+            && v.get("moved").and_then(Value::as_bool) == Some(false)
+        {
+            let text = if id == "album.moveLater" { "Already last in the album" } else { "Already first in the album" };
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.ui.toast = Some((i18n::tr(text).into(), until, None));
+        }
+    }
+
     fn toast_measurements(&mut self, id: &str, r: &Result<Value, CommandError>) {
         // several frames, some of which could not be measured (a conversion of a selection, a paste or a sync)
         if matches!(id, "develop.negative" | "develop.paste" | "develop.pastePrevious" | "develop.sync")
@@ -575,15 +587,7 @@ impl LightcraftApp {
                 self.ui.toast = Some((message, until, None));
             }
         }
-        // a keyboard move with nothing to move says so, instead of looking like it did nothing
-        if let Ok(v) = &r
-            && matches!(id, "album.moveEarlier" | "album.moveLater")
-            && v.get("moved").and_then(Value::as_bool) == Some(false)
-        {
-            let text = if id == "album.moveLater" { "Already last in the album" } else { "Already first in the album" };
-            let until = self.tick_now() + TOAST_SECONDS;
-            self.ui.toast = Some((i18n::tr(text).into(), until, None));
-        }
+        self.toast_unmoved(id, r);
         self.toast_kept_notices(r.as_ref().ok());
         // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
         if matches!(id, "develop.negative" | "develop.negativePick")
