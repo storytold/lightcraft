@@ -951,6 +951,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 // (both answers are checked before anything else, so a bad one is an error whatever is there)
                 let no_trash = crate::cmd::trash::NoTrash::read(p, C)?;
+                if !trash {
+                    s.refuse_while_trashing(C)?;
+                }
                 let (ids, files_kept) = recently_deleted_files(&s.catalog);
                 if ids.is_empty() {
                     return Ok(json!({"deleted": 0, "filesKept": 0, "keptPaths": []}));
@@ -969,6 +972,7 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec {
             explicit_targets: true,
             ..cmd!("photo.deletePermanently", "Delete Permanently", ["Photo"], None, "{ids?}", has_selection, |s, p| {
+                s.refuse_while_trashing("photo.deletePermanently")?;
                 let before = s.visible_cloned();
                 let t = s.targets(p)?;
                 // before the inverse ops are taken, so undo brings the photo back with its edit

@@ -922,6 +922,35 @@ fn commands_that_move_files_or_undo_wait_for_a_trash_job() {
 }
 
 #[test]
+fn permanent_catalog_deletions_wait_for_the_trash_lease() {
+    let dir = Scratch::new("catalog-delete-lease");
+    let (a, b) = (dir.file("a.jpg", "A"), dir.file("b.jpg", "B"));
+    let mut s = session(&dir);
+    let (ia, ib) = (add(&mut s, &a), add(&mut s, &b));
+    run(&mut s, "photo.delete", &[ib], json!({})).unwrap();
+    select(&mut s, &[ia]);
+    let plan = TrashPlan::new(&s, &[PhotoId(ia)], "photo.trashFiles").unwrap();
+    let steps = s.undo.len();
+
+    for (command, params) in [
+        ("photo.deletePermanently", json!({"ids": [ia]})),
+        ("library.emptyRecentlyDeleted", json!({})),
+        ("library.emptyRecentlyDeleted", json!({"files": "keep"})),
+    ] {
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("being moved to the Trash"), "{command}: {error}");
+    }
+    assert!(has(&s, ia) && s.catalog.photo(PhotoId(ib)).unwrap().deleted);
+    assert_eq!(s.undo.len(), steps);
+
+    drop(plan);
+    s.execute("photo.deletePermanently", &json!({"ids": [ia]})).unwrap();
+    s.execute("library.emptyRecentlyDeleted", &json!({})).unwrap();
+    assert!(!has(&s, ia) && !has(&s, ib));
+    assert!(exists(&a) && exists(&b) && in_bin(&dir).is_empty());
+}
+
+#[test]
 fn a_work_dropped_without_finish_puts_its_files_back_and_frees_the_lease() {
     let dir = Scratch::new("dropped");
     let a = dir.file("a.jpg", "A");

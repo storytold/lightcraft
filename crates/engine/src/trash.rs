@@ -55,9 +55,8 @@ pub trait Bin: Send + Sync {
     /// tells (then [`Bin::put_back`] can undo it); `Ok(None)`: in the Trash, somewhere.
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError>;
 
-    /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now. (Where
-    /// neither the kernel's no-replace rename nor a hard link works, a plain rename after a check
-    /// is used, and a file that appears at `to` in between can be replaced.)
+    /// Move a trashed file from `at` back to `to`, never replacing what is at `to` now.
+    /// Returns an error when the file system supports neither exclusive rename nor hard linking.
     fn put_back(&self, at: &Path, to: &Path) -> std::io::Result<()> {
         move_back(at, to)
     }
@@ -128,7 +127,7 @@ fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
         }
         made.push(dir);
     }
-    let moved = moved.and_then(|()| rename_no_replace(at, to));
+    let moved = moved.and_then(|()| rename_with_fallback(at, to, || restore_with_hard_link(at, to)));
     if moved.is_err() {
         // deepest first; a folder something was put in since stays, and so do the ones above it
         for dir in made.into_iter().rev() {
@@ -140,32 +139,38 @@ fn move_back(at: &Path, to: &Path) -> std::io::Result<()> {
     moved
 }
 
-/// Renames `a` to `b`, failing (never replacing) when something is at `b`. On Linux and Apple
-/// systems the kernel does this in one step (`renameat2` with `RENAME_NOREPLACE`, `renameatx_np`
-/// with `RENAME_EXCL`), so nothing that appears at `b` in the meantime is replaced. Where the kernel
-/// or the file system refuses the flag (`EINVAL`, `ENOSYS`, `ENOTSUP`), or the two are on different
-/// disks (`EXDEV`), it is [`crate::rename::MoveFs::rename_no_replace`]: a hard link, which fails on
-/// anything at `b`, and only where links can't be made a plain rename after a check, which a file
-/// appearing at `b` between the two can still be replaced by.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
-    use rustix::io::Errno;
-    match rustix::fs::renameat_with(rustix::fs::CWD, a, rustix::fs::CWD, b, rustix::fs::RenameFlags::NOREPLACE) {
-        Ok(()) => Ok(()),
-        Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::XDEV].contains(&e) => {
-            use crate::rename::MoveFs;
-            crate::rename::RealFs.rename_no_replace(a, b)
-        }
-        Err(e) => Err(e.into()),
-    }
+/// A hard link reserves the original name exclusively. On Unix, link the symlink itself.
+fn restore_with_hard_link(at: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    rustix::fs::linkat(rustix::fs::CWD, at, rustix::fs::CWD, to, rustix::fs::AtFlags::empty())?;
+    #[cfg(not(unix))]
+    std::fs::hard_link(at, to)?;
+
+    // If unlinking the Trash entry fails, leave both names alone. The destination could
+    // have been replaced since the link was created, so removing it would risk data loss.
+    std::fs::remove_file(at)
 }
 
-/// [`crate::rename::MoveFs::rename_no_replace`] where the kernel has no no-replace rename: a hard
-/// link, and where links can't be made a plain rename after a check.
-#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+/// The outbound move keeps the file move fallback on volumes without an exclusive rename.
+#[cfg(unix)]
 fn rename_no_replace(a: &Path, b: &Path) -> std::io::Result<()> {
     use crate::rename::MoveFs;
-    crate::rename::RealFs.rename_no_replace(a, b)
+    rename_with_fallback(a, b, || crate::rename::RealFs.rename_no_replace(a, b))
+}
+
+/// Try the kernel's exclusive rename before using the caller's fallback.
+fn rename_with_fallback(_a: &Path, _b: &Path, fallback: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, _a, CWD, _b, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::XDEV].contains(&e) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    fallback()
 }
 
 /// A folder is not moved to the Trash, only a file (a link goes as the link): a folder found
@@ -1805,6 +1810,40 @@ mod tests {
         std::fs::remove_file(&photo).unwrap();
         SystemBin.put_back(&at, &photo).unwrap();
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "old");
+    }
+
+    #[test]
+    fn the_put_back_fallback_restores_the_link_only_at_a_free_name() {
+        let (dir, _) = scratch("back-link");
+        let at = dir.0.join("trashed-link.jpg");
+        let to = dir.0.join("photos/a.jpg");
+        let target = Path::new("target.jpg");
+        std::os::unix::fs::symlink(target, &at).unwrap();
+        std::os::unix::fs::symlink("other.jpg", &to).unwrap();
+
+        let err = restore_with_hard_link(&at, &to).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_link(&at).unwrap(), target);
+        assert_eq!(std::fs::read_link(&to).unwrap(), Path::new("other.jpg"));
+
+        std::fs::remove_file(&to).unwrap();
+        restore_with_hard_link(&at, &to).unwrap();
+        assert_eq!(std::fs::read_link(&to).unwrap(), target);
+        assert_eq!(std::fs::symlink_metadata(&at).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn the_put_back_fallback_refuses_a_move_that_cannot_use_a_hard_link() {
+        let (dir, _) = scratch("back-no-link");
+        // A directory could be renamed to the free destination, but cannot be hard linked.
+        let at = dir.0.join("trashed-folder");
+        let to = dir.0.join("photos/back");
+        std::fs::create_dir(&at).unwrap();
+        std::fs::write(at.join("original.jpg"), "original").unwrap();
+
+        assert!(restore_with_hard_link(&at, &to).is_err());
+        assert!(at.join("original.jpg").is_file());
+        assert!(!to.exists());
     }
 
     /// Feature: putting a file back from the Trash
