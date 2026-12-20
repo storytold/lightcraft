@@ -26,6 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -407,7 +408,7 @@ impl TrashPlan {
         if !erase.is_empty() {
             self.protect_erase();
         }
-        let TrashPlan { command: _, named, no_file, browsed, going, near, file_records, mut beside, library, revision, bin, availability, lease } =
+        let TrashPlan { command: _, named, no_file, browsed, going: _, near, file_records, mut beside, library, revision, bin, availability, lease } =
             self;
         // Photos named in the same place are checked together before a file moves.
         let mut by_place: HashMap<(String, String), Vec<&Planned>> = HashMap::new();
@@ -421,7 +422,6 @@ impl TrashPlan {
             near: &near,
             file_records: &file_records,
             named: &named,
-            going: &going,
             by_place: &by_place,
             erase,
             cancel,
@@ -600,89 +600,139 @@ const MAX_HOPS: usize = 40;
 
 type ListedNames = HashMap<String, Option<OsString>>;
 
-/// Dependencies on an entry being erased, indexed once when the first erase is attempted.
+/// Dependencies observed through the catalog's file paths. Recheck the distinct folders and
+/// the entries in observed link chains before relying on the index again.
 struct EraseDependencies {
     watched: HashMap<PathBuf, HashSet<String>>,
     names: HashMap<PathBuf, Option<ListedNames>>,
-    uses: HashMap<PathBuf, usize>,
-    /// Dependencies to release when a selected link itself moves.
-    by_source: HashMap<PathBuf, Vec<PathBuf>>,
+    uses: HashSet<PathBuf>,
+    folders: HashMap<PathBuf, io::Result<DependencyFolder>>,
+    entries: HashMap<PathBuf, DependencyEntry>,
+}
+
+#[derive(PartialEq, Eq)]
+struct DependencyFolder {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl DependencyFolder {
+    fn read(path: &Path) -> io::Result<Self> {
+        let path = path.canonicalize()?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = path.metadata()?;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            path,
+            #[cfg(unix)]
+            identity,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum DependencyEntry {
+    Missing,
+    Link(PathBuf),
+    Other,
+}
+
+impl DependencyEntry {
+    fn read(path: &Path) -> io::Result<Self> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => std::fs::read_link(path).map(Self::Link),
+            Ok(_) => Ok(Self::Other),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::Missing),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 impl EraseDependencies {
-    fn read(
-        records: &[Arc<Photo>],
-        going: &HashSet<PhotoId>,
-        erase: &HashSet<PhotoId>,
-        named: &[Planned],
-        survey: &Survey,
-        cancel: &AtomicBool,
-    ) -> Self {
-        let mut index = Self { watched: HashMap::new(), names: HashMap::new(), uses: HashMap::new(), by_source: HashMap::new() };
-        for p in named.iter().filter(|p| erase.contains(&p.id)) {
-            if cancel.load(Ordering::Relaxed) {
-                return index;
+    fn read(worker: &Worker<'_>) -> Option<Self> {
+        let mut index =
+            Self { watched: HashMap::new(), names: HashMap::new(), uses: HashSet::new(), folders: HashMap::new(), entries: HashMap::new() };
+        for p in worker.named.iter().filter(|p| worker.erase.contains(&p.id)) {
+            if worker.cancel.load(Ordering::Relaxed) {
+                return None;
             }
-            let folder = survey.folders.get(&p.folder).and_then(|f| f.canonical.as_ref());
+            let folder = worker.survey.folders.get(&p.folder).and_then(|f| f.canonical.as_ref());
             if let Some((folder, name)) = folder.zip(p.file.file_name().and_then(|name| name.to_str())) {
                 index.watched.entry(folder.clone()).or_default().insert(name.to_lowercase());
             }
         }
         let mut paths = HashMap::new();
-        for photo in records {
-            if cancel.load(Ordering::Relaxed) {
-                return index;
+        for photo in worker.file_records.iter().filter(|p| !worker.left.contains(&p.id)) {
+            if worker.cancel.load(Ordering::Relaxed) {
+                return None;
             }
             if let Source::File { path } = &photo.source {
-                let kept = !going.contains(&photo.id);
+                let kept = !worker.erase.contains(&photo.id) || worker.kept.contains(&photo.id);
                 paths.entry(Path::new(path)).and_modify(|stays| *stays |= kept).or_insert(kept);
             }
         }
-        let mut folders = HashMap::new();
         for (path, kept) in paths {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            index.record(path, kept, &mut folders, cancel);
+            index.record(path, kept, worker.cancel).ok()?;
         }
-        index
+        Some(index)
     }
 
-    fn record(&mut self, path: &Path, kept: bool, folders: &mut HashMap<PathBuf, Option<PathBuf>>, cancel: &AtomicBool) {
-        let Ok(meta) = std::fs::symlink_metadata(path) else { return };
-        if !kept && !meta.is_symlink() {
-            return;
-        }
-        let Some(mut entry) = resolved_entry(path, folders) else { return };
-        let mut used = HashSet::new();
-        if kept {
-            used.extend(self.key(&entry));
-        }
-        if meta.is_symlink() {
-            // Keep the final component of every hop. Resolving the whole link at once misses
-            // entries in the middle of a chain.
-            for _ in 0..MAX_HOPS {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                let Ok(target) = std::fs::read_link(&entry) else { break };
-                let Some(parent) = entry.parent() else { break };
-                let Some(next) = resolved_entry(&parent.join(target), folders) else { break };
-                if let Some(key) = self.key(&next)
-                    && std::fs::symlink_metadata(&next).is_ok()
-                    && !used.insert(key)
-                {
-                    break;
-                }
-                entry = next;
+    fn record(&mut self, path: &Path, kept: bool, cancel: &AtomicBool) -> io::Result<()> {
+        let mut next = path.to_path_buf();
+        for hop in 0..=MAX_HOPS {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            let Some(entry) = self.resolved_entry(&next)? else { return Ok(()) };
+            let observed = DependencyEntry::read(&entry)?;
+            if observed != DependencyEntry::Missing
+                && (kept || hop > 0)
+                && let Some(key) = self.key(&entry)
+            {
+                self.uses.insert(key);
+            }
+            // A link's own entry and each later hop can change what a catalog path needs.
+            // A surviving path can become a link even if it was a regular file or absent.
+            let target = match &observed {
+                DependencyEntry::Link(target) => Some(entry.with_file_name(target)),
+                _ => None,
+            };
+            if kept || hop > 0 || observed != DependencyEntry::Other {
+                self.entries.insert(entry, observed);
+            }
+            match target {
+                Some(target) => next = target,
+                None => return Ok(()),
             }
         }
-        for key in &used {
-            *self.uses.entry(key.clone()).or_default() += 1;
+        Err(io::Error::other("could not resolve the photo's link chain"))
+    }
+
+    fn resolved_entry(&mut self, path: &Path) -> io::Result<Option<PathBuf>> {
+        let Some((parent, name)) = path.parent().zip(path.file_name()) else { return Ok(None) };
+        let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+        match self.folders.entry(parent.to_path_buf()).or_insert_with(|| DependencyFolder::read(parent)) {
+            Ok(folder) => Ok(Some(folder.path.join(name))),
+            Err(e) if missing_folder(e.kind()) => Ok(None),
+            Err(e) => Err(e.kind().into()),
         }
-        if !kept && !used.is_empty() {
-            self.by_source.insert(path.to_path_buf(), used.into_iter().collect());
-        }
+    }
+
+    fn current(&self, cancel: &AtomicBool) -> bool {
+        let folders_match = self.folders.iter().all(|(path, folder)| {
+            !cancel.load(Ordering::Relaxed)
+                && match (folder, DependencyFolder::read(path)) {
+                    (Ok(was), Ok(now)) => *was == now,
+                    (Err(was), Err(now)) => missing_folder(was.kind()) && was.kind() == now.kind(),
+                    _ => false,
+                }
+        });
+        folders_match
+            && self.entries.iter().all(|(path, entry)| !cancel.load(Ordering::Relaxed) && DependencyEntry::read(path).is_ok_and(|now| now == *entry))
     }
 
     /// Match case aliases in a watched folder while keeping its individually listed names distinct.
@@ -711,24 +761,12 @@ impl EraseDependencies {
     }
 
     fn uses(&mut self, entry: &Path) -> bool {
-        self.key(entry).is_some_and(|key| self.uses.get(&key).is_some_and(|n| *n > 0))
-    }
-
-    fn moved(&mut self, source: &Path) {
-        if let Some(entries) = self.by_source.remove(source) {
-            for entry in entries {
-                if let Some(n) = self.uses.get_mut(&entry) {
-                    *n -= 1;
-                }
-            }
-        }
+        self.key(entry).is_some_and(|key| self.uses.contains(&key))
     }
 }
 
-fn resolved_entry(path: &Path, folders: &mut HashMap<PathBuf, Option<PathBuf>>) -> Option<PathBuf> {
-    let (parent, name) = path.parent().zip(path.file_name())?;
-    let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
-    folders.entry(parent.to_path_buf()).or_insert_with(|| parent.canonicalize().ok()).as_ref().map(|folder| folder.join(name))
+fn missing_folder(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 struct Worker<'a> {
@@ -738,7 +776,6 @@ struct Worker<'a> {
     near: &'a HashMap<(String, String), Vec<PathBuf>>,
     file_records: &'a [Arc<Photo>],
     named: &'a [Planned],
-    going: &'a HashSet<PhotoId>,
     /// The photos named in this call, by [`place_key`] and file name.
     by_place: &'a HashMap<(String, String), Vec<&'a Planned>>,
     erase: &'a HashSet<PhotoId>,
@@ -779,6 +816,9 @@ impl<'a> Worker<'a> {
     fn stay(&mut self, p: &Planned) {
         self.stayed.push(p.path.clone());
         self.kept.insert(p.id);
+        if self.erase.contains(&p.id) {
+            self.dependencies = None;
+        }
     }
 
     /// Photo `p` leaves, and its file stays with another photo.
@@ -821,11 +861,6 @@ impl<'a> Worker<'a> {
                 && self.done.insert(q.file.clone(), p.id).is_none()
             {
                 aliases.push(q.file.clone());
-            }
-        }
-        if let Some(deps) = &mut self.dependencies {
-            for path in std::iter::once(&p.file).chain(aliases.iter()) {
-                deps.moved(path);
             }
         }
         self.leave(p.id);
@@ -987,34 +1022,52 @@ impl<'a> Worker<'a> {
             self.share(p);
             return;
         }
-        if self.dependencies.is_none() {
-            self.dependencies = Some(EraseDependencies::read(self.file_records, self.going, self.erase, self.named, self.survey, self.cancel));
-        }
-        if self.stopped_at(p) {
-            return;
-        }
-        if let Some(folder) = &surveyed
-            && let Some(name) = p.file.file_name()
-            && self.dependencies.as_mut().is_some_and(|deps| deps.uses(&folder.join(name)))
-        {
-            self.share(p);
+        if !self.check_erase_dependencies(p, surveyed.as_deref()) {
             return;
         }
         if !self.check_deferred_marks(p, others) {
             return;
         }
-        if !self.matches_erase_mark(p) || std::fs::canonicalize(&p.folder).ok() != surveyed {
+        // Use the same resolved entry for the last identity check and the removal. A
+        // retargeted catalog folder must not redirect the erase between those operations.
+        let Some(origin) = surveyed.as_ref().zip(p.file.file_name()).map(|(dir, name)| dir.join(name)) else {
+            self.fail(p, format!("{}: could not verify the original path", p.path));
+            return;
+        };
+        if std::fs::canonicalize(&p.folder).ok() != surveyed
+            || !self.survey.originals.0.get(&p.id.0).is_some_and(|mark| EraseMark::read(&origin).as_ref() == Some(mark))
+        {
             self.fail(p, format!("{}: the original file changed or could not be verified, so it was not erased", p.path));
             return;
         }
         if self.stopped_at(p) {
             return;
         }
-        match self.bin.erase(&p.file) {
+        match self.bin.erase(&origin) {
             // (its sidecars stay: only the file that was asked about is erased)
             Ok(()) => self.went(p, Whereabouts::Erased, others, surveyed),
             Err(e) => self.fail(p, format!("{}: can't be erased: {e}", p.path)),
         }
+    }
+
+    fn check_erase_dependencies(&mut self, p: &Planned, folder: Option<&Path>) -> bool {
+        if !self.dependencies.as_ref().is_some_and(|deps| deps.current(self.cancel)) {
+            self.dependencies = EraseDependencies::read(self).filter(|deps| deps.current(self.cancel));
+        }
+        if self.stopped_at(p) {
+            return false;
+        }
+        let Some(deps) = &mut self.dependencies else {
+            self.fail(p, format!("{}: other photos' file paths could not be verified, so it was not erased", p.path));
+            return false;
+        };
+        if let Some((folder, name)) = folder.zip(p.file.file_name())
+            && deps.uses(&folder.join(name))
+        {
+            self.share(p);
+            return false;
+        }
+        true
     }
 }
 

@@ -1727,6 +1727,81 @@ fn erasing_a_file_keeps_it_for_a_link_elsewhere_that_leads_through_it() {
 
 #[cfg(unix)]
 #[test]
+fn a_selected_photo_without_erase_approval_keeps_the_file_its_folder_now_reaches() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("erase-unapproved-retarget");
+    let old = dir.file("nas/old/a.jpg", "OLD");
+    let original = dir.file("nas/current/a.jpg", "A");
+    let link = dir.at("nas/link");
+    std::os::unix::fs::symlink(dir.at("nas/old"), &link).unwrap();
+    let mut s = session(&dir);
+    let approved = add(&mut s, &original);
+    let unapproved = add(&mut s, &dir.at("nas/link/a.jpg"));
+    let mut plan = TrashPlan::new(&s, &[PhotoId(approved), PhotoId(unapproved)], C).unwrap();
+    let stop = AtomicBool::new(false);
+    let survey = plan.survey(&stop, None);
+    plan.resolve(&s, &survey).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(dir.at("nas/current"), &link).unwrap();
+
+    let r = plan.work_real(survey, &HashSet::from([PhotoId(approved)]), &stop, None).finish(&mut s, C).unwrap();
+    assert_eq!((r["erased"].as_u64(), r["shared"].as_u64()), (Some(0), Some(1)), "{r}");
+    assert!(has(&s, unapproved) && !has(&s, approved));
+    assert_eq!(std::fs::read_to_string(dir.at("nas/link/a.jpg")).unwrap(), "A");
+    assert!(exists(&old));
+}
+
+#[cfg(unix)]
+#[test]
+fn replacing_a_regular_file_with_a_link_after_the_first_erase_protects_its_target() {
+    let dir = Scratch::new("erase-new-link");
+    let first = dir.file("nas/first.jpg", "FIRST");
+    let original = dir.file("nas/a.jpg", "A");
+    let dependent = dir.file("other/regular.jpg", "OLD");
+    let mut s = session(&dir);
+    s.trash = Arc::new(Retargeting { inner: FolderBin::default(), link: PathBuf::from(&dependent), to: PathBuf::from(&original) });
+    let ids = [add(&mut s, &first), add(&mut s, &original)];
+    let survivor = add(&mut s, &dependent);
+    let r = try_erasing(&mut s, &ids).unwrap();
+    assert_eq!(r["erased"], 1, "{r}");
+    assert!(!exists(&first) && has(&s, survivor));
+    assert_eq!(std::fs::read_to_string(&dependent).unwrap(), "A");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_retargeted_after_the_first_erase_can_keep_the_next_original() {
+    for folder_link in [true, false] {
+        let dir = Scratch::new(if folder_link { "erase-folder-link" } else { "erase-file-link" });
+        let first = dir.file("nas/first.jpg", "FIRST");
+        let original = dir.file("nas/a.jpg", "A");
+        let old = dir.file("other/a.jpg", "OLD");
+        let link = dir.at("link");
+        let dependent = if folder_link { dir.at("link/a.jpg") } else { dir.at("alias.jpg") };
+        let (from, to) = if folder_link {
+            (dir.at("other"), dir.at("nas"))
+        } else {
+            // Retarget an intermediate link whose path the catalog does not store.
+            std::os::unix::fs::symlink(&link, &dependent).unwrap();
+            (old, original.clone())
+        };
+        std::os::unix::fs::symlink(from, &link).unwrap();
+        let mut s = session(&dir);
+        s.trash = Arc::new(Retargeting { inner: FolderBin::default(), link: PathBuf::from(link), to: PathBuf::from(to) });
+        let first_id = add(&mut s, &first);
+        let original_id = add(&mut s, &original);
+        let dependent_id = add(&mut s, &dependent);
+
+        let r = try_erasing(&mut s, &[first_id, original_id]).unwrap();
+        assert_eq!((r["erased"].as_u64(), r["shared"].as_u64()), (Some(1), Some(1)), "{r}");
+        assert!(!exists(&first) && !has(&s, first_id));
+        assert!(exists(&original) && has(&s, dependent_id));
+        assert_eq!(std::fs::read_to_string(&dependent).unwrap(), "A");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_selected_link_keeps_an_intermediate_entry_until_the_link_has_moved() {
     for link_first in [false, true] {
         let dir = Scratch::new(if link_first { "erase-dependency-cleared" } else { "erase-dependency-kept" });
