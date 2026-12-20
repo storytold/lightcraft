@@ -311,7 +311,8 @@ pub(crate) type RenderingWait = Option<([Option<u64>; 4], f64, bool)>;
 /// Whether the loupe says "Rendering…": a render has been `coming` for `after` seconds (the
 /// constants above) with no new texture `keys` on screen. The wait starts when the render starts
 /// coming (an idle app draws no frames, so the last one may be long ago), and once up the pill stays
-/// until nothing is coming: drafts slower than the wait don't make it blink.
+/// until nothing is coming, as long as `after` does not grow past the time already waited: drafts
+/// slower than the wait don't make it blink.
 pub(crate) fn rendering_overdue(wait: &mut RenderingWait, keys: [Option<u64>; 4], coming: bool, now: f64, after: f64) -> bool {
     if !coming {
         *wait = None;

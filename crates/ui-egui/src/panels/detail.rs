@@ -363,8 +363,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             none_up = none_message(app, &p, &t, canvas, id, now);
         }
     }
-    // (forgets the wait unless the canvas is still empty and waiting)
-    empty_rendering_overdue(ui.ctx(), id, none_up, now);
+    // (forgets the wait unless the canvas is still empty and waiting; a stand-in that lands now carries
+    // the wait on to the pill, so it covers the whole render, not each display state on its own)
+    let empty_wait = end_empty_wait(ui.ctx(), id, none_up, now);
     // a wipe shows the Before whole-frame render on its side of the line…
     // (a turned or panned photo is cut where it is seen, not where it would sit unturned; and only
     // as far as it is drawn turned: renders that already hold the crop are drawn straight)
@@ -411,7 +412,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let keys =
         [Slot::Main, Slot::Before, Slot::Region, Slot::RegionBefore].map(|s| app.renderer.textures.get(&s).filter(|t| t.photo == id).map(|t| t.key));
     let rendering = ui.ctx().data_mut(|d| {
-        rendering_overdue_for(d.get_temp_mut_or(egui::Id::unique("loupe-rendering"), (id, None)), id, keys, coming, now, rendering_wait(app))
+        let state = d.get_temp_mut_or(egui::Id::unique("loupe-rendering"), (id, None));
+        pill_overdue(state, id, keys, coming, (now, rendering_wait(app)), empty_wait)
     });
     // the render failed while a stand-in is up: what is on screen is all there will be (also while
     // a library change retries it)
@@ -753,6 +755,39 @@ fn empty_rendering_overdue(ctx: &egui::Context, id: PhotoId, coming: bool, now: 
             SLOW_RENDERING_AFTER_SECS,
         )
     })
+}
+
+/// Ends the empty canvas' wait when the canvas is no longer empty (`still_empty` false) and returns
+/// when it began and whether it was up, for the pill's wait to go on from; while the canvas is still
+/// empty it runs the wait and returns nothing.
+fn end_empty_wait(ctx: &egui::Context, id: PhotoId, still_empty: bool, now: f64) -> Option<(f64, bool)> {
+    if still_empty {
+        empty_rendering_overdue(ctx, id, true, now);
+        return None;
+    }
+    let ended: (PhotoId, info::RenderingWait) = ctx.data_mut(|d| *d.get_temp_mut_or(egui::Id::unique("loupe-empty-rendering"), (id, None)));
+    empty_rendering_overdue(ctx, id, false, now);
+    (ended.0 == id).then_some(ended.1).flatten().map(|(_, since, up)| (since, up))
+}
+
+/// [`rendering_overdue_for`] for the pill over the photo, started from the wait of the empty canvas
+/// that just ended (`empty_wait`, see [`end_empty_wait`]) when the pill has none of its own yet.
+/// `at` is the time now and the wait.
+fn pill_overdue(
+    state: &mut (PhotoId, info::RenderingWait),
+    id: PhotoId,
+    keys: [Option<u64>; 4],
+    coming: bool,
+    (now, after): (f64, f64),
+    empty_wait: Option<(f64, bool)>,
+) -> bool {
+    if state.0 != id {
+        *state = (id, None);
+    }
+    if coming && state.1.is_none() {
+        state.1 = empty_wait.map(|(since, up)| (keys, since, up));
+    }
+    rendering_overdue_for(state, id, keys, coming, now, after)
 }
 
 /// The render failed while a stand-in is up: what is on screen is all there will be (also while a
@@ -1969,6 +2004,35 @@ mod tests {
         assert!(rendering_overdue(&mut wait, key(1), true, 60.0 + WAIT * 1.2, WAIT));
         assert!(!rendering_overdue(&mut wait, key(1), true, 60.0 + WAIT * 1.4, SLOW), "a longer wait takes it down");
         assert!(rendering_overdue(&mut wait, key(1), true, 60.0 + SLOW * 1.2, SLOW), "a render past the long wait keeps it");
+    }
+
+    /// A stand-in that lands partway through the empty canvas' wait does not start the pill's wait
+    /// again: it goes on from the empty canvas' start, so the pill is up when the whole render has
+    /// been slow, and one that was already up stays up.
+    #[test]
+    fn a_stand_in_landing_partway_goes_on_with_the_wait_of_the_empty_canvas() {
+        use super::{PhotoId, SLOW_RENDERING_AFTER_SECS as SLOW, end_empty_wait, pill_overdue};
+        let id = PhotoId(1);
+        let key = [Some(7), None, None, None];
+        for (lands, up_at_once) in [(2.5, false), (4.0, true)] {
+            let ctx = egui::Context::default();
+            let mut pill = (id, None);
+            // the canvas is empty from 10 s on
+            for i in 0..=((lands * 10.0) as u32) {
+                assert_eq!(end_empty_wait(&ctx, id, true, 10.0 + f64::from(i) / 10.0), None);
+            }
+            let handed = end_empty_wait(&ctx, id, false, 10.0 + lands);
+            assert_eq!(handed.map(|h| h.1), Some(up_at_once), "the empty canvas' wait is handed on");
+            let mut at = |now: f64, handed| pill_overdue(&mut pill, id, key, true, (now, SLOW), handed);
+            assert_eq!(at(10.0 + lands, handed), up_at_once, "the frame the stand-in lands");
+            if !up_at_once {
+                assert!(!at(10.0 + SLOW * 0.95, None), "not before the whole render has waited");
+                assert!(at(10.0 + SLOW * 1.05, None), "up once the whole render has waited, not the stand-in's own wait");
+            }
+        }
+        // without an empty canvas before it, the pill's wait starts at the stand-in
+        let mut pill = (id, None);
+        assert!(!pill_overdue(&mut pill, id, key, true, (20.0 + SLOW * 1.1, SLOW), None));
     }
 
     /// The wait belongs to the photo on screen: a slow render's pill doesn't stay up for the next
