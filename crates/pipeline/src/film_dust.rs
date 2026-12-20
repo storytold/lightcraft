@@ -70,6 +70,11 @@ pub struct Found {
     /// Defects that are not in `findings`, either because `accept` refused them or because the cap
     /// left them out: the sources of the spots still keep clear of them ([`pieces`]).
     pub avoid: Vec<Finding>,
+    /// Where the marks lie that were seen and refused ([`Skipped`]): a source clear of them too is preferred.
+    pub refused: Discs,
+    /// The scan has more ridge pixels than one run reads ([`MAX_RIDGE_PIXELS`]): the weakest were left out, so marks may
+    /// be missing that no count states.
+    pub truncated: bool,
 }
 
 /// Settings of [`detect`].
@@ -112,6 +117,8 @@ fn sigmas(k: f32) -> Vec<f32> {
 const TILE: usize = 512;
 const BLOCK: usize = 64;
 const EPS: f32 = 1.0 / 8192.0;
+/// Most ridge pixels one run reads, the strongest first: it bounds the memory on a scan that is texture all over.
+const MAX_RIDGE_PIXELS: usize = 4_000_000;
 /// Largest candidate (pixels) examined: bigger ones are texture.
 const MAX_CANDIDATE: usize = 20_000;
 
@@ -988,11 +995,7 @@ pub fn detect_where(
     if cancel.load(Ordering::Relaxed) {
         return Found::default();
     }
-    let mut cands: Vec<Cand> = per.into_iter().flatten().collect();
-    if cands.len() > 4_000_000 {
-        cands.sort_by(|a, b| b.z.total_cmp(&a.z));
-        cands.truncate(4_000_000);
-    }
+    let (cands, truncated) = strongest(per.into_iter().flatten().collect(), MAX_RIDGE_PIXELS);
     let index: HashMap<(i32, i32), u32> = cands.iter().enumerate().map(|(i, c)| ((c.x, c.y), i as u32)).collect();
     let mut dsu = Dsu((0..cands.len() as u32).collect());
     for (i, c) in cands.iter().enumerate() {
@@ -1026,23 +1029,16 @@ pub fn detect_where(
         groups[g].push(cands[i]);
     }
     let mut skipped = Skipped::default();
-    let comps: Vec<Vec<Cand>> = groups
-        .into_iter()
-        .filter(|g| g.iter().any(|c| c.z >= th.z_hi))
-        .filter(|g| {
-            let ok = g.len() <= MAX_CANDIDATE;
-            if !ok {
-                skipped.shape += 1;
-            }
-            ok
-        })
-        .collect();
+    groups.retain(|g| g.iter().any(|c| c.z >= th.z_hi));
     // (a cancelled run returns right after, so the verdict of a skipped component does not matter)
-    let results: Vec<Result<Finding, Reject>> =
-        comps.par_iter().map(|c| if cancel.load(Ordering::Relaxed) { Err(Reject::Weak) } else { analyze(&scan, c, &th) }).collect();
+    let verdict = |c: &Vec<Cand>| {
+        if cancel.load(Ordering::Relaxed) || c.len() > MAX_CANDIDATE { Err(Reject::Shape) } else { analyze(&scan, c, &th) }
+    };
+    let results: Vec<Result<Finding, Reject>> = groups.par_iter().map(verdict).collect();
     if cancel.load(Ordering::Relaxed) {
         return Found::default();
     }
+    let refused = refused_marks(groups.iter().zip(&results).filter(|(_, r)| r.is_err()).flat_map(|(g, _)| g));
     let mut findings = Vec::new();
     for r in results {
         match r {
@@ -1057,97 +1053,103 @@ pub fn detect_where(
         }
     }
     findings.sort_by(|a, b| b.strength.total_cmp(&a.strength));
-    let (findings, avoid, capped) = select(findings, &mut skipped, opts.max_findings, cancel, accept);
+    drop_parallel_families(&mut findings, &mut skipped, cancel);
+    let (findings, avoid, capped) = select(findings, opts.max_findings, cancel, accept);
     if cancel.load(Ordering::Relaxed) {
         return Found::default();
     }
-    Found { findings, skipped, capped, avoid }
+    Found { findings, skipped, capped, avoid, refused, truncated }
 }
 
-/// How many findings [`select`] reads at a time.
-const BATCH: usize = 20_000;
+/// The `max` strongest of `cands`, and whether any was left out.
+fn strongest(mut cands: Vec<Cand>, max: usize) -> (Vec<Cand>, bool) {
+    if cands.len() <= max {
+        return (cands, false);
+    }
+    cands.sort_by(|a, b| b.z.total_cmp(&a.z));
+    cands.truncate(max);
+    (cands, true)
+}
 
-/// Of `findings` (strongest first), at most `max` that `accept` takes, the others, and how many the
-/// limit left out. They are read in batches, and once `max` are taken the weaker batches are left
-/// out unread. Parallel families are looked for within a batch.
-fn select(
-    findings: Vec<Finding>,
-    skipped: &mut Skipped,
-    max: usize,
-    cancel: &AtomicBool,
-    accept: &dyn Fn(&Finding) -> bool,
-) -> (Vec<Finding>, Vec<Finding>, usize) {
-    let (mut taken, mut others, mut capped) = (Vec::new(), Vec::new(), 0);
-    let mut left = findings.into_iter();
-    loop {
-        let mut batch: Vec<Finding> = left.by_ref().take(BATCH).collect();
-        if batch.is_empty() {
-            return (taken, others, capped);
-        }
-        if taken.len() >= max || cancel.load(Ordering::Relaxed) {
-            capped += batch.len();
-            others.extend(batch);
-            continue;
-        }
-        drop_parallel_families(&mut batch, skipped);
-        for f in batch {
-            if !accept(&f) {
-                others.push(f);
-            } else if taken.len() < max {
-                taken.push(f);
-            } else {
-                capped += 1;
-                others.push(f);
-            }
+/// Where refused ridge pixels lie: one disc for each 8 px square that has any, of the widest mark there.
+fn refused_marks<'a>(cands: impl Iterator<Item = &'a Cand>) -> Discs {
+    let mut squares: HashMap<(i32, i32), (f32, f32, f32)> = HashMap::new();
+    for c in cands {
+        let disc = (c.x as f32 + 0.5, c.y as f32 + 0.5, 1.4 * c.sigma);
+        let d = squares.entry((c.x / 8, c.y / 8)).or_insert(disc);
+        if disc.2 > d.2 {
+            *d = disc;
         }
     }
+    Discs::new(squares.into_values())
+}
+
+/// Of `findings` (strongest first), at most `max` that `accept` takes, the others, and how many that it takes the limit left
+/// out.
+fn select(findings: Vec<Finding>, max: usize, cancel: &AtomicBool, accept: &dyn Fn(&Finding) -> bool) -> (Vec<Finding>, Vec<Finding>, usize) {
+    let (mut taken, mut others, mut capped) = (Vec::new(), Vec::new(), 0);
+    for f in findings {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if !accept(&f) {
+            others.push(f);
+        } else if taken.len() < max {
+            taken.push(f);
+        } else {
+            capped += 1;
+            others.push(f);
+        }
+    }
+    (taken, others, capped)
 }
 
 /// Strokes with four or more neighbors of nearly the same direction close by (railings, lines of
 /// text, grids) belong to the scene.
-fn drop_parallel_families(findings: &mut Vec<Finding>, skipped: &mut Skipped) {
-    let info: Vec<Option<((f32, f32), f32, f32)>> = findings
+fn drop_parallel_families(findings: &mut Vec<Finding>, skipped: &mut Skipped, cancel: &AtomicBool) {
+    // how close: 40 widths, and at least 80 pixels, the side of a bucket. A stroke reads the buckets in its own reach and
+    // stops at the fourth neighbor, so the work follows the area the strokes cover, not the square of their number
+    const BUCKET: f32 = 80.0;
+    let reach = |radius: f32| BUCKET * radius.max(1.0);
+    let bucket = |m: (f32, f32)| ((m.0 / BUCKET) as i32, (m.1 / BUCKET) as i32);
+    // the middle and the direction of each stroke
+    let info: Vec<Option<((f32, f32), f32)>> = findings
         .iter()
         .map(|f| {
             if f.kind == Kind::Speck || f.points.len() < 2 {
                 return None;
             }
             let (a, b) = (f.points[0], f.points[f.points.len() - 1]);
-            let m = (0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1));
-            Some((m, (b.1 - a.1).atan2(b.0 - a.0).rem_euclid(std::f32::consts::PI), f.radius))
+            Some(((0.5 * (a.0 + b.0), 0.5 * (a.1 + b.1)), (b.1 - a.1).atan2(b.0 - a.0).rem_euclid(std::f32::consts::PI)))
         })
         .collect();
-    if info.iter().flatten().count() > 3000 {
-        return;
-    }
-    let mut keep = vec![true; findings.len()];
-    for i in 0..findings.len() {
-        let Some((m, ang, r)) = info[i] else { continue };
-        let reach = 40.0 * 2.0 * r.max(1.0);
-        let mut n = 0;
-        for (j, o) in info.iter().enumerate() {
-            let Some((m2, ang2, _)) = o else { continue };
-            if i == j || (m.0 - m2.0).hypot(m.1 - m2.1) > reach {
-                continue;
-            }
-            let mut d = (ang - ang2).abs();
-            if d > std::f32::consts::FRAC_PI_2 {
-                d = std::f32::consts::PI - d;
-            }
-            if d < 15f32.to_radians() {
-                n += 1;
-            }
-        }
-        if n >= 4 {
-            keep[i] = false;
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (i, o) in info.iter().enumerate() {
+        if let Some((m, _)) = o {
+            grid.entry(bucket(*m)).or_default().push(i);
         }
     }
+    let in_family = |i: usize| {
+        let Some((m, ang)) = info[i] else { return false };
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let reach = reach(findings[i].radius);
+        let near = |j: &&usize| {
+            info[**j].is_some_and(|(m2, ang2)| {
+                let d = (ang - ang2).abs();
+                let d = d.min(std::f32::consts::PI - d);
+                **j != i && (m.0 - m2.0).hypot(m.1 - m2.1) <= reach && d < 15f32.to_radians()
+            })
+        };
+        let (n, (cx, cy)) = ((reach / BUCKET).ceil() as i32, bucket(m));
+        let cells = (-n..=n).flat_map(|dy| (-n..=n).map(move |dx| (cx + dx, cy + dy)));
+        cells.filter_map(|c| grid.get(&c)).flatten().filter(near).nth(3).is_some()
+    };
+    let family: Vec<bool> = (0..findings.len()).into_par_iter().map(in_family).collect();
     let before = findings.len();
-    let mut k = 0;
-    findings.retain(|_| {
-        k += 1;
-        keep[k - 1]
-    });
+    let mut family = family.into_iter();
+    findings.retain(|_| !family.next().unwrap_or(false));
     skipped.parallel += before - findings.len();
 }
 
@@ -1203,6 +1205,7 @@ pub fn footprint(f: &Finding, min_r: f32, max_r: f32) -> Vec<Piece> {
 }
 
 /// Discs a heal source must stay clear of, in buckets of [`Discs::CELL`] pixels.
+#[derive(Clone, Debug, Default)]
 pub struct Discs {
     grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>>,
     /// The largest radius.
@@ -1237,13 +1240,23 @@ impl Discs {
     }
 }
 
+/// What a caller of [`pieces`] says about a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// It cannot be used.
+    No,
+    /// It can, when no place is clean: it reads a mark that was seen and is no finding.
+    Marked,
+    Clean,
+}
+
 /// Spots for `findings` (see [`footprint`]), each with its source. `keep` takes each piece and returns
 /// the parts of it to keep (none drops it, a clip returns a part), before its source is chosen. At
 /// most `max_spots` come back (a finding is never cut), strongest first; the second value counts the
-/// pieces dropped by the cap, the third those dropped because no source near them is clear. The
-/// sources keep clear of every piece of `findings` and of `avoid`, whether or not `keep` and the cap
-/// let it through, so a source never lands on a defect that is left unhealed. `apart` says whether a piece and
-/// a source at an offset from it stay apart where the caller places them (its frame may be warped).
+/// findings the cap left out, the third those of which a part or all got no spot because no source near it is
+/// clear. The sources keep clear of every piece of `findings` and of `avoid`, whether or not `keep` and the cap
+/// let it through, so a source never lands on a defect that is left unhealed. `place` judges a source at an
+/// offset from a piece where the caller places them (its frame may be warped).
 pub fn pieces(
     src: &Rgb32f,
     findings: &[Finding],
@@ -1251,7 +1264,7 @@ pub fn pieces(
     (min_r, max_r): (f32, f32),
     max_spots: usize,
     keep: &dyn Fn(Piece) -> Vec<Piece>,
-    apart: &dyn Fn(&Piece, (f32, f32)) -> bool,
+    place: &dyn Fn(&Piece, (f32, f32)) -> Place,
 ) -> (Vec<Piece>, usize, usize) {
     let footprints = findings.iter().chain(avoid).flat_map(|f| footprint(f, min_r, max_r));
     let defects = Discs::new(footprints.flat_map(|p| p.points.into_iter().map(move |q| (q.0, q.1, p.radius))));
@@ -1261,29 +1274,33 @@ pub fn pieces(
     let (mut capped, mut unsourced) = (0, 0);
     for f in findings {
         let mut mine: Vec<Piece> = footprint(f, min_r, max_r).into_iter().flat_map(keep).collect();
+        if mine.is_empty() {
+            continue;
+        }
         if all.len() >= max_spots {
-            capped += mine.len();
+            capped += 1;
             continue;
         }
         // (the sources first: a piece without one takes no place under the limit)
         let wanted = mine.len();
         mine.retain_mut(|p| {
-            p.offset = choose_offset(&scan, p, &defects, size, apart);
+            p.offset = choose_offset(&scan, p, &defects, size, place);
             p.offset.is_some()
         });
-        unsourced += wanted - mine.len();
         if all.len() + mine.len() > max_spots {
-            capped += mine.len();
+            capped += 1;
             continue;
         }
+        unsourced += usize::from(mine.len() < wanted);
         all.extend(mine);
     }
     (all, capped, unsourced)
 }
 
 /// Where the source of `p` lies from it: beside a stroke, around a dot, and around a stroke with no
-/// room beside it. `None` when every place tried leaves the scan or meets one of `defects`.
-fn choose_offset(scan: &Scan<'_>, p: &Piece, defects: &Discs, (w, h): (f32, f32), apart: &dyn Fn(&Piece, (f32, f32)) -> bool) -> Option<(f32, f32)> {
+/// room beside it. A clean place goes before one that reads a refused mark. `None` when every place tried leaves the
+/// scan or meets one of `defects`.
+fn choose_offset(scan: &Scan<'_>, p: &Piece, defects: &Discs, (w, h): (f32, f32), place: &dyn Fn(&Piece, (f32, f32)) -> Place) -> Option<(f32, f32)> {
     let r = p.radius;
     let n = p.points.len();
     let sample: Vec<(f32, f32)> = (0..n.min(6)).map(|i| p.points[if n <= 6 { i } else { i * (n - 1) / 5 }]).collect();
@@ -1319,7 +1336,7 @@ fn choose_offset(scan: &Scan<'_>, p: &Piece, defects: &Discs, (w, h): (f32, f32)
         (c - 0.25 * (scan.l(q.0 - 2.0, q.1) + scan.l(q.0 + 2.0, q.1) + scan.l(q.0, q.1 - 2.0) + scan.l(q.0, q.1 + 2.0))).abs()
     };
     let search = |dirs: &[(f32, f32)]| {
-        let mut best: Option<(f32, (f32, f32))> = None;
+        let mut best: Option<(bool, f32, (f32, f32))> = None;
         for k in [2.4f32, 3.2, 4.2, 6.0] {
             for d in dirs {
                 let o = (d.0 * k * r, d.1 * k * r);
@@ -1328,9 +1345,13 @@ fn choose_offset(scan: &Scan<'_>, p: &Piece, defects: &Discs, (w, h): (f32, f32)
                     let m = (q.0 + o.0, q.1 + o.1);
                     m.0 >= r + 2.0 && m.1 >= r + 2.0 && m.0 <= w - r - 2.0 && m.1 <= h - r - 2.0 && defects.clear(m, r)
                 };
-                if !p.points.iter().all(fits) || !apart(p, o) {
+                if !p.points.iter().all(fits) {
                     continue;
                 }
+                let marked = match place(p, o) {
+                    Place::No => continue,
+                    at => at == Place::Marked,
+                };
                 let moved: Vec<(f32, f32)> = sample.iter().map(|q| (q.0 + o.0, q.1 + o.1)).collect();
                 let mut score = 0.0;
                 for (q, m) in sample.iter().zip(&moved) {
@@ -1338,15 +1359,20 @@ fn choose_offset(scan: &Scan<'_>, p: &Piece, defects: &Discs, (w, h): (f32, f32)
                     let src_mean = (scan.l(m.0, m.1) + context(*m, normal)) * 0.5;
                     score += (tgt - src_mean).abs() + 0.5 * (grain(*m) - grain(*q)).abs();
                 }
-                if best.is_none_or(|b| score < b.0) {
-                    best = Some((score, o));
+                if best.is_none_or(|b| (marked, score) < (b.0, b.1)) {
+                    best = Some((marked, score, o));
                 }
             }
         }
-        best.map(|b| b.1)
+        best
     };
     let around: Vec<(f32, f32)> = (0..16).map(|i| (i as f32 / 16.0 * std::f32::consts::TAU).cos_sin()).collect();
-    normal.and_then(|(nx, ny)| search(&[(nx, ny), (-nx, -ny)])).or_else(|| search(&around))
+    let beside = normal.and_then(|(nx, ny)| search(&[(nx, ny), (-nx, -ny)]));
+    let best = match beside {
+        Some((false, ..)) => beside,
+        _ => search(&around).filter(|b| !b.0).or(beside).or_else(|| search(&around)),
+    };
+    best.map(|b| b.2)
 }
 
 trait CosSin {
@@ -1499,7 +1525,7 @@ mod tests {
         let found = run(&img, 50.0);
         assert_eq!(found.findings.len(), 1, "{found:?}");
         assert_eq!(found.findings[0].kind, Kind::Scratch);
-        let (pieces, capped, _) = pieces(&img, &found.findings, &found.avoid, (4.0, 60.0), 400, &|p| vec![p], &|_, _| true);
+        let (pieces, capped, _) = pieces(&img, &found.findings, &found.avoid, (4.0, 60.0), 400, &|p| vec![p], &|_, _| Place::Clean);
         assert_eq!(capped, 0);
         assert!(pieces.len() > 1, "a long scratch is cut into several spots");
         for p in &pieces {
@@ -1618,15 +1644,17 @@ mod tests {
             (a.points[0].0 + dx - b.points[0].0).hypot(a.points[0].1 + dy - b.points[0].1) >= 2.0 * r + 2.0
         };
         // the limit leaves the second defect without a spot
-        let (kept, capped, _) = pieces(&img, &[a.clone(), b.clone()], &[], (4.0, 60.0), 1, &|p| vec![p], &|_, _| true);
+        let (kept, capped, _) = pieces(&img, &[a.clone(), b.clone()], &[], (4.0, 60.0), 1, &|p| vec![p], &|_, _| Place::Clean);
         assert_eq!((kept.len(), capped), (1, 1));
         assert!(clear(&kept[0]), "{:?}", kept[0]);
         // the filter drops the second one's piece
         let (kept, _, _) =
-            pieces(&img, &[a.clone(), b.clone()], &[], (4.0, 60.0), 400, &|p| if p.points[0].0 > 105.0 { Vec::new() } else { vec![p] }, &|_, _| true);
+            pieces(&img, &[a.clone(), b.clone()], &[], (4.0, 60.0), 400, &|p| if p.points[0].0 > 105.0 { Vec::new() } else { vec![p] }, &|_, _| {
+                Place::Clean
+            });
         assert!(kept.len() == 1 && clear(&kept[0]), "{kept:?}");
         // a defect the caller refused is avoided too
-        let (kept, _, _) = pieces(&img, std::slice::from_ref(&a), std::slice::from_ref(&b), (4.0, 60.0), 400, &|p| vec![p], &|_, _| true);
+        let (kept, _, _) = pieces(&img, std::slice::from_ref(&a), std::slice::from_ref(&b), (4.0, 60.0), 400, &|p| vec![p], &|_, _| Place::Clean);
         assert!(kept.len() == 1 && clear(&kept[0]), "{kept:?}");
     }
 
@@ -1637,7 +1665,7 @@ mod tests {
         let stroke = Finding { kind: Kind::Scratch, points: vec![(100.0, 300.0), (1060.0, 300.0)], radius: 44.1, strength: 2.0 };
         // straight below the stroke, at the distance of the first source tried
         let speck = Finding { kind: Kind::Speck, points: vec![(380.0, 444.0)], radius: 3.0, strength: 2.0 };
-        let (kept, _, _) = pieces(&img, &[stroke], std::slice::from_ref(&speck), (4.0, 60.0), 400, &|p| vec![p], &|_, _| true);
+        let (kept, _, _) = pieces(&img, &[stroke], std::slice::from_ref(&speck), (4.0, 60.0), 400, &|p| vec![p], &|_, _| Place::Clean);
         for p in &kept {
             let (dx, dy) = p.offset.expect("a source was found");
             let near = p.points.iter().map(|q| (q.0 + dx - 380.0).hypot(q.1 + dy - 444.0)).fold(f32::INFINITY, f32::min);
@@ -1662,10 +1690,10 @@ mod tests {
     fn a_spot_without_a_clear_source_is_left_out() {
         let img = Rgb32f::filled(400, 32, [0.4; 3]);
         let stroke = |x1: f32| Finding { kind: Kind::Scratch, points: vec![(150.0, 16.0), (x1, 16.0)], radius: 3.06, strength: 2.0 };
-        let (kept, _, unsourced) = pieces(&img, &[stroke(162.0)], &[], (4.0, 60.0), 400, &|p| vec![p], &|_, _| true);
+        let (kept, _, unsourced) = pieces(&img, &[stroke(162.0)], &[], (4.0, 60.0), 400, &|p| vec![p], &|_, _| Place::Clean);
         assert!(kept.len() == 1 && unsourced == 0, "{kept:?}");
         assert!(kept[0].offset.is_some_and(|o| o.0.abs() > 12.0 + kept[0].radius), "{kept:?}");
-        let (kept, _, unsourced) = pieces(&img, &[stroke(300.0)], &[], (4.0, 60.0), 400, &|p| vec![p], &|_, _| true);
+        let (kept, _, unsourced) = pieces(&img, &[stroke(300.0)], &[], (4.0, 60.0), 400, &|p| vec![p], &|_, _| Place::Clean);
         assert!(kept.is_empty() && unsourced > 0, "{kept:?}");
     }
 
@@ -1674,10 +1702,10 @@ mod tests {
     fn a_source_the_caller_refuses_is_passed_over() {
         let img = Rgb32f::filled(W, H, [0.4; 3]);
         let speck = |x: f32| Finding { kind: Kind::Speck, points: vec![(x, 120.5)], radius: 3.0, strength: 2.0 };
-        let far = |p: &Piece, o: (f32, f32)| o.0.hypot(o.1) > 5.0 * p.radius;
+        let far = |p: &Piece, o: (f32, f32)| if o.0.hypot(o.1) > 5.0 * p.radius { Place::Clean } else { Place::No };
         let (kept, ..) = pieces(&img, &[speck(100.5)], &[], (4.0, 60.0), 400, &|p| vec![p], &far);
-        assert!(kept.len() == 1 && kept[0].offset.is_some_and(|o| far(&kept[0], o)), "{kept:?}");
-        let right = |p: &Piece, _: (f32, f32)| p.points[0].0 > 150.0;
+        assert!(kept.len() == 1 && kept[0].offset.is_some_and(|o| far(&kept[0], o) == Place::Clean), "{kept:?}");
+        let right = |p: &Piece, _: (f32, f32)| if p.points[0].0 > 150.0 { Place::Clean } else { Place::No };
         let (kept, capped, unsourced) = pieces(&img, &[speck(100.5), speck(200.5)], &[], (4.0, 60.0), 1, &|p| vec![p], &right);
         assert_eq!((kept.len(), capped, unsourced), (1, 0, 1), "{kept:?}");
         assert!(kept[0].points[0].0 > 150.0);
@@ -1688,18 +1716,53 @@ mod tests {
     fn a_piece_without_a_source_does_not_use_up_the_limit() {
         let img = Rgb32f::filled(400, 32, [0.4; 3]);
         let stroke = Finding { kind: Kind::Scratch, points: vec![(100.0, 16.0), (204.0, 16.0)], radius: 3.06, strength: 2.0 };
-        let (kept, capped, unsourced) = pieces(&img, &[stroke], &[], (4.0, 60.0), 1, &|p| vec![p], &|_, _| true);
+        let (kept, capped, unsourced) = pieces(&img, &[stroke], &[], (4.0, 60.0), 1, &|p| vec![p], &|_, _| Place::Clean);
         assert_eq!((kept.len(), capped, unsourced), (1, 0, 1), "{kept:?}");
     }
 
-    /// A weak finding the caller takes is reached behind more stronger ones than are read at a time.
+    /// A weak finding the caller takes is reached behind any number of stronger ones it refuses, and the limit counts only
+    /// those it takes.
     #[test]
     fn refused_findings_do_not_hide_a_weaker_one() {
         let all: Vec<Finding> =
-            (0..BATCH + 5).map(|i| Finding { kind: Kind::Speck, points: vec![(i as f32, 0.0)], radius: 1.0, strength: 2.0 }).collect();
+            (0..20_005).map(|i| Finding { kind: Kind::Speck, points: vec![(i as f32, 0.0)], radius: 1.0, strength: 2.0 }).collect();
         let last = all[all.len() - 1].points[0];
-        let (taken, others, capped) = select(all, &mut Skipped::default(), 4, &AtomicBool::new(false), &|f| f.points[0] == last);
-        assert_eq!((taken.len(), others.len(), capped), (1, BATCH + 4, 0));
+        let go = AtomicBool::new(false);
+        let (taken, others, capped) = select(all.clone(), 4, &go, &|f| f.points[0] == last);
+        assert_eq!((taken.len(), others.len(), capped), (1, all.len() - 1, 0));
+        let (taken, others, capped) = select(all.clone(), 4, &go, &|f| (f.points[0].0 as usize).is_multiple_of(4001));
+        assert_eq!((taken.len(), others.len(), capped), (4, all.len() - 4, 1));
+    }
+
+    /// A family of parallel strokes is left alone whatever number of other strokes the scan has, and the others stay.
+    #[test]
+    fn a_parallel_family_is_dropped_among_any_number_of_strokes() {
+        let stroke = |x: f32, y: f32, angle: f32| Finding {
+            kind: Kind::Fiber,
+            points: vec![(x, y), (x + 60.0 * angle.cos(), y + 60.0 * angle.sin())],
+            radius: 1.0,
+            strength: 2.0,
+        };
+        // a railing, and a lone stroke beside it
+        let family = (0..6).map(|i| stroke(100.0 + 10.0 * i as f32, 100.0, 1.5));
+        let near: Vec<Finding> = family.chain([stroke(130.0, 130.0, 0.2)]).collect();
+        for others in [0, 2_000, 4_000, 30_000] {
+            // far from the railing and from each other
+            let far = (0..others).map(|i| stroke(1_000.0 + 200.0 * (i % 200) as f32, 1_000.0 + 200.0 * (i / 200) as f32, 1.5));
+            let mut all: Vec<Finding> = far.chain(near.iter().cloned()).collect();
+            let mut skipped = Skipped::default();
+            drop_parallel_families(&mut all, &mut skipped, &AtomicBool::new(false));
+            assert_eq!((all.len(), skipped.parallel), (others + 1, 6), "{others} others");
+        }
+    }
+
+    /// Ridge pixels past the limit are dropped weakest first, and the run says so.
+    #[test]
+    fn ridge_pixels_past_the_limit_are_reported() {
+        let cands: Vec<Cand> = (0..10).map(|i| Cand { x: i, y: 0, z: (i % 5) as f32, sigma: 1.0 }).collect();
+        assert!(matches!(strongest(cands.clone(), 10), (all, false) if all.len() == 10));
+        let (kept, truncated) = strongest(cands, 4);
+        assert!(truncated && kept.len() == 4 && kept.iter().all(|c| c.z >= 3.0));
     }
 
     /// Hostile scans give no findings and no panic.
