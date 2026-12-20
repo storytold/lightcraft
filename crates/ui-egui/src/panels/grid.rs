@@ -634,8 +634,8 @@ pub(crate) fn wheel_step(ui: &egui::Ui, _key: egui::Id, area: Rect, span: f32, s
 /// had just changed (Show in Folders, when the photo was already active in a folder already shown).
 pub(crate) fn follow_active_again(ctx: &egui::Context) {
     ctx.data_mut(|d| {
-        d.remove::<(Option<PhotoId>, lightcraft_engine::LibrarySource, u64)>(egui::Id::unique("grid-follow-active"));
-        d.remove::<(Option<PhotoId>, lightcraft_engine::LibrarySource, u64)>(egui::Id::unique("film-follow-active"));
+        d.remove::<(Seen, u64)>(egui::Id::unique("grid-follow-active"));
+        d.remove::<(Seen, u64)>(egui::Id::unique("film-follow-active"));
     });
 }
 
