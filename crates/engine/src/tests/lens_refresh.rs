@@ -190,6 +190,36 @@ fn photos_get_their_profile_when_the_database_arrives() {
     assert!(s.execute("library.refreshLensProfiles", &json!({"ids": "x"})).is_err());
 }
 
+#[test]
+fn cancelling_during_a_batch_keeps_reads_that_started_and_leaves_the_rest_eligible() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    use crate::cmd::lens_refresh::{Plan, missing, probe_batch};
+    use crate::media::{FileProbe, ProbeInfo};
+
+    let mut s = Session::new();
+    for id in 1..=32 {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(raw(id, "50mm F1.8", false)) }).unwrap();
+    }
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let mut plan = Plan::new(&s.catalog, &db, None, false);
+    let batch = plan.next_batch();
+    let attempts = AtomicUsize::new(0);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let probe: FileProbe = {
+        let cancel = cancel.clone();
+        Arc::new(move |_| {
+            cancel.store(true, Relaxed);
+            Ok(ProbeInfo::default())
+        })
+    };
+    let results = probe_batch(&probe, batch, &attempts, &cancel);
+    let attempted = attempts.load(Relaxed);
+    assert!(attempted > 0 && attempted < results.len(), "cancellation interrupted the batch");
+    plan.apply(&mut s, results).unwrap();
+    assert_eq!(s.catalog.len() - missing(&s.catalog, &db, None, false).len(), attempted, "only finished reads were remembered");
+}
+
 /// Issue #3767: a Nikon DSLR raw names no lens, only its specification, which the catalog keeps as "50.0 mm f/1.8".
 /// The database knows that by name (any maker's 50 mm f/1.8 scores), so the library-wide lookup lists the photo; but
 /// the file's own lookup takes only a profile named exactly by the specification and finds none. That outcome is

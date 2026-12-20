@@ -220,6 +220,7 @@ impl LightcraftApp {
             export: None,
             export_queue: Default::default(),
             tasks: Default::default(),
+            lens_lookup: None,
             last_export_result: None,
             slideshow_export_reported: true,
             hover_preview: None,

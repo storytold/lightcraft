@@ -10,7 +10,10 @@
 //! file-system calls), [`probe`] reads the files without the session, [`apply`] applies the results as LightCraft's
 //! own bookkeeping (journaled, not an undo step). Agents and tests use `library.refreshLensProfiles`.
 
-use lightcraft_catalog::{Catalog, Op, Photo, PhotoId};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+use lightcraft_catalog::{Aspects, Catalog, Op, Photo, PhotoId};
 use lightcraft_develop::LensSource;
 use serde_json::{Value, json};
 
@@ -38,8 +41,8 @@ pub struct Missing {
 }
 
 /// Each photo's virtual copies, gathered in one pass over the catalog.
-fn copies_of(cat: &Catalog) -> std::collections::HashMap<PhotoId, Vec<PhotoId>> {
-    let mut copies: std::collections::HashMap<PhotoId, Vec<PhotoId>> = std::collections::HashMap::new();
+fn copies_of(cat: &Catalog) -> HashMap<PhotoId, Vec<PhotoId>> {
+    let mut copies: HashMap<PhotoId, Vec<PhotoId>> = HashMap::new();
     for p in cat.photos() {
         if let Some(original) = p.copy_of {
             copies.entry(original).or_default().push(p.id);
@@ -52,7 +55,7 @@ fn copies_of(cat: &Catalog) -> std::collections::HashMap<PhotoId, Vec<PhotoId>> 
 /// [`copies_of`]; they share the file, and a reload of either clears the stamps): the file's content and size, the
 /// camera, lens maker, lens and focal length, and the current database profile. A change to any of them makes a lookup
 /// that read the file before it stale.
-fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<PhotoId, Vec<PhotoId>>) -> String {
+fn lookup_key(cat: &Catalog, p: &Photo, copies: &HashMap<PhotoId, Vec<PhotoId>>) -> String {
     let mut family: Vec<&Photo> =
         std::iter::once(p).chain(copies.get(&p.id).into_iter().flatten().filter_map(|id| cat.photo(*id)).map(|c| &**c)).collect();
     family.sort_by_key(|p| p.id);
@@ -127,13 +130,23 @@ pub(crate) fn missing_with(
     ids: Option<&[PhotoId]>,
     again: bool,
     checked: &str,
+    known: impl FnMut(&str, &str, &str) -> Coverage,
+) -> Vec<Missing> {
+    list_missing(cat, ids, again, checked, &copies_of(cat), known)
+}
+
+fn list_missing(
+    cat: &Catalog,
+    ids: Option<&[PhotoId]>,
+    again: bool,
+    checked: &str,
+    copies: &HashMap<PhotoId, Vec<PhotoId>>,
     mut known: impl FnMut(&str, &str, &str) -> Coverage,
 ) -> Vec<Missing> {
     // a photo and its virtual copies list the photo once, in library order
-    let mut seen = std::collections::HashSet::new();
-    let mut triples: std::collections::HashMap<(&str, &str, &str), Coverage> = std::collections::HashMap::new();
+    let mut seen = HashSet::new();
+    let mut triples: HashMap<(&str, &str, &str), Coverage> = HashMap::new();
     let sweep = ids.is_none() && !again;
-    let copies = copies_of(cat);
     cat.photos()
         .filter(|p| ids.is_none_or(|ids| ids.contains(&p.id) || p.copy_of.is_some_and(|c| ids.contains(&c))))
         .map(|p| p.copy_of.and_then(|c| cat.photo(c)).map_or(&**p, |orig| &**orig))
@@ -156,7 +169,7 @@ pub(crate) fn missing_with(
                 id: p.id,
                 path: path.to_string(),
                 checked: checked.to_string(),
-                lookup: lookup_key(cat, p, &copies),
+                lookup: lookup_key(cat, p, copies),
                 complete_only: sweep && p.embedded_lens.is_some(),
                 automatic: ids.is_none(),
             })
@@ -164,10 +177,57 @@ pub(crate) fn missing_with(
         .collect()
 }
 
+type Probed = (Missing, std::result::Result<ProbeInfo, String>);
+
+/// A lens refresh planned once, with bounded reads and journal commits.
+pub struct Plan {
+    remaining: std::vec::IntoIter<Missing>,
+    copies: HashMap<PhotoId, Vec<PhotoId>>,
+    revision: u64,
+}
+
+impl Plan {
+    pub fn new(cat: &Catalog, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Self {
+        let copies = copies_of(cat);
+        let items =
+            list_missing(cat, ids, again, &crate::lens_profiles::stamp(db), &copies, |camera, lens_make, lens| coverage(db, camera, lens_make, lens));
+        Self { remaining: items.into_iter(), copies, revision: cat.revision }
+    }
+
+    pub fn len(&self) -> usize {
+        self.remaining.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn next_batch(&mut self) -> Vec<Missing> {
+        self.remaining.by_ref().take(crate::import::batch_size()).collect()
+    }
+
+    pub fn apply(&mut self, s: &mut Session, results: Vec<Probed>) -> Result<Vec<PhotoId>> {
+        // A copy can be created or removed while the worker reads. Check for possible membership
+        // changes since our last batch. Our own lens and metadata ops leave membership alone.
+        if s.catalog.revision != self.revision && s.catalog.photos_changed_since(self.revision, Aspects::PRESENCE).is_none_or(|ids| !ids.is_empty()) {
+            self.copies = copies_of(&s.catalog);
+        }
+        let found = apply_with_copies(s, results, &self.copies);
+        self.revision = s.catalog.revision;
+        found
+    }
+}
+
 /// Probe each listed photo's file as Reload would. Doesn't touch the session.
-pub fn probe(probe: &FileProbe, list: Vec<Missing>) -> Vec<(Missing, std::result::Result<ProbeInfo, String>)> {
+pub fn probe(probe: &FileProbe, list: Vec<Missing>) -> Vec<Probed> {
+    probe_batch(probe, list, &AtomicUsize::new(0), &AtomicBool::new(false))
+}
+
+/// Probe a batch off the session, counting attempts and stopping between files. Unread files
+/// return errors just like failed reads, so neither can be marked as checked.
+pub fn probe_batch(probe: &FileProbe, list: Vec<Missing>, done: &AtomicUsize, cancel: &AtomicBool) -> Vec<Probed> {
     let paths: Vec<String> = list.iter().map(|x| x.path.clone()).collect();
-    list.into_iter().zip(crate::import::probe_with(probe, &paths)).collect()
+    list.into_iter().zip(crate::import::probe_all(Some(probe), &paths, done, cancel)).collect()
 }
 
 /// Apply [`probe`]'s results: each photo and its virtual copies get the lens data their file gives now, in one batch
@@ -178,12 +238,15 @@ pub fn probe(probe: &FileProbe, list: Vec<Missing>) -> Vec<(Missing, std::result
 /// lens data the library's journal can't hold before its deferred format upgrade is skipped whole (no lens data, name
 /// or stamp). Returns the photos that gained or
 /// changed a profile.
-pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeInfo, String>)>) -> Result<Vec<PhotoId>> {
+pub fn apply(s: &mut Session, results: Vec<Probed>) -> Result<Vec<PhotoId>> {
+    let copies = copies_of(&s.catalog);
+    apply_with_copies(s, results, &copies)
+}
+
+fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<PhotoId, Vec<PhotoId>>) -> Result<Vec<PhotoId>> {
     let mut ops = Vec::new();
     let mut found = Vec::new();
     let mut changed = Vec::new();
-    // each photo's virtual copies, gathered once for the whole batch (the catalog doesn't change until it's applied)
-    let copies = copies_of(&s.catalog);
     for (item, info) in results {
         let Ok(info) = info else { continue };
         // the photo moved or left the library while its file was read: the result is stale, for its copies too
@@ -192,7 +255,7 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
         }
         // the file's lookup inputs changed while it was read (a reload cleared the stamp): the result read the old
         // file, so it can't vouch for the new one. Its lens data still applies; only the stamp is withheld.
-        let stale = s.catalog.photo(item.id).is_some_and(|p| lookup_key(&s.catalog, p, &copies) != item.lookup) && !item.lookup.is_empty();
+        let stale = !item.lookup.is_empty() && s.catalog.photo(item.id).is_some_and(|p| lookup_key(&s.catalog, p, copies) != item.lookup);
         // An ordinary retry is additive. Never downgrade a working correction on an incomplete read,
         // or overwrite a more recent lookup, a manual choice or a copy that now points elsewhere.
         if item.complete_only && (stale || info.preview_only.is_some()) {

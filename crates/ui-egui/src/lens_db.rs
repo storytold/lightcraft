@@ -6,13 +6,29 @@
 //! library's raws that have none are looked up again on a worker thread (`lightcraft_engine::cmd::lens_refresh`);
 //! when its files were replaced, so are those whose profile came from the database and those that named no lens.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+use lightcraft_engine::activity::{Cancel, TaskGuard};
 use lightcraft_engine::cmd::{lens_refresh, recheck};
+use lightcraft_engine::media::FileProbe;
 use lightcraft_engine::{lens_profiles, lensfun_download};
 
 use crate::LightcraftApp;
 
 /// The activity stack's label while files are read for their lens.
 pub const LABEL: &str = "Looking up lens profiles";
+
+pub(crate) struct Lookup {
+    key: (u64, u64, u64),
+    plan: lens_refresh::Plan,
+    probe: FileProbe,
+    guard: TaskGuard,
+    cancel: Arc<AtomicBool>,
+    done: Arc<AtomicUsize>,
+    total: u64,
+    found: usize,
+}
 
 /// Called every frame.
 pub fn tick(app: &mut LightcraftApp) {
@@ -123,41 +139,79 @@ pub(crate) fn look_up_again(last: Option<(u64, u64, u64)>, key: (u64, u64, u64))
 /// Look the library's raws up again when the database changed, the library changed, or photos asked for it.
 fn refresh(app: &mut LightcraftApp) {
     let key = lookup_key(app);
+    if let Some(job) = &app.lens_lookup {
+        if job.key != key {
+            job.cancel.store(true, Relaxed);
+        }
+        if app.tasks.is_running(LABEL) {
+            job.guard.progress(job.done.load(Relaxed) as u64, job.total);
+            return;
+        }
+    }
+    if let Some(job) = app.lens_lookup.take()
+        && job.key == key
+    {
+        if !job.guard.is_cancelled() && !job.plan.is_empty() {
+            start_batch(app, job);
+            return;
+        }
+        if let Some(ctx) = app.tasks.repaint.clone() {
+            match job.found {
+                0 => {}
+                1 => app.toast(&ctx, crate::i18n::tr("1 photo got its lens profile")),
+                n => app.toast(&ctx, crate::i18n::tr_format!("{n} photos got their lens profile", n = n)),
+            }
+        }
+    }
     let asked = std::mem::take(&mut app.ui.lens_lookup_ids);
     if app.ui.lens_refreshed == Some(key) && asked.is_empty() {
         return;
     }
-    // (a lookup already under way finishes first; what was asked meanwhile waits for the next frame)
-    if app.tasks.is_running(LABEL) {
-        app.ui.lens_lookup_ids.extend(asked);
-        return;
-    }
     let ids = (app.ui.lens_refreshed == Some(key)).then_some(asked);
     let again = ids.is_none() && look_up_again(app.ui.lens_refreshed, key);
+    // A cancelled automatic sweep is still considered for this opening, so it won't restart on the next frame.
     app.ui.lens_refreshed = Some(key);
     let Some(probe) = recheck::file_probe(&app.session) else { return };
     let Some(db) = lens_profiles::database() else { return };
-    let listed = lens_refresh::missing(&app.session.catalog, &db, ids.as_deref(), again);
-    if listed.is_empty() {
+    let plan = lens_refresh::Plan::new(&app.session.catalog, &db, ids.as_deref(), again);
+    start_lookup(app, key, plan, probe);
+}
+
+fn start_lookup(app: &mut LightcraftApp, key: (u64, u64, u64), plan: lens_refresh::Plan, probe: FileProbe) {
+    if plan.is_empty() {
         return;
     }
-    let work = move || lens_refresh::probe(&probe, listed);
-    let done = move |app: &mut LightcraftApp, ctx: &egui::Context, results| {
-        // another library, or a database reloaded while the files were read (the probe may have used either): the
-        // next frame looks them up again with the database in use now (asked for here: an idle window draws none)
+    let total = plan.len() as u64;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = app.session.activity.start("lensLookup", LABEL, Cancel::Flag(cancel.clone()));
+    guard.progress(0, total);
+    let job = Lookup { key, plan, probe, guard, cancel, done: Arc::new(AtomicUsize::new(0)), total, found: 0 };
+    start_batch(app, job);
+}
+
+fn start_batch(app: &mut LightcraftApp, mut job: Lookup) {
+    let batch = job.plan.next_batch();
+    let (key, probe, done, cancel) = (job.key, job.probe.clone(), job.done.clone(), job.cancel.clone());
+    let work = move || lens_refresh::probe_batch(&probe, batch, &done, &cancel);
+    let finish = move |app: &mut LightcraftApp, _: &egui::Context, results| {
+        // A library switch or database reload makes the whole batch stale. Cancellation alone
+        // still keeps every finished read, including reads that were in progress when asked to stop.
         if lookup_key(app) != key {
-            ctx.request_repaint();
             return;
         }
-        match lens_refresh::apply(&mut app.session, results) {
-            Ok(found) if found.len() == 1 => app.toast(ctx, crate::i18n::tr("1 photo got its lens profile")),
-            Ok(found) if found.len() > 1 => app.toast(ctx, crate::i18n::tr_format!("{n} photos got their lens profile", n = found.len())),
-            Ok(_) => {}
-            Err(e) => log::warn!("lens profile lookup: {e}"),
+        let Some(job) = &mut app.lens_lookup else { return };
+        job.guard.progress(job.done.load(Relaxed) as u64, job.total);
+        match job.plan.apply(&mut app.session, results) {
+            Ok(found) => job.found += found.len(),
+            Err(e) => {
+                log::warn!("lens profile lookup: {e}");
+                job.cancel.store(true, Relaxed);
+            }
         }
     };
-    if let Err(e) = crate::tasks::spawn(app, LABEL, Some("lensLookup"), work, done) {
-        log::warn!("{e}");
+    match crate::tasks::spawn(app, LABEL, None, work, finish) {
+        Ok(()) => app.lens_lookup = Some(job),
+        Err(e) => log::warn!("{e}"),
     }
 }
 
