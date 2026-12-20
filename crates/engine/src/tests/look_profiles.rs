@@ -289,7 +289,14 @@ fn a_failed_prefs_save_still_resolves_the_presets_naming_a_profile() {
         assert_eq!(named(&s), Some(json!(p.id)), "{cmd}: the preset uses the profile the session has");
         let r = s.execute("profile.deleteImported", &json!({"id": p.id}));
         assert!(r.is_err(), "{r:?}");
+        // a failed save changes nothing: the profile is still there, and the preset still names it
+        assert_eq!(the_profile(&s).id, p.id, "{cmd}: the profile stayed");
+        assert_eq!(named(&s), Some(json!(p.id)), "{cmd}: the preset still names the profile that stayed");
+        // delete it with the save working, so the next round starts without it
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        s.execute("profile.deleteImported", &json!({"id": p.id})).unwrap();
         assert_eq!(named(&s), None, "{cmd}: the preset no longer names the deleted profile");
+        fail.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     let _ = std::fs::remove_dir_all(&src);
 }
@@ -2715,6 +2722,44 @@ fn a_large_batch_of_profiles_groups_in_linear_time() {
     eprintln!("{N} files, three batches: {took:?}");
 }
 
+/// The batches a large pack can make that leave files out with a reason: thousands of versions of one UUID whose names
+/// are those of as many different profiles of the library without a UUID (none of them the one), and thousands of files
+/// without a UUID that share a name and group with thousands of UUIDs. Each file has exactly one row, and each reason
+/// names a short sample and the count, worked out once for its group. Before, each row listed every candidate (and the
+/// group's targets were sorted and copied for every member): rows times candidates, gigabytes at 10 000 each.
+#[test]
+fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
+    const N: usize = 3_000;
+    let bound = |rows: &[Value]| {
+        let longest = rows.iter().filter_map(|r| r[1].as_str()).map(str::len).max().unwrap_or(0);
+        assert!(longest < 600, "a reason stays short: {longest} bytes");
+    };
+    let mut s = Session::with_demo();
+    s.lut_profiles.extend((0..N).map(|i| crate::cmd::lut_profiles::LutProfile {
+        id: format!("lut:lib-{i}"),
+        name: format!("Lib {i}"),
+        group: "Big Pack".into(),
+        file: String::new(),
+        look: Some(batch_file(i, "", "").info),
+    }));
+    let started = std::time::Instant::now();
+    let versions: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Lib {i}"), "5768")).collect();
+    let r = crate::look_profiles::add(&mut s, versions, true).unwrap();
+    assert_eq!((r.rows.len(), r.skipped.len()), (0, N), "one row per file");
+    bound(&r.skipped);
+    let why = r.skipped[0][1].as_str().unwrap();
+    assert!(why.contains(&format!("replace {N} different profiles")) && why.contains("Big Pack / Lib 0") && why.contains("more"), "{why}");
+    let mut s = Session::with_demo();
+    let namesakes: Vec<_> =
+        (0..2 * N).map(|i| if i < N { batch_file(i, "Shared", &format!("{i:032x}")) } else { batch_file(i, "Shared", "") }).collect();
+    let r = crate::look_profiles::add(&mut s, namesakes, true).unwrap();
+    assert_eq!((r.rows.len(), r.skipped.len()), (N, N), "one row per file");
+    bound(&r.skipped);
+    let why = r.skipped[0][1].as_str().unwrap();
+    assert!(why.starts_with(&format!("not imported: {N} profiles with different UUIDs")) && why.contains("more"), "{why}");
+    eprintln!("{N} files, two batches: {:?}", started.elapsed());
+}
+
 /// A profile browser tile (a variant job: settings that can't change, naming one profile) holds just that profile in
 /// its snapshot, looked up, even with a profile made for another camera in the library. Before, each tile built the
 /// photo's whole catalogue without the other camera's profiles: a pass over every profile per tile.
@@ -3042,6 +3087,25 @@ fn kept_profile_photos_are_dropped_after_the_outermost_command() {
     assert!(s.take_kept_own_profile().is_empty());
 }
 
+/// A carry is a no-op only when this carry kept the photo's own profile, not when an earlier step of the same command
+/// did (issue #6075): the command-wide set of kept photos is for the report. Before, a repeat carry of a photo's own
+/// settings, recorded as asked, became a no-op once any earlier step had kept that photo's profile.
+#[test]
+fn a_carry_is_a_noop_only_when_it_kept_the_profile_itself() {
+    let mut s = Session::with_demo();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute_fn("outer", |s| {
+        // an earlier step of the command kept this photo's profile
+        s.note_kept_own_profile(id);
+        let own = (*s.develop_of(id).unwrap()).clone();
+        let keep = crate::LensBlurKeep::default();
+        assert!(s.develop_op_carried(id, own.clone(), "Paste Settings", keep, false).is_some(), "a carry that kept nothing is recorded");
+        assert!(s.develop_op_carried(id, own, "Paste Settings", keep, true).is_none(), "a carry that kept the profile is a no-op");
+        Ok(json!({}))
+    })
+    .unwrap();
+}
+
 /// A profile without a UUID, group or cluster at the root of a zip with a generic name (`Film Pack/presets.zip`) goes to
 /// the same group whichever way the zip is found: chosen itself (either import command) or in its folder (Import
 /// Presets). A profile without a UUID is found again by its name and group, so it is one profile, not two. Before, the
@@ -3105,4 +3169,57 @@ fn a_presets_camera_check_uses_the_profile_its_amount_composes() {
     assert_eq!((d.profile.id.as_str(), kept), ("lc.neutral", true), "30 %: the import profile can't go on it");
     let (d, kept) = apply_preset_to_photo(&preset("lc.color"), &current, Some(&original), 1.0, &info, &fits);
     assert_eq!((d.profile.id.as_str(), kept), ("lc.color", false));
+}
+
+/// A background folder read says `keptOwnProfile` with the command that commits it, and counts only the photos it
+/// committed: not the pump that read the file (its reply says nothing committed yet), not a photo that changed before the
+/// end and was dropped from the read.
+#[test]
+fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
+    let (mut s, id, src, lib) = library_with_s1_profile("pacedkept");
+    let folder = src.join("trip");
+    let (a, b) = (png_at(&folder.join("a.png")), png_at(&folder.join("b.png")));
+    s.execute("library.import", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+    for file in [&a, &b] {
+        let photo = s.catalog.photos().find(|p| matches!(&p.source, lightcraft_catalog::Source::File { path } if path == file)).unwrap();
+        let mut saved = (**photo).clone();
+        let mut named = (*saved.develop).clone();
+        named.profile.id = id.clone();
+        saved.develop = std::sync::Arc::new(named);
+        saved.rating = 3;
+        std::fs::write(Path::new(file).with_extension("xmp"), s.sidecar_packet_of(&saved)).unwrap();
+    }
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
+    let path = folder.to_string_lossy().into_owned();
+    s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
+    // the first photo is read in this pump; nothing is committed, so it says nothing of kept profiles
+    let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    assert_eq!(r["running"], true, "{r}");
+    assert!(r.get("keptOwnProfile").is_none(), "{r}");
+    let r = loop {
+        let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+        if r["running"] == false {
+            break r;
+        }
+    };
+    assert_eq!(r["result"]["read"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(r["keptOwnProfile"], 2, "both committed photos kept their profile: {r}");
+    // the same, with the photo read first edited before the end: only the other, committed one is counted
+    let first = r["result"]["read"][0]["id"].as_u64().unwrap();
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).collect();
+    s.execute("photo.rate", &json!({"ids": ids, "rating": 1})).unwrap();
+    s.execute("folder.readMetadata", &json!({"path": path, "background": true})).unwrap();
+    s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [first], "rating": 5})).unwrap();
+    let r = loop {
+        let r = s.execute("folder.metadataPump", &json!({"budgetMs": 0})).unwrap();
+        if r["running"] == false {
+            break r;
+        }
+    };
+    assert_eq!(r["result"]["failed"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
 }

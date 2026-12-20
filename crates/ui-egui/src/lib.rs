@@ -23,6 +23,7 @@ pub mod canvas_keys;
 pub mod channel;
 mod command_error;
 pub mod control;
+mod crop_suggestions;
 pub mod destination;
 pub mod dialogs;
 pub mod docking;
@@ -187,6 +188,8 @@ pub struct LightcraftApp {
     /// upgraded library…, issues #103 and #5658).
     pub notices: Vec<panels::notices::Notice>,
     pub(crate) updates_rt: updates_ui::Runtime,
+    /// Per-arrival delays after repeated failures to place a watched copy.
+    auto_import_retries: import::AutoRetries,
     /// Quitting was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
     /// Keyboard/focus/input state for the prompt above, including its one-frame creation barrier.
@@ -245,6 +248,10 @@ pub struct LightcraftApp {
     /// The user's input held back from a pass a batch a hidden logic tick took goes into
     /// ([`LightcraftApp::raw_input_hook`]).
     held_input: Vec<egui::Event>,
+    /// Later host events separated from a folder shortcut until the sidebar draws.
+    after_folder_shortcut: Vec<egui::Event>,
+    /// A hidden logic tick's host requeues its delivered prefix before newly arrived input.
+    folder_shortcut_prefix_len: Option<usize>,
     /// The host's input for this pass cuts or pastes (the framework takes those events before a
     /// field's caller sees them).
     host_clipboard: bool,
@@ -384,8 +391,9 @@ pub struct LightcraftApp {
     pub(crate) size_hold: region::SizeHold,
     /// The size of a slider drag's whole-frame drafts (full size where they keep up, issue #330).
     pub(crate) drag_scale: region::DragScale,
-    /// (photo, look, window frame size) a window was refused for: it reads more than one render holds.
-    pub(crate) window_refused: Option<(lightcraft_catalog::PhotoId, u64, usize)>,
+    /// The last loupe view and frame edge whose window read exceeded the render limit. Main keeps
+    /// its fallback size for this photo until its visible windows are admitted.
+    pub(crate) window_refused: Option<(panels::detail::WindowScope, usize)>,
     pub(crate) region_tiles: std::collections::HashMap<(bool, u64), region::RegionView>,
     /// The window render each pane of Compare / Reference asked for last (left, right), as
     /// [`Self::region_view`] is for the loupe.
@@ -419,6 +427,11 @@ pub struct LightcraftApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
+    /// Settings ▸ Missing photos: the originals finished Lightroom imports couldn't find, waiting to be looked for on
+    /// the other drives while a search for missing photos (on the other drives or in a folder) runs or a Lightroom
+    /// import is under way ([`lightroom_import::search_other_drives`]), and the library (its generation) they are in.
+    pub other_drives_waiting: Vec<Value>,
+    pub other_drives_waiting_in: u64,
     /// Control requests that asked to `wait` for the Lightroom task: answered with its result when it ends (#6003).
     pub lightroom_waiting: Vec<std::sync::mpsc::Sender<Value>>,
     /// File ▸ Import Lightroom Catalog… with several catalogs chosen and the first one's destination confirmed:
@@ -693,6 +706,7 @@ pub fn split_presets(dropped: Vec<String>) -> (Vec<String>, Vec<String>) {
 /// Results recomputed only when the catalog (or their inputs) change.
 #[derive(Default)]
 pub struct Caches {
+    crop_suggestions: Option<crop_suggestions::State>,
     keyword_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>)>,
     /// The Bursts panel's bursts, by the view's generation.
     bursts: Option<(u64, panels::bursts::Shown)>,
@@ -741,7 +755,10 @@ pub struct Caches {
     pub album_count_scans: usize,
     /// What the open smart-album rule dialog shows besides the rules ([`Caches::rules_view`]).
     rules_view: Option<(u64, std::sync::Arc<RulesView>)>,
-    pub rules_view_scans: usize,
+    /// How many photos the open smart-album rule dialog's rules match ([`Caches::rules_view`]), counted on a worker.
+    pub rules_count: caches::LiveCount,
+    /// The same for Create Smart Album's ([`Caches::smart_album_count`]).
+    pub new_smart_album_count: caches::LiveCount,
     /// A count an open dialog shows ([`Caches::dialog_count`]), by what it counts.
     dialog_count: Option<(u64, usize)>,
     pub dialog_count_scans: usize,
@@ -763,6 +780,11 @@ pub struct Caches {
     pub faces_pending: u64,
     pub faces_save_error: Option<String>,
     pub faces_next_pump: f64,
+    /// What the pump said about the order of the unnamed faces: how many were finished, whether one is being worked out,
+    /// and how many of the catalog's revisions were the scan adding faces.
+    pub faces_orders_done: u64,
+    pub faces_ordering: bool,
+    pub faces_scan_revisions: u64,
     /// When to ask the focus-point reader again (`focus_scan::pump`).
     pub focus_next_pump: f64,
     /// When the user last dragged, typed or scrolled, and when they last moved the pointer (egui time).
@@ -775,9 +797,8 @@ pub struct Caches {
     pub face_hints: Option<(u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
     /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page).
     pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
-    /// The unnamed faces: (catalog revision, what the view shows ([`Caches::people_scope`]), faces indexed, when it was
-    /// asked for, the list).
-    pub unnamed: Option<(u64, String, u64, f64, std::sync::Arc<panels::unnamed::Unnamed>)>,
+    /// The unnamed faces of what the view shows, with what there was to know when they were asked for.
+    pub unnamed: Option<(panels::unnamed::Asked, std::sync::Arc<panels::unnamed::Unnamed>)>,
     /// The most photos the face scan has had left at once since it last finished (the progress bar's whole).
     pub faces_peak: u64,
     person_names: Option<(u64, std::sync::Arc<Vec<String>>)>,

@@ -9,8 +9,8 @@
 //! profile like the other app does. The six basic profiles of the other app map to our own basic
 //! profiles; its other built-in profiles can't be used here and the import says so.
 //!
-//! References are resolved again whenever profiles are imported or deleted, so a pack works in
-//! either order. Only the user's own files are read; no profile content ships with LightCraft.
+//! References are resolved again whenever profiles are imported, deleted, renamed or moved (to
+//! another group, or with their group renamed), so a pack works in either order. Only the user's own files are read; no profile content ships with LightCraft.
 
 use serde_json::{Value, json};
 
@@ -64,7 +64,7 @@ pub enum Resolved {
     NotImported,
 }
 
-fn norm(s: &str) -> String {
+pub(crate) fn norm(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
@@ -160,7 +160,7 @@ pub fn report(look: &Value, r: &Resolved, luts: &[LutProfile]) -> Option<String>
     }
 }
 
-/// Resolve every user preset's profile reference again (after profiles were imported or deleted).
+/// Resolve every user preset's profile reference again (after profiles were imported, deleted, renamed or moved).
 /// Only the presets that change are touched, so an unchanged list isn't saved again.
 pub fn refresh(s: &mut Session) {
     let luts = s.lut_profiles.clone();
