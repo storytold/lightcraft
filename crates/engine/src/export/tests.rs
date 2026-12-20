@@ -1863,24 +1863,32 @@ fn export_weights_follow_the_source_and_output_sizes() {
 fn export_weight_extras_are_relations_not_exact_bytes() {
     use lightcraft_pipeline::OutputDepth;
     let out = 6000 * 4000;
-    // a 2048 px export still reads a full-size source when the photo is larger than the preview level
+    // two sizes: a smaller source value and a larger output value (also used as a large source)
     let small_src = 2048 * 1365;
-    let plain = export_weight_extras(small_src, out, false, OutputDepth::U8, false, false);
-    let gain_map = export_weight_extras(small_src, out, true, OutputDepth::U8, false, false);
-    let deep = export_weight_extras(small_src, out, false, OutputDepth::F32Hdr, false, false);
-    let denoise = export_weight_extras(small_src, out, false, OutputDepth::U8, true, false);
-    let gpu = export_weight_extras(small_src, out, false, OutputDepth::U8, false, true);
-    let denoise_full_src = export_weight_extras(out, out, false, OutputDepth::U8, true, false);
-    let gpu_full_src = export_weight_extras(out, out, false, OutputDepth::U8, false, true);
+    let plain = export_weight_extras(small_src, out, false, OutputDepth::U8, 0, false);
+    let gain_map = export_weight_extras(small_src, out, true, OutputDepth::U8, 0, false);
+    let gain_map_small_out = export_weight_extras(small_src, small_src, true, OutputDepth::U8, 0, false);
+    let sixteen_bit = export_weight_extras(small_src, out, false, OutputDepth::U16, 0, false);
+    let deep = export_weight_extras(small_src, out, false, OutputDepth::F32Hdr, 0, false);
+    let deep_small_out = export_weight_extras(small_src, small_src, false, OutputDepth::F32Hdr, 0, false);
+    let denoise_full = export_weight_extras(small_src, out, false, OutputDepth::U8, 1, false);
+    let denoise_partial = export_weight_extras(small_src, out, false, OutputDepth::U8, 2, false);
+    let gpu = export_weight_extras(small_src, out, false, OutputDepth::U8, 0, true);
+    let denoise_full_src = export_weight_extras(out, out, false, OutputDepth::U8, 1, false);
+    let gpu_full_src = export_weight_extras(out, out, false, OutputDepth::U8, 0, true);
     assert_eq!(plain, 0, "an ordinary 8-bit CPU JPEG has no extras");
     assert!(gain_map > plain, "a gain-map JPEG holds a second render");
-    assert!(deep > plain, "float output keeps deep samples");
-    assert!(denoise > plain, "a denoised source is mixed with the plain one");
+    assert!(gain_map > gain_map_small_out, "gain-map is sized by the output, not the source");
+    assert!(sixteen_bit > plain, "16-bit output keeps deep samples");
+    assert!(deep > sixteen_bit, "float output keeps more than 16-bit");
+    assert!(deep > deep_small_out, "depth is sized by the output, not the source");
+    assert!(denoise_full > plain, "a denoised source keeps the denoised twin beside the plain one");
+    assert!(denoise_partial > denoise_full, "a partial amount also keeps the lazy mix beside the twin");
     assert!(gpu > plain, "a GPU render holds device buffers");
-    assert!(denoise_full_src > denoise, "denoise is sized by the source, not the output");
+    assert!(denoise_full_src > denoise_full, "denoise is sized by the source, not the output");
     assert!(gpu_full_src > gpu, "the GPU upload is sized by the source, not the output");
-    assert_eq!(export_weight_extras(0, 0, true, OutputDepth::U16, true, true), 0, "no pixels, no extras");
-    assert!(export_weight_extras(usize::MAX, usize::MAX, true, OutputDepth::F32Hdr, true, true) > 0, "no overflow");
+    assert_eq!(export_weight_extras(0, 0, true, OutputDepth::U16, 2, true), 0, "no pixels, no extras");
+    assert!(export_weight_extras(usize::MAX, usize::MAX, true, OutputDepth::F32Hdr, 2, true) > 0, "no overflow");
 }
 
 /// The denoise charge must match `denoise::eligible` (the actor), not the amount alone:
@@ -1895,20 +1903,38 @@ fn export_charge_denoise_matches_the_actor_gate() {
     assert!(jpeg.develop.denoise_amount() > 0.0, "synced Detail leaves a positive amount on the JPEG");
     assert!(!charge_denoise(&jpeg), "export never denoises a JPEG, so the mix must not be charged");
     assert_eq!(charge_denoise(&jpeg), crate::denoise::eligible(&jpeg), "same predicate as denoise_for_settings");
+    assert_eq!(denoise_extra_images(&jpeg), 0, "no extra source pictures for a JPEG");
 
     let mut raw = Photo::new(PhotoId(2), Source::File { path: "shot.orf".into() }, "shot.orf", "ORF", 6000, 4000, "2026-12-15T00:00:00");
     raw.kind = MediaKind::Raw;
     raw.preview_only = None;
+    assert_eq!(raw.develop.denoise_amount(), 0.0, "a raw starts without denoise");
+    assert!(!charge_denoise(&raw), "an amount of 0 must not charge denoise buffers");
+    assert_eq!(denoise_extra_images(&raw), 0, "a raw without denoise keeps no extra source pictures");
     controls::set(std::sync::Arc::make_mut(&mut raw.develop), "enhance.denoise", 60.0);
     assert!(raw.develop.denoise_amount() > 0.0);
     assert!(charge_denoise(&raw), "a raw on disk with a positive amount keeps the mix");
     assert_eq!(charge_denoise(&raw), crate::denoise::eligible(&raw));
+    assert!(denoise_extra_images(&raw) > 1, "a partial amount keeps both the denoised twin and the lazy mix");
+
+    let mut full = raw.clone();
+    controls::set(std::sync::Arc::make_mut(&mut full.develop), "enhance.denoise", 100.0);
+    assert!(full.develop.denoise_amount() >= 1.0);
+    assert!(denoise_extra_images(&full) > 0, "full strength still keeps the denoised twin");
+    assert!(denoise_extra_images(&raw) > denoise_extra_images(&full), "full strength does not keep a lazy mix");
 
     let mut preview = raw.clone();
     preview.set_preview_only(Some("unsupported".into()));
     assert!(preview.develop.denoise_amount() > 0.0);
     assert!(!charge_denoise(&preview), "a preview-only raw cannot be denoised either");
     assert_eq!(charge_denoise(&preview), crate::denoise::eligible(&preview));
+    assert_eq!(denoise_extra_images(&preview), 0, "no extra source pictures for a preview-only raw");
+
+    let mut detail_off = raw.clone();
+    std::sync::Arc::make_mut(&mut detail_off.develop).set_section_enabled("detail", false);
+    assert_eq!(detail_off.develop.denoise_amount(), 0.0, "the Detail section eye turns denoise off");
+    assert!(!charge_denoise(&detail_off), "a disabled Detail section must not charge denoise buffers");
+    assert_eq!(denoise_extra_images(&detail_off), 0, "a disabled Detail section keeps no extra source pictures");
 }
 
 /// A Fill spot makes `lightcraft_gpu::run` return NotTried before upload — the GPU term
@@ -1936,10 +1962,27 @@ fn export_charge_gpu_upload_excludes_fill_spots() {
 
 #[test]
 fn export_parallelism_is_one_on_a_small_machine() {
-    // Side-by-side lanes freeze an 8 GB desktop (issue #1726); the relation holds whenever
-    // this machine is at or below that size, which is the case on a small CI runner or laptop.
+    let mb = |n: usize| n << 20;
+    // Side-by-side lanes freeze an 8 GB desktop (issue #1726): a small machine gets one lane
+    // whatever its core count, while unknown RAM (Windows) keeps the core-based lane count.
+    assert_eq!(export_parallelism_with(16, Some(mb(512)), 64), 1, "a small machine uses one lane");
+    assert_eq!(export_parallelism_with(16, Some(mb(512)), 2), 1, "a small machine uses one lane on two cores");
+    assert_eq!(export_parallelism_with(0, Some(mb(512)), 64), 1, "never zero lanes");
+    assert_eq!(export_parallelism_with(16, None, 64), 4, "unknown RAM keeps the core-based lanes");
+    assert!(crate::memory::is_small_machine(Some(mb(512))));
+    assert!(!crate::memory::is_small_machine(None));
+    // Fixtures of 4 GiB and up do not fit a 32-bit usize (wasm32).
+    #[cfg(target_pointer_width = "64")]
+    {
+        let gb = |n: usize| n << 30;
+        assert!(crate::memory::is_small_machine(Some(gb(8))), "8 GiB is still a small machine");
+        assert_eq!(export_parallelism_with(16, Some(gb(8)), 64), 1, "8 GiB machine uses one lane");
+        assert!(!crate::memory::is_small_machine(Some(gb(8) + 1)), "8 GiB + 1 is not small");
+        assert_eq!(export_parallelism_with(16, Some(gb(8) + 1), 64), 4, "above 8 GiB uses the core-based lanes");
+    }
+    // On a machine whose RAM is known and small, the runtime entry point must agree.
     if let Some(ram) = crate::memory::total_ram()
-        && ram <= 8usize << 30
+        && crate::memory::is_small_machine(Some(ram))
     {
         assert_eq!(crate::export::export_parallelism(16), 1);
         assert_eq!(crate::export::export_parallelism(1), 1);
@@ -1951,15 +1994,23 @@ fn export_share_follows_the_configured_policy() {
     let mb = |n: usize| n << 20;
     let gb = |n: usize| n << 30;
     use crate::memory::export_share_for;
-    // small machine (≤ 8 GiB): at most 1 GiB of export work, whatever the budget
-    assert_eq!(export_share_for(gb(2), Some(gb(8))), gb(1), "2 GiB budget on 8 GiB caps at 1 GiB");
-    assert_eq!(export_share_for(mb(512), Some(gb(8))), gb(1), "512 MiB budget on 8 GiB hits the 1 GiB cap");
-    assert_eq!(export_share_for(mb(256), Some(gb(4))), mb(512), "256 MiB budget on 4 GiB stays at 2×");
-    // large machine: min(2 × budget, half of RAM) — half of RAM can win over twice the budget
-    assert_eq!(export_share_for(gb(2), Some(gb(32))), gb(4), "2× budget when the machine has room");
-    assert_eq!(export_share_for(gb(9), Some(gb(16))), gb(8), "half of RAM wins over a 9 GiB budget on 16 GiB");
+    // Keep policy cases representable on 32-bit targets.
+    assert_eq!(export_share_for(mb(768), Some(gb(2))), gb(1), "a small machine caps the export share at 1 GiB");
+    assert_eq!(export_share_for(mb(256), Some(gb(2))), mb(512), "a small machine with room stays at 2×");
+    assert_eq!(export_share_for(mb(256), Some(mb(512))), mb(256), "the share never exceeds half the machine's RAM");
     // unknown RAM: 2× budget
     assert_eq!(export_share_for(gb(1), None), gb(2));
+    // Fixtures of 4 GiB and up do not fit a 32-bit usize (wasm32).
+    #[cfg(target_pointer_width = "64")]
+    {
+        // small machine (≤ 8 GiB): at most 1 GiB of export work, whatever the budget
+        assert_eq!(export_share_for(gb(2), Some(gb(8))), gb(1), "2 GiB budget on 8 GiB caps at 1 GiB");
+        assert_eq!(export_share_for(mb(512), Some(gb(8))), gb(1), "512 MiB budget on 8 GiB hits the 1 GiB cap");
+        assert_eq!(export_share_for(mb(256), Some(gb(4))), mb(512), "256 MiB budget on 4 GiB stays at 2×");
+        // large machine: min(2 × budget, half of RAM) — half of RAM can win over twice the budget
+        assert_eq!(export_share_for(gb(2), Some(gb(32))), gb(4), "2× budget when the machine has room");
+        assert_eq!(export_share_for(gb(9), Some(gb(16))), gb(8), "half of RAM wins over a 9 GiB budget on 16 GiB");
+    }
     // the live share is a pure function of the budget and this machine
     if let Some(ram) = crate::memory::total_ram() {
         assert_eq!(crate::memory::export_share(crate::memory::budget()), export_share_for(crate::memory::budget(), Some(ram)));

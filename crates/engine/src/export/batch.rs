@@ -34,19 +34,18 @@ pub fn run_batch(
 
 /// How many photos of a batch of `n` render side by side. Each render already spreads its rows
 /// over every core; the others fill the cores while it decodes, encodes or waits for the GPU.
-/// One on wasm32 (no threads), and one on a small machine (≤ 8 GiB): a batch's peak is then a
-/// large share of RAM and side-by-side lanes freeze the desktop (issue #1726).
+/// One on wasm32 (no threads), and one on a small machine (≤ 8 GiB) whose RAM is known (Linux,
+/// macOS, FreeBSD): a batch's peak is then a large share of RAM and side-by-side lanes freeze
+/// the desktop (issue #1726). Windows reports no RAM without native calls, so it keeps the
+/// core-based lane count (see `crate::memory::total_ram`).
 pub fn export_parallelism(n: usize) -> usize {
-    if cfg!(target_arch = "wasm32") {
-        return 1;
-    }
-    if let Some(ram) = crate::memory::total_ram()
-        && ram <= 8usize << 30
-    {
-        return 1;
-    }
     let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
-    (cores / 4).clamp(1, 4).min(n.max(1))
+    export_parallelism_with(n, crate::memory::total_ram(), cores)
+}
+
+/// [`export_parallelism`] for an explicit RAM size (bytes), `None` when unknown, and core count.
+pub(super) fn export_parallelism_with(n: usize, ram: Option<usize>, cores: usize) -> usize {
+    if cfg!(target_arch = "wasm32") || crate::memory::is_small_machine(ram) { 1 } else { (cores / 4).clamp(1, 4).min(n.max(1)) }
 }
 
 /// [`run_batch`] with `lanes` photos in flight (the calling thread is one of them).

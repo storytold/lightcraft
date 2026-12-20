@@ -22,9 +22,9 @@ mod place;
 mod prepare;
 mod watermark;
 
-#[cfg(test)]
-use batch::run_batch_with;
 pub use batch::{export_parallelism, run_batch};
+#[cfg(test)]
+use batch::{export_parallelism_with, run_batch_with};
 pub use encoding::{
     encode_deep, encode_gain_map_jpeg, encode_image, encode_rendered, encode_with_metadata, export_metadata, named_space, output_sharpen,
     output_sharpen_deep, removes_location, srgb8_in,
@@ -49,7 +49,7 @@ pub use prepare::{
     subfolder_album_warning_for,
 };
 #[cfg(test)]
-use prepare::{charge_denoise, charge_gpu_upload, export_weight_extras, render_weight, too_big_for_memory};
+use prepare::{charge_denoise, charge_gpu_upload, denoise_extra_images, export_weight_extras, render_weight, too_big_for_memory};
 #[cfg(test)]
 use watermark::watermark_coverage;
 pub(crate) use watermark::watermark_logo;

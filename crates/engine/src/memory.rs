@@ -20,9 +20,10 @@ use serde::Serialize;
 ///
 /// The rest is headroom for what isn't cached (renders in progress, textures, the UI). An export
 /// batch may, in addition, hold working memory in photos rendering side by side
-/// ([`export_gate`]; twice the budget, less on a small machine): transient memory, given back
-/// when the batch ends. Default: a quarter of the machine's RAM ([`total_ram`]: a container's or
-/// cgroup's memory limit when smaller), at most 1.5 GiB (`LIGHTCRAFT_MEMORY_MB` overrides it).
+/// ([`export_gate`]; twice the budget when there is room, never more than half the machine's RAM
+/// when known, and at most 1 GiB on a small machine): transient memory, given back when the
+/// batch ends. Default: a quarter of the machine's RAM ([`total_ram`]: a container's or cgroup's
+/// memory limit when smaller), at most 1.5 GiB (`LIGHTCRAFT_MEMORY_MB` overrides it).
 pub fn default_budget() -> usize {
     if let Some(mb) = std::env::var("LIGHTCRAFT_MEMORY_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|m| *m >= 64) {
         return mb << 20;
@@ -237,35 +238,46 @@ static GATE: OnceLock<WorkGate> = OnceLock::new();
 /// ([`crate::export::run_batch`]). Separate from [`work_gate`], which the decodes inside each
 /// export take: one gate held across the other's acquire could deadlock.
 ///
-/// The limit is the batch's share of working memory: twice the budget on a large machine, and
-/// never more than [`export_share`] allows on a small one (the desktop and the UI need the rest).
+/// The limit is the batch's share of working memory: twice the budget when there is room, never
+/// more than half the machine's RAM when known, and at most 1 GiB on a small machine (≤ 8 GiB),
+/// so the desktop and the UI keep the rest.
 pub fn export_gate() -> &'static WorkGate {
     EXPORT_GATE.get_or_init(|| WorkGate::new(export_share(budget())))
 }
 
 /// Bytes an export batch may hold in working memory beside the caches.
 ///
-/// Twice the budget when the machine can give it; on a small machine (≤ 8 GiB) at most 1 GiB,
-/// so a batch of many full-size photos does not freeze the desktop (issue #1726). The first
-/// holder of a gate proceeds whatever its size, so one photo's peak still runs alone on a
-/// small machine (where [`crate::export::export_parallelism`] is 1).
+/// Twice the budget when the machine can give it, capped at half the machine's RAM when known;
+/// on a small machine (≤ 8 GiB) at most 1 GiB, so a batch of many full-size photos does not
+/// freeze the desktop (issue #1726). The small-machine cap needs the RAM size, which
+/// [`total_ram`] reports on Linux, macOS and FreeBSD but not on Windows (where it is `None`).
+/// The first holder of a gate proceeds whatever its size, so one photo's peak still runs alone
+/// on a small machine (where [`crate::export::export_parallelism`] is 1).
 pub fn export_share(budget: usize) -> usize {
     export_share_for(budget, total_ram())
 }
 
 /// [`export_share`] for an explicit RAM size (bytes), `None` when unknown: twice the budget,
-/// capped at 1 GiB on a small machine and at half the machine otherwise.
+/// capped at half the machine's RAM when known and at 1 GiB on a small machine. `None` keeps
+/// twice the budget (Windows reports no RAM without native calls).
 pub fn export_share_for(budget: usize, ram: Option<usize>) -> usize {
     let unbounded = budget.saturating_mul(2);
-    match ram {
-        Some(ram) if ram <= SMALL_MACHINE => unbounded.min(1usize << 30),
+    let halved = match ram {
         Some(ram) => unbounded.min(ram / 2),
         None => unbounded,
-    }
+    };
+    if is_small_machine(ram) { halved.min(1usize << 30) } else { halved }
 }
 
 /// Machines at or below this much RAM get a tighter export gate and a single export lane.
-const SMALL_MACHINE: usize = 8 << 30;
+/// Kept in `u64` so the threshold is correct on 32-bit targets too.
+const SMALL_MACHINE: u64 = 8 << 30;
+
+/// Whether `ram` (bytes) is a small machine: at most 8 GiB. `None` (unknown, such as Windows)
+/// is not treated as small; callers keep the general policy.
+pub(crate) fn is_small_machine(ram: Option<usize>) -> bool {
+    ram.is_some_and(|ram| ram as u64 <= SMALL_MACHINE)
+}
 
 static EXPORT_GATE: OnceLock<WorkGate> = OnceLock::new();
 
