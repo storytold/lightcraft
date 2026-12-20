@@ -954,14 +954,14 @@ mod kept_profile_tests {
         assert_eq!(toast_of(&mut app, &browse), "");
     }
 
-    /// A browse with warnings and photos it could not read says both: the count, then the warnings. Before, the
+    /// A browse with warnings and photos it could not read says both: the count first, then the rest. Before, the
     /// warnings took the toast and the unreadable photos went unmentioned (#6289).
     #[test]
     fn a_browse_with_warnings_still_says_which_photos_were_not_readable() {
         let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
         let ctx = egui::Context::default();
         let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, true);
-        (browse.imported, browse.failed) = (3, 2);
+        (browse.imported, browse.failed, browse.kept_own_profile) = (3, 2, 1);
         browse.warnings.push(ImportWarning {
             path: "/photos/a.jpg".into(),
             code: ImportWarningCode::UnmappedXmp,
@@ -972,8 +972,8 @@ mod kept_profile_tests {
         browse.not_measured.push("too dark".into());
         quiet_finish(&mut app, &ctx, &browse);
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-        let (failed, warnings, scan) = (toast.find("2 photos not readable"), toast.find("Import warnings"), toast.find("could not be measured"));
-        assert!(failed.is_some() && warnings.is_some() && scan.is_some(), "{toast}");
-        assert!(failed < warnings, "the count comes before the warnings: {toast}");
+        let at = |text: &str| toast.find(text).unwrap_or_else(|| panic!("no “{text}” in {toast}"));
+        let order = [at("2 photos not readable"), at("kept its own profile"), at("Import warnings"), at("could not be measured")];
+        assert!(order.is_sorted(), "the count, then the kept profile, the warnings and the scan note: {toast}");
     }
 }
