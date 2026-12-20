@@ -36,7 +36,7 @@ fn info_reuses_data_until_the_catalog_selection_active_photo_or_mode_changes() {
     app.session.selection.active = Some(b);
     let active = info_data(&mut app, Some(b));
     assert_eq!(active.active_gps, Some((48.0, 2.0)));
-    assert_eq!(active.shown.as_ref().map(|p| p.id), Some(b));
+    assert_eq!(active.shown.as_ref().and_then(|m| m.gps), Some((48.0, 2.0)));
 
     app.ui.settings.info_selected_photos = false;
     let target = info_data(&mut app, Some(b));
@@ -77,5 +77,5 @@ fn info_invalidates_for_a_new_library_even_with_matching_photo_ids_and_revisions
     let before = info_data(&mut app, Some(a));
     app.session = second;
     let after = info_data(&mut app, Some(b));
-    assert_ne!(before.shown.as_ref().unwrap().meta.title, after.shown.as_ref().unwrap().meta.title);
+    assert_ne!(before.shown.as_ref().unwrap().title, after.shown.as_ref().unwrap().title);
 }

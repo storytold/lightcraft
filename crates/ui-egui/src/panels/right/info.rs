@@ -20,7 +20,7 @@ pub(crate) struct InfoData {
     several: bool,
     can_reveal: bool,
     targets: Arc<[PhotoId]>,
-    shown: Option<Arc<Photo>>,
+    shown: Option<lightcraft_catalog::Meta>,
     mixed: Vec<&'static str>,
     gps_text: String,
     shown_gps: Option<(f64, f64)>,
@@ -64,7 +64,7 @@ pub(super) fn info_data(app: &mut LightcraftApp, id: Option<PhotoId>) -> Arc<Inf
         several,
         can_reveal,
         targets,
-        shown: shown.cloned(),
+        shown: shown.map(|p| p.meta.clone()),
         mixed,
         gps_text: shown_gps.map(|(lat, lon)| format!("{lat:.6}, {lon:.6}")).unwrap_or_default(),
         shown_gps,
@@ -110,8 +110,7 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     });
     divider(ui);
     let data = info_data(app, Some(id));
-    let Some(shown) = &data.shown else { return };
-    let m = &shown.meta;
+    let Some(m) = &data.shown else { return };
     let mixed = &data.mixed;
     let targets = &data.targets;
     padded(ui, |ui| {
