@@ -180,6 +180,9 @@ fn unsaved_message(n: usize, e: &str) -> String {
 /// Whether the window may close now. Ask about cancellable tasks, then let any cancelled Trash
 /// work settle on later frames. Retry saves before asking about changes still only in memory.
 pub fn may_close(app: &mut LightcraftApp) -> bool {
+    if app.quit_prompt.is_some() || app.quit_waiting_for_trash.is_some() {
+        return false;
+    }
     if app.quit_confirmed {
         return !crate::trash_run::defer_quit(app);
     }
@@ -231,6 +234,26 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
     }
 }
 
+/// Resume normal quit after Trash work has reported back, or offer a way out of a stalled wait.
+pub(crate) fn poll_trash_quit(app: &mut LightcraftApp) {
+    const STALL_SECONDS: f64 = 5.0;
+    let Some(since) = app.quit_waiting_for_trash else { return };
+    if app.trash_run.is_none() {
+        app.quit_waiting_for_trash = None;
+        if matches!(app.quit_prompt, Some(QuitPrompt::TrashStalled(_))) {
+            app.quit_prompt = None;
+        }
+        app.ui.quit = true;
+    } else if app.quit_prompt.is_none() && app.tick_now() - since >= STALL_SECONDS {
+        app.quit_prompt = Some(QuitPrompt::TrashStalled(
+            crate::i18n::tr(
+                "LightCraft is still waiting for the current file operation. If you force quit, some files may be moved to the Trash or permanently erased without those changes being recorded in the library.",
+            )
+            .to_string(),
+        ));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
     Retry,
@@ -245,6 +268,7 @@ fn prompt_id(app: &LightcraftApp) -> Option<&'static str> {
     match (&app.quit_prompt, app.notices.is_empty()) {
         (Some(QuitPrompt::Tasks(_)), _) => Some("quit-tasks"),
         (Some(QuitPrompt::Unsaved(_)), _) => Some("quit-unsaved"),
+        (Some(QuitPrompt::TrashStalled(_)), _) => Some("quit-trash-stalled"),
         (None, false) => Some("settings-notice"),
         (None, true) => None,
     }
@@ -686,10 +710,24 @@ pub(crate) fn shown_notice(app: &LightcraftApp) -> Option<&Notice> {
     (!stale).then_some(notice)
 }
 
-/// Draw the prompt owning input, if any, and act on its answer: quit-while-tasks cancels jobs
-/// and re-checks for unsaved changes; quit-with-unsaved retries, quits or cancels; a settings
-/// notice is removed when acknowledged. Returns without drawing when no prompt is up.
+/// Draw the prompt owning input and act on its answer.
 pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
+    if let Some(QuitPrompt::TrashStalled(text)) = app.quit_prompt.clone() {
+        let buttons = [("quitForce", "Force Quit", Choice::QuitAnyway), ("quitCancel", "Cancel Quit", Choice::Cancel)];
+        let Some(i) = window(ctx, "quit-trash-stalled", "Waiting for Trash to finish", &text, &buttons, &mut app.notice_input) else {
+            return;
+        };
+        app.quit_prompt = None;
+        app.quit_waiting_for_trash = None;
+        if buttons.get(i).is_some_and(|(_, _, choice)| *choice == Choice::QuitAnyway) {
+            app.quit_force_trash = true;
+            app.ui.quit = true;
+            ctx.request_repaint();
+        } else {
+            app.quit_confirmed = false;
+        }
+        return;
+    }
     if let Some(QuitPrompt::Tasks(text)) = app.quit_prompt.clone() {
         let buttons = [("quitAnyway", "Quit Anyway", Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
         let Some(i) = window(ctx, "quit-tasks", "Quit while tasks are running?", &text, &buttons, &mut app.notice_input) else {
@@ -705,9 +743,10 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 app.import = None;
             }
             // unsaved changes still get their own question
-            if may_close(app) {
-                app.ui.quit = true;
-            }
+            app.ui.quit = true;
+            ctx.request_repaint();
+        } else {
+            app.quit_force_trash = false;
         }
         return;
     }
@@ -729,18 +768,19 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
                 // focus to the safe Cancel/OK choice.
                 app.notice_input.reset_to(None);
                 clear_prompt_focus(ctx);
-                if may_close(app) {
-                    app.ui.quit = true;
-                }
+                app.ui.quit = true;
+                ctx.request_repaint();
             }
             Some(Choice::QuitAnyway) => {
                 app.quit_prompt = None;
                 app.quit_confirmed = true;
-                if may_close(app) {
-                    app.ui.quit = true;
-                }
+                app.ui.quit = true;
+                ctx.request_repaint();
             }
-            Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => app.quit_prompt = None,
+            Some(Choice::Cancel | Choice::Ok | Choice::Settings) | None => {
+                app.quit_prompt = None;
+                app.quit_force_trash = false;
+            }
         }
         return;
     }

@@ -2283,6 +2283,7 @@ fn ui_commands_11(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Va
     let r: Result<Value, String> = match id {
         "app.quit" => {
             app.ui.quit = true;
+            ctx.request_repaint();
             Ok(Value::Null)
         }
         "dialog.saveMetadataPreset" => {

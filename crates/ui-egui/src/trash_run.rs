@@ -190,7 +190,7 @@ fn say_stopped(app: &mut LightcraftApp, ctx: &egui::Context, n: usize) {
 /// and no other run is at work (its OK starts a run of its own); dropped when another library was
 /// opened meanwhile (those ids are other photos there).
 pub fn ask_erase_later(app: &mut LightcraftApp) {
-    if app.ui.dialog.is_some() || app.trash_run.is_some() || app.quit_waiting_for_trash {
+    if app.ui.dialog.is_some() || app.trash_run.is_some() || app.quit_waiting_for_trash.is_some() {
         return;
     }
     let Some((mut ids, library, marks)) = app.trash_erase_later.take() else { return };
@@ -339,9 +339,12 @@ fn received(app: &mut LightcraftApp, ctx: &egui::Context, msg: Msg) {
 
 /// Delay a normal quit until frame polling can settle the cancelled run.
 pub(crate) fn defer_quit(app: &mut LightcraftApp) -> bool {
+    if app.quit_force_trash {
+        return false;
+    }
     let Some(run) = &app.trash_run else { return false };
     run.cancel.store(true, Ordering::Relaxed);
-    app.quit_waiting_for_trash = true;
+    app.quit_waiting_for_trash = Some(app.tick_now());
     true
 }
 

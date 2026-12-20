@@ -695,7 +695,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             }
         }
         "app.quit" => {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            app.ui.quit = true;
+            ctx.request_repaint();
             ok(Value::Null)
         }
         other => err(format!("unknown method `{other}`")),

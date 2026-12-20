@@ -148,13 +148,15 @@ pub enum QuitPrompt {
     Unsaved(String),
     /// Tasks that quitting would cut short are running: an import, an export… (issue #345).
     Tasks(String),
+    /// A cancelled Trash run has taken too long to report its result.
+    TrashStalled(String),
 }
 
 impl QuitPrompt {
     /// The prompt's message.
     pub fn text(&self) -> &str {
         match self {
-            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) => text,
+            QuitPrompt::Unsaved(text) | QuitPrompt::Tasks(text) | QuitPrompt::TrashStalled(text) => text,
         }
     }
 }
@@ -198,8 +200,10 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
-    /// A quit request cancelled the Trash run and will resume after its result is settled.
-    pub(crate) quit_waiting_for_trash: bool,
+    /// When a quit request started waiting for the cancelled Trash run.
+    pub(crate) quit_waiting_for_trash: Option<f64>,
+    /// Force Quit was chosen: the host may use its bounded Trash settlement at exit.
+    pub(crate) quit_force_trash: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     /// Agents in the open window through the ArtCraft Launcher's switch ([`agents`]).
     #[cfg(not(target_arch = "wasm32"))]

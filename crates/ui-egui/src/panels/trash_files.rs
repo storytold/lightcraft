@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use lightcraft_catalog::PhotoId;
+use lightcraft_catalog::{PhotoId, Source};
 use lightcraft_engine::trash_job::EraseMarks;
 use serde_json::Value;
 
@@ -21,7 +21,15 @@ pub enum TrashAsk {
     /// its button waits a moment then, as the Erase question's always does. `library`: the
     /// library it was asked in (`Session::library_generation`): ids are numbered per library, so
     /// in another one they name other photos, whose files must not go.
-    Trash { ids: Vec<u64>, emptying: bool, since: Option<f64>, library: u64 },
+    Trash {
+        ids: Vec<u64>,
+        emptying: bool,
+        since: Option<f64>,
+        library: u64,
+        /// The catalog sources reviewed in this question, in id order.
+        #[serde(skip)]
+        sources: Vec<Source>,
+    },
     /// These photos are on a disk without a Trash: erase their files for good? `since`: when it
     /// came up (its button waits a moment, so a second click meant for the question before it
     /// does not answer this one). `library`: as for `Trash`.
@@ -68,22 +76,23 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     }
     let emptying = p.get("recentlyDeleted").and_then(Value::as_bool).unwrap_or(false);
     let cat = &app.session.catalog;
-    let ids: Vec<u64> = if emptying {
-        cat.photos().filter(|p| p.deleted && !p.local).map(|p| p.id.0).collect()
+    let photos: Vec<_> = if emptying {
+        cat.photos().filter(|p| p.deleted && !p.local).collect()
     } else {
-        app.session.targets(p).map_err(|e| e.to_string())?.into_iter().filter(|id| cat.photo(*id).is_some_and(|p| !p.local)).map(|id| id.0).collect()
+        app.session.targets(p).map_err(|e| e.to_string())?.into_iter().filter_map(|id| cat.photo(id)).filter(|p| !p.local).collect()
     };
-    if ids.is_empty() {
+    if photos.is_empty() {
         return Err(crate::i18n::tr(if emptying { "Recently Deleted is empty" } else { "No photos of the library are selected" }).to_string());
     }
     // the command would refuse this only after the person said yes
-    if let Some(why) = lightcraft_engine::trash::too_many(ids.len()) {
+    if let Some(why) = lightcraft_engine::trash::too_many(photos.len()) {
         return Err(why);
     }
+    let (ids, sources) = photos.into_iter().map(|p| (p.id.0, p.source.clone())).unzip();
     // (in place of another question: a second click meant for that one must not answer this)
     let since = p.get("settle").and_then(Value::as_bool).unwrap_or(false).then(|| app.tick_now());
     let library = app.session.library_generation();
-    app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Trash { ids, emptying, since, library }));
+    app.ui.dialog = Some(Dialog::TrashFiles(TrashAsk::Trash { ids, emptying, since, library, sources }));
     Ok(Value::Null)
 }
 
@@ -109,12 +118,12 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, ask: &TrashAsk) {
     };
     ui.set_max_width(460.0);
     match ask {
-        TrashAsk::Trash { ids, .. } => {
+        TrashAsk::Trash { ids, sources, .. } => {
             ui.label(match ids.len() {
                 1 => crate::i18n::tr("Move this photo's file to the Trash?").to_string(),
                 n => crate::i18n::tr_format!("Move the files of {n} photos to the Trash?", n = n),
             });
-            names(app, ui, ids);
+            names(app, ui, ids, Some(sources));
             dim(ui, "The photos leave the library, also Recently Deleted. Their files go to the system Trash, with their XMP sidecars.");
             dim(ui, "Undo brings the photos back and moves the files back, as long as they are still in the Trash.");
         }
@@ -123,7 +132,7 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, ask: &TrashAsk) {
                 1 => crate::i18n::tr("This photo is on a disk that has no Trash. Erase its file for good?").to_string(),
                 n => crate::i18n::tr_format!("{n} photos are on a disk that has no Trash. Erase their files for good?", n = n),
             });
-            names(app, ui, ids);
+            names(app, ui, ids, None);
             ui.label(
                 egui::RichText::new(crate::i18n::tr("This cannot be undone: the files are not kept anywhere."))
                     .color(crate::theme::label_color(lightcraft_catalog::ColorLabel::Red)),
@@ -135,14 +144,19 @@ pub(crate) fn body(app: &LightcraftApp, ui: &mut egui::Ui, ask: &TrashAsk) {
 }
 
 /// The first few of the files a question is about, then how many more.
-fn names(app: &LightcraftApp, ui: &mut egui::Ui, ids: &[u64]) {
+fn names(app: &LightcraftApp, ui: &mut egui::Ui, ids: &[u64], sources: Option<&[Source]>) {
     const SHOWN: usize = 5;
     let t = crate::theme::Tokens::get(ui.ctx());
-    for id in ids.iter().take(SHOWN) {
-        let Some(p) = app.session.catalog.photo(PhotoId(*id)) else { continue };
-        let text = match &p.source {
-            lightcraft_catalog::Source::File { path } => path.clone(),
-            lightcraft_catalog::Source::Demo { .. } => p.file_name.clone(),
+    for (index, id) in ids.iter().take(SHOWN).enumerate() {
+        let photo = app.session.catalog.photo(PhotoId(*id));
+        let source = sources.and_then(|sources| sources.get(index)).or_else(|| photo.map(|p| &p.source));
+        let text = match source {
+            Some(Source::File { path }) => path,
+            Some(Source::Demo { .. }) => match photo {
+                Some(p) => &p.file_name,
+                None => continue,
+            },
+            None => continue,
         };
         ui.label(egui::RichText::new(text).color(t.text_dim));
     }
@@ -163,8 +177,17 @@ pub(crate) fn run(app: &mut LightcraftApp, ask: &TrashAsk) -> Result<Value, Stri
         return Err(crate::i18n::tr("Another library was opened since the question came up: nothing was moved to the Trash or erased").to_string());
     }
     match ask {
-        // (the photos the question listed, also when it was about all of Recently Deleted)
-        TrashAsk::Trash { ids, .. } => crate::trash_run::start(app, ids.clone(), None)?,
+        TrashAsk::Trash { ids, sources, .. } => {
+            let cat = &app.session.catalog;
+            if ids.len() != sources.len()
+                || !ids.iter().zip(sources).all(|(id, source)| cat.photo(PhotoId(*id)).is_some_and(|p| !p.local && &p.source == source))
+            {
+                return Err(
+                    crate::i18n::tr("The photos or their file locations changed. Review Move Files to Trash again. No files were moved.").to_string()
+                );
+            }
+            crate::trash_run::start(app, ids.clone(), None)?;
+        }
         // asked by the run at work before anything moved: it goes on with them
         TrashAsk::Erase { ids, .. } if crate::trash_run::answer_erase(app, ids) => {}
         // asked after a run (files there were found to have no Trash only as they were tried)

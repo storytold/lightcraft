@@ -229,10 +229,11 @@ fn move_files_to_trash_asks_first_and_undo_brings_photo_and_file_back() {
     let dir = Scratch::new("ask");
     let (mut h, ids, paths) = app(&dir, &["a.jpg", "b.jpg"]);
     run(&mut h, "dialog.trashFiles", json!({}));
-    assert_eq!(
-        h.app.ui.dialog,
-        Some(Dialog::TrashFiles(TrashAsk::Trash { ids: vec![ids[0]], emptying: false, since: None, library: h.app.session.library_generation() }))
-    );
+    assert!(matches!(
+        &h.app.ui.dialog,
+        Some(Dialog::TrashFiles(TrashAsk::Trash { ids: asked, emptying: false, since: None, library, .. }))
+            if *asked == ids[..1] && *library == h.app.session.library_generation()
+    ));
     assert!(in_library(&h, ids[0]) && exists(&paths[0]), "asking does nothing");
     ask(&mut h, "ui.dialog.cancel", json!({}));
     assert!(in_library(&h, ids[0]) && exists(&paths[0]), "Cancel leaves photo and file");
@@ -244,6 +245,33 @@ fn move_files_to_trash_asks_first_and_undo_brings_photo_and_file_back() {
     assert!(toast(&h).contains("Trash"), "it says what it did: {:?}", toast(&h));
     run(&mut h, "edit.undo", json!({}));
     assert!(in_library(&h, ids[0]) && exists(&paths[0]), "Undo brings both back");
+}
+
+#[test]
+fn relinking_while_the_trash_question_is_open_requires_a_fresh_question() {
+    let dir = Scratch::new("relink");
+    let (mut h, ids, paths) = app(&dir, &["original.jpg"]);
+    run(&mut h, "dialog.trashFiles", json!({}));
+    let replacement = dir.file("replacement.jpg");
+    h.app
+        .session
+        .catalog
+        .apply(Op::Relink {
+            id: PhotoId(ids[0]),
+            file_name: "replacement.jpg".into(),
+            source: Source::File { path: replacement.clone() },
+            format: None,
+            kind: None,
+        })
+        .unwrap();
+    click(&mut h, "button:dialogOk");
+    assert!(h.app.trash_run.is_none() && h.app.ui.dialog.is_none());
+    assert!(in_library(&h, ids[0]) && exists(&paths[0]) && exists(&replacement));
+    assert!(toast(&h).contains("file locations changed"), "{}", toast(&h));
+
+    run(&mut h, "dialog.trashFiles", json!({}));
+    click(&mut h, "button:dialogOk");
+    assert!(!in_library(&h, ids[0]) && !exists(&replacement) && exists(&paths[0]));
 }
 
 #[test]
@@ -296,15 +324,11 @@ fn a_photo_s_menu_in_the_grid_offers_it_in_the_library_and_in_recently_deleted()
     assert!(!in_library(&h, ids[0]) && !exists(&paths[0]) && exists(&paths[1]));
     ask(&mut h, "ui.clickWidget", json!({"id": format!("thumb:{}", ids[1]), "button": "right"}));
     click(&mut h, "button:contextEmptyTrashFiles");
-    assert_eq!(
-        h.app.ui.dialog,
-        Some(Dialog::TrashFiles(TrashAsk::Trash {
-            ids: vec![ids[1], ids[2]],
-            emptying: true,
-            since: None,
-            library: h.app.session.library_generation()
-        }))
-    );
+    assert!(matches!(
+        &h.app.ui.dialog,
+        Some(Dialog::TrashFiles(TrashAsk::Trash { ids: asked, emptying: true, since: None, library, .. }))
+            if *asked == ids[1..] && *library == h.app.session.library_generation()
+    ));
     let undo = h.app.session.undo.len();
     click(&mut h, "button:dialogOk");
     assert!(!exists(&paths[1]) && !exists(&paths[2]) && !in_library(&h, ids[2]));
@@ -539,13 +563,14 @@ fn quit_anyway_keeps_running_frames_until_the_file_in_hand_is_settled() {
     run(&mut h, "dialog.trashFiles", json!({}));
     confirm_and_go(&mut h);
     assert!(wait_arrived(&mut h, &gate, 1));
-    assert!(!crate::panels::notices::may_close(&mut h.app));
+    h.app.run("app.quit", json!({})).unwrap();
+    h.step();
     assert!(matches!(h.app.quit_prompt, Some(crate::QuitPrompt::Tasks(_))));
     assert!(h.step_until(T, |h| has(h, "button:quitAnyway")));
     h.step();
     let r = h.request("ui.clickWidget", json!({"id": "button:quitAnyway"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    assert!(h.step_until(T, |h| h.app.quit_waiting_for_trash));
+    assert!(h.step_until(T, |h| h.app.quit_waiting_for_trash.is_some()));
     assert!(!h.quit_requested() && h.app.trash_run.is_some() && exists(&paths[0]));
     gate.open();
     assert!(h.step_until(T, Headless::quit_requested));
@@ -553,6 +578,49 @@ fn quit_anyway_keeps_running_frames_until_the_file_in_hand_is_settled() {
     assert!(!in_library(&h, ids[0]) && !exists(&paths[0]), "the file in hand went, and its photo left");
     assert_eq!(std::fs::read_dir(dir.0.join("bin")).unwrap().count(), 1, "it is in the Trash");
     assert!(ids[1..].iter().all(|id| in_library(&h, *id)) && paths[1..].iter().all(|p| exists(p)));
+}
+
+#[test]
+fn a_stalled_trash_quit_has_a_safe_keyboard_default_and_an_explicit_force_choice() {
+    let dir = Scratch::new("force-quit");
+    let (mut h, _, paths, gate) = app_gated(&dir, &["slow/a.jpg"]);
+    h.view.ctx.enable_accesskit();
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    assert!(wait_arrived(&mut h, &gate, 1));
+    h.app.run("app.quit", json!({})).unwrap();
+    assert!(h.step_until(T, |h| has(h, "button:quitAnyway")));
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:quitAnyway"}), T)["ok"], true);
+    assert!(h.step_until(T, |h| h.app.quit_waiting_for_trash.is_some()));
+    assert!(!h.quit_requested() && !has(&h, "button:quitForce"));
+
+    for force in [false, true] {
+        h.time += 60.0;
+        assert!(h.step_until(T, |h| has(h, "button:quitForce")));
+        h.step();
+        assert!(!h.quit_requested() && exists(&paths[0]));
+        let warning = h.app.quit_prompt.as_ref().unwrap().text();
+        assert!(warning.contains("permanently erased") && warning.contains("recorded in the library"), "{warning}");
+        let cancel = crate::control::widget_hit(&h.app, "button:quitCancel").unwrap().id.accesskit_id();
+        let force_quit = crate::control::widget_hit(&h.app, "button:quitForce").unwrap().id.accesskit_id();
+        assert_eq!(h.view.accesskit.as_ref().unwrap().focus, cancel);
+        if force {
+            assert_eq!(h.request("ui.key", json!({"key": "Tab"}), T)["ok"], true);
+            assert_eq!(h.view.accesskit.as_ref().unwrap().focus, force_quit);
+        }
+        assert_eq!(h.request("ui.key", json!({"key": "Space"}), T)["ok"], true);
+        assert!(h.step_until(T, |h| h.app.quit_prompt.is_none()));
+        if !force {
+            assert!(h.app.quit_waiting_for_trash.is_none() && !h.quit_requested());
+            h.app.run("app.quit", json!({})).unwrap();
+            assert!(h.step_until(T, |h| h.app.quit_waiting_for_trash.is_some()));
+        }
+    }
+    assert!(h.step_until(T, Headless::quit_requested));
+    assert!(h.app.trash_run.is_some() && exists(&paths[0]), "the stalled worker is still in the file operation");
+    gate.open();
+    assert!(h.step_until(T, |h| h.app.trash_run.is_none()));
 }
 
 #[test]

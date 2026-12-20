@@ -107,7 +107,9 @@ impl LightcraftApp {
         sync::poll(self, ctx);
         sync::poll_run(self, ctx);
         trash_run::poll(self, ctx);
-        if self.trash_run.is_none() && std::mem::take(&mut self.quit_waiting_for_trash) {
+        panels::notices::poll_trash_quit(self);
+        // A programmatic Close can go straight to the host. Check before sending it.
+        if std::mem::take(&mut self.ui.quit) && panels::notices::may_close(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         // Import commits batches and must not run twice in one host frame. The first layout pass
@@ -520,9 +522,6 @@ impl LightcraftApp {
         self.end_drags(&ctx);
         // what the panels below read to refuse a right-click's menu while photos are carried
         widgets::set_carrying(&ctx, self.ui.dragging_photos.is_some() && ctx.input(|i| i.pointer.primary_down()));
-        if std::mem::take(&mut self.ui.quit) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
         self.library_changed(&ctx);
         // (a tool panel opened some other way still remembers the panel it took the place of)
         self.ui.note_right();
