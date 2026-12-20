@@ -40,6 +40,9 @@ same database contents and lookup rules, even after you relocate a folder or rel
 includes photos with a complete profile from the previous database and photos that named no lens.
 If enabling lens corrections finishes the lookup for a photo and its same-file virtual copies, reopening
 skips that work. A copy that still needs its database correction replaced keeps the lookup queued.
+For a copy linked to a different file, use **Reload from Disk** on that copy.
+Database replacements can change or remove automatic corrections without adding an undo step.
+Stopping the lookup leaves saved changes in place.
 
 The startup preference controls the offer to download the database. Turning it off still lets LightCraft
 use an installed database.

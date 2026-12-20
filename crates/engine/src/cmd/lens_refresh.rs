@@ -79,15 +79,17 @@ fn copies_of(cat: &Catalog) -> HashMap<PhotoId, Vec<PhotoId>> {
     copies
 }
 
-/// The original's lookup inputs followed by the distinct inputs of its copies. Duplicating any family member
-/// leaves the key alone, so the new copy can share a read already in progress.
-fn lookup_key(cat: &Catalog, p: &Photo, copies: &HashMap<PhotoId, Vec<PhotoId>>) -> String {
+/// A replacement depends only on the original and copies that share its file.
+/// Duplicating existing lookup inputs leaves the key unchanged.
+fn lookup_key(cat: &Catalog, p: &Photo, copies: &HashMap<PhotoId, Vec<PhotoId>>, replacement: bool) -> String {
     let inputs = lookup_inputs(p);
+    let path = p.library_file();
     let mut distinct: Vec<_> = copies
         .get(&p.id)
         .into_iter()
         .flatten()
         .filter_map(|id| cat.photo(*id))
+        .filter(|copy| !replacement || copy.library_file() == path)
         .map(|copy| lookup_inputs(copy))
         .filter(|copy| *copy != inputs)
         .collect();
@@ -222,7 +224,7 @@ fn list_missing(
                 id: p.id,
                 path: path.to_string(),
                 checked: checked.to_string(),
-                lookup: lookup_key(cat, p, copies),
+                lookup: lookup_key(cat, p, copies, replacement),
                 complete_only: sweep && !replacement && p.embedded_lens.is_some(),
                 replacement,
                 automatic: ids.is_none(),
@@ -343,7 +345,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<Pho
             continue;
         };
         // The file's lookup inputs changed while it was read, so it can't vouch for the new one.
-        let stale = !item.lookup.is_empty() && lookup_key(&s.catalog, root, copies) != item.lookup;
+        let stale = !item.lookup.is_empty() && lookup_key(&s.catalog, root, copies, item.replacement) != item.lookup;
         let fresh = !stale && info.preview_only.is_none();
         // Retries of working profiles must leave them and any pending marker alone on a preview-only or stale read.
         if (item.complete_only || item.replacement) && !fresh {

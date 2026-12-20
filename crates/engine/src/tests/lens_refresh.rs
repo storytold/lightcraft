@@ -1309,6 +1309,7 @@ fn a_replacement_reaches_copies_duplicating_existing_lookup_inputs_during_the_re
     let copies = s.execute("photo.virtualCopy", &json!({"ids": [id.0, 4]})).unwrap();
     let copy = PhotoId(copies["ids"][0].as_u64().unwrap());
     let duplicate = PhotoId(copies["ids"][1].as_u64().unwrap());
+    s.catalog.apply(crate::cmd::missing::relink_op(PhotoId(3), "/photos/elsewhere.cr3")).unwrap();
     let updated = lens(-0.03);
     let info = ProbeInfo { embedded_lens: Some(updated), ..Default::default() };
     let mut found = plan.apply(&mut s, vec![(item, Ok(info))]).unwrap();
@@ -1318,7 +1319,7 @@ fn a_replacement_reaches_copies_duplicating_existing_lookup_inputs_during_the_re
         assert_eq!(lens_of(&s, photo), Some(updated));
     }
     assert_eq!(lens_of(&s, PhotoId(2)), Some(EmbeddedLens { source: LensSource::Chosen, ..lens(-0.04) }));
-    assert_eq!(lens_of(&s, PhotoId(3)), Some(lens(-0.05)));
+    assert_eq!(lens_of(&s, PhotoId(3)), Some(lens(-0.05)), "the copy relinked between its own files keeps its profile");
     assert!(Plan::new(&mut s, &db, None, false).unwrap().is_empty());
 
     let mut plan = Plan::new(&mut s, &db, None, true).unwrap();
