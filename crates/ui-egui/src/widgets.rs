@@ -633,6 +633,11 @@ pub fn text_button_quiet(ui: &mut Ui, id: &str, label: &str, active: bool) -> Te
     text_button::show(ui, id, label, None, active, text_button::Face::Quiet)
 }
 
+/// A [`text_button`] `width` wide instead of as wide as its label, for buttons that share a row.
+pub(crate) fn text_button_wide(ui: &mut Ui, id: &str, label: &str, active: bool, width: f32) -> TextButtonOutput {
+    text_button::show_wide(ui, id, label, None, active, text_button::Face::Filled, Some(width))
+}
+
 /// The one font of small text buttons and segments; anything that plans their width must use it.
 pub(crate) fn text_button_font(ui: &Ui) -> egui::FontId {
     Tokens::role(ui, TypeRole::Label)
@@ -689,6 +694,58 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
             }
         });
     }
+    clicked
+}
+
+/// A joined bar of choices: one rounded outline around all of `items`, a thin divider between neighbours, and the
+/// active one filled. The choices share `width` equally; each is addressable as `button:{id}-{key}`, like
+/// [`segmented`]. Returns the clicked index.
+pub(crate) fn segmented_joined(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<usize>, width: f32) -> Option<usize> {
+    let t = Tokens::get(ui.ctx());
+    let font = text_button_font(ui);
+    let count = items.len().max(1);
+    let (_, bar) = ui.allocate_space(vec2(width, 24.0));
+    let seg_w = bar.width() / count as f32;
+    let radius = 4u8;
+    let mut clicked = None;
+    for (i, (label, key)) in items.iter().enumerate() {
+        let label = crate::i18n::tr(label);
+        let left = bar.left() + seg_w * i as f32;
+        let right = if i + 1 == count { bar.right() } else { left + seg_w };
+        let r = Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom()));
+        let resp = HitArea::new(label.to_string(), ui.scope_id().with(("segment", id, *key)))
+            .widget(format!("button:{id}-{key}"))
+            .selected(active == Some(i))
+            .show_at(ui, r);
+        let fill = if active == Some(i) {
+            t.pressed
+        } else if resp.hovered() {
+            t.hover
+        } else {
+            t.button
+        };
+        // only the bar's two ends are rounded
+        let corners = CornerRadius {
+            nw: if i == 0 { radius } else { 0 },
+            sw: if i == 0 { radius } else { 0 },
+            ne: if i + 1 == count { radius } else { 0 },
+            se: if i + 1 == count { radius } else { 0 },
+        };
+        let p = ui.painter();
+        p.rect_filled(r, corners, fill);
+        p.text(r.center(), Align2::CENTER_CENTER, label, font.clone(), t.text);
+        // the face fills the leaf's focus ring: it goes under it, not over it
+        resp.face_under_ring();
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    let p = ui.painter();
+    for i in 1..count {
+        let x = bar.left() + seg_w * i as f32;
+        p.line_segment([pos2(x, bar.top()), pos2(x, bar.bottom())], Stroke::new(1.0, t.button_border));
+    }
+    p.rect_stroke(bar, CornerRadius::same(radius), Stroke::new(1.0, t.button_border), StrokeKind::Inside);
     clicked
 }
 
@@ -775,6 +832,19 @@ pub(crate) fn menu_dropdown<T: Copy + PartialEq>(ui: &mut Ui, id: &str, label: &
     value_dropdown(ui, id, label, hint, items, current, None)
 }
 
+/// [`boxed_menu_dropdown`] for a menu that has always been `dropdown:{id}` to automation: the boxed face registers as
+/// `dropdown:{id}` (not `combo:{id}`), each live row still as `{id}:{key}`.
+pub(crate) fn boxed_value_menu<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    items: &[(T, &str, &str)],
+    current: T,
+    width: f32,
+) -> Option<T> {
+    value_dropdown(ui, id, label, "", items, current, Some((width, "dropdown")))
+}
+
 /// The same value menu with a boxed face. Registers `combo:{id}` and each live row as `{id}:{key}`.
 pub(crate) fn boxed_menu_dropdown<T: Copy + PartialEq>(
     ui: &mut Ui,
@@ -784,7 +854,7 @@ pub(crate) fn boxed_menu_dropdown<T: Copy + PartialEq>(
     current: T,
     width: f32,
 ) -> Option<T> {
-    value_dropdown(ui, id, label, "", items, current, Some(width))
+    value_dropdown(ui, id, label, "", items, current, Some((width, "combo")))
 }
 
 fn value_dropdown<T: Copy + PartialEq>(
@@ -794,7 +864,7 @@ fn value_dropdown<T: Copy + PartialEq>(
     hint: &str,
     items: &[(T, &str, &str)],
     current: T,
-    box_width: Option<f32>,
+    box_width: Option<(f32, &str)>,
 ) -> Option<T> {
     use craft::ui::contract::overlay::{Trigger, opened_from};
     use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
@@ -803,13 +873,13 @@ fn value_dropdown<T: Copy + PartialEq>(
     let name = crate::i18n::tr(label);
     let active = items.iter().position(|(v, _, _)| *v == current).unwrap_or(0);
     let shown = items.get(active).map_or("", |(_, l, _)| crate::i18n::tr(l));
-    let r = if let Some(width) = box_width {
+    let r = if let Some((width, locator)) = box_width {
         let (_, rect) = ui.allocate_space(vec2(width.min(ui.available_width().max(1.0)), 24.0));
         if measuring(ui) {
             return None;
         }
         let r = menu_field(ui, rect, id, name, shown);
-        register_response(format!("combo:{id}"), r.rect, &r);
+        register_response(format!("{locator}:{id}"), r.rect, &r);
         r
     } else {
         let t = Tokens::get(ui.ctx());
@@ -1155,7 +1225,7 @@ pub mod album_picker;
 pub mod button;
 pub mod date_picker;
 mod menu_field;
-pub(crate) use menu_field::{menu_field, menu_field_with_id};
+pub(crate) use menu_field::{menu_field, menu_field_enabled, menu_field_with_id};
 mod hit_area;
 mod icon_button;
 #[cfg(test)]
