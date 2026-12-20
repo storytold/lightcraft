@@ -338,6 +338,160 @@ fn the_background_preparation_starts_when_culling_and_can_be_stopped() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// #3947: the background build makes standard previews at the size the frontend's Build
+/// Standard-Sized Previews asks for, so that build skips them instead of rendering every one again.
+#[test]
+fn the_background_build_makes_previews_at_the_frontends_standard_size() {
+    let (mut s, root, ids) = library("prep-edge", 3);
+    s.prep.edge = 300;
+    let mode = crate::prep::Mode::Library;
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let b = s.preview_build.clone().expect("culling: the view is prepared");
+    assert!(b.background);
+    assert!(wait_finished(&b), "built");
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    for id in &ids {
+        let p = s.catalog.photo(*id).unwrap().clone();
+        let (w, h) = s.media.rendered.disk().expect("a disk cache").dims(s.view_key(&p, true)).expect("on disk");
+        assert_eq!(w.max(h), 300, "built at the frontend's standard size");
+    }
+    let r = s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids), "edge": 300, "wait": true})).unwrap();
+    assert_eq!(r["skipped"], 3, "the build asked for skips what the background made {r}");
+    // Review on #4096: a new size in the same view is prepared again, at that size
+    let first = s.preview_build.clone().expect("the build asked for");
+    s.prep.edge = 500;
+    s.prep_tick(mode, Some(ids[2]), false);
+    let bigger = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &first)).expect("built again at the new size");
+    assert!(bigger.background);
+    assert!(wait_finished(&bigger), "built");
+    for id in &ids {
+        let p = s.catalog.photo(*id).unwrap().clone();
+        let (w, h) = s.media.rendered.disk().expect("a disk cache").dims(s.view_key(&p, true)).expect("on disk");
+        assert!(w.max(h) > 300, "bigger than the size before");
+    }
+    // a stop from its row still holds for the view, whatever size comes next
+    let hold = crate::prep::TestHold::new();
+    s.prep.edge = 800;
+    s.prep_tick(mode, Some(ids[2]), false);
+    let stopped = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &bigger)).expect("started at the next size");
+    stopped.cancel.store(true, Ordering::Relaxed);
+    drop(hold);
+    assert!(wait_finished(&stopped), "a cancelled build stops");
+    s.prep_tick(mode, Some(ids[2]), false);
+    s.prep.edge = 900;
+    s.prep_tick(mode, Some(ids[1]), false);
+    assert!(same_build(&s, &stopped), "not started again in the view it was stopped in");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Review on #4096: a smaller size (or one within 1 %) is covered by the build that runs: the
+/// same build goes on, and no pass starts over the view once it has finished.
+#[test]
+fn a_smaller_size_keeps_the_running_build_and_starts_no_new_pass() {
+    let (mut s, root, ids) = library("prep-edge-shrink", 3);
+    s.prep.edge = 300;
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let b = s.preview_build.clone().expect("the view is prepared");
+    assert!(b.running());
+    for edge in [299, 200] {
+        s.prep.edge = edge;
+        s.prep_tick(mode, Some(ids[2]), false);
+        assert!(b.running() && !b.cancel.load(Ordering::Relaxed), "a smaller size ({edge}) doesn't stop the build");
+        assert!(same_build(&s, &b), "the same build goes on at {edge}");
+    }
+    drop(hold);
+    assert!(wait_finished(&b), "built");
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    for k in 0..3 {
+        s.prep_tick(mode, Some(ids[k]), false);
+    }
+    assert!(same_build(&s, &b), "no new pass after it finished");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A stop in one view is not forgotten when a new size cancels the pass of another view: going back
+/// to the view stopped in doesn't prepare it again.
+#[test]
+fn a_stop_in_one_view_survives_a_size_change_cancelling_another_views_pass() {
+    let (mut s, root, ids) = library("prep-edge-decline", 4);
+    s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+    let mode = crate::prep::Mode::Library;
+    let tick = |s: &mut Session, k: usize| s.prep_tick(mode, Some(ids[k % 3]), false);
+    // view A (the photos marked): its pass is stopped from its row
+    s.execute("photo.rate", &json!({"ids": [ids[1].0], "rating": 3})).unwrap();
+    let hold = crate::prep::TestHold::new();
+    for k in 0..3 {
+        tick(&mut s, k);
+    }
+    let a = s.preview_build.clone().expect("view A is prepared");
+    a.cancel.store(true, Ordering::Relaxed);
+    drop(hold);
+    assert!(wait_finished(&a), "a cancelled build stops");
+    tick(&mut s, 0);
+    // view B (another photo marked): its pass starts
+    s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 2})).unwrap();
+    let hold = crate::prep::TestHold::new();
+    for k in 0..3 {
+        tick(&mut s, k);
+    }
+    let b = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &a)).expect("view B is prepared");
+    assert!(b.running());
+    // a bigger size cancels B's pass (not the user)
+    s.prep.edge = 500;
+    tick(&mut s, 0);
+    assert!(b.cancel.load(Ordering::Relaxed), "the new size cancelled the pass");
+    drop(hold);
+    assert!(wait_finished(&b), "a cancelled build stops");
+    // back in view A, where the user stopped: not prepared again
+    s.execute("photo.rate", &json!({"ids": [ids[3].0], "rating": 0})).unwrap();
+    for k in 0..6 {
+        tick(&mut s, k);
+    }
+    assert!(same_build(&s, &b), "view A isn't prepared again after the stop");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// CodeRabbit on #4096: a size that changes while a stopped build is still finishing its photos
+/// doesn't undo the stop: the view it was stopped in isn't prepared again at the new size.
+#[test]
+fn a_stop_holds_when_the_size_changes_while_the_build_winds_down() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+    let (mut s, root, ids) = library("prep-edge-stop", 3);
+    s.prep.edge = 300;
+    let mode = crate::prep::Mode::Library;
+    // a lane parked at the gate keeps the build unfinished whatever `cancel` says (the foreground
+    // hold doesn't: its wait gives up once `cancel` is set), so the stop is still winding down
+    // when the size changes; the gate also opens if an assertion below fails
+    let gate = PreviewGate::new();
+    let release = ReleaseOnDrop(gate.clone());
+    test_gate::install(gate.clone());
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    let b = s.preview_build.clone().expect("the view is prepared");
+    assert!(gate.wait_entered(1), "a lane reached its first photo");
+    b.cancel.store(true, Ordering::Relaxed);
+    s.prep.edge = 500;
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(b.running(), "the size changed while the stopped build was still winding down");
+    drop(release);
+    assert!(wait_finished(&b), "a cancelled build stops");
+    for k in 0..3 {
+        s.prep_tick(mode, Some(ids[k]), false);
+    }
+    assert!(same_build(&s, &b), "not started again at the new size in the view it was stopped in");
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// A library whose view was prepared isn't gone over again when it is opened (issue #5138): a
 /// spread of its previews is looked at, not every photo's. A preview lost outside that spread
 /// doesn't start the whole background build again; the photo is rendered when it is shown.
