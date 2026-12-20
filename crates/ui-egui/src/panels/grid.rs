@@ -589,7 +589,8 @@ pub(crate) fn follow_active(ctx: &egui::Context, key: egui::Id, now: Seen) -> Fo
 /// sits in a different library source (another album) (#1142); a new order alone is [`Follow::NewOrder`].
 pub(crate) fn follow_changed(was: Seen, drawn: u64, now: Seen, pass: u64) -> Follow {
     // another grouping counts when the choice changed and what it comes to at this size did too
-    // (`Day` picked while `Auto` already shows days lays out nothing again)
+    // (`Month` picked while `Auto` already comes to months lays out nothing again; `Day` is not `Auto`
+    // at day size, which folds sparse neighbouring days into one header)
     let regrouped = was.group != now.group && was.shown != now.shown;
     if was.active != now.active || was.source != now.source || drawn + 1 < pass {
         Follow::Active
@@ -1865,9 +1866,15 @@ mod tests {
         assert_eq!(new_order(at(sort, all, true), at(flipped, all, true)), Follow::NewOrder);
         assert_eq!(new_order(at(sort, all, true), at(regrouped, all, true)), Follow::NewOrder, "another grouping lays the photos out again");
         let days = Sort { group: GroupBy::Day, ..sort };
-        assert_eq!(new_order(at(sort, all, true), at(days, all, true)), Follow::Stay, "Day while Auto already shows days changes nothing");
-        assert_eq!(new_order(at(days, all, true), at(sort, all, true)), Follow::Stay, "and back");
+        // `Auto` at day size folds sparse neighbouring days into one header and `Day` does not
+        assert_eq!(new_order(at(sort, all, true), at(days, all, true)), Follow::NewOrder, "Day lays out differently from Auto at day size");
+        assert_eq!(new_order(at(days, all, true), at(sort, all, true)), Follow::NewOrder, "and back");
         assert_eq!(new_order(at(sort, all, true), at(Sort { group: GroupBy::Month, ..sort }, all, true)), Follow::NewOrder);
+        // at 120 points `Auto` comes to months: picking Month then lays out nothing again
+        let months = Sort { group: GroupBy::Month, ..sort };
+        let small = |sort: Sort| Seen::of(&sort, all, None, Some(120.0));
+        assert_eq!(new_order(small(sort), small(months)), Follow::Stay, "Month while Auto already shows months changes nothing");
+        assert_eq!(new_order(small(months), small(sort)), Follow::Stay, "and back");
         // dragging the thumbnail-size slider moves what `Auto` comes to (days, then months) without choosing
         // anything else: the same choice is not another grouping
         let resized = |size: f32| Seen::of(&sort, all, None, Some(size));
