@@ -335,7 +335,7 @@ fn open_recent_library_says_it_is_opening_before_it_opens() {
     let submenu = find(&h, "menu-level:2")[0];
     // the submenu lists the recent libraries in order (the open one too)
     let nth = h.app.ui.settings.recent_libraries.iter().position(|r| std::path::Path::new(r) == second).expect("second is recent");
-    let mut items: Vec<_> = find(&h, "menuitem:app.openLibrary").into_iter().filter(|r| submenu.contains_rect(*r)).collect();
+    let mut items: Vec<_> = find(&h, "menuitem:app.openLibrary").into_iter().filter(|r| submenu.intersects(*r)).collect();
     items.sort_by(|a, b| a.top().total_cmp(&b.top()));
     let item = items[nth];
     let at = item.center();
