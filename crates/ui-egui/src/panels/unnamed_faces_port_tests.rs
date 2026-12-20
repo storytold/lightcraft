@@ -38,6 +38,7 @@ impl Panel {
             total: 3,
             ready: true,
             ordered: true,
+            ordering: false,
             faces: (0..3)
                 .map(|index| UnnamedFace {
                     photo: photo.0,
@@ -47,8 +48,7 @@ impl Panel {
                 })
                 .collect(),
         };
-        let scope = app.caches.people_scope(&app.session);
-        app.caches.unnamed = Some((app.session.catalog.revision, scope, app.caches.faces_indexed, 0.0, Arc::new(list.clone())));
+        app.caches.unnamed = Some((Asked::now(&mut app, 0.0), Arc::new(list.clone())));
         let view = HeadlessView::new();
         app.install_framework(&view.ctx);
         Self { app, view, list, now: 0.0, rects: vec![], hits: vec![], elements: vec![] }
@@ -189,6 +189,21 @@ fn unnamed_port_open_settings_only_when_detection_is_off_and_list_is_empty() {
         let text = p.view.painted_text().join(" ");
         assert!(text.contains(if pending > 0 { "Looking through your photos" } else { "No unnamed faces" }), "{text}");
     }
+}
+
+#[test]
+fn until_the_first_order_is_ready_the_section_says_so_and_offers_nothing_to_select() {
+    let mut p = Panel::new();
+    p.list.ordered = false;
+    p.list.ordering = true;
+    p.frame(vec![], Pass::Real);
+    assert!(p.view.painted_text().join(" ").contains("Putting the faces in order"));
+    assert!(!p.rects.iter().any(|(id, _)| id == "unnamed:selectAll"));
+    // a newer order being worked out leaves the last one on screen
+    p.list.ordered = true;
+    p.frame(vec![], Pass::Real);
+    assert!(p.view.painted_text().join(" ").contains("Faces that look alike are next to each other"));
+    p.target("unnamed:selectAll");
 }
 
 #[test]

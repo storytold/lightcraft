@@ -329,6 +329,13 @@ To name a group: click faces to select them (Shift-click selects a range, **Sele
 name in the bar that appears (people already named complete as you type), press Enter: all of them are named at once, as
 one undo step. Selecting names nothing.
 
+The faces are put in order on a thread of their own, so the window never waits for it. After an edit the last finished
+order stays on screen, without the faces just named, until the new one comes in; opening People before there is an order
+says "Putting the faces in order…" until the first one is ready. A run reuses the last one's comparisons with the
+named people and redoes only those that changed: after a naming, the unnamed faces are compared with that person again
+and with nobody else. The look-alike order is worked out again in full whenever the set of unnamed faces changes. While the scan runs, the list
+takes in what the scan found at most every ten seconds, and at once when the scan is done.
+
 The cards and the unnamed faces are those of the photos the view shows: the source chosen in the sidebar (a folder, an
 album, Picks, Recently Added…), whose name follows the **Named People** title, narrowed by the filter bar (a date, a
 rating, a keyword…; a person filter aside). Show a shoot's folder to name the faces in it. All Photos, Missing Photos and
@@ -408,7 +415,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?, wait?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does; `wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

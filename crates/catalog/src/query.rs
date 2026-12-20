@@ -687,14 +687,45 @@ impl Filter {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many name comparisons were handed to the Unicode lower-casing (`cmp_name` on this thread).
+    pub(crate) static CASE_FOLDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// File name order, without allocating: letters ignore case (per-character `char::to_lowercase`) and
 /// a run of digits counts as one number, so `IMG_2.jpg` comes before `IMG_10.jpg` (#4881). Numbers
 /// of any length compare, as no run is parsed into an integer. Where two names differ only in
 /// leading zeros (`a1`, `a01`), the one with fewer comes first.
+///
+/// A sort by file name compares nothing else, and a sort by a date comes to the names of the photos that tie on it (a
+/// burst, one import batch), so walking two `to_lowercase` iterators was most of what sorting a big library by name
+/// cost. An ASCII letter lower-cases to the one ASCII letter that `eq_ignore_ascii_case` says it is, so the names'
+/// common start (bytes equal but for ASCII case) is skipped byte by byte, back to the start of a run of digits it ends
+/// in (a number is compared whole); the rest is compared in ASCII lower case when it is ASCII in both names, and only
+/// otherwise through the Unicode tables. The order is the same as comparing the whole names through the tables.
 pub fn cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let mut same = ab.iter().zip(bb).take_while(|(x, y)| x.is_ascii() && x.eq_ignore_ascii_case(y)).count();
+    // (the skipped bytes are ASCII, so every point in them is a character boundary)
+    while same > 0 && ab.get(same - 1).is_some_and(u8::is_ascii_digit) {
+        same -= 1;
+    }
+    let (rest_a, rest_b) = (a.get(same..).unwrap_or_default(), b.get(same..).unwrap_or_default());
+    if rest_a.is_ascii() && rest_b.is_ascii() {
+        let lower = |c: u8| char::from(c.to_ascii_lowercase());
+        return cmp_natural(rest_a.bytes().map(lower), rest_b.bytes().map(lower));
+    }
+    #[cfg(test)]
+    CASE_FOLDED.with(|n| n.set(n.get() + 1));
+    cmp_natural(rest_a.chars().flat_map(char::to_lowercase), rest_b.chars().flat_map(char::to_lowercase))
+}
+
+/// [`cmp_name`] of two names already in lower case, character by character.
+pub(crate) fn cmp_natural(x: impl Iterator<Item = char>, y: impl Iterator<Item = char>) -> std::cmp::Ordering {
     use std::cmp::Ordering::{Equal, Greater, Less};
-    let mut x = a.chars().flat_map(char::to_lowercase).peekable();
-    let mut y = b.chars().flat_map(char::to_lowercase).peekable();
+    let mut x = x.peekable();
+    let mut y = y.peekable();
     // the first difference in leading zeros, said only when the names are otherwise the same
     let mut zeros = Equal;
     loop {
@@ -747,6 +778,87 @@ fn cmp_number(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NamePart {
+    Char(char),
+    Num { digits: String, zeros: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NameKey(Vec<NamePart>);
+
+impl NameKey {
+    pub(crate) fn new(s: &str) -> Self {
+        let mut parts = Vec::new();
+        let mut it = s.chars().flat_map(char::to_lowercase).peekable();
+        while let Some(&c) = it.peek() {
+            if c.is_ascii_digit() {
+                let mut zeros = 0;
+                while it.next_if_eq(&'0').is_some() {
+                    zeros += 1;
+                }
+                let mut digits = String::new();
+                while let Some(d) = it.next_if(char::is_ascii_digit) {
+                    digits.push(d);
+                }
+                parts.push(NamePart::Num { digits, zeros });
+            } else {
+                parts.push(NamePart::Char(c));
+                it.next();
+            }
+        }
+        Self(parts)
+    }
+
+    fn first_char(&self, idx: usize) -> Option<char> {
+        match self.0.get(idx)? {
+            NamePart::Char(c) => Some(*c),
+            NamePart::Num { zeros, digits } => {
+                if *zeros > 0 {
+                    Some('0')
+                } else {
+                    digits.chars().next()
+                }
+            }
+        }
+    }
+}
+
+impl Ord for NameKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        let mut zeros_tie = Equal;
+        let len = self.0.len().max(other.0.len());
+        for i in 0..len {
+            match (self.0.get(i), other.0.get(i)) {
+                (None, None) => return zeros_tie,
+                (None, Some(_)) => return Less,
+                (Some(_), None) => return Greater,
+                (Some(NamePart::Num { digits: da, zeros: za }), Some(NamePart::Num { digits: db, zeros: zb })) => {
+                    let by_val = da.len().cmp(&db.len()).then_with(|| da.cmp(db));
+                    if by_val != Equal {
+                        return by_val;
+                    }
+                    zeros_tie = zeros_tie.then(za.cmp(zb));
+                }
+                _ => {
+                    let (Some(ca), Some(cb)) = (self.first_char(i), other.first_char(i)) else { continue };
+                    if ca != cb {
+                        return ca.cmp(&cb);
+                    }
+                }
+            }
+        }
+        zeros_tie
+    }
+}
+
+impl PartialOrd for NameKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 impl Catalog {
     /// Photos matching `filter`, in `sort` order (ties broken by file name, then id).
     pub fn query(&self, filter: &Filter, sort: &Sort) -> Vec<PhotoId> {
@@ -766,7 +878,16 @@ impl Catalog {
             .map(|p| p.as_ref())
             .filter(|p| filter.matches_in(p, self, &prepared) || (keep.contains(&p.id) && within.matches_in(p, self, &within_prepared)))
             .collect();
-        v.sort_by(|a, b| sort.order(a, b));
+        if sort.key == SortKey::FileName {
+            // `Sort::order` for `FileName` is (`cmp_name`, id), reversed when descending. Ids are
+            // unique, so that order is total and descending is exactly the reverse of ascending.
+            v.sort_by_cached_key(|p| (NameKey::new(&p.file_name), p.id));
+            if !sort.ascending {
+                v.reverse();
+            }
+        } else {
+            v.sort_by(|a, b| sort.order(a, b));
+        }
         v.into_iter().map(|p| p.id).collect()
     }
 
