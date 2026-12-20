@@ -1202,6 +1202,41 @@ pub fn footprint(f: &Finding, min_r: f32, max_r: f32) -> Vec<Piece> {
     mine
 }
 
+/// Discs a heal source must stay clear of, in buckets of [`Discs::CELL`] pixels.
+pub struct Discs {
+    grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>>,
+    /// The largest radius.
+    max: f32,
+}
+
+impl Discs {
+    const CELL: f32 = 64.0;
+
+    /// `discs`: `(x, y, radius)`.
+    pub fn new(discs: impl Iterator<Item = (f32, f32, f32)>) -> Self {
+        let mut grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>> = HashMap::new();
+        let mut max = 1.0f32;
+        for d in discs {
+            max = max.max(d.2);
+            grid.entry(Self::bucket((d.0, d.1))).or_default().push(d);
+        }
+        Discs { grid, max }
+    }
+
+    fn bucket(q: (f32, f32)) -> (i32, i32) {
+        ((q.0 / Self::CELL) as i32, (q.1 / Self::CELL) as i32)
+    }
+
+    /// Whether a disc of radius `r` at `q` stays two pixels away from all of them.
+    pub fn clear(&self, q: (f32, f32), r: f32) -> bool {
+        let reach = ((self.max + r + 2.0) / Self::CELL).ceil() as i32;
+        let (cx, cy) = Self::bucket(q);
+        (-reach..=reach)
+            .flat_map(|dy| (-reach..=reach).map(move |dx| (cx + dx, cy + dy)))
+            .all(|cell| self.grid.get(&cell).is_none_or(|discs| discs.iter().all(|o| (o.0 - q.0).hypot(o.1 - q.1) >= o.2 + r + 2.0)))
+    }
+}
+
 /// Spots for `findings` (see [`footprint`]), each with its source. `keep` takes each piece and returns
 /// the parts of it to keep (none drops it, a clip returns a part), before its source is chosen. At
 /// most `max_spots` come back (a finding is never cut), strongest first; the second value counts the
@@ -1218,17 +1253,9 @@ pub fn pieces(
     keep: &dyn Fn(Piece) -> Vec<Piece>,
     apart: &dyn Fn(&Piece, (f32, f32)) -> bool,
 ) -> (Vec<Piece>, usize, usize) {
-    let cell = 64.0f32;
-    let mut grid: HashMap<(i32, i32), Vec<(f32, f32, f32)>> = HashMap::new();
-    let mut rmax = 1.0f32;
-    for p in findings.iter().chain(avoid).flat_map(|f| footprint(f, min_r, max_r)) {
-        rmax = rmax.max(p.radius);
-        for q in &p.points {
-            grid.entry(((q.0 / cell) as i32, (q.1 / cell) as i32)).or_default().push((q.0, q.1, p.radius));
-        }
-    }
+    let footprints = findings.iter().chain(avoid).flat_map(|f| footprint(f, min_r, max_r));
+    let defects = Discs::new(footprints.flat_map(|p| p.points.into_iter().map(move |q| (q.0, q.1, p.radius))));
     let scan = Scan::measure(src);
-    let reach = ((2.0 * rmax + 2.0) / cell).ceil() as i32;
     let size = (src.width as f32, src.height as f32);
     let mut all: Vec<Piece> = Vec::new();
     let (mut capped, mut unsourced) = (0, 0);
@@ -1241,7 +1268,7 @@ pub fn pieces(
         // (the sources first: a piece without one takes no place under the limit)
         let wanted = mine.len();
         mine.retain_mut(|p| {
-            p.offset = choose_offset(&scan, p, &grid, reach, cell, size, apart);
+            p.offset = choose_offset(&scan, p, &defects, size, apart);
             p.offset.is_some()
         });
         unsourced += wanted - mine.len();
@@ -1255,37 +1282,14 @@ pub fn pieces(
 }
 
 /// Where the source of `p` lies from it: beside a stroke, around a dot, and around a stroke with no
-/// room beside it. `None` when every place tried leaves the scan or meets a defect of `grid`.
-fn choose_offset(
-    scan: &Scan<'_>,
-    p: &Piece,
-    grid: &HashMap<(i32, i32), Vec<(f32, f32, f32)>>,
-    reach: i32,
-    cell: f32,
-    (w, h): (f32, f32),
-    apart: &dyn Fn(&Piece, (f32, f32)) -> bool,
-) -> Option<(f32, f32)> {
+/// room beside it. `None` when every place tried leaves the scan or meets one of `defects`.
+fn choose_offset(scan: &Scan<'_>, p: &Piece, defects: &Discs, (w, h): (f32, f32), apart: &dyn Fn(&Piece, (f32, f32)) -> bool) -> Option<(f32, f32)> {
     let r = p.radius;
     let n = p.points.len();
     let sample: Vec<(f32, f32)> = (0..n.min(6)).map(|i| p.points[if n <= 6 { i } else { i * (n - 1) / 5 }]).collect();
     let stroke = n >= 2;
     let (a, b) = (p.points[0], p.points[n - 1]);
     let tl = (b.0 - a.0).hypot(b.1 - a.1);
-    let clear = |q: (f32, f32)| -> bool {
-        let (cx, cy) = ((q.0 / cell) as i32, (q.1 / cell) as i32);
-        for dy in -reach..=reach {
-            for dx in -reach..=reach {
-                if let Some(v) = grid.get(&(cx + dx, cy + dy)) {
-                    for o in v {
-                        if (o.0 - q.0).hypot(o.1 - q.1) < o.2 + r + 2.0 {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-        true
-    };
     let context = |q: (f32, f32), normals: Option<(f32, f32)>| -> f32 {
         let mut s = 0.0;
         let mut m = 0;
@@ -1322,7 +1326,7 @@ fn choose_offset(
                 // every dab of the source, not only the sampled ones, stays on the scan and off the defects
                 let fits = |q: &(f32, f32)| {
                     let m = (q.0 + o.0, q.1 + o.1);
-                    m.0 >= r + 2.0 && m.1 >= r + 2.0 && m.0 <= w - r - 2.0 && m.1 <= h - r - 2.0 && clear(m)
+                    m.0 >= r + 2.0 && m.1 >= r + 2.0 && m.0 <= w - r - 2.0 && m.1 <= h - r - 2.0 && defects.clear(m, r)
                 };
                 if !p.points.iter().all(fits) || !apart(p, o) {
                     continue;
