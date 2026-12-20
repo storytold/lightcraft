@@ -425,7 +425,7 @@ fn disk_of(folder: &Path) -> Option<Disk> {
     let canonical = std::fs::canonicalize(folder).ok()?;
     // FILE_FLAG_BACKUP_SEMANTICS allows a handle to a directory.
     let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0200_0000).open(&canonical).ok()?;
-    let device = u64::from(winapi_util::file::information(&handle).ok()?.volume_serial_number());
+    let device = winapi_util::file::information(&handle).ok()?.volume_serial_number();
     Some(Disk { canonical, device })
 }
 
