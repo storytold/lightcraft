@@ -791,18 +791,19 @@ impl LightcraftApp {
         }
     }
 
-    /// A visibility-deferred build only reports failures.
+    /// A cancelled build or one interrupted by visibility deferral only reports failures.
     fn build_message(b: &lightcraft_engine::cmd::previews::PreviewBuild) -> Option<String> {
         use std::sync::atomic::Ordering;
+        let done = b.done.load(Ordering::Relaxed);
         let failed = b.failed.load(Ordering::Relaxed);
         let error = b.error();
-        if b.deferred_for_visibility() && error.is_none() {
+        let interrupted = b.cancel.load(Ordering::Relaxed) || (b.deferred_for_visibility() && done < b.total);
+        if interrupted && error.is_none() {
             return (failed > 0).then(|| {
                 let plural = crate::i18n::plural_s(failed);
                 crate::i18n::tr_format!("Couldn't render previews for {failed} photo{plural}", failed = failed, plural = plural)
             });
         }
-        let done = b.done.load(Ordering::Relaxed);
         let plural = crate::i18n::plural_s(done);
         let mut msg = match (error, b.what) {
             (Some(e), what) => {

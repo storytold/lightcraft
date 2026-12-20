@@ -692,7 +692,7 @@ pub struct Session {
     /// The long edge (px) the loupe renders at on this screen, as the frontend last said
     /// (0: not known). Standard previews are built at least this big, so the loupe can use them.
     pub loupe_edge: usize,
-    /// Builds that ended and were replaced by the next one before a frontend announced them
+    /// Builds that were replaced before a frontend announced them, including builds still draining
     /// ([`Session::take_unreported_builds`]).
     unreported_builds: Vec<std::sync::Arc<cmd::previews::PreviewBuild>>,
     /// Develop defaults applied on import (persisted in prefs.json).
@@ -959,8 +959,7 @@ impl Session {
         }
     }
 
-    /// A build that ended is replaced by the next one before a frontend announced it: keep it (at most 16; the oldest
-    /// goes first) for [`Session::take_unreported_builds`].
+    /// Keep a displaced build for [`Session::take_unreported_builds`], evicting the oldest at capacity.
     pub(crate) fn keep_unreported_build(&mut self, build: std::sync::Arc<cmd::previews::PreviewBuild>) {
         const KEEP: usize = 16;
         if self.unreported_builds.len() >= KEEP {
@@ -969,10 +968,10 @@ impl Session {
         self.unreported_builds.push(build);
     }
 
-    /// The builds that ended and were replaced before a frontend announced them, oldest first, once. The frontend
-    /// announces each (and sets its `reported`) like the current build's end.
+    /// Take finished displaced builds once, in queue order. Builds still draining stay queued. The frontend announces
+    /// each (and sets its `reported`) like the current build's end.
     pub fn take_unreported_builds(&mut self) -> Vec<std::sync::Arc<cmd::previews::PreviewBuild>> {
-        std::mem::take(&mut self.unreported_builds)
+        self.unreported_builds.extract_if(.., |build| build.finished.load(std::sync::atomic::Ordering::Acquire)).collect()
     }
 
     /// Start the tasks waiting in line whose lane is free ([`crate::activity`]), each by running the command it was

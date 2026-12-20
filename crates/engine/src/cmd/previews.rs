@@ -27,8 +27,8 @@ pub struct PreviewBuild {
     /// Stop admitting work when the desktop hides, independently of the activity row's cancel flag.
     pub(crate) deferred_for_visibility: AtomicBool,
     pub finished: AtomicBool,
-    /// A frontend announced how it ended (the app's toast); one that ended and was not announced is kept when the next
-    /// build replaces it ([`Session::take_unreported_builds`]).
+    /// A frontend announced how it ended (the app's toast). A displaced build is kept for reporting while this is false
+    /// ([`Session::take_unreported_builds`]).
     pub reported: AtomicBool,
     /// Damaged smart previews rebuilt (Build Smart Previews only).
     pub repaired: AtomicUsize,
@@ -368,15 +368,16 @@ impl Drop for Running {
     }
 }
 
-/// Make `state` the session's current build. A build that ended and was not announced yet ([`PreviewBuild::reported`])
-/// is kept for the frontend to announce ([`Session::take_unreported_builds`]), so that starting the next one right
-/// after it (as a build waiting in line does) does not lose its result, its failed count or its error.
-fn set_current(s: &mut Session, state: Arc<PreviewBuild>) {
+/// Install a successfully launched build and stop any background work it replaces. Keep the displaced build for
+/// reporting even if it is still draining.
+fn set_current(s: &mut Session, state: Arc<PreviewBuild>, gives_way: Option<Arc<PreviewBuild>>) {
     if let Some(old) = s.preview_build.replace(state)
-        && old.finished.load(Ordering::Relaxed)
         && !old.reported.load(Ordering::Relaxed)
     {
         s.keep_unreported_build(old);
+    }
+    if let Some(build) = gives_way {
+        s.yield_preview_build(&build);
     }
 }
 
@@ -904,9 +905,6 @@ fn launch_build(
     adopted: Option<(TaskGuard, Arc<AtomicBool>)>,
 ) -> Result<Value> {
     let (edge, background, force, row, wait, from) = (launch.edge, launch.background, launch.force, launch.row, launch.wait, launch.from);
-    // the background build stays the session's until this one has started (a worker that can't
-    // start leaves it running and in place: CodeRabbit on #3544)
-    let previous = s.preview_build.clone();
     let order = jobs.iter().map(|j| j.0).collect();
     let (adopted_task, cancel) = adopted.map_or_else(|| (None, Arc::default()), |(task, cancel)| (Some(task), cancel));
     #[cfg_attr(not(test), allow(unused_mut))]
@@ -919,7 +917,6 @@ fn launch_build(
     if let Some((at, backward)) = from {
         state.focus_on(at, backward);
     }
-    set_current(s, state.clone());
     let task = match adopted_task {
         Some(task) => {
             task.progress(0, state.total as u64);
@@ -933,9 +930,7 @@ fn launch_build(
     let light = s.prep.light.clone();
     let work = move || run_all(jobs, &run.state, run.task.as_ref(), lanes, force, &light);
     if wait {
-        if let Some(build) = gives_way {
-            s.yield_preview_build(&build);
-        }
+        set_current(s, state.clone(), gives_way);
         work();
         return Ok(state.json());
     }
@@ -952,19 +947,9 @@ fn launch_build(
         };
         #[cfg(not(test))]
         let started = std::thread::Builder::new().name("lc-build-previews".into()).spawn(work);
-        if let Err(e) = started {
-            // never started: not left "running", which would hold every later build back, and the
-            // build it was to replace carries on
-            state.finished.store(true, Ordering::Release);
-            s.preview_build = previous;
-            return Err(bad(C, format!("could not start: {e}")));
-        }
-        if let Some(build) = gives_way {
-            s.yield_preview_build(&build);
-        }
+        drop(started.map_err(|e| bad(C, format!("could not start: {e}")))?);
+        set_current(s, state.clone(), gives_way);
     }
-    #[cfg(target_arch = "wasm32")]
-    let _ = previous;
     Ok(state.json())
 }
 
@@ -1201,8 +1186,6 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
     let custom = s.smart_previews_dir.is_some();
     if background {
         let state = Arc::new(PreviewBuild { total: jobs.len(), what, ..Default::default() });
-        let previous = s.preview_build.clone();
-        set_current(s, state.clone());
         // (this build always has its row)
         let run = Running { task: Some(task_for(s, &state)), state: state.clone() };
         let work = move || {
@@ -1221,16 +1204,8 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         };
         #[cfg(not(test))]
         let started = std::thread::Builder::new().name("lc-smart-previews".into()).spawn(work);
-        if let Err(e) = started {
-            // never started: not left "running", and the background build it was to replace carries on
-            // (CodeRabbit on #3077)
-            state.finished.store(true, Ordering::Release);
-            s.preview_build = previous;
-            return Err(bad(C, format!("could not start: {e}")));
-        }
-        if let Some(build) = gives_way {
-            s.yield_preview_build(&build);
-        }
+        drop(started.map_err(|e| bad(C, format!("could not start: {e}")))?);
+        set_current(s, state.clone(), gives_way);
         return Ok(state.json());
     }
     let r = smart_run(&dir, custom, discard, jobs, None).map_err(|e| bad(C, e))?;

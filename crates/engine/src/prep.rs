@@ -649,21 +649,8 @@ impl Session {
         if !wanted {
             self.prep.deferred = None;
         }
-        // the running build: re-aimed at the user, stopped when switched off
-        if let Some(b) = self.prep.build.clone() {
-            // Acquire pairs with the worker's publication of the final progress counts.
-            if !b.finished.load(Ordering::Acquire) {
-                if hidden {
-                    // Already admitted photos can finish. The task's row wakes the app when it goes away.
-                    if !b.cancel.load(Ordering::Relaxed) && !b.deferred_for_visibility.swap(true, Ordering::Relaxed) && wanted {
-                        self.prep.deferred = self.prep.started_for.zip(self.prep.started_view).map(|((sig, _), view)| Deferred { sig, view });
-                    }
-                } else if !b.deferred_for_visibility() {
-                    self.update_prep_build(&b, wanted, want.scope, at, backward);
-                }
-                return;
-            }
-            self.finish_prep_build(&b, wanted);
+        if self.poll_prep_build(wanted, want.scope, at, backward, hidden) {
+            return;
         }
         if !wanted {
             self.drop_plan();
@@ -800,6 +787,30 @@ impl Session {
         if self.prep.edge > 0 { self.prep.edge } else { crate::cmd::previews::standard_edge(self) }
     }
 
+    /// Process the automatic build, returning whether its worker is still running.
+    fn poll_prep_build(&mut self, wanted: bool, scope: Scope, at: Option<PhotoId>, backward: bool, hidden: bool) -> bool {
+        let Some(build) = self.prep.build.clone() else { return false };
+        // Acquire pairs with the worker's publication of the final progress counts.
+        if build.finished.load(Ordering::Acquire) {
+            self.finish_prep_build(&build, wanted);
+            return false;
+        }
+        if !wanted {
+            // Leave the view attached if the user stopped the build first.
+            if !build.cancel.swap(true, Ordering::Relaxed) {
+                self.prep.started_for = None;
+            }
+        } else if hidden {
+            // Already admitted photos can finish. The task's row wakes the app when it goes away.
+            if !build.cancel.load(Ordering::Relaxed) && !build.deferred_for_visibility.swap(true, Ordering::Relaxed) {
+                self.prep.deferred = self.prep.started_for.zip(self.prep.started_view).map(|((sig, _), view)| Deferred { sig, view });
+            }
+        } else if !build.deferred_for_visibility() {
+            self.update_prep_build(&build, scope, at, backward);
+        }
+        true
+    }
+
     /// Record a completed view or preserve eligibility for interrupted work.
     fn finish_prep_build(&mut self, b: &Arc<PreviewBuild>, wanted: bool) {
         self.prep.build = None;
@@ -832,11 +843,9 @@ impl Session {
         }
         if b.cancel.load(Ordering::Relaxed) {
             // Prep clears `started_for` when it wins cancellation. An earlier user stop stays with its view.
-            if wanted && let Some((sig, _)) = self.prep.started_for {
+            if let Some((sig, _)) = self.prep.started_for {
                 self.prep.deferred = None;
                 self.prep.declined_for = Some(sig);
-            } else {
-                self.prep.started_for = None;
             }
         } else if mine
             && wanted
@@ -855,13 +864,7 @@ impl Session {
         }
     }
 
-    fn update_prep_build(&mut self, build: &Arc<PreviewBuild>, wanted: bool, scope: Scope, at: Option<PhotoId>, backward: bool) {
-        if !wanted {
-            if !build.cancel.swap(true, Ordering::Relaxed) {
-                self.prep.started_for = None;
-            }
-            return;
-        }
+    fn update_prep_build(&mut self, build: &Arc<PreviewBuild>, scope: Scope, at: Option<PhotoId>, backward: bool) {
         // Hold before checking the view, and only release a worker whose jobs are still current.
         let scanning = self.face_scan_running();
         if scanning {

@@ -2817,20 +2817,29 @@ fn only_an_online_only_failure_is_asked_again() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_visibility_deferred_build_refreshes_thumbnails_and_reports_only_failures() {
+fn a_visibility_deferred_build_refreshes_thumbnails_and_reports_completion_or_failures() {
     use crate::{headless::test_wait, tests_fixtures::SyntheticLibrary};
     use lightcraft_engine::prep::{Mode, STEPS_BEFORE_BUILD};
+    use serde_json::json;
     use std::sync::{Mutex, atomic::Ordering, mpsc};
     use std::time::{Duration, Instant};
 
     let photos = SyntheticLibrary::with_photos("deferred-build-results", 4);
     let timeout = test_wait(Duration::from_secs(10));
-    for (decode_fails, build_error) in [(false, None), (true, None), (true, Some("preview worker unavailable"))] {
+    for (single_photo, decode_fails, build_error) in
+        [(false, false, None), (false, true, None), (false, true, Some("preview worker unavailable")), (true, false, None)]
+    {
         let dir = tempfile::tempdir().unwrap();
         let mut session = Session::new().with_fs();
         session.open_library(dir.path(), false).unwrap();
-        session.execute("library.import", &serde_json::json!({"paths": photos.paths()})).unwrap();
-        session.execute("denoise.pump", &serde_json::json!({"pace": "pause"})).unwrap();
+        session.execute("library.import", &json!({"paths": photos.paths()})).unwrap();
+        session.execute("denoise.pump", &json!({"pace": "pause"})).unwrap();
+        let ids = session.visible().to_vec();
+        let id = ids[0];
+        if single_photo {
+            session.execute("photo.rate", &json!({"ids": [id.0], "rating": 1})).unwrap();
+            session.execute("prefs.setBackgroundPrep", &json!({"library": true, "settings": {"library": {"scope": "marked"}}})).unwrap();
+        }
 
         let (entered, decoding) = mpsc::channel();
         let (release, gate) = mpsc::channel::<()>();
@@ -2845,9 +2854,8 @@ fn a_visibility_deferred_build_refreshes_thumbnails_and_reports_only_failures() 
         }));
 
         let mut app = crate::LightcraftApp::new(session, crate::Services::default());
-        let ids = app.session.visible().to_vec();
-        for &id in &ids[..STEPS_BEFORE_BUILD] {
-            app.session.prep_tick(Mode::Library, Some(id), false);
+        for &at in &ids[..STEPS_BEFORE_BUILD] {
+            app.session.prep_tick(Mode::Library, Some(at), false);
         }
         let build = app.session.preview_build.clone().expect("automatic preview preparation started");
         decoding.recv_timeout(timeout).expect("an admitted photo began decoding");
@@ -2857,7 +2865,6 @@ fn a_visibility_deferred_build_refreshes_thumbnails_and_reports_only_failures() 
             *build.error.lock().unwrap() = Some(error.into());
         }
 
-        let id = ids[0];
         let cloud = lightcraft_engine::media::ONLINE_ONLY;
         app.renderer.failed.insert(Slot::Thumb(id), (7, cloud.into(), app.renderer.catalog_rev, id));
         let ctx = egui::Context::default();
@@ -2870,7 +2877,12 @@ fn a_visibility_deferred_build_refreshes_thumbnails_and_reports_only_failures() 
             assert!(start.elapsed() < timeout, "the deferred build did not drain");
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!((1..build.total).contains(&build.done.load(Ordering::Relaxed)), "hiding interrupted the build after some work");
+        let done = build.done.load(Ordering::Relaxed);
+        if single_photo {
+            assert_eq!((done, build.total), (1, 1), "the last photo finished while hidden");
+        } else {
+            assert!((1..build.total).contains(&done), "hiding interrupted the build after some work");
+        }
         app.tick_preview_builds(&ctx);
         assert!(app.renderer.thumb_failure(id).is_none(), "the cell can check the thumbnail cache again");
         let toast = app.ui.toast.take().map(|t| t.0);
@@ -2885,6 +2897,8 @@ fn a_visibility_deferred_build_refreshes_thumbnails_and_reports_only_failures() 
                 let plural = crate::i18n::plural_s(failed);
                 assert_eq!(toast, format!("Couldn't render previews for {failed} photo{plural}"));
             }
+        } else if single_photo {
+            assert_eq!(toast.as_deref(), Some("Previews ready for 1 photo"));
         } else {
             assert!(toast.is_none(), "the interrupted build has no success toast");
         }

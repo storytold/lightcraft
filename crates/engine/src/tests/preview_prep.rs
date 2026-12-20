@@ -1187,6 +1187,56 @@ fn hiding_an_active_build_stops_it_and_honors_cancellation_while_it_drains() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn disabling_automatic_preparation_cancels_hidden_work_without_resuming_in_the_grid() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for (defer_first, user_cancel, settings) in
+        [(false, false, json!({"previews": false})), (true, false, json!({"scope": "onScreen"})), (true, true, json!({"previews": false}))]
+    {
+        let (mut s, root, ids) = library("prep-hidden-disabled", 4);
+        let original = s.prep_settings();
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1), "an admitted photo keeps the build running");
+        if defer_first {
+            s.defer_prep(mode);
+            assert!(build.deferred_for_visibility() && !build.cancel.load(Ordering::Relaxed));
+        }
+        if user_cancel {
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+        }
+
+        s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": settings}})).unwrap();
+        if defer_first {
+            s.prep_tick(mode, None, false);
+        } else {
+            s.defer_prep(mode);
+        }
+        assert!(build.cancel.load(Ordering::Relaxed), "the settings change cancels on the next tick");
+        drop(gate);
+        assert!(wait_finished(&build));
+        s.prep_tick(mode, None, false);
+
+        s.set_prep_settings(original, false).unwrap();
+        s.prep_tick(mode, None, false);
+        assert!(same_build(&s, &build) && !s.prep_planning(), "re-enabling in the grid does not resume cancelled work");
+        step_through(&mut s, &ids, mode);
+        if user_cancel {
+            assert!(same_build(&s, &build), "the earlier user stop still holds after re-enabling");
+        } else {
+            let next = s.preview_build.as_ref().filter(|next| !std::sync::Arc::ptr_eq(next, &build)).expect("preparation restarts in the loupe");
+            assert!(wait_finished(next));
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn explicit_takeover_preserves_grid_resume_and_earlier_user_stops_when_hidden() {
     use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
 
