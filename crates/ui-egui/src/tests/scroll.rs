@@ -1,6 +1,8 @@
 //! Headless tests of the photo grid's and the filmstrip's scrolling (issue #11): the user's
-//! scroll position stays put until the active photo changes; the mouse wheel scrolls the
-//! filmstrip sideways. The filmstrip also shows which photos are selected (issue #187).
+//! scroll position stays put until the active photo changes or the person asks for a new
+//! order (a new sort key, direction, shuffle seed or date grouping), which brings the active
+//! photo into view; edits that merely reorder the view never move it. The mouse wheel scrolls
+//! the filmstrip sideways. The filmstrip also shows which photos are selected (issue #187).
 
 use std::time::Duration;
 
