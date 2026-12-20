@@ -2,12 +2,14 @@ name: CI (Windows)
 
 # The Windows leg of the gate: clippy and the tests of the crates with Windows-only code, on pull
 # requests and pushes to main that touch that code, and on pull requests labelled `full-ci`.
-# The Linux gate (ci.yml) still runs everything else on every pull request.
+# The Linux gate (ci.yml) still runs everything else on every pull request. Like it, a pull request
+# without `full-ci` (and not `integration-*`) tests only the packages its change affects.
 #
-# Not the full `cargo xtask ci`: on a cold windows-latest runner that is well over an hour, and
-# its wasm, layers, assets and parity steps don't differ by platform. What does is the
-# `cfg(windows)` code (title bar theme, monitor profiles, file handling, memory sizing) and its
-# tests.
+# Not the full `cargo xtask ci`: its wasm, layers, assets and parity steps don't differ by
+# platform. What does is the `cfg(windows)` code (title bar theme, monitor profiles, file
+# handling, memory sizing) and its tests. One job for clippy and all tests of these packages hit
+# the 110-minute gate timeout, so it is a clippy lint leg beside 4 test shards, which reuse
+# xtask/shard-map.json limited to these packages with `-p`.
 on:
   push:
     branches: [main]
@@ -68,7 +70,14 @@ jobs:
         crates/engine/Cargo.toml
         crates/ui-egui/Cargo.toml
         xtask/src/ci.rs
+        xtask/src/ci_affected.rs
+        xtask/src/ci_lock.rs
+        xtask/src/ci_quick.rs
         xtask/src/ci_report.rs
+        xtask/src/main.rs
+        xtask/src/shard.rs
+        xtask/src/test.rs
+        xtask/shard-map.json
         xtask/Cargo.toml
         Cargo.toml
         Cargo.lock
@@ -86,10 +95,30 @@ jobs:
       craft-fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       targets: ""
       tools: ""
-      # Separate command and job limits leave time to report a gate timeout before cleanup.
-      timeout-minutes: 120
-      gate-timeout-minutes: 110
-      windows-command: |
+      # Stripped test builds and no dev-profile line tables: smaller binaries, faster links.
+      dev-strip: true
+      dev-debug: "0"
+      # No workspace-crate cache here: a Windows rolling entry would not fit the 10 GB Actions cache beside
+      # Linux's, and the Windows build is meant to move to a Linux cross-compile.
+      # Each shard compiles its packages on the Windows runner: 44-57 min measured, then ~10 min of tests. The
+      # shard limit leaves room for that until the Windows build moves to a Linux cross-compile.
+      timeout-minutes: 100
+      gate-timeout-minutes: 90
+      shard-gate-timeout-minutes: 90
+      lint-command: |
         pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask)
         cargo clippy "${pkgs[@]}" --all-targets --keep-going -- -D warnings
-        cargo test "${pkgs[@]}" --lib --bins --tests --no-fail-fast
+      test-shards: 4
+      # Pull requests (not `full-ci`, not `integration-*`) test only the affected packages among these
+      # when the merge commit's first parent can be fetched (see ci.yml).
+      shard-command: |
+        pkgs=(-p lightcraft-wincolor -p lightcraft-sysmem -p lightcraft-catalog -p lightcraft-engine -p lightcraft-ui-egui -p lightcraft -p lightcraft-cli -p xtask)
+        affected=()
+        if ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-') }}; then
+          if git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA"; then
+            affected=(--affected --base HEAD^1)
+          else
+            echo "::warning::Could not fetch the PR base. Running the full shard."
+          fi
+        fi
+        cargo xtask ci --shard "$GATE_SHARD/$GATE_SHARDS" "${affected[@]}" "${pkgs[@]}"

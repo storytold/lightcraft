@@ -182,7 +182,7 @@ fn sort_menu_lists_reshuffle_once_and_only_enables_it_for_random() {
         let view = &bar.iter().find(|(t, _)| t == "View").expect("View menu").1;
         view.iter()
             .find_map(|n| match n {
-                MenuNode::Submenu { label, children } if label == "Sort" => Some(children.clone()),
+                MenuNode::Submenu { label, children, .. } if label == "Sort" => Some(children.clone()),
                 _ => None,
             })
             .expect("Sort submenu")
@@ -316,7 +316,7 @@ fn bar_follows_the_registry_and_state() {
     let rated: Vec<_> = all
         .iter()
         .filter_map(|n| match n {
-            MenuNode::Submenu { label, children } if label == "Set Rating" => Some(children.clone()),
+            MenuNode::Submenu { label, children, .. } if label == "Set Rating" => Some(children.clone()),
             _ => None,
         })
         .flatten()
@@ -510,6 +510,79 @@ fn open_log_folder_reveals_the_hosts_log_file() {
     // the file manager's failure is the command's
     app.services.reveal = Some(Box::new(|_: &str| Err("no file manager".into())));
     assert_eq!(run_item(&mut app, "app.openLogFolder", Value::Null).unwrap_err(), "no file manager");
+}
+
+/// A search's plan is for the library it was made in: another library opened while it searched gets nothing relinked.
+#[test]
+fn a_search_finishing_after_another_library_opened_relinks_nothing() {
+    let root = std::env::temp_dir().join(format!("lc-ui-drives-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("Other")).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(root.join("First"), true).unwrap();
+    let mut app = LightcraftApp::new(session, Default::default());
+    assert_eq!(run_item(&mut app, "file.findMissingOnOtherDrives", json!({"hash": false})).unwrap(), json!({"background": true}));
+    app.session.open_library(root.join("Other"), false).unwrap();
+    let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+    let t = std::time::Duration::from_secs(20);
+    assert!(h.step_until(t, |h| h.app.ui.last_find_missing_result.is_some()), "the search never ended");
+    let r = h.app.ui.last_find_missing_result.clone();
+    assert!(matches!(&r, Some(Err(e)) if e.contains("Another library")), "{r:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The search after a Lightroom import waits while another search for missing photos runs (that one took its photos
+/// before the import), and starts when it ends.
+#[test]
+fn the_search_after_an_import_waits_for_a_running_search() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-drives-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 50, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    std::fs::write(dir.join("gone.png"), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Default::default());
+    app.session.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    std::fs::remove_file(dir.join("gone.png")).unwrap();
+    let gone = dir.join("gone.png").to_string_lossy().into_owned();
+    // the running search looks for nothing (an empty scope), so a result that counts the photo is the waiting one's
+    let running = json!({"hash": false, "paths": []});
+    assert_eq!(run_item(&mut app, "file.findMissingOnOtherDrives", running).unwrap(), json!({"background": true}));
+    crate::lightroom_import::search_other_drives(&mut app, &egui::Context::default(), vec![json!(gone)]);
+    assert_eq!(app.other_drives_waiting, vec![json!(gone)], "waits behind the running search");
+    let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+    let t = std::time::Duration::from_secs(20);
+    assert!(h.step_until(t, |h| h.app.other_drives_waiting.is_empty()), "the waiting search never started");
+    assert!(h.step_until(t, |h| !h.app.tasks.is_running("Find Missing Photos on Other Drives")), "it never ended");
+    assert_eq!(h.app.ui.last_find_missing_result.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["missing"].clone()), Some(json!(1)));
+
+    // waiting paths of a library that was closed meanwhile are dropped, not searched in the next one
+    let r = run_item(&mut h.app, "file.findMissingOnOtherDrives", json!({"hash": false, "paths": []})).unwrap();
+    assert_eq!(r, json!({"background": true}));
+    crate::lightroom_import::search_other_drives(&mut h.app, &egui::Context::default(), vec![json!(gone)]);
+    h.app.session.open_library(dir.join("Other library"), false).unwrap();
+    crate::lightroom_import::search_other_drives(&mut h.app, &egui::Context::default(), Vec::new());
+    assert!(h.app.other_drives_waiting.is_empty(), "the other library's paths were dropped");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// File ▸ Find Missing Photos on Other Drives searches on a worker and answers with the relink report; a photo
+/// whose file is nowhere stays missing.
+#[test]
+fn find_missing_on_other_drives_reports_what_it_found() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-drives-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 50, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    std::fs::write(dir.join("gone.png"), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Default::default());
+    app.session.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    std::fs::remove_file(dir.join("gone.png")).unwrap();
+    let r = run_item(&mut app, "file.findMissingOnOtherDrives", json!({"wait": true, "hash": false})).unwrap();
+    assert_eq!(r["found"].as_array().map(Vec::len), Some(0), "{r}");
+    assert_eq!(r["missing"].as_u64(), Some(1), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Issue #4652: Show in File Manager reveals the selection, not just the active photo, when the
@@ -1085,7 +1158,7 @@ fn mask_overlay_menu_lists_modes_and_colors_with_the_current_one_checked() {
         let view = &bar.iter().find(|(t, _)| t == "View").expect("View menu").1;
         view.iter()
             .find_map(|n| match n {
-                MenuNode::Submenu { label, children } if label == "Mask Overlay" => Some(children.clone()),
+                MenuNode::Submenu { label, children, .. } if label == "Mask Overlay" => Some(children.clone()),
                 _ => None,
             })
             .expect("View ▸ Mask Overlay")

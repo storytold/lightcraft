@@ -3636,5 +3636,6 @@
   "Export time (HHMM)": "Exportzeit (HHMM)",
   "Insert variable": "Variable einfügen",
   "Insert…": "Einfügen…",
-  "none  ({album}, {date}, {hour})": "keine  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "keine  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Motiv wurde mit einfacher Erkennung ausgewählt. Installiere das SAM‑3‑Modell für bessere Ergebnisse."
 }

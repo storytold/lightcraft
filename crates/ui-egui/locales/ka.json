@@ -3795,5 +3795,6 @@
   "Export time (HHMM)": "ექსპორტის დრო (HHMM)",
   "Insert variable": "ცვლადის ჩასმა",
   "Insert…": "ჩასმა…",
-  "none  ({album}, {date}, {hour})": "არცერთი  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "არცერთი  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "ობიექტი მარტივი ამოცნობით შეირჩა. უკეთესი შედეგისთვის დააინსტალირეთ SAM 3 მოდელი."
 }
