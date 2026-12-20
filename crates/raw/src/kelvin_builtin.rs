@@ -9,7 +9,11 @@
 //! left out.
 //!
 //! Sources: own photos of each body listed (a reporter's samples, never committed), the camera's own stated
-//! temperatures, and the ExifTool Nikon tag-name documentation (prose). No matrices or third-party data.
+//! temperatures, and the ExifTool Nikon tag-name documentation (prose). The D90 is the exception to the camera's own
+//! temperatures: it writes no `ColorTemperatureAuto`, so its points sit at the nominal temperatures of the white-balance
+//! table in its user manual (fine-tune 0). The Z fc likewise writes none, so its points sit at the nominal temperatures
+//! of the white-balance table in its reference guide, with the Kelvin shot at its own 5500 K. No matrices or third-party
+//! data.
 use crate::kelvin_presets::KelvinPresets;
 
 /// One body: its make's first word, its Exif model without the make, and five (Kelvin, R/G, B/G) points.
@@ -32,6 +36,33 @@ const BUILTINS: &[Builtin] = &[
             (5500.0, 1.771_484_4, 1.281_25),
             (5990.0, 1.839_843_8, 1.212_890_6),
             (8000.0, 2.097_656_3, 1.089_843_8),
+        ],
+    },
+    // Nikon D90 (issue #5185): Incandescent 3000 K, the Kelvin setting at 5000 K, Direct sunlight 5200 K, Cloudy 6000 K,
+    // Shade 8000 K (nominal temperatures from the D90 user manual, fine-tune 0; the D90 writes no `ColorTemperatureAuto`).
+    Builtin {
+        make: "NIKON",
+        model: "D90",
+        points: [
+            (3000.0, 1.179_687_5, 2.097_656_3),
+            (5000.0, 1.761_718_8, 1.347_656_3),
+            (5200.0, 1.800_781_3, 1.308_593_8),
+            (6000.0, 1.917_968_8, 1.187_5),
+            (8000.0, 2.183_593_8, 1.062_5),
+        ],
+    },
+    // Nikon Z fc (issue #4585): one scene, one preset each (_EFF6749-6756, no fine-tune). The Z fc writes no
+    // `ColorTemperatureAuto` for its presets, so they sit at the nominal temperatures of the white-balance table in its
+    // reference guide, the Kelvin setting at its own 5500 K.
+    Builtin {
+        make: "NIKON",
+        model: "Z fc",
+        points: [
+            (3000.0, 1.226_562_5, 2.257_812_5), // Incandescent
+            (5200.0, 1.882_812_5, 1.435_546_9), // Direct sunlight
+            (5500.0, 1.935_546_9, 1.378_906_3), // Kelvin 5500 K
+            (6000.0, 2.015_625, 1.304_687_5),   // Cloudy
+            (8000.0, 2.318_359_4, 1.171_875),   // Shade
         ],
     },
 ];
@@ -82,6 +113,67 @@ mod tests {
         // the 5990 K Kelvin shot with a green-magenta fine-tune shift: daylight, clearly tinted
         let (t, tint) = p.temp_tint([1.531_25, 1.0, 1.074_218_8]).unwrap();
         assert!((4000.0..7500.0).contains(&t) && tint.abs() > 20.0, "{t} {tint}");
+    }
+
+    #[test]
+    fn d90_builtin_reads_its_nominal_temperatures() {
+        assert!(covers(Some("NIKON CORPORATION"), "NIKON D90"), "NIKON D90");
+        let found = find(Some("NIKON CORPORATION"), "NIKON D90");
+        assert!(found.is_some(), "NIKON D90");
+        let p = found.unwrap();
+        let b = find_builtin(Some("NIKON CORPORATION"), "NIKON D90").unwrap();
+        for &(k, r, blue) in &b.points {
+            let (t, tint) = p.temp_tint([r, 1.0, blue]).unwrap();
+            assert!((t - k as f64).abs() < 1.0 && tint.abs() < 1.0, "{k}: {t} {tint}");
+        }
+        assert!(covers(None, "D90") && covers(Some("Nikon"), "nikon d90"));
+    }
+
+    #[test]
+    fn d90_builtin_reads_held_out_shots_in_range() {
+        let p = find(Some("NIKON CORPORATION"), "NIKON D90").unwrap();
+        // Flash (nominal 5400 K, not in the table) sits between Cloudy and Shade
+        let (t, _) = p.temp_tint([1.976_562_5, 1.0, 1.152_343_75]).unwrap();
+        assert!((6000.0..=8000.0).contains(&t), "{t}");
+        // Auto in a tungsten-lit room reads at or below Incandescent
+        let (t, _) = p.temp_tint([1.089_843_75, 1.0, 2.148_437_5]).unwrap();
+        assert!(t <= 3000.0, "{t}");
+    }
+
+    #[test]
+    fn z_fc_builtin_covers_and_reads_5000k_shot() {
+        assert!(covers(Some("NIKON CORPORATION"), "NIKON Z fc") && covers(None, "Z fc"));
+        let p = find(Some("NIKON CORPORATION"), "NIKON Z fc").unwrap();
+        // the recorded Z fc shot at the 5000 K the camera wrote for it
+        let (t, tint) = p.temp_tint([1.863_281_25, 1.0, 1.496_093_75]).unwrap();
+        assert!((1e6 / t - 1e6 / 5000.0).abs() < 10.0 && tint.abs() < 5.0, "{t} {tint}");
+    }
+
+    #[test]
+    fn z_fc_builtin_covers_and_reads_5000k_shot_review_regression_1() {
+        assert!(covers(Some("NIKON CORPORATION"), "NIKON Z fc") && covers(None, "Z fc"));
+        let p = find(Some("NIKON CORPORATION"), "NIKON Z fc").unwrap();
+        // the recorded Z fc shot at the 5000 K the camera wrote for it
+        let (t, tint) = p.temp_tint([1.863_281_25, 1.0, 1.496_093_75]).unwrap();
+        assert!((1e6 / t - 1e6 / 5000.0).abs() < 10.0 && tint.abs() < 5.0, "{t} {tint}");
+    }
+
+    #[test]
+    fn z_fc_builtin_reads_natural_light_auto_shot_in_range() {
+        let p = find(Some("NIKON CORPORATION"), "NIKON Z fc").unwrap();
+        // Natural light auto (the camera wrote 5550 K, _EFF6750), not on the curve: daylight with a slight tint
+        let (t, tint) = p.temp_tint([2.003_906_3, 1.0, 1.412_109_4]).unwrap();
+        assert!((1e6 / t - 1e6 / 5550.0).abs() < 15.0 && tint.abs() < 15.0, "{t} {tint}");
+    }
+
+    #[test]
+    fn z_fc_builtin_covers_and_reads_its_table_points() {
+        let p = find(Some("NIKON CORPORATION"), "NIKON Z fc").unwrap();
+        let b = find_builtin(Some("NIKON CORPORATION"), "NIKON Z fc").unwrap();
+        for &(k, r, blue) in &b.points {
+            let (t, tint) = p.temp_tint([r, 1.0, blue]).unwrap();
+            assert!((t - k as f64).abs() < 1.0 && tint.abs() < 1.0, "{k}: {t} {tint}");
+        }
     }
 
     #[test]

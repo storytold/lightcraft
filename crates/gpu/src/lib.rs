@@ -69,6 +69,29 @@ static BROKEN_REASON: Mutex<Option<String>> = Mutex::new(None);
 /// The latest render that fell back to the CPU, and why.
 static LAST_FALLBACK: Mutex<Option<String>> = Mutex::new(None);
 
+/// Set once a real render came back with unwritten pixels ([`incomplete_image_reason`]).
+static INCOMPLETE: AtomicBool = AtomicBool::new(false);
+static INCOMPLETE_REASON: Mutex<Option<String>> = Mutex::new(None);
+
+/// Why a render came back incomplete (pixels the GPU never wrote: a driver that dropped work, as
+/// after a reset), when one did in this process; simulated failures ([`inject_fault`]) don't count.
+/// Cheap: called every frame. The app records it so the next launch renders on the CPU.
+pub fn incomplete_image_reason() -> Option<String> {
+    if !INCOMPLETE.load(Ordering::Acquire) {
+        return None;
+    }
+    INCOMPLETE_REASON.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn record_incomplete(reason: &str) {
+    let mut r = INCOMPLETE_REASON.lock().unwrap_or_else(|e| e.into_inner());
+    if r.is_none() {
+        *r = Some(reason.to_string());
+    }
+    INCOMPLETE.store(true, Ordering::Release);
+}
+
 /// Stop using the GPU for the rest of the process (after a device error).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn mark_broken(reason: &str) {
@@ -155,6 +178,8 @@ pub enum Fault {
     /// The per-pixel stage's work never runs (what a driver that silently drops or resets a
     /// submission looks like: the readback holds no image).
     DropWork,
+    /// Only the first workgroup rows of the crop dispatch run. The finish pass still runs.
+    PartialCrop,
     /// A storage-buffer limit of this many bytes for this render.
     Limit(u64),
 }
@@ -214,7 +239,7 @@ pub fn set_enabled(on: bool) {
 /// Whether GPU rendering is allowed (environment, preference, no earlier failure — real, or
 /// simulated on this thread).
 pub fn enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed) && !BROKEN.load(Ordering::Relaxed) && !env_disabled() && broken_here().is_none()
+    ENABLED.load(Ordering::Relaxed) && !BROKEN.load(Ordering::Relaxed) && !gated_off() && broken_here().is_none()
 }
 
 /// The process is about to end: no GPU work starts from now on, on any thread. [`render`] returns
@@ -263,18 +288,76 @@ pub fn switched_off() -> Option<String> {
     (!ENABLED.load(Ordering::Relaxed)).then(|| "disabled by the GPU rendering preference (app.gpu)".into())
 }
 
-/// Why the environment switches the GPU off for the whole process (`LIGHTCRAFT_GPU=0` or
-/// `LIGHTCRAFT_GPU_BACKEND=off`), or `None`. Code with a GPU path of its own (the SAM 3 model on
-/// Metal) follows it too.
+/// Why the environment (or an older AMD card on macOS, see [`allow_older_amd`]) switches the GPU off
+/// for the whole process (`LIGHTCRAFT_GPU=0`, `LIGHTCRAFT_GPU_BACKEND=off`), or `None`. Code with a
+/// GPU path of its own (the SAM 3 model on Metal) follows it too.
 pub fn env_off_reason() -> Option<&'static str> {
     if !env_disabled() {
-        return None;
+        return older_amd_block();
     }
     #[cfg(not(target_arch = "wasm32"))]
     if backend::env_off() {
         return Some("disabled by LIGHTCRAFT_GPU_BACKEND=off");
     }
     Some("disabled by LIGHTCRAFT_GPU=0")
+}
+
+/// What [`older_amd_block`] says when the GPU is kept off.
+#[cfg(not(target_arch = "wasm32"))]
+const OLDER_AMD_OFF: &str = "off for older AMD graphics on macOS, where GPU rendering can freeze the Mac (LIGHTCRAFT_GPU=1 turns it on)";
+
+/// The same in the desktop app, whose preference is off: ticking it is enough.
+#[cfg(not(target_arch = "wasm32"))]
+const OLDER_AMD_UNCHECKED: &str =
+    "off for older AMD graphics on macOS while \"Use the GPU for rendering\" is unchecked (GPU rendering can freeze the Mac)";
+
+/// The desktop app's preference governs older AMD cards ([`allow_older_amd`]).
+static OLDER_AMD_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+/// Let the GPU preference ([`set_enabled`]) decide on an older AMD card on macOS (`backend::is_older_amd`),
+/// where GPU rendering has frozen Macs (#5813, #5951). Without it (the CLI, MCP, tests) such a card
+/// keeps the GPU off, unless `LIGHTCRAFT_GPU=1`.
+pub fn allow_older_amd(allowed: bool) {
+    OLDER_AMD_ALLOWED.store(allowed, Ordering::SeqCst);
+}
+
+/// Whether an older AMD card keeps the GPU off: `card` is one, and neither `LIGHTCRAFT_GPU=1` nor
+/// the app's preference (`allowed`, with GPU rendering `enabled`) lets it.
+#[cfg(not(target_arch = "wasm32"))]
+fn older_amd_blocked(card: Option<&str>, env_on: bool, allowed: bool, enabled: bool) -> bool {
+    card.is_some() && !(env_on || (allowed && enabled))
+}
+
+/// `LIGHTCRAFT_GPU=1` (1, on, true, yes): the user asks for the GPU whatever the card.
+pub fn env_forced_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LIGHTCRAFT_GPU").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")))
+}
+
+/// Why an older AMD card on macOS keeps the GPU off now, or `None`. Not cached: turning the
+/// preference on takes effect at once. The card is looked up (once) only when nothing allows it
+/// already, and never when the environment switches the GPU off.
+fn older_amd_block() -> Option<&'static str> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let env_on = env_forced_on();
+        let allowed = OLDER_AMD_ALLOWED.load(Ordering::SeqCst);
+        let enabled = ENABLED.load(Ordering::SeqCst);
+        if env_on || (allowed && enabled) {
+            return None;
+        }
+        let why = if allowed { OLDER_AMD_UNCHECKED } else { OLDER_AMD_OFF };
+        older_amd_blocked(backend::older_amd_card(), env_on, allowed, enabled).then_some(why)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// No GPU use now: the environment switches it off, or an older AMD card blocks it.
+fn gated_off() -> bool {
+    env_disabled() || older_amd_block().is_some()
 }
 
 /// `LIGHTCRAFT_GPU=0` (or `LIGHTCRAFT_GPU_BACKEND=off`): no GPU for the whole process.
@@ -313,8 +396,8 @@ pub fn set_window_device_pending(pending: bool) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn device() -> Option<&'static ctx::Gpu> {
-    // turned off (preference, environment): don't even load the driver (issue #136)
-    if env_disabled() || !ENABLED.load(Ordering::Relaxed) {
+    // turned off (preference, environment, an older AMD card): don't even load the driver (issue #136)
+    if gated_off() || !ENABLED.load(Ordering::Relaxed) {
         return existing_device();
     }
     if let Some(g) = GPU.get() {
@@ -410,7 +493,7 @@ pub fn shared_device() -> Option<(wgpu::Device, wgpu::Queue)> {
 /// while GPU rendering is turned off. Repeated calls start one thread at most.
 pub fn warm_up() {
     #[cfg(not(target_arch = "wasm32"))]
-    if !env_disabled() && ENABLED.load(Ordering::SeqCst) && GPU.get().is_none() && !WINDOW_PENDING.load(Ordering::Acquire) {
+    if ENABLED.load(Ordering::SeqCst) && !gated_off() && GPU.get().is_none() && !WINDOW_PENDING.load(Ordering::Acquire) {
         static STARTED: AtomicBool = AtomicBool::new(false);
         // In flight from here, before `STARTED` is set and before the thread exists: a host that ends
         // the process right after any `warm_up` returns (this one, or a concurrent call that finds
@@ -433,7 +516,12 @@ pub fn warm_up() {
                 // one, so this thread tries again itself rather than leave "starting" for good.
                 // The window's device being adopted meanwhile: that creates the device, not this.
                 STARTED.store(false, Ordering::SeqCst);
-                if WINDOW_PENDING.load(Ordering::Acquire) || !ENABLED.load(Ordering::SeqCst) || STARTED.swap(true, Ordering::SeqCst) {
+                // (blocked by an older AMD card: nothing to create until the preference allows it)
+                if WINDOW_PENDING.load(Ordering::Acquire)
+                    || !ENABLED.load(Ordering::SeqCst)
+                    || older_amd_block().is_some()
+                    || STARTED.swap(true, Ordering::SeqCst)
+                {
                     break;
                 }
             }
@@ -448,7 +536,7 @@ pub fn warm_up() {
 pub fn ready() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        env_disabled() || GPU.get().is_some()
+        gated_off() || GPU.get().is_some()
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -675,6 +763,20 @@ pub fn on_window_device() -> bool {
     }
 }
 
+/// The window's device was lost under the renderer: renders ran on it ([`adopt_window_device`])
+/// and wgpu reported it lost (a driver reset). The window's own renderer fails on it too, with
+/// whatever message its failing call gives (issue #5566).
+pub fn window_device_lost() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        on_window_device() && ctx::device_lost()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        false
+    }
+}
+
 /// Render on the window's device (eframe's) instead of a device of its own, so finished views can
 /// be drawn without reading them back ([`render_display`]). Builds the kernels on it (~0.4–2 s:
 /// call it off the UI thread), in place of [`warm_up`]. When that fails, or the window's device
@@ -690,7 +792,7 @@ pub fn adopt_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu:
         }
     }
     let _done = Done;
-    if env_disabled() || !ENABLED.load(Ordering::Relaxed) {
+    if gated_off() || !ENABLED.load(Ordering::Relaxed) {
         return Err("GPU rendering is off".into());
     }
     let _work = exit::enter().ok_or("LightCraft is closing")?;
@@ -765,6 +867,8 @@ fn run(
         // in flight until this returns; not tried once the process is ending (issue #620)
         let _work = exit::enter().ok_or(Fallback::NotTried)?;
         let gpu = device().ok_or(Fallback::NotTried)?;
+        // marked on disk while the driver renders (until a first render succeeded, or one runs long)
+        let mut marked = backend::render_guard();
         let ext = stages.map(|c| c.extension::<GpuStages>());
         let fault = take_fault();
         // A simulated failure stops GPU use on this thread only (see `BROKEN_HERE`).
@@ -799,7 +903,10 @@ fn run(
                     None => "GPU render".into(),
                 };
                 let reason = match f.kind {
-                    ctx::FailKind::Fatal => {
+                    ctx::FailKind::Fatal | ctx::FailKind::Incomplete => {
+                        if f.kind == ctx::FailKind::Incomplete && fault.is_none() {
+                            record_incomplete(&f.reason);
+                        }
                         stop(&f.reason);
                         format!("{what}: {}; the GPU is not used again", f.reason)
                     }
@@ -822,7 +929,10 @@ fn run(
             (Ok(Some(_)), None) if BROKEN.load(Ordering::Relaxed) => {
                 format!("device failure during the render: {}", unavailable_reason().unwrap_or_default())
             }
-            (Ok(Some(r)), None) => return Ok(r),
+            (Ok(Some(r)), None) => {
+                marked.succeeded();
+                return Ok(r);
+            }
             // every path of `render::render` that gives up records a failure first; should one
             // not, the CPU renders it rather than nothing
             (Ok(None), None) => "GPU render: no image came back".to_string(),
@@ -870,5 +980,18 @@ mod tests {
         assert!(!super::handles(OutputDepth::F32Linear, false, Overlay::None));
         assert!(!super::handles(OutputDepth::U8, true, Overlay::None));
         assert!(!super::handles(OutputDepth::U8, false, Overlay::HdrRange));
+    }
+
+    // An older AMD card keeps the GPU off unless the environment asks for it or the app's preference
+    // (allowed, and on) governs; other cards are never held back
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_older_amd_card_is_blocked_unless_the_environment_or_the_preference_allows_it() {
+        let card = Some("AMD Radeon Pro 560");
+        assert!(super::older_amd_blocked(card, false, false, true), "the CLI: blocked");
+        assert!(super::older_amd_blocked(card, false, true, false), "the app with the preference off: blocked");
+        assert!(!super::older_amd_blocked(card, false, true, true), "the app with the preference on");
+        assert!(!super::older_amd_blocked(card, true, false, false), "LIGHTCRAFT_GPU=1");
+        assert!(!super::older_amd_blocked(None, false, false, true), "any other card");
     }
 }

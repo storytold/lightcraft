@@ -51,7 +51,7 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
 
 /// The AI Defringe check → whether it is on now.
 fn switch(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, mut on: bool) -> bool {
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 6, bottom: 2 }).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         let r = ui.add(egui::Checkbox::new(&mut on, tr("AI Defringe"))).on_hover_text(tr(
             "Removes colour fringes of every hue (purple, blue, green) with the installed defringe model, leaving real colours alone. \
              The correction is made once in the background and kept; switching it off and on, or changing Amount, is instant.",
@@ -66,7 +66,7 @@ fn switch(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, mut on: bool)
 }
 
 fn note(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
-    ui.add(egui::Label::new(RichText::new(text).size(11.0).color(color)).wrap());
+    ui.add(egui::Label::new(RichText::new(text).font(Tokens::role(ui, craft::theme::TypeRole::Caption)).color(color)).wrap());
 }
 
 /// Optics ▸ Defringe ▸ AI Defringe: the switch, its Amount and how the photo's correction is coming along.
@@ -75,9 +75,9 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
     crate::panels::edit::sub_title(ui, tr("AI Defringe"));
     let status = app.caches.aidefringe.status.clone();
     let has_model = status["model"].is_object();
-    let pad = |top, bottom| egui::Margin { left: 24, right: 22, top, bottom };
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     if !has_model {
-        egui::Frame::NONE.inner_margin(pad(2, 6)).show(ui, |ui| {
+        egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
             let why = if status["runtime"] == false {
                 "This build of LightCraft can't run AI models."
             } else {
@@ -85,7 +85,7 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
             };
             note(ui, tr(why), t.text_dim);
             if status["runtime"] != false {
-                ui.add_space(2.0);
+                ui.add_space(gap.row);
                 let r = ui.small_button(tr("Open Settings…"));
                 register(ui, "aidefringe:settings", r.rect);
                 if r.clicked() {
@@ -108,7 +108,7 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
     match photo["state"].as_str() {
         Some("running") | Some("waiting") => {
             let (done, total) = (photo["done"].as_u64().unwrap_or(0), photo["total"].as_u64().unwrap_or(0));
-            egui::Frame::NONE.inner_margin(pad(0, 6)).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
                 let fraction = crate::progress::fraction_of(done, total);
                 let text = match fraction {
                     Some(f) => tr_format!("Removing fringes… {pct}%", pct = crate::progress::percent(f)),
@@ -118,9 +118,9 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &Deve
             });
         }
         Some("failed") => {
-            egui::Frame::NONE.inner_margin(pad(0, 6)).show(ui, |ui| {
+            egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(0.0, gap.row)).show(ui, |ui| {
                 note(ui, &tr_format!("AI Defringe failed: {why}", why = photo["error"].as_str().unwrap_or("")), t.caution);
-                ui.add_space(2.0);
+                ui.add_space(gap.row);
                 let r = ui.small_button(tr("Try again"));
                 register(ui, "aidefringe:retry", r.rect);
                 if r.clicked() {
@@ -219,6 +219,30 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some(why) = app.caches.aidefringe.rejected.clone() {
         hint(ui, t, &why);
     }
+    manifest_help(ui, t);
+}
+
+const MANIFEST_EXAMPLE: &str = r#"{
+  "id": "my-defringe",
+  "name": "My defringe model",
+  "version": "1",
+  "licence": "Replace with the model's licence",
+  "file": "my-defringe.onnx",
+  "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "contract": "lightcraftDefringe1"
+}"#;
+
+fn manifest_help(ui: &mut egui::Ui, t: &Tokens) {
+    let help = egui::CollapsingHeader::new(tr("Model manifest help")).id_salt("defringeManifestHelp").show(ui, |ui| {
+        hint(ui, t, "You can install a compatible ONNX file on its own. To supply its name, version and licence, save defringe-model.json beside it.");
+        hint(ui, t, "Required: id, name, version, licence, file, sha256 and contract. Optional: notice and url. Use letters (A–Z, a–z), digits, dots, underscores or hyphens for id. Keep contract set to lightcraftDefringe1.");
+        hint(ui, t, "In the example, replace file with the exact ONNX filename, sha256 with its SHA-256 hash (64 hexadecimal digits), and licence with the terms stated by the model author. A manifest cannot make an incompatible ONNX model compatible.");
+        ui.add(egui::Label::new(RichText::new(MANIFEST_EXAMPLE).monospace()).wrap());
+        if crate::button::Button::new("Copy JSON example").widget("aidefringe:copyManifestExample").show(ui).clicked() {
+            ui.ctx().copy_text(MANIFEST_EXAMPLE.to_owned());
+        }
+    });
+    register(ui, "aidefringe:manifestHelp", help.header_response.rect);
 }
 
 /// What an engine error says, without the command it came from.
