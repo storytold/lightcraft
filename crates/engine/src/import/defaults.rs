@@ -43,6 +43,9 @@ pub struct ImportDefaults {
     /// album they go to.
     pub auto_folder: Option<String>,
     pub auto_copy: bool,
+    /// The same preset or folder template as manual import. Older libraries file by day.
+    pub auto_organize: Option<String>,
+    pub auto_missing_date: super::MissingDate,
     pub auto_album: Option<String>,
     /// Open the import review when a camera or memory card is connected.
     pub show_on_card: bool,
@@ -95,13 +98,23 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) -> bool {
 /// remembered as the photo's import look. The photo's metadata is left as it is. Returns whether the photo kept its
 /// own profile because the preset's is made for another camera, as [`apply_import_defaults`] does.
 pub fn apply_import_look(s: &Session, p: &mut Photo) -> bool {
+    apply_default_look(&s.import_defaults, &s.presets, &s.lut_profiles, p)
+}
+
+/// [`apply_import_look`] from the defaults, presets and imported profiles as they were when an import started (an
+/// import's worker predicts the settings a photo will end with from them).
+pub(crate) fn apply_default_look(
+    defaults: &ImportDefaults,
+    presets: &[lightcraft_develop::Preset],
+    luts: &[crate::cmd::lut_profiles::LutProfile],
+    p: &mut Photo,
+) -> bool {
     let base = p.camera_defaults();
     // a raw shown from its embedded JPEG gets the rendered-file default, not the raw one
-    let raw = p.develops_raw();
-    let preset = s.import_defaults.preset_for(raw, &p.meta.camera).and_then(|id| s.presets.iter().find(|x| x.id == id));
+    let preset = default_preset_in(defaults, presets, &p.meta.camera, p.develops_raw());
     match preset {
         Some(pr) => {
-            let fits = |id: &str| crate::presets::profile_fits(&s.lut_profiles, id, crate::presets::photo_camera(&p.meta));
+            let fits = |id: &str| crate::presets::profile_fits(luts, id, crate::presets::photo_camera(&p.meta));
             let (look, kept) = crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p), &fits);
             let look = std::sync::Arc::new(look);
             p.develop = look.clone();
@@ -114,4 +127,26 @@ pub fn apply_import_look(s: &Session, p: &mut Photo) -> bool {
             false
         }
     }
+}
+
+/// The default preset a photo of `camera` gets ([`ImportDefaults::preset_for`]), when the library still has it.
+pub(crate) fn default_preset_of<'a>(s: &'a Session, camera: &str, raw: bool) -> Option<&'a lightcraft_develop::Preset> {
+    default_preset_in(&s.import_defaults, &s.presets, camera, raw)
+}
+
+/// [`default_preset_of`] among `presets`.
+fn default_preset_in<'a>(
+    defaults: &ImportDefaults,
+    presets: &'a [lightcraft_develop::Preset],
+    camera: &str,
+    raw: bool,
+) -> Option<&'a lightcraft_develop::Preset> {
+    defaults.preset_for(raw, camera).and_then(|id| presets.iter().find(|x| x.id == id))
+}
+
+/// Whether any default preset of `d` names the Auto white balance mode: an import may then end with a photo on the
+/// numbers of the photo the preset was saved from, which its own pixels replace.
+pub(crate) fn defaults_bring_auto_wb(d: &ImportDefaults, presets: &[lightcraft_develop::Preset]) -> bool {
+    let ids = [d.raw_preset.as_deref(), d.other_preset.as_deref()].into_iter().chain(d.cameras.iter().map(|c| c.preset.as_deref())).flatten();
+    ids.filter_map(|id| presets.iter().find(|p| p.id == id)).any(crate::presets::preset_brings_auto_wb)
 }

@@ -329,7 +329,7 @@ pub fn detail_status(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, am
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let pad = crate::widgets::panel_margin(0.0, gap.row);
     let note = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
-        ui.add(egui::Label::new(RichText::new(crate::i18n::tr(text)).size(11.0).color(color)).wrap());
+        ui.add(egui::Label::new(RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, craft::theme::TypeRole::Caption)).color(color)).wrap());
     };
     match state {
         PhotoState::NotApplicable | PhotoState::Ready => {}
@@ -841,7 +841,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                                 let label = if dl_state == Some("failed") { "Try again" } else { "Download" };
                                 let tip = tr_format!(
                                     "Shows the model's terms, then downloads {} from {host}, installs it and sets it as the default. Nothing else is sent.",
-                                    mb(m["sizeBytes"].as_u64()),
+                                    mb(m["downloadSizeBytes"].as_u64()),
                                     host = host
                                 );
                                 let r = model_button(ui, &format!("denoise:download:{id}"), label).on_hover_text(tip);
@@ -864,7 +864,7 @@ fn open_download_dialog(app: &mut LightcraftApp, m: &Value) {
         "kind": "known",
         "domain": "denoise",
         "fileName": m["id"],
-        "sizeBytes": m["sizeBytes"],
+        "sizeBytes": m["downloadSizeBytes"],
         "model": m,
         "alreadyInstalled": false,
         "download": m["id"],

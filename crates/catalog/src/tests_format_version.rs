@@ -979,6 +979,10 @@ fn film_fields_wait_for_the_format_22_snapshot() {
         assert!(journal.append(std::slice::from_ref(op)).is_err(), "{op:?}");
     }
     assert_eq!(files.get(LOG), before);
+    // A saved filter preset or a smart album is tried against the upgrade first when it names a film field.
+    assert!(journal.needs_snapshot_for_filter(&rule("filmStock")));
+    assert!(journal.needs_snapshot_for_filter(&Filter { film_lens: Some("50mm".into()), ..Default::default() }));
+    assert!(!journal.needs_snapshot_for_filter(&rule("camera")));
     let plain = Op::SetMeta { id, meta: Box::new(catalog.photo(id).unwrap().meta.clone()) };
     journal.append(&[plain, Op::SetAlbumRules { id: AlbumId(1), rules: Box::new(rule("camera")) }]).unwrap();
 }

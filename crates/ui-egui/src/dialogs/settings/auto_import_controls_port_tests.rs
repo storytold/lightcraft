@@ -163,6 +163,50 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn returning_to_a_custom_layout_does_not_restore_an_obsolete_draft() {
+    let mut f = Fixture::new(true, true);
+    f.click(COPY, true);
+    let pick = |f: &mut Fixture, next: &str| {
+        f.click("combo:settingsAutoOrganize", true);
+        f.click(&format!("button:settingsAutoOrganize-{next}"), true);
+    };
+    let prefix = |f: &mut Fixture, folder: &str| {
+        f.click("field:settingsAutoTemplate", true);
+        f.key(Key::Home);
+        f.frame(vec![Event::Text(folder.to_owned())], 0, true);
+        f.key(Key::Enter);
+    };
+    pick(&mut f, "custom");
+    prefix(&mut f, "Trips/");
+    assert!(f.app.session.import_defaults.auto_organize.as_deref().unwrap().starts_with("Trips/"));
+    pick(&mut f, "flat");
+    pick(&mut f, "custom");
+    let restored = f.app.session.import_defaults.auto_organize.clone().unwrap();
+    prefix(&mut f, "Family/");
+    assert_eq!(f.app.session.import_defaults.auto_organize, Some(format!("Family/{restored}")));
+    f.saved_matches_model();
+}
+
+#[test]
+fn auto_import_folders_round_trip_the_choices_when_copying_is_switched_back_on() {
+    let mut f = Fixture::new(true, true);
+    assert!(!f.has("combo:settingsAutoOrganize"));
+    f.click(COPY, true);
+    f.click("combo:settingsAutoOrganize", true);
+    f.click("button:settingsAutoOrganize-yearMonth", true);
+    f.click("combo:settingsAutoMissingDate", true);
+    f.click("button:settingsAutoMissingDate-zero", true);
+    f.click(COPY, true);
+    assert!(!f.has("label:settingsAutoExample"));
+    f.click(COPY, true);
+    assert!(f.has("label:settingsAutoExample"));
+    let d = &f.app.session.import_defaults;
+    assert_eq!(d.auto_organize.as_deref(), Some("yearMonth"));
+    assert_eq!(d.auto_missing_date, lightcraft_engine::import::MissingDate::Zero);
+    f.saved_matches_model();
+}
+
+#[test]
 fn auto_import_copy_pointer_and_space_commit_true_once_to_the_fake_library() {
     for keyboard in [false, true] {
         let mut f = Fixture::new(true, true);

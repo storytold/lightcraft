@@ -24,7 +24,7 @@
 //! user-editable field is still empty / default: no rating, flag or label; develop settings equal
 //! to the import defaults (Remove Hot Pixels on or off, #4255) with no history, versions or edit
 //! time; no title, caption, alt text, description, keywords, creator, copyright, rights, location
-//! or GPS; no culling scores. When in doubt a record is kept.
+//! or GPS; no culling scores; no lens profile chosen by hand. When in doubt a record is kept.
 //!
 //! Browsing the folder again catalogues its files afresh (new records, new fingerprints).
 
@@ -134,6 +134,7 @@ impl Photo {
             && self.versions.is_empty()
             && develop_as_imported()
             && self.analysis.is_none()
+            && self.embedded_lens.as_ref().is_none_or(|l| l.source != lightcraft_develop::LensSource::Chosen)
             && m.title.is_empty()
             && m.caption.is_empty()
             && m.alt_text.is_empty()

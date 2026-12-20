@@ -1231,6 +1231,10 @@ pub(crate) struct FacesState {
     pub task: Option<crate::activity::TaskGuard>,
     /// The most photos left at once since the scan last finished (the row's whole).
     pub peak: u64,
+    /// The runs that put the unnamed faces in order, and what the last one worked out.
+    pub arrange: crate::faces_arrange::Jobs,
+    /// How many of the catalog's revisions were the scan adding the faces it found, not someone's edit.
+    pub scan_revisions: u64,
     /// Last error from saving `index` (surfaced to CLI/UI until a later save succeeds or the library changes).
     pub last_save_error: Option<String>,
 }
@@ -1247,6 +1251,7 @@ impl FacesState {
     /// library). The index is reloaded for the new library.
     pub fn library_changed(&mut self) {
         self.suggestions = None;
+        self.arrange.reset();
         self.index.reset("", 0, None);
         self.scanned.reset(None);
         self.scan_failed.clear();

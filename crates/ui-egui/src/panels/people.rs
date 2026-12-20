@@ -110,6 +110,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let unnamed = super::unnamed::faces(app, now);
     // what is selected below, and the box to name it with
     super::unnamed::naming_bar(app, ui);
+    if app.caches.faces_ordering {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    let tiles: &[super::unnamed::UnnamedFace] = if unnamed.is_waiting() { &[] } else { &unnamed.faces };
     if people.is_empty() && unnamed.faces.is_empty() {
         let (title, body) = if !chips.is_empty() && narrowed {
             ("No named people in these photos", "Remove a filter above, or choose All Photos in the sidebar")
@@ -133,7 +137,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let rows = people.len().div_ceil(cols);
         let named_h = if people.is_empty() { 40.0 } else { PAD + rows as f32 * row_h };
         let (tile_cols, tile_row) = (columns(width, tile), tile + GAP);
-        let tile_rows = unnamed.faces.len().div_ceil(tile_cols);
+        let tile_rows = tiles.len().div_ceil(tile_cols);
         let section_top = named_h + 6.0;
         let (area, _) = ui.allocate_exact_size(vec2(width, section_top + SECTION_H + tile_rows as f32 * tile_row + PAD), Sense::hover());
         let visible = |top: f32, rows: usize, row_h: f32| {
@@ -167,7 +171,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         for row in visible(grid_top, tile_rows, tile_row) {
             for col in 0..tile_cols {
                 let i = row * tile_cols + col;
-                let Some(face) = unnamed.faces.get(i) else { break };
+                let Some(face) = tiles.get(i) else { break };
                 shown += 1;
                 let min = area.min + vec2(PAD + col as f32 * (tile + GAP), grid_top + row as f32 * tile_row);
                 super::unnamed::tile(app, ui, &unnamed, i, Rect::from_min_size(min, vec2(tile, tile)), face, ppp);
