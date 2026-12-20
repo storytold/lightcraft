@@ -2197,7 +2197,7 @@ impl Session {
             .filter_map(|(x, d)| {
                 // a profile made for another camera than this photo's stays off it: it keeps its own profile and
                 // Amount, also when the edit changed only the active photo's Amount
-                let mut synced = self.carried_onto(x, Some(&new.profile.id), &d, &delta);
+                let (mut synced, _) = self.carried_onto(x, Some(&new.profile.id), &d, &delta);
                 // a choice sent without a measurement leaves a measured photo's pair together
                 let choice_only = delta.get("negative").and_then(Value::as_object).is_some_and(|n| !n.contains_key("measured"));
                 if choice_only && d.negative.measured.is_some() {
@@ -2249,7 +2249,7 @@ impl Session {
     /// command's `keptOwnProfile`). A request naming such a profile for one photo is refused before it gets here
     /// ([`Session::profile_misfit`]); edits that carry settings leave it out first ([`Session::carried_onto`]).
     pub fn develop_op(&self, id: PhotoId, settings: DevelopSettings, label: &str) -> Option<Op> {
-        self.develop_op_with(id, settings, label, false, LensBlurKeep::default())
+        self.develop_op_with(id, settings, label, None, LensBlurKeep::default())
     }
 
     /// [`Session::develop_op`] for an edit that may bring Lens Blur geometry in (a paste, sync,
@@ -2257,29 +2257,29 @@ impl Session {
     /// frame they came in, while the others (kept from the photo's own settings) turn with an
     /// orientation change like the photo does.
     pub(crate) fn develop_op_with_lens_blur(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep) -> Option<Op> {
-        self.develop_op_with(id, settings, label, false, keep)
+        self.develop_op_with(id, settings, label, None, keep)
     }
 
     /// [`Self::develop_op_with_lens_blur`] for an edit that carries settings to photos (Paste, Paste from Previous,
-    /// Sync, a preset), or `None` when the camera rule made the carry a no-op: the photo kept its own profile (the
-    /// carried one is made for another camera, [`presets::fit_profile`] / [`Session::carried_onto`], counted for
-    /// `keptOwnProfile`) and so the settings it would set are its own already. Such a photo gets no History entry, and
+    /// Sync, a preset), or `None` when the camera rule made the carry a no-op: this carry kept the photo's own profile
+    /// (`kept`: the carried one is made for another camera, [`presets::fit_profile`] / [`Session::carried_onto`],
+    /// counted for `keptOwnProfile`) and so the settings it would set are its own already. What another step of the
+    /// command did to the photo doesn't decide it: the command-wide set ([`Session::kept_own_profile`]) is for the
+    /// report only. Such a photo gets no History entry, and
     /// an edit that changes no photo so makes no undo step (which would clear the redo history). A carry the camera
     /// rule didn't touch is recorded as asked, even when it sets the photo's own settings again (a repeat paste is a
     /// History entry and an undo step).
-    pub(crate) fn develop_op_carried(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep) -> Option<Op> {
-        self.develop_op_with(id, settings, label, true, keep)
+    pub(crate) fn develop_op_carried(&self, id: PhotoId, settings: DevelopSettings, label: &str, keep: LensBlurKeep, kept: bool) -> Option<Op> {
+        self.develop_op_with(id, settings, label, Some(kept), keep)
     }
 
-    /// Whether photo `id` kept its own profile in the running command ([`Self::note_kept_own_profile`]).
-    fn kept_own_profile_now(&self, id: PhotoId) -> bool {
-        self.kept_own_profile.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&id)
-    }
-
-    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: bool, keep: LensBlurKeep) -> Option<Op> {
+    /// `carried`: `None` for an edit that sets settings, `Some(kept)` for one that carries them, `kept` telling whether
+    /// the carry kept the photo's own profile ([`Self::develop_op_carried`]).
+    fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: Option<bool>, keep: LensBlurKeep) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
-        if presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings) {
+        let fit_kept = presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings);
+        if fit_kept {
             self.note_kept_own_profile(id);
         }
         self.pin_denoiser(id, &mut settings);
@@ -2362,8 +2362,9 @@ impl Session {
                 }
             }
         }
-        // (only the camera rule makes a carry a no-op: a carry of the photo's own settings without it is recorded)
-        if carried && self.kept_own_profile_now(id) && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
+        // (only the camera rule makes a carry a no-op, and only when it kept this photo's profile in this carry: a carry of
+        // the photo's own settings without it is recorded)
+        if carried.is_some_and(|kept| kept || fit_kept) && self.catalog.photo(id).is_some_and(|p| *p.develop == settings) {
             return None;
         }
         let settings = Arc::new(settings);

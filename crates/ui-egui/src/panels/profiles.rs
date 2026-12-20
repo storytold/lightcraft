@@ -212,13 +212,19 @@ fn show_with_thumbnail(
         if app.hover_preview.is_none()
             && let Some((saved_id, saved_profile_id)) = ui.data(|m| m.get_temp::<(PhotoId, String)>(last_hover_id))
             && saved_id == id
-            && let Some((p_name, _)) = app.session.profile_info(&saved_profile_id)
         {
-            let s = with_profile_id(&d, &saved_profile_id);
-            app.hover_preview = Some(HoverPreview {
-                label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(&saved_profile_id, p_name)),
-                settings: s,
-            });
+            // (only a profile the browser still offers this photo: one imported again for another camera since, or
+            // deleted, is no longer in the list, so its preview and label go with it)
+            match app.session.profile_info(&saved_profile_id).filter(|_| app.session.profile_fits_photo(&saved_profile_id, id)) {
+                Some((p_name, _)) => {
+                    let s = with_profile_id(&d, &saved_profile_id);
+                    app.hover_preview = Some(HoverPreview {
+                        label: crate::i18n::tr_format!("Profile: {}", crate::i18n::profile_label(&saved_profile_id, p_name)),
+                        settings: s,
+                    });
+                }
+                None => ui.data_mut(|m| m.remove::<(PhotoId, String)>(last_hover_id)),
+            }
         }
     } else {
         ui.data_mut(|m| m.remove::<(PhotoId, String)>(last_hover_id));
