@@ -564,7 +564,8 @@ fn heading(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let width = crate::widgets::text_button_size(ui, "Reset");
     let slot =
         egui::Rect::from_min_size(egui::pos2(row.right() - crate::widgets::PANEL_RIGHT - width, row.center().y - 10.0), egui::vec2(width, 24.0));
-    let reset = ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| text_button_quiet(ui, "cropReset", "Reset", false)).inner;
+    // a child ui of its own: a scope would move the parent's cursor back up from the bottom of the title row
+    let reset = text_button_quiet(&mut ui.new_child(egui::UiBuilder::new().max_rect(slot)), "cropReset", "Reset", false);
     if aspect_real(ui) && reset.clicked() {
         let _ = app.run("crop.reset", json!({}));
     }
@@ -774,7 +775,7 @@ fn overlay_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // choosing Spiral never moves the row), and both choices of the bar theirs; else the captions go above
         let longest = overlays.iter().map(|(_, label, _)| text_width(ui, crate::i18n::tr(label), &font)).fold(0.0, f32::max);
         let menu = longest + 2.0 * 8.0 + 12.0 + 4.0 + SMALL_ICON.x + 4.0;
-        let bar = ["Photo", "Frame"].iter().map(|label| crate::widgets::text_button_size(ui, label)).fold(0.0, f32::max) * 2.0 + 4.0;
+        let bar = ["Photo", "Frame"].iter().map(|label| crate::widgets::text_button_size(ui, label)).fold(0.0, f32::max) * 2.0;
         let beside = col <= avail * 0.5 && col + 8.0 + menu.max(bar) <= avail;
         let stacked = [!beside; 2];
 
@@ -811,7 +812,7 @@ fn overlay_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         // Photo: the frame stays put and the photo pans / rotates under it; Frame: the box moves over a still photo
         let items: [(&str, &str); 2] = [("Photo", "lightroom"), ("Frame", "photoshop")];
         let active = if app.ui.settings.crop_lightroom() { Some(0) } else { Some(1) };
-        let style = labeled_row(ui, names[1], col, stacked[1], |ui, _| crate::widgets::segmented(ui, "cropStyle", &items, active, items.len()));
+        let style = labeled_row(ui, names[1], col, stacked[1], |ui, width| crate::widgets::segmented_joined(ui, "cropStyle", &items, active, width));
         if let Some(i) = style
             && interactive
         {

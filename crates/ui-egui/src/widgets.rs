@@ -697,6 +697,58 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
     clicked
 }
 
+/// A joined bar of choices: one rounded outline around all of `items`, a thin divider between neighbours, and the
+/// active one filled. The choices share `width` equally; each is addressable as `button:{id}-{key}`, like
+/// [`segmented`]. Returns the clicked index.
+pub(crate) fn segmented_joined(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<usize>, width: f32) -> Option<usize> {
+    let t = Tokens::get(ui.ctx());
+    let font = text_button_font(ui);
+    let count = items.len().max(1);
+    let (_, bar) = ui.allocate_space(vec2(width, 24.0));
+    let seg_w = bar.width() / count as f32;
+    let radius = 4u8;
+    let mut clicked = None;
+    for (i, (label, key)) in items.iter().enumerate() {
+        let label = crate::i18n::tr(label);
+        let left = bar.left() + seg_w * i as f32;
+        let right = if i + 1 == count { bar.right() } else { left + seg_w };
+        let r = Rect::from_min_max(pos2(left, bar.top()), pos2(right, bar.bottom()));
+        let resp = HitArea::new(label.to_string(), ui.scope_id().with(("segment", id, *key)))
+            .widget(format!("button:{id}-{key}"))
+            .selected(active == Some(i))
+            .show_at(ui, r);
+        let fill = if active == Some(i) {
+            t.pressed
+        } else if resp.hovered() {
+            t.hover
+        } else {
+            t.button
+        };
+        // only the bar's two ends are rounded
+        let corners = CornerRadius {
+            nw: if i == 0 { radius } else { 0 },
+            sw: if i == 0 { radius } else { 0 },
+            ne: if i + 1 == count { radius } else { 0 },
+            se: if i + 1 == count { radius } else { 0 },
+        };
+        let p = ui.painter();
+        p.rect_filled(r, corners, fill);
+        p.text(r.center(), Align2::CENTER_CENTER, label, font.clone(), t.text);
+        // the face fills the leaf's focus ring: it goes under it, not over it
+        resp.face_under_ring();
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    let p = ui.painter();
+    for i in 1..count {
+        let x = bar.left() + seg_w * i as f32;
+        p.line_segment([pos2(x, bar.top()), pos2(x, bar.bottom())], Stroke::new(1.0, t.button_border));
+    }
+    p.rect_stroke(bar, CornerRadius::same(radius), Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+    clicked
+}
+
 /// Splits a tooltip that ends in its key hint ("Edit (E)", "Import Photos… (⌘⇧I)") into the label
 /// and the hint: `("Edit", Some("E"))`. A tooltip without one is all label. The Japanese and
 /// Traditional Chinese catalogs write the hint in full-width brackets without a space ("編集（E）").
