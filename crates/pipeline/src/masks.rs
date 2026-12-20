@@ -247,6 +247,37 @@ pub(crate) fn evaluate_one_with(
     Some(alpha)
 }
 
+/// Whether [`evaluate_one_with`] returns `None` for `m` without an image guide, for a `w` × `h`
+/// render of `frame`. This mirrors the guide checks of [`shape_alpha_with`], [`sample_seg`] and
+/// [`rasterize_brush`] without evaluating anything.
+pub(crate) fn mask_needs_image(m: &Mask, frame: &Frame, w: usize, mattes: Option<&Mattes>) -> bool {
+    let frame = &*frame.for_mask(m.on_photo);
+    m.refine > 0.0 || m.components.iter().any(|c| shape_needs_image(&c.shape, frame, w, mattes))
+}
+
+/// Whether [`shape_alpha_with`] returns `None` for `shape` without an image guide.
+pub(crate) fn shape_needs_image(shape: &MaskShape, frame: &Frame, w: usize, mattes: Option<&Mattes>) -> bool {
+    if mattes.is_some_and(|m| !m.for_shape(shape).is_empty()) {
+        return false;
+    }
+    match shape {
+        MaskShape::Linear { .. } | MaskShape::Radial { .. } | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => false,
+        MaskShape::Brush { strokes } => strokes.iter().any(|s| s.auto_mask),
+        MaskShape::LuminanceRange { .. } | MaskShape::ColorRange { .. } | MaskShape::Sky => true,
+        MaskShape::Object { seg, detail, .. } | MaskShape::Prompt { seg, detail, .. } if seg.is_some() || !detail.is_empty() => {
+            // `sample_seg` follows the photo's edges where a grid cell is at least a pixel
+            let coarse = seg.as_ref().and_then(SegGrid::new);
+            let patches = detail.iter().take(lightcraft_develop::segmask::MAX_DETAIL).filter_map(SegGrid::new);
+            let cell = coarse.iter().map(|g| g.cell_px(frame, w)).chain(patches.map(|g| g.cell_px(frame, w))).fold(0.0, f64::max);
+            cell >= 1.0
+        }
+        MaskShape::Object { hint, .. } if hint.is_empty() => false,
+        MaskShape::Prompt { .. } => false,
+        MaskShape::Subject | MaskShape::Object { .. } | MaskShape::People { .. } => true,
+        MaskShape::Background => shape_needs_image(&MaskShape::Subject, frame, w, mattes),
+    }
+}
+
 /// Per-pixel positions in long-edge units for output pixel centres.
 fn for_each_pos(frame: &Frame, w: usize, h: usize, out: &mut Plane, f: impl Fn(Point, usize) -> f32 + Sync + Send) {
     let m = frame.out_to_mask(w, h);

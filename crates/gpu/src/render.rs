@@ -1229,6 +1229,9 @@ fn linear(
 /// after preflight. For a stack, preserve the original so a later image-dependent mask
 /// can replay the whole stack on the CPU without applying earlier passes twice.
 fn device_lens_blur(cx: &mut Cx<'_>, mut img: Buf, plan: &Plan<'_>) -> Result<Buf, Buf> {
+    if lightcraft_pipeline::lens_blur::needs_image(plan) {
+        return Err(img);
+    }
     let mut original = None;
     let supported = lightcraft_pipeline::lens_blur::for_each_blur(plan, |coc, radius, boost, origin| {
         if original.is_none() && lightcraft_pipeline::lens_blur::multiple_passes(plan) {
@@ -1983,7 +1986,11 @@ mod tests {
         let shape = MaskShape::LuminanceRange { lo: 0.2, hi: 0.8, lo_feather: 0.1, hi_feather: 0.1 };
         let mut mask = Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], ..Mask::default() };
         mask.adjust.lens_blur = 50.0;
+        let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
+        assert!(!lightcraft_pipeline::lens_blur::needs_image(&plan), "a fixed focus needs no image");
         s.masks.push(mask);
+        let plan = lightcraft_pipeline::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
+        assert!(lightcraft_pipeline::lens_blur::needs_image(&plan), "a luminance range needs the image before any pass runs");
         let original = run(&mut cx, &s).err().expect("the range mask needs the blurred RGB");
         assert_eq!(cx.read_rgb(&original, w, h).data, src.data);
     }

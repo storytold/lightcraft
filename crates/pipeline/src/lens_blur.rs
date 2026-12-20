@@ -378,6 +378,28 @@ pub fn multiple_passes(plan: &crate::Plan<'_>) -> bool {
     local.next().is_some() && (radius_px(s, plan.px_per_long) >= MIN_RADIUS || local.next().is_some())
 }
 
+/// Whether preparing any pass of the plan needs the rendered image: the global focus (a mask, a
+/// subject without an estimate or matte, an Auto Mask brush) or a blurring mask (a range, sky or
+/// saliency shape without a matte, an Auto Mask stroke, Refine Edges, a coarse segmentation).
+/// A caller that blurs in place checks this before the first pass, so it never runs passes that a
+/// later one forces it to discard ([`for_each_blur`] would return `false`).
+pub fn needs_image(plan: &crate::Plan<'_>) -> bool {
+    let (s, frame, mattes) = (&*plan.settings, &plan.frame, plan.mattes.as_deref());
+    let w = plan.w;
+    if radius_px(s, plan.px_per_long) >= MIN_RADIUS {
+        let b = &s.lens_blur;
+        let focus = match (focus_mask(s), b.focus_area(s.crop_center())) {
+            (Some(m), _) => masks::mask_needs_image(m, frame, w, mattes),
+            (None, Some(_)) => false,
+            (None, None) => plan.lens_subject.is_none() && masks::shape_needs_image(&MaskShape::Subject, frame, w, mattes),
+        };
+        if focus || b.focus_strokes.iter().chain(&b.blur_strokes).any(|stroke| stroke.auto_mask) {
+            return true;
+        }
+    }
+    mask_passes(s, masks::max_masks(frame, w, plan.h), plan.px_per_long).any(|(m, _)| masks::mask_needs_image(m, frame, w, mattes))
+}
+
 /// Stream the global blur, then the ordered mask blurs, without reading the rendered image.
 ///
 /// Each pass receives a row-major plane of normalized circles of confusion, the maximum radius
