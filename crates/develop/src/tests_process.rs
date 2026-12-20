@@ -111,20 +111,26 @@ fn unknown_process_numbers_load_and_render_with_the_newest_known() {
         let v = DevelopSettings::from_json(&json!({"process": claimed})).unwrap().process;
         assert_eq!((v.process(), v.is_known(), v.is_outdated()), (Process::V10, false, true), "{claimed}");
     }
+    // 20 and 21 name no process: they render as V19, and Update applies
+    for claimed in [20, 21] {
+        let v = DevelopSettings::from_json(&json!({"process": claimed})).unwrap().process;
+        assert_eq!((v.process(), v.is_known(), v.is_outdated()), (Process::V19, false, true), "{claimed}");
+    }
 }
 
 #[test]
 fn pending_process_numbers_keep_their_wire_value_and_use_the_preceding_renderer() {
-    for n in [19, 20] {
+    // 20 and 21 render as V19 and 25 as V24; 27 and 28 (claimed by pull requests #5439 and #5557) render as V26
+    for n in [20, 21, 25, 27, 28] {
         let settings = DevelopSettings::from_json(&json!({"process": n})).unwrap();
         assert_eq!(settings.to_json()["process"], json!(n));
         let expected = Process::ALL.iter().copied().filter(|p| p.version().0 <= n).max().unwrap();
         assert_eq!(settings.process.process(), expected);
-        assert!(expected < Process::V21);
+        assert!(expected < Process::V29);
         assert_eq!(settings.process.is_known(), expected.version().0 == n);
         assert!(settings.process.is_outdated());
     }
-    assert_eq!(ProcessVersion(21).process(), Process::V21);
+    assert_eq!(ProcessVersion(29).process(), Process::V29);
 }
 
 #[test]

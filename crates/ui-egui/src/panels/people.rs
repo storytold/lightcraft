@@ -65,10 +65,22 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let now = ui.input(|i| i.time);
     let thumb = app.ui.thumb_size;
-    let people = app.caches.people(&app.session.catalog, &app.session.filter);
+    let people = app.caches.people(&app.session);
     let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let title =
         ui.painter().text(pos2(head.left() + PAD, head.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Named People"), t.semibold(15.0), t.text);
+    // the source they come from, when the view shows a part of the library (an album, a folder, Picks…)
+    let narrowed = app.session.people_follow_source();
+    let title = if narrowed {
+        let source = fit(ui.painter(), &crate::i18n::source_title(&app.session), t.font(13.0), 260.0);
+        let r = ui.painter().text(pos2(title.right() + 8.0, head.center().y), Align2::LEFT_CENTER, format!("· {source}"), t.font(13.0), t.text_dim);
+        crate::widgets::register(ui, "people:source", r);
+        ui.interact(r, egui::Id::unique("people-source"), Sense::hover())
+            .on_hover_text(crate::i18n::tr("The people in the photos this view shows. Choose All Photos to see everyone."));
+        title.union(r)
+    } else {
+        title
+    };
     // the person page last left (a face opened from it, or its back button): one click returns to it
     if let Some(last) = app.ui.last_person.clone().filter(|n| people.iter().any(|p| &p.name == n)) {
         let label = fit(ui.painter(), &last, t.font(13.0), 224.0);
@@ -76,6 +88,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let r = Rect::from_min_size(pos2(title.right() + 14.0, head.center().y - 12.0), vec2(width, 24.0));
         let back = Button::new(label)
             .id_salt("people:last")
+            .variant(craft::theme::Variant::GHOST)
             .trailing_icon(IconSpec::glyph(&super::detail::host::IconGlyph(crate::icons::Icon::ChevronRight)))
             .tooltip(crate::i18n::tr("Back to this person"))
             .show_at(ui, r);
@@ -92,14 +105,24 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // the filters narrowing the list (a date, a keyword…), removable here
     let chips = lightcraft_engine::filter_chips(&app.session.filter, &app.session.catalog);
     super::chips::show(app, ui, &chips);
+    // the unnamed faces of what the view shows now, asked for first: a selection that left the view's scope (its
+    // source or filter changed while the view stayed open) is dropped before the box below can name it
+    let unnamed = super::unnamed::faces(app, now);
     // what is selected below, and the box to name it with
     super::unnamed::naming_bar(app, ui);
-    let unnamed = super::unnamed::faces(app, now);
+    if app.caches.faces_ordering {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    let tiles: &[super::unnamed::UnnamedFace] = if unnamed.is_waiting() { &[] } else { &unnamed.faces };
     if people.is_empty() && unnamed.faces.is_empty() {
-        let (title, body) = if chips.is_empty() {
-            ("No people yet", "Face names written to XMP by Lightroom and other apps show up here, and faces found in your photos can be named.")
-        } else {
+        let (title, body) = if !chips.is_empty() && narrowed {
+            ("No named people in these photos", "Remove a filter above, or choose All Photos in the sidebar")
+        } else if !chips.is_empty() {
             ("No named people in these photos", "Remove a filter above, or choose Clear all")
+        } else if narrowed {
+            ("No people in these photos", "Choose All Photos in the sidebar to see everyone")
+        } else {
+            ("No people yet", "Face names written to XMP by Lightroom and other apps show up here, and faces found in your photos can be named.")
         };
         super::empty_message(ui, ui.available_rect_before_wrap(), title, body);
         return;
@@ -114,7 +137,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let rows = people.len().div_ceil(cols);
         let named_h = if people.is_empty() { 40.0 } else { PAD + rows as f32 * row_h };
         let (tile_cols, tile_row) = (columns(width, tile), tile + GAP);
-        let tile_rows = unnamed.faces.len().div_ceil(tile_cols);
+        let tile_rows = tiles.len().div_ceil(tile_cols);
         let section_top = named_h + 6.0;
         let (area, _) = ui.allocate_exact_size(vec2(width, section_top + SECTION_H + tile_rows as f32 * tile_row + PAD), Sense::hover());
         let visible = |top: f32, rows: usize, row_h: f32| {
@@ -123,13 +146,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             first..last
         };
         if people.is_empty() {
-            ui.painter().text(
-                pos2(area.left() + PAD, area.top() + 24.0),
-                Align2::LEFT_CENTER,
-                "No named people yet. Name the faces below to start.",
-                t.font(13.0),
-                t.text_dim,
-            );
+            let none = if narrowed {
+                "No one in these photos is named yet. Name the faces below."
+            } else {
+                "No named people yet. Name the faces below to start."
+            };
+            ui.painter().text(pos2(area.left() + PAD, area.top() + 24.0), Align2::LEFT_CENTER, crate::i18n::tr(none), t.font(13.0), t.text_dim);
         }
         let mut shown = 0;
         for row in visible(PAD, rows, row_h) {
@@ -149,7 +171,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         for row in visible(grid_top, tile_rows, tile_row) {
             for col in 0..tile_cols {
                 let i = row * tile_cols + col;
-                let Some(face) = unnamed.faces.get(i) else { break };
+                let Some(face) = tiles.get(i) else { break };
                 shown += 1;
                 let min = area.min + vec2(PAD + col as f32 * (tile + GAP), grid_top + row as f32 * tile_row);
                 super::unnamed::tile(app, ui, &unnamed, i, Rect::from_min_size(min, vec2(tile, tile)), face, ppp);

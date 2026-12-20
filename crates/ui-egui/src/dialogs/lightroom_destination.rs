@@ -7,9 +7,8 @@
 //! catalog is imported into it. Settings ▸ General ▸ Library (or the window's "Don't ask again")
 //! turns the question off: the catalog then merges into the open library, as it always did.
 //!
-//! Only the app command `file.importLightroom` changes: it takes `{into?: "open" | "new", name?,
-//! location?}` so the control channel can make the choice without the window. The import itself
-//! (`library.importLightroom`, [`crate::lightroom_import`]) is unchanged. A session with no
+//! `file.importLightroom` takes `{into?: "open" | "new", name?, location?, fileTypes?}` so the
+//! control channel can choose the destination and file types without the window. A session with no
 //! library on disk (in memory) has nothing to put a new library next to: it merges without asking.
 
 use std::path::{Path, PathBuf};
@@ -19,10 +18,126 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::text::TextField;
+use lightcraft_engine::lightroom_catalog::{FileTypes, parse_file_types};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::state::{Dialog, LightroomImport};
+
+/// The chooser lives with one destination window. A later import starts unfiltered.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FileTypePicker {
+    selected: Option<FileTypes>,
+    counts: std::collections::BTreeMap<String, usize>,
+    loading: bool,
+    #[serde(skip)]
+    count: crate::lightroom_import::FileTypeCount,
+    error: Option<String>,
+    /// The count just ended: the button that started it is gone, so focus goes to what replaced it.
+    #[serde(skip)]
+    refocus: bool,
+    /// The button that started the count: focus it held may move on, focus anywhere else may not.
+    #[serde(skip)]
+    starter: Option<egui::Id>,
+}
+
+/// Whether the chooser may take keyboard focus: nothing has it, or the button that started the
+/// count did (and is gone). A field the user is typing in keeps it.
+fn focus_is_free(ui: &egui::Ui, starter: Option<egui::Id>) -> bool {
+    let focused = ui.memory(|m| m.focused());
+    focused.is_none() || focused == starter
+}
+
+impl FileTypePicker {
+    fn finish(&mut self, result: Option<&Value>, path: &str) -> Result<(), String> {
+        let report = result.filter(|r| r["path"] == path);
+        if report.is_some_and(|r| r["cancelled"] == true) {
+            return Ok(());
+        }
+        let Some(counts) = report.and_then(|r| r.get("fileTypes")).and_then(Value::as_object) else {
+            let why = report.and_then(|r| r["error"].as_str()).unwrap_or_else(|| crate::i18n::tr("The file types could not be read."));
+            return Err(why.to_owned());
+        };
+        self.counts = counts.iter().filter_map(|(ext, n)| Some((ext.clone(), usize::try_from(n.as_u64()?).ok()?))).collect();
+        if self.counts.is_empty() {
+            return Err(crate::i18n::tr("No supported originals found in this catalog.").to_owned());
+        }
+        let selected = self.selected.get_or_insert_with(|| self.counts.keys().cloned().collect());
+        selected.retain(|ext| self.counts.contains_key(ext));
+        Ok(())
+    }
+
+    fn show(&mut self, app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
+        let tr = crate::i18n::tr;
+        if self.loading && (self.count.get().is_some() || app.lightroom.is_none()) {
+            self.loading = false;
+            let count = std::mem::take(&mut self.count);
+            self.error = self.finish(count.get(), path).err();
+            self.refocus = true;
+        }
+        if self.loading {
+            crate::widgets::announce_live(&ui.label(tr("Counting file types…")));
+            return;
+        }
+        if self.counts.is_empty() {
+            let choose = Button::new(tr("Choose File Types…").to_owned()).id_salt("lightroomFileTypes").show(ui);
+            register(ui, "button:lightroomFileTypes", &choose.response);
+            if !measuring(ui) && std::mem::take(&mut self.refocus) && focus_is_free(ui, self.starter) {
+                choose.response.request_focus();
+            }
+            if !measuring(ui) && choose.clicked() {
+                match crate::lightroom_import::count_file_types(app, path) {
+                    Ok(count) => {
+                        self.count = count;
+                        self.starter = Some(choose.response.id);
+                        self.error = None;
+                        self.loading = true;
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            if let Some(error) = &self.error {
+                crate::widgets::announce_live(&ui.label(error));
+                let label = if self.selected.is_some() { tr("Keep Selected File Types") } else { tr("Use All File Types") };
+                let keep = Button::new(label.to_owned()).id_salt("lightroomKeepTypes").show(ui);
+                register(ui, "button:lightroomKeepTypes", &keep.response);
+                if !measuring(ui) && keep.clicked() {
+                    self.error = None;
+                    choose.response.request_focus();
+                }
+            }
+            if let Some(types) = &self.selected {
+                ui.label(crate::i18n::tr_format!("Selected file types: {types}", types = types.iter().cloned().collect::<Vec<_>>().join(", ")));
+            }
+            return;
+        }
+        let Some(selected) = &mut self.selected else { return };
+        crate::widgets::announce_live(&ui.label(tr("File types to import (originals)")));
+        let mut refocus = !measuring(ui) && std::mem::take(&mut self.refocus) && focus_is_free(ui, self.starter);
+        egui::ScrollArea::vertical().id_salt("lightroomTypes").max_height(ui.spacing().interact_size.y * 5.0).show(ui, |ui| {
+            for (ext, count) in &self.counts {
+                let mut include = selected.contains(ext);
+                let label = format!("{} ({count})", ext.to_ascii_uppercase());
+                let checked = Checkbox::new(Bind::bound(&mut include)).id_salt(("lightroomType", ext)).label(label).show(ui);
+                register(ui, &format!("check:lightroomType-{ext}"), &checked.response);
+                if std::mem::take(&mut refocus) {
+                    checked.response.request_focus();
+                }
+                if !measuring(ui) && include != selected.contains(ext) {
+                    if include {
+                        selected.insert(ext.clone());
+                    } else {
+                        selected.remove(ext);
+                    }
+                }
+            }
+            crate::panels::scroll_focus::reveal_focus(ui, egui::Id::unique("lightroom-type-focus"));
+        });
+        if selected.is_empty() {
+            crate::widgets::announce_live(&ui.label(tr("Select at least one file type.")));
+        }
+    }
+}
 
 /// Where `file.importLightroom {into}` puts the catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,10 +157,12 @@ pub struct Request {
     pub name: Option<String>,
     /// `location`: the folder the new library goes in (default: the open library's parent folder).
     pub location: Option<String>,
+    /// Original formats to import when only one catalog is chosen.
+    pub file_types: Option<FileTypes>,
 }
 
 impl Request {
-    /// Read `{into?, name?, location?}` from `file.importLightroom`'s params. A wrong type or an
+    /// Read `{into?, name?, location?, fileTypes?}` from `file.importLightroom`'s params. A wrong type or an
     /// unknown `into` is an error, before any file dialog opens.
     pub fn parse(p: &Value) -> Result<Request, String> {
         let into = match p.get("into") {
@@ -59,7 +176,15 @@ impl Request {
             Some(Value::String(s)) => Ok(Some(s.clone())),
             Some(v) => Err(format!("file.importLightroom: `{key}` must be a string, not {v}")),
         };
-        Ok(Request { into, name: text("name")?, location: text("location")? })
+        Ok(Request { into, name: text("name")?, location: text("location")?, file_types: parse_file_types(p)? })
+    }
+
+    fn import_params(&self, path: &str) -> Value {
+        let mut p = json!({"path": path});
+        if let Some(types) = &self.file_types {
+            p["fileTypes"] = json!(types);
+        }
+        p
     }
 }
 
@@ -133,11 +258,11 @@ fn busy(app: &LightcraftApp) -> Result<(), String> {
 pub fn import(app: &mut LightcraftApp, path: &str, req: &Request) -> Result<Value, String> {
     // the browser build can't import a catalog at all: the import says so (and no library is made)
     if cfg!(target_arch = "wasm32") {
-        return app.run("library.importLightroom", json!({"path": path}));
+        return app.run("library.importLightroom", req.import_params(path));
     }
     let on_disk = library_dir(app).is_some();
     match decide(app.ui.settings.lightroom_import, on_disk, library_photos(app), req.into) {
-        Plan::Merge => app.run("library.importLightroom", json!({"path": path})),
+        Plan::Merge => app.run("library.importLightroom", req.import_params(path)),
         Plan::NewLibrary => into_new_library(app, path, req),
         Plan::Ask { new_library } => {
             busy(app)?;
@@ -154,6 +279,7 @@ pub fn import(app: &mut LightcraftApp, path: &str, req: &Request) -> Result<Valu
                 name,
                 location,
                 dont_ask: false,
+                file_types: Box::new(FileTypePicker { selected: req.file_types.clone(), ..Default::default() }),
                 generation: app.session.library_generation(),
                 then: Vec::new(),
             });
@@ -163,8 +289,9 @@ pub fn import(app: &mut LightcraftApp, path: &str, req: &Request) -> Result<Valu
 }
 
 /// Make the new library (`app.newLibrary {path: location, name}`: its rules, its errors), open it
-/// and import the catalog there. The catalog is checked first, so a mistyped path doesn't leave an
-/// empty library behind.
+/// and import the catalog there. The catalog is checked first (that it is there and, with
+/// `fileTypes`, that some original matches: read on a worker, the library follows when it does), so a
+/// mistyped path or a filter that matches nothing doesn't leave an empty library behind.
 fn into_new_library(app: &mut LightcraftApp, path: &str, req: &Request) -> Result<Value, String> {
     busy(app)?;
     if !Path::new(path).is_file() {
@@ -179,8 +306,20 @@ fn into_new_library(app: &mut LightcraftApp, path: &str, req: &Request) -> Resul
         return Err(format!("file.importLightroom: {}: the location must be a full folder path", location.display()));
     }
     let name = req.name.clone().unwrap_or_else(|| default_name(Path::new(path), Some(&location)));
+    if req.file_types.is_some() {
+        // a filter that matches no original would fail the import after the library exists: count the
+        // catalog's types on a worker first, and make the library only when something matches. A name
+        // or folder `app.newLibrary` would refuse is refused now, while the window is still open.
+        crate::panels::settings::check_new_library(app, &location, &name)?;
+        return crate::lightroom_import::check_types_then_new_library(app, path, req, &location, &name);
+    }
+    create_and_import(app, path, req, &location, &name)
+}
+
+/// Make the library `name` in `location`, open it and start the import there.
+pub(crate) fn create_and_import(app: &mut LightcraftApp, path: &str, req: &Request, location: &Path, name: &str) -> Result<Value, String> {
     let library = app.run("app.newLibrary", json!({"path": location.to_string_lossy(), "name": name}))?;
-    let mut started = app.run("library.importLightroom", json!({"path": path}))?;
+    let mut started = app.run("library.importLightroom", req.import_params(path))?;
     if let Some(o) = started.as_object_mut() {
         o.insert("library".into(), library);
     }
@@ -197,18 +336,33 @@ fn params(catalog: &str, new_library: bool, name: &str, location: &str) -> Value
 /// agent, the control channel) makes the window stale for both choices: nothing is merged into
 /// it, and no new library is made from defaults that described the library it replaced.
 pub fn confirm(app: &mut LightcraftApp, dialog: &Dialog) -> Result<Value, String> {
-    let Dialog::LightroomDestination { catalog, new_library, name, location, dont_ask, generation, then, .. } = dialog else {
+    let Dialog::LightroomDestination { catalog, new_library, name, location, dont_ask, file_types, generation, then, .. } = dialog else {
         return Err("not the Lightroom catalog destination window".into());
     };
     if *generation != app.session.library_generation() {
         return Err(crate::i18n::tr("Another library was opened since this window appeared: nothing was imported").to_string());
     }
     let mut p = params(catalog, *new_library, name, location);
+    if file_types.loading {
+        return Err(crate::i18n::tr("Wait for the file types to load.").to_owned());
+    }
+    if let Some(why) = &file_types.error {
+        return Err(why.clone());
+    }
+    if let Some(types) = &file_types.selected {
+        if types.is_empty() {
+            return Err(crate::i18n::tr("Select at least one file type.").to_owned());
+        }
+        p["fileTypes"] = json!(types);
+    }
     // several catalogs chosen: the others follow this one
     if !then.is_empty() {
         p["paths"] = json!(std::iter::once(catalog.clone()).chain(then.iter().cloned()).collect::<Vec<_>>());
     }
     let r = app.run("file.importLightroom", p)?;
+    if *new_library && let Some(task) = &mut app.lightroom {
+        task.keep_destination(dialog);
+    }
     if !*new_library && *dont_ask {
         app.ui.settings.lightroom_import = LightroomImport::AlwaysMerge;
     }
@@ -249,7 +403,9 @@ fn text(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, width: f32
 
 /// The window's body: the two choices, the new library's name and location, and "Don't ask again".
 pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
-    let Dialog::LightroomDestination { catalog, library, photos, new_library, name, location, dont_ask, .. } = dialog else { return };
+    let Dialog::LightroomDestination { catalog, library, photos, new_library, name, location, dont_ask, file_types, then, .. } = dialog else {
+        return;
+    };
     let t = crate::theme::Tokens::get(ui.ctx());
     let tr = crate::i18n::tr;
     let file = Path::new(catalog.as_str()).file_name().map_or_else(|| catalog.clone(), |n| n.to_string_lossy().into_owned());
@@ -340,6 +496,11 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
     });
     ui.add_space(4.0);
     // (it only speaks of merging: unticked and greyed out while a new library is chosen)
+    if then.is_empty() {
+        file_types.show(app, ui, catalog);
+    } else {
+        ui.label(tr("Choose one catalog at a time to filter by file type."));
+    }
     let mut ticked = *dont_ask && !*new_library;
     let c = Checkbox::new(Bind::bound(&mut ticked))
         .id_salt("lightroomDontAsk")
@@ -356,6 +517,16 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_a_file_type_count_keeps_the_current_import_choice() {
+        let cancelled = json!({"path": "Travel.lrcat", "cancelled": true});
+        for selected in [None, Some(FileTypes::from(["dng".into()]))] {
+            let mut picker = FileTypePicker { selected: selected.clone(), ..Default::default() };
+            picker.finish(Some(&cancelled), "Travel.lrcat").expect("cancelling the optional count must not block Import");
+            assert_eq!(picker.selected, selected, "the current choice must not be widened");
+        }
+    }
 
     /// Every combination of the setting, an empty or full library on disk or in memory, and `into`.
     #[test]
@@ -388,7 +559,7 @@ mod tests {
         assert_eq!(Request::parse(&json!({})).unwrap(), Request::default());
         assert_eq!(Request::parse(&json!({"into": null})).unwrap(), Request::default());
         let r = Request::parse(&json!({"into": "new", "name": "Travel", "location": "/photos"})).unwrap();
-        assert_eq!(r, Request { into: Some(Destination::New), name: Some("Travel".into()), location: Some("/photos".into()) });
+        assert_eq!(r, Request { into: Some(Destination::New), name: Some("Travel".into()), location: Some("/photos".into()), file_types: None });
         assert_eq!(Request::parse(&json!({"into": "open"})).unwrap().into, Some(Destination::Open));
         for bad in [json!({"into": "elsewhere"}), json!({"into": 1}), json!({"name": 3}), json!({"location": ["a"]})] {
             let err = Request::parse(&bad).unwrap_err();
