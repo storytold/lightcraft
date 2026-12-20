@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 
 /// The file in the settings folder.
 pub const FILE: &str = "lens-choices.json";
+/// The file the processes sharing [`FILE`] lock while they change it.
+const LOCK_FILE: &str = "lens-choices.lock";
 
 /// The largest file read, and the most choices kept: a person chooses for a handful of lenses.
 const MAX_BYTES: u64 = 1 << 20;
@@ -166,46 +168,73 @@ pub fn get(key: &LensKey) -> Option<String> {
     STATE.read().unwrap_or_else(PoisonError::into_inner).memory.get(key).map(str::to_string)
 }
 
-/// Remembers `profile` for `key`, in the settings folder too; whether that changed anything. A file that can't be
-/// written is logged: the choice still holds for this run.
-pub fn remember(key: LensKey, profile: &str) -> bool {
+/// `change` applied to a copy of `latest`: the result, and whether it changed anything. What is saved must be read
+/// back, so a change that would make the file larger than [`Memory::load`] reads is refused: `latest` stays.
+fn apply(latest: &Memory, change: impl FnOnce(&mut Memory) -> bool) -> (Memory, bool) {
+    let mut next = latest.clone();
+    if change(&mut next) && next.to_bytes().len() as u64 <= MAX_BYTES { (next, true) } else { (latest.clone(), false) }
+}
+
+/// Applies `change` to the latest choices and keeps the result, in the settings folder too. The desktop app and
+/// headless tools share the file, so the change is made to what the file holds now, not to what this process read at
+/// its start, and under a lock that the other processes take too: two processes that remember different lenses both
+/// keep theirs, and one that never saw a forgotten choice can't bring it back. The result is `Err` (and nothing
+/// changes, in the file or here) when the folder can't be written, so the caller can say so and the person retry.
+/// `change` says whether it changed anything.
+fn update(change: impl FnOnce(&mut Memory) -> bool) -> Result<(Memory, bool), String> {
     let mut s = STATE.write().unwrap_or_else(PoisonError::into_inner);
-    // what is saved must be read back: a choice that would make the file larger than [`load`] reads is refused
-    let mut next = s.memory.clone();
-    let changed = next.insert(key, profile) && next.to_bytes().len() as u64 <= MAX_BYTES;
-    if changed {
-        s.memory = next;
-        save(&s);
+    let (next, changed) = match s.dir.clone() {
+        Some(dir) => {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("lens choices {}: {e}", dir.display()))?;
+            let lock = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join(LOCK_FILE))
+                .map_err(|e| format!("lens choices {}: {e}", dir.join(LOCK_FILE).display()))?;
+            lock.lock().map_err(|e| format!("lens choices {}: {e}", dir.join(LOCK_FILE).display()))?;
+            let latest = Memory::load(&dir);
+            let (next, changed) = apply(&latest, change);
+            if changed {
+                next.save(&dir).map_err(|e| format!("lens choices {}: {e}", dir.join(FILE).display()))?;
+            }
+            // (the lock is released when `lock` is dropped, after the file is written)
+            (next, changed)
+        }
+        None => apply(&s.memory, change),
+    };
+    let different = s.memory != next;
+    if different || changed {
+        s.memory = next.clone();
     }
-    drop(s);
-    if changed {
+    Ok((next, changed || different))
+}
+
+/// Remembers `profile` for `key`, in the settings folder too; whether that changed anything. `Err` when the folder
+/// can't be written: nothing is remembered then.
+pub fn remember(key: LensKey, profile: &str) -> Result<bool, String> {
+    let before = digest();
+    let (_, changed) = update(|m| m.insert(key, profile))?;
+    if changed && digest() != before {
         crate::lens_profiles::note_choices_changed(true);
     }
-    changed
+    Ok(changed)
 }
 
 /// Forgets every choice; how many there were. Photos that already took a profile from one keep it until they are read
-/// again (Reload from Disk).
-pub fn forget_all() -> usize {
-    let mut s = STATE.write().unwrap_or_else(PoisonError::into_inner);
-    let n = s.memory.clear();
-    if n > 0 {
-        save(&s);
-    }
-    drop(s);
-    if n > 0 {
+/// again (Reload from Disk). `Err` when the folder can't be written: the choices stay, here and in the file.
+pub fn forget_all() -> Result<usize, String> {
+    let mut n = 0;
+    let before = digest();
+    update(|m| {
+        n = m.clear();
+        n > 0
+    })?;
+    if digest() != before {
         // photos that have a profile keep it (until Reload from Disk): only those without one are read again
         crate::lens_profiles::note_choices_changed(false);
     }
-    n
-}
-
-fn save(s: &State) {
-    if let Some(dir) = &s.dir
-        && let Err(e) = s.memory.save(dir)
-    {
-        log::warn!("lens choices {}: {e}", dir.join(FILE).display());
-    }
+    Ok(n)
 }
 
 /// How many choices are remembered.

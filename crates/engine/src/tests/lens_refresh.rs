@@ -1974,3 +1974,22 @@ fn the_sweep_judges_a_partial_profile_against_its_lens_makers_profile() {
     assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [2], "only the maker whose profile has shading is retried");
     assert!(listed[0].automatic);
 }
+
+/// Forgetting the remembered choices changes the stamp a sweep compares with. A partial profile stamped while choices
+/// were remembered may be one of them: the sweep leaves it as it is, where it would complete a partial profile the
+/// database gave by name.
+#[test]
+fn forgetting_choices_does_not_make_the_sweep_replace_a_partial_profile_made_with_them() {
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::cmd::lens_refresh::{Coverage, missing_with};
+    let mut s = Session::new();
+    for (id, stamp) in [(1, "4:00ff:1234"), (2, "4:00ff"), (3, "4:0abc:1234")] {
+        let mut p = with_lens(raw(id, "50mm F1.8", true), Some(lens(-0.01)), false);
+        p.lens_checked = stamp.into();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let listed = missing_with(&s.catalog, None, false, "4:00ff", |_, _, _| Coverage::WarpAndVignette);
+    // 1: stamped with choices, which are what differs now: left alone. 2: stamped as now, nothing to retry for the stamp
+    // alone (a sweep skips it). 3: another database: retried
+    assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [3]);
+}

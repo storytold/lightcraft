@@ -136,7 +136,7 @@ fn session(lens: &'static str, by_spec: bool) -> Session {
 #[test]
 fn choosing_remembers_only_for_a_lens_the_file_names_by_specification_and_forgetting_takes_it_back() {
     let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    lens_memory::forget_all();
+    lens_memory::forget_all().unwrap();
     let db = db();
     let mut s = session(SPEC_24_70, true);
     let r = crate::cmd::lens_choice::choose_from(&mut s, &db, VR, &[PhotoId(1)]).unwrap();
@@ -145,7 +145,7 @@ fn choosing_remembers_only_for_a_lens_the_file_names_by_specification_and_forget
     let again = crate::cmd::lens_choice::choose_from(&mut s, &db, VR, &[PhotoId(2)]).unwrap();
     assert_eq!(again["remembered"], 0, "the same choice again changes nothing: {again}");
 
-    lens_memory::forget_all();
+    lens_memory::forget_all().unwrap();
     let mut named = session("Testcam 24-70mm f/2.8E VR", false);
     let r = crate::cmd::lens_choice::choose_from(&mut named, &db, VR, &[PhotoId(1)]).unwrap();
     assert_eq!(r["remembered"], 0, "{r}");
@@ -167,17 +167,17 @@ fn choosing_remembers_only_for_a_lens_the_file_names_by_specification_and_forget
 #[test]
 fn a_choice_makes_photos_that_found_nothing_be_read_again() {
     let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    lens_memory::forget_all();
+    lens_memory::forget_all().unwrap();
     let db = db();
     let before = stamp(&db);
     // a body whose mount has no lens of its own, so only a choice tells the database which lens it is
     let spec = "100.0-300.0 mm f/5.6";
     let coverage = || crate::cmd::lens_refresh::coverage(&db, "Testcam TC-9", "", spec);
     assert!(coverage() == crate::cmd::lens_refresh::Coverage::Unknown);
-    lens_memory::remember(LensKey::spec("Testcam TC-9", spec).unwrap(), "Testcam Alpha");
+    lens_memory::remember(LensKey::spec("Testcam TC-9", spec).unwrap(), "Testcam Alpha").unwrap();
     assert_ne!(stamp(&db), before, "photos stamped before are read again");
     assert!(coverage() == crate::cmd::lens_refresh::Coverage::Known, "and are listed");
-    lens_memory::forget_all();
+    lens_memory::forget_all().unwrap();
     assert_eq!(stamp(&db), before, "nothing remembered, the stamps are as they were");
 }
 
@@ -186,13 +186,13 @@ fn a_choice_makes_photos_that_found_nothing_be_read_again() {
 #[test]
 fn forgetting_choices_leaves_photos_that_have_a_profile_alone() {
     let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    lens_memory::forget_all();
+    lens_memory::forget_all().unwrap();
     let (replaced, generation) = (crate::lens_profiles::replacements(), crate::lens_profiles::generation());
-    lens_memory::remember(key(SPEC_24_70), VR);
+    lens_memory::remember(key(SPEC_24_70), VR).unwrap();
     assert_ne!(crate::lens_profiles::replacements(), replaced, "a new choice may change a profile the database gave");
     let (replaced, generation_before) = (crate::lens_profiles::replacements(), crate::lens_profiles::generation());
     assert_ne!(generation_before, generation);
-    assert_eq!(lens_memory::forget_all(), 1);
+    assert_eq!(lens_memory::forget_all().unwrap(), 1);
     assert_eq!(crate::lens_profiles::replacements(), replaced, "forgetting replaces no profile");
     assert_ne!(crate::lens_profiles::generation(), generation_before, "but photos with none are looked up again");
 }
@@ -202,16 +202,95 @@ fn forgetting_choices_leaves_photos_that_have_a_profile_alone() {
 #[test]
 fn the_remembered_choices_stay_within_what_is_read_back() {
     let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    lens_memory::forget_all();
+    lens_memory::forget_all().unwrap();
     let long = "x".repeat(200_000);
     let mut kept = 0;
     for i in 0..100 {
         let key = LensKey::Spec { camera: format!("cam {i}"), lens: SPEC_24_70.into() };
-        if !lens_memory::remember(key, &long) {
+        if !lens_memory::remember(key, &long).unwrap() {
             break;
         }
         kept += 1;
     }
     assert!(kept > 0 && kept < 100, "the byte budget ends it: {kept}");
-    assert_eq!(lens_memory::forget_all(), kept, "everything accepted is still there");
+    assert_eq!(lens_memory::forget_all().unwrap(), kept, "everything accepted is still there");
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("lightcraft-lens-memory-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+fn on_disk(dir: &std::path::Path) -> lens_memory::Memory {
+    lens_memory::Memory::load(dir)
+}
+
+/// The desktop app and headless tools share the file: a change is made to what the file holds now, so a choice another
+/// process remembered stays, and one it forgot doesn't come back.
+#[test]
+fn a_choice_is_applied_to_the_choices_on_disk_not_to_what_this_process_read_at_its_start() {
+    let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("shared");
+    lens_memory::use_dir(Some(dir.clone()));
+    let (a, b, c) =
+        (key(SPEC_24_70), LensKey::spec("Testcam TC-9", "70.0-200.0 mm f/2.8").unwrap(), LensKey::spec("Testcam TC-2", "50.0 mm f/1.8").unwrap());
+    assert!(lens_memory::remember(a.clone(), VR).unwrap());
+    // another process, started with the same file, remembers another lens
+    let mut other = on_disk(&dir);
+    other.insert(b.clone(), "Testcam Alpha");
+    other.save(&dir).unwrap();
+    assert!(lens_memory::remember(c.clone(), G).unwrap());
+    let kept = on_disk(&dir);
+    assert_eq!([&a, &b, &c].map(|k| kept.get(k).is_some()), [true; 3], "no choice is lost: {kept:?}");
+    assert_eq!(lens_memory::len(), 3, "this process knows what the other remembered too");
+    // another process forgets everything; this one, which still holds the old choices, remembers one more
+    lens_memory::Memory::default().save(&dir).unwrap();
+    assert!(lens_memory::remember(a.clone(), G).unwrap());
+    let kept = on_disk(&dir);
+    assert_eq!((kept.len(), kept.get(&a)), (1, Some(G)), "a forgotten choice doesn't come back: {kept:?}");
+    assert_eq!(lens_memory::len(), 1);
+    assert_eq!(lens_memory::forget_all().unwrap(), 1);
+    assert!(on_disk(&dir).is_empty());
+    lens_memory::use_dir(None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A folder that can't be written is an error the person can retry, and nothing changes, in memory or in the file:
+/// the choices are still there, and Forget doesn't say it forgot them.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_written_keeps_the_choices_and_says_so() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("readonly");
+    lens_memory::use_dir(Some(dir.clone()));
+    assert!(lens_memory::remember(key(SPEC_24_70), VR).unwrap());
+    let writable = std::fs::metadata(&dir).unwrap().permissions();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // (a process that may write anywhere, such as root, can't make the folder unwritable)
+    let probe = std::fs::File::create(dir.join("probe"));
+    if probe.is_ok() {
+        std::fs::set_permissions(&dir, writable).unwrap();
+        lens_memory::forget_all().unwrap();
+        lens_memory::use_dir(None);
+        let _ = std::fs::remove_dir_all(dir);
+        return;
+    }
+    let forgot = lens_memory::forget_all();
+    let remembered = lens_memory::remember(key("70.0-200.0 mm f/2.8"), G);
+    std::fs::set_permissions(&dir, writable).unwrap();
+    assert!(forgot.is_err() && remembered.is_err(), "{forgot:?} {remembered:?}");
+    assert_eq!(lens_memory::get(&key(SPEC_24_70)).as_deref(), Some(VR), "the choice is still remembered");
+    assert!(lens_memory::get(&key("70.0-200.0 mm f/2.8")).is_none(), "and the one that couldn't be saved isn't");
+    assert_eq!(on_disk(&dir).len(), 1);
+    // the command says so too
+    let mut s = session(SPEC_24_70, true);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let reply = s.execute("lens.forgetChoices", &serde_json::json!({}));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(reply.is_err(), "{reply:?}");
+    assert_eq!(lens_memory::forget_all().unwrap(), 1, "forgetting works again once the folder can be written");
+    lens_memory::use_dir(None);
+    let _ = std::fs::remove_dir_all(dir);
 }

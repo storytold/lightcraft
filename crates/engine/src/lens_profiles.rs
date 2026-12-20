@@ -234,21 +234,47 @@ pub fn stamp(db: &LensDb) -> String {
     }
 }
 
+/// Whether a stamp ([`stamp`]) was made while hand choices were remembered ([`crate::lens_memory`]), and the stamp
+/// without them: the profile such a photo has may be one of those choices.
+pub(crate) fn stamp_parts(stamp: &str) -> (&str, bool) {
+    // "{rules}:{database}" and, with choices, ":{choices}" after it
+    match stamp.match_indices(':').nth(1) {
+        Some((at, _)) => (&stamp[..at], true),
+        None => (stamp, false),
+    }
+}
+
 /// Identity of exactly the database this process uses, not files that may have changed since it
 /// was loaded. The loader bounds file count/size and sorts paths; vector order is significant
 /// because equally good matches use the first profile. No directory path or timestamps enter it.
+///
+/// The profiles remembered from hand choices ([`crate::lens_memory`]) are part of it once there are some: they decide
+/// which profile a photo's fit uses, so a smart preview or render fitted with another one is not current. With none
+/// the key is the database's alone, so a library that has none keeps the keys it has.
 pub(crate) fn cache_key() -> u64 {
     static KEY: RwLock<Option<(Arc<LensDb>, u64)>> = RwLock::new(None);
     let Some(db) = database() else { return 0 };
-    let mut key = KEY.write().unwrap_or_else(PoisonError::into_inner);
-    if let Some((snapshot, value)) = key.as_ref()
-        && Arc::ptr_eq(snapshot, &db)
-    {
-        return *value;
+    let base = {
+        let mut key = KEY.write().unwrap_or_else(PoisonError::into_inner);
+        match key.as_ref() {
+            Some((snapshot, value)) if Arc::ptr_eq(snapshot, &db) => *value,
+            _ => {
+                let value = cache_key_for(Some(&db));
+                *key = Some((db, value));
+                value
+            }
+        }
+    };
+    with_choices(base, crate::lens_memory::digest())
+}
+
+/// `base`, the database's key, with the digest of the remembered choices ([`crate::lens_memory::digest`]): `base`
+/// itself when there are none.
+fn with_choices(base: u64, choices: u64) -> u64 {
+    match choices {
+        0 => base,
+        choices => (lightcraft_preview::Hasher128::new().str("lens-choices-v1").u64(base).u64(choices).finish().0 as u64).max(1),
     }
-    let value = cache_key_for(Some(&db));
-    *key = Some((db, value));
-    value
 }
 
 fn cache_key_for(db: Option<&LensDb>) -> u64 {
@@ -544,6 +570,24 @@ mod tests {
         assert!(names_a_zoom("Testcam 18-55mm"));
         assert!(!names_a_zoom("Testcam ×50mm"), "one focal length behind a multiplication sign");
         assert!(!names_a_zoom("Testcam Ω50mm f/1.4"));
+    }
+
+    /// A fit made with one remembered profile is not current for another, and a library with no choices keeps its keys.
+    #[test]
+    fn the_cache_key_follows_the_remembered_choices() {
+        assert_eq!(with_choices(1234, 0), 1234, "no choices, the database's key as it was");
+        assert_ne!(with_choices(1234, 7), 1234);
+        assert_ne!(with_choices(1234, 7), with_choices(1234, 8), "another choice");
+        assert_ne!(with_choices(1234, 7), with_choices(4321, 7), "another database");
+        assert_eq!(with_choices(1234, 7), with_choices(1234, 7));
+        assert_ne!(with_choices(0, 7), 0, "never the no-database identity");
+    }
+
+    #[test]
+    fn stamps_say_whether_choices_were_remembered() {
+        assert_eq!(stamp_parts("4:00ff"), ("4:00ff", false));
+        assert_eq!(stamp_parts("4:00ff:1234"), ("4:00ff", true));
+        assert_eq!(stamp_parts(""), ("", false));
     }
 
     #[test]

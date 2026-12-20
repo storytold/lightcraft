@@ -16,6 +16,8 @@ struct Frames {
     time: f64,
     names: Vec<String>,
     chosen: Option<String>,
+    /// Whether the field's profile is the photo's ([`super::show`]'s `settled`).
+    settled: bool,
     picked: Vec<String>,
     asked: usize,
     rects: Vec<(String, Rect)>,
@@ -31,7 +33,7 @@ impl Frames {
         let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::default(), Arc::new(craft::window::system::NoWindows));
         craft::ui::install(&ctx, spec).unwrap();
         let names = ["Othercam 35mm f/2", "Testcam 18-55mm f/3.5-5.6", "Testcam 50mm f/1.8"].map(str::to_owned).to_vec();
-        let mut f = Self { ctx, time: 0.0, names, chosen: None, picked: vec![], asked: 0, rects: vec![], nodes: vec![] };
+        let mut f = Self { ctx, time: 0.0, names, chosen: None, settled: true, picked: vec![], asked: 0, rects: vec![], nodes: vec![] };
         f.settle();
         f
     }
@@ -45,7 +47,7 @@ impl Frames {
             let names = &self.names;
             let asked = &mut self.asked;
             ui.set_max_width(260.0);
-            let picked = super::show(ui, 7, self.chosen.as_deref(), || {
+            let picked = super::show(ui, 7, self.chosen.as_deref(), self.settled, || {
                 *asked += 1;
                 names.clone()
             });
@@ -170,4 +172,29 @@ fn the_closed_field_steps_no_lens() {
     assert!(!f.open());
     assert!(f.picked.is_empty(), "{:?}", f.picked);
     assert_eq!(f.combo().value(), Some("Testcam 18-55mm f/3.5-5.6"), "the field still shows the chosen lens");
+}
+
+/// The profile the field shows may only be the one remembered for the photo's camera and lens, which the photo may
+/// not have taken: picking that same profile from the list applies it, where picking the photo's own is no change.
+#[test]
+fn a_remembered_profile_the_field_shows_can_still_be_picked() {
+    let mut f = Frames::new();
+    f.chosen = Some("Testcam 50mm f/1.8".into());
+    f.settled = true;
+    f.settle();
+    f.click_face();
+    f.frame(vec![Event::Text("testcam 50".to_owned())]);
+    f.settle();
+    f.key(Key::ArrowDown);
+    f.key(Key::Enter);
+    assert!(f.picked.is_empty(), "the photo's own profile again is no choice: {:?}", f.picked);
+
+    f.settled = false;
+    f.settle();
+    f.click_face();
+    f.frame(vec![Event::Text("testcam 50".to_owned())]);
+    f.settle();
+    f.key(Key::ArrowDown);
+    f.key(Key::Enter);
+    assert_eq!(f.picked, ["Testcam 50mm f/1.8"], "a remembered one is applied to the photo when chosen");
 }

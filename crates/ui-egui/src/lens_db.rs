@@ -398,11 +398,15 @@ fn remembered_for(p: &lightcraft_catalog::Photo, in_database: impl Fn(&str) -> b
 /// The profile the Optics panel's Lens Profile dropdown shows as photo `p`'s: the one chosen for it by hand, or the one
 /// remembered from such a choice for its camera and lens specification ([`remembered_for`]) that its lookup gave it.
 /// `None` for a profile the database found by itself or the file carries (the dropdown shows its placeholder then).
-pub(crate) fn picked_profile(p: &lightcraft_catalog::Photo, in_database: impl Fn(&str) -> bool) -> Option<String> {
+///
+/// Whether the profile is the photo's by a hand choice (`true`) or only the one remembered for it (`false`): the
+/// photo may not have taken that one (its lookup is pending, or its focal length was missing), so choosing it from the
+/// list must still apply it to the photo.
+pub(crate) fn picked_profile(p: &lightcraft_catalog::Photo, in_database: impl Fn(&str) -> bool) -> Option<(String, bool)> {
     use lightcraft_develop::LensSource;
     match p.embedded_lens.as_deref().map(|l| l.source) {
-        Some(LensSource::Chosen) => Some(p.meta.lens.trim().to_string()),
-        Some(LensSource::Database) => remembered_for(p, in_database),
+        Some(LensSource::Chosen) => Some((p.meta.lens.trim().to_string(), true)),
+        Some(LensSource::Database) => remembered_for(p, in_database).map(|name| (name, false)),
         _ => None,
     }
 }
@@ -510,7 +514,7 @@ pub(crate) mod tests {
         (by_spec.meta.camera, by_spec.meta.lens) = ("Readoutcam RC-1".into(), "24.0-70.0 mm f/2.8".into());
         by_spec.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Database, ..Default::default() }));
         let key = lightcraft_engine::lens_memory::LensKey::spec("Readoutcam RC-1", "24.0-70.0 mm f/2.8").unwrap();
-        lightcraft_engine::lens_memory::remember(key, "Readoutcam 24-70mm f/2.8E");
+        lightcraft_engine::lens_memory::remember(key, "Readoutcam 24-70mm f/2.8E").unwrap();
         assert_eq!(super::remembered_for(&by_spec, |_| true).as_deref(), Some("Readoutcam 24-70mm f/2.8E"));
         // a database without that profile gave the photo another one: the panel doesn't claim the remembered name
         assert_eq!(super::remembered_for(&by_spec, |_| false), None);
@@ -519,7 +523,7 @@ pub(crate) mod tests {
         assert!(r.ends_with(" (lens database)") && !r.contains("earlier choice"), "{r}");
         // the dropdown shows it too, instead of its placeholder; a database without it, or a profile the database found
         // by itself, leaves the placeholder
-        assert_eq!(super::picked_profile(&by_spec, |_| true).as_deref(), Some("Readoutcam 24-70mm f/2.8E"));
+        assert_eq!(super::picked_profile(&by_spec, |_| true), Some(("Readoutcam 24-70mm f/2.8E".to_string(), false)), "remembered, not settled");
         assert_eq!(super::picked_profile(&by_spec, |_| false), None);
         let mut found = by_spec.clone();
         found.meta.camera = "Readoutcam RC-2".into();
@@ -527,7 +531,7 @@ pub(crate) mod tests {
         let mut chosen = by_spec.clone();
         chosen.embedded_lens = Some(Box::new(EmbeddedLens { source: LensSource::Chosen, ..Default::default() }));
         chosen.meta.lens = "Readoutcam 70-200mm".into();
-        assert_eq!(super::picked_profile(&chosen, |_| false).as_deref(), Some("Readoutcam 70-200mm"));
+        assert_eq!(super::picked_profile(&chosen, |_| false), Some(("Readoutcam 70-200mm".to_string(), true)));
         // a JPEG or HEIF the camera made takes no profile: it doesn't say none was found for its lens
         (p.kind, p.format) = (lightcraft_catalog::MediaKind::Image, "JPG".into());
         assert_eq!(super::readout(&app, &p), lightcraft_engine::cmd::lens_refresh::NoProfile::RenderedImage.message());

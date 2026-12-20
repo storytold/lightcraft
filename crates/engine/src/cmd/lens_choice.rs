@@ -161,6 +161,7 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
         }
     }
     let mut remembered = 0;
+    let mut not_remembered: Option<String> = None;
     if !ops.is_empty() {
         s.commit("Choose Lens Profile", Op::Batch { ops })?;
         for id in &chosen {
@@ -168,14 +169,30 @@ pub(crate) fn choose_from(s: &mut Session, db: &lightcraft_lensdb::LensDb, name:
         }
         keys.sort();
         keys.dedup();
-        remembered = keys.into_iter().filter(|key| crate::lens_memory::remember(key.clone(), name)).count();
+        for key in keys {
+            match crate::lens_memory::remember(key, name) {
+                Ok(true) => remembered += 1,
+                Ok(false) => {}
+                // the photos have the profile; only the memory for the next ones failed, and the person is told
+                Err(e) => {
+                    not_remembered = Some(e);
+                    break;
+                }
+            }
+        }
     }
-    Ok(json!({"chosen": chosen, "skipped": skipped, "remembered": remembered}))
+    let mut reply = json!({"chosen": chosen, "skipped": skipped, "remembered": remembered});
+    if let Some(why) = not_remembered {
+        reply["notRemembered"] = json!(why);
+    }
+    Ok(reply)
 }
 
 /// `lens.forgetChoices`: forgets the profiles remembered from hand choices ([`crate::lens_memory`]).
 fn forget(_s: &mut Session, _p: &Value) -> Result<Value> {
-    Ok(json!({"forgotten": crate::lens_memory::forget_all()}))
+    const C: &str = "lens.forgetChoices";
+    let forgotten = crate::lens_memory::forget_all().map_err(|e| bad(C, &e))?;
+    Ok(json!({"forgotten": forgotten}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {

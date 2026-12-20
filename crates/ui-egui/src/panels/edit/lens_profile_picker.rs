@@ -49,8 +49,10 @@ fn entries(ui: &Ui, key: u64, current: &str, names: impl FnOnce() -> Vec<String>
 
 /// The Lens Profile row: its label and the dropdown showing `chosen` (the profile chosen for the photo, or a
 /// placeholder). `names` lists the lenses to choose from; it is asked once per `key` (the photo, its camera and the
-/// lens database in use). Returns the lens picked this frame.
-pub(super) fn show(ui: &mut Ui, key: u64, chosen: Option<&str>, names: impl FnOnce() -> Vec<String>) -> Option<String> {
+/// lens database in use). With `settled` the field's profile is the photo's; without it, the one remembered for its
+/// camera and lens that the photo may not have taken, so picking that same profile still applies it. Returns the lens
+/// picked this frame.
+pub(super) fn show(ui: &mut Ui, key: u64, chosen: Option<&str>, settled: bool, names: impl FnOnce() -> Vec<String>) -> Option<String> {
     let t = Tokens::get(ui.ctx());
     let label = crate::i18n::tr("Lens Profile");
     ui.add(egui::Label::new(RichText::new(label).font(Tokens::role(ui, craft::theme::TypeRole::Body)).color(t.text_label)).wrap());
@@ -93,7 +95,7 @@ pub(super) fn show(ui: &mut Ui, key: u64, chosen: Option<&str>, names: impl FnOn
             ui.data_mut(|d| d.remove::<egui::Id>(held));
         }
     }
-    shown.events.committed().filter(|name| ui.is_enabled() && !name.is_empty() && **name != current).cloned()
+    shown.events.committed().filter(|name| ui.is_enabled() && !name.is_empty() && (!settled || **name != current)).cloned()
 }
 
 #[cfg(test)]
