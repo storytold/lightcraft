@@ -536,12 +536,22 @@ fn a_panorama_is_planned_before_its_photos_are_decoded() {
     }
 }
 
+/// A merge held to the memory available when it started (issue #6237) says so, and to free some,
+/// where one held to the total's share names its budget: closing other apps doesn't raise that.
 #[test]
-fn a_panorama_limited_by_free_memory_suggests_closing_other_apps() {
-    use crate::merge::{Limit, Memory, plan_memory};
-    let memory = Memory { limit: Limit::Free, ..known(0.4e9) };
-    let e = plan_memory(&panorama(), &photos_24mp(5), memory).unwrap_err();
-    assert!(e.contains("memory available when it started") && e.contains("closing other apps"), "{e}");
+fn a_merge_limited_by_free_memory_suggests_freeing_some() {
+    use crate::merge::{Limit, Memory, check_floor, plan_memory};
+    let free = |bytes| Memory { limit: Limit::Free, ..known(bytes) };
+    // refused by the plan before decoding, and by the stitch for a floor its memory can't hold
+    let plan = plan_memory(&panorama(), &photos_24mp(5), free(0.4e9)).unwrap_err();
+    let floor = check_floor(&lightcraft_merge::PanoOptions::default(), 5.0 * 12e6, free(2e9), 60.0).unwrap_err();
+    for e in [plan, floor] {
+        assert!(e.contains("memory available when it started") && e.contains("closing other apps"), "{e}");
+        assert!(!e.contains("budget"), "memory free when it started isn't a budget: {e}");
+    }
+    // the same plan held by the total's share doesn't suggest it
+    let total = plan_memory(&panorama(), &photos_24mp(5), known(0.4e9)).unwrap_err();
+    assert!(!total.contains("other apps"), "{total}");
 }
 
 /// Photos that overlap may make a panorama far smaller than the sum of their pixels: five 24 MP
