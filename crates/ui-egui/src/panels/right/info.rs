@@ -220,7 +220,9 @@ pub(super) fn info(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         let any_gps = lightcraft_engine::cmd::geocode::has_usable_gps(&app.session, &app.session.selected());
         super::super::locations::controls(app, ui, any_gps);
         // what was shot on a film photo (the camera card above names the scanner or the camera that copied it)
-        let small_label = |ui: &mut egui::Ui, text: &str| ui.label(egui::RichText::new(crate::i18n::tr(text)).font(t.font(11.5)).color(t.text_dim));
+        let small_label = |ui: &mut egui::Ui, text: &str| {
+            ui.label(egui::RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim))
+        };
         small_label(ui, "Film");
         let values = app.caches.filter_values(&app.session.catalog);
         for (label, key, value, library, menu) in [

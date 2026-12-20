@@ -7,6 +7,7 @@
 //! (`ui.menu.tree`). Items are a command id plus parameters, run through [`run_item`] so they
 //! behave exactly like their keyboard shortcuts.
 
+use craft::theme::TypeRole;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -1376,7 +1377,12 @@ const MENU_MIN: f32 = 48.0;
 /// Width of the in-window menu bar's titles.
 pub fn bar_width(ui: &egui::Ui) -> f32 {
     let t = crate::theme::Tokens::get(ui.ctx());
-    MENUS.iter().map(|m| ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), t.font(13.0), t.text).size().x + TITLE_GAP).sum::<f32>()
+    MENUS
+        .iter()
+        .map(|m| {
+            ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), crate::theme::Tokens::role(ui, TypeRole::Body), t.text).size().x + TITLE_GAP
+        })
+        .sum::<f32>()
 }
 
 /// The command a clicked menu row asked for: its id and parameters.

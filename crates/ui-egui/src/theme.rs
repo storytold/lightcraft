@@ -346,13 +346,21 @@ impl Tokens {
     /// The font of a type role. Text with a job takes its role here; `font` and `semibold` stay
     /// for panels not yet moved and for drawn surfaces that compute a size.
     pub fn role(ui: &egui::Ui, role: craft::theme::TypeRole) -> FontId {
-        let style = craft::ui::runtime::env::Env::of(ui).tokens.typography.get(role);
+        Self::role_font(role, craft::ui::runtime::env::Env::of(ui).tokens.typography.get(role))
+    }
+    /// [`Self::role`] where only the context is at hand (an area, a tooltip or a painter outside a `Ui`): the role as
+    /// the app's root sets it.
+    pub fn role_ctx(ctx: &egui::Context, role: craft::theme::TypeRole) -> FontId {
+        Self::role_font(role, craft::ui::runtime::env::Env::of_root(ctx).tokens.typography.get(role))
+    }
+    /// The role's face from the framework, at the size LightCraft sets for it ([`crate::app::role_size`]).
+    fn role_font(role: craft::theme::TypeRole, style: craft::theme::TypeStyle) -> FontId {
         let family = match style.font {
             craft::theme::FontSlot::Ui => FontFamily::Proportional,
             craft::theme::FontSlot::Mono => FontFamily::Monospace,
             craft::theme::FontSlot::UiSemibold | craft::theme::FontSlot::UiCondensed => FontFamily::Name(FONT_SEMIBOLD.into()),
         };
-        FontId::new(style.size, family)
+        FontId::new(crate::app::role_size(role).unwrap_or(style.size), family)
     }
 }
 

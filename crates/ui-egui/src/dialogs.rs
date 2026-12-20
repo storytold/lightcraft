@@ -6,6 +6,7 @@ use serde_json::json;
 use crate::LightcraftApp;
 use crate::state::Dialog;
 use crate::theme::Tokens;
+use craft::theme::TypeRole;
 
 mod confirm;
 mod cull;
@@ -156,7 +157,7 @@ fn welcome_body(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, page: &mut u
     *page = (*page).min(last);
     let (title, text, opening) = pages[*page];
     ui.add_space(2.0);
-    ui.label(egui::RichText::new(crate::i18n::tr(title)).font(t.semibold(16.0)).color(t.text));
+    ui.label(egui::RichText::new(crate::i18n::tr(title)).font(Tokens::role(ui, TypeRole::Heading)).color(t.text));
     ui.label(egui::RichText::new(crate::i18n::tr(text)).color(t.text_label));
     ui.add_space(2.0);
     // The pages that name a shortcut show the command's live binding, painted the way the menus
@@ -1467,11 +1468,11 @@ fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
             match block {
                 WhatsNewBlock::Change(h) => {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(h.as_str()).font(t.semibold(12.5)).color(t.text));
+                    ui.label(egui::RichText::new(h.as_str()).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
                 }
                 WhatsNewBlock::Release(h) => {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(h.as_str()).font(t.semibold(14.0)).color(t.text));
+                    ui.label(egui::RichText::new(h.as_str()).font(Tokens::role(ui, TypeRole::Title)).color(t.text));
                 }
                 WhatsNewBlock::Bullet(b) => {
                     ui.label(egui::RichText::new(format!("•  {b}")).color(t.text_label));
@@ -1636,7 +1637,7 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
         }
         for (g, list) in &groups {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(g).font(t.semibold(12.5)).color(t.text));
+            ui.label(egui::RichText::new(g).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
             egui::Grid::new(format!("meta-{g}")).num_columns(2).spacing([16.0, 3.0]).striped(true).show(ui, |ui| {
                 for (n, v) in list {
                     ui.label(egui::RichText::new(n).color(t.text_dim));

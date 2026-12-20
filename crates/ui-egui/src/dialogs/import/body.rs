@@ -1,3 +1,4 @@
+use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, Show as _};
 use serde_json::json;
 
@@ -782,7 +783,7 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         _ => None,
     };
     if let Some(b) = badge {
-        let mut label = egui::text::LayoutJob::simple_singleline(crate::i18n::tr(b).to_string(), t.semibold(10.0), Color32::WHITE);
+        let mut label = egui::text::LayoutJob::simple_singleline(crate::i18n::tr(b).to_string(), Tokens::role(ui, TypeRole::Caption), Color32::WHITE);
         label.wrap.max_width = (img.width() - 16.0).max(1.0);
         label.wrap.max_rows = 1;
         let g = p.layout_job(label);
@@ -791,7 +792,7 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         p.galley(br.min + vec2(4.0, 2.0), g, Color32::WHITE);
     }
     let color = if ok { t.text_label } else { t.text_dim };
-    let mut name = egui::text::LayoutJob::simple_singleline(c.name.clone(), t.font(10.5), color);
+    let mut name = egui::text::LayoutJob::simple_singleline(c.name.clone(), Tokens::role(ui, TypeRole::Caption), color);
     name.wrap.max_width = (rect.width() - 4.0).max(1.0);
     name.wrap.max_rows = 1;
     let name = p.layout_job(name);

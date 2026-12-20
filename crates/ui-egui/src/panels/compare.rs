@@ -14,6 +14,7 @@ use crate::render::Slot;
 use crate::state::{ViewMode, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::register;
+use craft::theme::TypeRole;
 
 pub mod survey;
 
@@ -432,12 +433,13 @@ fn photo_tile(
     let pt = ui.painter();
     let mut x = cap.left() + 4.0;
     if !label.is_empty() {
-        let g = pt.layout_no_wrap(crate::i18n::tr(label).to_string(), t.semibold(12.0), if active { t.text } else { t.text_label });
+        let g =
+            pt.layout_no_wrap(crate::i18n::tr(label).to_string(), Tokens::role(ui, TypeRole::BodyStrong), if active { t.text } else { t.text_label });
         pt.galley(pos2(x, cap.center().y - g.size().y / 2.0), g.clone(), t.text);
         x += g.size().x + 10.0;
     }
     let name = photo.copy_name.as_ref().map(|c| format!("{} ({c})", photo.file_name)).unwrap_or(photo.file_name.clone());
-    let g = pt.layout_no_wrap(name, t.font(11.5), t.text_dim);
+    let g = pt.layout_no_wrap(name, Tokens::role(ui, TypeRole::Label), t.text_dim);
     let name_w = g.size().x;
     if x + name_w + 110.0 < cap.right() {
         pt.galley(pos2(x, cap.center().y - g.size().y / 2.0), g, t.text_dim);
@@ -752,7 +754,7 @@ pub fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         String::new()
     };
     if !msg.is_empty() {
-        ui.painter().text(pos2(canvas.right() - 16.0, canvas.top() + 10.0), Align2::RIGHT_TOP, msg, t.font(12.0), t.text_dim);
+        ui.painter().text(pos2(canvas.right() - 16.0, canvas.top() + 10.0), Align2::RIGHT_TOP, msg, Tokens::role(ui, TypeRole::Label), t.text_dim);
     }
 }
 

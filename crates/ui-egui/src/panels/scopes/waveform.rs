@@ -17,6 +17,7 @@
 //!
 //! The layout follows the usual video-scope conventions; the drawing, glyphs and colours are our own.
 
+use craft::theme::TypeRole;
 use std::sync::Arc;
 
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
@@ -102,7 +103,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
         _ => None,
     };
-    let note_galley = note.as_ref().map(|text| ui.painter().layout(text.clone(), t.font(11.0), t.text_dim, plot_w + RIGHT));
+    let note_galley = note.as_ref().map(|text| ui.painter().layout(text.clone(), Tokens::role(ui, TypeRole::Caption), t.text_dim, plot_w + RIGHT));
     let note_h = note_galley.as_ref().map_or(NOTE, |g| NOTE.max(g.size().y + 4.0));
     let (r, _) = ui.allocate_exact_size(vec2(width, header_h + MARK + plot_h + MARK + note_h), Sense::hover());
     let p = ui.painter().clone();
@@ -148,7 +149,7 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     // with nothing to plot yet, why, in its place
     let status = status(&state);
     if let Some(status) = &status {
-        p.text(plot.center(), Align2::CENTER_CENTER, status.as_str(), t.font(12.5), plot_ink(&t));
+        p.text(plot.center(), Align2::CENTER_CENTER, status.as_str(), Tokens::role(ui, TypeRole::Body), plot_ink(&t));
     }
     if crate::panels::detail::host::live(ui) {
         // what the plot says in words, for screen readers: the status, else the clipped note, else that nothing is clipped
@@ -330,6 +331,7 @@ fn paint_graticule(p: &egui::Painter, plot: Rect, t: &Tokens) {
         if label.is_empty() {
             p.extend(Shape::dashed_line(&line, Stroke::new(0.8, t.scope_grid.gamma_multiply(0.6)), 4.0, 3.5));
         } else {
+            // axis tick label drawn inside the plot: an exact size, not a type role
             p.line_segment(line, Stroke::new(1.0, t.scope_grid));
             p.text(pos2(plot.left() - 5.0, y), Align2::RIGHT_CENTER, label, t.font(10.5), t.text_dim);
         }

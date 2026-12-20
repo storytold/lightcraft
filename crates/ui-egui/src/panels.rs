@@ -40,6 +40,7 @@ pub mod strip;
 pub mod topbar;
 pub mod unnamed;
 
+use craft::theme::TypeRole;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Props as _, Show as _};
 use craft::ui::primitives::IconSpec;
@@ -332,8 +333,8 @@ pub fn empty_message(ui: &egui::Ui, rect: Rect, title: &str, body: &str) {
         job.halign = egui::Align::Center;
         p.layout_job(job)
     };
-    let title = lay(crate::i18n::tr(title), t.semibold(18.0), t.text_label);
-    let body = lay(crate::i18n::tr(body), t.font(13.0), t.text_dim);
+    let title = lay(crate::i18n::tr(title), Tokens::role(ui, TypeRole::Heading), t.text_label);
+    let body = lay(crate::i18n::tr(body), Tokens::role(ui, TypeRole::Body), t.text_dim);
     // as one block, centred: one line each sits where the two lines always sat
     let top = rect.center().y - (title.size().y + 8.0 + body.size().y) / 2.0;
     p.galley(pos2(rect.center().x, top), title.clone(), t.text_label);
@@ -359,14 +360,16 @@ pub fn empty_state(ui: &mut egui::Ui, rect: Rect, title: &str, body: &str, actio
         job.halign = egui::Align::Center;
         ui.painter().layout_job(job)
     };
-    let title = centred(ui, crate::i18n::tr(title), t.semibold(18.0), t.text_label);
-    let body = centred(ui, crate::i18n::tr(body), t.font(13.0), t.text_dim);
-    let hint = hint.map(|h| centred(ui, h, t.font(12.0), t.text_dim));
+    let title = centred(ui, crate::i18n::tr(title), Tokens::role(ui, TypeRole::Heading), t.text_label);
+    let body = centred(ui, crate::i18n::tr(body), Tokens::role(ui, TypeRole::Body), t.text_dim);
+    let hint = hint.map(|h| centred(ui, h, Tokens::role(ui, TypeRole::Label), t.text_dim));
     // the buttons' widths, and whether they fit side by side (else one above the other)
     const BUTTON_H: f32 = 30.0;
     const GAP: f32 = 8.0;
-    let widths: Vec<f32> =
-        actions.iter().map(|a| ui.painter().layout_no_wrap(crate::i18n::tr(a.label).to_string(), t.semibold(13.0), t.text).size().x + 32.0).collect();
+    let widths: Vec<f32> = actions
+        .iter()
+        .map(|a| ui.painter().layout_no_wrap(crate::i18n::tr(a.label).to_string(), Tokens::role(ui, TypeRole::BodyStrong), t.text).size().x + 32.0)
+        .collect();
     let row_w = widths.iter().sum::<f32>() + GAP * widths.len().saturating_sub(1) as f32;
     let side_by_side = row_w <= wrap;
     let buttons_h = match (actions.len(), side_by_side) {

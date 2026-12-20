@@ -30,9 +30,10 @@ pub mod search;
 pub mod tiles;
 pub mod tracks;
 
+use craft::theme::TypeRole;
 use std::collections::HashSet;
 
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_catalog::rules::GpsArea;
 use lightcraft_engine::map::{Bounds, CLUSTER_CELL, Cluster, LocationFilter, MapPoint, Viewport, fit_bounds};
@@ -1191,7 +1192,7 @@ pub fn mini_map(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, pos:
     // the tile provider's credit, always visible (tile licences require it)
     let credit = app.session.map.attribution();
     if !credit.is_empty() {
-        let g = painter.layout(credit, FontId::proportional(9.5), t.map_credit_text, (w - 8.0).max(20.0));
+        let g = painter.layout(credit, Tokens::role_ctx(painter.ctx(), TypeRole::Caption), t.map_credit_text, (w - 8.0).max(20.0));
         let r = Rect::from_min_size(pos2(rect.right() - g.size().x - 6.0, rect.bottom() - g.size().y - 4.0), g.size() + vec2(6.0, 4.0));
         painter.rect_filled(r, 2.0, t.map_credit_plate);
         painter.galley(r.min + vec2(3.0, 2.0), g, t.map_credit_text);
@@ -1326,7 +1327,7 @@ pub(crate) fn incomplete_note(app: &LightcraftApp, m: &crate::state::MapUi) -> O
 /// Show Map records the approval in `m`.
 fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, (key, incomplete, text): TileGate<(u64, u64, u64)>, m: &mut crate::state::MapUi) {
     let t = Tokens::get(ui.ctx());
-    let galley = ui.painter().layout(text, FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
+    let galley = ui.painter().layout(text, Tokens::role(ui, TypeRole::Body), t.text, (canvas_rect.width() - 80.0).max(120.0));
     let button_h = 24.0;
     let size = vec2(galley.size().x.max(120.0) + 24.0, galley.size().y + button_h + 30.0);
     let card = Rect::from_center_size(canvas_rect.center(), size);
@@ -1351,7 +1352,7 @@ fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &cra
     // Untagged: what the filmstrip holds, and what to do with it
     if map_ui.filter == LocationFilter::Untagged && app.map_points.without > 0 {
         let text = crate::i18n::tr("Untagged: the filmstrip shows the photos without a location. Drag them onto the map to place them.");
-        let g = ui.painter().layout(text.to_string(), FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
+        let g = ui.painter().layout(text.to_string(), Tokens::role(ui, TypeRole::Body), t.text, (canvas_rect.width() - 80.0).max(120.0));
         let top = canvas_rect.top() + if map_ui.show_filter_bar { FILTER_BAR_H + 12.0 } else { 12.0 };
         let r = Rect::from_center_size(pos2(canvas_rect.center().x, top + g.size().y / 2.0 + 6.0), g.size() + vec2(20.0, 12.0));
         ui.painter().rect_filled(r, 6.0, t.chrome);
@@ -1364,7 +1365,7 @@ fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &cra
         let n = app.map_points.without;
         let text = if n == 1 { crate::i18n::tr("1 photo without GPS").to_string() } else { crate::i18n::tr_format!("{n} photos without GPS", n = n) };
         let at = pos2(canvas_rect.left() + 12.0, canvas_rect.bottom() - TOOLBAR_H - 10.0);
-        let galley = ui.painter().layout_no_wrap(text, FontId::proportional(11.5), t.text);
+        let galley = ui.painter().layout_no_wrap(text, Tokens::role(ui, TypeRole::Label), t.text);
         let r = Rect::from_min_size(pos2(at.x, at.y - galley.size().y - 8.0), galley.size() + vec2(14.0, 8.0));
         ui.painter().rect_filled(r, 4.0, t.chrome);
         ui.painter().galley(r.min + vec2(7.0, 4.0), galley, t.text);
@@ -1767,7 +1768,7 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, (at, 
         let text = crate::i18n::tr_format!("{n} of {count}", n = index + 1, count = ids.len());
         let b = Rect::from_min_size(pos2(card.right() - 58.0, card.top() + 4.0), vec2(54.0, 16.0));
         p.rect_filled(b, 8.0, t.map_selected_bubble);
-        p.text(b.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.text);
+        p.text(b.center(), Align2::CENTER_CENTER, text, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text);
         // over the card: the next frame shows the photo stepped to
         for (icon, key, step, x) in
             [(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)]
@@ -1834,14 +1835,14 @@ fn render_cluster_badge(p: &Painter, t: &Tokens, pos: Pos2, count: usize, select
 
     p.rect_filled(badge_rect, 11.0, badge_color);
     p.rect_stroke(badge_rect, 11.0, border_stroke, StrokeKind::Inside);
-    p.text(pos, Align2::CENTER_CENTER, label, FontId::proportional(12.0), text_color);
+    p.text(pos, Align2::CENTER_CENTER, label, Tokens::role_ctx(p.ctx(), TypeRole::Label), text_color);
     if selected {
         let text = selected_count.to_string();
         let w = (text.len() as f32 * 6.5 + 8.0).max(16.0);
         let bubble = Rect::from_center_size(pos2(badge_rect.right() - 2.0, badge_rect.top() - 2.0), vec2(w, 16.0));
         p.rect_filled(bubble, 8.0, t.map_selected_bubble);
         p.rect_stroke(bubble, 8.0, Stroke::new(1.0, t.map_edge_hover), StrokeKind::Inside);
-        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.map_mark_text);
+        p.text(bubble.center(), Align2::CENTER_CENTER, text, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.map_mark_text);
     }
 }
 
@@ -1879,7 +1880,7 @@ fn drop_indicator(p: &Painter, t: &Tokens, at: Pos2, n: usize) {
         let w = (text.len() as f32 * 6.5 + 10.0).max(18.0);
         let bubble = Rect::from_center_size(pos2(at.x + 12.0, at.y - 22.0), vec2(w, 16.0));
         p.rect_filled(bubble, 8.0, t.accent);
-        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.5), t.map_mark_text);
+        p.text(bubble.center(), Align2::CENTER_CENTER, text, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.map_mark_text);
     }
 }
 
@@ -2042,7 +2043,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let credit = app.session.map.attribution();
     if !credit.is_empty() {
         let p = ui.painter();
-        let g = p.layout(credit, FontId::proportional(10.0), t.map_credit_text, (canvas.width() - 24.0).max(40.0));
+        let g = p.layout(credit, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.map_credit_text, (canvas.width() - 24.0).max(40.0));
         let r = Rect::from_min_size(pos2(canvas.right() - g.size().x - 8.0, bar_rect.top() - g.size().y - 6.0), g.size() + vec2(8.0, 4.0));
         p.rect_filled(r, 2.0, t.map_credit_plate);
         p.galley(r.min + vec2(4.0, 2.0), g, t.map_credit_text);
@@ -2126,7 +2127,7 @@ fn render_legend_overlay(ui: &mut egui::Ui, canvas: Rect, _map_ui: &mut crate::s
     for (i, (color, text)) in items.iter().enumerate() {
         let y = legend_rect.top() + 20.0 + i as f32 * 28.0;
         p.circle_filled(pos2(legend_rect.left() + 20.0, y), 5.0, *color);
-        p.text(pos2(legend_rect.left() + 34.0, y), Align2::LEFT_CENTER, crate::i18n::tr(text), FontId::proportional(11.0), t.text);
+        p.text(pos2(legend_rect.left() + 34.0, y), Align2::LEFT_CENTER, crate::i18n::tr(text), Tokens::role(ui, TypeRole::Label), t.text);
     }
 }
 
