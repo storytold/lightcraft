@@ -614,7 +614,9 @@ fn merge_memory(ram: Option<usize>, budget: usize) -> f64 {
 /// The memory a merge may use: [`merge_memory`] of the total, held to three quarters of the memory
 /// available when it starts ([`crate::memory::available_ram`]) when that is known and smaller
 /// (issue #6237: a computer whose other apps hold most of its memory). The quarter left over is
-/// for the app's caches, the system and the other apps, so the cache budget isn't subtracted again.
+/// headroom for the app's caches, the system and the other apps, not a guarantee: caches below
+/// their budget may still grow into it. The budget isn't subtracted from the available figure,
+/// which already leaves out what the caches hold.
 fn merge_room(total: Option<usize>, available: Option<u64>, budget: usize) -> (f64, Limit) {
     let ceiling = merge_memory(total, budget);
     if let Some(free) = available.map(|bytes| bytes as f64 * 0.75)
@@ -685,7 +687,7 @@ impl Memory {
         match self.limit {
             Limit::Total => format!("the merge's budget is {room:.0} MB (three quarters of this computer's memory, less the app's caches); {remedy}"),
             Limit::Free => format!(
-                "only about {room:.0} MB is free now (three quarters of the memory free when the merge started); close other apps, or {remedy}"
+                "the merge may use about {room:.0} MB (three quarters of the memory available when it started); free some memory, by closing other apps, or {remedy}"
             ),
         }
     }

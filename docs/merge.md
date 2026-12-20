@@ -148,8 +148,9 @@ RGB space.
   caption also lists them.
 - Memory is planned before a merge decodes anything (`crates/engine/src/merge/plan.rs`), from each photo's size and
   file size in the catalog (when it has none, its file's header; when that can't be read either, the largest known),
-  against three quarters of total RAM less the cache budget. When available memory is known, the merge also
-  caps its budget at three quarters of the memory available when it starts. Each phase is followed in the order it
+  against three quarters of total RAM less the cache budget. When the memory available is known (Linux: free and
+  reclaimable memory, within a cgroup's limit), the merge's memory is also held to three quarters of what is
+  available when it starts, the rest being headroom (issue #6237). Each phase is followed in the order it
   runs. Photos are decoded one at a time, always at full size, then made smaller: each holds its file and ~36 bytes a
   pixel (48 when it is made smaller; a raw whose sensor has many more samples than its picture has pixels, 8 bytes a
   sample instead when that is more; and one that demosaics its whole active area before cropping it, 12 bytes a pixel
@@ -173,7 +174,7 @@ RGB space.
   maps (20 bytes a pixel) and its full-size overlay (4 bytes a pixel of the largest frame), or the frames and two
   saturation maps of each (20 bytes a pixel, measured for every frame at once) when that is more: 3.9 / 5.0 / 6.1 GB
   for those without deghosting, 3–10 % above the measurements. An HDR
-  keeps its photos' resolution: one that doesn't fit is refused with the memory it needs and the merge's budget. Half-float frames
+  keeps its photos' resolution: one that doesn't fit is refused with the memory it needs and which limit applied. Half-float frames
   would halve the per-frame share.
 - Panorama output keeps the photos' resolution, up to `maxMegapixels` (default and most 512: a larger one, or 0 or
   less, is taken as 512), a longest edge of 65,000 px, and what fits in the merge's memory: the blend peaks at ~68
@@ -185,8 +186,8 @@ RGB space.
   the stitch keeps no smaller size limit), or the panorama's own size when that is less (its canvas at the photos'
   resolution, known once the stitch has laid it out: overlapping photos make it smaller than the sum of their pixels),
   even under 0.1 MP (the stitch never scales photos up). A
-  merge whose memory can't hold the floor is refused with the memory it needs and which limit applied. Closing other apps
-  can help when available memory set the limit. The refusal also gives the largest smaller `maxMegapixels` that fits, if any
+  merge whose memory can't hold the floor is refused with the memory it needs and which limit applied. Freeing memory, by
+  closing other apps, can help when the memory available set the limit. The refusal also gives the largest smaller `maxMegapixels` that fits, if any
   (issue #3708; until then the 40 MP floor was kept whatever the memory, and could run out of it).
 - Before any photo is decoded (only the header of a photo the catalog has no size for is read first) a merge is
   refused only when its decode and merges don't fit; the stitch, which knows the canvas, checks the panorama's floor.

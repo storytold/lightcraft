@@ -363,7 +363,7 @@ fn a_panorama_is_made_no_smaller_than_its_floor() {
         e.ends_with("merge fewer or smaller photos, or set maxMegapixels to 29.4 or less (command line or MCP)"),
         "the largest size that fits: {e}"
     );
-    assert!(!e.contains("close other apps"), "the budget doesn't grow when other apps close: {e}");
+    assert!(!e.contains("other apps"), "the budget doesn't grow when other apps close: {e}");
     let asked = lightcraft_merge::PanoOptions { max_megapixels: 29.4, ..full.clone() };
     assert_eq!(fit(&asked, photos, 2e9), Ok(29.4), "the size the refusal names fits");
     // three 1 MP photos: their own resolution is the floor
@@ -541,7 +541,7 @@ fn a_panorama_limited_by_free_memory_suggests_closing_other_apps() {
     use crate::merge::{Limit, Memory, plan_memory};
     let memory = Memory { limit: Limit::Free, ..known(0.4e9) };
     let e = plan_memory(&panorama(), &photos_24mp(5), memory).unwrap_err();
-    assert!(e.contains("free now") && e.contains("close other apps"), "{e}");
+    assert!(e.contains("memory available when it started") && e.contains("closing other apps"), "{e}");
 }
 
 /// Photos that overlap may make a panorama far smaller than the sum of their pixels: five 24 MP
