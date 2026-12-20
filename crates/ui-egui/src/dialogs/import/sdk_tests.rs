@@ -278,6 +278,61 @@ fn sdk_import_clipped_control_refuses_offscreen_click_and_cancel_stays_noop() {
 }
 
 #[test]
+fn import_missing_date_folder_matches_the_preview_and_keeps_the_file_date() {
+    let mut r = Review::new([1600.0, 1500.0]);
+    let dest = r.dir.join("Archive");
+    let choice = dest.to_string_lossy().to_string();
+    r.h.app.services.pick_folder = Some(Box::new(move || Some(choice.clone())));
+    click(&mut r.h, "button:importCopy");
+    click(&mut r.h, "button:importDest");
+    click(&mut r.h, "combo:importOrganize");
+    click(&mut r.h, "button:importOrganize-yearMonth");
+    let dated = super::example_destination(&r.h.app, draft(&r.h)).unwrap();
+    click(&mut r.h, "combo:importMissingDate");
+    click(&mut r.h, "button:importMissingDate-zero");
+    let path = dest.join("0000-00/source-0.png");
+    assert_ne!(PathBuf::from(dated), path, "the preview changes when the fallback changes");
+    let example = super::example_destination(&r.h.app, draft(&r.h)).unwrap();
+    assert_eq!(PathBuf::from(example), path);
+    click(&mut r.h, "button:dialogOk");
+    assert!(r.h.step_until(T, |h| h.app.import.is_none()));
+    assert_eq!(std::fs::read(path).unwrap(), r.originals[0]);
+    assert!(r.h.app.session.catalog.photos().any(|p| p.file_name == "source-0.png" && p.captured.is_some()));
+}
+
+#[test]
+fn import_event_field_follows_active_templates_and_the_example_matches_the_copy() {
+    let mut r = Review::new([1600.0, 1500.0]);
+    let dest = r.dir.join("Archive");
+    let choice = dest.to_string_lossy().to_string();
+    r.h.app.services.pick_folder = Some(Box::new(move || Some(choice.clone())));
+    let has_event = |h: &Headless| h.app.widgets.iter().any(|(key, _)| key == "field:importEvent");
+    click(&mut r.h, "button:importCopy");
+    click(&mut r.h, "button:importDest");
+    assert!(!has_event(&r.h));
+    click(&mut r.h, "combo:importOrganize");
+    click(&mut r.h, "button:importOrganize-custom");
+    edit(&mut r.h, "field:importFolderTemplate", "{event}");
+    assert!(has_event(&r.h));
+    edit(&mut r.h, "field:importEvent", "Evening");
+    click(&mut r.h, "combo:importOrganize");
+    click(&mut r.h, "button:importOrganize-flat");
+    assert!(!has_event(&r.h), "an inactive folder template must not ask for a name");
+    edit(&mut r.h, "field:importRename", "{event}-{name}");
+    assert!(has_event(&r.h), "a rename template can also use the event");
+    let example = super::example_destination(&r.h.app, draft(&r.h)).unwrap();
+    let path = dest.join("Evening-source-0.png");
+    assert_eq!(PathBuf::from(example), path);
+    assert!(!path.exists(), "the preview writes nothing");
+    let saved = serde_json::to_value(draft(&r.h)).unwrap();
+    let restored: ImportDialog = serde_json::from_value(saved).unwrap();
+    assert!(restored.event.is_empty() && restored.needs_event(), "only the template survives the review");
+    click(&mut r.h, "button:dialogOk");
+    assert!(r.h.step_until(T, |h| h.app.import.is_none()));
+    assert_eq!(std::fs::read(path).unwrap(), r.originals[0]);
+}
+
+#[test]
 fn sdk_import_rename_focus_and_caret_survive_measurement_without_disabling_caller() {
     let mut r = Review::new([1600.0, 1500.0]);
     r.h.app.services.pick_folder = Some(Box::new(|| None));

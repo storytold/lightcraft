@@ -9,8 +9,8 @@ other tools), and let LightCraft pick up edits made elsewhere.
 | | |
 |---|---|
 | Name | `<stem>.xmp` by default (`IMG_0001.CR3` → `IMG_0001.xmp`); `<file>.xmp` (`IMG_0001.CR3.xmp`) with `naming: "full"`. Reading accepts either (preferred first) and `.XMP`. With stem naming, files sharing a stem don't share a sidecar: see *Shared names* below. |
-| Write | `photo.saveMetadataToFile {ids?}` (Photo ▸ Metadata ▸ Save Metadata to File, ⌘S), or automatically after every change with `library.xmpPreferences {autoWrite: true}` (File ▸ Automatically Write Changes into XMP). Slider drags are written once, when the drag ends; undo/redo rewrite the sidecar. An existing sidecar is **merged into, never replaced** (see *Saving into an existing sidecar*). Written atomically (temp file, fsync, rename). The result lists `written`, `merged` and `backups`. |
-| Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). Manual rereading uses embedded XMP in raw/DNG and JPEG files when no sidecar exists. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
+| Write | `photo.saveMetadataToFile {ids?}` (Photo ▸ Metadata ▸ Save Metadata to File, ⌘S), or automatically after every change with `library.xmpPreferences {autoWrite: true}` (File ▸ Automatically Write Changes into XMP). Slider drags are written once, when the drag ends; undo/redo rewrite the sidecar. An existing sidecar is **merged into, never replaced** (see *Saving into an existing sidecar*). Written atomically (temp file, fsync, rename). The result lists `written`, `merged` and `backups`. `folder.saveMetadata {path, background?}` does the same for every library photo imported from a folder and the folders inside it (not Local-only browse records, Recently Deleted or virtual copies), with a row in the activity stack; a photo whose file can't be written lands in `failed` and the rest go on. Plain, it does every photo before it returns; with `background: true` it only plans the work and `folder.metadataPump` (a frontend calls it every frame) does it a few milliseconds at a time, so the row shows its count and its ✕ stops it between photos (the sidecars already written stay, `cancelled: true`). |
+| Read | On import (`library.import`, the report counts `sidecars`), and `photo.readMetadataFromFile {ids?}` (one undo step). Manual rereading uses embedded XMP in raw/DNG and JPEG files when no sidecar exists. A discovered sidecar that cannot be read or parsed is reported in `failed`, without applying embedded values. `photo.readMetadataFromFile` never writes the sidecar, even with auto-write on: writing back what it has just read would add `lc:settings`, which later reads prefer over another app's `crs:` edits (issue #934). `folder.readMetadata {path, background?}` reads every library photo of a folder and the folders inside it the same way (one undo step, never writes the sidecars; a photo without a readable sidecar, or edited while a background read waited, is in `failed` while the rest are read; stopped, it commits what it had read). A file arriving in an import is ranked as if it were catalogued already: it reads its own `<file>.xmp` when another file of its stem (a raw first) owns the shared stem sidecar (issue #1905). |
 | Preferences | `library.xmpPreferences {autoWrite?, naming?: stem\|full, regionFrame?: detect\|stored}`, stored in the library's `prefs.json` (an older file without `regionFrame`, or one whose `regionFrame` isn't one of these, reads as `detect`; the other preferences still load). Every value given is checked first: an unknown value or a wrong type anywhere refuses the whole call, and nothing is changed. `regionFrame` is only about reading face regions: see *Orientation* under Face regions. |
 
 During a slider drag, automatic writes and retries for that photo wait until the preview ends.
@@ -35,9 +35,29 @@ What we write (standard namespaces, so other tools can read the metadata):
 | Capture time, GPS | `exif:DateTimeOriginal`, `photoshop:DateCreated`, `exif:GPSLatitude`/`GPSLongitude` |
 | Pick / reject flag | `lc:flag` (`pick`, `reject`, `none`) |
 | Location | `lc:location` |
+| Film stock / film camera / film lens | `lc:filmStock` / `lc:filmCamera` / `lc:filmLens` (free text, written only when set) |
 | Develop settings | `lc:settings` — our complete `DevelopSettings` as JSON (exact round trip, incl. masks, spots, crop and the rendering process; settings without `process` are V1, see [process-versions.md](process-versions.md)) |
 
 `lc:` is `http://ns.lightcraft.app/lc/1.0/`.
+
+The film fields record what exposed a scanned negative. No XMP, Exif or IPTC property for a film stock, or for the
+film camera and lens, is documented by the Exif specification or by ExifTool's tag lists, so they live in `lc:`
+and other applications do not read them. Exif `Make`, `Model` and `LensModel` keep naming the device that made the
+file (a scanner, or the camera that copied the negative). Reading a sidecar takes the three properties like any
+other field it states; clearing a field in LightCraft removes its property on the next save.
+An image whose own embedded XMP holds a film field is the exception: clearing the field removes it from the catalog and
+the sidecar, but importing the unchanged file again as a new photo reads the embedded value back.
+
+Exports embed the three properties in the file's XMP under the metadata policies All (all three) and No camera
+(the film stock only); Copyright and None write none. The XMP sidecar of an Original export and the XMP embedded in a DNG export follow the same policy for the film fields. Exif `Make`, `Model` and `LensModel` are not changed, unless the export option
+`filmCameraAsExif` is on (Export dialog: Film camera and lens in Exif; default off, only with All). It applies to the rendered formats except AVIF (JPEG, PNG, TIFF, PSD, WebP, JPEG XL and `rendereddng`). `original` and `dng` copy the source file's own Exif and do not use it; an AVIF file has no XMP to keep the replaced device in.
+Then `Model` and `LensModel` carry the film camera and film lens (`Make` and `LensMake` are left out), and the
+device they replace is written to `lc:scanCamera` and `lc:scanLens` (the names as the catalog keeps them, maker
+included) with the makers apart in `lc:scanMake` and `lc:scanLensMake`. Reading such a file puts those two back as the
+photo's camera, lens and their makers, exactly as they were before the export (a replaced camera or lens name that was blank is written as an empty `lc:scanCamera` or `lc:scanLens` property, so reading the file back leaves it blank instead of taking the film camera as the device; a blank maker is not written at all and reads back blank, and a lens maker is restored without a lens name), and takes the film camera and lens from `lc:filmCamera` and `lc:filmLens`. No documentation
+of another application's handling of Make and Model for scanned film was found.
+
+AVIF exports (SDR and HDR) embed Exif only: the encoder (`ravif` through craft-libs) has no XMP item, so the film fields, like the other `lc:` properties, are not in an AVIF file. With `filmCameraAsExif` on, an AVIF export leaves the Exif `Make`, `Model`, `LensMake` and `LensModel` as the scanner's, because nothing in the file could record the device they would replace.
 
 Reading merges into the catalog with the **sidecar winning** for every field it states; fields it doesn't state are
 kept. The one exception is the **capture time**: a valid time embedded in the file (EXIF/IPTC) wins. Invalid EXIF
@@ -268,8 +288,8 @@ own (`Adobe Color` → Color, `Adobe Neutral`, `Adobe Vivid`, `Adobe Landscape`,
 `Modern 10`, `Vintage 02`) can't be used here, and a third-party profile not imported yet leaves the photo's profile as it
 is; import reports either per preset (`Profile “Name” (Lightroom's own)` / `(not imported yet)` in `unmapped`).
 References are resolved again whenever profiles are imported or deleted, so a pack's profiles and presets can come in
-either order. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP without its colour table says so in `unmapped`
-(`Profile “Name” (its colour table isn't supported yet)`).
+either order. The look's embedded `Parameters` are not read. A preset whose profile was read from XMP with a colour table that
+can't be used says so in `unmapped` (`Profile “Name” (its colour table can't be used: <reason>)`).
 
 **Not mapped:** camera profiles (`CameraProfile`; we have our own profile set), red eye, lens blur,
 process-version 2010 field names, AI features, and the RGB channel mixer (Lightroom has none; it is kept in LightCraft's
@@ -417,14 +437,67 @@ the profile's difference from their defaults, a black-and-white profile turns th
 curves apply when the photo has none of its own, and its post-crop vignette keeps its style (the default style too,
 when the file states it). White balance, crop,
 geometry and process version in such a file are ignored; other settings a look can't apply (Point Color, masks, lens
-corrections…) are listed in the import row's `unmapped` and named in the app's toast. Its
-colour table (`crs:RGBTable` naming a `crs:Table_<id>` field) is **not read yet**: the profile is kept with its
-settings, the import row says `colorTable: "notSupported"` with the note "its colour table isn't supported yet"
-(`"missing"` when the file names a table it doesn't hold), and `profiles.list` / `profiles.menu` mark it the same way.
+corrections…) are listed in the import row's `unmapped` and named in the app's toast.
+
+Its colour table (`crs:RGBTable` naming a `crs:Table_<id>` field) is read and applied
+(`crates/pipeline/src/color_table.rs`; the layout below was worked out from test profiles built from our own synthetic
+tables):
+
+- the text is base-85 (5 characters → 4 bytes; alphabet `0-9 a-z A-Z` then ``.-:+=^!/*?`'|()[]{}@%$#``; the first
+  character of a group is the least significant digit, the 32-bit value little-endian; a last group of k characters
+  gives k − 1 bytes; whitespace skipped), holding a `u32` length and a zlib stream of that many bytes;
+- that holds a header `1, 1, 3, N` (N points per axis, 2–64), N³ entries of three `u16` (red index slowest, blue
+  fastest), each the output minus the grid point's identity value `round(i · 65535 / (N − 1))` modulo 2¹⁶, then the
+  table's space: primaries (sRGB, AdobeRGB-compatible (1998) primaries, ProPhoto/ROMM, Display P3, Rec.2020), tone
+  curve (sRGB, gamma 1.8, gamma 563/256, and for Rec.2020 the BT.709/BT.2020 curve, which is an **assumption**: no test
+  profile pinned it down), gamut handling (clip / extend) and the least and greatest Amount (fractions; 1 and 1 lock
+  the profile at 100 %).
+
+The table maps colour encoded in its space to encoded colour in the same space. It applies where a `.cube` LUT
+profile does, at the end of the per-pixel stage: for each render it is resampled into a LUT over the output encoding
+(through linear Rec.2020, Bradford-adapted to D50 for ProPhoto), so previews, exports in any output space and the GPU
+renderer share it. The Amount blends between the colour and the table's result *in the table's encoding*, held to the
+file's range (and the slider's 0–200 %); a profile with `SupportsAmount="False"` applies it fully. *Clip* clamps the
+table's input and result to 0–1 of its space; *extend* looks up the clamped colour and carries the part outside 0–1
+over unchanged (also when rendering in HDR: a *clip* table clips only what falls outside its own space — a colour
+above SDR white of the output that its space still holds, such as an sRGB red of 1.2 through a Rec.2020 table, keeps
+its headroom, the table being resampled over as much of the output encoding as its space reaches, up to the render's
+peak and below 0 (a colour of a wider space than the output's, such as a saturated Rec.2020 colour in sRGB, has
+negative output components, and reaches the table as it is), on an SDR render's grid from 0 to SDR white and coarser
+ones beyond it, so a colour in SDR range comes out the same in an HDR render as in an SDR one — while an *extend* table carries the part above SDR white over; a profile marked `SupportsHighDynamicRange="False"` never
+clips the headroom, whatever its table's rule). The import row says `colorTable: "supported"` — with
+`curveAssumed: true` and the note "its colour table applies with an assumed tone curve (Rec. 2020's)" for a
+Rec.2020-curve table; a table that can't be used (damaged, or with a value not listed above) leaves the profile with
+its settings, the row says `colorTable: "notSupported"`, `tableError` (the reason) and the note "its colour table
+can't be used: <reason>" (`"missing"` when the file names a table it doesn't hold). `profiles.list` and
+`profiles.menu` items carry the same fields and `note`; the app's profile browser puts the note in the tile's
+accessible description and its hover text, and marks the tile with a warning only when the profile loses something
+(`notSupported`, `missing`, `unreadable`; not for an assumed curve or a camera restriction), and the import toast builds its sentence from the state and the reason. The table isn't saved
+in the preferences: it is read again from the library's copy of the file when the library opens (lists saved before
+tables were read, which say `notSupported` of every table, pick them up that way). A copy that can't be read then (an
+offline volume, permissions) gives `colorTable: "unreadable"` — not `notSupported`: nothing is judged about the
+table — with the note "its colour table can't be read now: <reason>", and a notice once when the library opens; the
+profile renders without its table, and a later open that can read the copy decodes it again. A library that isn't
+stored on disk (browser storage) keeps no copy at all: once reopened, its profiles with a table say `unreadable`, with
+the reason that the library keeps no copy of the file, and are imported again to use the table.
+
+Tables are kept small in memory: a profile keeps only its table's text and facts. Reading a table (an import, a library
+opening) checks its layout — stated length, header, grid size, the data ending where the grid says, the facts after it
+— without decoding its values; the first render that needs them decodes them. Should that fail, the profile renders
+without its table and its rows say `notSupported` with the reason, once, without decoding again for every render. The
+cache is keyed by each table's whole text (never by a hash of it), and a table's fingerprint is a 128-bit digest. The
+decoded table, and what renders
+bake from it (its values resampled for an output space at an Amount), live in one cache shared by all tables and
+bounded by bytes (96 MB), least recently used first out, so a library with many profiles holds only the tables in
+use; a table that left the cache is decoded again when a render needs it. Nothing is computed under the cache's lock:
+bakes on several threads never wait on one another. On the web, a render worker gets the job's snapshot of its
+profile with the job (content and fingerprint; a worker keeps the last few profiles it was sent, so a large table
+crosses once), so a worker's render and the main thread's inline one are the same pixels under the same keys.
 The same profile imported again (same `UUID`, else same name and group) keeps its id and is replaced in place — name,
-group, settings and the library's copy of the file are the new file's — and reported as `existing`, so a pack given to
-both commands is imported once. A batch holding two versions of one profile keeps the last one read, in a dry run
-(`preset.import`'s `dryRun`: `profile.import` has none) as in the import: one profile row, describing that version, and the pack's presets resolve against it. A version without
+group, settings, colour table and the library's copy of the file are the new file's — and reported as `existing`, so a
+pack given to both commands is imported once. A batch holding two versions of one profile keeps the last one read, in a
+dry run (`preset.import`'s `dryRun`: `profile.import` has none) as in the import: one profile row, describing that
+version, and the pack's presets resolve against it. A version without
 a UUID is the profile with its name and group and keeps that profile's UUID, so presets naming it by its UUID still
 find it. One without a UUID whose name and group two profiles with different UUIDs share (in the library or the
 batch) could be either: a file is left out (`[file, "not imported: …"]`), and a profile of the library is replaced by
@@ -487,12 +560,12 @@ settings are slider offsets, which work in HDR as in SDR; a darkening post-crop 
 white and leaves the excess above it). `SupportsNormalDynamicRange`, `SupportsColor` and
 `SupportsMonochrome` are informational: a profile applies the same way to colour and black-and-white photos.
 
-A session keeps its own catalogue of what its imported profiles render with (a `.cube` LUT or a look, never both
-under one id), built anew from the library's list when a library opens; there is no process-wide registry, so two
+A session keeps its own catalogue of what its imported profiles render with (a `.cube` LUT, or a look with its colour
+table or without one, never a mix under one id), built anew from the library's list when a library opens; there is no process-wide registry, so two
 sessions (or two libraries) giving one id to different profiles never see each other's. A render or export job takes a
 snapshot of that catalogue when it is built and renders from it: a library opened, or a profile deleted or imported
 again, while an export is under way changes neither the frames still to render nor their cache keys. What a profile
-renders with is fingerprinted from the same snapshot, and the fingerprint is part of every render, view and thumbnail
+renders with (settings and colour table) is fingerprinted from the same snapshot, and the fingerprint is part of every render, view and thumbnail
 cache key: a profile replaced with other content renders afresh, one imported again unchanged keeps its cached
 renders.
 

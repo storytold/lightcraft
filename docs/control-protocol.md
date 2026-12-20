@@ -252,12 +252,26 @@ With several photos selected, the Info panel's Show Metadata For is `view.infoSe
 shows the values the selected photos share, leaves each text field and GPS where they differ empty with a Mixed hint,
 and shows Mixed as the Copyright Status when the statuses differ.
 
-The second display accepts `view.secondWindow {show?, mode?, id?}`. With no arguments it
-toggles the window. Choosing a mode opens it unless `show` is false. In `normal` it follows
-the active photo. In `live` a hovered or focused grid or filmstrip thumbnail takes precedence.
-In `locked` it holds the current selection's active photo or the given photo `id` until
-another mode or reference is chosen. Changing libraries clears the lock. The command and
-`ui.inspect.secondWindow` report `{show, mode, id}` with the target photo or null.
+Choose an independent view on a second display with `view.secondWindow {view?, mode?, id?, show?}`.
+The views are `loupe`, `grid`, `compare` and `survey`. Choosing a view or mode opens the window
+unless `show` is false. With no arguments the window toggles. The two windows share the selection,
+filters and sort order. In an embedded second window, including headless mode, activate
+`secondPhoto:<id>` to select a grid photo or make a compared or surveyed photo active.
+A queued tile click is canceled if another library opens before activation, even when it reuses
+the photo id. A separate native window handles its own pointer input. Its tiles are absent
+from `ui.widgets`. Use `library.select` to change the shared selection.
+
+The second comparison keeps its left and right photos as you switch between them.
+When the main window is in Compare, activating a tile puts that photo on screen.
+Compare and Survey keep the other photos selected (`compare.set` with `keepSelection: true`).
+Grid replaces the selection with the new pair, like the main filmstrip.
+Tab and Shift+Tab scroll through the second grid without changing the selection.
+
+A mode by itself selects Loupe. In `normal` it follows the active photo. In `live` a hovered or
+focused grid or filmstrip thumbnail takes precedence. In `locked` it holds the current selection's
+active photo or the given photo `id` until another mode or reference is chosen. Switching views
+keeps the Loupe mode. Changing libraries clears the lock. The command and `ui.inspect.secondWindow`
+report `{show, view, mode, id}` with the Loupe target photo or null.
 
 The interface theme is `view.appearance {mode?: "auto" | "light" | "dark"}` (no mode: the next one,
 Auto → Light → Dark → Auto, like the top bar's `icon:appearance` button) and `view.theme {theme:
@@ -393,6 +407,26 @@ empty) and `button:dialogCancel`. With `"alwaysMerge"` (`ui.set {"settings": {"l
 or Settings ▸ General `dropdown:settingsLightroomImport`, then `settingsLightroomImport:ask|alwaysMerge`), or in a session in memory, it imports into the open
 library without asking.
 
+### Lab histogram
+
+Right-click the Edit panel histogram or focus it and press Shift+F10 to switch
+between **RGB Histogram** and **Lab Histogram**. In Lab mode each channel
+has its own scale. The checkboxes choose which rows to show. The distribution
+uses the edited scope preview as it appears in sRGB, with D65 white, like
+Pixel Values. Switch back to RGB for the clipping buttons and status, EXIF strip,
+tonal-zone drags and HDR stop scale. J still toggles clipping warnings in Lab.
+Hiding the plot or switching to Lab during a tonal-zone drag commits the edit
+as one undo step. If saving fails, the command reports the error and keeps the
+RGB plot visible. The edit remains in memory.
+
+Use `engine.execute` with `view.setHistogram` and
+`{"show":true,"mode":"lab","l":true,"a":false,"b":true}` for L* and b*.
+At least one Lab channel must stay selected. The choices persist across
+mode changes. Omitted settings stay as they are. An empty object returns
+the current settings. Check for `view.setHistogram` in `engine.commands`
+before configuring an older window. Use `view.histogram` with no arguments
+to toggle visibility. This toggle returns `null`.
+
 ### Measuring part of a photo
 
 `photo.vectorscope` and `photo.waveform` accept `area: [left, top, right, bottom]` in fractions of
@@ -412,6 +446,37 @@ In the Edit panel choose **Select Area…** (`selectArea: true`)
 to drag on a single photo or enter the four edges as percentages. **Done** closes the controls
 and keeps the measurement live during edits. **Whole Photo** clears it. Pixel Values continues
 to read anywhere on the photo.
+
+## Crop suggestions
+
+`crop.suggest` reads the active photo and returns up to three suggestions. It uses the current
+crop's shape by default. Pass `{"aspect":[4,3],"maxTrim":0.4}` to request a width-to-height
+ratio of 4 to 3 while keeping at least 60% of the original area. The maximum fraction removed
+defaults to 0.45 and may range from 0 to 0.8.
+
+Each entry in `suggestions` contains a normalized `rect`, the fraction `kept` and a
+`suggestionFor` object with the photo ID and an opaque edit identifier. Pass the entire
+entry to `crop.applySuggestion`, the `applyCommand` in the response. An older backend
+will reject the command. Do not retry with `crop.set`, which older versions treat as
+a manual crop. The optional `initialAspect` pair locks the shape of an untouched crop.
+
+The command refuses a changed session, photo, edit or set of face boxes. Request new
+suggestions after reopening the library or reconnecting to a new backend. If imported
+settings specify automatic perspective correction without a stored transform, run
+`geometry.upright` with that mode before requesting suggestions. Finish any active
+edit first. With Auto Sync on, select only one photo
+before applying a suggestion. The crop has been checked only for that photo.
+
+The top-level `faces` count refers to face regions already recorded on
+the photo, including results of `faces.detect`. Suggestions use the preview and leave edits
+and face regions intact. Automatic color-fringe correction can vary with the export
+size. Suggestions reserve room for the correction at smaller sizes as well, so some
+edge-to-edge crops may be unavailable. An empty list includes a `reason`, for example when the requested
+aspect ratio would remove too much of the picture.
+
+On desktop, **Crop Suggestions** in the Crop panel shows the outlines. Click one or focus it
+and press Enter to apply it. Drag the handles to refine it or use Undo to return to the
+previous crop. The desktop preview runs in the background.
 
 ## External controllers
 
@@ -593,6 +658,24 @@ confirmation instead of submitting the deleted ID.
 or initializes that name, edited through `field:importAlbumName`. Choosing an existing album clears
 the pending name. `ui.dialog.confirm` starts the same import into the selected album ID; engine
 `library.import` parameters `album` and `albumName` are unchanged.
+
+## Add to Album menus
+
+Photo → Add to Album and the photo context menu share the sidebar's album-folder hierarchy and
+custom sibling order. Only ordinary albums are destinations; folders with no ordinary descendant
+are omitted. New Album… stays at the top level. User-entered folder and album names are never
+translated.
+
+`ui.menu.tree` adds an optional, opaque, nonempty string `id` to user-named submenu
+nodes. This is a backward-compatible addition to the unversioned control channel.
+Built-in submenus keep their existing shape. See the [menu tree result schema](control-menu-tree.schema.json).
+The menu includes album destinations at depth 0 through 64, with top-level entries at depth 0.
+Deeper descendants are omitted without hiding other branches.
+
+Use the returned submenu ID as the suffix of `menusub:<id>` to hover the submenu. Treat it
+as a whole string, even when it resembles `albumFolder:<number>`. Destination rows have
+`menuitem:album.addPhotos|{"id":<id>}` and the existing `button:contextAlbum:<id>` alias on both
+surfaces. `button:contextNewAlbum` opens New Album… on either surface.
 
 ## Panel docking
 

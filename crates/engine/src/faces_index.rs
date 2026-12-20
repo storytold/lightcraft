@@ -1221,7 +1221,7 @@ pub(crate) struct FacesState {
     pub queue_stamp: Option<u64>,
     /// When the index was last written to its cache file by the background pump.
     pub saved_at: Option<std::time::Instant>,
-    /// Bumped when another library is opened: what a worker was making for the old one is dropped.
+    /// Bumped when prepared jobs no longer belong to the current scan.
     pub epoch: u64,
     /// Photos already searched for faces.
     pub scanned: Scanned,
@@ -1231,6 +1231,10 @@ pub(crate) struct FacesState {
     pub task: Option<crate::activity::TaskGuard>,
     /// The most photos left at once since the scan last finished (the row's whole).
     pub peak: u64,
+    /// The runs that put the unnamed faces in order, and what the last one worked out.
+    pub arrange: crate::faces_arrange::Jobs,
+    /// How many of the catalog's revisions were the scan adding the faces it found, not someone's edit.
+    pub scan_revisions: u64,
     /// Last error from saving `index` (surfaced to CLI/UI until a later save succeeds or the library changes).
     pub last_save_error: Option<String>,
 }
@@ -1244,21 +1248,51 @@ impl FacesState {
 
     /// Another library is being opened: what was learned about the old one is saved when it can be (faces whose save
     /// fails are dropped, with a warning in the log), and nothing of it is kept (photo ids are only unique within a
-    /// library). The loaded model stays; the index is reloaded for the new library.
+    /// library). The index is reloaded for the new library.
     pub fn library_changed(&mut self) {
         self.suggestions = None;
+        self.arrange.reset();
         self.index.reset("", 0, None);
         self.scanned.reset(None);
         self.scan_failed.clear();
+        self.model_changed();
+        self.saved_at = None;
+        self.last_save_error = None;
+    }
+
+    /// Stop using the old recogniser immediately. The next pump must check the new choice
+    /// even if it just checked the old one or was waiting to retry a missing model.
+    pub fn model_changed(&mut self) {
         self.embedder = None;
         self.checked = None;
+        self.enabled_seen = None;
+        self.retry_at = None;
+        self.reset_scan();
+    }
+
+    /// Discard the reserve before any more of the old scan's files are opened. Keep the
+    /// same pool so work already running still counts towards the memory limit.
+    pub fn reset_scan(&mut self) {
         self.queue.clear();
         self.queue_stamp = None;
         self.in_flight.clear();
-        self.retry_at = None;
-        self.saved_at = None;
-        self.last_save_error = None;
+        self.task = None;
+        self.peak = 0;
+        self.invalidate_jobs();
+    }
+
+    /// An edit moved a reserved file or changed its library membership. Rebuild just the
+    /// bounded reserve from the new catalog, keeping the backlog and the progress row.
+    pub fn requeue_reserve(&mut self) {
+        self.queue.extend(self.in_flight.drain());
+        self.invalidate_jobs();
+    }
+
+    fn invalidate_jobs(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+        if let Some(worker) = &self.worker {
+            worker.set_epoch(self.epoch);
+        }
     }
 
     /// Photo `id`'s file was replaced by other content: the faces made from the old pixels are dropped and the photo is

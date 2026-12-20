@@ -15,6 +15,24 @@ fn a_lens_without_a_name_is_shown_by_its_range() {
     assert_eq!(super::meta_of(&lightcraft_meta::Metadata::default()).0.lens, "");
 }
 
+/// A file that holds the film camera and lens as its Model and LensModel names the scanner in `lc:scan*`; reading it
+/// again (Reload from Disk, Relink) gives the photo the scanner's camera and lens, a blank one included.
+#[test]
+fn a_probe_prefers_the_recorded_scanner_over_the_film_camera_in_exif() {
+    let film = lightcraft_meta::FilmNotes {
+        scan_camera: Some("Epson V600".into()),
+        scan_lens: Some(String::new()),
+        scan_make: Some("Epson".into()),
+        ..Default::default()
+    };
+    let m = lightcraft_meta::Metadata { model: Some("Pentax K1000".into()), lens_model: Some("SMC 50mm f/2".into()), film, ..Default::default() };
+    let meta = super::meta_of(&m).0;
+    assert_eq!((meta.camera.as_str(), meta.make.as_str(), meta.lens.as_str()), ("Epson V600", "Epson", ""));
+    // a file with no record keeps what its Exif says
+    let plain = lightcraft_meta::Metadata { model: Some("Pentax K1000".into()), ..Default::default() };
+    assert_eq!(super::meta_of(&plain).0.camera, "Pentax K1000");
+}
+
 #[test]
 fn imported_keywords_keep_their_hierarchy() {
     let m = lightcraft_meta::Metadata {
@@ -98,7 +116,7 @@ fn crw_probes_name_their_camera_from_the_ciff_records() {
     // string decides the white-balance scale (the D60 has chart-measured matrices, the 10D none)
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     for (name, camera, kelvin) in [("crw-canon-eos-d60.crw", "Canon Canon EOS D60", true), ("crw-canon-eos-10d-a.crw", "Canon Canon EOS 10D", false)]
     {
@@ -1047,7 +1065,7 @@ fn corpus_a7cr_warp_keeps_coordinates_after_orientation_and_resizing() {
     use lightcraft_pipeline::optics::Warp;
     let root = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
     for name in ["arw-sony-a7cr-compressed.arw", "arw-sony-a7cr-lossless-l.arw"] {
         let Ok(mut bytes) = std::fs::read(root.join("raw").join(name)) else { continue };
         let off = lightcraft_raw::probe_info(&bytes).unwrap();
@@ -1092,7 +1110,7 @@ fn corpus_a7cr_warp_keeps_coordinates_after_orientation_and_resizing() {
 fn corpus_rw2_distortion_matches_the_camera_jpeg() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let Ok(gh1) = std::fs::read(dir.join("rw2-panasonic-gh1.rw2")) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", dir.display());
@@ -1621,7 +1639,7 @@ fn rendered_colour_is_continuous_where_a_second_channel_clips() {
 fn corpus_clipped_sky_beside_a_tree_has_no_coloured_halo() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let Ok(bytes) = std::fs::read(dir.join("arw-sony-a7rm4-14bit-compressed.arw")) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", dir.display());

@@ -1932,7 +1932,7 @@ fn all_metadata_lists_exif_and_xmp() {
 fn convert_raw_to_dng() {
     let corpus = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/nef-nikon-d5100-uncompressed.nef");
     let mut s = Session::new().with_fs();
     // a non-raw is skipped
@@ -2835,7 +2835,7 @@ fn foreign_sidecar_gps_stays_for_photos_never_geotagged_here() {
 fn dng_export_compression_choices() {
     let corpus = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/nef-nikon-d5100-uncompressed.nef");
     if !corpus.exists() {
         lightcraft_testkit::skip!(Corpus, "{} absent", corpus.display());
@@ -3349,4 +3349,75 @@ fn file_commands_act_on_named_photos_without_a_selection() {
     let r = s.execute("photo.reload", &json!({"ids": ids})).unwrap();
     assert_eq!(r["reloaded"], json!([id.0]), "{r}");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Film stock, film camera and film lens: set on several selected photos in one undo step, copied and pasted,
+/// and kept apart from the Exif camera and lens, which still name the device that made the file.
+#[test]
+fn film_fields_are_set_on_several_photos_and_copied() {
+    let src = temp_dir("film-cmds");
+    let lib = temp_dir("film-cmds-lib");
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("b.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    let film = |s: &Session, id: PhotoId| {
+        let m = &s.catalog.photo(id).unwrap().meta;
+        (m.film_stock.clone(), m.film_camera.clone(), m.film_lens.clone())
+    };
+    let camera_before = s.catalog.photo(ids[0]).unwrap().meta.camera.clone();
+    s.execute("library.select", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    s.execute("photo.setMeta", &json!({"filmStock": "Portra 400", "filmCamera": "Pentax K1000", "filmLens": "SMC 50mm f/2"})).unwrap();
+    for id in &ids {
+        assert_eq!(film(&s, *id), ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into()));
+    }
+    assert_eq!(s.catalog.photo(ids[0]).unwrap().meta.camera, camera_before, "the Exif camera is not the film camera");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(ids.iter().all(|id| film(&s, *id) == Default::default()), "one undo step for every photo");
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    s.execute("photo.setMeta", &json!({"ids": [ids[1].0], "filmStock": "", "filmLens": ""})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    let clip = s.execute("photo.copyMetadata", &json!({})).unwrap();
+    assert_eq!(clip["filmStock"], "Portra 400");
+    s.execute("photo.pasteMetadata", &json!({"ids": [ids[1].0], "fields": ["filmStock"]})).unwrap();
+    assert_eq!(film(&s, ids[1]), ("Portra 400".into(), "Pentax K1000".into(), String::new()), "only the field asked for is pasted");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The film fields go to the sidecar as `lc:` properties, come back on a fresh import, and clearing one removes it
+/// from the file while another application's properties stay.
+#[test]
+fn film_fields_round_trip_through_the_sidecar() {
+    let src = temp_dir("film-sidecar");
+    let lib = temp_dir("film-sidecar-lib");
+    write_png(&src.join("a.png"), 1);
+    std::fs::write(src.join("a.xmp"), OTHER_APP_SIDECAR).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "filmStock": "Portra 400", "filmCamera": "Pentax K1000", "filmLens": "SMC 50mm f/2"})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let text = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert!(text.contains("<lc:filmStock>Portra 400</lc:filmStock>") && text.contains("other:Secret"), "{text}");
+
+    drop(s);
+    std::fs::remove_dir_all(&lib).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let m = s.catalog.photo(id).unwrap().meta.clone();
+    assert_eq!((m.film_stock.as_str(), m.film_camera.as_str(), m.film_lens.as_str()), ("Portra 400", "Pentax K1000", "SMC 50mm f/2"));
+
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "filmStock": ""})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let text = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert!(!text.contains("filmStock") && text.contains("lc:filmCamera") && text.contains("other:Secret"), "{text}");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
 }

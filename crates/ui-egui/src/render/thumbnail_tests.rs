@@ -2,6 +2,30 @@ use super::*;
 use lightcraft_catalog::{Catalog, Op, Photo, Source};
 
 #[test]
+fn a_second_window_tile_warns_about_a_failed_edit_over_an_older_texture() {
+    use crate::{headless::Headless, tests_fixtures::SyntheticLibrary};
+    use serde_json::json;
+    let library = SyntheticLibrary::with_photos("second-failed-edit", 2);
+    let mut h = Headless::new(library.app(), [1280.0, 900.0], 1.0);
+    h.app.run("view.secondWindow", json!({"view":"compare"})).unwrap();
+    assert!(h.settle(std::time::Duration::from_secs(30)));
+    let slot = Slot::SecondTile(0);
+    let r = &mut h.app.renderer;
+    // The failed edit requested the current key. An older image stays on screen.
+    let texture = r.textures.get_mut(&slot).unwrap();
+    let (id, current) = (texture.photo, texture.key);
+    texture.key = current.wrapping_add(1);
+    r.failed.insert(slot, (current, "unreadable image".into(), r.catalog_rev, id));
+    let warning = |h: &Headless| h.app.widgets.iter().any(|(name, _)| name == "second:renderFailed:0");
+    h.step();
+    assert!(warning(&h));
+    // Undoing the edit can make the displayed texture current again.
+    h.app.renderer.textures.get_mut(&slot).unwrap().key = current;
+    h.step();
+    assert!(!warning(&h));
+}
+
+#[test]
 fn render_failures_identify_the_file_for_thumbnail_and_view_slots() {
     let source = Source::File { path: "/photos/trip/IMG_0042.nef".into() };
     for slot in [Slot::Thumb(PhotoId(42)), Slot::Main, Slot::Before, Slot::Compare(1), Slot::Region] {
@@ -2907,6 +2931,43 @@ fn a_profile_reimported_with_other_content_refreshes_its_photos_thumbnails() {
     again.remove("lut:thumb-refresh");
     r.follow_profiles(&again);
     assert!(!r.thumb_current(&ph, 384, 10), "the photo's profile was deleted");
+}
+
+/// A thumbnail that failed (a passing read error) under a profile's old content is asked for again once the profile is
+/// imported again with other content: its failure goes with its record, so Compare and Survey, which skip a thumbnail
+/// that failed as is, ask again too (issue #5772). Imported again unchanged, the failure stands. Before, only the
+/// record went and Compare kept the old failure.
+#[test]
+fn a_profile_reimported_with_other_content_drops_its_photos_thumbnail_failures() {
+    use lightcraft_pipeline::imported::{ImportedProfiles, Registration};
+    let look = |contrast: f64| {
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.light.contrast = contrast;
+        Registration { look: Some(lightcraft_pipeline::profiles::Look::new(&d, true)), ..Default::default() }
+    };
+    let mut catalog = Catalog::default();
+    let mut p = (*photo()).clone();
+    let mut d = lightcraft_develop::DevelopSettings::default();
+    d.profile.id = "lut:thumb-failed".into();
+    p.develop = Arc::new(d);
+    catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let ph = catalog.photo(PhotoId(1)).unwrap().clone();
+    let mut profiles = ImportedProfiles::default();
+    profiles.set("lut:thumb-failed", look(20.0));
+    let mut r = Renderer::default();
+    r.follow_profiles(&profiles);
+    r.remember_thumb(&ph, 256, 77, false, 10);
+    r.note_thumb_failure(Slot::Thumb(PhotoId(1)), 77, "read error");
+    r.failed.insert(Slot::Thumb(PhotoId(1)), (77, "read error".into(), r.catalog_rev, PhotoId(1)));
+    assert!(r.thumb_failed_as_is(&ph, 256));
+    let mut again = profiles.clone();
+    again.set("lut:thumb-failed", look(20.0));
+    r.follow_profiles(&again);
+    assert!(r.thumb_failed_as_is(&ph, 256), "an unchanged import keeps the failure");
+    again.set("lut:thumb-failed", look(60.0));
+    r.follow_profiles(&again);
+    assert!(!r.thumb_failed_as_is(&ph, 256), "the photo's profile changed: its thumbnail is asked for again");
+    assert!(!r.failed.contains_key(&Slot::Thumb(PhotoId(1))));
 }
 
 /// A profile imported again with only its camera restriction changed renders otherwise for the photos it now fits or

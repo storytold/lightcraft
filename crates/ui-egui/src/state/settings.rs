@@ -168,6 +168,12 @@ pub struct AppSettings {
     /// values the selected photos share and marks each field where they differ (Selected Photos),
     /// false shows the active photo's values (Target Photo) (`view.infoSelectedPhotos`).
     pub info_selected_photos: bool,
+    /// Settings ▸ Missing photos: after a Lightroom catalog import, the originals it couldn't find are looked for at
+    /// the same path on the other drives (`file.findMissingOnOtherDrives`).
+    pub missing_other_drives_auto: bool,
+    /// Settings ▸ Missing photos: that search also compares a found file's whole content with the hash the library
+    /// knows (reads the whole file; off: the size and the capture time decide).
+    pub missing_other_drives_hash: bool,
     /// Filmstrip: file names and formats. On shows them above every thumbnail; off (the default) shows them
     /// only on the thumbnail under the pointer or with the keyboard focus.
     pub film_names: bool,
@@ -218,6 +224,11 @@ pub struct AppSettings {
     /// Photoshop moves the box over a still image (the tool's earlier behaviour). An unknown
     /// saved value keeps the Photoshop-style canvas.
     pub crop_interaction_style: String,
+    /// Convert Negative ▸ Film format: the format Crop to Frame is told ("auto", "35mm", "half", "pano",
+    /// "6x4.5", "6x6", "6x7", "6x8" or "6x9").
+    pub film_format: String,
+    /// Convert Negative ▸ Method: the detector Crop to Frame uses ("auto", "holder" or "picture").
+    pub frame_method: String,
     /// File ▸ Import Lightroom Catalog…: ask whether the catalog merges into the open library or
     /// gets a new one, or always merge (issue #2672; the window's "Don't ask again" picks that).
     #[serde(deserialize_with = "lenient")]
@@ -273,6 +284,8 @@ impl Default for AppSettings {
             memory_mb: 0,
             hot_pixel_limit: HOT_PIXEL_LIMIT_DEFAULT,
             info_selected_photos: true,
+            missing_other_drives_auto: true,
+            missing_other_drives_hash: true,
             film_names: false,
             film_badges: true,
             grid_badges: GridBadges::Auto,
@@ -290,6 +303,8 @@ impl Default for AppSettings {
             zoom_to_focus: true,
             loupe_info: LoupeInfo::default(),
             crop_interaction_style: "photoshop".to_string(),
+            film_format: "auto".to_string(),
+            frame_method: "auto".to_string(),
             lightroom_import: LightroomImport::Ask,
             reduce_motion: None,
             lens_database: Default::default(),

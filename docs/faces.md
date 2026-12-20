@@ -235,6 +235,20 @@ The detector's output matches OpenCV's own YuNet on a 45-photo public-domain tes
 mean box overlap 0.97), including marble busts and paintings, with no false boxes on the landscape and architecture
 photos in the set.
 
+## Editing face boxes with the keyboard
+
+Open a single photo and turn on **View ▸ Loupe Overlay ▸ Face Boxes**. Leave any active
+crop, mask, removal or red-eye tool. Press **Tab** to focus a face box. The arrow keys move
+the box in the direction you see on screen, even after rotating the photo. **Shift** with
+Left or Right adjusts the right edge, and **Shift** with Up or Down adjusts the bottom edge.
+Press **Enter** to name the face. Confirming with **Enter** or cancelling with **Esc**
+returns focus to that box. **Delete** or **Backspace** removes the focused box.
+Focus then moves to the face overlay, where pressing Delete again leaves the photo
+and other boxes alone. **Tab** moves on to the next control.
+
+Each change can be undone separately. Moving, resizing and removing boxes leave
+the sidecar untouched.
+
 ## Suggesting who is in a photo
 
 With **Recognise faces** switched on in Settings ▸ Faces and a recognition model chosen (**Use**; the switch cannot be
@@ -272,9 +286,10 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   again. These boxes are LightCraft's own bookkeeping: not an undo step, never written to a sidecar.
 - Photos you have named faces in go first, then the rest. Raw files are read through the camera's embedded preview (much
   faster than decoding the raw); everything else is rendered at 2048 pixels.
-- **How hard it works follows what you are doing.** The app tells the engine on every call to `faces.pump`, which is made
-  about 20 times a second while there is work and a few times a minute otherwise (the window is not redrawn for it at any
-  other time). Dragging, typing or scrolling: nothing new is started. The pointer moving, or the window minimized:
+- **How hard it works follows what you are doing.** While there is work, an idle window updates progress about four
+  times a second. If it is already drawing frames, the app calls `faces.pump` up to 20 times a second. A change of pace
+  or the last worker finishing can bring the next update forward. Dragging, typing or scrolling starts no new work.
+  When the pointer moves or the window is minimized, the scan runs at
   **light**, one photo at a time on two threads. Idle for three seconds, or the window still on screen but with another
   app in front (you are working elsewhere): **normal**, half of the processor's threads. Idle and looking at the progress
   (Settings ▸ Faces, or the People view): **full**, four fifths. Photos already running are never interrupted, and a
@@ -289,8 +304,10 @@ Turning recognition on starts a scan of the whole library, once, in the backgrou
   1.5 GiB, unless `LIGHTCRAFT_MEMORY_MB` says otherwise; a container's or cgroup's memory limit counts as the RAM when
   smaller) is given to them: about four photos at once on a default setup,
   whatever the core count. Eight at once was not much faster and needed about twice the memory (a 2.0 GB peak against
-  1.1 GB). `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. A couple more photos wait behind
-  the running ones, so a worker that finishes has its next photo at once.
+  1.1 GB). `LIGHTCRAFT_FACE_THREADS` replaces these limits with a number of your own. The app queues enough work to
+  keep workers busy between updates. With its 250 ms refill interval, the limit for running and waiting photos together
+  is five times the worker count plus ten. At light pace that means one running photo and up to 14 waiting. Other callers
+  can set `refillMs` on `faces.pump`. The default is 50 ms and the engine limits the interval to 50–250 ms.
 - **Earlier scan speed (a different runner).** A mixed raw and JPEG library of 184 photos (the raws read through their embedded previews, 73 photos searched
   for faces) took about 29 seconds on that machine at full pace: roughly 6 photos a second, so the first scan of 10,000 photos
   is a matter of half an hour; after that only new photos are looked at. Settings ▸ Faces shows how many are left, with a progress bar, and the activity stack shows "Finding faces" meanwhile. After you accept a model's terms
@@ -311,6 +328,13 @@ the named ones recognise carries the name they suggest along its bottom edge; cl
 To name a group: click faces to select them (Shift-click selects a range, **Select all** takes every one listed), type a
 name in the bar that appears (people already named complete as you type), press Enter: all of them are named at once, as
 one undo step. Selecting names nothing.
+
+The faces are put in order on a thread of their own, so the window never waits for it. After an edit the last finished
+order stays on screen, without the faces just named, until the new one comes in; opening People before there is an order
+says "Putting the faces in order…" until the first one is ready. A run reuses the last one's comparisons with the
+named people and redoes only those that changed: after a naming, the unnamed faces are compared with that person again
+and with nobody else. The look-alike order is worked out again in full whenever the set of unnamed faces changes. While the scan runs, the list
+takes in what the scan found at most every ten seconds, and at once when the scan is done.
 
 The cards and the unnamed faces are those of the photos the view shows: the source chosen in the sidebar (a folder, an
 album, Picks, Recently Added…), whose name follows the **Named People** title, narrowed by the filter bar (a date, a
@@ -391,7 +415,7 @@ reuses the pictures of its step instead of rendering every face again.
 
 All of this is reachable from the control channel, the CLI and MCP: `faces.models.list`, `faces.models.inspect {path}`,
 `faces.models.install {path, acknowledged: true, activate?}`, `faces.models.download {id, acknowledged: true}` (then `faces.models.downloads`, which also installs what has arrived, and `faces.models.downloadCancel {id}`), `faces.models.remove {id}`, `faces.models.select {id}`,
-`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
+`faces.enable {enabled?}`, `faces.detect {ids?, apply?}`, `faces.index {budgetMs?, ids?}`, `faces.pump` (what the app calls every frame), `faces.suggest {ids?, threshold?, margin?}`, `faces.person {name, more?, budgetMs?, moreOnly?}` (a person's faces and the unnamed faces that look like them. Pass a matching budget of 1–20 ms to receive suggestions as candidates finish. Poll until `complete` is true. The `matching` counts show progress through the current set of candidates. Set `moreOnly` when the caller already holds the confirmed list), `faces.unnamed {limit?, scope?, wait?}` (every unnamed face, look-alikes together, with suggested names; `scope: "view"` keeps to the photos the view shows, as the People view does; `wait: false` answers at once with the last finished order and says in `ordering` whether a newer one is on its way), `faces.setName {id?, index, name}`, `faces.nameFaces {faces: [{photo, index}], name}` (name many at once, one undo step), `faces.renamePerson {from, to, merge?}` (rename every in-library face of one person, or merge two when `merge` is true, one undo step) and `faces.evaluate`. `acknowledged` must be `true`: the caller has shown the user the terms and the user agreed. Installing makes the model the one in use and switches recognition on unless `activate` is `false`.
 
 ## Find Blemishes
 

@@ -208,7 +208,7 @@ pub(crate) fn profile_for<'a>(db: &'a LensDb, camera: &str, lens_make: &str, len
 }
 
 /// Bump when a file could gain a missing profile or part of one. A different database also retries those files.
-const LOOKUP_RULES: u32 = 3;
+const LOOKUP_RULES: u32 = 4;
 
 /// Stamp for a file read against `db` that gave no profile or only a partial one
 /// ([`lightcraft_catalog::Photo::lens_checked`]): the hash of the database's contents ([`cache_key_for`]) and

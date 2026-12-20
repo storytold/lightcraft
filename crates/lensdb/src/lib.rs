@@ -37,10 +37,23 @@ const MAX_FILES: usize = 2000;
 const MAX_PROFILE_COPY_BYTES: usize = 32 << 20;
 /// What one copied name costs besides its bytes: the `String` slot in its `Vec` and the allocator's header and rounding.
 const NAME_ALLOCATION: usize = std::mem::size_of::<String>() + 32;
-/// Largest radial error (half-diagonal units) accepted when converting a distortion to the DNG polynomial.
+/// Radial error (half-diagonal units) always accepted when converting a distortion to the DNG polynomial; a plain
+/// fit that misses it switches to the reweighted one.
 pub const MAX_WARP_ERROR: f64 = 0.001;
+/// Share of the displacement a warp removes that its radial error may reach, when that is above [`MAX_WARP_ERROR`].
+const WARP_ERROR_SHARE: f64 = 0.05;
+/// Largest radial error (half-diagonal units) accepted however strong the distortion.
+pub const MAX_STRONG_WARP_ERROR: f64 = 0.002;
 /// Largest relative error accepted when converting vignetting to the DNG polynomial.
 pub const MAX_VIGNETTE_ERROR: f64 = 0.01;
+
+/// The radial fit error accepted for a warp that removes up to `removed` of displacement (half-diagonal units).
+fn warp_error_limit(removed: f64) -> f64 {
+    if !removed.is_finite() {
+        return MAX_WARP_ERROR;
+    }
+    (WARP_ERROR_SHARE * removed).clamp(MAX_WARP_ERROR, MAX_STRONG_WARP_ERROR)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
@@ -675,9 +688,10 @@ impl Profile {
     }
 
     /// The correction for `shot`, centred on the image, with warp and shading fitted independently.
-    /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely
-    /// ([`MAX_WARP_ERROR`]) or that would fold the image is left out. The warp polynomial comes from a least-squares
-    /// fit, reweighted for all planes when any plane's plain fit misses that limit. Shading is a gain polynomial, or,
+    /// Distortion and TCA are combined per plane (R, G, B); a model the polynomial can't follow closely enough or
+    /// that would fold the image is left out. The warp polynomial comes from a least-squares fit, reweighted for all
+    /// planes when any plane's plain fit misses [`MAX_WARP_ERROR`]. A plane's error may then reach a twentieth of the
+    /// largest displacement it removes, never more than [`MAX_STRONG_WARP_ERROR`]. Shading is a gain polynomial, or,
     /// when none follows it, the attenuation curve itself (its reciprocal is taken at render time).
     /// An unknown or invalid calibration crop factor cannot be converted.
     pub fn correction(&self, shot: &Shot) -> Option<EmbeddedLens> {
@@ -706,8 +720,9 @@ impl Profile {
             let fit = |method: model::WarpFit| -> Option<[[f64; 6]; 3]> {
                 let mut planes = [[0.0; 6]; 3];
                 for (ch, plane) in planes.iter_mut().enumerate() {
-                    let (k, err) = model::fit_even4_as(&|r| ratio(ch, r), method)?;
-                    if err > MAX_WARP_ERROR {
+                    let plane_ratio = |r| ratio(ch, r);
+                    let (k, err) = model::fit_even4_as(&plane_ratio, method)?;
+                    if err > warp_error_limit(model::max_displacement(&plane_ratio)) {
                         return None;
                     }
                     *plane = [k[0], k[1], k[2], k[3], 0.0, 0.0];

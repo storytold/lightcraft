@@ -136,6 +136,7 @@ pub fn inspect(app: &LightcraftApp, ctx: &egui::Context) -> Value {
         "selection": app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<_>>(),
         "activeMask": app.session.active_mask,
         "widgetCount": app.widgets.len(),
+        "localExpansion": crate::panels::left::local_expansion_status(app, ctx),
         "perf": {"viewFollowed": app.session.view_followed, "viewWorkedOut": app.session.view_worked_out, "frameMs": app.perf.frame_ms, "logicMs": app.perf.logic_ms, "updateMs": app.perf.update_ms, "maxUpdateMs": app.perf.max_update_ms, "fps": app.perf.fps, "lastRenderMs": app.renderer.last_main_ms, "renderQueue": app.renderer.queued(), "rendersInFlight": app.renderer.in_flight(), "pendingSlots": app.renderer.pending_slots(), "mergeRunning": app.merge.busy(), "lastMerge": app.merge.last_result, "rendersDone": app.renderer.completed, "thumbTextures": app.renderer.thumb_textures(), "thumbsMade": app.renderer.thumbs_made, "variantTextures": app.renderer.variant_textures(), "gpu": (lightcraft_engine::gpu::ready() && lightcraft_engine::gpu::available()).then(lightcraft_engine::gpu::adapter_name).flatten(), "gpuReason": lightcraft_engine::gpu::unavailable_reason(), "gpuFallback": lightcraft_engine::gpu::last_fallback(), "gpuWindowDevice": lightcraft_engine::gpu::on_window_device(), "screenTextures": app.renderer.has_screen_textures(), "mainOnGpu": app.renderer.textures.get(&crate::render::Slot::Main).is_some_and(|t| t.native.is_some()), "loupeSteps": app.loupe_timing.to_json(), "previewCache": preview_cache_json(app)},
         "loupe": app.loupe_shown.map(|(p, src)| json!({
             "photo": p.0,
@@ -388,9 +389,66 @@ fn dialog_stays_open<T>(app: &LightcraftApp, d: &crate::state::Dialog, r: &Resul
                     // a report that can't be written or opened keeps what was typed (#1128 review)
                     | crate::state::Dialog::ReportBug { .. }
                     | crate::state::Dialog::TextPrompt { .. }
+                    | crate::state::Dialog::PasteSettings { .. }
             )))
         || (r.is_ok() && crate::panels::dialogs::keeps_open(app, d))
         || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, d))
+}
+
+/// Why `ui.set` refuses the UI state `u` it was asked for, if it does.
+fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
+    if !u.lab_channels.contains(&true) {
+        return Some("ui.set: keep at least one Lab channel visible".to_string());
+    }
+    // the programs Edit In starts are the user's to choose, never a client's (#2551)
+    let (now, asked) = (&app.ui.settings, &u.settings);
+    if asked.external_editor != now.external_editor || asked.photocraft_path != now.photocraft_path {
+        return Some(
+            "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings → External Editing, not by a client"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Engine commands that look at every photo's file or the other drives run on a worker thread and are answered when
+/// done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
+fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Value, req: &ControlRequest) -> Option<Outcome> {
+    if id == "library.missing" {
+        // looks at every photo's file: on a worker thread, answered when it is done
+        let started = crate::missing_sweep::ask(app, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    if id == "library.findMissing"
+        && !params.get("found").is_some_and(Value::is_array)
+        && let Some(folder) = params.get("folder").and_then(Value::as_str)
+    {
+        // checks every photo's file and walks `folder`: on a worker thread, answered when it is done
+        let started = crate::menus::find_missing_for_control(app, folder.to_string(), req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    if id == "library.findMissingOnOtherDrives" {
+        // probes every drive and reads the files it finds: on a worker thread, answered when it is done
+        let started = crate::menus::find_missing_on_other_drives_for_control(app, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(id, "library.inspectLightroom" | "library.importLightroom") && params.get("wait").and_then(Value::as_bool) == Some(true) {
+        // the task runs on a worker: answered when it is done, not by holding this thread
+        let started = crate::lightroom_import::ask(app, id, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    if id == "library.findSimilar" {
+        // reads every photo: on a worker thread, answered when it is done
+        let started = crate::find_similar::ask(app, params, req.reply.clone());
+        ctx.request_repaint();
+        return Some(started);
+    }
+    None
 }
 
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
@@ -406,32 +464,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 Ok(command) => command,
                 Err(why) => return err(why),
             };
-            if id == "library.missing" {
-                // looks at every photo's file: on a worker thread, answered when it is done
-                let started = crate::missing_sweep::ask(app, req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            if id == "library.findMissing"
-                && !params.get("found").is_some_and(Value::is_array)
-                && let Some(folder) = params.get("folder").and_then(Value::as_str)
-            {
-                // checks every photo's file and walks `folder`: on a worker thread, answered when it is done
-                let started = crate::menus::find_missing_for_control(app, folder.to_string(), req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            if matches!(id, "library.inspectLightroom" | "library.importLightroom") && params.get("wait").and_then(Value::as_bool) == Some(true) {
-                // the task runs on a worker: answered when it is done, not by holding this thread
-                let started = crate::lightroom_import::ask(app, id, &params, req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            if id == "library.findSimilar" {
-                // reads every photo: on a worker thread, answered when it is done
-                let started = crate::find_similar::ask(app, &params, req.reply.clone());
-                ctx.request_repaint();
+            if let Some(started) = on_worker(app, ctx, id, &params, req) {
                 return started;
             }
             let r = app.run(id, params);
@@ -494,12 +527,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             lightcraft_develop::presets::deep_merge(&mut v, p);
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
-                    // the programs Edit In starts are the user's to choose, never a client's (#2551)
-                    let (now, asked) = (&app.ui.settings, &u.settings);
-                    if asked.external_editor != now.external_editor || asked.photocraft_path != now.photocraft_path {
-                        return err(
-                            "ui.set: the programs Edit In starts (settings.externalEditor, settings.photocraftPath) are chosen in Settings → External Editing, not by a client",
-                        );
+                    if let Some(refused) = ui_set_refusal(app, &u) {
+                        return err(refused);
                     }
                     if let Err(error) = u.fold_legacy_scope_key(p) {
                         return err(error);
@@ -524,8 +553,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         }
                     }
                     u.collapsed_sidebar.clear();
+                    if let Err(e) = crate::panels::histogram::prepare_change(app, u.histogram, u.histogram_mode) {
+                        ctx.request_repaint();
+                        return err(e);
+                    }
                     u.toast = app.ui.toast.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
+                    u.keep_second_compare(&app.ui);
                     u.metadata_failed_toast = app.ui.metadata_failed_toast.clone();
                     u.second_follow = app.ui.second_follow;
                     u.masks_hidden = app.ui.masks_hidden.clone();
@@ -538,6 +572,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.right_shown_by_f8 = app.ui.right_shown_by_f8;
                     u.dialog = app.ui.dialog.clone();
                     u.status = app.ui.status.clone();
+                    // (session state: "said once per session" must survive a ui.set)
+                    u.legacy_sky_noticed = app.ui.legacy_sky_noticed;
+                    u.legacy_subject_noticed = app.ui.legacy_subject_noticed;
                     // the crop pan in progress or kept (runtime only, so a rebuild would drop it and
                     // the photo and frame would jump back)
                     u.crop_pan = app.ui.crop_pan;
@@ -574,7 +611,10 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     (Ok(made), crate::state::Dialog::TextPrompt { .. }) => crate::dialogs::toast_created_folder(app, ctx, &d, made),
                     _ => {}
                 }
-                if dialog_stays_open(app, &d, &r) {
+                if dialog_stays_open(app, &d, &r)
+                    // a refused paste that opened the model download offer leaves that offer in place
+                    && !(matches!(d, crate::state::Dialog::PasteSettings { .. }) && app.ui.dialog.is_some())
+                {
                     app.ui.dialog = Some(d);
                 }
                 wrap(r)
