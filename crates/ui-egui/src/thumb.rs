@@ -25,16 +25,17 @@ pub(crate) enum Surface {
     Grid,
     /// The strip under the loupe.
     Film,
+    /// The second window's grid, which shows only the failure mark.
+    Second,
 }
 
 /// The sizes, in points, of a surface's marks.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Metrics {
-    /// A star's side and the distance between two, and the shared rating drawing of that size (its
-    /// side and step are the same numbers).
+    /// A star's side and the distance between two, at the surface's own size (the grid's are those of
+    /// `RatingSize::Medium`); [`Metrics::marks_scaled`] grows the filmstrip's with its height.
     star: f32,
     star_pitch: f32,
-    rating: crate::rating::RatingSize,
     /// The room a digit takes in a compact rating.
     digit: f32,
     /// The flag's icon, and the room it takes (a gap to what is left of it included).
@@ -68,13 +69,36 @@ pub(crate) struct Metrics {
     band: bool,
 }
 
+impl Metrics {
+    /// The marks row (stars, flag, edited mark, label dot, the row itself and its text) `k` times its size: a taller
+    /// filmstrip grows its marks with its thumbnails (issue #4110). The corner badges keep theirs.
+    pub(crate) fn marks_scaled(self, k: f32) -> Metrics {
+        let k = if k.is_finite() { k.max(1.0) } else { 1.0 };
+        Metrics {
+            star: self.star * k,
+            star_pitch: self.star_pitch * k,
+            digit: self.digit * k,
+            flag_icon: self.flag_icon * k,
+            flag: self.flag * k,
+            edited_icon: self.edited_icon * k,
+            edited: self.edited * k,
+            dot: self.dot * k,
+            label: self.label * k,
+            bar: self.bar * k,
+            pad: self.pad * k,
+            gap: self.gap * k,
+            font: self.font * k,
+            ..self
+        }
+    }
+}
+
 impl Surface {
     pub(crate) fn metrics(self) -> Metrics {
         match self {
-            Surface::Grid => Metrics {
+            Surface::Grid | Surface::Second => Metrics {
                 star: 12.0,
                 star_pitch: 13.0,
-                rating: crate::rating::RatingSize::Medium,
                 digit: 7.0,
                 flag_icon: 14.0,
                 flag: 18.0,
@@ -99,7 +123,6 @@ impl Surface {
             Surface::Film => Metrics {
                 star: 8.0,
                 star_pitch: 9.0,
-                rating: crate::rating::RatingSize::Small,
                 digit: 5.0,
                 flag_icon: 10.0,
                 flag: 12.0,
@@ -131,8 +154,13 @@ impl Surface {
             Mark::Copy => ("copy", "film:copy"),
             Mark::Preview => ("badge:previewOnly", "film:previewOnly"),
             Mark::Failed => ("badge:failed", "film:failed"),
+            Mark::Offline => ("badge:offline", "film:offline"),
         };
-        format!("{}:{}", if self == Surface::Grid { grid } else { film }, id.0)
+        match self {
+            Surface::Grid => format!("{grid}:{}", id.0),
+            Surface::Film => format!("{film}:{}", id.0),
+            Surface::Second => format!("second:{grid}:{}", id.0),
+        }
     }
 }
 
@@ -142,6 +170,7 @@ enum Mark {
     Copy,
     Preview,
     Failed,
+    Offline,
 }
 
 // ------------------------------------------------------------------------ the marks row
@@ -374,13 +403,36 @@ pub(crate) fn spoken_rating(rating: u8) -> String {
 
 /// What the failure mark says on hover: why the photo has no thumbnail, in plain words, where to
 /// go from there, and the error itself. (The loupe's pill uses the same two headlines.)
-pub(crate) fn failure_text(offline: bool, error: &str) -> String {
-    let (head, hint) = if offline {
-        (crate::i18n::tr("Original offline · no smart preview"), crate::i18n::tr("Right-click ▸ Locate Missing File… to find it again."))
-    } else {
-        (crate::i18n::tr("This photo can't be opened"), crate::i18n::tr("Right-click ▸ Reload from Disk to try again."))
+fn failure_text(surface: Surface, offline: bool, error: &str) -> String {
+    if online_only(error) {
+        // not a failure: the grid doesn't download an online-only original for its thumbnail
+        let head = crate::i18n::tr("Online only · no preview kept");
+        let hint = crate::i18n::tr(if surface == Surface::Second {
+            "Open the photo in the main window to download it, or build its previews."
+        } else {
+            "Open the photo to download it, or build its previews."
+        });
+        return format!("{head}\n{hint}");
+    }
+    let head = crate::i18n::tr(if offline { "Original offline · no smart preview" } else { "This photo can't be opened" });
+    let hint = match (surface, offline) {
+        (Surface::Second, true) => {
+            crate::i18n::tr("In the main window’s grid, right-click the photo and choose Locate Missing File… to find it again.")
+        }
+        (Surface::Second, false) => crate::i18n::tr("In the main window’s grid, right-click the photo and choose Reload from Disk to try again."),
+        (_, offline) => failure_hint(offline),
     };
     format!("{head}\n{hint}\n{error}")
+}
+
+/// Where to go from a failed render, in the photo's context menu (the grid's and the loupe's): find
+/// an offline original again, else read the file again.
+pub(crate) fn failure_hint(offline: bool) -> &'static str {
+    crate::i18n::tr(if offline {
+        "Right-click → Locate Missing File… to find it again."
+    } else {
+        "Right-click → Reload from Disk to try again."
+    })
 }
 
 fn stack_tip(collapsed: bool) -> &'static str {
@@ -423,13 +475,22 @@ pub(crate) struct Thumb<'a> {
     /// Whether the surface tints the cell around the photo with its colour label (the square grid
     /// and the filmstrip do; the justified grid has no surround).
     pub surround: bool,
+    /// How much bigger than the surface's own the marks row is drawn (1: as ever; a taller filmstrip's is more).
+    pub marks_scale: f32,
+}
+
+impl Thumb<'_> {
+    /// The sizes this thumbnail's marks are drawn at.
+    fn metrics(&self) -> Metrics {
+        self.surface.metrics().marks_scaled(self.marks_scale)
+    }
 }
 
 /// Draws the overlay; returns the stack badge's response, which covers part of the cell, so that
 /// its caller can give it the cell's context menu.
 pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) -> Option<egui::Response> {
     let t = Tokens::get(ui.ctx());
-    let m = th.surface.metrics();
+    let m = th.metrics();
     let photo = th.photo;
     let p = clipped(ui, th);
     let rect = th.rect;
@@ -451,8 +512,17 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
     let stack = th.stack.and_then(|(sid, pos)| stack_badge(app, ui, th, &t, sid, pos));
     let stack_rect = stack.as_ref().map(|(r, _)| *r);
     let mut hard: Vec<Rect> = stack_rect.into_iter().collect();
+    let mut copy = None;
     if let Some(name) = &photo.copy_name {
-        hard.extend(copy_tag(ui, th, &t, name, stack_rect.map(|r| r.width())));
+        copy = copy_tag(ui, th, &t, name, stack_rect.map(|r| r.width()));
+        hard.extend(copy);
+    }
+    // a thumbnail that drew from the cache says nothing of its original: the mark does, as Lightroom's "!"
+    // (a failed one already says it in its failure mark)
+    if th.failure.is_none()
+        && let Some(smart) = offline_original(app, photo)
+    {
+        hard.extend(offline_mark(ui, th, &t, smart, copy, stack_rect));
     }
     if let Some(why) = &photo.preview_only {
         preview_pill(ui, th, &t, why, stack_rect, &hard, bar.as_slice());
@@ -460,18 +530,98 @@ pub(crate) fn overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb) ->
     stack.map(|(_, r)| r)
 }
 
+/// Whether a thumbnail's failure is only that its original is online only and no picture of it is kept
+/// ([`lightcraft_engine::media::ONLINE_ONLY`]).
+pub(crate) fn online_only(error: &str) -> bool {
+    error == lightcraft_engine::media::ONLINE_ONLY
+}
+
+/// The failure mark of a thumbnail in the second grid, with recovery steps for the main window.
+pub(crate) fn second_failure(app: &LightcraftApp, ui: &mut egui::Ui, photo: &Photo, rect: Rect, error: String) {
+    let th = Thumb {
+        surface: Surface::Second,
+        photo,
+        rect,
+        stack: None,
+        marks: false,
+        extras: false,
+        hot: false,
+        failure: None,
+        surround: false,
+        marks_scale: 1.0,
+    };
+    let t = Tokens::get(ui.ctx());
+    failure_mark(app, ui, &th, &t, &error);
+}
+
 fn failure_mark(app: &LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, error: &str) {
     let id = th.photo.id;
     let side = (th.rect.width().min(th.rect.height()) * 0.4).clamp(12.0, 22.0);
     let icon = Rect::from_center_size(th.rect.center(), vec2(side, side));
     // (the text colour: it stands 3:1 on every theme's placeholder, which the amber does not on the light ones)
-    paint(&clipped(ui, th), icon, Icon::Warning, t.text);
+    let mark = if online_only(error) { Icon::Cloud } else { Icon::Warning };
+    paint(&clipped(ui, th), icon, mark, t.text);
     let target = icon.expand(4.0).intersect(th.rect);
     register(ui, th.surface.widget(Mark::Failed, id), target);
     let offline = matches!(&th.photo.source, lightcraft_catalog::Source::File { path } if app.session.media.availability.is_offline(path));
-    let text = failure_text(offline, error);
+    let text = failure_text(th.surface, offline, error);
     let resp = ui.interact(target, egui::Id::unique((th.surface, "thumb-failed", id.0)), Sense::hover()).on_hover_text(&text);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text.replace('\n', ": ")));
+}
+
+/// Whether the photo's original is offline (a cached answer, checked off the UI thread; unknown counts as
+/// online) and, when it is, whether a smart preview stands in for it.
+pub(crate) fn offline_original(app: &LightcraftApp, photo: &Photo) -> Option<bool> {
+    let lightcraft_catalog::Source::File { path } = &photo.source else { return None };
+    let avail = &app.session.media.availability;
+    if !avail.is_offline(path) {
+        return None;
+    }
+    Some(app.session.media.smart_dir.as_ref().is_some_and(|d| {
+        let shard = lightcraft_engine::smart::sharded_file_path(d, photo);
+        let legacy = d.join(lightcraft_engine::smart::file_name(photo));
+        avail.exists(&shard.to_string_lossy()) == Some(true) || avail.exists(&legacy.to_string_lossy()) == Some(true)
+    }))
+}
+
+/// What the offline mark and the loupe say: the original is offline, and whether edits go to a smart preview.
+pub(crate) fn offline_headline(smart: bool) -> &'static str {
+    crate::i18n::tr(if smart { "Original offline · editing the smart preview" } else { "Original offline · no smart preview" })
+}
+
+/// The offline mark at the photo's top right (left of the virtual-copy tag), clear of the stack badge;
+/// returns where it is, when it fits.
+/// Where the offline mark goes on a tile: left of the copy tag in the top row (the top right corner without
+/// one), else under the copy tag when the top row is full (a narrow tile with a stack badge and "Copy 1").
+/// `None` when neither place is free.
+fn offline_mark_rect(tile: Rect, m: &Metrics, copy: Option<Rect>, stack: Option<Rect>) -> Option<Rect> {
+    let side = m.badge;
+    let top_row = {
+        let right = copy.map_or(tile.right() - m.inset, |c| c.left() - 3.0);
+        Rect::from_min_size(pos2(right - side, tile.top() + m.inset), vec2(side, side))
+    };
+    let under_copy = copy.map(|c| Rect::from_min_size(pos2(tile.right() - m.inset - side, c.bottom() + 3.0), vec2(side, side)));
+    [Some(top_row), under_copy]
+        .into_iter()
+        .flatten()
+        .find(|r| tile.contains_rect(*r) && !stack.is_some_and(|s| s.expand(2.0).intersects(*r)) && !copy.is_some_and(|c| c.intersects(*r)))
+}
+
+fn offline_mark(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, smart: bool, copy: Option<Rect>, stack: Option<Rect>) -> Option<Rect> {
+    let m = th.surface.metrics();
+    let side = m.badge;
+    let br = offline_mark_rect(th.rect, &m, copy, stack)?;
+    let p = clipped(ui, th);
+    p.rect_filled(br, side / 2.0, Color32::from_black_alpha(165));
+    let icon = side * 0.62;
+    paint(&p, Rect::from_center_size(br.center(), vec2(icon, icon)), Icon::Warning, t.caution);
+    let id = th.photo.id;
+    register(ui, th.surface.widget(Mark::Offline, id), br);
+    let tip = format!("{}\n{}", offline_headline(smart), crate::i18n::tr("Right-click → Locate Missing File… to find it again."));
+    ui.interact(br, egui::Id::unique((th.surface, "offline-mark", id.0)), Sense::hover())
+        .on_hover_text(&tip)
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, tip.replace('\n', ": ")));
+    Some(br)
 }
 
 /// Draws the marks row; returns the strip it covers, if it drew anything.
@@ -500,7 +650,7 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
     match layout.stars {
         Stars::None => {}
         Stars::Row(n) => {
-            let width = crate::rating::paint_rating(p, pos2(x, y), n, m.rating, t.star);
+            let width = crate::rating::paint_stars(p, pos2(x, y), n, (m.star, m.star_pitch), t.star);
             mark("stars", Rect::from_min_size(pos2(x, y - m.star / 2.0), vec2(width, m.star)));
             x += width;
         }
@@ -541,6 +691,7 @@ fn marks_row(ctx: &egui::Context, p: &Painter, t: &Tokens, m: &Metrics, th: &Thu
 /// its icon, then the `i/` of `i/n`, on a narrow photo, and is never painted outside the photo.
 /// Returns the badge's rectangle (as laid out, before clipping) and its response.
 fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Tokens, sid: StackId, pos: usize) -> Option<(Rect, egui::Response)> {
+    // a corner badge: the surface's own size, as its height and inset are, however big the marks row is drawn
     let m = th.surface.metrics();
     let st = app.session.catalog.stack(sid)?;
     let (n, collapsed) = (st.photos.len(), st.collapsed);
@@ -581,6 +732,7 @@ fn stack_badge(app: &mut LightcraftApp, ui: &mut egui::Ui, th: &Thumb, t: &Token
 /// The virtual-copy tag at the photo's top right, so that a copy and its master tell apart.
 /// Returns where it is, when it is drawn.
 fn copy_tag(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, name: &str, stack_w: Option<f32>) -> Option<Rect> {
+    // a corner badge, as the stack badge: the surface's own size, however big the marks row is drawn
     let m = th.surface.metrics();
     let p = clipped(ui, th);
     let g = p.layout_no_wrap(name.to_string(), t.semibold(m.micro + 1.0), Color32::WHITE);
@@ -610,7 +762,7 @@ fn copy_tag(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, name: &str, stack_w: Opti
 /// A raw shown from its embedded JPEG: a small amber "Preview" pill above the marks row, always
 /// shown (it changes what editing does) wherever it fits clear of the other marks.
 fn preview_pill(ui: &mut egui::Ui, th: &Thumb, t: &Tokens, why: &str, stack: Option<Rect>, hard: &[Rect], soft: &[Rect]) {
-    let m = th.surface.metrics();
+    let m = th.metrics();
     let p = clipped(ui, th);
     let g = p.layout_no_wrap(crate::i18n::tr("Preview").into(), t.semibold(m.micro), Color32::WHITE);
     let place = preview_pill_place(th.rect, g.size().x, stack, hard, soft, &m);
@@ -779,6 +931,26 @@ mod tests {
         assert_eq!(copy_tag_layout(edge - 0.5, Some(stack_w), name_w, &m), CopyTag::IconOnly);
     }
 
+    /// The review case: a 124 pt tile with a "2/2" badge and "Copy 1" in the top row has no room left of
+    /// the tag; the offline mark goes under it instead of being dropped.
+    #[test]
+    fn the_offline_mark_goes_under_the_copy_tag_when_the_top_row_is_full() {
+        let m = Surface::Grid.metrics();
+        let tile = Rect::from_min_size(pos2(0.0, 0.0), vec2(124.0, 124.0));
+        let row = |x0: f32, x1: f32| Rect::from_min_max(pos2(x0, m.inset), pos2(x1, m.inset + m.badge));
+        let (stack, copy) = (row(5.0, 53.0), row(59.0, 119.0));
+        let r = offline_mark_rect(tile, &m, Some(copy), Some(stack)).expect("the mark keeps a place");
+        assert!(r.top() > copy.bottom() && tile.contains_rect(r) && !r.intersects(stack.expand(2.0)), "{r:?}");
+        // room in the top row: left of the tag, as before
+        let r = offline_mark_rect(tile, &m, Some(row(90.0, 119.0)), Some(row(5.0, 30.0))).unwrap();
+        assert_eq!((r.top(), r.right()), (m.inset, 87.0));
+        // no copy tag: the top right corner
+        let r = offline_mark_rect(tile, &m, None, Some(stack)).unwrap();
+        assert_eq!(r.right(), tile.right() - m.inset);
+        // a tile too small for anything
+        assert_eq!(offline_mark_rect(Rect::from_min_size(pos2(0.0, 0.0), vec2(8.0, 8.0)), &m, None, None), None);
+    }
+
     #[test]
     fn without_a_stack_badge_the_copy_tag_keeps_its_name_longer() {
         let m = Surface::Grid.metrics();
@@ -918,9 +1090,12 @@ mod tests {
 
     #[test]
     fn a_missing_original_points_at_locate_and_anything_else_at_reload() {
-        let missing = failure_text(true, "No such file");
+        let missing = failure_text(Surface::Grid, true, "No such file");
         assert!(missing.contains("Original offline") && missing.contains("Locate Missing File") && missing.ends_with("No such file"), "{missing}");
-        let broken = failure_text(false, "bad header");
+        let broken = failure_text(Surface::Grid, false, "bad header");
         assert!(broken.contains("can't be opened") && broken.contains("Reload from Disk") && !broken.contains("Locate"), "{broken}");
+        // an online-only original isn't broken: the grid just doesn't download it
+        let cloud = failure_text(Surface::Grid, false, lightcraft_engine::media::ONLINE_ONLY);
+        assert!(cloud.contains("Online only") && !cloud.contains("can't be opened") && !cloud.contains("Reload"), "{cloud}");
     }
 }

@@ -151,7 +151,7 @@ pub fn encode_with_metadata(img: &Rgba8, o: &ExportOptions, meta: Option<&Metada
             let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
             return encode_jpeg_with_limit(o, |q| encode::encode_jpeg(&e, q, sub, &meta));
         }
-        ExportFormat::Png => encode::encode_png(&e, &meta),
+        ExportFormat::Png => encode::encode_png_with(&e, &meta, o.png_compression),
         ExportFormat::Tiff => encode::encode_tiff(&e, o.tiff_compression, &meta),
         ExportFormat::Psd => encode::encode_psd(&e, &meta),
         ExportFormat::Webp => encode::encode_webp_lossless(&e, &meta),
@@ -191,13 +191,23 @@ fn finish_8bit<'a>(img: &'a Rgba8, o: &ExportOptions) -> Cow<'a, Rgba8> {
         return Cow::Borrowed(img);
     }
     let mut img = img.clone();
-    output_sharpen(&mut img, o.sharpen, o.sharpen_amount);
+    finish_8bit_in_place(&mut img, o, None);
+    Cow::Owned(img)
+}
+
+/// Apply the same sharpening and watermark to an owned image. Clipboard renders
+/// supply the graphic they validated before starting the job.
+pub(super) fn finish_8bit_in_place(img: &mut Rgba8, o: &ExportOptions, logo: Option<&Rgba8>) {
+    output_sharpen(img, o.sharpen, o.sharpen_amount);
     let space = o.effective_space();
     if let Some(wm) = &o.watermark {
         let wm = Watermark { color: srgb8_in(space, wm.color), target: Some(space), ..wm.clone() };
-        draw_watermark(&mut img, &wm);
+        if let Some(logo) = logo {
+            super::watermark::draw_logo(img, &wm, logo);
+        } else {
+            draw_watermark(img, &wm);
+        }
     }
-    Cow::Owned(img)
 }
 
 /// Output sharpening and the watermark on a high-bit-depth render (the render itself when there is neither).
@@ -292,8 +302,10 @@ pub fn encode_deep(img: &DeepImage, o: &ExportOptions, meta: Option<&Metadata>) 
         DeepSamples::F32(v) => EncodeImage::new(w, h, 3, Samples::F32(v)),
     };
     let r = match (o.format, &img.samples) {
-        (ExportFormat::Png, DeepSamples::F32(v)) if img.space == OutputSpace::Rec2020 => lightcraft_codecs::encode_png_pq(w, h, v, &meta),
-        (ExportFormat::Png, _) => encode::encode_png(&e, &meta),
+        (ExportFormat::Png, DeepSamples::F32(v)) if img.space == OutputSpace::Rec2020 => {
+            lightcraft_codecs::encode_png_pq(w, h, v, &meta, o.png_compression)
+        }
+        (ExportFormat::Png, _) => encode::encode_png_with(&e, &meta, o.png_compression),
         (ExportFormat::Tiff, _) => encode::encode_tiff(&e, o.tiff_compression, &meta),
         (ExportFormat::Psd, _) => encode::encode_psd(&e, &meta),
         (ExportFormat::RenderedDng, DeepSamples::F32(v)) => {
@@ -320,6 +332,7 @@ pub fn removes_location(_photo: &lightcraft_catalog::Photo, _catalog: &lightcraf
 }
 
 /// The metadata to embed for `photo` under `o.metadata` / `o.remove_location`. `None` = embed nothing.
+/// `o.rights` replaces the rights fields (creator, notice, status, terms, URL) under every policy that embeds them.
 /// Keywords follow the catalog's keyword list (`Catalog::export_keywords`).
 pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_catalog::Catalog, o: &ExportOptions) -> Option<Metadata> {
     let m = &photo.meta;
@@ -334,11 +347,16 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         software: Some("LightCraft".into()),
         ..Default::default()
     };
+    if let Some(r) = &o.rights {
+        r.apply(&mut out);
+    }
     match o.metadata {
         MetadataPolicy::None => return None,
         MetadataPolicy::Copyright => return Some(out),
         MetadataPolicy::All | MetadataPolicy::AllExceptCamera => {}
     }
+    // what was shot on film: the stock under both policies, the film camera and lens only where the camera is
+    out.film.stock = text(&m.film_stock);
     out.title = text(&m.title);
     out.caption = text(&m.caption);
     out.alt_text = text(&m.alt_text);
@@ -370,6 +388,21 @@ pub fn export_metadata(photo: &lightcraft_catalog::Photo, catalog: &lightcraft_c
         out.f_number = m.aperture.map(f64::from);
         out.exposure_time = m.shutter_seconds();
         out.iso = m.iso;
+        out.film.camera = text(&m.film_camera);
+        out.film.lens = text(&m.film_lens);
+        // a format without XMP would lose the scanner with the substitution (nothing records it), so its Exif stays the scanner's
+        if o.film_camera_as_exif && o.format.carries_xmp() {
+            // the scanner (or the camera that copied the negative) goes to `lc:`, so the file still names it
+            if let Some(camera) = text(&m.film_camera) {
+                // a blank field is recorded as blank (`Some("")`), so a re-import does not read the film camera as the device
+                (out.film.scan_camera, out.film.scan_make) = (Some(m.camera.trim().to_owned()), text(&m.make));
+                (out.make, out.model) = (None, Some(camera));
+            }
+            if let Some(lens) = text(&m.film_lens) {
+                (out.film.scan_lens, out.film.scan_lens_make) = (Some(m.lens.trim().to_owned()), text(&m.lens_make));
+                (out.lens_make, out.lens_model) = (None, Some(lens));
+            }
+        }
     }
     Some(out)
 }
