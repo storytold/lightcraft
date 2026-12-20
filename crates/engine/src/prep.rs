@@ -224,7 +224,9 @@ pub struct PrepState {
     /// A build that couldn't start: the view (its signature) and when it may try again.
     pub retry_at: Option<(u64, web_time::Instant)>,
     /// The view deferred by a face scan, eligible to continue from the grid.
-    deferred_for_scan: Option<u64>,
+    deferred_for_scan: Option<Deferred>,
+    /// Which view ([`Session::view_identity`]) the build `started_for` was started in.
+    started_view: Option<u64>,
     /// Tests: the next starts to fail, as a build thread that can't be spawned does.
     #[cfg(test)]
     pub(crate) fail_starts: usize,
@@ -266,6 +268,16 @@ pub struct PrepState {
     index_wait: bool,
 }
 
+/// A view a face scan deferred: its signature (which follows marks and edits) and which view it is
+/// ([`Session::view_identity`]: the source, filter and sort, which marks and edits don't change). Only the same
+/// view stays eligible to continue from the grid or without steps in the loupe; another is one the user hasn't
+/// stepped through.
+#[derive(Clone, Copy)]
+struct Deferred {
+    sig: u64,
+    view: u64,
+}
+
 /// A background build whose photos are being planned ([`crate::cmd::previews::BuildPlan`]): the
 /// view it is for (its signature), the plan, and what the jobs planned so far were made against: the
 /// library's preview cache (as it was: its `generation`) and the catalog at `revision` (as of the last tick that found
@@ -273,6 +285,8 @@ pub struct PrepState {
 /// A plan that no longer matches them ([`Session::plan_outdated`]) is planned again.
 struct Planning {
     sig: u64,
+    /// Which view the plan was made in ([`Session::view_identity`]).
+    view: u64,
     plan: crate::cmd::previews::BuildPlan,
     cache: Arc<lightcraft_preview::PreviewCache>,
     generation: u64,
@@ -676,7 +690,7 @@ impl Session {
         let scanning = self.face_scan_running();
         if scanning && let Some(p) = &self.prep.plan {
             // Remember the interruption even if the view or the jobs changed in the same frame.
-            self.prep.deferred_for_scan = Some(p.sig);
+            self.prep.deferred_for_scan = Some(Deferred { sig: p.sig, view: p.view });
             self.drop_plan();
         }
         if scanning && (at.is_none() || self.prep.deferred_for_scan.is_some()) {
@@ -734,12 +748,14 @@ impl Session {
             self.prep.index_wait = true;
             return;
         }
+        let view = self.view_identity();
         if scanning {
-            self.prep.deferred_for_scan = Some(sig);
+            self.prep.deferred_for_scan = Some(Deferred { sig, view });
             return;
         }
         self.prep.deferred_for_scan = None;
         self.prep.started_for = Some(sig);
+        self.prep.started_view = Some(view);
         if ids.is_empty() {
             return;
         }
@@ -777,8 +793,8 @@ impl Session {
         let plan = crate::cmd::previews::BuildPlan::new(self, ids, want.scope == Scope::Marked, Some(standard), sig);
         let (cache, revision) = (self.media.rendered.clone(), self.catalog.revision);
         let generation = cache.generation();
-        self.prep.plan = Some(Planning { sig, plan, cache, generation, revision, standard });
-        self.prep.deferred_for_scan = scan_deferred.then_some(sig);
+        self.prep.plan = Some(Planning { sig, view, plan, cache, generation, revision, standard });
+        self.prep.deferred_for_scan = scan_deferred.then_some(Deferred { sig, view });
         self.advance_plan(at, backward);
     }
 
@@ -805,10 +821,13 @@ impl Session {
         }
     }
 
-    /// Keep a resumed view eligible across edits, but discard its plan if the jobs are stale.
+    /// Keep a resumed view eligible across edits to its marks or photos, but not once the user is in another view
+    /// (they never stepped through it), and discard its plan if the jobs are stale.
     fn revalidate_plan(&mut self, sig: u64) {
-        if let Some(view) = &mut self.prep.deferred_for_scan {
-            *view = sig;
+        let view = self.view_identity();
+        match &mut self.prep.deferred_for_scan {
+            Some(d) if d.view == view => d.sig = sig,
+            _ => self.prep.deferred_for_scan = None,
         }
         if let Some(p) = &self.prep.plan
             && (p.sig != sig || self.plan_outdated(p))
@@ -828,6 +847,15 @@ impl Session {
     /// Whether the build's photos are still being planned: the app asks for another frame to go on.
     pub fn prep_planning(&self) -> bool {
         self.prep.advancing
+    }
+
+    /// Which view the user is in: its source, filter, sort and narrowing. Unlike [`signature`], rating or editing a photo
+    /// doesn't change it, switching to another album, folder or filter does.
+    fn view_identity(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}|{:?}|{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.sort, self.browse, self.library_folder, self.narrow).hash(&mut h);
+        h.finish()
     }
 
     /// The view's identity ([`signature`]) with its photos. Worked out once per generation of the
@@ -882,7 +910,7 @@ impl Session {
         }
         self.drop_plan();
         let p = &mut self.prep;
-        (p.started_for, p.declined_for, p.retry_at, p.checked_for) = (None, None, None, None);
+        (p.started_for, p.started_view, p.declined_for, p.retry_at, p.checked_for) = (None, None, None, None, None);
         p.deferred_for_scan = None;
         (p.steps_in, p.last_at, p.steps) = (None, None, 0);
     }
@@ -899,7 +927,7 @@ impl Session {
     /// Drop the active or deferred plan and decline its view, as if stopped from its row.
     pub(crate) fn cancel_prep_plan(&mut self) {
         let deferred = self.prep.deferred_for_scan.take();
-        if let Some(sig) = self.prep.plan.as_ref().map(|p| p.sig).or(deferred) {
+        if let Some(sig) = self.prep.plan.as_ref().map(|p| p.sig).or(deferred.map(|d| d.sig)) {
             self.prep.declined_for = Some(sig);
         }
         self.drop_plan();
@@ -910,7 +938,7 @@ impl Session {
     pub(crate) fn yield_preview_build(&mut self, build: &Arc<PreviewBuild>) {
         let hold_requested = build.running() && build.scan_hold_requested();
         if !build.cancel.swap(true, Ordering::Relaxed) && hold_requested && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(b, build)) {
-            self.prep.deferred_for_scan = self.prep.started_for;
+            self.prep.deferred_for_scan = self.prep.started_for.zip(self.prep.started_view).map(|(sig, view)| Deferred { sig, view });
         }
     }
 

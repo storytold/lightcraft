@@ -116,7 +116,9 @@ impl PreviewBuild {
         self.lock_scan_hold().requested = requested;
     }
 
-    fn admit_background_lane(&self) -> Option<ActiveLane<'_>> {
+    /// Wait until a background lane may work. `None`: the build was cancelled, or no photo is left (`nothing_left`),
+    /// so a held lane doesn't keep a finished build open until the face scan ends.
+    fn admit_background_lane(&self, nothing_left: &dyn Fn() -> bool) -> Option<ActiveLane<'_>> {
         while !crate::prep::wait_for_foreground(&self.cancel) {
             {
                 let mut hold = self.lock_scan_hold();
@@ -131,6 +133,10 @@ impl PreviewBuild {
                 {
                     let _ = ack.try_send(());
                 }
+            }
+            // (held: checked on every round, as another lane may take the last photo meanwhile)
+            if nothing_left() {
+                return None;
             }
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
@@ -623,7 +629,11 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 if state.error().is_some() {
                     break;
                 }
-                let Some(lane) = state.admit_background_lane() else { break };
+                let nothing_left = || {
+                    let q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.next_index(&q).is_none()
+                };
+                let Some(lane) = state.admit_background_lane(&nothing_left) else { break };
                 Some(lane)
             } else {
                 None
@@ -1521,6 +1531,14 @@ mod tests {
         assert!(state.finished.load(Ordering::Relaxed));
         assert_eq!(state.error().as_deref(), Some("the build stopped unexpectedly"), "a crash is not a success that built nothing");
         assert!(!s.activity.lane_busy(crate::activity::Lane::Previews));
+    }
+
+    // Given a held build with no photo left, a lane leaves instead of waiting for the face scan to end
+    #[test]
+    fn a_held_lane_leaves_when_no_photo_is_left() {
+        let state = super::PreviewBuild::default();
+        state.set_scan_hold(true);
+        assert!(state.admit_background_lane(&|| true).is_none(), "nothing is left to wait for");
     }
 
     // Given a build that marked itself finished, its row going leaves no error

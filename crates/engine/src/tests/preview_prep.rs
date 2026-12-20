@@ -1810,6 +1810,32 @@ fn cancelling_previews_during_a_face_scan_declines_the_deferred_view() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// The view deferred by a face scan stays eligible only in the view the user was in: switching to another view while
+/// faces are found plans nothing there afterwards, in the grid or after a step in the loupe.
+#[test]
+fn a_view_the_user_switched_to_during_a_face_scan_is_not_prepared_after_it() {
+    let (mut s, root, ids) = library("prep-faces-other-view", 4);
+    let mode = crate::prep::Mode::Library;
+    start_planning(&mut s, &ids, mode);
+    let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+    s.prep_tick(mode, None, false);
+    assert!(!s.prep_planning(), "the plan was given up for the scan");
+    // another view: one photo found by name
+    s.filter.text = "p01".into();
+    assert_eq!(s.visible().len(), 1, "the filter shows another view");
+    s.prep_tick(mode, None, false);
+    drop(scan);
+    let planned = s.prep.planned;
+    for _ in 0..5 {
+        s.prep_tick(mode, None, false);
+    }
+    s.prep_tick(mode, Some(ids[1]), false);
+    assert_eq!(s.prep.planned, planned, "nothing of the other view is planned");
+    assert!(s.preview_build.is_none() && !s.prep_planning() && prep_rows(&s).is_empty());
+    drop(s);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 fn wait_for_scan_hold(b: &crate::cmd::previews::PreviewBuild) {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     b.scan_ack.set(tx).expect("the acknowledgement is requested once per build");
