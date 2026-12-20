@@ -829,13 +829,8 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     let was_active = app.caches.faces_active;
     let was_pending = app.caches.faces_pending > 0;
     app.caches.faces_active = v["active"] == true;
-    app.caches.faces_pending = v["pendingPhotos"].as_u64().unwrap_or(0);
-    // The scan row is gone (it ended, or the model failed): the background preparation that waited for it plans its
-    // deferred view on the next frame, which would otherwise wait for input in an idle window.
-    if (was_pending && app.caches.faces_pending == 0) || (was_active && !app.caches.faces_active) {
-        ctx.request_repaint();
-    }
     app.caches.faces_indexed = v["indexedFaces"].as_u64().unwrap_or(0);
+    app.caches.faces_pending = v["pendingPhotos"].as_u64().unwrap_or(0);
     let save_error = v["saveError"].as_str().map(str::to_string);
     if save_error != app.caches.faces_save_error {
         if let Some(msg) = &save_error {
@@ -846,6 +841,10 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     // the progress bar's whole: the most photos that were left at once since the scan last finished (the engine keeps
     // it, so Settings and the activity stack agree)
     app.caches.faces_peak = v["peak"].as_u64().unwrap_or(0);
+    // Repaint when the scan ends or fails so background preparation can plan its deferred view.
+    if (was_pending && app.caches.faces_pending == 0) || (was_active && !app.caches.faces_active) {
+        ctx.request_repaint();
+    }
     // Take results sooner when something else is already drawing frames, including
     // while the last batch is still running.
     app.caches.faces_next_pump = now
