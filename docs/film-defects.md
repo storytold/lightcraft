@@ -82,8 +82,9 @@ error unless `wait: true` or `add: false` asks for a run in place.
 - Each spot has its source chosen on the scan, beside the defect and clear of every other finding,
   including the ones that get no spot (outside the area, covered, or left out by the cap). A defect with
   no clear place near it gets no spot and is counted in `noSource`.
-- With a lens or Geometry warp the sources are checked where the spots are placed, and a spot takes the larger
-  of the two scales at its place, so it covers a defect the warp stretches.
+- With a lens or Geometry warp the sources are checked where the spots are placed, against the spot itself and
+  every other finding, and a spot takes the larger of the two scales at its place, so it covers a defect the
+  warp stretches.
 - On a cropped photo the part of a spot that shows takes its source from inside the crop, because the render
   holds nothing past it. A crop changed after the run can leave a source outside.
 - The findings are read strongest first (equally strong ones in the order of the scan), 20,000 at a time.

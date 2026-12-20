@@ -384,23 +384,45 @@ pub(crate) fn run_capped(
             hidden || (inside(p.x, o.x - zero.x, shown_w) && inside(p.y, o.y - zero.y, shown_h))
         })
     };
-    // the size of a piece's spot and where a source at `d` scan pixels lies from it, in the spots' frame; `None` when the
-    // source reaches the spot there, or lies outside what the photo shows
-    let placed = |piece: &film_dust::Piece, d: (f32, f32)| -> Option<(f64, Point)> {
-        let q = piece.points.first()?;
-        let a = norm(*q);
-        let from = |dx: f32, dy: f32| {
-            let b = norm((q.0 + dx, q.1 + dy));
-            Point::new(b.x - a.x, b.y - a.y)
-        };
-        let px = |p: Point| (p.x * ow).hypot(p.y * oh);
-        // the warp may scale the picture, each direction differently: the spot takes the larger scale and covers the defect
-        // (measured over 8 pixels, toward the middle of the scan)
+    let px = |p: Point| (p.x * ow).hypot(p.y * oh);
+    // from scan point `q` to the one `(dx, dy)` scan pixels away, in the spots' frame
+    let from = |q: (f32, f32), dx: f32, dy: f32| {
+        let (a, b) = (norm(q), norm((q.0 + dx, q.1 + dy)));
+        Point::new(b.x - a.x, b.y - a.y)
+    };
+    // the size of a spot of `radius` scan pixels at `q`. The warp may scale the picture, each direction differently: the spot
+    // takes the larger scale and covers the defect (measured over 8 pixels, toward the middle of the scan)
+    let spot_size = |q: (f32, f32), radius: f32| {
         let step = |v: f32, size: usize| if v * 2.0 > size as f32 { -8.0 } else { 8.0 };
-        let scale = px(from(step(q.0, w), 0.0)).max(px(from(0.0, step(q.1, h)))) / 8.0;
-        let size = (f64::from(piece.radius) * scale / long).clamp(SPOT_SIZE.0, SPOT_SIZE.1);
-        let source = from(d.0, d.1);
-        (px(source) >= 2.0 * size * long && reads_shown(piece, size, source)).then_some((size, source))
+        let scale = px(from(q, step(q.0, w), 0.0)).max(px(from(q, 0.0, step(q.1, h)))) / 8.0;
+        (f64::from(radius) * scale / long).clamp(SPOT_SIZE.0, SPOT_SIZE.1)
+    };
+    // every finding where the warp puts it, healed or not: a spot is a circle there, and on the scan its source reaches
+    // further along the direction the warp compresses (without a warp the detector's own check is this one)
+    let warped_defects = warp.map(|_| {
+        let footprints = found.findings.iter().chain(&found.avoid).flat_map(|f| film_dust::footprint(f, min_r, max_r));
+        film_dust::Discs::new(footprints.flat_map(|p| {
+            let disc = |q: &(f32, f32)| {
+                let n = norm(*q);
+                ((n.x * ow) as f32, (n.y * oh) as f32, (spot_size(*q, p.radius) * long) as f32)
+            };
+            p.points.iter().map(disc).collect::<Vec<_>>()
+        }))
+    });
+    let reads_defect = |piece: &film_dust::Piece, size: f64, source: Point| {
+        warped_defects.as_ref().is_some_and(|defects| {
+            piece.points.iter().any(|q| {
+                let n = norm(*q);
+                !defects.clear((((n.x + source.x) * ow) as f32, ((n.y + source.y) * oh) as f32), (size * long) as f32)
+            })
+        })
+    };
+    // the size of a piece's spot and where a source at `d` scan pixels lies from it, in the spots' frame; `None` when the
+    // source reaches the spot or another finding there, or lies outside what the photo shows
+    let placed = |piece: &film_dust::Piece, d: (f32, f32)| -> Option<(f64, Point)> {
+        let q = *piece.points.first()?;
+        let (size, source) = (spot_size(q, piece.radius), from(q, d.0, d.1));
+        (px(source) >= 2.0 * size * long && reads_shown(piece, size, source) && !reads_defect(piece, size, source)).then_some((size, source))
     };
     let (pieces, capped, unsourced) =
         film_dust::pieces(img, &found.findings, &found.avoid, (min_r, max_r), max_spots, &refine, &|p, d| placed(p, d).is_some());
