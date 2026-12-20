@@ -5,6 +5,7 @@ use super::{LightcraftApp, PhotoId, Rect, SecondView, Slot, json, pos2, vec2};
 use crate::panels::{compare, detail, detail::host, grid as thumbnails};
 use crate::theme::Tokens;
 use crate::widgets::{announce_live, register_response};
+use craft::theme::TypeRole;
 
 /// Keep a focus stop one row beyond each edge for Tab and Shift+Tab.
 /// Only visible thumbnails need painting or a cache entry.
@@ -19,8 +20,9 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let edge = (width / columns as f32).min(app.ui.thumb_size * 1.5);
     let scroll = egui::ScrollArea::vertical().id_salt("second-grid").auto_shrink([false, false]);
     let active = app.session.active();
-    let follow = thumbnails::follow_active(ui.ctx(), egui::Id::unique("second-grid-follow"), active, app.session.source);
-    let scroll_to = active.filter(|_| follow).and_then(|id| ids.iter().position(|&p| p == id));
+    let follow = thumbnails::follow_active(ui.ctx(), egui::Id::unique("second-grid-follow"), thumbnails::Seen::strip(app));
+    // this grid has no date headers, so a new order only brings the active photo into view
+    let scroll_to = active.filter(|_| follow != thumbnails::Follow::Stay).and_then(|id| ids.iter().position(|&p| p == id));
     scroll.show(ui, |ui| {
         let rows = ids.len().div_ceil(columns);
         let pitch = edge + ui.spacing().item_spacing.y;
@@ -155,7 +157,7 @@ fn paint_tile(app: &mut LightcraftApp, ui: &egui::Ui, photo: &lightcraft_catalog
     let state = app.session.selection.state_of(id);
     let gap = compare::survey::GAP.min(cell.width().min(cell.height()) * 0.1);
     let mut image = cell.shrink(gap);
-    let caption = ui.painter().layout_no_wrap(photo.file_name.clone(), t.font(12.0), t.text);
+    let caption = ui.painter().layout_no_wrap(photo.file_name.clone(), Tokens::role(ui, TypeRole::Label), t.text);
     if image.height() > caption.size().y * 3.0 {
         let text = pos2(image.center().x - caption.size().x / 2.0, image.bottom() - caption.size().y);
         ui.painter().with_clip_rect(image).galley(text, caption, t.text);
@@ -195,11 +197,8 @@ fn paint_status(app: &LightcraftApp, ui: &mut egui::Ui, photo: &lightcraft_catal
             let now = ui.input(|i| i.time);
             // (the wait belongs to the photo in the tile: one moved in starts its own)
             let rendering = ui.ctx().data_mut(|d| {
-                let (shown, wait) = d.get_temp_mut_or(egui::Id::unique(("second-rendering", slot)), (id, None));
-                if *shown != id {
-                    (*shown, *wait) = (id, None);
-                }
-                detail::rendering_overdue(wait, [key, None, None, None], coming, now)
+                let state = d.get_temp_mut_or(egui::Id::unique(("second-rendering", slot)), (id, None));
+                detail::rendering_overdue_for(state, id, [key, None, None, None], coming, now, detail::RENDERING_AFTER_SECS)
             });
             let failed = requested
                 .filter(|&wanted| !rendering && key != Some(wanted) && (!r.is_pending(slot) || r.retrying(slot)))

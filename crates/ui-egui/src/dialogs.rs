@@ -6,6 +6,7 @@ use serde_json::json;
 use crate::LightcraftApp;
 use crate::state::Dialog;
 use crate::theme::Tokens;
+use craft::theme::TypeRole;
 
 mod confirm;
 mod cull;
@@ -52,10 +53,10 @@ pub const WHATS_NEW: &str = include_str!("../../../docs/whats-new.md");
 
 /// A translated line of What's New with the symbols the dialog shows. The notes are written like the
 /// docs, with symbols Inter lacks (issue #1950): ▸ between menu items shows as → (as in the
-/// translations), the activity stack's ✕ as ×, and the sidebar's full-width ＋, which only the CJK
-/// faces have, as +.
+/// translations), the activity stack's ✕ as ×, the sidebar's full-width ＋, which only the CJK
+/// faces have, as +, and the Presets panel's ⋯ button as ….
 pub(crate) fn whats_new_glyphs(text: &str) -> String {
-    text.replace('▸', "→").replace('✕', "×").replace('＋', "+")
+    text.replace('▸', "→").replace('✕', "×").replace('＋', "+").replace('⋯', "…")
 }
 
 /// The tour's window title and the labels of its next and last-page buttons: translated in every
@@ -156,7 +157,7 @@ fn welcome_body(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, page: &mut u
     *page = (*page).min(last);
     let (title, text, opening) = pages[*page];
     ui.add_space(2.0);
-    ui.label(egui::RichText::new(crate::i18n::tr(title)).font(t.semibold(16.0)).color(t.text));
+    ui.label(egui::RichText::new(crate::i18n::tr(title)).font(Tokens::role(ui, TypeRole::Heading)).color(t.text));
     ui.label(egui::RichText::new(crate::i18n::tr(text)).color(t.text_label));
     ui.add_space(2.0);
     // The pages that name a shortcut show the command's live binding, painted the way the menus
@@ -1467,11 +1468,11 @@ fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
             match block {
                 WhatsNewBlock::Change(h) => {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(h.as_str()).font(t.semibold(12.5)).color(t.text));
+                    ui.label(egui::RichText::new(h.as_str()).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
                 }
                 WhatsNewBlock::Release(h) => {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(h.as_str()).font(t.semibold(14.0)).color(t.text));
+                    ui.label(egui::RichText::new(h.as_str()).font(Tokens::role(ui, TypeRole::Title)).color(t.text));
                 }
                 WhatsNewBlock::Bullet(b) => {
                     ui.label(egui::RichText::new(format!("•  {b}")).color(t.text_label));
@@ -1636,7 +1637,7 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
         }
         for (g, list) in &groups {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(g).font(t.semibold(12.5)).color(t.text));
+            ui.label(egui::RichText::new(g).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
             egui::Grid::new(format!("meta-{g}")).num_columns(2).spacing([16.0, 3.0]).striped(true).show(ui, |ui| {
                 for (n, v) in list {
                     ui.label(egui::RichText::new(n).color(t.text_dim));
@@ -2448,6 +2449,7 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
     if blocked || crate::panels::library_problem::blocks_dialog_input(app) {
         return;
     }
+    use craft::ui::contract::Bind;
     use craft::ui::patterns::form_dialogs::{AboutDialog, AboutInfo, AboutLink};
     // The channel's name and version line (Nightly: `0.21.0 (nightly-v1)`), and on Nightly the exact source
     // commit, so a report can name the build (plain text, as the catalogs carry no translated sentence for it).
@@ -2466,7 +2468,8 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
             "MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.",
             crate::theme::font_credits(app.chinese_font.is_some())
         ));
-    let dialog = AboutDialog::new(&info, credits::framework_credits());
+    // The app owns the open state. An unbound dialog remembers that OK closed it and opens only a backdrop next time.
+    let dialog = AboutDialog::new(&info, credits::framework_credits()).opened(Bind::given(true));
     let (out, record) = craft::ui::runtime::inspect::record(root, egui::Id::unique("about-app-contract"), |ui| {
         craft::ui::runtime::overlay::stack_place(ui, STACK_DIALOG, egui::Id::unique("lightcraft.dialog"), dialog_id(&Dialog::About), |ui| {
             dialog.show(ui)

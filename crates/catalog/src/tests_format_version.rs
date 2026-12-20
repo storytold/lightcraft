@@ -633,7 +633,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v25_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v26_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -645,7 +645,7 @@ fn upgrades_from_v15_through_v25_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in 15..=25 {
+    for version in 15..=26 {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -860,6 +860,77 @@ fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
     }
 }
 
+#[test]
+fn an_album_with_a_custom_order_is_protected_while_the_library_is_in_its_old_format() {
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":25,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
+    let seq = journal.seq();
+    let ids: Vec<PhotoId> = catalog.photos().map(|p| p.id).collect();
+    let (plain_id, ordered_id) = (catalog.alloc_album_id(), catalog.alloc_album_id());
+    let plain = Op::AddAlbum { album: Album { photos: ids.clone(), ..Album::new(plain_id, "Plain") } };
+    let ordered = Op::AddAlbum { album: Album { photos: ids.clone(), photo_order: vec![ids[1], ids[0]], ..Album::new(ordered_id, "Ordered") } };
+    let batch = Op::Batch { ops: vec![ordered.clone()] };
+    catalog.apply(plain.clone()).unwrap();
+    catalog.apply(ordered.clone()).unwrap();
+    journal.append(&[plain.clone(), ordered.clone(), batch.clone()]).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let mut tail = log.lines().rev();
+    let (protected_batch, protected_album) = (tail.next().unwrap(), tail.next().unwrap());
+    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &plain), "an album without an order stays readable");
+    for (line, op) in [(protected_album, &ordered), (protected_batch, &batch)] {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses it");
+        // what a format-25 build knows: a plain op, or the denoiser or Import-step tag around one
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "op", rename_all = "camelCase")]
+        enum Format25 {
+            PinnedDenoise { change: Op },
+            StartStep { change: Op },
+        }
+        let format25 = serde_json::from_str(body).map(|(Format25::PinnedDenoise { change } | Format25::StartStep { change })| change);
+        assert!(format25.is_err(), "a format-25 build refuses it too");
+    }
+}
+
+#[test]
+fn v26_custom_order_replays_and_survives_the_face_ignore_upgrade() {
+    let (mut base, _, _) = legacy_parts();
+    let ids: Vec<_> = base.photos().map(|p| p.id).collect();
+    let id = base.alloc_album_id();
+    let order = vec![ids[1], ids[0]];
+    let album = Album { photos: ids.clone(), photo_order: vec![ids[0]], ..Album::new(id, "Ordered") };
+    base.apply(Op::AddAlbum { album }).unwrap();
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(26, &base, ""));
+    files.set(LOG, format!("{}\n", encode_record(3, &Op::SetAlbumPhotoOrder { id, order: order.clone() })).into_bytes());
+
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut loaded, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert_eq!(loaded.album(id).unwrap().photo_order, order);
+    let duplicate = loaded.alloc_album_id();
+    let copied = Op::AddAlbum { album: Album { photos: ids, photo_order: order.clone(), ..Album::new(duplicate, "Copy") } };
+    journal.append(std::slice::from_ref(&copied)).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let line = log.lines().last().unwrap();
+    assert_eq!(journal::decode_record(line), Some((4, copied)));
+    let record: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(record["op"]["op"], "pinnedAlbumOrder", "earlier Face Ignore builds using v26 must refuse rather than drop the order");
+    drop(journal);
+
+    let (_, upgraded, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!(report.upgraded_from, Some(26));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    assert_eq!(upgraded.album(id).unwrap().photo_order, order);
+    assert_eq!(upgraded.album(duplicate).unwrap().photo_order, order);
+}
+
 /// Both automatic and hand-picked profiles used five gain coefficients before v20. A library whose upgrade
 /// is deferred must not journal measured attenuation, which an older reader would refuse the whole library for;
 /// it is journaled once a snapshot has upgraded the library.
@@ -996,16 +1067,17 @@ fn op_variants_are_versioned() {
             Op::SetLensChecked { .. } => 16,
             Op::SetSourceWb { .. } => 18,
             Op::SetSidecarReadProfile { .. } => 23,
+            Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
-    /// v26: `RegionKind::IgnoredFace`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
-    /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`;
-    /// v22: `HistoryStep.start`; v21: `Filter.missing` in saved smart albums;
+    /// v27: `RegionKind::IgnoredFace`; v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
+    /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
+    /// v21 adds `Filter.missing` to saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 26;
-    let newest = since(&Op::SetSidecarReadProfile { id: PhotoId(1), profile: None });
+    const NEWEST_FIELDS: u32 = 27;
+    let newest = since(&Op::SetAlbumPhotoOrder { id: AlbumId(1), order: vec![] });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
@@ -1245,7 +1317,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in 18..=25 {
+    for version in 18..=26 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
         files.set(SNAPSHOT, snap_at(version, &base, ""));

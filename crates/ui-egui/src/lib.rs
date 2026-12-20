@@ -718,6 +718,8 @@ pub struct Caches {
     keyword_names: Option<(u64, u64, std::sync::Arc<Vec<panels::keywording::Chip>>)>,
     /// The Keywording box's chips, by library revision and selection.
     keyword_chips: Option<(u64, u64, std::sync::Arc<Vec<panels::keywording::Chip>>)>,
+    /// The Info panel's shown metadata and edit targets.
+    info: Option<std::sync::Arc<panels::right::InfoData>>,
     /// How many photos of the library the selection is, by library revision and selection.
     selected_photos: Option<(u64, u64, usize)>,
     /// The Keywording box's chips grouped by the keyword they are inside, by library revision and

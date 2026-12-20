@@ -1347,6 +1347,18 @@ fn fire_command(app: &mut LightcraftApp, ctx: &egui::Context, f: &str, rotate_fi
         }
         return;
     }
+    if f == "geometry.constrainCrop" {
+        match app.run(f, json!({})) {
+            Ok(result) => {
+                if let Some(enabled) = result["enabled"].as_bool() {
+                    app.toast(ctx, crate::i18n::tr(if enabled { "Constrain Crop On" } else { "Constrain Crop Off" }));
+                }
+            }
+            Err(_) if app.session.active().is_none() => {}
+            Err(e) => app.toast_error(ctx, e),
+        }
+        return;
+    }
     // an export that can't start (e.g. no folder) says why instead of doing nothing
     if let Err(e) = app.run(f, json!({}))
         && says_refusal(f)

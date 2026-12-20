@@ -111,19 +111,25 @@ pub(crate) fn rename_preview(
 ) -> (Option<Vec<lightcraft_engine::rename::RenamePlan>>, usize) {
     use std::hash::{Hash, Hasher};
     type Rows = std::sync::Arc<std::sync::Mutex<Option<Vec<lightcraft_engine::rename::RenamePlan>>>>;
-    let ids = app.session.selected();
-    let photos = lightcraft_engine::rename::rename_photos(&app.session.catalog, &ids);
-    let total = photos.len();
+    // numbered in the grid's order, as `photo.rename` numbers the selection (put in that order only
+    // when the template, start number, selection, view or catalog changed: not once per frame)
+    let selected = app.session.selected();
+    let (view, _) = app.session.visible_shared();
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (template, start, app.session.catalog.revision, &ids).hash(&mut h);
+    (template, start, app.session.catalog.revision, view, &selected).hash(&mut h);
     let key = h.finish();
     let id = egui::Id::unique("rename-preview-rows");
     let read = |rows: &Rows| rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let total_id = id.with("total");
     if let Some((k, rows)) = ctx.data(|d| d.get_temp::<(u64, Rows)>(id))
         && k == key
+        && let Some(total) = ctx.data(|d| d.get_temp::<usize>(total_id))
     {
         return (read(&rows), total);
     }
+    let ids = app.session.in_shown_order(selected);
+    let photos = lightcraft_engine::rename::rename_photos(&app.session.catalog, &ids);
+    let total = photos.len();
     let rows: Rows = Default::default();
     let first: Vec<_> = photos.into_iter().take(RENAME_PREVIEW_ROWS).collect();
     let (out, template, repaint) = (rows.clone(), template.to_string(), ctx.clone());
@@ -139,7 +145,10 @@ pub(crate) fn rename_preview(
     }
     #[cfg(target_arch = "wasm32")]
     work();
-    ctx.data_mut(|d| d.insert_temp(id, (key, rows.clone())));
+    ctx.data_mut(|d| {
+        d.insert_temp(id, (key, rows.clone()));
+        d.insert_temp(total_id, total);
+    });
     (read(&rows), total)
 }
 

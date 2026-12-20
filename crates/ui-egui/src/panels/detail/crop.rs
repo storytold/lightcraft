@@ -4,6 +4,7 @@ use super::geometry::CanvasMap;
 use super::{
     Affine, Color32, DevelopSettings, Frame, Gesture, LightcraftApp, PhotoId, Point, Pos2, Rect, Stroke, Tokens, json, pos2, register, vec2,
 };
+use craft::theme::TypeRole;
 
 // A single reflection reverses the clockwise direction between photo and screen.
 pub(super) fn display_angle(angle: f64, flip_h: bool, flip_v: bool) -> f64 {
@@ -685,9 +686,8 @@ pub(super) fn rotate_cursor_turn(pts: &[Pos2], q: Pos2, inside: bool) -> f32 {
 /// While rotating: the angle, next to the pointer, kept inside `bounds` (the canvas): on the
 /// pointer's other side when it would run past an edge.
 fn angle_readout(ui: &egui::Ui, at: Pos2, angle: f64, bounds: Rect) {
-    let t = Tokens::get(ui.ctx());
     let p = top_painter(ui, "crop-angle-readout");
-    let galley = p.layout_no_wrap(crop_angle_label(angle), t.font(12.5), Color32::WHITE);
+    let galley = p.layout_no_wrap(crop_angle_label(angle), Tokens::role(ui, TypeRole::Body), Color32::WHITE);
     let rect = readout_rect(at, galley.size() + vec2(12.0, 6.0), bounds);
     p.rect_filled(rect, 4.0, Color32::from_black_alpha(170));
     p.galley(rect.min + vec2(6.0, 3.0), galley, Color32::WHITE);
@@ -711,9 +711,8 @@ pub(crate) fn crop_size_text(app: &LightcraftApp, id: PhotoId) -> Option<String>
 /// While resizing the crop: its size in pixels next to the pointer, kept inside `bounds` like the
 /// angle readout.
 fn size_readout(ui: &egui::Ui, at: Pos2, text: &str, bounds: Rect) {
-    let t = Tokens::get(ui.ctx());
     let p = top_painter(ui, "crop-size-readout");
-    let galley = p.layout_no_wrap(text.to_string(), t.font(12.5), Color32::WHITE);
+    let galley = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Body), Color32::WHITE);
     let rect = readout_rect(at, galley.size() + vec2(12.0, 6.0), bounds);
     p.rect_filled(rect, 4.0, Color32::from_black_alpha(170));
     p.galley(rect.min + vec2(6.0, 3.0), galley, Color32::WHITE);

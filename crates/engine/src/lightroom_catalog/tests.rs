@@ -4055,6 +4055,421 @@ fn an_untouched_catalog_photo_and_a_kept_own_profile() {
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
 }
 
+/// Two catalogue rows for one file that isn't in the library yet (here offline) make one record, as two rows for a
+/// library photo do: the second row composes onto what the first staged and its settings win. Before, the second row
+/// found the first row's record by its path, but not in the library (it was only staged), and added a second record
+/// for the same file, starting from the first one's state.
+#[test]
+fn two_rows_for_a_file_not_in_the_library_make_one_record() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9007, "a-twin-of-a-new-file".into());
+    twin.image = row(json!({"id_local":9007,"rating":2,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    twin.settings = "s = { Exposure2012 = -0.75 }".into();
+    data.photos.push(twin);
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!(s.catalog.len(), 1, "one record for the file: {r}");
+    assert_eq!(r["imported"], 1, "{r}");
+    let id = s.catalog.photos().next().unwrap().id;
+    assert_eq!((r["mapping"]["1"].as_u64(), r["mapping"]["9007"].as_u64()), (Some(id.0), Some(id.0)), "{r}");
+    let photo = s.catalog.photo(id).unwrap();
+    assert_eq!(photo.develop.light.exposure, -0.75, "the last row's settings: {r}");
+    assert_eq!(photo.rating, 2, "the last row's rating: {r}");
+    // (one undo takes the record back out)
+    s.undo_step().unwrap();
+    assert_eq!(s.catalog.len(), 0);
+}
+
+/// The develop state of a record (its settings, import look, edit time, the profile a sidecar read recorded) and
+/// whether the import counted it as keeping its own profile: what a later untouched row of a file not in the library
+/// decides, as the row alone would.
+fn develop_state(s: &crate::Session, r: &Value, source: u64) -> (lightcraft_develop::DevelopSettings, bool, Option<String>, Option<String>, bool) {
+    let p = s.catalog.photo(PhotoId(r["mapping"][source.to_string()].as_u64().unwrap())).unwrap();
+    let kept = r.get("keptOwnProfile").is_some();
+    ((*p.develop).clone(), p.import_look.is_some(), p.edited.clone(), p.sidecar_read_profile.clone(), kept)
+}
+
+/// A later catalogue row that the other app marks untouched, of a file not in the library that an earlier row of the
+/// same import added (offline here), gives the record the develop state the untouched row alone gives it, however the
+/// earlier row left it: not the earlier row's edit time (a later import would take the record for an edited one and
+/// skip the catalogue's settings), nor the earlier row's own profile kept over one made for another camera (the report
+/// would count a photo that no longer has it), nor the profile the earlier row's packet was read beside. With
+/// `updateExisting` too: the record is this import's own, not a library photo put back to its import look.
+#[test]
+fn an_untouched_later_row_of_a_staged_record_gives_it_the_rows_own_develop_state() {
+    let restricted = crate::cmd::lut_profiles::LutProfile {
+        id: "lut:staged-kept-s1".into(),
+        name: "Staged Kept S1".into(),
+        group: "Staged Kept".into(),
+        file: String::new(),
+        look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+    };
+    let session = |preset: bool| {
+        let mut s = crate::Session::new();
+        s.lut_profiles.push(restricted.clone());
+        if preset {
+            // a default preset for raws naming the profile made for the other camera: the import look keeps the
+            // record's own profile
+            s.presets.push(lightcraft_develop::Preset {
+                id: "user.1.staged-kept".into(),
+                name: "Staged Kept".into(),
+                group: "User".into(),
+                settings: json!({"profile": {"id": "lut:staged-kept-s1"}, "detail": {"sharpen_amount": 61.0}}),
+                favorite: false,
+                builtin: false,
+            });
+            s.import_defaults.raw_preset = Some("user.1.staged-kept".into());
+        }
+        s
+    };
+    // (a packet names the camera of a file a film camera's scan made, `lc:scanCamera`: the record made from the
+    // catalog's row alone has no other)
+    let with_camera = |packet: String| {
+        let lc = format!("xmlns:lc=\"{}\"", lightcraft_meta::LC_NS);
+        let camera = "lc:scanCamera=\"Testmaker Synthetic X2\"";
+        let out = if packet.contains(&lc) {
+            packet.replacen(&lc, &format!("{lc} {camera}"), 1)
+        } else {
+            packet.replacen("<rdf:Description rdf:about=\"\"", &format!("<rdf:Description rdf:about=\"\" {lc} {camera}"), 1)
+        };
+        assert_ne!(out, packet);
+        out
+    };
+    // two offline rows of the file: the first edited (its settings, and either our own packet naming the profile made
+    // for another camera than the file's, which it keeps its own profile over, or the other app's partial packet, whose
+    // read it records), the second untouched (with our packet, one naming the file's camera only: as the record has it
+    // from the first, so whether it keeps its own profile over the default preset's is told by the same camera)
+    let rows = |s: &crate::Session, ours: bool| {
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        let mut named = Photo::new(PhotoId(0), lightcraft_catalog::Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.profile.id = "lut:staged-kept-s1".into();
+        named.develop = Arc::new(d);
+        data.photos[0].xmp = if ours {
+            with_camera(crate::sidecar::sidecar_packet(&named, &s.catalog))
+        } else {
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#
+                .into()
+        };
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid) = (9008, "an-untouched-twin-of-a-new-file".into());
+        twin.image = row(json!({"id_local":9008,"rating":2,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+        (twin.settings, twin.untouched) = (String::new(), true);
+        twin.xmp = if ours {
+            with_camera(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about=""/>
+</rdf:RDF></x:xmpmeta>"#
+                    .into(),
+            )
+        } else {
+            String::new()
+        };
+        data.photos.push(twin);
+        data
+    };
+    let mut failures = Vec::new();
+    for (ours, preset, update_existing) in (0..8).map(|i| (i & 4 != 0, i & 2 != 0, i & 1 != 0)) {
+        {
+            let case = format!("our packet {ours}, default preset {preset}, updateExisting {update_existing}");
+            // the untouched row alone
+            let mut alone = session(preset);
+            let mut data = rows(&alone, ours);
+            data.photos.remove(0);
+            let r = apply(&mut alone, data, update_existing).unwrap();
+            let expected = develop_state(&alone, &r, 9008);
+            assert!(expected.2.is_none(), "{case}: an untouched record is unedited: {r}");
+            // the edited row first: the record it stages carries its edit, kept profile and read
+            let mut first = session(preset);
+            let mut data = rows(&first, ours);
+            data.photos.pop();
+            let r = apply(&mut first, data, update_existing).unwrap();
+            let edited = develop_state(&first, &r, 1);
+            assert!(edited.2.is_some(), "{case}: the first row edits the record: {r}");
+            if ours {
+                assert!(edited.4, "{case}: the first row keeps the record's own profile: {r}");
+            } else {
+                assert!(edited.3.is_some(), "{case}: the first row records its packet's read: {r}");
+            }
+            // both rows: one record, as the untouched row alone leaves it
+            let mut s = session(preset);
+            let data = rows(&s, ours);
+            let r = apply(&mut s, data, update_existing).unwrap();
+            assert_eq!(s.catalog.len(), 1, "{case}: {r}");
+            let got = develop_state(&s, &r, 9008);
+            let mut wrong = |ok: bool, what: &str| {
+                if !ok {
+                    failures.push(format!("{case}: {what}"));
+                }
+            };
+            // (the import look a record of the file's camera, as the first row's packet named it, gets: the default
+            // preset's profile is made for another camera, so the record keeps its own)
+            let mut look = (**s.catalog.photo(PhotoId(r["mapping"]["9008"].as_u64().unwrap())).unwrap()).clone();
+            let look_kept = crate::import::apply_import_look(&s, &mut look);
+            assert_eq!(look_kept, preset && ours, "{case}: kept over the default preset's profile on the camera's file only");
+            wrong(got.2.is_none(), "the earlier row's edit time stays");
+            wrong(got.4 == look_kept, "kept own profile is not what the untouched row's import look keeps");
+            // (the untouched row's own packet, read: the profile the record ends with, as the import records it)
+            let read = if ours { Some(got.0.profile.id.clone()) } else { expected.3.clone() };
+            wrong(got.3 == read, "the earlier row's packet read stays");
+            wrong(got.1 == look.import_look.is_some(), "the import look is not the untouched row's");
+            wrong(got.0 == *look.develop, "the settings are not the untouched row's import look");
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// An edited later catalogue row of a file not in the library, after an untouched row of it that added the record
+/// (offline here), composes onto what that row gave the record, the default preset's import look included, as the rows
+/// of a library photo do; importing the same catalogue again with `updateExisting` then leaves the record as it was. Its
+/// metadata composes from both rows. Every combination of a packet, a default preset and `updateExisting`, as
+/// [`an_untouched_later_row_of_a_staged_record_gives_it_the_rows_own_develop_state`] does.
+#[test]
+fn an_edited_later_row_after_an_untouched_one_gives_the_record_the_rows_own_develop_state() {
+    let restricted = crate::cmd::lut_profiles::LutProfile {
+        id: "lut:edited-later-s1".into(),
+        name: "Edited Later S1".into(),
+        group: "Edited Later".into(),
+        file: String::new(),
+        look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+    };
+    let session = |preset: bool| {
+        let mut s = crate::Session::new();
+        s.lut_profiles.push(restricted.clone());
+        if preset {
+            s.presets.push(lightcraft_develop::Preset {
+                id: "user.1.edited-later".into(),
+                name: "Edited Later".into(),
+                group: "User".into(),
+                settings: json!({"profile": {"id": "lut:edited-later-s1"}, "detail": {"sharpen_amount": 61.0}}),
+                favorite: false,
+                builtin: false,
+            });
+            s.import_defaults.raw_preset = Some("user.1.edited-later".into());
+        }
+        s
+    };
+    // (a packet naming the camera of the file, `lc:scanCamera`, which a record made from the row alone has no other)
+    let with_camera = |packet: String| {
+        let lc = format!("xmlns:lc=\"{}\"", lightcraft_meta::LC_NS);
+        let camera = "lc:scanCamera=\"Testmaker Synthetic X2\"";
+        let out = if packet.contains(&lc) {
+            packet.replacen(&lc, &format!("{lc} {camera}"), 1)
+        } else {
+            packet.replacen("<rdf:Description rdf:about=\"\"", &format!("<rdf:Description rdf:about=\"\" {lc} {camera}"), 1)
+        };
+        assert_ne!(out, packet);
+        out
+    };
+    // two offline rows of the file: the first untouched (with our packet naming the camera only, or none), the second
+    // edited (Exposure -0.75, with our packet naming the camera and the profile made for another camera, or the other
+    // app's partial packet)
+    let rows = |s: &crate::Session, ours: bool| {
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        data.photos[0].keywords = vec!["First".into()];
+        (data.photos[0].settings, data.photos[0].untouched) = (String::new(), true);
+        data.photos[0].xmp = if ours {
+            with_camera(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about=""/>
+</rdf:RDF></x:xmpmeta>"#
+                    .into(),
+            )
+        } else {
+            String::new()
+        };
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid) = (9010, "an-edited-twin-of-a-new-file".into());
+        twin.image = row(json!({"id_local":9010,"rating":2,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+        (twin.settings, twin.untouched) = ("s = { Exposure2012 = -0.75 }".into(), false);
+        twin.keywords = Vec::new();
+        let mut named = Photo::new(PhotoId(0), lightcraft_catalog::Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.profile.id = "lut:edited-later-s1".into();
+        named.develop = Arc::new(d);
+        twin.xmp = if ours {
+            with_camera(crate::sidecar::sidecar_packet(&named, &s.catalog))
+        } else {
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#
+                .into()
+        };
+        data.photos.push(twin);
+        data
+    };
+    let mut failures = Vec::new();
+    for (ours, preset, update_existing) in (0..8).map(|i| (i & 4 != 0, i & 2 != 0, i & 1 != 0)) {
+        let case = format!("our packet {ours}, default preset {preset}, updateExisting {update_existing}");
+        // both rows: one record, the edited row's settings on what the untouched row gave it (the default preset's
+        // import look included), as the rows of a library photo compose
+        let mut s = session(preset);
+        let data = rows(&s, ours);
+        let mut index = ImportIndex::default();
+        let missing_sources = HashSet::new();
+        let mut run = |s: &mut crate::Session, update_existing: bool| {
+            let undo0 = s.undo.len();
+            let files = crate::import::ImportReport::default();
+            let context = ApplyPrepared { update_existing, files, index: &mut index, archive_path: None, missing_sources: &missing_sources, undo0 };
+            apply_prepared(s, data.clone(), context).unwrap().report
+        };
+        let r = run(&mut s, update_existing);
+        assert_eq!(s.catalog.len(), 1, "{case}: {r}");
+        let got = develop_state(&s, &r, 9010);
+        assert_eq!(got.0.light.exposure, -0.75, "{case}: the edited row's settings: {r}");
+        assert!(got.2.is_some(), "{case}: the edited row edits the record: {r}");
+        // (our packet of the edited row states every setting, sharpening included: it gives its own)
+        if preset && !ours {
+            assert_eq!(got.0.detail.sharpen_amount, 61.0, "{case}: the untouched row's import look stays under the edited row: {r}");
+        }
+        let p = s.catalog.photo(PhotoId(r["mapping"]["9010"].as_u64().unwrap())).unwrap();
+        assert_eq!(p.meta.keywords, vec!["First".to_string()], "{case}: the first row's keywords stay: {r}");
+        assert_eq!(p.rating, 2, "{case}: the last row's rating: {r}");
+        // the same catalogue again with `updateExisting`: the record is as the first import left it
+        let r = run(&mut s, true);
+        assert_eq!(s.catalog.len(), 1, "{case}: {r}");
+        let again = develop_state(&s, &r, 9010);
+        if again != got {
+            failures.push(format!("{case}: the reimport changed the record: {again:?} != {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A catalogue's later edited row of a file not in the library composes onto the earlier row's settings, as the rows of
+/// a library photo do, so importing the same catalogue again with `updateExisting` gives the record it already has.
+#[test]
+fn a_reimport_of_two_edited_rows_of_one_new_file_leaves_the_record_as_it_was() {
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    // A: contrast +17 (and exposure); B: exposure only
+    data.photos[0].settings = "s = { Exposure2012 = 1.25, Contrast2012 = 17 }".into();
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9013, "an-exposure-only-twin".into());
+    twin.image = row(json!({"id_local":9013,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    twin.settings = "s = { Exposure2012 = -0.75 }".into();
+    data.photos.push(twin);
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let missing_sources = HashSet::new();
+    let mut run = |s: &mut crate::Session, update_existing: bool| {
+        let undo0 = s.undo.len();
+        let files = crate::import::ImportReport::default();
+        let context = ApplyPrepared { update_existing, files, index: &mut index, archive_path: None, missing_sources: &missing_sources, undo0 };
+        apply_prepared(s, data.clone(), context).unwrap().report
+    };
+    let r = run(&mut s, false);
+    assert_eq!(s.catalog.len(), 1, "{r}");
+    let first = develop_state(&s, &r, 9013);
+    assert_eq!(first.0.light.exposure, -0.75, "the last row's exposure: {r}");
+    assert_eq!(first.0.light.contrast, 17.0, "the earlier row's contrast stays under it, as for a library photo: {r}");
+    let r = run(&mut s, true);
+    assert_eq!(s.catalog.len(), 1, "{r}");
+    assert_eq!(develop_state(&s, &r, 9013), first, "{r}");
+}
+
+/// Two master rows of one file not in the library make one record, but a virtual copy of the first row's master
+/// starts from that row's own settings, not from the last master row's.
+#[test]
+fn a_virtual_copy_of_the_first_of_two_master_rows_of_a_new_file_keeps_that_rows_settings() {
+    let mut data = sample();
+    // A (source 1): contrast +17; B (source 9014): contrast -30; the copy (source 2) of A sets exposure only
+    data.photos.iter_mut().find(|p| p.source_id == 1).unwrap().settings = "s = { Contrast2012 = 17 }".into();
+    data.photos.iter_mut().find(|p| p.source_id == 2).unwrap().settings = "s = { Exposure2012 = -0.5 }".into();
+    let mut twin = data.photos.iter().find(|p| p.source_id == 1).unwrap().clone();
+    (twin.source_id, twin.uuid) = (9014, "a-second-master-row".into());
+    twin.image = row(json!({"id_local":9014,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    twin.settings = "s = { Contrast2012 = -30 }".into();
+    data.photos.push(twin);
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!(s.catalog.len(), 2, "one record for the file and the copy: {r}");
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert_eq!(r["mapping"]["9014"], r["mapping"]["1"], "{r}");
+    assert_eq!(master.develop.light.contrast, -30.0, "the last master row wins: {r}");
+    let copy = s.catalog.photo(PhotoId(r["mapping"]["2"].as_u64().unwrap())).unwrap();
+    assert_eq!(copy.copy_of, Some(master.id), "{r}");
+    assert_eq!(copy.develop.light.contrast, 17.0, "the copy keeps its master row's contrast: {r}");
+    assert_eq!(copy.develop.light.exposure, -0.5, "{r}");
+}
+
+/// Two catalogue rows of one file are one photo, and an album lists it once (in collection order): a new album, and
+/// photos added to an album an earlier import made. Both for a file not in the library (offline here), whose rows now
+/// make one record, and for a library photo both rows resolve to.
+#[test]
+fn two_rows_of_one_file_in_a_collection_make_one_album_member() {
+    let rows = || {
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid) = (9011, "a-twin-in-a-collection".into());
+        twin.image = row(json!({"id_local":9011,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+        data.photos.push(twin);
+        data.members.push(row(json!({"collection":10,"image":9011,"positionInCollection":"c"})));
+        data
+    };
+    let keepers = |s: &crate::Session| s.catalog.albums().find(|a| a.name == "Keepers").unwrap().photos.clone();
+    // a file not in the library: one record, once in the new album
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, rows(), true).unwrap();
+    assert_eq!(s.catalog.len(), 1, "{r}");
+    let id = PhotoId(r["mapping"]["1"].as_u64().unwrap());
+    assert_eq!(keepers(&s), vec![id], "{r}");
+    // a library photo both rows resolve to: once in the new album
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |_| {});
+    let r = apply(&mut s, rows(), true).unwrap();
+    assert_eq!((r["mapping"]["1"].as_u64(), r["mapping"]["9011"].as_u64()), (Some(id.0), Some(id.0)), "{r}");
+    assert_eq!(keepers(&s), vec![id], "{r}");
+    // the album an earlier import made without the photo: the reimport adds it once
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |_| {});
+    let mut data = rows();
+    data.members.retain(|m| number(m, "collection") != 10);
+    // (one import index for both runs, as a library on disk keeps it: the reimport finds the album again)
+    let mut index = ImportIndex::default();
+    let missing_sources = HashSet::new();
+    let mut run = |s: &mut crate::Session, data| {
+        let undo0 = s.undo.len();
+        let files = crate::import::ImportReport::default();
+        let context = ApplyPrepared { update_existing: true, files, index: &mut index, archive_path: None, missing_sources: &missing_sources, undo0 };
+        apply_prepared(s, data, context).unwrap().report
+    };
+    let r = run(&mut s, data);
+    assert_eq!(keepers(&s), Vec::<PhotoId>::new(), "{r}");
+    let r = run(&mut s, rows());
+    assert_eq!(s.catalog.albums().filter(|a| a.name == "Keepers").count(), 1, "{r}");
+    assert_eq!(keepers(&s), vec![id], "{r}");
+}
+
+/// The report's missing files list a file once however many catalogue rows name it (two rows of one file make one
+/// record).
+#[test]
+fn two_rows_of_one_missing_file_list_it_once() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9012, "a-twin-of-a-missing-file".into());
+    twin.image = row(json!({"id_local":9012,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    data.photos.push(twin);
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!(s.catalog.len(), 1, "{r}");
+    assert_eq!(r["missing"], json!(["/missing/test.ARW"]), "{r}");
+}
+
 /// With `updateExisting` off, a library photo with edits of its own keeps them, and with them the record of the
 /// profile its settings had when another app's sidecar was read: the row's packet (the other app's) is not what the
 /// photo's settings came from. Before, the row's read recorded its profile over the kept settings, so a later save

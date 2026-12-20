@@ -1,3 +1,4 @@
+use craft::theme::TypeRole;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _};
@@ -358,7 +359,11 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         {
             let reason = e.strip_prefix(folder.as_str()).and_then(|r| r.strip_prefix(": ")).unwrap_or(e);
             row(ui, t, "", |ui| {
-                ui.label(RichText::new(crate::i18n::tr_format!("Can't read this folder: {}", reason)).size(11.0).color(t.caution));
+                ui.label(
+                    RichText::new(crate::i18n::tr_format!("Can't read this folder: {}", reason))
+                        .font(Tokens::role(ui, TypeRole::Caption))
+                        .color(t.caution),
+                );
             });
         }
         if d.auto_folder.is_some() {

@@ -33,6 +33,11 @@ const MODULES: &[Module] = &[
         entries: &["box_h", "box_v", "minmax", "median_h", "median_v", "transpose"],
     },
     Module {
+        src: include_str!("wgsl/lens_blur.wgsl"),
+        bindings: &[("src", true, "f32"), ("coc", false, "f32"), ("cells", true, "vec4<f32>"), ("blurred", true, "f32")],
+        entries: &["lens_gather", "lens_gather_group", "lens_disc", "lens_compose"],
+    },
+    Module {
         src: include_str!("wgsl/gauss.wgsl"),
         bindings: &[("src", false, "f32"), ("taps", false, "f32"), ("dst", true, "f32")],
         entries: &["gauss_h", "gauss_v"],
@@ -207,11 +212,10 @@ fn build_jobs(
             layout: Some(&p.pipeline_layout),
             module: &p.module,
             entry_point: Some(entry),
-            // Only the median kernels and `transpose` (`blur.wgsl`, `med_tile`, `tr_tile`) use
-            // workgroup memory, and they write every element they read before the barrier, so
-            // wgpu's default zeroing is not needed. On DX12 it is written out as one assignment per
-            // element, which made FXC take about 87 s over these kernels at every start of a
-            // release build.
+            // The median, transpose and Lens Blur kernels write every workgroup element they
+            // read before the barrier, so wgpu's default zeroing is not needed. On DX12 it is
+            // written out as one assignment per element, which made FXC take about 87 s over
+            // these kernels at every start of a release build.
             compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
             cache: None,
         });

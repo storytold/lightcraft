@@ -2326,6 +2326,144 @@ fn white_balance_across_pixel_bands_matches_cpu() {
     check("white balance across bands", &src, &SourceInfo::default(), &s, &RenderRequest::fit(2049, 2049));
 }
 
+fn assert_lens_blur_parity(name: &str, expected: &Rgba8, actual: &Rgba8) {
+    let (mean, max, _) = diff(expected, actual);
+    assert!(mean < MEAN_LSB && max <= MAX_LSB, "{name}: mean {mean:.4} LSB, max {max} LSB");
+}
+
+#[test]
+fn fixed_lens_blur_focus_matches_in_full_render_and_cached_zoom() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::{FocusArea, FocusShape};
+    use lightcraft_pipeline::PixelWindow;
+
+    let src = Arc::new(Rgb32f::from_fn(400, 240, |_, y| if y % 8 < 4 { [0.4; 3] } else { [0.1; 3] }));
+    let info = SourceInfo::default();
+    let full = RenderRequest::exact(400, 240);
+    let win = PixelWindow { x: 153, y: 99, w: 128, h: 44 };
+    let zoom = RenderRequest { window: Some(win), ..full };
+    let cache = StageCache::default();
+    let draw = |name: &str, s: &DevelopSettings, req: &RenderRequest, cache: Option<&StageCache>| {
+        let cpu = render(&src, &info, s, req).image;
+        let gpu = lightcraft_gpu::try_render(&src, &info, s, req, cache).expect("lens blur render").image;
+        assert_lens_blur_parity(name, &cpu, &gpu);
+        gpu
+    };
+    let contrast = |image: &Rgba8, x| {
+        let values = (116..124).map(|y| image.get(x, y)[1]);
+        values.clone().max().unwrap() - values.min().unwrap()
+    };
+    let mut s = DevelopSettings::default();
+    let sharp = contrast(&draw("blur disabled", &s, &full, None), 168);
+    s.lens_blur.enabled = true;
+    s.lens_blur.amount = 100.0;
+    s.lens_blur.shape = FocusShape::Wide;
+    s.lens_blur.transition = 25.0;
+    // Move the focus across the same window without changing its read halo.
+    for (name, center, inside, outside) in [("left focus", 0.34, 168, 259), ("right focus", 0.65, 259, 168)] {
+        s.lens_blur.area = Some(FocusArea { center: Point::new(center, 0.5), rx: 0.16, ry: 0.10 });
+        let image = draw(name, &s, &full, None);
+        assert!(contrast(&image, inside).abs_diff(sharp) <= MAX_LSB, "{name}: focus lost stripe contrast");
+        assert!(contrast(&image, outside) < sharp / 3, "{name}: stripes outside focus stayed sharp");
+        let cached = draw(name, &s, &zoom, Some(&cache));
+        let fresh = lightcraft_gpu::try_render(&src, &info, &s, &zoom, None).expect("fresh lens blur zoom").image;
+        assert_eq!(cached, fresh, "{name}: cached zoom differs from a fresh render");
+        assert_lens_blur_parity(name, &image.crop(win.x, win.y, win.w, win.h), &cached);
+    }
+}
+
+#[test]
+fn lens_blur_export_spreads_light_and_boosts_bokeh() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::FocusShape;
+    use lightcraft_pipeline::{DeepSamples, OutputDepth};
+
+    let (w, h) = (200, 160);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let bokeh_light = (39..42).contains(&x) && (39..42).contains(&y);
+        if bokeh_light || (x, y) == (100, 80) { [1.0; 3] } else { [0.05; 3] }
+    }));
+    let info = SourceInfo::default();
+    let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::exact(w, h) };
+    let draw = |name, s: &DevelopSettings| {
+        let cpu = render(&src, &info, s, &req);
+        let gpu = lightcraft_gpu::try_render(&src, &info, s, &req, None).expect("lens blur export");
+        assert_lens_blur_parity(name, &cpu.image, &gpu.image);
+        [cpu, gpu].map(|result| {
+            let deep = result.deep.expect("linear export samples");
+            assert_eq!((deep.width, deep.height), (w, h));
+            let DeepSamples::F32(samples) = deep.samples else { panic!("expected a float export") };
+            assert_eq!(samples.len(), w * h * 3);
+            samples
+        })
+    };
+    let mut s = DevelopSettings::default();
+    let sharp = draw("sharp export", &s);
+    s.lens_blur.enabled = true;
+    s.lens_blur.amount = 100.0;
+    s.lens_blur.shape = FocusShape::Round;
+    let blurred = draw("blurred export", &s);
+    s.lens_blur.boost = 100.0;
+    let boosted = draw("boosted export", &s);
+
+    let at = |samples: &[f32], x: usize, y: usize| samples[(y * w + x) * 3 + 1];
+    for (i, renderer) in ["CPU", "GPU"].into_iter().enumerate() {
+        let (sharp, blurred, boosted) = (&sharp[i], &blurred[i], &boosted[i]);
+        let background = at(sharp, 40, 55);
+        let excess = |samples: &[f32], x, y| at(samples, x, y) - background;
+        let energy = |samples: &[f32]| (25..56).flat_map(|y| (25..56).map(move |x| excess(samples, x, y))).sum::<f32>();
+        let peak = excess(blurred, 40, 40);
+        assert!(peak > 0.0 && peak < excess(sharp, 40, 40) / 2.0, "{renderer}: the highlight should spread");
+        for (x, y) in [(46, 40), (40, 46)] {
+            assert!(excess(blurred, x, y) > peak / 4.0, "{renderer}: the disc should reach ({x}, {y})");
+        }
+        assert!(excess(blurred, 47, 47).abs() < peak / 10.0, "{renderer}: the disc should fall off diagonally");
+        let retained = energy(blurred) / energy(sharp);
+        assert!((0.85..1.15).contains(&retained), "{renderer}: retained {retained:.3} of the highlight energy");
+        assert!(energy(boosted) > 2.0 * energy(blurred), "{renderer}: Boost should brighten the bokeh");
+        assert!(excess(boosted, 40, 55).abs() < 1e-4, "{renderer}: Boost changed the background");
+        assert!((at(boosted, 100, 80) - at(sharp, 100, 80)).abs() < 1e-4, "{renderer}: Boost changed the in-focus light");
+    }
+}
+
+#[test]
+fn overlapping_geometric_lens_blurs_match_in_both_mask_orders() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(200, 160, |x, y| if (68..72).contains(&x) && (66..94).contains(&y) { [0.9; 3] } else { [0.05; 3] }));
+    let info = SourceInfo::default();
+    let req = RenderRequest::exact(200, 160);
+    let mask = |id, x| Mask {
+        id,
+        components: vec![MaskComponent {
+            name: None,
+            op: MaskOp::Add,
+            invert: false,
+            shape: MaskShape::Radial { center: Point::new(x, 0.5), rx: 0.2, ry: 0.2, angle: 0.0, feather: 0.0, invert: false },
+        }],
+        adjust: lightcraft_develop::LocalAdjustments { lens_blur: 100.0, ..Default::default() },
+        ..Default::default()
+    };
+    let mut s = DevelopSettings { masks: vec![mask(1, 0.30), mask(2, 0.575)], ..Default::default() };
+    let draw = |name, s: &DevelopSettings| {
+        let cpu = render(&src, &info, s, &req).image;
+        let gpu = lightcraft_gpu::try_render(&src, &info, s, &req, None).expect("sequential lens blur render").image;
+        assert_lens_blur_parity(name, &cpu, &gpu);
+        gpu
+    };
+    let left_first = draw("left mask first", &s);
+    s.masks.swap(0, 1);
+    let right_first = draw("right mask first", &s);
+    // The left blur spreads the bar into the overlap so the right blur can spread it farther.
+    let probe = |image: &Rgba8| image.get(81, 80)[1];
+    assert!(probe(&left_first) > probe(&right_first).saturating_add(MAX_LSB), "mask order should change how far the light spreads");
+}
+
 /// The full output controls the budget even when we only draw a tiny window.
 /// Keep the read halo identical across the swap to exercise the linear cache key.
 #[test]
