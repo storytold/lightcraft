@@ -1404,11 +1404,14 @@ fn stage_collections(
             warnings.push(format!("{}: smart rules preserved in archive; imported current membership", album.name));
         }
         if !album.folder {
+            // (each photo once, in collection order: two catalogue rows of one file are one photo here, #6125)
+            let mut seen = HashSet::new();
             album.photos = grouped_members
                 .get(&number(collection, "id_local"))
                 .into_iter()
                 .flatten()
                 .filter_map(|r| ids.get(&number(r, "image")).copied())
+                .filter(|id| seen.insert(*id))
                 .collect();
         }
         if s.catalog.album(id).is_some() {
@@ -1550,6 +1553,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut ops = Vec::new();
     let now = (s.clock)();
     let mut missing = Vec::new();
+    // (the files `missing` lists: each once, however many rows name it)
+    let mut missing_listed = HashSet::new();
     // Normal import counts probed originals; catalog import also adds offline records,
     // distinct originals with identical bytes, and virtual copies.
     let mut imported = files.imported.len();
@@ -1579,7 +1584,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut added = AddedRecords::default();
     for src in photos {
         let master = number(&src.image, "masterImage");
-        if master == 0 && missing_sources.contains(&key(&src.path)) {
+        if master == 0 && missing_sources.contains(&key(&src.path)) && missing_listed.insert(key(&src.path)) {
             missing.push(src.path.clone());
         }
         // A refused path must not become a library record the app would look at later; its
@@ -1608,10 +1613,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // doesn't make this row keep that row's settings as the photo's own)
         let mut stored_edited = false;
         // (a record an earlier row of this import added: it isn't in the library yet, only staged)
-        // (an untouched later row of it gives it the develop state it was made with, as that row alone would: not the
-        // settings, edit time, kept profile or packet read an earlier row gave it)
+        // (a later row of it gives it the develop state it was made with, as that row alone would: not the settings,
+        // import look, edit time, kept profile or packet read an earlier row gave it)
         let mut staged_record = false;
-        let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, src.untouched, &mut kept) {
+        let mut p = if let Some((staged, was_offline)) = added.staged(existing_id, &s.catalog, &planned, &mut kept) {
             offline = was_offline;
             staged_record = true;
             staged
@@ -1716,10 +1721,11 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         if text(&src.image, "fileFormat").eq_ignore_ascii_case("VIDEO") {
             p.kind = lightcraft_catalog::MediaKind::Video;
         }
+        // (a new record a later row may name too: the develop state it is made with, before any row's import look,
+        // packet or settings; each row's own untouched mark decides the import look below)
+        let start = (!staged_record && repeated_paths.contains(&key(&src.path))).then(|| StartState::of(&p, kept));
         // (a record made from the catalog's row alone starts with nothing kept: what its import look keeps is this import's)
         kept |= offline_import_defaults(s, &mut p, offline && src.untouched);
-        // (a new record a later row may name too: the develop state it is made with, before any row's settings)
-        let start = (!staged_record && repeated_paths.contains(&key(&src.path))).then(|| StartState::of(&p, kept));
         ids.insert(src.source_id, p.id);
         index.photos.insert(identity(&data, src), p.id.0);
         let keep_develop = existing_id.is_some() && stored_edited && !update_existing;
@@ -1890,12 +1896,13 @@ struct Added {
     start: StartState,
 }
 
-/// The develop state of a record a catalogue import adds as it is made, before any row's settings or packet go on it:
-/// its settings, import look, edit time, the profile a sidecar read recorded ([`Photo::sidecar_read_profile`]) and
-/// whether it kept its own profile over one made for another camera. A later row of the same file that the other app
-/// marks untouched starts from it, as a record made from that row alone would, instead of from what an earlier row
-/// gave the record (that row's edit time would make a later import skip the catalogue's settings, and its kept profile
-/// would be counted for a record that no longer has it).
+/// The develop state of a record a catalogue import adds as it is made, before any row's import look, settings or
+/// packet go on it: its settings, import look, edit time, the profile a sidecar read recorded
+/// ([`Photo::sidecar_read_profile`]) and whether it kept its own profile over one made for another camera. Every later
+/// row of the same file starts from it, as a record made from that row alone would, and that row's own untouched mark
+/// decides whether the import look goes on; not from what an earlier row gave the record (that row's edit time would
+/// make a later import skip the catalogue's settings, its kept profile would be counted for a record that no longer has
+/// it, and an untouched earlier row's import look would stay under an edited later row's settings).
 #[derive(Clone)]
 struct StartState {
     develop: Arc<lightcraft_develop::DevelopSettings>,
@@ -1931,22 +1938,19 @@ impl AddedRecords {
     }
 
     /// The record an earlier row added that `existing_id` (a row's lookup) names, as staged in `planned`, and whether it
-    /// was made offline. `None` for a photo in the library, or none. For a row the other app marks `untouched`, the
-    /// record (and what it kept, `kept`) is put back to the develop state it was made with ([`StartState`]).
+    /// was made offline. `None` for a photo in the library, or none. The record (and what it kept, `kept`) is put back
+    /// to the develop state it was made with ([`StartState`]); its metadata stays as the earlier rows composed it.
     fn staged(
         &self,
         existing_id: Option<PhotoId>,
         library: &lightcraft_catalog::Catalog,
         planned: &HashMap<PhotoId, Photo>,
-        untouched: bool,
         kept: &mut bool,
     ) -> Option<(Photo, bool)> {
         let id = existing_id.filter(|id| library.photo(*id).is_none())?;
         let added = self.0.get(&id)?;
         let mut p = planned.get(&id)?.clone();
-        if untouched {
-            added.start.clone().restore(&mut p, kept);
-        }
+        added.start.clone().restore(&mut p, kept);
         Some((p, added.offline))
     }
 
