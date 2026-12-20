@@ -122,20 +122,26 @@ impl Memory {
         serde_json::to_vec_pretty(&Saved { choices }).unwrap_or_default()
     }
 
-    /// What `dir` holds; nothing when the file is missing, and nothing (with the reason logged) when it can't be read.
-    pub fn load(dir: &Path) -> Memory {
+    /// What `dir` holds; nothing when the file is missing, and an error saying why when it can't be read, is larger than
+    /// [`MAX_BYTES`] or isn't what [`Memory::save`] writes.
+    fn try_load(dir: &Path) -> Result<Memory, String> {
         let path = dir.join(FILE);
         let mut bytes = Vec::new();
         match std::fs::File::open(&path).and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut bytes)) {
-            Ok(_) if bytes.len() as u64 > MAX_BYTES => log::warn!("lens choices {}: larger than {MAX_BYTES} bytes; ignored", path.display()),
-            Ok(_) => match Memory::from_bytes(&bytes) {
-                Ok(m) => return m,
-                Err(e) => log::warn!("lens choices {}: {e}; ignored", path.display()),
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!("lens choices {}: {e}; ignored", path.display()),
+            Ok(_) if bytes.len() as u64 > MAX_BYTES => Err(format!("lens choices {}: larger than {MAX_BYTES} bytes", path.display())),
+            Ok(_) => Memory::from_bytes(&bytes).map_err(|e| format!("lens choices {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Memory::default()),
+            Err(e) => Err(format!("lens choices {}: {e}", path.display())),
         }
-        Memory::default()
+    }
+
+    /// What `dir` holds, for a start: nothing when the file is missing, and nothing (with the reason logged) when it
+    /// can't be read. A change to the choices doesn't use this ([`update`]): it must not replace a file it couldn't read.
+    pub fn load(dir: &Path) -> Memory {
+        Memory::try_load(dir).unwrap_or_else(|e| {
+            log::warn!("{e}; ignored");
+            Memory::default()
+        })
     }
 
     /// Writes the choices to `dir`, replacing the file whole.
@@ -193,7 +199,9 @@ fn update(change: impl FnOnce(&mut Memory) -> bool) -> Result<(Memory, bool), St
                 .open(dir.join(LOCK_FILE))
                 .map_err(|e| format!("lens choices {}: {e}", dir.join(LOCK_FILE).display()))?;
             lock.lock().map_err(|e| format!("lens choices {}: {e}", dir.join(LOCK_FILE).display()))?;
-            let latest = Memory::load(&dir);
+            // a file that can't be read now (a permission, a damaged file) is left as it is, with its choices: a change
+            // made to nothing would replace them all
+            let latest = Memory::try_load(&dir)?;
             let (next, changed) = apply(&latest, change);
             if changed {
                 next.save(&dir).map_err(|e| format!("lens choices {}: {e}", dir.join(FILE).display()))?;

@@ -187,13 +187,15 @@ fn a_choice_makes_photos_that_found_nothing_be_read_again() {
 fn forgetting_choices_leaves_photos_that_have_a_profile_alone() {
     let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     lens_memory::forget_all().unwrap();
-    let (replaced, generation) = (crate::lens_profiles::replacements(), crate::lens_profiles::generation());
+    let (added, generation) = (crate::lens_profiles::choices_added(), crate::lens_profiles::generation());
     lens_memory::remember(key(SPEC_24_70), VR).unwrap();
-    assert_ne!(crate::lens_profiles::replacements(), replaced, "a new choice may change a profile the database gave");
-    let (replaced, generation_before) = (crate::lens_profiles::replacements(), crate::lens_profiles::generation());
+    assert_ne!(crate::lens_profiles::choices_added(), added, "a new choice may change a profile the database gave");
+    assert!(crate::lens_profiles::replaced_by_choices(added));
+    let (added, generation_before) = (crate::lens_profiles::choices_added(), crate::lens_profiles::generation());
     assert_ne!(generation_before, generation);
     assert_eq!(lens_memory::forget_all().unwrap(), 1);
-    assert_eq!(crate::lens_profiles::replacements(), replaced, "forgetting replaces no profile");
+    assert_eq!(crate::lens_profiles::choices_added(), added, "forgetting replaces no profile");
+    assert!(!crate::lens_profiles::replaced_by_choices(0), "and a choice that was forgotten has nothing left to replace them with");
     assert_ne!(crate::lens_profiles::generation(), generation_before, "but photos with none are looked up again");
 }
 
@@ -291,6 +293,39 @@ fn a_folder_that_cannot_be_written_keeps_the_choices_and_says_so() {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(reply.is_err(), "{reply:?}");
     assert_eq!(lens_memory::forget_all().unwrap(), 1, "forgetting works again once the folder can be written");
+    lens_memory::use_dir(None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file that can't be read now (damaged, or not readable) is not "no choices": a change would replace what it holds
+/// with only the new choice, and Forget would say it forgot nothing while they come back with the file.
+#[test]
+fn a_file_that_cannot_be_read_is_left_as_it_is_and_the_change_says_so() {
+    let _lock = lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = temp_dir("unreadable");
+    lens_memory::use_dir(Some(dir.clone()));
+    assert!(lens_memory::remember(key(SPEC_24_70), VR).unwrap());
+    let good = std::fs::read(dir.join(lens_memory::FILE)).unwrap();
+    // damaged after this process started
+    std::fs::write(dir.join(lens_memory::FILE), b"{not json").unwrap();
+    assert!(lens_memory::remember(key("70.0-200.0 mm f/2.8"), G).is_err());
+    assert!(lens_memory::forget_all().is_err());
+    assert_eq!(std::fs::read(dir.join(lens_memory::FILE)).unwrap(), b"{not json", "the file is not replaced");
+    assert_eq!(lens_memory::get(&key(SPEC_24_70)).as_deref(), Some(VR), "this process still has its choices");
+    assert!(lens_memory::get(&key("70.0-200.0 mm f/2.8")).is_none());
+    // a file that is not a file at all
+    std::fs::remove_file(dir.join(lens_memory::FILE)).unwrap();
+    std::fs::create_dir(dir.join(lens_memory::FILE)).unwrap();
+    assert!(lens_memory::forget_all().is_err());
+    std::fs::remove_dir(dir.join(lens_memory::FILE)).unwrap();
+    // readable again
+    std::fs::write(dir.join(lens_memory::FILE), good).unwrap();
+    assert_eq!(lens_memory::forget_all().unwrap(), 1);
+    assert!(on_disk(&dir).is_empty());
+    // and a missing file is nothing, not an error
+    std::fs::remove_file(dir.join(lens_memory::FILE)).unwrap();
+    assert!(lens_memory::remember(key(SPEC_24_70), G).unwrap());
+    assert_eq!(lens_memory::forget_all().unwrap(), 1);
     lens_memory::use_dir(None);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -1993,3 +1993,42 @@ fn forgetting_choices_does_not_make_the_sweep_replace_a_partial_profile_made_wit
     // alone (a sweep skips it). 3: another database: retried
     assert_eq!(listed.iter().map(|m| m.id.0).collect::<Vec<_>>(), [3]);
 }
+
+/// A partial profile that a remembered choice gave a photo is stamped with the choices, as a completion that failed is:
+/// once the choices are forgotten, the sweep leaves it as it is. A partial profile the database gave by name (or one a
+/// choice can't have given) has no stamp, so a sweep still completes it.
+#[test]
+fn a_partial_profile_a_remembered_choice_gave_survives_forgetting_the_choices() {
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use crate::cmd::lens_refresh::{Coverage, apply, missing_with};
+    use crate::media::ProbeInfo;
+    const SPEC: &str = "24.0-70.0 mm f/2.8";
+    crate::lens_memory::use_dir(None);
+    crate::lens_memory::forget_all().unwrap();
+    crate::lens_memory::remember(crate::lens_memory::LensKey::spec("Testcam TC-1", SPEC).unwrap(), "A lens").unwrap();
+    let with_choice = format!("4:00ff:{:016x}", crate::lens_memory::digest());
+    let mut s = Session::new();
+    for id in [1, 2] {
+        let p = with_lens(raw(id, SPEC, true), None, false);
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    let listed = missing_with(&s.catalog, None, false, &with_choice, |_, _, _| Coverage::Known);
+    assert_eq!(listed.len(), 2);
+    let results = listed
+        .into_iter()
+        .map(|m| {
+            // photo 1 is a specification-only file, photo 2 names its lens (only the name looks like a specification)
+            let by_spec = m.id.0 == 1;
+            let meta = lightcraft_catalog::Meta { camera: "Testcam TC-1".into(), lens: SPEC.into(), ..Default::default() };
+            let info = ProbeInfo { embedded_lens: Some(lens(-0.01)), lens_by_spec: by_spec, meta, ..Default::default() };
+            (m, Ok(info))
+        })
+        .collect();
+    apply(&mut s, results).unwrap();
+    let stamp = |id| s.catalog.photo(PhotoId(id)).unwrap().lens_checked.clone();
+    assert_eq!(stamp(1), with_choice, "the profile may be the choice's");
+    assert_eq!(stamp(2), "", "a lens the file names isn't looked up by a choice");
+    crate::lens_memory::forget_all().unwrap();
+    let after = missing_with(&s.catalog, None, false, "4:00ff", |_, _, _| Coverage::WarpAndVignette);
+    assert_eq!(after.iter().map(|m| m.id.0).collect::<Vec<_>>(), [2], "only the photo whose profile no choice gave is completed");
+}

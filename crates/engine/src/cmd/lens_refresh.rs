@@ -169,6 +169,22 @@ fn made_with_choices(p: &Photo, checked: &str) -> bool {
     with_choices && stamped == crate::lens_profiles::stamp_parts(checked).0 && miss != checked
 }
 
+/// Whether the read file's profile is a partial one that a choice remembered by hand ([`crate::lens_memory`]) for its
+/// camera and lens specification may have given: the file names its lens only by specification, a choice is
+/// remembered for it, and the profile has warp or shading but not both.
+fn from_choice(info: &ProbeInfo) -> bool {
+    info.lens_by_spec
+        && info.embedded_lens.as_ref().is_some_and(|l| l.source == LensSource::Database && l.warp.is_some() != l.vignette.is_some())
+        && crate::lens_memory::LensKey::spec(&info.meta.camera, &info.meta.lens).is_some_and(|key| crate::lens_memory::get(&key).is_some())
+}
+
+/// Whether a profile chosen by hand for this camera and lens specification is in the database `db`.
+fn remembered_in(db: &lightcraft_lensdb::LensDb, camera: &str, lens: &str) -> bool {
+    crate::lens_memory::LensKey::spec(camera, lens)
+        .and_then(|key| crate::lens_memory::get(&key))
+        .is_some_and(|name| db.lenses.iter().any(|p| crate::lens_profiles::display_name(p).as_deref() == Some(name.as_str())))
+}
+
 /// A name match can rule out a second correction without opening the raw. The fit itself depends on the shot.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Coverage {
@@ -187,13 +203,6 @@ pub(crate) fn coverage(db: &lightcraft_lensdb::LensDb, camera: &str, lens_make: 
         None if remembered_in(db, camera, lens) => Coverage::Known,
         None => Coverage::Unknown,
     }
-}
-
-/// Whether a profile chosen by hand for this camera and lens specification is in the database `db`.
-fn remembered_in(db: &lightcraft_lensdb::LensDb, camera: &str, lens: &str) -> bool {
-    crate::lens_memory::LensKey::spec(camera, lens)
-        .and_then(|key| crate::lens_memory::get(&key))
-        .is_some_and(|name| db.lenses.iter().any(|p| crate::lens_profiles::display_name(p).as_deref() == Some(name.as_str())))
 }
 
 /// Library raws with a file, no lens profile and a lens the database `db` knows by name, or no lens name and a camera
@@ -449,7 +458,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
             if p.embedded_lens.is_some() && !(from_database && (item.complete_only || item.replacement)) {
                 family_complete &= !(in_scope && from_database);
                 if id == item.id && item.replacement {
-                    root_miss = Some(info.embedded_lens.is_none());
+                    root_miss = Some(info.embedded_lens.is_none() || from_choice(&info));
                 }
                 continue;
             }
@@ -473,7 +482,9 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
                     continue;
                 }
             }
-            let missed = !can_apply || incomplete || info.embedded_lens.is_none();
+            // (a partial profile a remembered choice gave is stamped too, with the choices in the stamp: forgetting them
+            // must leave it as it is, [`made_with_choices`], where a stamp-less partial profile is completed by name)
+            let missed = !can_apply || incomplete || info.embedded_lens.is_none() || from_choice(&info);
             if id == item.id {
                 root_miss = Some(missed);
             } else if in_scope {

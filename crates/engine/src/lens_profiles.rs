@@ -25,6 +25,8 @@ static LOADED: RwLock<Option<(PathBuf, Option<Arc<LensDb>>)>> = RwLock::new(None
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Bumped when the database's files were replaced ([`replaced`]): profiles found before may now be different.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
+/// Bumped when a choice was remembered ([`choices_added`]).
+static CHOICES_ADDED: AtomicU64 = AtomicU64::new(0);
 
 /// Use `dir` (the app's downloaded lensfun data, [`crate::lensfun_download::default_dir`]) when
 /// `LIGHTCRAFT_LENSFUN_DIR` is not set. Hosts with a file system call it; tests and sessions that don't stay
@@ -47,6 +49,20 @@ pub fn replacements() -> u64 {
     REPLACED.load(Ordering::Relaxed)
 }
 
+/// Changes whenever a choice was remembered ([`crate::lens_memory`]): a profile the database gave may be another one
+/// now, so photos with one are looked up again, as after [`replacements`]. Unlike a replacement it is not a reason when
+/// the choices were forgotten meanwhile: they are the only thing that could change a profile, and photos that have one
+/// keep it. A host compares it with [`crate::lens_memory::len`] ([`replaced_by_choices`]).
+pub fn choices_added() -> u64 {
+    CHOICES_ADDED.load(Ordering::Relaxed)
+}
+
+/// Whether a lookup made when [`choices_added`] was `since` leaves photos with a database profile to be read again
+/// for the choices: one was remembered since, and some are still remembered.
+pub fn replaced_by_choices(since: u64) -> bool {
+    choices_added() != since && crate::lens_memory::len() > 0
+}
+
 /// The folder the host selected ([`use_dir`]), whatever `LIGHTCRAFT_LENSFUN_DIR` says.
 pub fn host_dir() -> Option<PathBuf> {
     HOST_DIR.read().unwrap_or_else(PoisonError::into_inner).clone()
@@ -62,11 +78,11 @@ pub fn reload() {
 
 /// The remembered choices changed ([`crate::lens_memory`]): photos looked up before may now find a profile, as when the
 /// database changed ([`generation`]). With `changed` a choice was added, so a profile the database gave before may be
-/// another one now: photos with one are looked up again too ([`replacements`]). Reading the choices at the start and
+/// another one now: photos with one are looked up again too ([`choices_added`]). Reading the choices at the start and
 /// forgetting them are not such a change: photos that have a profile keep it.
 pub(crate) fn note_choices_changed(changed: bool) {
     if changed {
-        REPLACED.fetch_add(1, Ordering::Relaxed);
+        CHOICES_ADDED.fetch_add(1, Ordering::Relaxed);
     }
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }

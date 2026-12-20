@@ -43,10 +43,13 @@ fn a_database_reloaded_during_a_lookup_makes_its_results_stale() {
 #[test]
 fn photos_with_a_profile_are_read_again_only_when_the_database_was_replaced() {
     use crate::lens_db::look_up_again;
-    assert!(!look_up_again(None, (1, 1, 0)), "a start with the database already there");
-    assert!(!look_up_again(Some((1, 1, 0)), (2, 2, 0)), "another library, or the folder selected again");
-    assert!(look_up_again(Some((1, 1, 0)), (1, 2, 1)), "a download replaced it");
-    assert!(look_up_again(None, (1, 2, 1)), "replaced before the first lookup");
+    assert!(!look_up_again(None, (1, 1, 0, 0), false), "a start with the database already there");
+    assert!(!look_up_again(Some((1, 1, 0, 0)), (2, 2, 0, 0), false), "another library, or the folder selected again");
+    assert!(look_up_again(Some((1, 1, 0, 0)), (1, 2, 1, 0), false), "a download replaced it");
+    assert!(look_up_again(None, (1, 2, 1, 0), false), "replaced before the first lookup");
+    assert!(look_up_again(Some((1, 1, 0, 0)), (1, 2, 0, 1), true), "a choice was remembered");
+    // a Choose and a Forget while a lookup was running: nothing is left to replace a profile with
+    assert!(!look_up_again(Some((1, 1, 0, 0)), (1, 3, 0, 1), false), "the choice was forgotten before the lookup could start");
 }
 
 fn in_lens_db_child(test: &str) -> bool {
