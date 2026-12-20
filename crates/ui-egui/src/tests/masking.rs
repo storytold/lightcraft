@@ -2070,8 +2070,20 @@ fn show_external_editing(h: &mut Headless) {
     h.settle(SETTLE);
     let Some(window) = h.app.widgets.iter().find(|(w, _)| w == "dialog:window").map(|(_, r)| *r) else { panic!("no Settings window") };
     h.request("ui.move", json!({"x": window.center().x, "y": window.center().y}), T);
-    for _ in 0..6 {
-        h.request("ui.scroll", json!({"dy": -400.0}), T);
+    // scroll to the top, then down until both program fields are inside the window (the page's
+    // length changes whenever a section above or below them does)
+    h.request("ui.scroll", json!({"dy": 100000.0}), T);
+    h.step();
+    // (clear of the window's padding and the dialog's edge: a field on the border can't be pressed)
+    let body = window.shrink2(egui::vec2(0.0, 80.0));
+    let inside = |h: &Headless| {
+        ["field:externalEditor", "field:photocraftPath"].iter().all(|id| h.app.widgets.iter().any(|(w, r)| w == id && body.contains_rect(*r)))
+    };
+    for _ in 0..40 {
+        if inside(h) {
+            break;
+        }
+        h.request("ui.scroll", json!({"dy": -100.0}), T);
         h.step();
     }
     h.settle(SETTLE);
