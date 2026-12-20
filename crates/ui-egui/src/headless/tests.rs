@@ -87,7 +87,7 @@ fn a_rejected_model_file_says_why_in_settings() {
     std::fs::write(&onnx, b"not a model").unwrap();
     std::fs::write(dir.join("model.json"), br#"{"name": "rawdenoise", "scale": 2}"#).unwrap();
     let picked = onnx.to_string_lossy().into_owned();
-    h.app.services.pick_denoise_model = Some(Box::new(move || vec![picked.clone()]));
+    h.app.services.pick_denoise_model = Some(Box::new(move |_| vec![picked.clone()]));
     h.app.ui.dialog = Some(Dialog::Settings { tab: "denoise".into() });
     h.settle(SETTLE);
     let r = h.request("ui.clickWidget", json!({"id": "denoise:installFile"}), t);

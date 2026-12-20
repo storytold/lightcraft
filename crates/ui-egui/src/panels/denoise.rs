@@ -421,7 +421,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     let installing = downloads.iter().any(|d| d["id"] == "local-install" && d["state"].as_str() == Some("installing"));
     let can_install = runtime && app.services.pick_denoise_model.is_some();
     if install_button(ui, can_install, installing)
-        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f().into_iter().next())
+        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f(true).into_iter().next())
     {
         match app.session.execute("denoise.models.inspect", &json!({"path": path})) {
             Ok(info) => {
@@ -885,7 +885,10 @@ pub fn install(app: &mut LightcraftApp, info: &Value, accepted: bool) -> Result<
         (id.to_string(), app.run("denoise.models.download", json!({"id": id, "acknowledged": true})))
     } else {
         let path = info["path"].as_str().ok_or_else(|| tr("There is no model file to install").to_string())?;
-        ("local-install".into(), app.run("denoise.models.install", json!({"path": path, "acknowledged": true, "background": true})))
+        (
+            "local-install".into(),
+            app.run("denoise.models.install", json!({"path": path, "acknowledged": true, "background": true, "inspectedModel": &info["model"]})),
+        )
     };
     if r.is_ok() {
         app.caches.denoise.dl_watch.push(id);

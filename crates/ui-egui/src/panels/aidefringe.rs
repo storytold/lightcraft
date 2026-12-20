@@ -181,7 +181,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         .show(ui);
     // (the desktop app's ONNX picker, shared with AI Denoise)
     if r.clicked()
-        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f().into_iter().next())
+        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f(false).into_iter().next())
     {
         match app.session.execute("aiDefringe.models.inspect", &json!({"path": path})) {
             Ok(info) => {

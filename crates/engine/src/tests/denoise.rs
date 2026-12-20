@@ -417,7 +417,7 @@ fn a_model_is_installed_chosen_and_removed_with_the_terms_accepted() {
     let stray = x.dir.join("stray.onnx");
     std::fs::write(&stray, b"who knows").unwrap();
     let e = x.s.execute("denoise.models.install", &json!({"path": stray.to_string_lossy(), "acknowledged": true})).unwrap_err().to_string();
-    assert!(e.contains("does not know this file"), "{e}");
+    assert!(e.contains("No denoise-model.json beside"), "{e}");
     // installed, it is the model in use
     let r = x.s.execute("denoise.models.install", &json!({"path": onnx.to_string_lossy(), "acknowledged": true})).unwrap();
     assert_eq!((r["installed"]["id"].clone(), r["model"].clone()), (json!("stand-in"), json!("stand-in")), "{r}");
@@ -447,6 +447,33 @@ fn a_model_is_installed_chosen_and_removed_with_the_terms_accepted() {
     assert!(e.contains("it does not load"), "{e}");
     assert!(!x.dir.join("denoise-models").join("stand-in").exists());
     let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+#[test]
+fn the_accepted_file_description_must_match_the_inspected_model() {
+    let mut x = setup("inspected-model", false);
+    let path = model_files(&x.dir, "original");
+    let inspect = |s: &mut Session| s.execute("denoise.models.inspect", &json!({"path": path})).unwrap()["model"].clone();
+    let displayed = inspect(&mut x.s);
+    let mut changed = manifest("different");
+    changed.licence.name = "Different terms".into();
+    std::fs::write(path.with_file_name("denoise-model.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
+
+    let accepted =
+        |s: &mut Session, model: &Value| s.execute("denoise.models.install", &json!({"path": path, "acknowledged": true, "inspectedModel": model}));
+    let error = accepted(&mut x.s, &displayed).unwrap_err().to_string();
+    assert!(error.contains("description changed"), "{error}");
+    let listing = x.s.execute("denoise.models.list", &json!({})).unwrap();
+    assert!(listing["model"].is_null());
+    assert!(listing["models"].as_array().unwrap().iter().all(|m| m["installed"] == false));
+
+    let displayed = inspect(&mut x.s);
+    let installed = accepted(&mut x.s, &displayed).unwrap()["installed"].clone();
+    assert_eq!(installed["id"], displayed["id"]);
+    assert_eq!(installed["licence"], displayed["licence"]);
+    assert_eq!(installed["accepted"]["licence"], displayed["licence"]["name"]);
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
 }
 
 #[test]

@@ -100,6 +100,11 @@ fn rawnind_bayer_rawmakase() -> Known {
     Known { manifest, download: Some(download), entry: None }
 }
 
+/// Only files of a catalogued size need hashing to identify a known model.
+pub fn matches_known_file_size(bytes: u64) -> bool {
+    (cfg!(feature = "rawnind-model") && bytes == 57_700_134) || all().into_iter().any(|k| k.manifest.size_bytes == Some(bytes))
+}
+
 /// Identify an archive supported by the local file installer.
 pub fn by_archive_sha256(sha256: &str) -> Option<Known> {
     #[cfg(feature = "rawnind-model")]

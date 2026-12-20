@@ -176,8 +176,10 @@ separately and read by LightCraft's Rust executor.
 
 The download uses model ID `rawnind-bayer-rawmakase`. Existing `rawnind-bayer` installs
 and photo assignments still refer to the darktable export. A download keeps any configured
-default model. The darktable ONNX file and the recognized
-`rawdenoise-nind.dtmodel` archive can still be installed from a local file.
+default model. In Settings ▸ AI Denoise ▸ **Install from file…**, select the darktable ONNX file or the
+recognized `rawdenoise-nind.dtmodel` archive to restore that model. When LightCraft recognizes
+a model file, the dialog shows its catalog identity and terms. Other ONNX files use their
+adjacent `denoise-model.json`.
 
 [rawnind-card]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/MODEL_CARD.md
 [rawnind-notice]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/NOTICE
