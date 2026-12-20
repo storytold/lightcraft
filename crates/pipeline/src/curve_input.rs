@@ -99,18 +99,12 @@ pub fn render(
     Ok(crate::render_impl(crate::Src::Shared(src), info, settings, &request, cache, Some(input)))
 }
 
-pub(crate) fn finish(
-    p: &crate::Prepared,
-    settings: &DevelopSettings,
-    frame: &crate::geometry::Frame,
-    info: &SourceInfo,
-    request: &RenderRequest,
-    input: CurveInput,
-) -> Rendered {
+pub(crate) fn finish(p: &crate::Prepared, plan: &crate::Plan<'_>, info: &SourceInfo, request: &RenderRequest, input: CurveInput) -> Rendered {
+    let settings = &*plan.settings;
     let (w, h) = (p.img.width, p.img.height);
     let mut fp = FinishParams::new(FinishParamsInput {
         settings,
-        frame,
+        frame: &plan.frame,
         info,
         image_size: (w, h),
         px_per_long: p.px_per_long,
@@ -118,6 +112,7 @@ pub(crate) fn finish(
         hs_range: p.hs_range,
         space: request.space,
         draft: request.quality == crate::Quality::Draft,
+        profile_look_applied: plan.profile_look_applied,
     });
     fp.proof = request.proof.map(|proof| proof.params(request.space));
     if let Some(display) = &request.display {

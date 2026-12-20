@@ -400,7 +400,7 @@ pub(crate) fn search_other_drives(app: &mut LightcraftApp, ctx: &egui::Context, 
         app.toast_error(
             ctx,
             crate::i18n::tr_format!(
-                "The imported photos that are missing weren't looked for on the other drives ({e}): use File ▸ Find Missing Photos on Other Drives",
+                "The imported photos that are missing weren't looked for on the other drives ({e}): use File → Find Missing Photos on Other Drives",
                 e = e
             ),
         );

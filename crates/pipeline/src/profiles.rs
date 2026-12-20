@@ -116,17 +116,16 @@ impl Look {
         self.supports_amount
     }
 
-    /// Whether the look changed `effective` (the settings [`effective`] gave, the look applied) at strength `k` (the
-    /// fraction its profile applies it at: [`crate::imported::ImportedProfile::look_strength`]): `k` is above 0 and
-    /// something of it is in them. A look whose only part is a point curve the photo has one of its own of (which
-    /// stays: [`Self::apply`]) applied nothing. That is what the resolution step recorded
-    /// ([`DevelopSettings::profile_look_applied`]), not what the resolved curve looks like: the photo's own curve can
-    /// equal the look's, and the look then still changed nothing.
-    pub fn applied_to(&self, effective: &DevelopSettings, k: f64) -> bool {
+    /// Whether the look changed a render at strength `k` (the fraction its profile applies it at:
+    /// [`crate::imported::ImportedProfile::look_strength`]): `k` is above 0 and something of it is in the resolved
+    /// settings. `look_applied` is what the resolution put in them ([`resolve`], [`crate::Plan::profile_look_applied`]):
+    /// a look whose only part is a point curve the photo has one of its own of (which stays: [`Self::apply`]) applied
+    /// nothing, and that can't be read from the resolved curve (the photo's own can equal the look's).
+    pub fn applied_to(&self, look_applied: bool, k: f64) -> bool {
         if self.is_empty() || k.is_nan() || k <= 0.0 {
             return false;
         }
-        !self.deltas.is_empty() || self.bw || self.vignette_style.is_some() || effective.profile_look_applied
+        !self.deltas.is_empty() || self.bw || self.vignette_style.is_some() || look_applied
     }
 
     /// Whether the look changes anything.
@@ -203,10 +202,19 @@ fn scaled(c: &[Point], k: f64) -> Vec<Point> {
 }
 
 /// The settings the pipeline actually renders: user settings plus the profile's look (an imported
-/// profile's from `info`'s snapshot of the session's imported profiles).
+/// profile's from `info`'s snapshot of the session's imported profiles). See [`resolve`] for whether the look put
+/// anything in them.
 pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a, DevelopSettings> {
+    resolve(s, info).0
+}
+
+/// [`effective`], and whether the profile's imported look put something of its own in the settings ([`Look::apply`]).
+/// That is render-only state of this resolution, so it is returned beside the settings (and kept on
+/// [`crate::Plan::profile_look_applied`]), never stored in them: settings a photo holds, saves, copies or syncs
+/// can't carry it.
+pub fn resolve<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> (Cow<'a, DevelopSettings>, bool) {
     let craft = crate::bridge::to_craft_settings(s);
-    let mut out = match craft_develop::profiles::effective(&craft) {
+    let out = match craft_develop::profiles::effective(&craft) {
         Cow::Borrowed(_) => Cow::Borrowed(s),
         Cow::Owned(modified) => {
             let mut out = s.clone();
@@ -214,34 +222,29 @@ pub fn effective<'a>(s: &'a DevelopSettings, info: &crate::SourceInfo) -> Cow<'a
             Cow::Owned(out)
         }
     };
-    // The flag describes this resolution only: settings already resolved once (and so carrying the flag) start over
-    // without it, and only a look this resolution applies below sets it again.
-    if out.profile_look_applied {
-        out.to_mut().profile_look_applied = false;
-    }
     let Some(p) = info.profiles.get(&s.profile.id) else {
-        return out;
+        return (out, false);
     };
     // (the strength whether the profile changes a render is judged by too: [`crate::imported::ImportedProfile::applies_at`])
     let k = p.look_strength(s.profile.amount);
     let Some(look) = p.look.as_ref().filter(|_| k > 0.0) else {
-        return out;
+        return (out, false);
     };
     let mut out = out.into_owned();
     // (what the look put in, recorded where it is applied: see `Look::applied_to`)
-    out.profile_look_applied = look.apply(&mut out, k);
-    Cow::Owned(out)
+    let applied = look.apply(&mut out, k);
+    (Cow::Owned(out), applied)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The look flag describes the resolution that returns it: resolving settings that already carry it, with a
-    /// profile whose look doesn't apply (Amount 0, or no look at all), gives settings without it. Before, the input's
-    /// flag passed through whenever no look applied, so settings resolved twice kept a stale `true`.
+    /// Whether a look applied is reported by the resolution, beside the settings: the resolved settings stay plain
+    /// settings that save and load unchanged. Before, the flag lived on `DevelopSettings` (never serialized), so
+    /// resolved settings that went through saving came back different from what was rendered.
     #[test]
-    fn a_resolution_where_no_look_applies_clears_the_look_flag() {
+    fn whether_a_look_applied_is_reported_beside_the_settings_not_in_them() {
         let mut l = DevelopSettings::default();
         l.light.contrast = 30.0;
         let mut info = crate::SourceInfo::default();
@@ -249,16 +252,20 @@ mod tests {
         let mut s = DevelopSettings::default();
         s.profile.id = "test:look-flag".into();
         s.profile.amount = 100.0;
-        let once = effective(&s, &info).into_owned();
-        assert!(once.profile_look_applied, "the look applies at 100");
-        let mut stale = once.clone();
-        stale.profile.amount = 0.0;
-        assert!(!effective(&stale, &info).profile_look_applied, "Amount 0: no look applies");
-        stale.profile.id = "lc.color".into();
-        stale.profile.amount = 100.0;
-        assert!(!effective(&stale, &info).profile_look_applied, "a profile without a look");
-        // (and a look that applies again sets it again)
-        assert!(effective(&once, &info).profile_look_applied);
+        let (once, applied) = resolve(&s, &info);
+        let once = once.into_owned();
+        assert!(applied, "the look applies at 100");
+        let json = serde_json::to_string(&once).unwrap();
+        assert!(!json.contains("look_applied"), "{json}");
+        let back: DevelopSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, once, "resolved settings save and load unchanged");
+        let mut other = once.clone();
+        other.profile.amount = 0.0;
+        assert!(!resolve(&other, &info).1, "Amount 0: no look applies");
+        other.profile.id = "lc.color".into();
+        other.profile.amount = 100.0;
+        assert!(!resolve(&other, &info).1, "a profile without a look");
+        assert!(resolve(&once, &info).1, "a look that applies again says so again");
     }
 
     #[test]

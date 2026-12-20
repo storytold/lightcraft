@@ -764,6 +764,8 @@ fn not_measured_text(reasons: &[String]) -> Option<String> {
 }
 
 /// The end of an automatic import or of one that only browses: a toast only when there is something to warn about.
+/// Photos that kept their own profile (a sidecar or preset named one made for another camera) are such a thing for
+/// both: they didn't get all they were given.
 fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask) {
     let notes = import_notes(task);
     if task.auto && task.placement_failed > 0 {
@@ -779,14 +781,17 @@ fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask)
         }
         app.toast_for(ctx, msg, 8.0);
     } else if !notes.is_empty() {
-        // (an Auto Import's photos that kept their own profile are said here too, as without notes)
-        let kept = crate::app::kept_own_profile_text(task.kept_own_profile).filter(|_| task.auto).map(|t| format!("{t}\n\n")).unwrap_or_default();
+        let kept = crate::app::kept_own_profile_text(task.kept_own_profile).map(|t| format!("{t}\n\n")).unwrap_or_default();
         app.toast_for(ctx, kept + &notes, 8.0);
     } else if task.auto && task.imported > 0 {
         let added = crate::i18n::tr_format!("Auto Import: added {} photo{}", task.imported, crate::i18n::plural_s(task.imported));
         app.toast(ctx, added + &kept_own_profile_text(task));
     } else if !task.auto && task.failed > 0 {
-        app.toast(ctx, crate::i18n::tr_format!("{} photo{} not readable", task.failed, crate::i18n::plural_s(task.failed)));
+        let failed = crate::i18n::tr_format!("{} photo{} not readable", task.failed, crate::i18n::plural_s(task.failed));
+        app.toast(ctx, failed + &kept_own_profile_text(task));
+    } else if let Some(kept) = crate::app::kept_own_profile_text(task.kept_own_profile) {
+        // (a browse adds nothing to the library: the count is said alone, not as photos imported)
+        app.toast(ctx, kept);
     }
 }
 
@@ -908,12 +913,38 @@ mod kept_profile_tests {
         quiet_finish(&mut app, &ctx, &skipped);
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains("added 1 photo") && !toast.contains("failed"), "{toast}");
-        // a browse import says nothing of the kind, as without warnings
+    }
+
+    /// Browsing a folder whose sidecars name a profile made for another camera says how many photos kept their own,
+    /// with warnings or without, and never as photos imported (issue #5773). Before, only an Auto Import said it, so a
+    /// browse with nothing else to warn about said nothing at all.
+    #[test]
+    fn browsing_a_folder_says_which_photos_kept_their_profile() {
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let ctx = egui::Context::default();
+        let toast_of = |app: &mut LightcraftApp, browse: &ImportTask| {
+            app.ui.toast = None;
+            quiet_finish(app, &ctx, browse);
+            app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+        };
         let mut browse = ImportTask::new(Vec::new(), json!({"mode": "add"}), 0, true);
-        (browse.kept_own_profile, browse.warnings) = (1, task.warnings.clone());
-        app.ui.toast = None;
-        quiet_finish(&mut app, &ctx, &browse);
-        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-        assert!(!toast.contains("kept its own profile") && toast.contains("Import warnings"), "{toast}");
+        (browse.imported, browse.kept_own_profile) = (3, 2);
+        let toast = toast_of(&mut app, &browse);
+        assert!(toast.contains("2 photos kept their own profile") && !toast.contains("dded") && !toast.contains("mported"), "{toast}");
+        browse.warnings.push(ImportWarning {
+            path: "/photos/a.jpg".into(),
+            code: ImportWarningCode::UnmappedXmp,
+            profile: None,
+            mode: None,
+            fields: vec!["Foo".into()],
+        });
+        let toast = toast_of(&mut app, &browse);
+        assert!(toast.contains("2 photos kept their own profile") && toast.contains("Import warnings"), "{toast}");
+        (browse.warnings, browse.failed) = (Vec::new(), 1);
+        let toast = toast_of(&mut app, &browse);
+        assert!(toast.contains("1 photo not readable") && toast.contains("2 photos kept their own profile"), "{toast}");
+        // nothing to say: no toast
+        (browse.failed, browse.kept_own_profile) = (0, 0);
+        assert_eq!(toast_of(&mut app, &browse), "");
     }
 }
