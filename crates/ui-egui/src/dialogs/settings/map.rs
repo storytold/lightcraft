@@ -1,5 +1,6 @@
 use super::widgets::{field, heading, hint, row};
 use super::{LightcraftApp, RichText, Tokens, json, register};
+use craft::theme::TypeRole;
 use lightcraft_engine::activity::{Activity, Cancel};
 
 // ----------------------------------------------------------------------------------------- Map
@@ -168,7 +169,7 @@ pub(super) fn map_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             if bad_zoom { Some(crate::i18n::tr("Max zoom is a whole number from 0 to 24").to_string()) } else { app.run("map.tileSource", p).err() };
     }
     if let Some(e) = &d.error {
-        let r = ui.label(RichText::new(e).size(11.5).color(t.caution));
+        let r = ui.label(RichText::new(e).font(Tokens::role(ui, TypeRole::Label)).color(t.caution));
         register(ui, "settings:mapError", r.rect);
     }
     hint(

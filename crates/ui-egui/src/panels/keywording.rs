@@ -104,7 +104,7 @@ fn chip_edges(cross: bool) -> f32 {
 
 /// What a chip shows of `name` in a row `row_w` wide (cut short to fit it), and the chip's width.
 fn chip_size(ui: &mut egui::Ui, name: &str, partial: bool, cross: bool, row_w: f32) -> (String, f32) {
-    let font = Tokens::get(ui.ctx()).font(13.0);
+    let font = Tokens::role(ui, TypeRole::Body);
     let room = (row_w - chip_edges(cross)).max(24.0);
     let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE).size().x;
     let shown = chip_label(name, partial, room, measure);
@@ -594,7 +594,9 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
             // push button, as wide as the offers, whose text starts at its edge
             let line = |ui: &mut egui::Ui, id: egui::Id, name: &str, place: &str, said: &str, lit: bool, tip: Option<String>| {
                 let (r, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
-                let shown_name = chip_label(name, false, width - 16.0, |s| ui.painter().layout_no_wrap(s.to_string(), t.font(13.0), t.text).size().x);
+                let shown_name = chip_label(name, false, width - 16.0, |s| {
+                    ui.painter().layout_no_wrap(s.to_string(), Tokens::role(ui, TypeRole::Body), t.text).size().x
+                });
                 let text = if place.is_empty() { shown_name } else { format!("{shown_name}   ·   {}", place.replace(SEP, " › ")) };
                 let mut button =
                     Button::new(said.to_owned()).painted(text).id(id).variant(craft::theme::Variant::GHOST).align(HAlign::Start).selected(lit);

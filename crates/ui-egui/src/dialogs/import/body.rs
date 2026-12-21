@@ -1,3 +1,4 @@
+use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, Show as _};
 use serde_json::json;
 
@@ -131,16 +132,23 @@ pub(super) fn dup_counts(d: &ImportDialog) -> (usize, usize, usize) {
 /// stopped at its limit, folders it couldn't read, files that are not a supported photo type.
 /// `None` when it left nothing out (the review then shows no line at all).
 pub(crate) fn scan_note(d: &ImportDialog) -> Option<String> {
+    scan_summary(d.scan_limited, d.unreadable, d.inaccessible, d.unsupported)
+}
+
+pub(super) fn scan_summary(limited: bool, unreadable: usize, inaccessible: usize, unsupported: usize) -> Option<String> {
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     let mut parts: Vec<String> = Vec::new();
-    if d.scan_limited {
+    if limited {
         parts.push(crate::i18n::tr("Stopped at the scan limit: there may be more photos").to_string());
     }
-    if d.unreadable > 0 {
-        parts.push(crate::i18n::tr_format!("{n} folder{} could not be read", plural(d.unreadable), n = d.unreadable));
+    if unreadable > 0 {
+        parts.push(crate::i18n::tr_format!("{n} folder{} could not be read", plural(unreadable), n = unreadable));
     }
-    if d.unsupported > 0 {
-        parts.push(crate::i18n::tr_format!("{n} file{} skipped (not a supported photo type)", plural(d.unsupported), n = d.unsupported));
+    if inaccessible > 0 {
+        parts.push(crate::i18n::tr_format!("{n} link target{} could not be read", plural(inaccessible), n = inaccessible));
+    }
+    if unsupported > 0 {
+        parts.push(crate::i18n::tr_format!("{n} file{} skipped (not a supported photo type)", plural(unsupported), n = unsupported));
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
@@ -730,7 +738,11 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
     let Ok(slot_index) = u32::try_from(i) else { return };
     let ok = d.importable(i);
     let img = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width()));
-    let tip = candidate_tip(&c);
+    let refused = d.restore_refused(i).map(str::to_owned);
+    let tip = match &refused {
+        Some(why) => format!("{why}\n{}", candidate_tip(&c)),
+        None => candidate_tip(&c),
+    };
     let on = d.checked.get(i).copied().unwrap_or(false) && ok;
     // The cell is host-painted; the framework senses it (click, tooltip, its accessible node), no Tab stop as before;
     // none in speculative layout.
@@ -774,15 +786,18 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         // checked with "Leave them", the file goes without `onDeleted`: the engine restores it
         (Some(_), _) if in_trash && on => Some(if d.on_deleted == "fresh" { "Will be replaced" } else { "Will be restored" }),
         (Some(_), _) if d.is_copy_twin(i) => None,
+        // (a restore would be refused: the tooltip says why)
         (Some(_), _) if in_trash => Some("In Recently Deleted"),
         (Some(r), _) if r == "path" => Some("In library"),
         (Some(_), _) => Some("Duplicate"),
+        // (its restore would be refused: the tooltip says why)
+        (None, None) if refused.is_some() => Some("In Recently Deleted"),
         (None, None) if d.copy && d.is_browsed(i) => Some("In library"),
         (None, Some(_)) => Some("Unreadable"),
         _ => None,
     };
     if let Some(b) = badge {
-        let mut label = egui::text::LayoutJob::simple_singleline(crate::i18n::tr(b).to_string(), t.semibold(10.0), Color32::WHITE);
+        let mut label = egui::text::LayoutJob::simple_singleline(crate::i18n::tr(b).to_string(), Tokens::role(ui, TypeRole::Caption), Color32::WHITE);
         label.wrap.max_width = (img.width() - 16.0).max(1.0);
         label.wrap.max_rows = 1;
         let g = p.layout_job(label);
@@ -791,7 +806,7 @@ fn candidate_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &mut ImportDial
         p.galley(br.min + vec2(4.0, 2.0), g, Color32::WHITE);
     }
     let color = if ok { t.text_label } else { t.text_dim };
-    let mut name = egui::text::LayoutJob::simple_singleline(c.name.clone(), t.font(10.5), color);
+    let mut name = egui::text::LayoutJob::simple_singleline(c.name.clone(), Tokens::role(ui, TypeRole::Caption), color);
     name.wrap.max_width = (rect.width() - 4.0).max(1.0);
     name.wrap.max_rows = 1;
     let name = p.layout_job(name);

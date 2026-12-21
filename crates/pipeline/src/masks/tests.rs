@@ -707,7 +707,7 @@ fn many_far_flung_strokes_share_one_dab_budget() {
     let strokes = vec![s; 1000];
     let t = std::time::Instant::now();
     let mut out = Plane::new(w, h);
-    rasterize_brush(&strokes, &frame(w, h), w, h, &Rgb32f::new(w, h), &Plane::new(w, h), &mut out);
+    assert!(rasterize_brush(&strokes, &frame(w, h), None, &mut out).is_some());
     assert!(t.elapsed().as_secs() < 30, "took {:?}", t.elapsed());
     assert!(out.data.iter().any(|&v| v > 0.0), "the strokes crossing the photo still paint it");
 }
@@ -964,7 +964,7 @@ fn local_auto_mask_keeps_the_full_frame_filter_fringe_when_painting_and_erasing(
         let (sigma, eps) = auto_refine(bd.r);
         let refined = guided_cross(&guide, &raw, sigma, eps);
         let mut actual = Plane::filled(w, h, if erase { 1.0 } else { 0.0 });
-        rasterize_brush(&[stroke], &f, w, h, &img, &guide, &mut actual);
+        assert!(rasterize_brush(&[stroke], &f, Some((&img, &guide)), &mut actual).is_some());
         for ((&paint, q), a) in raw.data.iter().zip(refined.data).zip(actual.data) {
             let coverage = paint.max(q);
             let expected = if erase { 1.0 - coverage } else { coverage };

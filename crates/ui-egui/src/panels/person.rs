@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::LightcraftApp;
 use crate::theme::Tokens;
 use crate::widgets::register_response;
+use craft::theme::TypeRole;
 
 const PAD: f32 = 20.0;
 const SECTION_H: f32 = 56.0;
@@ -186,7 +187,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
                 let _ = app.run("view.people", json!({}));
             }
         }
-        ui.label(RichText::new(&shown_name).font(t.semibold(15.0)).color(t.text));
+        ui.label(RichText::new(&shown_name).font(Tokens::role(ui, TypeRole::Heading)).color(t.text));
         let rename = Button::new(crate::i18n::tr("Rename Person…")).id_salt("person:rename").variant(craft::theme::Variant::GHOST).show(ui);
         // Measurement must not publish automation targets or dispatch page actions.
         let real_pass = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -278,12 +279,18 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         }
         // the "More" section
         let heading = pos2(area.left() + PAD, area.top() + more_top + 14.0);
-        let title = ui.painter().text(heading, Align2::LEFT_CENTER, "More", t.semibold(15.0), t.text);
+        let title = ui.painter().text(heading, Align2::LEFT_CENTER, "More", Tokens::role(ui, TypeRole::Heading), t.text);
         let sub = match &note {
             Some(n) => n.clone(),
             None => format!("Faces that look like {shown_name}. Click to confirm one, ↑ for all above, or × to hide."),
         };
-        ui.painter().text(pos2(area.left() + PAD, area.top() + more_top + 36.0), Align2::LEFT_CENTER, sub, t.font(12.0), t.text_dim);
+        ui.painter().text(
+            pos2(area.left() + PAD, area.top() + more_top + 36.0),
+            Align2::LEFT_CENTER,
+            sub,
+            Tokens::role(ui, TypeRole::Body),
+            t.text_dim,
+        );
         if !recognising {
             // beside the heading, above the line of text (which can be long)
             let r = Rect::from_min_size(pos2(title.right() + 14.0, heading.y - 12.0), vec2(120.0, 24.0));

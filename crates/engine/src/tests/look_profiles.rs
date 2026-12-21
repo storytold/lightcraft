@@ -2722,6 +2722,44 @@ fn a_large_batch_of_profiles_groups_in_linear_time() {
     eprintln!("{N} files, three batches: {took:?}");
 }
 
+/// The batches a large pack can make that leave files out with a reason: thousands of versions of one UUID whose names
+/// are those of as many different profiles of the library without a UUID (none of them the one), and thousands of files
+/// without a UUID that share a name and group with thousands of UUIDs. Each file has exactly one row, and each reason
+/// names a short sample and the count, worked out once for its group. Before, each row listed every candidate (and the
+/// group's targets were sorted and copied for every member): rows times candidates, gigabytes at 10 000 each.
+#[test]
+fn a_batch_left_out_for_many_candidates_says_so_in_bounded_rows() {
+    const N: usize = 3_000;
+    let bound = |rows: &[Value]| {
+        let longest = rows.iter().filter_map(|r| r[1].as_str()).map(str::len).max().unwrap_or(0);
+        assert!(longest < 600, "a reason stays short: {longest} bytes");
+    };
+    let mut s = Session::with_demo();
+    s.lut_profiles.extend((0..N).map(|i| crate::cmd::lut_profiles::LutProfile {
+        id: format!("lut:lib-{i}"),
+        name: format!("Lib {i}"),
+        group: "Big Pack".into(),
+        file: String::new(),
+        look: Some(batch_file(i, "", "").info),
+    }));
+    let started = std::time::Instant::now();
+    let versions: Vec<_> = (0..N).map(|i| batch_file(i, &format!("Lib {i}"), "5768")).collect();
+    let r = crate::look_profiles::add(&mut s, versions, true).unwrap();
+    assert_eq!((r.rows.len(), r.skipped.len()), (0, N), "one row per file");
+    bound(&r.skipped);
+    let why = r.skipped[0][1].as_str().unwrap();
+    assert!(why.contains(&format!("replace {N} different profiles")) && why.contains("Big Pack / Lib 0") && why.contains("more"), "{why}");
+    let mut s = Session::with_demo();
+    let namesakes: Vec<_> =
+        (0..2 * N).map(|i| if i < N { batch_file(i, "Shared", &format!("{i:032x}")) } else { batch_file(i, "Shared", "") }).collect();
+    let r = crate::look_profiles::add(&mut s, namesakes, true).unwrap();
+    assert_eq!((r.rows.len(), r.skipped.len()), (N, N), "one row per file");
+    bound(&r.skipped);
+    let why = r.skipped[0][1].as_str().unwrap();
+    assert!(why.starts_with(&format!("not imported: {N} profiles with different UUIDs")) && why.contains("more"), "{why}");
+    eprintln!("{N} files, two batches: {:?}", started.elapsed());
+}
+
 /// A profile browser tile (a variant job: settings that can't change, naming one profile) holds just that profile in
 /// its snapshot, looked up, even with a profile made for another camera in the library. Before, each tile built the
 /// photo's whole catalogue without the other camera's profiles: a pass over every profile per tile.
@@ -3049,6 +3087,25 @@ fn kept_profile_photos_are_dropped_after_the_outermost_command() {
     assert!(s.take_kept_own_profile().is_empty());
 }
 
+/// A carry is a no-op only when this carry kept the photo's own profile, not when an earlier step of the same command
+/// did (issue #6075): the command-wide set of kept photos is for the report. Before, a repeat carry of a photo's own
+/// settings, recorded as asked, became a no-op once any earlier step had kept that photo's profile.
+#[test]
+fn a_carry_is_a_noop_only_when_it_kept_the_profile_itself() {
+    let mut s = Session::with_demo();
+    let id = s.catalog.photos().next().unwrap().id;
+    s.execute_fn("outer", |s| {
+        // an earlier step of the command kept this photo's profile
+        s.note_kept_own_profile(id);
+        let own = (*s.develop_of(id).unwrap()).clone();
+        let keep = crate::LensBlurKeep::default();
+        assert!(s.develop_op_carried(id, own.clone(), "Paste Settings", keep, false).is_some(), "a carry that kept nothing is recorded");
+        assert!(s.develop_op_carried(id, own, "Paste Settings", keep, true).is_none(), "a carry that kept the profile is a no-op");
+        Ok(json!({}))
+    })
+    .unwrap();
+}
+
 /// A profile without a UUID, group or cluster at the root of a zip with a generic name (`Film Pack/presets.zip`) goes to
 /// the same group whichever way the zip is found: chosen itself (either import command) or in its folder (Import
 /// Presets). A profile without a UUID is found again by its name and group, so it is one profile, not two. Before, the
@@ -3163,6 +3220,78 @@ fn a_paced_folder_read_counts_kept_profiles_when_it_commits() {
     };
     assert_eq!(r["result"]["failed"].as_array().map(Vec::len), Some(1), "{r}");
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// Synchronize Folder counts a kept profile from its sidecar step only when that step's commit goes through: a failed
+/// commit that is put in `failed` while synchronize succeeds changed none of the photos, so it adds nothing to
+/// `keptOwnProfile` (and leaves any earlier kept-profile notes intact).
+#[test]
+fn a_failed_sync_sidecar_commit_does_not_count_kept_profiles() {
+    let (mut s, id, src, lib) = library_with_s1_profile("syncfailkept");
+    let folder = src.join("trip");
+    let file = png_at(&folder.join("a.png"));
+    s.execute("library.import", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+    let photo = (**s.catalog.photos().next().unwrap()).clone();
+    let own = photo.develop.profile.clone();
+    let mut named = (*photo.develop).clone();
+    named.profile.id = id.clone();
+    let mut saved = photo.clone();
+    saved.develop = std::sync::Arc::new(named.clone());
+    saved.rating = 3;
+    let xmp = Path::new(&file).with_extension("xmp");
+    std::fs::write(&xmp, s.sidecar_packet_of(&saved)).unwrap();
+    let f = std::fs::File::options().write(true).open(&xmp).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60)).unwrap();
+
+    // First verify that when the sidecar commit succeeds, synchronize reports `keptOwnProfile: 1`.
+    let r = s.execute("folder.synchronize", &json!({"path": folder.to_string_lossy(), "readMetadata": true})).unwrap();
+    assert_eq!(r["read"], 1, "{r}");
+    assert!(r["failed"].as_array().is_some_and(Vec::is_empty), "{r}");
+    assert_eq!(r["keptOwnProfile"], 1, "a committed sync sidecar step reports keptOwnProfile: {r}");
+    assert_eq!(s.catalog.photo(photo.id).unwrap().develop.profile, own);
+
+    // Now force the sidecar step's commit to fail (an out-of-range rating fails `Op::SetRating` in `Catalog::apply`),
+    // and verify synchronize succeeds with the failure recorded and does NOT count `keptOwnProfile`.
+    let bad_sc = crate::sidecar::SidecarData {
+        rating: Some(9),
+        develop: Some(crate::sidecar::DevelopPatch::Full(Box::new(named.clone()))),
+        ..Default::default()
+    };
+    let r = s
+        .execute_fn("folder.synchronize", |s| {
+            let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
+            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), Ok(bad_sc.clone()))]));
+            let report = commit.finish(s);
+            Ok(json!({
+                "read": report.read,
+                "failed": report.failed,
+            }))
+        })
+        .unwrap();
+    assert_eq!(r["read"], 0, "the failed commit read nothing: {r}");
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "the commit error is listed in failed: {r}");
+    assert!(r.get("keptOwnProfile").is_none(), "a failed sidecar commit must not count keptOwnProfile: {r}");
+    assert_eq!(s.catalog.photo(photo.id).unwrap().rating, 3, "the photo was not changed");
+
+    // An earlier kept-profile note from the same command stays intact when a later sidecar commit fails.
+    let other = lightcraft_catalog::PhotoId(photo.id.0 + 1);
+    let r = s
+        .execute_fn("folder.synchronize", |s| {
+            s.note_kept_own_profile(other);
+            let mut commit = crate::sync::SyncJob::start(s, crate::sync::FolderChanges::default(), crate::sync::SyncChoice::default())?.1;
+            commit.apply(s, crate::sync::SyncStep::Sidecars(vec![(photo.id, file.clone(), Ok(bad_sc))]));
+            let report = commit.finish(s);
+            Ok(json!({
+                "read": report.read,
+                "failed": report.failed,
+            }))
+        })
+        .unwrap();
+    assert_eq!(r["read"], 0, "{r}");
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["keptOwnProfile"], 1, "only the earlier photo stays counted: {r}");
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }

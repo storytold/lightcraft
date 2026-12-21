@@ -138,8 +138,9 @@ fn test_command(root: &Path, binary: &Binary, skip_log: &Path) -> Command {
 }
 
 /// The tests (not benchmarks) a test binary would run with `args`.
-fn list(root: &Path, binary: &Binary, args: &[String], skip_log: &Path) -> Result<Vec<String>, String> {
+fn list(root: &Path, binary: &Binary, args: &[String], skip_log: &Path, env: &[(String, String)]) -> Result<Vec<String>, String> {
     let mut c = test_command(root, binary, skip_log);
+    c.envs(env.iter().map(|(k, v)| (k, v)));
     c.args(["--list", "--format", "terse"]).args(args);
     let out = c.output().map_err(|e| format!("{}: --list: {e}", binary.key))?;
     if !out.status.success() {
@@ -155,14 +156,20 @@ pub(crate) fn run_shard(
     shard: Shard,
     packages: &std::collections::BTreeSet<String>,
     affected: Option<&std::collections::BTreeSet<String>>,
+    prebuilt: Option<&Path>,
     skip_log: &Path,
 ) -> Result<usize, String> {
     let map = load_map(root)?;
     if map.shards != shard.n {
         return Err(format!("{MAP_FILE} is for {} shards, not {}: run `cargo xtask shard-map --shards {}`", map.shards, shard.n, shard.n));
     }
-    test::record_xtask();
-    let mut binaries = test_binaries(packages)?;
+    let (mut binaries, bin_env) = match prebuilt {
+        Some(dir) => crate::ci_prebuilt::load(root, dir, packages)?,
+        None => {
+            test::record_xtask();
+            (test_binaries(packages)?, Vec::new())
+        }
+    };
     if let Some(affected) = affected {
         binaries.retain(|binary| affected.contains(&binary.package));
     }
@@ -172,7 +179,7 @@ pub(crate) fn run_shard(
         let Some(selection) = select(map.binaries.get(&binary.key), shard) else { continue };
         let args = selection.args();
         // a binary that can't list its tests fails the shard, after the others have run
-        let count = match list(root, binary, &args, skip_log) {
+        let count = match list(root, binary, &args, skip_log, &bin_env) {
             Ok(tests) => tests.len(),
             Err(e) => {
                 eprintln!("{e}");
@@ -185,7 +192,7 @@ pub(crate) fn run_shard(
             continue;
         }
         let mut c = test_command(root, binary, skip_log);
-        c.args(&args);
+        c.envs(bin_env.iter().map(|(k, v)| (k, v))).args(&args);
         if run(c, &format!("{} {}", binary.key, args.join(" "))).is_err() {
             failed.push(binary.key.as_str());
         }
@@ -304,7 +311,7 @@ fn write(root: &Path, shards: usize, fresh: bool, skip_log: &Path) -> Result<(),
     let listed: Vec<_> = binaries
         .iter()
         .map(|binary| {
-            let tests = list(root, binary, &[], skip_log)?;
+            let tests = list(root, binary, &[], skip_log, &[])?;
             let fingerprint = super::file_sha256(Path::new(&binary.exe))?;
             Ok((binary, tests, format!("{}|{fingerprint}", binary.key)))
         })
@@ -409,7 +416,7 @@ fn check(root: &Path, skip_log: &Path) -> Result<(), String> {
     let mut per_shard = vec![0usize; map.shards];
     let (mut uncovered, mut distinct, mut twice) = (Vec::new(), 0usize, 0usize);
     for binary in &binaries {
-        let tests = list(root, binary, &[], skip_log)?;
+        let tests = list(root, binary, &[], skip_log, &[])?;
         let entry = map.binaries.get(&binary.key);
         let selections: Vec<Option<Selection>> = (1..=map.shards).map(|k| select(entry, Shard { k, n: map.shards })).collect();
         distinct += tests.len();

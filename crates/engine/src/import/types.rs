@@ -202,6 +202,12 @@ pub struct ImportCandidate {
     /// and this file is what they bring in instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browsed_twin: Option<String>,
+    /// Why restoring the deleted photo that has this file's path would fail: the file at a deleted DNG photo's
+    /// path is not the recorded one, and a Restore import refuses it. Such a file is not a `duplicate` (it is not
+    /// restorable by path). Importing it as new is not affected, so it is not an `error` either: the review applies
+    /// this only when the choice for deleted photos is Restore.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_refused: Option<String>,
     /// Not readable.
     pub error: Option<String>,
     /// A raw variant that can't be decoded yet (why): it imports as preview only.
@@ -246,13 +252,16 @@ pub struct FileFacts {
     pub proraw_local_tone: bool,
 }
 
-/// Files an import's folder walk left out ([`super::Expansion::unreadable`], [`super::Expansion::unsupported`]).
+/// What an import's folder walk left out (see [`super::Expansion`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Skipped {
     /// Folders whose contents couldn't be listed.
     pub unreadable: usize,
     /// Files in the folders walked that are not a supported photo type (XMP sidecars not counted).
     pub unsupported: usize,
+    /// Links dropped after a target metadata error other than `NotFound`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub inaccessible: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]

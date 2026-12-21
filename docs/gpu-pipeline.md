@@ -30,6 +30,28 @@ per-pixel decision. At 6000 × 4000 with lens warp + perspective the mask takes
 ~2.7 ms (32 threads; ~24.5 ms on one) instead of ~30 ms (~580 ms), and only
 when warped geometry rebuilds.
 
+## Lens Blur
+
+The CPU prepares a circle of confusion for each pixel from the focus shape,
+subject estimate, brushes or mask. Each active pass uploads that single float
+plane. For a 24 MP global blur this transfers 96 MB instead of reading and
+writing 288 MB of scene-linear RGB each way. A linear-stage cache hit skips
+the pass entirely.
+
+The GPU reuses one weighted grid to build four disc-filtered levels. The grids
+follow the full image origin when the renderer zooms. A single pass samples
+the two levels around each pixel’s blur strength and writes the result back
+to the linear image. The strength plane takes 4 bytes per pixel, the weighted
+grid takes 16 bytes per cell of the largest level, and the filtered levels
+take 12 bytes per cell in total. These figures exclude the input, staging
+buffers and pooled allocations.
+
+Masks run in order. A single blur pass checks its buffer limits before
+changing any pixels. With multiple passes the renderer also keeps one RGB
+copy, so if a later mask needs image data (for example a luminance range
+or Auto Mask), or a later pass exceeds a device limit or the free-memory
+budget, the CPU can replay the stack from the original.
+
 ## Backends, environment variables and troubleshooting (issue #136)
 wgpu loads the driver of **every** backend in an instance's set while it enumerates adapters — even
 when it then picks another one. A Vulkan driver that crashes there (issue #136: an access violation
@@ -388,6 +410,11 @@ bit-identical, and one (the point colour range overlay) has max 2 LSB on 0.0002%
 mean 0.0003 LSB. That is the same picture as on Metal, inside the bounds
 (`cargo test -p lightcraft-gpu --release --test it equivalence:: -- --nocapture`).
 
+**Intel Iris Xe (RPL-U, ANV, Mesa 26.0.8, Linux 7.0), 2026-12-11**, the first Intel GPU verified: all
+35 tests pass with an empty skip log, 419 compared cases. 28 are bit-identical and every 8-bit case
+differs by max 1 LSB. The float HDR cases differ by at most 0.135 of an 8-bit step (the banded
+3000 × 2000 render), the others by at most 0.028.
+
 **Running them without a GPU (issue #1050).** `Gpu::new` turns down software adapters, so on a
 machine without a hardware GPU (a VM, a container) every GPU test skips.
 `LIGHTCRAFT_GPU_ALLOW_SOFTWARE=1` lets them through for one run (tests only: the app never sets it):
@@ -544,6 +571,10 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   and cgroup limits: on Linux it is the smaller of `MemTotal` and the process's cgroup memory limit
   (`memory.max`, walking the process's cgroup and up to 64 ancestor levels towards the mount point;
   v1 `memory.limit_in_bytes`), as is merge's 75 %.
+- On desktop, after 60 s without rendering, the renderer clears per-view CPU and GPU stage
+  caches and frees any buffers they return to the pool. The displayed textures stay on screen.
+  The next edit rebuilds the stages. Pending work or a zoom window (including Before and
+  Compare) prevents both idle trims so the next pan can reuse the uploaded original.
 - Decodes free the file's bytes and the raw samples as soon as they are consumed and colour /
   crop / orient in place. macOS keeps freed large blocks resident ("reusable") until the system
   is short of memory, so the resident size climbed with every photo decoded; the apps install

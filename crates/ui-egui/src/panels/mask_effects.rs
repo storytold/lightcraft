@@ -4,6 +4,7 @@
 //! window (search, rename, update, duplicate, stars, groups, delete). Every change runs a
 //! `mask.*Effect` command.
 
+use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Divider;
 use craft::ui::menu::{Menu, MenuItem};
@@ -231,10 +232,14 @@ pub fn effect_row(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask) {
     let t = Tokens::get(ui.ctx());
     egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 2, bottom: 4 }).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("Effect")).font(t.font(12.0)).color(t.text_label)).selectable(false));
+            ui.add(
+                egui::Label::new(egui::RichText::new(crate::i18n::tr("Effect")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_label))
+                    .selectable(false),
+            );
             let current = fx::matching_effect(&app.session, &mask.adjust);
             let label = current.as_deref().map(display_name).unwrap_or_else(|| crate::i18n::tr("Custom").to_string());
-            let r = crate::widgets::dropdown(ui, "maskEffect", &label, t.font(12.0), t.text);
+            let font = Tokens::role(ui, TypeRole::Label);
+            let r = crate::widgets::dropdown(ui, "maskEffect", &label, font, t.text);
             let clicked = r.clicked() && !measuring(ui);
             popover(ui, egui::Id::unique(("mask-effect-menu", mask.id)), "Effect", &r, clicked, |ui| {
                 if clicked {
@@ -312,7 +317,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
                 if !group.is_empty() {
                     ui.add_space(4.0);
                     let heading = if group == "★ Favorites" { crate::i18n::tr("★ Favorites").to_string() } else { group.clone() };
-                    ui.label(egui::RichText::new(heading).font(t.semibold(11.5)).color(t.text_dim));
+                    ui.label(egui::RichText::new(heading).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text_dim));
                 }
             }
             let fav = app.session.mask_effects.iter().any(|e| e.favorite && &e.name == name);
@@ -323,10 +328,10 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
             // (rows scrolled out of view can't be clicked)
             let hit = ui.is_rect_visible(rect).then(|| Hit::new(widget, display_name(name)).fill(Fill::on_hover(t.hover, 3.0)).show_at(ui, rect));
             if current == Some(name.as_str()) {
-                ui.painter().text(rect.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, "✓", t.font(12.0), t.accent);
+                ui.painter().text(rect.left_center() + vec2(4.0, 0.0), egui::Align2::LEFT_CENTER, "✓", Tokens::role(ui, TypeRole::Label), t.accent);
             }
             let room = rect.width() - 22.0 - if fav { 16.0 } else { 0.0 };
-            let g = crate::widgets::one_line(ui.painter(), &display_name(name), t.font(12.5), t.text, room);
+            let g = crate::widgets::one_line(ui.painter(), &display_name(name), Tokens::role(ui, TypeRole::Body), t.text, room);
             let elided = g.elided;
             ui.painter().galley(rect.left_center() + vec2(18.0, -g.size().y / 2.0), g, t.text);
             if fav {
@@ -391,7 +396,7 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, mask: &Mask, current: Option
         close = true;
     }
     if action(ui, "maskEffectMenu:import", "Import Presets…", app.services.pick_preset_files.is_some(), true).clicked {
-        let _ = app.run("file.importPresets", json!({}));
+        let _ = app.run("file.importPresets", json!({"from": "panel"}));
         close = true;
     }
     let any = !app.session.mask_effects.is_empty();
@@ -710,7 +715,7 @@ pub fn save_body(
                 "Highlighted: sliders this mask changes. Sliders left out stay as they are when the preset is applied.",
             ))
             .color(t.text_dim)
-            .size(11.0),
+            .font(Tokens::role(ui, TypeRole::Caption)),
         );
         let shown =
             Checkbox::new(Bind::bound(&mut *amount)).label(crate::i18n::tr("Include Amount").to_owned()).id_salt("check:effectAmount").show(ui);
@@ -792,7 +797,7 @@ pub fn manage_body(
             ui.add_space(4.0);
             let heading = if group.is_empty() { crate::i18n::tr("Ungrouped").to_string() } else { group.clone() };
             let caption = format!("{heading}  ({})", list.len());
-            let galley = ui.painter().layout_no_wrap(caption.clone(), t.semibold(12.0), t.text_label);
+            let galley = ui.painter().layout_no_wrap(caption.clone(), Tokens::role(ui, TypeRole::BodyStrong), t.text_label);
             let (_, heading_rect) = ui.allocate_space(galley.size());
             let h = Hit::new(&format!("effectGroup:{group}"), caption).show_at(ui, heading_rect);
             ui.painter().galley(heading_rect.min, galley, t.text_label);
@@ -825,7 +830,8 @@ pub fn manage_body(
                     let row = ui
                         .is_rect_visible(rect)
                         .then(|| Hit::new(&format!("effectRow:{}", e.name), display_name(&e.name)).fill(plate).selected(sel).show_at(ui, rect));
-                    let g = crate::widgets::one_line(ui.painter(), &display_name(&e.name), t.font(12.5), t.text, rect.width() - 8.0);
+                    let g =
+                        crate::widgets::one_line(ui.painter(), &display_name(&e.name), Tokens::role(ui, TypeRole::Body), t.text, rect.width() - 8.0);
                     let elided = g.elided;
                     ui.painter().galley(rect.left_center() + vec2(4.0, -g.size().y / 2.0), g, t.text);
                     let row = match row {
@@ -853,7 +859,7 @@ pub fn manage_body(
                     if !e.extra.is_empty() {
                         info += &crate::i18n::tr_format!(" · kept, not applied: {}", e.extra.keys().cloned().collect::<Vec<_>>().join(", "));
                     }
-                    ui.add(egui::Label::new(egui::RichText::new(info).color(t.text_dim).size(11.0)).truncate());
+                    ui.add(egui::Label::new(egui::RichText::new(info).color(t.text_dim).font(Tokens::role(ui, TypeRole::Caption))).truncate());
                 });
             }
         }
@@ -950,7 +956,11 @@ pub fn manage_body(
         }
     });
     if mask.is_none() {
-        ui.label(egui::RichText::new(crate::i18n::tr("Select a mask to apply or update presets.")).color(t.text_dim).size(11.0));
+        ui.label(
+            egui::RichText::new(crate::i18n::tr("Select a mask to apply or update presets."))
+                .color(t.text_dim)
+                .font(Tokens::role(ui, TypeRole::Caption)),
+        );
     }
 }
 
