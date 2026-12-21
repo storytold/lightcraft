@@ -24,6 +24,63 @@ use crate::LightcraftApp;
 
 pub type ControlResponse = Value;
 
+/// Read and decode status-query files on a tracked worker, then reply on completion. The
+/// response belongs to the snapshotted library, never a different library opened meanwhile.
+fn smart_preview_status(app: &mut LightcraftApp, params: &Value, reply: Sender<Value>) -> Outcome {
+    const LABEL: &str = "Smart Preview Status";
+    let job = match lightcraft_engine::cmd::previews::smart_status_job(&app.session, params) {
+        Ok(job) => job,
+        Err(e) => return err(e.to_string()),
+    };
+    let library = app.session.library_generation();
+    let id = match app.session.targets(params) {
+        Ok(ids) => ids.first().copied(),
+        Err(e) => return err(e.to_string()),
+    };
+    let Some(id) = id else {
+        return err("photo.smartPreview: no photo");
+    };
+    // A disconnected client may retry while its previous probe of the same photo is still blocked;
+    // other photos start their own probes.
+    let key = (library, id);
+    let in_flight = app.tasks.smart_status.clone();
+    if !in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+        return err("photo.smartPreview is already checking availability");
+    }
+    struct Release(
+        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(u64, lightcraft_catalog::PhotoId)>>>,
+        (u64, lightcraft_catalog::PhotoId),
+    );
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        }
+    }
+    let release = Release(in_flight, key);
+    let started = crate::tasks::spawn(
+        app,
+        LABEL,
+        Some("smartPreviewStatus"),
+        move || lightcraft_engine::guard::catch(LABEL, job),
+        move |app, _, result| {
+            drop(release);
+            let response = if app.session.library_generation() != library {
+                failure("Smart Preview Status: another library was opened before the check ended")
+            } else {
+                match result {
+                    Ok(value) => success(value),
+                    Err(e) => failure(e),
+                }
+            };
+            let _ = reply.send(response);
+        },
+    );
+    match started {
+        Ok(()) => Outcome::Later,
+        Err(e) => err(e),
+    }
+}
+
 pub struct ControlRequest {
     pub method: String,
     pub params: Value,
@@ -466,6 +523,11 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                 Err(why) => return err(why),
             };
             if let Some(started) = on_worker(app, ctx, id, &params, req) {
+                return started;
+            }
+            if id == "photo.smartPreview" {
+                let started = smart_preview_status(app, &params, req.reply.clone());
+                ctx.request_repaint();
                 return started;
             }
             let r = app.run(id, params);
