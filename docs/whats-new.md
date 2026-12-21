@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Lightroom catalog imports clear stale edits
+
+- When the import applies an edited photo's catalog develop settings, omitted sliders, masks and crop return to
+  their defaults. This clears stale values from cached XMP, file sidecars and existing records. If the catalog
+  supplies an invalid or deferred crop, the import keeps the crop it already has and applies the remaining
+  settings. Cached XMP still supplies metadata and heal and clone spots. For edited photos without readable
+  develop settings, the import continues to use the cached XMP when available.
+
 ### The grid's thumbnails follow the memory budget, and unreadable files stop filling the log
 - The thumbnails the grid and the filmstrip kept off screen were capped at 600 pictures whatever Settings ▸ Performance ▸
   Memory for caches said: a small budget still gave them up to about 400 MB, and a large one never used its room. Those

@@ -950,6 +950,12 @@ fn ensure_read_active(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) { Err("Lightroom import cancelled".into()) } else { Ok(()) }
 }
 
+struct MappedSettings {
+    partial: Value,
+    unknown: Vec<String>,
+    preserve_crop: bool,
+}
+
 fn mapped_settings(
     text: &str,
     target: crate::crs::Target,
@@ -957,16 +963,45 @@ fn mapped_settings(
     orientation: Orientation,
     stored_aspect: f64,
     user: Orientation,
-) -> Result<(Value, Vec<String>), String> {
+) -> Result<MappedSettings, String> {
+    use crate::crs::CROP_FIELDS;
+    use crate::preset_import::Lua;
+
     let mut root = crate::preset_import::parse_lua(text)?;
+    let field = |name: &str| match &root {
+        Lua::Table(_, fields) => fields.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v),
+        _ => None,
+    };
+    // Keep track of unusable fields before conversion drops sentinels, nils and empty tables.
+    // CRS supplies frame edges for omitted fields, but a supplied unusable edge invalidates the crop.
+    let crop_fields = CROP_FIELDS.map(|key| {
+        field(key.trim_start_matches("crs:")).map(|value| match value {
+            Lua::Num(n) => n.is_finite() && *n != -999999.0,
+            Lua::Str(_) => true,
+            _ => false,
+        })
+    });
+    let stated = field("HasCrop");
+    let has_crop = match stated {
+        Some(Lua::Bool(value)) => Some(*value),
+        Some(Lua::Num(n)) if *n == 0.0 || *n == 1.0 => Some(*n == 1.0),
+        Some(Lua::Str(s)) if s.trim().eq_ignore_ascii_case("true") || s.trim() == "1" => Some(true),
+        Some(Lua::Str(s)) if s.trim().eq_ignore_ascii_case("false") || s.trim() == "0" => Some(false),
+        _ => None,
+    };
+    let edges_supplied = crop_fields.iter().any(Option::is_some);
+    let crop_supplied = stated.is_some() || edges_supplied;
+    let invalid_switch = stated.is_some() && has_crop.is_none();
     let deferred = strip_lua_sentinels(&mut root);
     let (mut props, mut values) = crate::preset_import::lua_settings_props(&root)?;
-    // A catalog's develop settings carry the crop edges and angle but no `HasCrop` (XMP has it): the
-    // catalog states the crop, so any crop field means the photo is cropped, and the full frame
-    // (an uncropped photo) clears an existing crop.
-    const CROP: [&str; 5] = ["crs:CropLeft", "crs:CropTop", "crs:CropRight", "crs:CropBottom", "crs:CropAngle"];
-    if !props.contains_key("crs:HasCrop") && CROP.iter().any(|k| props.contains_key(*k)) {
-        props.insert("crs:HasCrop".into(), vec!["True".into()]);
+    for (key, field) in CROP_FIELDS.into_iter().zip(crop_fields) {
+        if field == Some(false) {
+            props.insert(key.into(), Vec::new());
+        }
+    }
+    // Catalogs usually omit HasCrop. The edges still state a crop, including an explicit full frame.
+    if let Some(on) = has_crop.or_else(|| edges_supplied.then_some(true)) {
+        props.insert("crs:HasCrop".into(), vec![if on { "True" } else { "False" }.into()]);
     }
     // Catalog Lua names the component inversion `Inverted` while XMP's is `MaskInverted`;
     // rename it so an inverted mask keeps its inversion instead of importing as normal.
@@ -982,12 +1017,54 @@ fn mapped_settings(
     // already in the library and only stands in when the catalog has no file size.
     let mask_aspect = if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { aspect };
     let (mut partial, mut unknown) = crate::crs::to_partial_report(&props, Some(&values), target, mask_aspect);
+    if invalid_switch && let Some(fields) = partial.as_object_mut() {
+        fields.remove("crop");
+    }
     catalog_crop(&mut partial, orientation, stored_aspect);
     catalog_masks(&mut partial, in_photo_frame(orientation, user));
     if deferred > 0 {
         unknown.push("Deferred Lightroom adjustments (-999999)".into());
     }
-    Ok((partial, unknown))
+    let preserve_crop = crop_supplied && partial.pointer("/crop/geometry").is_none();
+    Ok(MappedSettings { partial, unknown, preserve_crop })
+}
+
+/// The develop settings the catalog's Lua reader can write. It reads masks from the local
+/// corrections. Spot corrections are read only from XMP.
+fn text_paths() -> impl Iterator<Item = &'static str> {
+    crate::crs::mapped_paths().iter().map(String::as_str).chain(["masks"])
+}
+
+/// Start the text's mapped settings at the camera's defaults, keeping everything outside the mapping.
+fn at_text_defaults(p: &Photo, preserve_crop: bool) -> Result<lightcraft_develop::DevelopSettings, serde_json::Error> {
+    let defaults = p.camera_defaults();
+    if *p.develop == defaults {
+        return Ok(defaults);
+    }
+
+    fn reset_at(current: &mut Value, defaults: &Value, path: &str) {
+        let Value::Object(fields) = current else { return };
+        if let Some((group, rest)) = path.split_once('.') {
+            let default_group = &defaults[group];
+            if let Some(current_group) = fields.get_mut(group) {
+                reset_at(current_group, default_group, rest);
+            } else if default_group.is_object() {
+                reset_at(fields.entry(group.to_string()).or_insert_with(|| json!({})), default_group, rest);
+            }
+        } else if let Some(value) = defaults.get(path) {
+            fields.insert(path.to_string(), value.clone());
+        } else {
+            // Some settings (such as disabled HDR) are omitted when they are at their defaults.
+            fields.remove(path);
+        }
+    }
+
+    let mut current = p.develop.to_json();
+    let defaults = defaults.to_json();
+    for path in text_paths().filter(|&path| !preserve_crop || path != "crop.geometry") {
+        reset_at(&mut current, &defaults, path);
+    }
+    serde_json::from_value(current)
 }
 
 /// The look a file import of `p` gives its settings, without what the file's XMP sidecar adds: its import look
@@ -1206,9 +1283,8 @@ fn catalog_masks(partial: &mut Value, orientation: Orientation) {
     }
 }
 
-/// The catalog's XMP masks in LightCraft's frame, as [`catalog_masks`] puts the develop row's: they
-/// are on the same stored image, and they stay when the row has no masks of its own. The packet's
-/// radials come fitted to the sidecar default aspect and `sidecar::merge_into` re-fits them to the
+/// The catalog's XMP masks use the same stored image as the develop row's masks in [`catalog_masks`].
+/// The packet's radials come fitted to the sidecar default aspect and `sidecar::merge_into` re-fits them to the
 /// photo's size, so they are fitted to the stored image to be turned (a quarter turn swaps the
 /// radii) and handed back in the default aspect, for that re-fit to undo.
 fn catalog_xmp_masks(partial: &mut Value, orientation: Orientation, stored_aspect: f64, photo: &Photo) {
@@ -1856,9 +1932,12 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 stored_aspect,
                 p.develop.orientation,
             ) {
-                Ok((partial, _)) if src.untouched => untouched_crop(&mut p, &partial, &now),
-                Ok((partial, unknown)) => {
-                    let mut next = lightcraft_develop::apply_partial(&p.develop, &partial, 1.0);
+                Ok(MappedSettings { partial, .. }) if src.untouched => untouched_crop(&mut p, &partial, &now),
+                Ok(MappedSettings { partial, unknown, preserve_crop }) => {
+                    // Parsed develop text is authoritative for its mapped settings. Start those at
+                    // camera defaults after applying XMP, which also carries metadata and spots.
+                    let base = at_text_defaults(&p, preserve_crop).inspect_err(|e| warnings.push(format!("image {} settings: {e}", src.source_id)));
+                    let mut next = lightcraft_develop::apply_partial(base.as_ref().unwrap_or(&p.develop), &partial, 1.0);
                     let fitted = crate::presets::fit_profile(&s.lut_profiles, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut next);
                     kept = crate::presets::still_kept(kept, &p.develop.profile, &next.profile, fitted);
                     p.develop = Arc::new(next);

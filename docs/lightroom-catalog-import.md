@@ -148,16 +148,24 @@ adjustment, so such a photo still takes its catalog crop (and only that), which 
 its frame. An untouched virtual copy gets its master's import look rather than the master's edits, and not the
 settings the master's XMP sidecar gave it. Re-imported with `updateExisting`, a photo already in the library that
 Lightroom marks untouched goes back to that look too, in its own rendering process, and keeps its own Rotate Left /
-Right and Flip. Unlike an edited photo's catalog settings, which replace only the settings the catalog names, this
-replaces all of the photo's develop settings, masks and spots included, so it also discards what was changed in
+Right and Flip. The reset replaces all of the photo's develop settings, masks and spots included, so it discards edits made in
 LightCraft since the earlier import. This reset doesn't re-read the photo's XMP sidecar: develop settings a sidecar
 gave the photo when it was first imported are replaced too (the sidecar's metadata is kept). A photo the same import
-has just added from its file is not reset, so it keeps the settings its XMP sidecar gave it. The unmapped fields of
-an untouched photo's catalog settings are not reported. Supported sliders, curves and supported
-mask structures remain editable, but this is approximate rendering: camera profiles, Adobe AI
-models, some masking/retouch fields and process-version algorithms are not reproduced. Unmapped
-fields of an edited photo are reported. Lightroom's `ProcessVersion` is not mapped: newly imported photos are on
-LightCraft's latest rendering process, and photos already in the library keep theirs
+has just added from its file keeps the settings its XMP sidecar gave it. The report omits unmapped fields of
+untouched photos.
+
+For an edited photo whose develop settings the import applies, readable catalog develop text supplies every mapped
+setting. Omitted settings, including masks and crop, revert to the camera defaults even if the file's sidecar,
+the catalog's cached XMP, the virtual copy's master, or the existing record supplied a value. An explicit invalid
+or deferred crop keeps the crop present before the text was applied. `HasCrop=false` clears it. The catalog's XMP
+still supplies metadata and settings outside the text mapping, such as heal and clone spots. The import also keeps
+the photo's LightCraft rotation and rendering process at the values they had after XMP was applied. With absent
+or unreadable develop text, the record keeps its settings as supplied by the preceding import steps and catalog XMP.
+
+Supported sliders, curves and mask structures remain editable. The rendering is approximate, with gaps in camera
+profiles, Adobe AI models, some masking and retouch fields, and process-version algorithms. The report lists
+unmapped fields of edited photos. Lightroom's `ProcessVersion` selects how its sliders are read. LightCraft's own
+rendering process comes from the record or from LightCraft settings in XMP
 ([process-versions.md](process-versions.md)). When a recovery archive is saved, it retains source settings/history/snapshots
 and original smart-collection rules. Smart collections become regular albums with current
 membership, and so do saved prints, books, slideshows and web galleries (with the photos they hold). A LightCraft
