@@ -460,13 +460,12 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
         // start-up rather than risk overwriting the library (#1507). Not knowing which library
         // is in use, neither is read.
         if load_error.is_none() {
-            // the damaged logs kept before are known to the catalog store too: it sees only what is
-            // read here, and would give their names to a new copy (a bounded number is read in full)
+            // Reserve names of previously kept damaged logs, even when their bytes aren't read.
             let listed = b.list(&lib_dir).await;
-            let read = |name: String| {
+            let read = |name: String, max_bytes| {
                 let key = library_key(&lib_dir, &name);
                 let b = &b;
-                async move { b.read(&key).await }
+                async move { b.read_with_limit(&key, max_bytes).await }
             };
             let segments = b.is_folder(&format!("{lib_dir}/segments")).await;
             if let Err(e) = crate::files::read_start_up(&files, listed, read, segments).await {

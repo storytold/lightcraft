@@ -255,9 +255,8 @@ impl Store for FilesStore {
 /// Names of the library files read at start-up.
 pub const LIBRARY_FILES: [&str; 6] = ["catalog.snap", "catalog.log", "presets.json", "view.json", "prefs.json", "ui.json"];
 
-/// How many kept damaged logs start-up reads in full, and how many bytes it reads of them before it
-/// stops (the one being read when the limit is passed is kept). A damaged log is as large as the
-/// log was, and a folder can hold any number of them: past the limit a copy is only known by name.
+/// How many kept damaged logs start-up tries to read, and how many bytes it may read in total.
+/// Copies beyond either limit are held by name.
 pub const MAX_DAMAGED_READS: usize = 32;
 pub const MAX_DAMAGED_BYTES: usize = 32 << 20;
 
@@ -275,12 +274,13 @@ pub fn damaged_logs(listed: Vec<String>) -> Vec<String> {
 /// Read the library into `files` at start-up: the files of [`LIBRARY_FILES`] and the kept damaged
 /// logs among the `listed` names. A folder listing error or a read error for a file in
 /// [`LIBRARY_FILES`] stops start-up. Reads of kept copies are bounded by [`MAX_DAMAGED_READS`] and
-/// [`MAX_DAMAGED_BYTES`]. Any listed copy whose bytes weren't obtained is held by name
-/// ([`Files::hold`]), so it can't be replaced. The reads and the `segments` probe are then passed
-/// to [`preload_start_up`].
+/// [`MAX_DAMAGED_BYTES`]. The reader receives `None` for active files and the remaining byte
+/// budget for each kept copy, which it must check before reading the bytes. Any listed copy
+/// whose bytes weren't obtained is held by name ([`Files::hold`]) to prevent replacement. The
+/// reads and the `segments` probe are then passed to [`preload_start_up`].
 pub async fn read_start_up<R, F>(files: &Files, listed: Result<Vec<String>, String>, read: R, segments: Result<bool, String>) -> Result<(), String>
 where
-    R: FnMut(String) -> F,
+    R: FnMut(String, Option<usize>) -> F,
     F: Future<Output = Result<Option<Vec<u8>>, String>>,
 {
     let reads = read_start_up_within(files, listed, read, MAX_DAMAGED_READS, MAX_DAMAGED_BYTES).await?;
@@ -296,13 +296,13 @@ async fn read_start_up_within<R, F>(
     mut bytes_left: usize,
 ) -> Result<Vec<(String, Result<Option<Vec<u8>>, String>)>, String>
 where
-    R: FnMut(String) -> F,
+    R: FnMut(String, Option<usize>) -> F,
     F: Future<Output = Result<Option<Vec<u8>>, String>>,
 {
     let listed = listed.map_err(|e| format!("couldn't list the library in browser storage ({e})"))?;
     let mut reads = Vec::new();
     for name in LIBRARY_FILES {
-        reads.push((name.to_string(), read(name.to_string()).await));
+        reads.push((name.to_string(), read(name.to_string(), None).await));
     }
     for name in damaged_logs(listed) {
         if reads_left == 0 || bytes_left == 0 {
@@ -310,8 +310,10 @@ where
             continue;
         }
         reads_left -= 1;
-        if let Ok(Some(data)) = read(name.clone()).await {
-            bytes_left = bytes_left.saturating_sub(data.len());
+        if let Ok(Some(data)) = read(name.clone(), Some(bytes_left)).await
+            && data.len() <= bytes_left
+        {
+            bytes_left -= data.len();
             reads.push((name, Ok(Some(data))));
         } else {
             files.hold(&name);
@@ -734,25 +736,27 @@ mod tests {
     }
 
     /// What browser storage holds, as the start-up reads it: the names it lists and the files it
-    /// gives. Returns the names read, in order.
+    /// gives. Returns the names whose bytes were read, in order.
     fn start_up(files: &Files, disk: &BTreeMap<String, Vec<u8>>, reads_left: usize, bytes_left: usize) -> Result<Vec<String>, String> {
-        let read_names = std::cell::RefCell::new(Vec::new());
-        let read = |name: String| {
-            let data = Ok(disk.get(&name).cloned());
-            read_names.borrow_mut().push(name);
-            async move { data }
+        let mut read_names = Vec::new();
+        let read = |name: String, max_bytes: Option<usize>| {
+            let data = disk.get(&name).filter(|data| max_bytes.is_none_or(|limit| data.len() <= limit)).cloned();
+            if data.is_some() {
+                read_names.push(name);
+            }
+            async move { Ok(data) }
         };
         let listed = Ok(disk.keys().cloned().collect());
         let reads = block_on(read_start_up_within(files, listed, read, reads_left, bytes_left))?;
         preload_library(files, reads)?;
-        Ok(read_names.into_inner())
+        Ok(read_names)
     }
 
     /// Start-up lists the library folder: when that fails, it stops without reading anything.
     #[test]
     fn a_folder_that_cannot_be_listed_stops_start_up() {
         let files = Files::default();
-        let read = |_: String| async { panic!("nothing is read when the folder can't be listed") };
+        let read = |_: String, _| async { panic!("nothing is read when the folder can't be listed") };
         let e = block_on(read_start_up(&files, Err("NotAllowedError".to_string()), read, Ok(false))).unwrap_err();
         assert!(e.contains("couldn't list the library") && e.contains("NotAllowedError"), "{e}");
     }
@@ -763,7 +767,7 @@ mod tests {
         let unreadable = "catalog.log.damaged-7";
         let readable = "catalog.log.damaged-7-2";
         let listed = Ok(vec![unreadable.to_string(), readable.to_string()]);
-        let read = |name: String| async move {
+        let read = |name: String, _| async move {
             match name.as_str() {
                 "catalog.log" => Ok(Some(b"current log".to_vec())),
                 name if name == unreadable => Err("NotReadableError".to_string()),
@@ -782,7 +786,7 @@ mod tests {
     #[test]
     fn start_up_reads_a_bounded_number_of_damaged_logs() {
         let mut disk: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        disk.insert("catalog.log".into(), b"log".to_vec());
+        disk.insert("catalog.log".into(), b"current catalog log".to_vec());
         for n in 1..=50 {
             disk.insert(format!("catalog.log.damaged-{n}"), vec![0u8; 10]);
         }
@@ -797,9 +801,20 @@ mod tests {
         assert!(!files.create("catalog.log.damaged-1", b"new"), "so is one that was");
         assert!(files.create("catalog.log.damaged-51", b"new"));
 
-        // by bytes: 10 bytes each, a limit of 25 reads three (the third passes it)
-        let names = start_up(&Files::default(), &disk, usize::MAX, 25).unwrap();
-        assert_eq!(damaged_read(&names), 3, "{names:?}");
+        // Only two 10-byte copies fit in 25 bytes.
+        let files = Files::default();
+        let names = start_up(&files, &disk, usize::MAX, 25).unwrap();
+        assert_eq!(damaged_read(&names), 2, "{names:?}");
+        assert!(!files.create("catalog.log.damaged-50", b"new"));
+
+        // Skip an oversized first copy and still read a later one that fits exactly.
+        let files = Files::default();
+        let first = "catalog.log.damaged-1";
+        disk.insert(first.into(), vec![0; 11]);
+        let names = start_up(&files, &disk, usize::MAX, 10).unwrap();
+        assert_eq!(names, ["catalog.log", "catalog.log.damaged-10"]);
+        assert!(files.get(first).is_none());
+        assert!(!files.create(first, b"new"));
     }
 
     /// A damaged log kept in an earlier page load is known at start-up, so the next one kept at the

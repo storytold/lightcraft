@@ -178,14 +178,26 @@ impl Backend {
 
     /// A whole file, or `None` if it doesn't exist.
     pub async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        self.read_with_limit(path, None).await
+    }
+
+    /// With a byte limit, return `None` if the file is too large or its size cannot be checked before reading.
+    pub async fn read_with_limit(&self, path: &str, max_bytes: Option<usize>) -> Result<Option<Vec<u8>>, String> {
         match self {
             Backend::Opfs(root) => {
                 let Some(h) = Self::opfs_file(root, path, false).await? else { return Ok(None) };
                 let file: web_sys::File = JsFuture::from(h.get_file()).await.map_err(err)?.unchecked_into();
+                if max_bytes.is_some_and(|limit| file.size() > limit as f64) {
+                    return Ok(None);
+                }
                 let buf = JsFuture::from(file.array_buffer()).await.map_err(err)?;
                 Ok(Some(Uint8Array::new(&buf).to_vec()))
             }
             Backend::Idb(db) => {
+                // IndexedDB exposes the size only after fetching the value.
+                if max_bytes.is_some() {
+                    return Ok(None);
+                }
                 let (_tx, store) = Self::idb_store(db, false)?;
                 let v = idb_req(&store.get(&path.into()).map_err(err)?).await?;
                 if v.is_undefined() || v.is_null() {
