@@ -193,7 +193,13 @@ fn trash(s: &mut Session, ids: &[u64]) -> Value {
 
 /// Move Files to Trash, with the files of disks that have no Trash allowed to be erased.
 fn try_erasing(s: &mut Session, ids: &[u64]) -> crate::Result<Value> {
-    job(s, ids, ids, &RealFs)
+    const C: &str = "photo.trashFiles";
+    let ids: Vec<_> = ids.iter().copied().map(PhotoId).collect();
+    let plan = TrashPlan::new(s, &ids, C)?;
+    let cancel = AtomicBool::new(false);
+    let survey = plan.survey(&cancel, None);
+    let erase = survey.no_trash_ids().collect();
+    plan.work(s, survey, &erase, &cancel, None)?.finish(s, C).result
 }
 
 fn select(s: &mut Session, ids: &[u64]) {
@@ -541,7 +547,7 @@ fn job(s: &mut Session, ids: &[u64], erase: &[u64], fs: &dyn MoveFs) -> crate::R
     let never = AtomicBool::new(false);
     let survey = plan.survey(&never, None);
     let erase: HashSet<PhotoId> = erase.iter().map(|i| PhotoId(*i)).collect();
-    plan.work(s, survey, &erase, &never, None, fs)?.finish(s, "photo.trashFiles").result
+    plan.work_with_fs(s, survey, &erase, &never, None, fs)?.finish(s, "photo.trashFiles").result
 }
 
 /// The disk, counting the checks asked of it.
@@ -613,7 +619,7 @@ fn erasing_checks_photos_of_the_same_name_reached_through_a_link() {
     let plan = TrashPlan::new(&s, &[gone], "photo.trashFiles").unwrap();
     let survey = plan.survey(&cancel, None);
     let stays = add(&mut s, &dir.at("elsewhere/link/b.jpg"));
-    let r = plan.work(&s, survey, &HashSet::from([gone]), &cancel, None, &RealFs).unwrap().finish(&mut s, "photo.trashFiles").result.unwrap();
+    let r = plan.work(&s, survey, &HashSet::from([gone]), &cancel, None).unwrap().finish(&mut s, "photo.trashFiles").result.unwrap();
     assert_eq!((r["removed"].as_u64(), r["erased"].as_u64(), r["shared"].as_u64()), (Some(1), Some(0), Some(1)), "{r}");
     assert!(exists(&b) && has(&s, stays), "the photo that stays still has its file");
 }
@@ -628,7 +634,7 @@ fn work_keeps_an_original_and_a_sidecar_for_owners_added_after_the_survey() {
     let plan = TrashPlan::new(&s, &ids, "photo.trashFiles").unwrap();
     let survey = plan.survey(&cancel, None);
     let (original_owner, sidecar_owner) = (add(&mut s, &a), add(&mut s, &dir.at("b.dng")));
-    let r = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap().finish(&mut s, "photo.trashFiles").result.unwrap();
+    let r = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap().finish(&mut s, "photo.trashFiles").result.unwrap();
     assert_eq!(r["shared"], 1, "{r}");
     assert_eq!(r["sidecarsLeft"], 1, "{r}");
     assert!(exists(&a) && !exists(&b) && exists(&sidecar));
@@ -640,7 +646,7 @@ fn photos_on_a_disk_without_a_trash_are_not_touched_before_the_question() {
     const C: &str = "photo.trashFiles";
     let never = AtomicBool::new(false);
     let nas_calls = |bin: &FolderBin| bin.calls.lock().unwrap().iter().filter(|p| under(p, "nas")).count();
-    // not erasing: the disk is named, its file not looked at
+    // Without consent, the file is reported before the Trash is asked to take it.
     let dir = Scratch::new("ask-first");
     let (far, near) = (dir.file("nas/a.jpg", "A"), dir.file("b.jpg", "B"));
     let first_bin = bin(&dir);
@@ -649,7 +655,7 @@ fn photos_on_a_disk_without_a_trash_are_not_touched_before_the_question() {
     let (ifar, inear) = (add(&mut s, &far), add(&mut s, &near));
     let plan = TrashPlan::new(&s, &[PhotoId(ifar), PhotoId(inear)], C).unwrap();
     let survey = plan.survey(&never, None);
-    let r = plan.work(&s, survey, &HashSet::new(), &never, None, &RealFs).unwrap().finish(&mut s, C).result.unwrap();
+    let r = plan.work(&s, survey, &HashSet::new(), &never, None).unwrap().finish(&mut s, C).result.unwrap();
     assert_eq!(nas_calls(&first_bin), 0, "{:?}", first_bin.calls.lock().unwrap());
     assert_eq!(r["noTrash"], json!([ifar]), "{r}");
     assert!(exists(&far) && has(&s, ifar) && !exists(&near) && !has(&s, inear));
@@ -1103,7 +1109,7 @@ fn a_stop_after_a_file_was_erased_lets_the_other_photos_of_that_file_leave() {
     let plan = TrashPlan::new(&s, &ids, C).unwrap();
     let survey = plan.survey(&AtomicBool::new(false), None);
     let erase: HashSet<PhotoId> = ids.iter().copied().collect();
-    let r = plan.work(&s, survey, &erase, &cancel, None, &RealFs).unwrap().finish(&mut s, C).result.unwrap();
+    let r = plan.work(&s, survey, &erase, &cancel, None).unwrap().finish(&mut s, C).result.unwrap();
     assert_eq!((r["removed"].as_u64(), r["erased"].as_u64(), r["stopped"].as_u64()), (Some(2), Some(1), Some(0)), "{r}");
     assert!(!exists(&file) && !has(&s, one) && !has(&s, two));
 }
@@ -1118,9 +1124,46 @@ impl Bin for EraseFailsOnce {
     fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
         self.inner.trash(path)
     }
+    fn trash_here(&self, folder: &Path) -> TrashHere {
+        self.inner.trash_here(folder)
+    }
     fn erase(&self, path: &Path) -> std::io::Result<()> {
         if self.asked.swap(true, Ordering::Relaxed) { std::fs::remove_file(path) } else { Err(std::io::Error::other("busy")) }
     }
+}
+
+#[test]
+fn an_unexpected_no_trash_requires_consent_for_the_ids_reported_by_the_attempt() {
+    struct UnknownTrash(FolderBin);
+
+    impl Bin for UnknownTrash {
+        fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+            self.0.trash(path)
+        }
+    }
+
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("unknown-trash");
+    let (asked, unasked) = (dir.file("nas/a.jpg", "A"), dir.file("nas/b.jpg", "B"));
+    let mut s = Session::new();
+    s.trash = Arc::new(UnknownTrash(FolderBin::default()));
+    let (one, two) = (PhotoId(add(&mut s, &asked)), PhotoId(add(&mut s, &unasked)));
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[one], C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    assert!(survey.no_trash_ids().next().is_none());
+    let consent = HashSet::from([one, two]);
+    let first = plan.work(&s, survey, &consent, &cancel, None).unwrap().finish(&mut s, C);
+    assert_eq!(first.result.unwrap()["noTrash"], json!([one.0]));
+    assert!(exists(&asked) && has(&s, one.0));
+    assert_eq!(first.retry_survey.no_trash_ids().collect::<Vec<_>>(), [one]);
+
+    let retry = TrashPlan::new(&s, &[one, two], C).unwrap();
+    let r = retry.work(&s, first.retry_survey, &consent, &cancel, None).unwrap().finish(&mut s, C).result.unwrap();
+    assert_eq!(r["erased"], 1, "{r}");
+    assert_eq!(r["noTrash"], json!([two.0]), "{r}");
+    assert!(!exists(&asked) && !has(&s, one.0));
+    assert!(exists(&unasked) && has(&s, two.0));
 }
 
 #[test]
@@ -1299,6 +1342,46 @@ impl Bin for CancelOnTrash {
 
 #[cfg(unix)]
 #[test]
+fn a_stop_after_a_failed_move_returns_the_failure_and_the_photos_left_to_process() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("stop-after-failure");
+    let (locked, next) = (dir.file("locked.jpg", "L"), dir.file("next.jpg", "N"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut s = Session::new();
+    s.trash = Arc::new(CancelOnTrash { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, cancel: cancel.clone() });
+    let ids = [PhotoId(add(&mut s, &locked)), PhotoId(add(&mut s, &next))];
+    let plan = TrashPlan::new(&s, &ids, C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    let r = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap().finish(&mut s, C).result.unwrap();
+    assert_eq!(r["stopped"], 1, "{r}");
+    assert_eq!(r["failed"][0]["id"], ids[0].0, "{r}");
+    assert_eq!(r["removed"], 0, "{r}");
+    assert!(ids.iter().all(|id| has(&s, id.0)) && exists(&locked) && exists(&next));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stop_after_moving_the_link_leaves_its_target_in_place() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("stop-after-link");
+    let target = dir.file("target.jpg", "A");
+    let link = dir.at("link.jpg");
+    std::os::unix::fs::symlink("target.jpg", &link).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut s = Session::new();
+    s.trash = Arc::new(CancelOnTrash { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, cancel: cancel.clone() });
+    let (target_id, link_id) = (PhotoId(add(&mut s, &target)), PhotoId(add(&mut s, &link)));
+    let plan = TrashPlan::new(&s, &[target_id, link_id], C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    let r = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap().finish(&mut s, C).result.unwrap();
+    assert_eq!(r["stopped"], 1, "{r}");
+    assert_eq!(r["trashed"], 1, "{r}");
+    assert!(has(&s, target_id.0) && exists(&target));
+    assert!(!has(&s, link_id.0) && std::fs::symlink_metadata(&link).is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn a_stop_right_after_a_file_went_lets_its_other_spelling_leave_with_it() {
     const C: &str = "photo.trashFiles";
     let dir = Scratch::new("stop-link");
@@ -1312,7 +1395,7 @@ fn a_stop_right_after_a_file_went_lets_its_other_spelling_leave_with_it() {
     let ids = [PhotoId(one), PhotoId(two)];
     let plan = TrashPlan::new(&s, &ids, C).unwrap();
     let survey = plan.survey(&AtomicBool::new(false), None);
-    let r = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap().finish(&mut s, C).result.unwrap();
+    let r = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap().finish(&mut s, C).result.unwrap();
     assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64(), r["stopped"].as_u64()), (Some(2), Some(1), Some(0)), "{r}");
     assert!(!has(&s, one) && !has(&s, two) && !exists(&real));
     assert!(exists(&sidecar));
@@ -1463,7 +1546,7 @@ fn a_retargeted_folder_with_no_trash_needs_new_erase_consent_for_every_file() {
     let survey = plan.survey(&cancel, None);
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(dir.at("nas/new"), &link).unwrap();
-    let r = plan.work(&s, survey, &HashSet::from(ids), &cancel, None, &RealFs).unwrap().finish(&mut s, "photo.trashFiles").result.unwrap();
+    let r = plan.work(&s, survey, &HashSet::from(ids), &cancel, None).unwrap().finish(&mut s, "photo.trashFiles").result.unwrap();
     assert_eq!(r["noTrash"], json!([ids[0].0, ids[1].0]), "{r}");
     assert_eq!(r["erased"], 0, "{r}");
     assert!(exists(&old) && exists(&a) && exists(&b));
@@ -1543,6 +1626,52 @@ fn moving_keeps_an_entry_used_by_a_differently_named_link_chain() {
 
 #[cfg(unix)]
 #[test]
+fn selected_link_chains_go_before_their_targets_in_either_selection_order() {
+    for erase in [false, true] {
+        for target_first in [false, true] {
+            let dir = Scratch::new("selected-chain");
+            let folder = if erase { "nas" } else { "album" };
+            let target = dir.file(&format!("{folder}/target.jpg"), "A");
+            let middle = dir.at(&format!("{folder}/middle.jpg"));
+            let start = dir.at(&format!("{folder}/start.jpg"));
+            std::os::unix::fs::symlink("target.jpg", &middle).unwrap();
+            std::os::unix::fs::symlink("middle.jpg", &start).unwrap();
+            let mut s = session(&dir);
+            let mut ids = [add(&mut s, &start), add(&mut s, &middle), add(&mut s, &target)];
+            if target_first {
+                ids.reverse();
+            }
+            let r = if erase { try_erasing(&mut s, &ids).unwrap() } else { trash(&mut s, &ids) };
+            assert_eq!(r[if erase { "erased" } else { "trashed" }], 3, "{r}");
+            assert!(ids.iter().all(|id| !has(&s, *id)));
+            assert!([&start, &middle, &target].iter().all(|path| std::fs::symlink_metadata(path).is_err()));
+            if !erase {
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(std::fs::read_to_string(&start).unwrap(), "A");
+                assert!(ids.iter().all(|id| has(&s, *id)));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_selected_symlink_that_stays_without_consent_keeps_its_selected_target() {
+    let dir = Scratch::new("unapproved-link");
+    let target = dir.file("nas/target.jpg", "A");
+    let link = dir.at("nas/link.jpg");
+    std::os::unix::fs::symlink("target.jpg", &link).unwrap();
+    let mut s = session(&dir);
+    let (target_id, link_id) = (add(&mut s, &target), add(&mut s, &link));
+    let r = job(&mut s, &[target_id, link_id], &[target_id], &RealFs).unwrap();
+    assert_eq!(r["shared"], 1, "{r}");
+    assert_eq!(r["noTrash"], json!([link_id]), "{r}");
+    assert!(!has(&s, target_id) && has(&s, link_id));
+    assert!(exists(&link) && exists(&target));
+}
+
+#[cfg(unix)]
+#[test]
 fn an_owner_added_after_work_can_use_a_chain_of_moved_entries() {
     const C: &str = "photo.trashFiles";
     let dir = Scratch::new("late-linked-owner");
@@ -1555,7 +1684,7 @@ fn an_owner_added_after_work_can_use_a_chain_of_moved_entries() {
     let cancel = AtomicBool::new(false);
     let plan = TrashPlan::new(&s, &ids, C).unwrap();
     let survey = plan.survey(&cancel, None);
-    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap();
     assert_eq!(in_bin(&dir).len(), 3);
 
     let alias = dir.at("new.jpg");
@@ -1581,7 +1710,7 @@ fn a_photo_relinked_after_work_keeps_its_sidecar() {
     let cancel = AtomicBool::new(false);
     let plan = TrashPlan::new(&s, &[id], C).unwrap();
     let survey = plan.survey(&cancel, None);
-    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap();
     assert!(!exists(&sidecar));
 
     s.commit(
@@ -1623,7 +1752,7 @@ fn a_photo_relinked_while_the_files_moved_stays_with_its_new_file() {
     let ids = [PhotoId(ia), PhotoId(ib)];
     let plan = TrashPlan::new(&s, &ids, C).unwrap();
     let survey = plan.survey(&AtomicBool::new(false), None);
-    let work = plan.work(&s, survey, &HashSet::new(), &AtomicBool::new(false), None, &RealFs).unwrap();
+    let work = plan.work(&s, survey, &HashSet::new(), &AtomicBool::new(false), None).unwrap();
     assert!(!exists(&a) && !exists(&sidecar), "the files moved");
     // another command links the photo to another file before the work is committed
     s.commit(
@@ -1647,7 +1776,7 @@ fn a_photo_relinked_while_the_files_moved_stays_with_its_new_file() {
     let ids = [PhotoId(one), PhotoId(two)];
     let plan = TrashPlan::new(&s, &ids, C).unwrap();
     let survey = plan.survey(&AtomicBool::new(false), None);
-    let work = plan.work(&s, survey, &HashSet::new(), &AtomicBool::new(false), None, &RealFs).unwrap();
+    let work = plan.work(&s, survey, &HashSet::new(), &AtomicBool::new(false), None).unwrap();
     s.commit(
         "Relink",
         Op::Relink { id: PhotoId(one), file_name: "n.jpg".into(), source: Source::File { path: new.clone() }, format: None, kind: None },
@@ -1673,12 +1802,12 @@ fn trash_handoffs_require_the_original_library_even_with_matching_records() {
 
     let plan = TrashPlan::new(&source, &[id], C).unwrap();
     let survey = plan.survey(&cancel, None);
-    assert!(plan.work(&other, survey, &HashSet::new(), &cancel, None, &RealFs).is_err());
+    assert!(plan.work(&other, survey, &HashSet::new(), &cancel, None).is_err());
     assert!(exists(&path) && in_bin(&dir).is_empty());
 
     let plan = TrashPlan::new(&source, &[id], C).unwrap();
     let survey = plan.survey(&cancel, None);
-    let work = plan.work(&source, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+    let work = plan.work(&source, survey, &HashSet::new(), &cancel, None).unwrap();
     other.media.availability.run_in_background(Arc::new(|| {}));
     assert!(other.media.availability.sweep(vec![path.clone()]));
     wait_for("the other library's sweep", || other.media.availability.is_gone(&path));
@@ -1704,7 +1833,7 @@ fn compensation_retries_only_files_it_could_not_put_back() {
         let cancel = AtomicBool::new(false);
         let plan = TrashPlan::new(&s, &[id], C).unwrap();
         let survey = plan.survey(&cancel, None);
-        let work = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+        let work = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap();
 
         if refuse_commit {
             // A malformed folder can arrive with photo members. Changing it while leaving a
@@ -1751,7 +1880,7 @@ fn compensation_waits_for_a_retargeted_parent_link_to_point_back() {
     let cancel = AtomicBool::new(false);
     let plan = TrashPlan::new(&s, &[id], C).unwrap();
     let survey = plan.survey(&cancel, None);
-    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap();
     s.commit("Relink", Op::Relink { id, file_name: "b.jpg".into(), source: Source::File { path: replacement }, format: None, kind: None }).unwrap();
     std::fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink(dir.at("other"), &link).unwrap();
@@ -1780,7 +1909,7 @@ fn partial_trash_commit_replays_only_the_files_of_photos_that_left() {
         let cancel = AtomicBool::new(false);
         let plan = TrashPlan::new(&s, &[ia, ib, first, second], C).unwrap();
         let survey = plan.survey(&cancel, None);
-        let work = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+        let work = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap();
         assert_eq!(in_bin(&dir).len(), 4);
         if blocked {
             std::fs::write(&a, "IN THE WAY").unwrap();
@@ -1839,7 +1968,7 @@ fn a_failed_album_rollback_does_not_give_history_files_of_restored_photos() {
     let cancel = AtomicBool::new(false);
     let plan = TrashPlan::new(&s, &[id], C).unwrap();
     let survey = plan.survey(&cancel, None);
-    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap();
     let finished = work.finish_with_commit(&mut s, C, |s, label, op| {
         let Op::Batch { mut ops } = op else { panic!("expected a deletion batch") };
         // The missing photo rejects the batch after the deletion. Rollback restores the
@@ -1864,7 +1993,7 @@ fn sidecars_left_by_an_erase_are_reported_when_the_relinked_record_stays() {
     let cancel = AtomicBool::new(false);
     let plan = TrashPlan::new(&s, &[id], "photo.trashFiles").unwrap();
     let survey = plan.survey(&cancel, None);
-    let work = plan.work(&s, survey, &HashSet::from([id]), &cancel, None, &RealFs).unwrap();
+    let work = plan.work(&s, survey, &HashSet::from([id]), &cancel, None).unwrap();
     s.commit("Relink", Op::Relink { id, file_name: "b.jpg".into(), source: Source::File { path: replacement }, format: None, kind: None }).unwrap();
     let r = work.finish(&mut s, "photo.trashFiles").result.unwrap();
     assert_eq!(r["removed"], 0, "{r}");
