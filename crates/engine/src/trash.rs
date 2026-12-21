@@ -11,7 +11,7 @@
 //! A disk without a Trash (many network shares) answers [`BinError::NoTrash`]: the file stays,
 //! and only an explicit second question may erase it ([`Bin::erase`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -469,13 +469,20 @@ fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, bool) {
     }
 }
 
-/// Whether another file may use `sidecar`, or its folder can't be listed (one listing per folder).
-fn used_beside(listings: &mut HashMap<PathBuf, Listing>, sidecar: &Path) -> bool {
-    let Some(folder) = sidecar.parent() else { return true };
-    match listings.entry(folder.to_path_buf()).or_insert_with(|| list(folder)) {
-        Some(entries) => another_uses(entries, sidecar),
-        None => true,
-    }
+/// Index names and stems once per folder after redo has moved all originals.
+/// If the folder cannot be listed, leave its sidecars alone.
+fn used_beside(folders: &mut HashMap<PathBuf, Option<HashSet<String>>>, sidecar: &Path) -> bool {
+    let (Some(folder), Some(stem)) = (sidecar.parent(), sidecar.file_stem()) else { return true };
+    let owners = folders.entry(folder.to_path_buf()).or_insert_with(|| {
+        let mut names = HashSet::new();
+        for (name, file) in list(folder)? {
+            if file {
+                names.extend(sidecar_owner_names(Path::new(&name)));
+            }
+        }
+        Some(names)
+    });
+    owners.as_ref().is_none_or(|names| names.contains(&stem.to_string_lossy().to_lowercase()))
 }
 
 impl TrashStep {
@@ -484,7 +491,7 @@ impl TrashStep {
     /// when not everything could be done, a sentence saying what was not. It never fails as a
     /// whole: the catalog step goes ahead, and a photo whose file did not come back shows as
     /// missing.
-    pub(crate) fn run(&self, bin: &dyn Bin, library_uses: &dyn Fn(&Path) -> bool) -> Ran {
+    pub(crate) fn run(&self, bin: &dyn Bin, mut library_uses: impl FnMut(&Path) -> bool) -> Ran {
         match self {
             TrashStep::PutBack(list) => {
                 let (mut undone, mut back, mut returned) = (Undone::default(), Vec::new(), Vec::with_capacity(list.len()));
@@ -519,7 +526,7 @@ impl TrashStep {
                     states.push(state);
                     next.push(Taken { original, sidecars: Vec::new(), aliases: g.aliases.clone() });
                 }
-                let mut listings: HashMap<PathBuf, Listing> = HashMap::new();
+                let mut listings = HashMap::new();
                 for ((g, state), taken) in groups.iter().zip(&states).zip(&mut next) {
                     for place in &g.sidecars {
                         let t = match place {
@@ -583,19 +590,6 @@ pub(crate) fn list(folder: &Path) -> Listing {
         out.push((entry.file_name(), file));
     }
     Some(out)
-}
-
-/// Whether a file in `entries` (a folder's listing) may use `sidecar` (`S.xmp`). A sidecar is
-/// `S`'s when a file is named `S` (`IMG_1.jpg.xmp` for `IMG_1.jpg`) and the sidecar of everything
-/// whose name without its extension is `S` (`IMG_1.xmp` for `IMG_1.dng`, `IMG_1.mov`…: other
-/// apps write those for files LightCraft does not import). So another file may use it when one
-/// in the folder, other than a sidecar, is named `S` or has the stem `S`.
-fn another_uses(entries: &[(OsString, bool)], sidecar: &Path) -> bool {
-    let Some(of) = sidecar.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else { return true };
-    entries
-        .iter()
-        .filter(|(entry, file)| *file && Some(entry.as_os_str()) != sidecar.file_name())
-        .any(|(entry, _)| sidecar_owner_names(Path::new(entry)).any(|name| name == of))
 }
 
 /// The names of the sidecars a file may own, without the sidecar extension.
@@ -1974,7 +1968,7 @@ mod tests {
             taken(in_trash(&b), vec![trashed(&c, Whereabouts::InTrash)]),
             taken(trashed(&x, Whereabouts::Erased), vec![trashed(&e, Whereabouts::InPlace { mark: None })]),
         ]);
-        let ran = step.run(&bin, &|_| false);
+        let ran = step.run(&bin, |_| false);
         assert_eq!(
             ran.note.as_deref(),
             Some(
@@ -1991,7 +1985,7 @@ mod tests {
                 Returned { original: Place::Out(trashed(&x, Whereabouts::Erased)), sidecars: vec![Place::Back(restored(&e))], aliases: vec![] },
             ]
         );
-        let again = ran.next.run(&bin, &|_| false);
+        let again = ran.next.run(&bin, |_| false);
         assert_eq!(again.note, None);
         let TrashStep::PutBack(list) = &again.next else { panic!("{:?}", again.next) };
         assert_eq!(
@@ -2022,7 +2016,7 @@ mod tests {
             Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] },
             Returned { original: Place::Out(trashed(&x, Whereabouts::InTrash)), sidecars: vec![], aliases: vec![] },
         ]);
-        let ran = step.run(&bin, &|_| false);
+        let ran = step.run(&bin, |_| false);
         assert_eq!(ran.note.as_deref(), Some("3 files could not be moved to the Trash and stay where they were"));
         let TrashStep::PutBack(list) = &ran.next else { panic!("{:?}", ran.next) };
         let in_place = |p: &str| trashed(p, Whereabouts::InPlace { mark: None });
@@ -2038,7 +2032,7 @@ mod tests {
         let calls = bin.calls.lock().unwrap().clone();
         assert_eq!(calls, [format!("trash {a}"), format!("trash {b}"), format!("trash {c}")], "the sidecar of a file that stayed is not offered");
         let one = FakeBin { refuse: vec![c.clone()], ..Default::default() };
-        let ran = TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] }]).run(&one, &|_| false);
+        let ran = TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] }]).run(&one, |_| false);
         assert_eq!(ran.note.as_deref(), Some("1 file could not be moved to the Trash and stays where it was"));
     }
 
@@ -2055,7 +2049,7 @@ mod tests {
         let step = TrashStep::Again(vec![group(&a, &ax), group(&b, &bx), group(&c, &cx)]);
         // b.xmp may be used by a photo of the library
         let b_text = bx.clone();
-        let ran = step.run(&bin, &|p| p == Path::new(&b_text));
+        let ran = step.run(&bin, |p| p == Path::new(&b_text));
         assert_eq!(ran.note.as_deref(), Some("2 sidecars stay: another file may use them"));
         let TrashStep::PutBack(list) = &ran.next else { panic!("{:?}", ran.next) };
         let in_place = |p: &str| trashed(p, Whereabouts::InPlace { mark: None });

@@ -38,8 +38,8 @@ use crate::sidecar::{SidecarNaming, sidecar_path};
 use crate::trash::{Bin, BinError, Place, Taken, TrashHere, TrashStep, Trashed, Undone, Whereabouts, list, sidecar_owner_names};
 use crate::{EngineError, Result, Session};
 
-/// From this many originals gone from one folder, the folder is listed once instead of probed per
-/// photo: a cold SMB listing took a median 98 ms, one photo's 4 sidecar probes 12 ms (2026-10-20).
+/// Below this threshold, probe first to avoid listing folders without sidecars. A match
+/// still needs a listing for its exact spelling and to check for other owners.
 const LIST_FOLDER_AT: usize = 8;
 
 /// What a panic in the work is reported as.
@@ -391,20 +391,22 @@ fn real_entry(folders: &HashMap<PathBuf, Option<PathBuf>>, path: &Path) -> Optio
     Some(folders.get(path.parent()?)?.as_ref()?.join(path.file_name()?))
 }
 
-/// Whether a photo that stays in the library may use `sidecar`: one in its folder (any letter
-/// case) whose file is named like the sidecar's stem or has it as its stem. Asked at a redo, once
-/// the catalog step is done.
-pub(crate) fn library_holds(s: &Session, sidecar: &Path) -> bool {
-    // (a name that is not text is not one a photo's path has: nothing can be told, so it stays)
-    let (Some(text), Some(of)) = (sidecar.to_str(), sidecar.file_stem().map(|n| n.to_string_lossy().to_lowercase())) else { return true };
-    let Some(key) = photo_folder_index_key(text) else { return true };
+/// Recheck the catalog after redo, indexing each sidecar folder only once for this step.
+pub(crate) fn library_holds(s: &Session) -> impl FnMut(&Path) -> bool + '_ {
+    let mut indexed = HashSet::new();
     let mut kept = Kept::default();
-    for id in s.catalog.photos_in_folder_any_case(&key) {
-        if let Some(path) = file_of(s, id) {
-            kept.add_under(&key, Path::new(path));
+    move |sidecar| {
+        let (Some(text), Some(stem)) = (sidecar.to_str(), sidecar.file_stem()) else { return true };
+        let Some(key) = photo_folder_index_key(text) else { return true };
+        if indexed.insert(key.clone()) {
+            for id in s.catalog.photos_in_folder_any_case(&key) {
+                if let Some(path) = file_of(s, id) {
+                    kept.add_under(&key, Path::new(path));
+                }
+            }
         }
+        kept.holds(&key, &stem.to_string_lossy().to_lowercase())
     }
-    kept.holds(&key, &of)
 }
 
 /// An original that went, to the Trash or erased.
