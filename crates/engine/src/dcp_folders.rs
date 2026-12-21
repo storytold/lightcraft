@@ -477,6 +477,9 @@ pub struct DcpFolders {
     /// A scan under way: its index lands here.
     pending: Option<Mutex<Receiver<Index>>>,
     loaded: Mutex<Vec<LoadedCameraProfile>>,
+    /// Fingerprints of indexed files found changed or unreadable since the scan ([`Self::usable_fingerprint`]): they
+    /// render without their profile, as a scan will say.
+    gone: Mutex<std::collections::HashSet<u64>>,
 }
 
 impl DcpFolders {
@@ -567,6 +570,7 @@ impl DcpFolders {
         }
         self.snapshot = Arc::new(Snapshot::hiding(index, &self.settings.hidden));
         self.loaded.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.gone.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// Hide (`hide`) or show again the profiles of `ids`, and save the choice. Their files are never touched.
@@ -605,6 +609,25 @@ impl DcpFolders {
         Ok(())
     }
 
+    /// What a render adds to its cache key for `entry`: its fingerprint while the profile can be used, 0 when its file
+    /// changed or went since the scan (the render then has no profile, [`Self::load`]). A profile not parsed yet is
+    /// checked against the file's size and time; one parsed is the bytes the key names, whatever the file does later.
+    pub fn usable_fingerprint(&self, entry: &Entry) -> u64 {
+        if self.gone.lock().unwrap_or_else(PoisonError::into_inner).contains(&entry.fingerprint) {
+            return 0;
+        }
+        if self.loaded.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|l| l.fingerprint == entry.fingerprint) {
+            return entry.fingerprint;
+        }
+        match std::fs::metadata(&entry.path) {
+            Ok(m) if m.len() == entry.size && modified_ns(&m) == entry.modified => entry.fingerprint,
+            _ => {
+                self.gone.lock().unwrap_or_else(PoisonError::into_inner).insert(entry.fingerprint);
+                0
+            }
+        }
+    }
+
     /// The parsed profile of `entry` (read from its file the first time; `None` when it can no longer be read, or
     /// holds other bytes than when it was indexed).
     pub fn load(&self, entry: &Entry) -> Option<LoadedCameraProfile> {
@@ -614,8 +637,11 @@ impl DcpFolders {
             loaded.push(l.clone());
             return Some(l);
         }
-        let bytes = lightcraft_raw::dcp::read_dcp(Path::new(&entry.path)).ok()?;
-        let l = LoadedCameraProfile::parse(&bytes).ok().filter(|l| l.fingerprint == entry.fingerprint)?;
+        let parsed = lightcraft_raw::dcp::read_dcp(Path::new(&entry.path)).ok().and_then(|b| LoadedCameraProfile::parse(&b).ok());
+        let Some(l) = parsed.filter(|l| l.fingerprint == entry.fingerprint) else {
+            self.gone.lock().unwrap_or_else(PoisonError::into_inner).insert(entry.fingerprint);
+            return None;
+        };
         if loaded.len() >= LOADED {
             loaded.remove(0);
         }

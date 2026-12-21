@@ -436,3 +436,17 @@ fn a_folder_profile_made_for_one_camera_does_not_fit_a_photo_from_another() {
     assert!(!s.profile_fits_camera(&nikon, lightcraft_pipeline::imported::PhotoCamera::new("Canon", "Canon EOS R5")));
     assert!(s.profile_fits_camera(&nikon, lightcraft_pipeline::imported::PhotoCamera::default()), "a photo whose camera isn't recorded fits any");
 }
+
+#[test]
+fn a_profile_file_replaced_after_the_scan_leaves_the_render_keys_at_once() {
+    let root = temp_dir("replaced-file");
+    fill(&root);
+    let f = folders(&root);
+    let e = f.snapshot.for_camera("SONY ILCE-7M4", DEFAULT)[0].clone();
+    assert_eq!(f.usable_fingerprint(&e), e.fingerprint);
+    // other bytes under the same name, before the profile was ever loaded: the render has no profile, and its key says so
+    std::fs::write(&e.path, profile("Sony ILCE-7M4", DEFAULT, 1.9)).unwrap();
+    assert_eq!(f.usable_fingerprint(&e), 0);
+    assert!(f.load(&e).is_none());
+    assert_eq!(f.usable_fingerprint(&e), 0, "and stays so until a scan reads the file again");
+}

@@ -576,12 +576,12 @@ impl MediaCache {
                 .camera_profiles
                 .get(profile_id)
                 .map(|d| d.fingerprint)
-                .or_else(|| self.dcp_folders.snapshot.by_id(profile_id).map(|e| e.fingerprint))
+                .or_else(|| self.dcp_folders.snapshot.by_id(profile_id).map(|e| self.dcp_folders.usable_fingerprint(e)))
                 .unwrap_or(0);
         }
         let creative = self.imported_profiles.fingerprint_for(profile_id, crate::presets::photo_camera(&p.meta));
         match self.auto_camera_profile(p) {
-            Some(e) => Hasher128::new().u64(creative).u64(e.fingerprint).finish().0 as u64,
+            Some(e) => Hasher128::new().u64(creative).u64(self.dcp_folders.usable_fingerprint(e)).finish().0 as u64,
             None => creative,
         }
     }
