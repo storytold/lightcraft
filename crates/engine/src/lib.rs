@@ -1580,16 +1580,18 @@ impl Session {
     }
 
     /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
-    /// depends on the state the previous one left). They stay apart when one of them moved a folder or was applied in
-    /// part, or when the files they moved can't each be moved back by one move as undoing them one by one would
-    /// ([`Session::merged_stem_shares`]).
+    /// depends on the state the previous one left). They stay apart when one of them moved a folder, was applied in
+    /// part or switched the sort ([`UndoEntry::sort`]: a merged step has no one sort to put back), or when the files
+    /// they moved can't each be moved back by one move as undoing them one by one would ([`Session::merged_stem_shares`]).
     pub fn merge_undo(&mut self, n: usize, label: &str) {
         if n < 2 || n > self.undo.len() {
             return;
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
-        // Folder moves, partially applied file steps and lossless conversions stay on their own.
-        if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces.is_some()) {
+        // Folder moves, partially applied file steps, lossless conversions and sort switches stay on their own.
+        if entries.iter().any(|e| {
+            e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces.is_some() || e.sort.is_some()
+        }) {
             return;
         }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };

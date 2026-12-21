@@ -111,6 +111,26 @@ fn undoing_the_move_that_switched_to_custom_brings_the_sort_back() {
     assert_eq!(shown(&mut s), moved);
 }
 
+/// A command that folds its steps into one (a Lightroom catalog import, which folds every step since it began)
+/// keeps the move that switched to Custom Order apart, so undoing them still brings the sort back.
+#[test]
+fn a_folded_group_keeps_the_sort_switch_apart() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+    let sort = s.sort;
+    let steps = s.undo.len();
+    let o = shown(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+    s.execute("photo.rate", &json!({"ids": [o[1]], "rating": 3})).unwrap();
+    s.merge_undo(s.undo.len() - steps, "Import");
+    while s.undo.len() > steps {
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    assert_eq!(s.sort, sort);
+    assert_eq!(shown(&mut s), o);
+}
+
 /// A sort chosen after the move is the person's: undoing the move leaves it.
 #[test]
 fn undoing_the_move_keeps_a_sort_chosen_since() {
