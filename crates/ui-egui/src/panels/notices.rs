@@ -58,6 +58,7 @@ impl Notice {
             LibraryWarningKind::Upgraded => LIBRARY_UPGRADED,
             LibraryWarningKind::Unlocked => LIBRARY_NOT_LOCKED,
             LibraryWarningKind::Settings => SETTINGS_FILE_PROBLEM,
+            LibraryWarningKind::SettingsNotSaved => return Self::new(SETTINGS_NOT_SAVED, crate::i18n::tr(&warning.text)),
             LibraryWarningKind::MapSource => MAP_SOURCE_UNAVAILABLE,
             LibraryWarningKind::Sidecars => return Self::new("XMP sidecars not written", crate::i18n::tr(&warning.text)),
         };

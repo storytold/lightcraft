@@ -794,6 +794,11 @@ fn a_view_change_stops_the_background_build_for_the_old_view() {
     assert!(wait_finished(&b));
     s.prep_tick(mode, None, false);
     assert!(same_build(&s, &b) && s.prep_retry_in().is_some(), "the new view is still settling");
+    let deadline = s.prep.not_before.unwrap();
+    let expired = deadline + std::time::Duration::from_millis(1);
+    assert_eq!(s.prep_retry_in_at(expired), Some(std::time::Duration::ZERO), "the deadline passed after the tick observed the wait");
+    s.defer_prep(mode);
+    assert_eq!(s.prep_retry_in_at(expired), None, "a tick that did not wait clears the wake");
     s.prep.not_before = Some(web_time::Instant::now());
     s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: ids[4] }).unwrap();
     s.prep_tick(mode, None, false);
@@ -840,10 +845,13 @@ fn an_unfinished_build_reopens_in_the_grid_and_skips_cached_previews() {
     s.prep_tick(mode, None, false);
     assert!(s.prep_waits_for_denoise_index() && s.prep_retry_in().is_some());
     assert_eq!(s.prep.planned, 0, "no preview keys are planned before denoise indexing");
+    let expired = s.prep.index_retry_at.unwrap() + std::time::Duration::from_millis(1);
+    assert_eq!(s.prep_retry_in_at(expired), Some(std::time::Duration::ZERO), "an expired index wait still wakes the next tick");
     // This host only ticks prep. Let the fallback index denoised pictures.
     s.prep.index_retry_at = Some(web_time::Instant::now());
     s.prep_tick(mode, None, false);
     assert!(!s.denoise_index_pending() && !s.prep_waits_for_denoise_index());
+    assert_eq!(s.prep_retry_in_at(expired), None, "indexing clears the wake");
     assert!(s.prep_planning() && s.preview_build.is_none(), "the grid only plans a slice");
     assert_eq!(s.prep.markers, 0, "no synchronous marker pass, even with prior prepared views");
     for _ in 0..ids.len() {
@@ -1798,8 +1806,14 @@ fn a_library_opened_after_a_stopped_build_is_prepared() {
 #[test]
 fn a_failed_stop_save_still_allows_close_and_switch() {
     use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+    use crate::library::LibraryWarningKind;
 
-    for (switch, recover) in [(false, false), (false, true), (true, false), (true, true)] {
+    for (switch, recover, command, all) in [
+        (false, false, "library.cancelPreviews", false),
+        (false, true, "activity.cancel", false),
+        (true, false, "activity.cancel", true),
+        (true, true, "activity.cancel", false),
+    ] {
         let (mut s, root, ids) = library("prep-stop-save-retry", 4);
         let gate = ReleaseOnDrop(PreviewGate::new());
         test_gate::install(gate.0.clone());
@@ -1808,16 +1822,37 @@ fn a_failed_stop_save_still_allows_close_and_switch() {
         assert!(gate.0.wait_entered(1));
         let row = prep_rows(&s).pop().expect("the automatic worker's row");
         assert!(saved_unfinished(&root));
+        let _ = s.take_library_notices();
 
         let prefs = root.join("lib/prefs.json");
         let backup = prefs.with_extension("bak");
         std::fs::rename(&prefs, &backup).unwrap();
         std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+        let export = s.activity.start("export", "Exporting", crate::activity::Cancel::Yes);
+        let unrelated = s.execute("activity.cancel", &json!({"id": export.id()})).unwrap();
+        assert!(unrelated.get("warnings").is_none() && s.prep.unfinished, "an unrelated stop leaves preparation alone");
+        assert!(s.take_library_notices().is_empty());
+        drop(export);
         let prefs_error = !switch && recover;
         if prefs_error {
             s.save_prefs().unwrap_err();
         }
-        s.execute("activity.cancel", &json!({"id": row.id})).unwrap();
+        let params = if command == "library.cancelPreviews" {
+            json!({})
+        } else if all {
+            json!({"all": true})
+        } else {
+            json!({"id": row.id})
+        };
+        let stopped = s.execute(command, &params).unwrap();
+        assert!(build.cancel.load(Ordering::Relaxed), "the worker received the stop");
+        assert_eq!(stopped["warnings"], json!([crate::prep::PREP_STOP_WARNING]));
+        let notices = s.take_library_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, LibraryWarningKind::SettingsNotSaved);
+        assert_eq!(notices[0].text, crate::prep::PREP_STOP_WARNING);
+        let repeated = s.execute("library.cancelPreviews", &json!({})).unwrap();
+        assert!(repeated.get("warnings").is_none() && s.take_library_notices().is_empty(), "a pending retry does not warn again");
         assert!(!s.prep.unfinished);
         if prefs_error {
             assert!(s.unsaved().is_some(), "stopping the worker preserves an earlier preferences error");

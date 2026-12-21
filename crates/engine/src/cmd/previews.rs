@@ -1436,15 +1436,27 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(s.prep_json())
             }
         ),
-        cmd!("library.cancelPreviews", "Cancel Preview Build", [], None, "{}", always, |s, _| {
-            // Choose one target before signalling the worker, which can finish immediately.
-            if let Some(b) = s.preview_build.as_ref().filter(|b| b.running()).cloned() {
-                s.cancel_preview_build(&b);
-            } else {
-                s.cancel_prep_plan();
+        cmd!(
+            "library.cancelPreviews",
+            "Cancel Preview Build",
+            [],
+            None,
+            "{} → as library.previewProgress, with warnings if the stop could not be saved",
+            always,
+            |s, _| {
+                // Choose one target before signalling the worker, which can finish immediately.
+                let warned = if let Some(b) = s.preview_build.as_ref().filter(|b| b.running()).cloned() {
+                    s.cancel_preview_build(&b)
+                } else {
+                    s.cancel_prep_plan()
+                };
+                let mut result = s.preview_build.as_ref().map_or(Value::Null, |b| b.json());
+                if warned {
+                    result["warnings"] = json!([crate::prep::PREP_STOP_WARNING]);
+                }
+                Ok(result)
             }
-            Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
-        }),
+        ),
     ]
 }
 

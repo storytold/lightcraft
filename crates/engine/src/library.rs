@@ -592,6 +592,8 @@ pub enum LibraryWarningKind {
     MapSource,
     /// XMP writes in the library being left could not finish.
     Sidecars,
+    /// A preferences write failed for a change that still took effect in this session.
+    SettingsNotSaved,
 }
 
 /// A warning about the open library: what it is about, and the text to show.
@@ -972,7 +974,7 @@ impl Session {
     }
 
     fn save_before_switch(&mut self) -> Result<()> {
-        self.record_prep_cancellation();
+        let _ = self.record_prep_cancellation();
         // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
         if !self.pending_log.is_empty()
             && let Err(e) = self.persist_changes()
@@ -1526,7 +1528,7 @@ impl Session {
         if self.library.is_none() {
             return Ok(());
         }
-        self.record_prep_cancellation();
+        let _ = self.record_prep_cancellation();
         let _ = self.end_interaction();
         let persisted = self.persist_changes();
         self.save_view();
@@ -1821,8 +1823,8 @@ impl Session {
     }
 
     /// Warnings about the open library not handed out yet: its settings files, an upgrade that
-    /// kept the files it was, a lock that couldn't be taken, and a saved map source that can't be
-    /// used (the UI shows each once; the CLI and MCP print them on stderr).
+    /// kept the files it was, a lock that couldn't be taken, a saved map source that can't be
+    /// used, or a stop that could not be saved (the UI shows each once; the CLI and MCP print them on stderr).
     pub fn take_library_warnings(&mut self) -> Vec<String> {
         self.take_library_notices().into_iter().map(|w| w.text).collect()
     }
