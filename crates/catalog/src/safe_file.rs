@@ -312,7 +312,9 @@ pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
 }
 
 /// Publish complete files in order. The caller holds the export lock across publication
-/// and rollback. Keep each handle even when the rename fallback consumes the temp name.
+/// and rollback. Keep each handle even when the rename fallback consumes the temp name. When
+/// a publish fails, every earlier file that still is ours is removed and the publish error is
+/// returned with its kind (`AlreadyExists` included), noting any file that could not be removed.
 pub fn write_new_group(files: &[(&Path, &[u8])]) -> io::Result<()> {
     let mut staged = Vec::new();
     let result = (|| {
@@ -324,13 +326,18 @@ pub fn write_new_group(files: &[(&Path, &[u8])]) -> io::Result<()> {
         }
         for (i, (tmp, path, _)) in staged.iter().enumerate() {
             if let Err(error) = publish_new(tmp, path) {
+                // Finish the whole rollback and keep the publish error (its kind drives
+                // Unique and Skip); only note members that could not be removed.
+                let mut stuck = Vec::new();
                 for (_, path, file) in staged[..i].iter().rev() {
-                    if !names_handle(path, file) {
-                        return Err(io::Error::other(format!("{} changed during export", path.display())));
+                    if names_handle(path, file) && fs::remove_file(path).is_err() {
+                        stuck.push(path.display().to_string());
                     }
-                    fs::remove_file(path)?;
                 }
-                return Err(error);
+                if stuck.is_empty() {
+                    return Err(error);
+                }
+                return Err(io::Error::new(error.kind(), format!("{error}; could not remove {}", stuck.join(", "))));
             }
         }
         Ok(())

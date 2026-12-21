@@ -83,7 +83,8 @@ fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
 }
 
 /// Serialize native Overwrite with group publication and rollback. A lock on the
-/// sidecar itself would move with the old file when Overwrite replaces it.
+/// sidecar itself would move with the old file when Overwrite replaces it. Only creating the
+/// folder can fail: where the lock can't be taken the export goes on without it.
 fn prepare_folder(path: &std::path::Path, exclusive: bool) -> std::io::Result<Option<std::fs::File>> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -91,16 +92,23 @@ fn prepare_folder(path: &std::path::Path, exclusive: bool) -> std::io::Result<Op
         return Ok(None);
     }
     #[cfg(unix)]
-    let lock = std::fs::File::open(dir)?;
+    let lock = std::fs::File::open(dir);
     // Windows cannot lock a directory handle. Share a persistent lock across the
     // user's desktop and CLI processes without leaving artifacts in export folders.
     #[cfg(not(unix))]
-    let (lock, _) = lightcraft_catalog::safe_file::open_or_create_regular(
+    let lock = lightcraft_catalog::safe_file::open_or_create_regular(
         &std::env::temp_dir().join("lightcraft-export.lock"),
         std::fs::OpenOptions::new().read(true).write(true),
-    )?;
-    lock.lock()?;
-    Ok(Some(lock))
+    )
+    .map(|(file, _)| file);
+    // Like the library lock, go on unlocked where locking is unsupported or not permitted.
+    match lock.and_then(|l| l.lock().map(|()| l)) {
+        Ok(l) => Ok(Some(l)),
+        Err(e) => {
+            log::warn!("export to {}: can't lock ({e}); writing without protection against a concurrent export", dir.display());
+            Ok(None)
+        }
+    }
 }
 
 /// Publish the image last so it only appears once its sidecars are in place.
