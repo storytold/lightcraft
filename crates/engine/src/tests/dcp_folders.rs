@@ -311,7 +311,7 @@ fn a_cameras_only_profile_is_its_default_and_of_several_the_first_name_listed_it
     fill(&dir);
     std::fs::write(dir.join("soft.dcp"), profile("Sony ILCE-7M4", "Soft Muted", 1.3)).unwrap();
     std::fs::write(dir.join("plus.dcp"), profile("Sony ILCE-7M4", "Everyday Plus", 1.4)).unwrap();
-    let snap = Snapshot::new(scan(&[dir.to_path_buf()], &Index::default()));
+    let snap = Snapshot::new(scan(std::slice::from_ref(&*dir), &Index::default()));
     let pick = |camera: &str, names: &str| snap.default_for(camera, names).map(|e| e.name.clone());
     // one profile: that one, whatever the names
     assert_eq!(pick("NIKON CORPORATION NIKON Z 8", "").as_deref(), Some(DEFAULT));
