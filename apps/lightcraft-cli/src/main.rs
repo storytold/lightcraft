@@ -1167,7 +1167,10 @@ fn places(args: &[String]) -> Result<(), String> {
             "--input" => input = Some(std::path::PathBuf::from(take_value(args, &mut i, "--input")?)),
             "--out" => out = Some(std::path::PathBuf::from(take_value(args, &mut i, "--out")?)),
             "--min-pop" => o.min_pop = take_value(args, &mut i, "--min-pop")?.parse().map_err(|_| "--min-pop is a whole number")?,
-            "--aliases" => o.aliases = take_value(args, &mut i, "--aliases")?.parse().map_err(|_| "--aliases is a whole number")?,
+            "--aliases" => {
+                o.aliases =
+                    take_value(args, &mut i, "--aliases")?.parse().ok().filter(|n| *n <= 20).ok_or("--aliases is a whole number, at most 20")?;
+            }
             other => return Err(format!("unknown option `{other}`")),
         }
         i += 1;
