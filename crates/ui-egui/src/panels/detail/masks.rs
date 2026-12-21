@@ -247,8 +247,9 @@ fn layout_labels(
     (pad, caret): (egui::Vec2, f32),
 ) -> Vec<Option<Label>> {
     let t = Tokens::get(p.ctx());
-    // the labels are clear of every box's × (so a click on a label or its ✓ never reaches another box's ×)
-    let mut placed: Vec<Rect> = boxes.iter().map(|(_, b)| remove_button(*b, clip).expand(2.0)).collect();
+    // the labels are clear of every box's × (so a click on a label or its ✓
+    // never reaches another box's ×); a box wholly out of view has none
+    let mut placed: Vec<Rect> = boxes.iter().filter(|(_, b)| b.intersects(clip)).map(|(_, b)| remove_button(*b, clip).expand(2.0)).collect();
     let mut labels: Vec<Option<Label>> = regions
         .photo
         .meta
@@ -328,8 +329,17 @@ fn arrange_names(
 ) {
     let faces: Vec<Rect> = boxes.iter().map(|(_, b)| *b).collect();
     let size = |l: &Label| l.galley.size() + pad * 2.0 + vec2(if l.confirm.is_some() { CONFIRM_WIDTH } else { 0.0 }, 0.0);
+    // A face wholly out of view keeps its name above it, not shown: it is not
+    // pulled into view beside someone else's face, and takes no room there.
+    for (index, l) in labels.iter_mut().enumerate() {
+        if let Some(l) = l.as_mut().filter(|l| !l.invitation && !faces[index].intersects(clip)) {
+            let (face, s) = (faces[index], size(l));
+            l.rect = Rect::from_min_size(pos2(face.center().x - s.x / 2.0, face.top() - caret - s.y), s);
+            (l.side, l.shown) = (Some(Side::Above), false);
+        }
+    }
     let names: Vec<(usize, egui::Vec2)> =
-        labels.iter().enumerate().filter_map(|(index, l)| l.as_ref().filter(|l| !l.invitation).map(|l| (index, size(l)))).collect();
+        labels.iter().enumerate().filter_map(|(index, l)| l.as_ref().filter(|l| !l.invitation && l.shown).map(|l| (index, size(l)))).collect();
     let spots = face_labels::arranged(ctx, &faces, &names, clip, placed, caret);
     for ((index, _), spot) in names.iter().zip(spots) {
         if let Some(l) = labels[*index].as_mut() {
@@ -1708,6 +1718,77 @@ mod region_drag_tests {
             }
         }
         assert!(wrong.is_empty(), "(half width, gap, face, face named): {wrong:?}");
+    }
+
+    /// The name of a face panned wholly out of view is not pulled into it
+    /// beside someone else, can't be clicked there, and takes no room from
+    /// the names in view.
+    #[test]
+    fn a_name_out_of_view_stays_out_and_takes_no_room() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        crate::theme::apply(&ctx);
+        let canvas = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
+        // (rect, shown) of each named face's label among these screen boxes
+        let labels_of = |screen: &[Rect]| -> Vec<(Rect, bool)> {
+            let boxes: Vec<(lightcraft_geom::Rect, Rect)> = screen
+                .iter()
+                .map(|s| {
+                    let n = |v: f32| f64::from(v) / 400.0;
+                    (lightcraft_geom::Rect { x0: n(s.left()), y0: n(s.top()), x1: n(s.right()), y1: n(s.bottom()) }, *s)
+                })
+                .collect();
+            let mut photo = lightcraft_catalog::Photo::new(
+                lightcraft_catalog::PhotoId(1),
+                lightcraft_catalog::Source::Demo { scene: 0 },
+                "a.jpg",
+                "JPEG",
+                100,
+                100,
+                "2026-10-01T00:00:00",
+            );
+            photo.meta.regions = boxes
+                .iter()
+                .map(|(rect, _)| lightcraft_meta::Region {
+                    rect: *rect,
+                    kind: lightcraft_meta::RegionKind::Face,
+                    name: Some("Jane Doe".into()),
+                    description: None,
+                })
+                .collect();
+            let mut out = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..Default::default() }, |ui| {
+                let regions = RegionContext {
+                    photo: &photo,
+                    orient: lightcraft_geom::Orientation::Normal,
+                    hints: None,
+                    people: &[],
+                    setup: crate::panels::faces::Setup::Running,
+                    movable: true,
+                };
+                let labels = layout_labels(&ui.painter_at(canvas), &regions, &boxes, (false, None), canvas, (vec2(14.0, 7.0), 5.0));
+                out = labels.iter().map(|l| l.as_ref().map_or((Rect::NOTHING, false), |l| (l.rect, l.shown))).collect();
+            });
+            output.textures_delta.clear();
+            out
+        };
+        // a face in view near the right edge, and its name alone
+        let seen = Rect::from_min_max(pos2(320.0, 150.0), pos2(370.0, 200.0));
+        let alone = labels_of(&[seen])[0];
+        // one just past the right edge, one just below the view (whose name
+        // above it would be in view), and one far away
+        let off = [
+            Rect::from_min_max(pos2(405.0, 140.0), pos2(455.0, 190.0)),
+            Rect::from_min_max(pos2(150.0, 410.0), pos2(200.0, 460.0)),
+            Rect::from_min_max(pos2(-300.0, -200.0), pos2(-250.0, -150.0)),
+        ];
+        let mut screen = vec![seen];
+        screen.extend(off);
+        let labels = labels_of(&screen);
+        assert_eq!(labels[0], alone, "the names out of view take no room from the one in view");
+        for ((rect, shown), b) in labels.iter().zip(&screen).skip(1) {
+            assert!(!(*shown && rect.intersects(canvas)), "the name of the face at {b:?} shows in view, at {rect:?}");
+        }
     }
 
     /// Invitations that show together don't overlap, also when the pointer is on one's label inside another's box.
