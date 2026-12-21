@@ -750,6 +750,20 @@ fn check_file(path: String, hash: String) -> RestoreCheck {
     }
 }
 
+/// Decode for a key derived from an earlier probe only while the file still matches.
+/// Keep the same read guard as Restore on Windows and check the stamp after the decoder returns.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn with_verified_source<T>(path: &str, hash: &str, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let check = check_file(path.to_owned(), hash.to_owned());
+    let changed = || "original changed or became unavailable after probing; recheck the photo".to_string();
+    let stamp = check.stamp.filter(|_| check.content_matches == Some(true)).ok_or_else(changed)?;
+    let value = read()?;
+    if restore_stamp(path) != Some(stamp) {
+        return Err(changed());
+    }
+    Ok(value)
+}
+
 type RestoreResult = (RestoreCheck, Option<RestoreCheck>);
 
 fn verify_restore(
