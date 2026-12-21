@@ -3781,6 +3781,8 @@ dependencies = [
  "unicode-normalization",
  "unicode-segmentation",
  "web-time",
+ "zune-core",
+ "zune-jpegxl",
 ]
 
 [[package]]
