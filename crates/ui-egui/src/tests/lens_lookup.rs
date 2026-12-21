@@ -191,57 +191,90 @@ fn replacing_the_database_updates_local_profiles_committed_by_an_unfinished_look
         };
         lens_profiles::lookup(&db, &meta, 600.0, 400.0, Orientation::Normal).unwrap()
     };
-    let old = profile();
-    let requested = import::batch_size() as u64 + 1;
-    let unrelated = requested + 1;
-    let mut session = Session::new();
-    for n in 1..=unrelated {
+    let add_raw = |session: &mut Session, n, local, lens| {
         let name = format!("{n}.cr3");
         let mut photo = Photo::new(PhotoId(n), Source::File { path: format!("/photos/{name}") }, &name, "CR3", 600, 400, "");
         photo.kind = MediaKind::Raw;
-        photo.local = true;
+        photo.local = local;
         photo.meta.camera = "Testcam TC-1".into();
         photo.meta.lens = "50mm F1.8".into();
-        photo.embedded_lens = (n == unrelated).then(|| Box::new(old));
+        photo.embedded_lens = lens;
         session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
-    }
-    session.media.file_probe = Some(Arc::new(move |_| Ok(ProbeInfo { embedded_lens: Some(profile()), ..Default::default() })));
-    let mut app = crate::LightcraftApp::new(session, Default::default());
-    app.ui.lens_lookup_queue(app.session.library_generation()).extend((1..=requested).map(PhotoId));
+    };
     let ctx = egui::Context::default();
     let finish_batch = |app: &mut crate::LightcraftApp| {
         assert!(app.tasks.is_running(LABEL));
         assert!(crate::tasks::wait_for(app, &ctx, LABEL, Duration::from_secs(10)));
     };
     let installed = |app: &crate::LightcraftApp, n| app.session.catalog.photo(PhotoId(n)).unwrap().embedded_lens.as_deref().copied();
-    tick(&mut app);
-    finish_batch(&mut app);
-    let committed = (1..=requested).filter(|&n| installed(&app, n) == Some(old)).count();
-    assert!(committed > 0 && committed < requested as usize);
-
     let xml = lens_profiles::dir().unwrap().join("lenses.xml");
-    let replacement_xml = std::fs::read_to_string(&xml).unwrap().replace("-0.01", "-0.05");
-    std::fs::write(xml, replacement_xml).unwrap();
-    lens_profiles::replaced();
-    let replacement = profile();
-    assert_ne!(old, replacement);
-    tick(&mut app);
+    let original_xml = std::fs::read_to_string(&xml).unwrap();
+    let replacement_xml = original_xml.replace("-0.01", "-0.05");
+    let replace = || {
+        std::fs::write(&xml, &replacement_xml).unwrap();
+        lens_profiles::replaced();
+    };
 
-    // A reload while the replacement batch is in flight must keep its queued IDs.
-    lens_profiles::reload();
-    tick(&mut app);
-    finish_batch(&mut app);
-
-    tick(&mut app);
-    finish_batch(&mut app);
-    tick(&mut app);
-    finish_batch(&mut app);
-    tick(&mut app);
-    for n in 1..=requested {
-        assert_eq!(installed(&app, n), Some(replacement), "explicit photo {n}");
+    #[derive(Debug)]
+    enum Replacement {
+        BeforeReload,
+        WhileDraining,
+        DuringSweep,
+        AfterResume,
     }
-    assert_eq!(installed(&app, unrelated), Some(old));
-    assert!(app.tasks.is_empty());
+    use Replacement::*;
+    for when in [BeforeReload, WhileDraining, DuringSweep, AfterResume] {
+        std::fs::write(&xml, &original_xml).unwrap();
+        lens_profiles::reload();
+        let old = profile();
+        let requested = import::batch_size() as u64 + 1;
+        let unrelated = requested + 1;
+        let mut session = Session::new();
+        for n in 1..=unrelated {
+            add_raw(&mut session, n, true, (n == unrelated).then(|| Box::new(old)));
+        }
+        session.media.file_probe = Some(Arc::new(move |_| Ok(ProbeInfo { embedded_lens: Some(profile()), ..Default::default() })));
+        let mut app = crate::LightcraftApp::new(session, Default::default());
+        app.ui.lens_lookup_queue(app.session.library_generation()).extend((1..=requested).map(PhotoId));
+        tick(&mut app);
+        finish_batch(&mut app);
+        let committed = (1..=requested).filter(|&n| installed(&app, n) == Some(old)).count();
+        assert!(committed > 0 && committed < requested as usize);
+
+        match when {
+            BeforeReload => {
+                replace();
+                tick(&mut app); // Start replacing profiles before the reload.
+            }
+            WhileDraining => tick(&mut app), // Leave the old lookup's next batch in flight.
+            DuringSweep => add_raw(&mut app.session, unrelated + 1, false, None),
+            AfterResume => {}
+        }
+        lens_profiles::reload();
+        tick(&mut app);
+        if !matches!(when, BeforeReload) {
+            assert!(app.ui.lens_replacement_ids.is_empty());
+            replace();
+            tick(&mut app);
+        }
+        let replacement = profile();
+        assert_ne!(old, replacement);
+        finish_batch(&mut app); // Discard the invalidated batch.
+
+        for _ in 0..3 {
+            tick(&mut app);
+            if !app.tasks.is_running(LABEL) {
+                break;
+            }
+            finish_batch(&mut app);
+        }
+        tick(&mut app);
+        for n in 1..=requested {
+            assert_eq!(installed(&app, n), Some(replacement), "{when:?}, explicit photo {n}");
+        }
+        assert_eq!(installed(&app, unrelated), Some(old), "{when:?}, unrelated Local photo");
+        assert!(app.tasks.is_empty());
+    }
 }
 
 #[test]

@@ -165,11 +165,8 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
             if !job.cancel.swap(true, Relaxed) && job.key.0 == key.0 {
                 match job.explicit.take() {
                     Some(ExplicitLookup::Missing { mut ids, committed_local }) => {
-                        if job.key.2 != key.2 {
-                            ids.retain(|id| !committed_local.contains(id));
-                            app.ui.lens_replacement_ids.extend(committed_local);
-                        }
                         app.ui.lens_lookup_ids.append(&mut ids);
+                        app.ui.lens_lookup_committed_local = committed_local;
                     }
                     Some(ExplicitLookup::ReplaceLocal(mut ids)) => app.ui.lens_replacement_ids.append(&mut ids),
                     None => {}
@@ -218,6 +215,12 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
         return;
     }
     let again = sweep && look_up_again(app.ui.lens_refreshed, key);
+    // A replacement can arrive after a reload queued the explicit lookup, including during a sweep.
+    if again && !app.ui.lens_lookup_committed_local.is_empty() {
+        let committed_local = std::mem::take(&mut app.ui.lens_lookup_committed_local);
+        app.ui.lens_lookup_ids.retain(|id| !committed_local.contains(id));
+        app.ui.lens_replacement_ids.extend(committed_local);
+    }
     // A cancelled automatic sweep is still considered for this opening, so it won't restart on the next frame.
     app.ui.lens_refreshed = Some(key);
     let Some(probe) = recheck::file_probe(&app.session) else { return };
@@ -231,7 +234,10 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
             ids.retain(|id| app.session.catalog.photo(*id).is_some_and(|p| p.local));
             Some(ExplicitLookup::ReplaceLocal(ids))
         } else if !app.ui.lens_lookup_ids.is_empty() {
-            Some(ExplicitLookup::Missing { ids: std::mem::take(&mut app.ui.lens_lookup_ids), committed_local: HashSet::new() })
+            Some(ExplicitLookup::Missing {
+                ids: std::mem::take(&mut app.ui.lens_lookup_ids),
+                committed_local: std::mem::take(&mut app.ui.lens_lookup_committed_local),
+            })
         } else {
             return;
         };
