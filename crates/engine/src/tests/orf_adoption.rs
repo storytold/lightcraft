@@ -116,6 +116,7 @@ fn revisiting_a_local_folder_recovers_compressed_orfs_in_place() {
         content_hash: p.content_hash.clone(),
         preview_only: Some("Olympus compressed ORF".into()),
         preview_checked: APP_VERSION.into(),
+        file_orientation: p.file_orientation,
     })
     .unwrap();
     let before = s.catalog.photo(id).unwrap().clone();

@@ -637,6 +637,7 @@ fn orf_decoder_upgrade_rechecks_legacy_library_and_local_records() {
                 preview_only: Some("Olympus compressed ORF".into()),
                 // The withdrawn decoder used the same app version as this build.
                 preview_checked: stamp.into(),
+                file_orientation: p.file_orientation,
             })
             .unwrap();
         }

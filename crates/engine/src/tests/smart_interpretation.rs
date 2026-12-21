@@ -725,6 +725,7 @@ fn orf_decoder_upgrades_keep_edits_and_require_explicit_rechecking_of_current_st
                 content_hash: p.content_hash.clone(),
                 preview_only: p.preview_only.clone(),
                 preview_checked: "0.5.0".into(),
+                file_orientation: p.file_orientation,
             })
             .unwrap();
         }
