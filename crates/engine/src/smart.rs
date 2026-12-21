@@ -17,28 +17,170 @@ use lightcraft_pipeline::masks::{MatteKind, Mattes};
 use lightcraft_pipeline::tone::CameraTone;
 use lightcraft_raster::{Image, Rgb32f, Rgba8};
 
+mod availability;
+pub use availability::Availability;
+
 const MAGIC: &[u8] = b"LCSP1\n";
 
-/// The proxy's file name for a photo (by its content, so copies share one).
-pub fn file_name(p: &Photo) -> String {
-    let h = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(p)).finish();
-    format!("{:032x}.lcsp", h.0)
+/// Raw proxies retain their sensor/preview interpretation; rendered-image identities stay unchanged.
+pub(crate) fn raw_interpretation(p: &Photo) -> Option<bool> {
+    // Keep the existing ORF proxy policy until the shared-decoder migration.
+    (p.kind == lightcraft_catalog::MediaKind::Raw && !p.format.eq_ignore_ascii_case("ORF")).then(|| p.develops_raw())
 }
 
-/// The default sharded location of a proxy. A two-character hex prefix bounds each
-/// folder to about 1/256 of the library's smart previews.
+/// The proxy's file name by content and raw interpretation, so matching copies share one.
+pub fn file_name(p: &Photo) -> String {
+    let mut key = lightcraft_preview::Hasher128::new();
+    key.str(&crate::media::content_key(p));
+    if let Some(raw) = raw_interpretation(p) {
+        key.str("raw-proxy-v1").u64(u64::from(raw)).u64(crate::media::decoder_key(p));
+    }
+    format!("{:032x}.lcsp", key.finish().0)
+}
+
+/// The default sharded location of a proxy; the two-character prefix bounds each folder.
 pub fn sharded_file_path(dir: &Path, p: &Photo) -> PathBuf {
-    let name = file_name(p);
+    shard(dir, &file_name(p))
+}
+
+fn shard(dir: &Path, name: &str) -> PathBuf {
     match name.get(..2) {
-        Some(shard) => dir.join(shard).join(&name),
-        None => dir.join(&name),
+        Some(shard) => dir.join(shard).join(name),
+        None => dir.join(name),
     }
 }
 
-/// Read an existing proxy in either layout. New proxies use the sharded location; previews
-/// made by older releases still load and can be moved with smartPreviewsLocation.
+/// Immutable proxy candidates. Construction does no I/O; workers check stored interpretation.
+#[derive(Clone)]
+pub struct PreviewPath {
+    dir: PathBuf,
+    current: PathBuf,
+    previous: Option<PathBuf>,
+    raw: Option<bool>,
+}
+
+impl PreviewPath {
+    pub(crate) fn new(dir: &Path, p: &Photo) -> Self {
+        let raw = raw_interpretation(p);
+        let previous = raw.map(|_| {
+            let h = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(p)).finish();
+            shard(dir, &format!("{:032x}.lcsp", h.0))
+        });
+        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw }
+    }
+
+    /// Current and content-only legacy identities, in both folder layouts.
+    pub(crate) fn candidates(&self) -> Vec<PathBuf> {
+        std::iter::once(&self.current)
+            .chain(self.previous.iter())
+            .flat_map(|path| std::iter::once(path.clone()).chain(path.file_name().map(|name| self.dir.join(name))))
+            .collect()
+    }
+
+    /// Rebuilds write only their captured interpretation; older identities remain read-only.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn write_path(&self) -> &Path {
+        &self.current
+    }
+
+    pub(crate) fn expected_raw(&self) -> Option<bool> {
+        self.raw
+    }
+
+    /// A shared legacy name may hold pixels only Undo can use. Damaged files
+    /// without usable facts are still candidates for repair or explicit discard.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn belongs_to_other_interpretation(&self, path: &Path) -> bool {
+        self.previous.as_ref().is_some_and(|old| old.file_name() == path.file_name())
+            && self.raw.is_some_and(|raw| compatible_facts(path, Some(!raw)) == Some(true))
+    }
+
+    /// Retention and repair need to find any remaining file, even when its pixels cannot be used.
+    pub(crate) fn resolve(&self) -> PathBuf {
+        self.candidates().into_iter().find(|path| path.exists()).unwrap_or_else(|| self.current.clone())
+    }
+
+    /// Whether any candidate file exists, so a failed original is not blamed on a missing proxy.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn any_file_exists(&self) -> bool {
+        self.candidates().iter().any(|path| path.exists())
+    }
+
+    /// A headless job can choose the proxy route without retaining pixels for the whole queue.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_candidate(&self) -> bool {
+        self.candidates().iter().any(|path| compatible_header(path, self.raw))
+    }
+
+    /// Existing but incompatible/damaged proxies must not make the opening refresh look complete.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn needs_refresh(&self, is_stale: impl FnOnce(&Path) -> bool) -> bool {
+        // An opening scan checks framing, interpretation and versions. Full JPEG validation
+        // belongs to the worker about to reuse or render the pixels.
+        let mut found = false;
+        for path in self.candidates() {
+            if path.exists() {
+                found = true;
+                if compatible_header(&path, self.raw) {
+                    return is_stale(&path);
+                }
+            }
+        }
+        found
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn load(&self) -> Result<crate::media::DecodedSource, String> {
+        self.load_with_path().map(|(_, source)| source)
+    }
+
+    /// Framing alone cannot establish that the JPEG decodes or the facts match its consumer.
+    pub(crate) fn load_with_path(&self) -> Result<(PathBuf, crate::media::DecodedSource), String> {
+        let mut error = None;
+        for path in self.candidates() {
+            match load_compatible(&path, self.raw) {
+                Ok(source) => return Ok((path, source)),
+                Err(e) if error.is_none() && !matches!(path.try_exists(), Ok(false)) => {
+                    error = Some(format!("{}: {e}", path.display()));
+                }
+                Err(_) => {}
+            }
+        }
+        let error = error.unwrap_or_else(|| format!("{}: missing or incomplete smart preview", self.current.display()));
+        Err(format!("{error}; reconnect the original and use Build Smart Previews"))
+    }
+}
+
+fn load_compatible(path: &Path, expected: Option<bool>) -> Result<crate::media::DecodedSource, String> {
+    // Unknown legacy raw facts cannot prove either interpretation. Rendered images keep their old fallback.
+    if !compatible_header(path, expected) {
+        return Err("missing or incompatible smart preview".into());
+    }
+    let source = load(path)?;
+    // Recheck the facts read with the pixels; the file may have changed since the cheap prefilter.
+    if expected.is_some_and(|raw| source.info.as_ref().is_none_or(|info| info.raw != raw)) {
+        return Err("smart preview has no compatible source facts".into());
+    }
+    Ok(source)
+}
+
+/// Locate any existing proxy for retention/repair, in either layout or identity.
+/// Use `PreviewPath` loading to check whether its pixels are compatible.
 pub fn file_path(dir: &Path, p: &Photo) -> PathBuf {
-    existing_file_path(dir, sharded_file_path(dir, p))
+    let current = PreviewPath::new(dir, p).resolve();
+    if let Some(raw) = raw_interpretation(p)
+        && !current.exists()
+    {
+        // Undo may have changed the interpretation since the last Build. Only retention
+        // considers this other identity, never loading, rendering or discarding.
+        let mut other = p.clone();
+        other.preview_only = raw.then(String::new);
+        let retained = PreviewPath::new(dir, &other).resolve();
+        if retained.exists() {
+            return retained;
+        }
+    }
+    current
 }
 
 /// Resolve a sharded path to an older flat file when present. Call only off the UI thread:
@@ -54,6 +196,59 @@ pub fn existing_file_path(dir: &Path, sharded: PathBuf) -> PathBuf {
 
 /// The most header [`is_valid`] reads (the JSON line before the JPEG).
 const HEADER_MAX: u64 = 4096;
+
+/// Bound JSON independently of matte planes without dropping supported DNG tables. At 24 JSON
+/// bytes per float, two 2^22-gain maps plus three 2^20-entry RGB profile tables need 408 MiB;
+/// 512 MiB leaves room for their structure and the other facts. Keep encode and reads in agreement.
+const FACTS_MAX: usize = 512 * 1024 * 1024;
+
+/// Total encoded proxy budget, including JPEG, facts and matte planes. Leave another 512 MiB
+/// beyond the supported facts budget for pixels and mattes; reject larger proxies explicitly
+/// rather than allocating from an untrusted file length. Encoding obeys the same limit.
+const FILE_MAX: usize = 1024 * 1024 * 1024;
+
+/// Check framing and declared facts without decoding JPEG pixels or copying matte planes.
+fn compatible_header(path: &Path, expected: Option<bool>) -> bool {
+    is_valid(path) && compatible_facts(path, expected) == Some(true)
+}
+
+fn compatible_facts(path: &Path, expected: Option<bool>) -> Option<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = crate::read_file::open_regular(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    if file_len > FILE_MAX as u64 {
+        return None;
+    }
+    let mut head = Vec::new();
+    (&mut f).take(HEADER_MAX).read_to_end(&mut head).ok()?;
+    let rest = head.strip_prefix(MAGIC)?;
+    let nl = rest.iter().position(|b| *b == b'\n')?;
+    let header: serde_json::Value = serde_json::from_slice(rest.get(..nl)?).ok()?;
+    let tail = match header.get("tail") {
+        None => 0,
+        Some(t) => t.as_u64()?,
+    };
+    if tail == 0 {
+        return Some(expected.is_none());
+    }
+    let start = file_len.checked_sub(tail)?;
+    if tail < 4 || start <= (MAGIC.len() + nl + 3) as u64 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut n = [0; 4];
+    f.read_exact(&mut n).ok()?;
+    let n = u64::from(u32::from_le_bytes(n));
+    // File-derived lengths are hostile. Camera facts fit within this budget; the potentially
+    // much larger matte planes follow the JSON and are not needed for the raw flag.
+    if n > FACTS_MAX as u64 || n > tail - 4 {
+        return None;
+    }
+    // Use the same required fields and types as the loader. Stream only the JSON,
+    // leaving the JPEG and matte planes on disk.
+    let facts: SmartFacts = serde_json::from_reader(std::io::BufReader::new(f.take(n))).ok()?;
+    Some(expected.is_none_or(|raw| raw == facts.raw) && matte_bytes(&facts.mattes)? == tail - 4 - n)
+}
 
 /// The header field that records which version of the camera-look fit (`camera_preview::LOOK_VERSION`)
 /// wrote the proxy's pixels (colour matrix and profile are baked into them) and stored tone curve.
@@ -131,7 +326,7 @@ struct SmartFacts {
     #[serde(default, deserialize_with = "lenient_fact")]
     proraw: Option<lightcraft_pipeline::proraw::ProRawTone>,
     /// The semantic mattes whose bytes follow the facts, in this order.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "read_mattes")]
     mattes: Vec<StoredMatte>,
     /// The stored camera tone is an imported profile's curve, applied per channel
     /// ([`lightcraft_pipeline::SourceInfo::camera_tone_rgb`]; absent in older proxies: on luminance).
@@ -159,15 +354,59 @@ struct StoredMatte {
     len: usize,
 }
 
-/// Most mattes a proxy's tail may hold; a tail with more is not trusted (the render keeps its header facts).
+/// Bound the list during deserialization, including when scanning a large facts tail.
 const MAX_STORED_MATTES: usize = 64;
+
+fn read_mattes<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<StoredMatte>, D::Error> {
+    struct Shapes;
+    impl<'de> serde::de::Visitor<'de> for Shapes {
+        type Value = Vec<StoredMatte>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list of smart preview mattes")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut mattes = Vec::new();
+            while let Some(matte) = seq.next_element()? {
+                if mattes.len() == MAX_STORED_MATTES {
+                    return Err(serde::de::Error::custom("too many smart preview mattes"));
+                }
+                mattes.push(matte);
+            }
+            Ok(mattes)
+        }
+    }
+    deserializer.deserialize_seq(Shapes)
+}
 
 /// Most pixels of a proxy's picture (8192 x 8192; a preview is about 2560 px on its long edge).
 const MAX_PROXY_PIXELS: u64 = 1 << 26;
 
+/// Use the same shape and length checks for compatibility and decoding, without allocating
+/// matte planes just to inspect an offline proxy. Every tail byte must belong to a known matte.
+fn parse_facts(json: &[u8], plane_bytes: u64) -> Option<SmartFacts> {
+    if json.len() > FACTS_MAX {
+        return None;
+    }
+    let facts: SmartFacts = serde_json::from_slice(json).ok()?;
+    (matte_bytes(&facts.mattes)? == plane_bytes).then_some(facts)
+}
+
+fn matte_bytes(mattes: &[StoredMatte]) -> Option<u64> {
+    let mut total = 0_u64;
+    for m in mattes {
+        MatteKind::from_code(m.kind)?;
+        if m.w == 0 || m.h == 0 || m.w.checked_mul(m.h)? != m.len {
+            return None;
+        }
+        total = total.checked_add(m.len as u64)?;
+    }
+    Some(total)
+}
+
 /// The facts and mattes a proxy's tail holds: the length-prefixed JSON, then one byte plane per
-/// stored matte. `None` for an old proxy or a malformed tail; like a missing curve, the offline
-/// render then keeps its header facts.
+/// stored matte. `None` means the declared tail is malformed and must not be used.
 fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, Mattes)> {
     let tail = usize::try_from(head.get("tail")?.as_u64()?).ok()?;
     if tail == 0 || tail > bytes.len() {
@@ -175,26 +414,17 @@ fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, M
     }
     let t = bytes.get(bytes.len() - tail..)?;
     let n = u32::from_le_bytes(t.get(..4)?.try_into().ok()?) as usize;
-    let mut facts: SmartFacts = serde_json::from_slice(t.get(4..4 + n)?).ok()?;
+    let mut at = 4_usize.checked_add(n)?;
+    let mut facts = parse_facts(t.get(4..at)?, t.len().checked_sub(at)? as u64)?;
     if let Some(lens) = &mut facts.lens {
         lens.vignette = lens.vignette.or(facts.lens_attenuation);
     }
-    // a real preview holds a handful (sky, people, skin…); thousands would multiply the render's per-pixel work
-    if facts.mattes.len() > MAX_STORED_MATTES {
-        return None;
-    }
     let mut mattes = Mattes::default();
-    let mut at = 4 + n;
     for m in &facts.mattes {
         let kind = MatteKind::from_code(m.kind)?;
-        if m.w == 0 || m.h == 0 || m.w.checked_mul(m.h)? != m.len {
-            return None;
-        }
-        mattes.push(kind, Image { width: m.w, height: m.h, data: t.get(at..at.checked_add(m.len)?)?.to_vec() });
-        at += m.len;
-    }
-    if at != t.len() {
-        return None;
+        let end = at.checked_add(m.len)?;
+        mattes.push(kind, Image { width: m.w, height: m.h, data: t.get(at..end)?.to_vec() });
+        at = end;
     }
     Some((facts, mattes))
 }
@@ -280,17 +510,33 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             camera_tone_rgb: i.camera_tone_rgb,
         };
         let facts = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
+        if facts.len() > FACTS_MAX {
+            return Err("smart preview facts too large".into());
+        }
         let n = u32::try_from(facts.len()).map_err(|_| "smart preview facts too large")?;
         tail.extend_from_slice(&n.to_le_bytes());
         tail.extend_from_slice(&facts);
         if let Some(m) = i.mattes.as_deref() {
             for (_, a) in m.iter() {
+                if tail.len().checked_add(a.data.len()).is_none_or(|n| n > FILE_MAX) {
+                    return Err("smart preview exceeds the file-size budget".into());
+                }
                 tail.extend_from_slice(&a.data);
             }
         }
         head["tail"] = serde_json::json!(tail.len());
     }
-    out.extend_from_slice(head.to_string().as_bytes());
+    let head = head.to_string();
+    let total = out
+        .len()
+        .checked_add(head.len())
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(jpg.len()))
+        .and_then(|n| n.checked_add(tail.len()));
+    if total.is_none_or(|n| n > FILE_MAX) {
+        return Err("smart preview exceeds the file-size budget".into());
+    }
+    out.extend_from_slice(head.as_bytes());
     out.push(b'\n');
     out.extend_from_slice(&jpg);
     out.extend_from_slice(&tail);
@@ -298,25 +544,32 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
 }
 
 /// Decode a smart preview back into a source image, its stored camera tone curve and the stored
-/// decoder facts (an invalid curve or tail is ignored, like a missing one).
+/// decoder facts. Older proxies without a tail remain supported; a declared malformed tail fails.
 pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<SourceInfo>), String> {
+    if bytes.len() > FILE_MAX {
+        return Err("smart preview exceeds the file-size budget".into());
+    }
     let rest = bytes.strip_prefix(MAGIC).ok_or("not a smart preview")?;
-    let nl = rest.iter().position(|b| *b == b'\n').ok_or("bad smart preview")?;
+    let nl = rest.iter().take(HEADER_MAX as usize - MAGIC.len()).position(|b| *b == b'\n').ok_or("bad smart preview")?;
     let head: serde_json::Value = serde_json::from_slice(&rest[..nl]).map_err(|e| e.to_string())?;
     let scale = head["scale"].as_f64().unwrap_or(1.0) as f32;
     let tone = head.get("tone").and_then(|t| serde_json::from_value::<CameraTone>(t.clone()).ok());
-    let tail = head.get("tail").and_then(serde_json::Value::as_u64).and_then(|t| usize::try_from(t).ok()).unwrap_or(0);
+    let tail = match head.get("tail") {
+        None => 0,
+        Some(t) => usize::try_from(t.as_u64().ok_or("bad smart preview tail")?).map_err(|_| "bad smart preview tail")?,
+    };
     let start = MAGIC.len() + nl + 1;
     let end = bytes.len().saturating_sub(tail);
     if end <= start {
         return Err("bad smart preview".into());
     }
+    let facts = if tail == 0 { None } else { Some(stored_facts(&head, bytes).ok_or("bad smart preview facts")?) };
     let opts = lightcraft_codecs::DecodeOptions { max_pixels: MAX_PROXY_PIXELS, ..Default::default() };
     let d = lightcraft_codecs::decode(bytes.get(start..end).ok_or("bad smart preview")?, opts).map_err(|e| e.to_string())?;
     // the decoder undoes the sRGB encoding; the values are the source's own primaries
     let mut img = d.image;
     img.data.iter_mut().for_each(|c| *c = c.map(|v| v * scale));
-    let info = stored_facts(&head, bytes).map(|(f, mattes)| SourceInfo {
+    let info = facts.map(|(f, mattes)| SourceInfo {
         raw: f.raw,
         as_shot_temp: f.as_shot_temp,
         as_shot_tint: f.as_shot_tint,
@@ -477,7 +730,7 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
 /// fails it (and is then rebuilt by Build Smart Previews, not counted as there).
 pub fn is_valid(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(mut f) = crate::read_file::open_regular(path) else { return false };
     let mut head = Vec::with_capacity(1024);
     if (&mut f).take(HEADER_MAX).read_to_end(&mut head).is_err() {
         return false;
@@ -526,7 +779,7 @@ fn complete_header(path: &Path) -> Option<serde_json::Value> {
     if !is_valid(path) {
         return None;
     }
-    let Ok(f) = std::fs::File::open(path) else { return None };
+    let Ok(f) = crate::read_file::open_regular(path) else { return None };
     let mut head = Vec::with_capacity(1024);
     if f.take(HEADER_MAX).read_to_end(&mut head).is_err() {
         return None;
@@ -550,7 +803,7 @@ pub fn is_stale_for(path: &Path, look: bool) -> bool {
     if !is_valid(path) {
         return false;
     }
-    let Ok(f) = std::fs::File::open(path) else { return false };
+    let Ok(f) = crate::read_file::open_regular(path) else { return false };
     let mut head = Vec::with_capacity(1024);
     if f.take(HEADER_MAX).read_to_end(&mut head).is_err() {
         return false;
@@ -618,7 +871,7 @@ const SOURCE_MARKER: &str = "source-version";
 /// stops at the first word that is not a number.
 fn marker(dir: &Path, name: &str) -> Vec<u64> {
     use std::io::Read;
-    let Ok(f) = std::fs::File::open(dir.join(name)) else { return Vec::new() };
+    let Ok(f) = crate::read_file::open_regular(dir.join(name)) else { return Vec::new() };
     let mut text = String::new();
     if f.take(64).read_to_string(&mut text).is_err() {
         return Vec::new();
@@ -695,9 +948,21 @@ pub fn mark_source_checked(dir: &Path) -> Result<(), String> {
     mark(dir, SOURCE_MARKER, &[u64::from(SOURCE_VERSION)], None)
 }
 
-/// Load the proxy at `path`.
+/// Load a size-bounded proxy. Bound the actual read too, since a file can grow after metadata.
 pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
-    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    use std::io::Read;
+    let file = crate::read_file::open_regular(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len > FILE_MAX as u64 {
+        return Err("smart preview exceeds the file-size budget".into());
+    }
+    let mut b = Vec::new();
+    let reserve = usize::try_from(len + 1).map_err(|_| "smart preview exceeds the file-size budget")?;
+    b.try_reserve_exact(reserve).map_err(|e| format!("smart preview cannot be allocated: {e}"))?;
+    file.take(len + 1).read_to_end(&mut b).map_err(|e| format!("{}: {e}", path.display()))?;
+    if b.len() as u64 != len {
+        return Err("smart preview changed while reading".into());
+    }
     decode(&b).map(|(image, camera_tone, info)| crate::media::DecodedSource {
         image: Arc::new(image),
         info,

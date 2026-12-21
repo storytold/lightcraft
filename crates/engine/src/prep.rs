@@ -894,9 +894,9 @@ impl Session {
         let mine = self.preview_build.as_ref().is_some_and(|p| Arc::ptr_eq(p, b));
         let error = b.error().is_some();
         let cancelled = b.cancel.load(Ordering::Relaxed);
-        if mine
-            && !cancelled
-            && !error
+        // A manual build may already occupy the preview slot. The pending marker still
+        // belongs to this automatic worker, guarded by its library generation.
+        if !error
             && b.done.load(Ordering::Relaxed) == b.total
             && let Some((generation, marker)) = pending
             && generation == self.library_generation()
@@ -1069,17 +1069,14 @@ impl Session {
         self.drop_plan();
         // Without a view to decline, a later tick treats the shutdown as an interruption.
         self.prep.started_for = None;
+        // Keep the pending marker while a worker drains so it can finish if this library stays open.
         if let Some(build) = &mut self.prep.build {
             build.stopped_for = None;
-            if build.worker.finished.load(Ordering::Acquire) {
-                // Final counts are published. The marker records work already done for this library.
+            if build.worker.finish_or_cancel_for_handoff() {
                 let worker = build.worker.clone();
                 self.finish_prep_build(&worker, true);
-            } else {
-                build.worker.cancel.store(true, Ordering::Relaxed);
             }
         }
-        self.prep.pending = None;
     }
 
     /// Count steps and track tried views afresh in each library, even if its photo IDs match the prior one.
@@ -1136,6 +1133,7 @@ impl Session {
     }
 
     fn decline_prep_build(&mut self) -> bool {
+        self.prep.pending = None;
         let stopped = self.prep.build.as_mut().and_then(|b| b.stopped_for.take());
         stopped.or_else(|| self.prep.started_for.take().map(|(sig, _)| sig)).is_some_and(|sig| self.stop_prep(sig))
     }

@@ -1782,13 +1782,17 @@ fn a_library_just_opened_is_planned_through_to_its_build() {
 
 #[test]
 fn close_and_switch_save_a_build_that_finished_since_the_last_tick() {
-    for switch in [false, true] {
+    for (switch, replace) in [(false, false), (true, false), (true, true)] {
         let (mut s, root, ids) = library("prep-finished-handoff", 4);
         step_through(&mut s, &ids, crate::prep::Mode::Library);
         let build = s.preview_build.clone().expect("preparation started");
         assert!(wait_finished(&build) && build.done.load(Ordering::Relaxed) == build.total);
         assert!(saved_unfinished(&root) && s.prep.prepared.is_empty(), "no tick has recorded completion");
 
+        if replace {
+            s.execute("library.buildPreviews", &json!({"ids": [ids[0].0], "wait": true})).unwrap();
+            assert!(!same_build(&s, &build), "the manual build took the preview slot");
+        }
         if switch {
             s.open_library(root.join("other"), false).unwrap();
         } else {
@@ -1799,6 +1803,49 @@ fn close_and_switch_save_a_build_that_finished_since_the_last_tick() {
 
         let s = reopen(&root);
         assert!(!s.prep.prepared.is_empty(), "the prepared view is remembered on reopen");
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn quit_records_final_preview_progress_even_while_the_worker_is_draining() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for (published, user_stop) in [(true, false), (false, false), (true, true)] {
+        let (mut s, root, ids) = library("prep-last-progress", 4);
+        s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+        s.execute("photo.rate", &json!({"ids": [ids[0].0], "rating": 3})).unwrap();
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1));
+        // Hold the worker open and simulate publication of the final count before it exits.
+        if published {
+            build.done.store(build.total, Ordering::Relaxed);
+        }
+        if user_stop {
+            let row = prep_rows(&s).pop().expect("the automatic worker's row");
+            s.activity.cancel(row.id).unwrap();
+        }
+
+        s.cancel_tasks_for_quit();
+        assert!(build.running());
+        assert_eq!(build.cancel.load(Ordering::Relaxed), !published || user_stop);
+        assert_eq!(saved_unfinished(&root), !published);
+        assert_eq!(s.prep.prepared.is_empty(), !published || user_stop);
+
+        // If quit is abandoned, a last count published during cancellation still gets recorded.
+        build.done.store(build.total, Ordering::Relaxed);
+        build.cancel.store(true, Ordering::Relaxed);
+        drop(gate);
+        assert!(wait_finished(&build));
+        s.defer_prep(mode);
+        assert!(!saved_unfinished(&root));
+        assert_eq!(s.prep.prepared.is_empty(), user_stop);
         drop(s);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1960,12 +2007,17 @@ fn a_failed_stop_save_still_allows_close_and_switch() {
         let stopped = s.execute(command, &params).unwrap();
         assert!(build.cancel.load(Ordering::Relaxed), "the worker received the stop");
         assert_eq!(stopped["warnings"], json!([crate::prep::PREP_STOP_WARNING]));
-        let notices = s.take_library_notices();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].kind, LibraryWarningKind::SettingsNotSaved);
-        assert_eq!(notices[0].text, crate::prep::PREP_STOP_WARNING);
+        let check_warning = |s: &mut Session| {
+            let notices = s.take_library_notices();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].kind, LibraryWarningKind::SettingsNotSaved);
+            assert_eq!(notices[0].text, crate::prep::PREP_STOP_WARNING);
+        };
+        if !switch {
+            check_warning(&mut s);
+        }
         let repeated = s.execute("library.cancelPreviews", &json!({})).unwrap();
-        assert!(repeated.get("warnings").is_none() && s.take_library_notices().is_empty(), "a pending retry does not warn again");
+        assert!(repeated.get("warnings").is_none(), "a pending retry does not warn again");
         assert!(!s.prep.unfinished);
         if prefs_error {
             assert!(s.unsaved().is_some(), "stopping the worker preserves an earlier preferences error");
@@ -1983,6 +2035,10 @@ fn a_failed_stop_save_still_allows_close_and_switch() {
         } else {
             s.close_library().unwrap();
         }
+        if switch && !recover {
+            check_warning(&mut s);
+        }
+        assert!(s.take_library_notices().is_empty(), "the stop warning is delivered only once");
         assert!(s.prep.unfinished_save_at.is_none());
         if recover {
             assert!(!saved_unfinished(&root), "handoff retried saving the stop");

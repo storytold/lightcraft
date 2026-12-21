@@ -215,6 +215,8 @@ pub struct Library {
     /// [`Session::take_library_notices`].
     pub settings_warnings: Vec<LibraryWarning>,
     warnings_reported: usize,
+    /// A failed stop in a previous library whose warning has yet to be reported.
+    carried_prep_stop_warning: Option<LibraryWarning>,
     /// Settings files that couldn't be read or set aside: never overwritten this session.
     blocked: Vec<&'static str>,
     /// The folder the library was opened from (`None`: its stores were given, not opened here). The
@@ -1027,8 +1029,33 @@ impl Session {
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
+        // Cancel before changing any session state. If an unlink is already
+        // in progress, leave the current library intact and allow a retry.
+        // The cancel flag is stored only once no later step can refuse the switch, with the
+        // guard still held.
+        #[cfg(not(target_arch = "wasm32"))]
+        let discard = self.preview_build.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let discard_guard = match discard.as_deref().and_then(|build| build.discard_retention.as_deref()) {
+            Some(retention) => Some(crate::cmd::previews::DiscardRetention::for_edit(retention)?),
+            None => None,
+        };
         let sidecar_notice = self.finish_sidecar_retries()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(discard) = &discard
+            && discard_guard.is_some()
+        {
+            discard.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(discard_guard);
         self.finish_prep_handoff();
+        let carried_prep_stop_warning = self.library.as_ref().and_then(|old| {
+            old.carried_prep_stop_warning
+                .as_ref()
+                .or_else(|| old.settings_warnings[old.warnings_reported..].iter().find(|w| w.kind == LibraryWarningKind::SettingsNotSaved))
+                .cloned()
+        });
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
@@ -1243,6 +1270,7 @@ impl Session {
                 .chain(sidecar_notice)
                 .collect(),
             warnings_reported: 0,
+            carried_prep_stop_warning,
             blocked: settings.blocked,
             folder,
             lock: lock.take(),
@@ -1824,6 +1852,7 @@ impl Session {
         lib.prefs_error = written.as_ref().err().cloned();
         if written.is_ok() {
             self.prep.unfinished_save_at = None;
+            lib.settings_warnings.extract_if(lib.warnings_reported.., |w| w.kind == LibraryWarningKind::SettingsNotSaved).for_each(drop);
         }
         written.map_err(EngineError::Other)
     }
@@ -1839,8 +1868,13 @@ impl Session {
     /// (issue #5658). Shares the same cursor: each warning is handed out once by either.
     pub fn take_library_notices(&mut self) -> Vec<LibraryWarning> {
         let Some(lib) = self.library.as_mut() else { return vec![] };
-        let new = lib.settings_warnings[lib.warnings_reported..].to_vec();
+        let mut new = lib.settings_warnings[lib.warnings_reported..].to_vec();
         lib.warnings_reported = lib.settings_warnings.len();
+        if let Some(warning) = lib.carried_prep_stop_warning.take()
+            && !new.contains(&warning)
+        {
+            new.push(warning);
+        }
         new
     }
 
