@@ -584,12 +584,13 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
         frame_margin.y + rows as f32 * ROW_HEIGHT + separator
     };
     let fits = |room: f32| (1..=wanted).rev().find(|&rows| height(rows) + field_gap <= room).unwrap_or(0);
-    let (under, above) = (fits(window.bottom() - below.bottom()), fits(below.top() - window.top()));
-    let over = above > under;
-    let rows = above.max(under);
-    if rows == 0 {
+    if wanted == 0 {
         return (None, egui::Rect::NOTHING);
     }
+    let (room_under, room_above) = (window.bottom() - below.bottom(), below.top() - window.top());
+    let (under, above) = (fits(room_under), fits(room_above));
+    // where no side fits a row, one row goes on the side with more room
+    let (over, rows) = if above == 0 && under == 0 { (room_above > room_under, 1) } else { (above > under, above.max(under)) };
     // the keywords shown: those up to the highlighted one when not all fit
     let count = rows - create;
     let lit = at.and_then(|k| offers.keywords.iter().position(|x| x == k));
