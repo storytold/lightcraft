@@ -209,7 +209,7 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
                 ),
             };
             app.toast_error_now(message);
-        } else if job.read_failed {
+        } else if job.read_failed && !job.guard.is_cancelled() {
             app.toast_error_now(crate::i18n::tr(
                 "Could not read every file for the lens profile lookup. Select the affected photos and choose Photo → Reload from Disk to try again.",
             ));
@@ -322,7 +322,7 @@ fn launch_batch(app: &mut LightcraftApp, mut job: Lookup, now: Instant, start: i
 
 fn start_batch(app: &mut LightcraftApp, job: &mut Lookup) -> Result<(), String> {
     let (key, probe, done, cancel) = (job.key, job.probe.clone(), job.done.clone(), job.cancel.clone());
-    let replacement = matches!(&job.explicit, Some(ExplicitLookup::ReplaceLocal(_)));
+    let explicit = job.explicit.is_some();
     let finish = move |app: &mut LightcraftApp, _: &egui::Context, (results, read_failed)| {
         // A library switch or database reload makes the whole batch stale. Cancellation alone
         // still keeps every finished read, including reads that were in progress when asked to stop.
@@ -358,7 +358,7 @@ fn start_batch(app: &mut LightcraftApp, job: &mut Lookup) -> Result<(), String> 
             let results = lens_refresh::probe_batch(&probe, batch, &done, &cancel);
             // Cancelled batches also return errors for files they never attempted.
             let read_failed =
-                replacement && !cancel.load(Relaxed) && results.iter().any(|(_, result)| !matches!(result, Ok(info) if info.preview_only.is_none()));
+                explicit && !cancel.load(Relaxed) && results.iter().any(|(_, result)| !matches!(result, Ok(info) if info.preview_only.is_none()));
             (results, read_failed)
         };
         crate::tasks::spawn(app, LABEL, None, work, finish)

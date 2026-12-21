@@ -283,7 +283,7 @@ fn replacing_the_database_updates_local_profiles_committed_by_an_unfinished_look
 }
 
 #[test]
-fn failed_local_replacements_can_be_retried_with_reload_from_disk() {
+fn failed_explicit_local_lookups_can_be_retried_with_reload_from_disk() {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -293,7 +293,7 @@ fn failed_local_replacements_can_be_retried_with_reload_from_disk() {
 
     use crate::lens_db::{LABEL, tests::exhaust_start_retry, tick};
 
-    if !in_lens_db_child("tests::lens_lookup::failed_local_replacements_can_be_retried_with_reload_from_disk") {
+    if !in_lens_db_child("tests::lens_lookup::failed_explicit_local_lookups_can_be_retried_with_reload_from_disk") {
         return;
     }
 
@@ -301,18 +301,24 @@ fn failed_local_replacements_can_be_retried_with_reload_from_disk() {
     let profile =
         |radius| EmbeddedLens { warp: Some(EmbeddedWarp { radius, ..Default::default() }), source: LensSource::Database, ..Default::default() };
     let (old, new) = (profile(0.6), profile(0.5));
-    for start_fails in [true, false] {
+    for (old_profile, start_fails) in [(Some(old), true), (Some(old), false), (None, false)] {
         let mut session = Session::new();
         let mut photo = Photo::new(id, Source::File { path: "/photos/1.cr3".into() }, "1.cr3", "CR3", 600, 400, "");
         photo.kind = MediaKind::Raw;
         photo.local = true;
-        photo.embedded_lens = Some(Box::new(old));
+        photo.meta.camera = "Testcam TC-1".into();
+        photo.meta.lens = "50mm F1.8".into();
+        photo.embedded_lens = old_profile.map(Box::new);
         session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         session.media.file_probe = Some(Arc::new(|_| Err("offline".into())));
         let mut app = crate::LightcraftApp::new(session, Default::default());
         let ctx = egui::Context::default();
-        app.ui.lens_lookup_queue(app.session.library_generation());
-        app.ui.lens_replacement_ids.push(id);
+        let queue = app.ui.lens_lookup_queue(app.session.library_generation());
+        if old_profile.is_some() {
+            app.ui.lens_replacement_ids.push(id);
+        } else {
+            queue.push(id);
+        }
 
         let failure = if start_fails {
             exhaust_start_retry(&mut app);
@@ -325,7 +331,7 @@ fn failed_local_replacements_can_be_retried_with_reload_from_disk() {
         };
         let toast = &app.ui.toast.as_ref().unwrap().0;
         assert!(toast.contains(failure) && toast.contains("Photo → Reload from Disk"), "{toast}");
-        assert_eq!(app.session.catalog.photo(id).unwrap().embedded_lens.as_deref(), Some(&old));
+        assert_eq!(app.session.catalog.photo(id).unwrap().embedded_lens.as_deref(), old_profile.as_ref());
 
         app.session.media.file_probe =
             Some(Arc::new(move |_| Ok(ProbeInfo { width: 600, height: 400, embedded_lens: Some(new), ..Default::default() })));
