@@ -151,8 +151,9 @@ impl LightcraftApp {
         // The framework routes Escape to its captured press or focused control and removes it
         // from egui input. The app's drop targets must see that cancellation too, before a
         // primary release in the same pass can commit a drop. Keep the key for the framework.
-        self.drop_cancel_requested |= self.ui.drag_active()
-            && raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+        let escape = raw.events.iter().any(|event| matches!(event, egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false, .. }));
+        self.drop_cancel_requested |= self.ui.drag_active() && escape;
+        self.text_save_escape |= escape;
         // Decide the app-owned bare panel shortcut before the framework's Tab traversal. Then
         // retain clipboard events on the actual input egui gets for the shortcut pass.
         crate::shortcuts::reserve_panel_tab(ctx, raw);

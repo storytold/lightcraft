@@ -166,6 +166,7 @@ pub struct TaskInfo {
 }
 
 struct Entry {
+    lane: Option<Lane>,
     id: u64,
     kind: &'static str,
     label: Mutex<String>,
@@ -243,7 +244,7 @@ impl Entry {
             age_ms: millis(self.started.elapsed()),
             waiting: false,
             place: 0,
-            lane: Lane::of(self.kind),
+            lane: self.lane,
         }
     }
 }
@@ -266,8 +267,18 @@ impl Activity {
     /// Register a task; it is listed until the returned guard is dropped. `label` is English (the frontend
     /// translates it).
     pub fn start(&self, kind: &'static str, label: &str, cancel: Cancel) -> TaskGuard {
+        self.register(kind, label, cancel, Lane::of(kind))
+    }
+
+    /// The opening scan shares the file writer but does not occupy a user build slot.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn smart_refresh(&self) -> TaskGuard {
+        self.register("smartPreviews", "Building smart previews", Cancel::No, None)
+    }
+
+    fn register(&self, kind: &'static str, label: &str, cancel: Cancel, lane: Option<Lane>) -> TaskGuard {
         // a task that waited in line keeps the id it had there
-        let reserved = lock(&self.inner.reserved).take_if(|(k, _)| *k == kind).map(|(_, id)| id);
+        let reserved = lock(&self.inner.reserved).take_if(|(k, _)| lane.is_some() && *k == kind).map(|(_, id)| id);
         let id = reserved.unwrap_or_else(|| self.inner.next.fetch_add(1, Ordering::Relaxed).saturating_add(1));
         let cancel = match cancel {
             Cancel::No => None,
@@ -275,6 +286,7 @@ impl Activity {
             Cancel::Flag(flag) => Some(flag),
         };
         let entry = Arc::new(Entry {
+            lane,
             id,
             kind,
             label: Mutex::new(capped(label)),
@@ -383,7 +395,7 @@ impl Activity {
 
     /// Whether a task of `lane` runs now.
     pub fn lane_busy(&self, lane: Lane) -> bool {
-        lock(&self.inner.tasks).iter().any(|e| Lane::of(e.kind) == Some(lane))
+        lock(&self.inner.tasks).iter().any(|e| e.lane == Some(lane))
     }
 
     /// Whether a task waits in `lane`'s line.
@@ -402,7 +414,7 @@ impl Activity {
     /// can't run holds its lane, as it would if it had started.
     pub fn take_ready_if(&self, runs: impl Fn(&Request) -> bool) -> Option<Waiting> {
         let mut waiting = lock(&self.inner.waiting);
-        let mut held: Vec<Lane> = lock(&self.inner.tasks).iter().filter_map(|e| Lane::of(e.kind)).collect();
+        let mut held: Vec<Lane> = lock(&self.inner.tasks).iter().filter_map(|e| e.lane).collect();
         let mut at = None;
         for (i, w) in waiting.iter().enumerate() {
             if held.contains(&w.lane) {
@@ -506,6 +518,10 @@ pub struct TaskHandle {
 }
 
 impl TaskHandle {
+    pub(crate) fn id(&self) -> u64 {
+        self.entry.id
+    }
+
     pub fn progress(&self, done: u64, total: u64) {
         self.entry.progress(done, total);
     }

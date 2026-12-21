@@ -58,6 +58,7 @@ impl Notice {
             LibraryWarningKind::Upgraded => LIBRARY_UPGRADED,
             LibraryWarningKind::Unlocked => LIBRARY_NOT_LOCKED,
             LibraryWarningKind::Settings => SETTINGS_FILE_PROBLEM,
+            LibraryWarningKind::SettingsNotSaved => return Self::new(SETTINGS_NOT_SAVED, crate::i18n::tr(&warning.text)),
             LibraryWarningKind::MapSource => MAP_SOURCE_UNAVAILABLE,
             LibraryWarningKind::Sidecars => return Self::new("XMP sidecars not written", crate::i18n::tr(&warning.text)),
         };
@@ -694,7 +695,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
         };
         app.quit_prompt = None;
         if buttons.get(i).is_some_and(|(_, _, choice)| *choice == Choice::QuitAnyway) {
-            app.session.activity.cancel_all();
+            app.session.cancel_tasks_for_quit();
             // files waiting for an import, and one handed its files but not started, are given up
             // too, or `may_close` would ask about them again
             app.waiting_import = Default::default();

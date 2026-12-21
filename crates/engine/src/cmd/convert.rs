@@ -424,12 +424,49 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         converted.push(json!({"id": plan.id.0, "path": plan.dng.path, "original": plan.original, "reused": plan.reused}));
         ops.append(&mut plan.ops);
     }
+    let mut result = json!({});
     if !ops.is_empty() {
         let n = converted.len();
+        let before: Vec<_> =
+            verified.iter().filter(|(_, proof)| proof.before.is_some()).filter_map(|(id, _)| s.catalog.photo(*id).cloned()).collect();
         s.commit_lossless_conversion(&format!("Convert {n} Photo{} to DNG", if n == 1 { "" } else { "s" }), Op::Batch { ops }, verified)
             .map_err(|e| bad(C, e.to_string()))?;
+        let warnings = carry_conversion_caches(s, &before);
+        if !warnings.is_empty() {
+            result["warnings"] = json!(warnings);
+        }
     }
-    Ok(json!({"converted": converted, "skipped": skipped}))
+    result["converted"] = Value::Array(converted);
+    result["skipped"] = Value::Array(skipped);
+    Ok(result)
+}
+
+/// The conversion keeps the raw data and gives the photo the DNG's content identity: what was made from the
+/// raw under the old one (its Smart Preview, its AI Denoise picture) moves to the new, so the photo keeps editing
+/// offline and keeps its denoised picture. A proxy the new identity cannot use (another raw interpretation, an
+/// ORF's of unknown decoder) is left alone.
+fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_catalog::Photo>]) -> Vec<Value> {
+    #[cfg(target_arch = "wasm32")]
+    let warnings = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut warnings = Vec::new();
+    for old in before {
+        let Some(new) = s.catalog.photo(old.id).cloned() else { continue };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = s.media.smart_dir.as_deref() {
+            let target = crate::smart::PreviewPath::new(dir, &new);
+            match crate::smart::PreviewPath::new(dir, old).carry_to(&target) {
+                Ok(true) => s.media.smart_availability.invalidate(&target.candidates()),
+                Ok(false) => {}
+                Err(e) => warnings.push(json!([
+                    old.id.0,
+                    format!("DNG converted but Smart Preview could not be copied. Run Build Smart Previews before going offline. {e}")
+                ])),
+            }
+        }
+        s.denoise_carry_over(old, &new);
+    }
+    warnings
 }
 
 fn relink_converted_source(
@@ -473,7 +510,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Convert to DNG",
         ["Photo"],
         None,
-        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed; a photo whose DNG another photo already uses (a deleted one too) is skipped → {converted: [{id, path, original, reused}], skipped}",
+        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed; a photo whose DNG another photo already uses (a deleted one too) is skipped → {converted: [{id, path, original, reused}], skipped, warnings?: [[id, message]]}",
         has_selection,
         convert
     )]
@@ -1003,6 +1040,15 @@ mod tests {
     use super::*;
     use lightcraft_catalog::{Photo, PhotoId, Source};
 
+    fn write_compatible_proxy(dir: &Path, photo: &Photo) {
+        let proxy = crate::smart::PreviewPath::new(dir, photo);
+        let path = proxy.write_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let image = lightcraft_raster::Rgb32f::new(8, 8);
+        let source = crate::media::source_info(photo);
+        std::fs::write(path, crate::smart::encode(&image, Some(&source)).unwrap()).unwrap();
+    }
+
     #[test]
     fn review_reload_reads_white_balance_after_classification_and_camera() {
         use lightcraft_catalog::MediaKind;
@@ -1043,12 +1089,14 @@ mod tests {
         const OLD_CAMERA: &str = "Unprofiled test camera";
         let id = PhotoId(1);
         let mut s = Session::new();
-        s.media.smart_dir = Some("Smart Previews".into());
+        let dir = crate::tests::TestDir::new("reload-offline-wb");
+        s.media.smart_dir = Some(dir.to_path_buf());
         s.media.availability.set_probe(std::sync::Arc::new(|path| path != "/source.arw"));
         let mut photo = Photo::new(id, Source::File { path: "/source.arw".into() }, "source.arw", "ARW", 8, 8, "");
         photo.kind = lightcraft_catalog::MediaKind::Raw;
         photo.meta.camera = OLD_CAMERA.into();
         assert!(photo.relative_wb(), "the original catalog record must begin in relative mode");
+        write_compatible_proxy(&dir, &photo);
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let old = s.render_job(id, 32, 32, false, true).unwrap();
         let mut info =
@@ -1071,7 +1119,8 @@ mod tests {
     fn reclassification_changes_the_offline_render_identity_for_legacy_white_balance() {
         let id = PhotoId(1);
         let mut s = Session::new();
-        s.media.smart_dir = Some("Smart Previews".into());
+        let dir = crate::tests::TestDir::new("reclassify-offline-wb");
+        s.media.smart_dir = Some(dir.to_path_buf());
         s.media.availability.set_probe(std::sync::Arc::new(|path| path != "/source.dng"));
         let source = Source::File { path: "/source.dng".into() };
         let mut photo = Photo::new(id, source.clone(), "source.dng", "ARW", 8, 8, "");
@@ -1079,6 +1128,7 @@ mod tests {
         photo.meta.camera = "SONY ILCA-99M2".into();
         photo.as_shot_wb = Some((4300.0, 7.0));
         photo.content_hash = Some("same bytes".into());
+        write_compatible_proxy(&dir, &photo);
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         let before = s.render_job(id, 32, 32, false, true).unwrap();
         assert!(crate::media::source_info(s.catalog.photo(id).unwrap()).legacy_relative_wb);
@@ -1303,16 +1353,13 @@ mod tests {
     #[test]
     fn an_offline_smart_preview_reads_the_originals_cached_renders_first() {
         use crate::media::{OriginalKeys, QuickSource, THUMB_SIZES};
-        use lightcraft_raster::{Rgb32f, Rgba8};
+        use lightcraft_raster::Rgba8;
         use std::sync::Arc;
         use std::sync::atomic::Ordering;
 
         let dir = crate::tests::TestDir::new("offline-original-keys");
         let (mut s, id, online, proxy) = kelvin_raw(&dir);
-        let ph = s.catalog.photo(id).unwrap().clone();
-        let smart = crate::smart::sharded_file_path(&dir, &ph);
-        std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
-        std::fs::write(&smart, crate::smart::encode(&Rgb32f::new(64, 64), None).unwrap()).unwrap();
+        write_compatible_proxy(&dir, s.catalog.photo(id).unwrap());
 
         let marker = crate::prep::prepared_marker(&s, 1, &[id.0]);
         let thumb = s.thumb_job(id, THUMB_SIZES[0]).unwrap();
@@ -1339,9 +1386,18 @@ mod tests {
         // a size the original never had renders from the Smart Preview, under the salted key only
         let other = s.thumb_job(id, THUMB_SIZES[1]).unwrap();
         let (own, original) = (other.cache.as_ref().unwrap().1, other.original_keys.cache.unwrap());
-        assert!(other.run().rendered.is_ok());
+        // The synchronous job already validated and decoded the proxy. Its pixels remain
+        // usable if the file disappears or availability is invalidated before rendering.
+        let path = crate::smart::PreviewPath::new(&dir, s.catalog.photo(id).unwrap());
+        std::fs::remove_file(path.write_path()).unwrap();
+        let result = other.run();
+        assert!(result.rendered.is_ok());
         assert!(cache.get(own).is_some());
         assert!(cache.get(original).is_none());
+        s.accept(&result);
+        let held = s.thumb_job(id, THUMB_SIZES[1]).unwrap();
+        assert_eq!(held.cache.as_ref().unwrap().1, own);
+        assert_eq!(held.original_keys.cache, Some(original));
     }
 
     #[test]
@@ -1362,7 +1418,8 @@ mod tests {
             assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return;
         }
-        let (mut s, id, online, proxy_present) = kelvin_raw(Path::new("smart-preview-key-test"));
+        let dir = crate::tests::TestDir::new("smart-preview-key-test");
+        let (mut s, id, online, proxy_present) = kelvin_raw(&dir);
         let keys = |s: &mut Session| {
             let ph = s.catalog.photo(id).unwrap().clone();
             (
@@ -1376,6 +1433,14 @@ mod tests {
         let original_keys = keys(&mut s);
         online.store(false, Ordering::Relaxed);
         assert_eq!(keys(&mut s), original_keys, "an offline photo without a Smart Preview can use its existing cached renders");
+        let p = s.catalog.photo(id).unwrap();
+        let proxy = crate::smart::PreviewPath::new(&dir, p);
+        let path = proxy.write_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let image = lightcraft_raster::Rgb32f::new(8, 8);
+        std::fs::write(path, crate::smart::encode(&image, None).unwrap()).unwrap();
+        assert_eq!(keys(&mut s), original_keys, "an incompatible Smart Preview cannot claim the render cache slot");
+        write_compatible_proxy(&dir, s.catalog.photo(id).unwrap());
         proxy_present.store(true, Ordering::Relaxed);
         let proxy_keys = keys(&mut s);
         online.store(true, Ordering::Relaxed);

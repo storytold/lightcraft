@@ -1735,6 +1735,108 @@ fn embedded_jpeg_xmp_reread_refreshes_metadata_and_undoes_once() {
     let _ = std::fs::remove_dir_all(&src);
 }
 
+/// `image` encoded as the format `name`'s extension names, carrying `meta`.
+fn encode_as(name: &str, meta: &lightcraft_codecs::EncodeMeta) -> Vec<u8> {
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let image = lightcraft_codecs::EncodeImage::rgba8(&img);
+    match name.rsplit('.').next().unwrap_or_default() {
+        "png" => lightcraft_codecs::encode_png(&image, meta),
+        "tif" => lightcraft_codecs::encode_tiff(&image, lightcraft_codecs::TiffCompression::None, meta),
+        "webp" => lightcraft_codecs::encode_webp_lossless(&image, meta),
+        "psd" => lightcraft_codecs::encode_psd(&image, meta),
+        "jxl" => lightcraft_codecs::encode_jxl(&image, &Default::default(), meta),
+        other => panic!("no encoder for {other}"),
+    }
+    .unwrap()
+}
+
+/// Read Metadata from File takes the XMP embedded in a PSD, JPEG XL, PNG, TIFF or WebP, as import does, not only a
+/// JPEG's (#5700). (Our AVIF encoder writes no XMP, so the HEIF family has no file here.)
+#[test]
+fn embedded_xmp_of_other_image_formats_is_reread() {
+    let src = temp_dir("embedded-xmp-formats");
+    for name in ["photo.png", "photo.tif", "photo.webp", "photo.psd", "photo.jxl"] {
+        let file = src.join(name);
+        let write = |packet: &str| {
+            let bytes = encode_as(name, &lightcraft_codecs::EncodeMeta { xmp: Some(packet), ..Default::default() });
+            assert!(lightcraft_meta::embedded(&bytes).xmp.is_some(), "{name} carries the packet");
+            std::fs::write(&file, bytes).unwrap();
+        };
+        write(&jpeg_xmp_packet(1, "Imported title"));
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = only(&s);
+        assert_eq!(s.catalog.photo(id).unwrap().kind, lightcraft_catalog::MediaKind::Image, "{name}");
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 1, "{name}: import reads the embedded packet");
+
+        write(&jpeg_xmp_packet(4, "Changed title"));
+        let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(read["failed"], json!([]), "{name}: {read}");
+        assert_eq!(read["read"], json!([{"id": id.0, "from": file.to_string_lossy()}]), "{name}: {read}");
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!((photo.rating, photo.meta.title.as_str()), (4, "Changed title"), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// With no XMP in the file, a rating its Exif states is read again as import reads it (#5700).
+#[test]
+fn an_exif_rating_is_reread_like_import_reads_it() {
+    let src = temp_dir("exif-rating-reread");
+    let file = src.join("photo.png");
+    let exif = lightcraft_meta::write_exif(&lightcraft_meta::Metadata { rating: Some(3), ..Default::default() });
+    let bytes = encode_as("photo.png", &lightcraft_codecs::EncodeMeta { exif: Some(&exif), ..Default::default() });
+    assert!(lightcraft_meta::embedded(&bytes).xmp.is_none(), "the file holds Exif and no XMP");
+    std::fs::write(&file, bytes).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "import reads the Exif rating");
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 0})).unwrap();
+
+    let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(read["failed"], json!([]), "{read}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 3, "{read}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Develop settings in a rendered file's own XMP are already in its pixels: reading the file again takes its metadata
+/// and leaves the develop settings alone, as import does.
+#[test]
+fn rereading_a_rendered_file_does_not_apply_its_baked_in_develop_settings() {
+    let src = temp_dir("embedded-xmp-develop");
+    let packet = |rating: u8| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmp:Rating="{rating}" crs:Version="15.0" crs:Exposure2012="+1.50" crs:Blacks2012="-40"/></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    for name in ["photo.jpg", "photo.png"] {
+        let file = src.join(name);
+        let write = |packet: &str| {
+            if name.ends_with(".jpg") {
+                write_jpeg_xmp(&file, packet);
+            } else {
+                std::fs::write(&file, encode_as(name, &lightcraft_codecs::EncodeMeta { xmp: Some(packet), ..Default::default() })).unwrap();
+            }
+        };
+        write(&packet(2));
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        let id = only(&s);
+        let imported = s.catalog.photo(id).unwrap().develop.clone();
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 2, "{name}: import reads the packet");
+
+        write(&packet(5));
+        let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(read["failed"], json!([]), "{name}: {read}");
+        let photo = s.catalog.photo(id).unwrap();
+        assert_eq!(photo.rating, 5, "{name}: the metadata is read again");
+        assert_eq!(photo.develop, imported, "{name}: the baked-in develop settings are not applied");
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
+
 #[test]
 fn embedded_jpeg_xmp_reread_keeps_sidecar_precedence() {
     let src = temp_dir("jpeg-xmp-sidecar");

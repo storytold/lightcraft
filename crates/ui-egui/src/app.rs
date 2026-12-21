@@ -109,6 +109,9 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            egui_ctx: None,
+            edit_saves_refused: (0, Vec::new()),
+            text_save_escape: false,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: Default::default(),
@@ -597,6 +600,18 @@ impl LightcraftApp {
             // These commands finish synchronously, so their completion would otherwise
             // be invisible once the activity stack is gone. Never show success on error.
             let completed = match id {
+                "photo.convertToDng" => r.as_ref().ok().and_then(|v| v["warnings"].as_array()).map(|warnings| {
+                    let names = warnings
+                        .iter()
+                        .filter_map(|w| self.session.catalog.photo(lightcraft_catalog::PhotoId(w[0].as_u64()?)))
+                        .map(|p| p.file_name.as_str())
+                        .collect::<Vec<_>>();
+                    format!(
+                        "{} {}",
+                        i18n::tr("DNG converted but Smart Preview could not be copied. Run Build Smart Previews before going offline."),
+                        names.join(", ")
+                    )
+                }),
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),
@@ -1000,12 +1015,14 @@ impl LightcraftApp {
 
     /// Preparing photos in the background ([`lightcraft_engine::prep`]): the whole view's previews
     /// once the user is culling in the loupe, built from the photo on screen in the direction of travel.
+    /// An interrupted build can also resume in the grid once the view settles.
     /// Advanced on visible logic passes. A hidden desktop viewport defers speculative work.
     pub(crate) fn background_prep(&mut self, ctx: &egui::Context) {
         // the background build makes previews at Build Standard-Sized Previews' size (#3947)
         self.session.prep.edge = self.ui.settings.standard_build_edge(self.session.loupe_edge) as usize;
         let mode = panels::detail::prep_mode(self);
-        if self.defer_previews(ctx) {
+        // Quit Anyway can still leave the unsaved-changes prompt open. Resume only if quitting is cancelled.
+        if self.defer_previews(ctx) || self.ui.quit || self.quit_confirmed || matches!(self.quit_prompt, Some(crate::QuitPrompt::Unsaved(_))) {
             self.session.defer_prep(mode);
             return;
         }
@@ -1025,7 +1042,7 @@ impl LightcraftApp {
         if self.session.prep_planning() {
             ctx.request_repaint();
         }
-        // a build that couldn't start tries again at its time, also when nothing else draws a frame
+        // Wake an idle grid when the view settles or a failed start is due for retry.
         if let Some(wait) = self.session.prep_retry_in() {
             ctx.request_repaint_after(wait);
         }
@@ -1160,6 +1177,9 @@ impl LightcraftApp {
         self.ui.note_grid();
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+        }
         // The fork's AccessKit root language and bidi runs follow the locale; presentation only.
         // Compare against the cached string: `Context::language()` allocates on every call, and
         // this runs on every UI pass and every hidden logic tick.
@@ -1283,6 +1303,7 @@ impl LightcraftApp {
             ctx.request_repaint();
             return;
         }
+        let escape = std::mem::take(&mut self.text_save_escape) || ctx.input(|i| i.key_pressed(egui::Key::Escape));
         self.sync_theme(&ctx);
         crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
@@ -1290,6 +1311,10 @@ impl LightcraftApp {
         crate::shortcuts::finish_deferred(self, &ctx);
         // Capture for the next input pass using the sidebar visibility and focus just drawn.
         crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
+        if escape {
+            // Keep edits still drawn, such as a field whose own menu used Escape.
+            drop(crate::text_field::take_left_behind(&ctx, ctx.viewport_id(), ctx.cumulative_pass_nr()));
+        }
         self.capture_ui_completion(&ctx);
     }
 }

@@ -1,5 +1,7 @@
 //! UI state (serde: saved as preferences, readable/settable through the control channel).
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 mod dialog;
@@ -889,6 +891,15 @@ pub struct UiState {
     /// Photos to look up for a lens profile on the next frame (Enable Lens Corrections ticked without one).
     #[serde(skip)]
     pub lens_lookup_ids: Vec<lightcraft_catalog::PhotoId>,
+    /// Local database profiles already saved by an explicit lookup waiting to resume.
+    #[serde(skip)]
+    pub lens_lookup_committed_local: HashSet<lightcraft_catalog::PhotoId>,
+    /// Local photos whose database profiles need replacing after an interrupted explicit lookup.
+    #[serde(skip)]
+    pub lens_replacement_ids: Vec<lightcraft_catalog::PhotoId>,
+    /// Library generation that owns the queued photo IDs.
+    #[serde(skip)]
+    pub lens_lookup_library: Option<u64>,
     #[serde(skip)]
     pub status: String,
     #[serde(skip)]
@@ -911,6 +922,16 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    pub(crate) fn lens_lookup_queue(&mut self, library: u64) -> &mut Vec<lightcraft_catalog::PhotoId> {
+        if self.lens_lookup_library != Some(library) {
+            self.lens_lookup_ids.clear();
+            self.lens_lookup_committed_local.clear();
+            self.lens_replacement_ids.clear();
+            self.lens_lookup_library = Some(library);
+        }
+        &mut self.lens_lookup_ids
+    }
+
     /// The grid to go to: the one on show, or else the one last on show.
     pub fn grid(&self) -> ViewMode {
         if self.view.is_grid() { self.view } else { self.last_grid }
@@ -1239,6 +1260,9 @@ impl Default for UiState {
             lens_download_checked: false,
             lens_refreshed: None,
             lens_lookup_ids: Vec::new(),
+            lens_lookup_committed_local: HashSet::new(),
+            lens_replacement_ids: Vec::new(),
+            lens_lookup_library: None,
             status: String::new(),
             dialog: None,
             print: Default::default(),
