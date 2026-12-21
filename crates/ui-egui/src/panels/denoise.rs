@@ -1005,7 +1005,11 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         ui.label(RichText::new(tr("Already installed. Remove it before installing a replacement.")).color(t.text_dim));
     }
     if info["ignoredManifest"] == true {
-        hint(ui, t, "The adjacent denoise-model.json is invalid. The catalog model and its terms are shown here.");
+        hint(
+            ui,
+            t,
+            "The adjacent denoise-model.json was ignored because it is unreadable or does not describe this model file. The catalog model and its terms are shown here.",
+        );
     }
     let catalog = &info["catalogIdentity"];
     if let (Some(id), Some(version), Some(catalog_id), Some(catalog_version)) =
