@@ -178,15 +178,19 @@ fn a_rename_that_cannot_be_saved_does_not_bind_a_preset() {
 
 /// A profile read from XMP without a UUID, imported again in a new version (the same name and group), keeps its id;
 /// a preset that applied it follows the new file, so it still finds it after a rename and a restart. Before, it kept
-/// the old file's fingerprint, which no profile has, and once renamed neither that nor the name found it.
+/// the old file's fingerprint, which no profile has, and once renamed neither that nor the name found it. It also
+/// takes the new version's Amount rule.
 #[test]
 fn a_preset_follows_a_new_version_of_its_profile_past_a_rename() {
     let src = TestDir::new("refs-version-src");
     let lib = TestDir::new("refs-version-lib");
     let version =
         |contrast: &str| crate::tests::look_profiles::look_xmp("Portra", Some("Pack B"), "", &format!(r#"crs:Contrast2012="{contrast}""#), None);
-    let v1 = write(&src, "v1", "Portra.xmp", &version("+10"));
+    // the first version without an Amount (it applies fully), the new one with
+    let fixed = version("+10").replace(r#"crs:SupportsAmount="True""#, r#"crs:SupportsAmount="False""#);
+    let v1 = write(&src, "v1", "Portra.xmp", &fixed);
     let v2 = write(&src, "v2", "Portra.xmp", &version("+40"));
+    let amount = |s: &Session| s.presets.iter().find(|p| p.name == "Portra preset").and_then(|p| p.settings["profile"].get("amount").cloned());
     let preset = write(&src, "Presets", "portra.xmp", PRESET);
     let mut s = Session::new().with_fs();
     s.open_library(&*lib, true).unwrap();
@@ -194,8 +198,10 @@ fn a_preset_follows_a_new_version_of_its_profile_past_a_rename() {
     s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
     let id = id_of(&s, "Portra", "Pack B");
     assert_eq!(applied(&s), Some(json!(id)), "resolved by name and group");
+    let full = amount(&s);
     s.execute("profile.import", &json!({"paths": [v2]})).unwrap();
     assert_eq!(id_of(&s, "Portra", "Pack B"), id, "the new version keeps the id");
+    assert_ne!(amount(&s), full, "the preset's own Amount, now that the profile has one");
     s.execute("profile.renameImported", &json!({"id": id, "name": "Portra Warm"})).unwrap();
     assert_eq!(applied(&s), Some(json!(id)), "renamed after the new version");
     let s = reopen(s, &lib);

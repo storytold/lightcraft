@@ -39,9 +39,10 @@ pub(crate) fn kept_fingerprint(look: &Value) -> Option<u128> {
     look.get(FINGERPRINT).and_then(Value::as_str).and_then(Hash128::parse).map(|h| h.0).filter(|f| *f != 0)
 }
 
-/// Presets that apply the imported profile `id` and keep the fingerprint `old` of its file keep `new` instead: the
-/// profile was replaced by a new version of its file and kept its id. (Resolving them again would not do: the name
-/// still finds the profile, but a name never replaces a kept fingerprint, and after a rename neither would find it.)
+/// Presets that apply the imported profile `id` and keep the fingerprint `old` of its file keep `new` instead, and
+/// resolve against the new version (its Amount rule may have changed): the profile, already in `s`'s list, was
+/// replaced by a new version of its file and kept its id. (Resolving them alone would not do: the name still finds
+/// the profile, but a name never replaces a kept fingerprint, and after a rename neither would find it.)
 pub(crate) fn follow_new_version(s: &mut Session, id: &str, old: u128, new: u128) {
     let bound = |p: &lightcraft_develop::Preset| {
         p.settings.pointer("/profile/id").and_then(Value::as_str) == Some(id)
@@ -54,6 +55,7 @@ pub(crate) fn follow_new_version(s: &mut Session, id: &str, old: u128, new: u128
         if let Some(look) = p.settings.pointer_mut("/profile/look").and_then(Value::as_object_mut) {
             look.insert(FINGERPRINT.into(), json!(Hash128(new).to_string()));
         }
+        apply(&mut p.settings, &s.lut_profiles);
     }
 }
 

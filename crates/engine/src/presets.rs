@@ -408,17 +408,33 @@ impl Session {
             }
             ((p.name.clone(), p.group.clone(), settings), fingerprint)
         };
-        let mut present: HashMap<Key, Vec<Option<u128>>> = HashMap::new();
+        // the fingerprints a key's presets keep, indexed too: whether one keeps none, and the others
+        #[derive(Default)]
+        struct Kept {
+            none: bool,
+            some: HashSet<u128>,
+        }
+        impl Kept {
+            fn add(&mut self, fingerprint: Option<u128>) {
+                match fingerprint {
+                    Some(f) => _ = self.some.insert(f),
+                    None => self.none = true,
+                }
+            }
+            fn matches(&self, fingerprint: Option<u128>) -> bool {
+                self.none || fingerprint.is_none_or(|f| self.some.contains(&f))
+            }
+        }
+        let mut present: HashMap<Key, Kept> = HashMap::new();
         for (key, fingerprint) in self.presets.iter().map(key_of) {
-            present.entry(key).or_default().push(fingerprint);
+            present.entry(key).or_default().add(fingerprint);
         }
         // the next suffix to try per generated id, so a batch of clashes doesn't probe from 2 each time
         let mut next_suffix: HashMap<String, u32> = HashMap::new();
         let mut added = Vec::with_capacity(presets.len());
         for mut p in presets {
             let (key, fingerprint) = key_of(&p);
-            let same = |kept: &Option<u128>| fingerprint.is_none() || kept.is_none() || *kept == fingerprint;
-            if present.get(&key).is_some_and(|kept| kept.iter().any(same)) {
+            if present.get(&key).is_some_and(|kept| kept.matches(fingerprint)) {
                 added.push(None);
                 continue;
             }
@@ -434,7 +450,7 @@ impl Session {
             }
             p.builtin = false;
             ids.insert(p.id.clone());
-            present.entry(key).or_default().push(fingerprint);
+            present.entry(key).or_default().add(fingerprint);
             added.push(Some(p.id.clone()));
             self.presets.push(p);
         }
