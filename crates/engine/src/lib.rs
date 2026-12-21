@@ -1341,6 +1341,15 @@ impl Session {
         }
     }
 
+    /// Whether `op` puts a file (back) into the library, which a Trash run in progress must not
+    /// see happen to the files it is moving.
+    fn brings_a_file_back(op: &Op) -> bool {
+        matches!(
+            op,
+            Op::AddPhoto { .. } | Op::Relink { .. } | Op::SetFile { .. } | Op::SetDeleted { deleted: false, .. } | Op::SetLocal { local: false, .. }
+        )
+    }
+
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
     fn apply_through(
@@ -1371,16 +1380,7 @@ impl Session {
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             // Also covers nested import batches prepared before the Trash plan was made.
-            if protect_sources
-                && matches!(
-                    op,
-                    Op::AddPhoto { .. }
-                        | Op::Relink { .. }
-                        | Op::SetFile { .. }
-                        | Op::SetDeleted { deleted: false, .. }
-                        | Op::SetLocal { local: false, .. }
-                )
-            {
+            if protect_sources && Self::brings_a_file_back(op) {
                 return Err(cmd::bad("catalog", "files are being moved to the Trash: try again when that has finished"));
             }
             self.track_cleanup_ownership(op, &mut ownership);
