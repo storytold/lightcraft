@@ -759,7 +759,7 @@ pub struct Session {
     /// The long edge (px) the loupe renders at on this screen, as the frontend last said
     /// (0: not known). Standard previews are built at least this big, so the loupe can use them.
     pub loupe_edge: usize,
-    /// Builds that ended and were replaced by the next one before a frontend announced them
+    /// Builds that were replaced before a frontend announced them, including builds still draining
     /// ([`Session::take_unreported_builds`]).
     unreported_builds: Vec<std::sync::Arc<cmd::previews::PreviewBuild>>,
     /// Develop defaults applied on import (persisted in prefs.json).
@@ -1028,20 +1028,27 @@ impl Session {
         }
     }
 
-    /// A build that ended is replaced by the next one before a frontend announced it: keep it (at most 16; the oldest
-    /// goes first) for [`Session::take_unreported_builds`].
+    /// Keep the 16 newest displaced builds in each state, finished and draining.
     pub(crate) fn keep_unreported_build(&mut self, build: std::sync::Arc<cmd::previews::PreviewBuild>) {
         const KEEP: usize = 16;
-        if self.unreported_builds.len() >= KEEP {
-            self.unreported_builds.remove(0);
-        }
         self.unreported_builds.push(build);
+        let mut finished_slots = KEEP;
+        let mut draining_slots = KEEP;
+        for index in (0..self.unreported_builds.len()).rev() {
+            let finished = self.unreported_builds[index].finished.load(std::sync::atomic::Ordering::Acquire);
+            let remaining = if finished { &mut finished_slots } else { &mut draining_slots };
+            if *remaining == 0 {
+                self.unreported_builds.remove(index);
+            } else {
+                *remaining -= 1;
+            }
+        }
     }
 
-    /// The builds that ended and were replaced before a frontend announced them, oldest first, once. The frontend
-    /// announces each (and sets its `reported`) like the current build's end.
+    /// Take finished displaced builds once, in queue order. Builds still draining stay queued. The frontend announces
+    /// each (and sets its `reported`) like the current build's end.
     pub fn take_unreported_builds(&mut self) -> Vec<std::sync::Arc<cmd::previews::PreviewBuild>> {
-        std::mem::take(&mut self.unreported_builds)
+        self.unreported_builds.extract_if(.., |build| build.finished.load(std::sync::atomic::Ordering::Acquire)).collect()
     }
 
     /// Start the tasks waiting in line whose lane is free ([`crate::activity`]), each by running the command it was
@@ -1426,11 +1433,23 @@ impl Session {
                     .map_err(|_| EngineError::Other("Duplicate cleanup is in progress. Try again when it finishes.".into()))?,
             )
         };
-        // (a batch that was only partly taken back changed the catalog all the same: what hangs on its photos goes too)
-        let applied = apply(&mut self.catalog, op);
-        if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
-            return applied.map_err(Into::into);
-        }
+        let applied = {
+            // Hold the discard lock through the catalog change and its retention updates.
+            #[cfg(not(target_arch = "wasm32"))]
+            let retention = self.preview_build.as_ref().filter(|b| b.running()).and_then(|b| b.discard_retention.as_ref());
+            #[cfg(not(target_arch = "wasm32"))]
+            let discard = retention.filter(|_| !invalidated.is_empty()).map(|r| cmd::previews::DiscardRetention::for_edit(r)).transpose()?;
+            let applied = apply(&mut self.catalog, op);
+            // A partially applied batch changed the catalog, so refresh its retention and caches too.
+            if applied.is_err() && !matches!(applied, Err(CatalogError::PartlyApplied { .. })) {
+                return applied.map_err(Into::into);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(mut retention) = discard {
+                retention.refresh(&self.catalog, invalidated.iter().map(|&(id, _)| id));
+            }
+            applied
+        };
         for id in ownership {
             let path = self.catalog.photo(id).and_then(|p| match &p.source {
                 lightcraft_catalog::Source::File { path } => Some(path.to_owned()),

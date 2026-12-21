@@ -1184,15 +1184,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 {
                     return Err(bad("develop.profile", format!("unknown profile `{id}`")));
                 }
-                // an imported camera profile whose file is missing or damaged: choosing it would develop with the
-                // file's own colour without saying so
-                let folder_ok = s.media.dcp_folders.snapshot.by_id(&id).is_some_and(|e| s.media.dcp_folders.load(e).is_some());
-                if crate::cmd::dcp_profiles::is_dcp_id(&id) && !s.media.camera_profiles.contains_key(&id) && !folder_ok {
-                    return Err(bad("develop.profile", format!("camera profile `{id}` can't be used: its file is missing or damaged")));
-                }
-                // the same for an imported LUT that couldn't be loaded: the photo would render with no profile
-                if s.lut_profiles.iter().any(|x| x.id == id && !x.usable(&s.media.imported_profiles)) {
-                    return Err(bad("develop.profile", format!("LUT profile `{id}` can't be used: its file is missing or damaged")));
+                // an imported camera profile whose file is missing or damaged (choosing it would develop with the
+                // file's own colour without saying so), or an imported LUT that couldn't be loaded (the photo would
+                // render with no profile)
+                if s.profile_is_missing(&id) {
+                    let kind = if crate::cmd::dcp_profiles::is_dcp_id(&id) { "camera" } else { "LUT" };
+                    return Err(bad("develop.profile", format!("{kind} profile `{id}` can't be used: its file is missing or damaged")));
                 }
                 // a profile made for one camera (`crs:CameraModelRestriction`) is for that camera's photos only: on
                 // another, it would render as no profile

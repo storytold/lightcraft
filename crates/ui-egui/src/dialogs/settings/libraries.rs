@@ -77,6 +77,8 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // the library being left goes in the list too (also when it was opened at launch)
     let previous_dir = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
     let previous = previous_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
+    // an edit under way in a box (the Info panel's, Settings') is for this library's photos: saved first
+    app.save_edits_before_library_closes()?;
     app.session.close_library().map_err(|e| e.to_string())?;
     let opened = app.session.open_library(&dir, false).map(|_| ()).map_err(|e| format!("{path}: {e}"));
     app.lightroom_last = None;
@@ -119,7 +121,7 @@ fn switch_library(app: &mut LightcraftApp, path: &str) -> Result<Value, String> 
     // photos carried while the library changed: let go, their ids would land on the new library's photos
     app.ui.dragging_photos = None;
     if app.ui.view == crate::state::ViewMode::Reference {
-        app.ui.view = crate::state::ViewMode::PhotoGrid;
+        app.ui.view = app.ui.grid();
     }
     app.ui.settings.library_path = path.clone();
     if let Some(prev) = previous.filter(|p| p != &path && !app.ui.settings.recent_libraries.contains(p)) {
@@ -253,6 +255,7 @@ pub fn new_library(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> 
         None => location,
     };
     check_library_folder(&dir)?;
+    app.save_edits_before_library_closes()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: can't create the library folder: {e}", dir.display()))?;
     switch_library(app, &dir.to_string_lossy())
 }

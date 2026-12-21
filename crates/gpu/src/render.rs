@@ -11,6 +11,7 @@ use lightcraft_geom::Orientation;
 use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
 use lightcraft_pipeline::local::plane_at;
+use lightcraft_pipeline::masks::{self as cpu_masks, BrushDabs};
 use lightcraft_pipeline::nrc_joint::JointNoise;
 use lightcraft_pipeline::{Plan, RenderRequest, Rendered, SourceInfo, local};
 use lightcraft_raster::resample::Filter;
@@ -776,6 +777,14 @@ struct Host {
     log_l: Option<Arc<Plane>>,
 }
 
+impl Host {
+    fn mask_guide(&mut self, cx: &mut Cx<'_>, lin: &Buf, log_l: &Buf, w: usize, h: usize) -> (&Rgb32f, &Plane) {
+        let img = self.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(lin, w, h)));
+        let l = self.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(log_l, w, h)));
+        (img, l)
+    }
+}
+
 pub(crate) fn profiling() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LIGHTCRAFT_PROFILE").is_some())
@@ -1016,12 +1025,7 @@ pub fn render(
     let mut image = image;
     let overlay_mask = overlay_mask.map(|r| match r {
         Ok(b) => cx.read_plane(&b, w, h),
-        // a hidden mask: evaluate it on the CPU
-        Err(m) => {
-            let img = host.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(&lin, w, h))).clone();
-            let l = host.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(&prep.log_l, w, h))).clone();
-            lightcraft_pipeline::masks::evaluate_one(m, &plan.frame, w, h, &img, &l, s.light.exposure as f32, plan.mattes.as_deref())
-        }
+        Err(m) => cpu_overlay_mask(&mut cx, &lin, &prep, &plan, &mut host, m),
     });
     // a sharpening view: the detail planes this render sharpened with
     let overlay_mask = overlay_mask.or_else(|| {
@@ -1944,28 +1948,44 @@ fn prepare(cx: &mut Cx<'_>, lin: &Buf, plan: &Plan<'_>, req: &RenderRequest, pla
 /// Most brush dabs the mask kernel evaluates per pixel (more: the CPU rasterizes the brush).
 const MAX_DABS: usize = 4096;
 
-/// The `shape` kernel's brush data for `dabs`: stroke records (13 words: dab offset, dab count,
-/// r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto, the edge feathered by stroke (process
-/// V16, [`lightcraft_pipeline::masks::stroke_feather`])) then each dab's centre and the flow it
-/// adds (3 words; the stroke's flow before process V15, [`lightcraft_pipeline::masks::BrushDabs::dab`]).
-fn brush_aux(dabs: &[&lightcraft_pipeline::masks::BrushDabs], erase: bool) -> Vec<f32> {
-    let mut aux = Vec::new();
-    let mut off = 13 * dabs.len();
-    for d in dabs {
+/// The brush kernel and its data: 12-word stroke headers followed by dab records. Each dab
+/// stores x, y and flow, followed by radius and hard core if any stroke has varying pressure.
+fn brush_aux(dabs: &[BrushDabs], erase: bool) -> (&'static str, Vec<f32>) {
+    const STROKE_WORDS: usize = 12;
+    let varying = dabs.iter().any(|d| d.pressure.windows(2).any(|p| p[0] != p[1]));
+    let (kernel, stride) = if varying { ("shape_pressure", 5) } else { ("shape", 3) };
+    let mut aux = vec![0.0; STROKE_WORDS * dabs.len()];
+    for (k, d) in dabs.iter().enumerate() {
+        let off = aux.len();
+        let (radius, core, _) = d.dab(0);
+        aux.reserve(stride * d.dabs.len());
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for q in &d.dabs {
+        for (i, q) in d.dabs.iter().enumerate() {
+            // The nominal radius bounds every pressed dab.
             (x0, y0, x1, y1) = (x0.min(q.x - d.r), y0.min(q.y - d.r), x1.max(q.x + d.r), y1.max(q.y + d.r));
+            let (r, hard, flow) = d.dab(i);
+            aux.extend([q.x as f32, q.y as f32, flow]);
+            if varying {
+                aux.extend([r as f32, hard as f32]);
+            }
         }
-        aux.extend([off as f32, d.dabs.len() as f32, d.r as f32, d.hard as f32, d.flow, d.density, (erase && d.erase) as u8 as f32]);
-        aux.extend([x0, y0, x1, y1].map(|v| v as f32));
-        aux.push(d.auto as u8 as f32);
-        aux.push(d.feather_by_stroke as u8 as f32);
-        off += 3 * d.dabs.len();
+        let header = &mut aux[STROKE_WORDS * k..STROKE_WORDS * (k + 1)];
+        header.copy_from_slice(&[
+            off as f32,
+            d.dabs.len() as f32,
+            radius as f32,
+            core as f32,
+            d.density,
+            (erase && d.erase) as u8 as f32,
+            x0 as f32,
+            y0 as f32,
+            x1 as f32,
+            y1 as f32,
+            d.auto as u8 as f32,
+            d.feather_by_stroke as u8 as f32,
+        ]);
     }
-    for d in dabs {
-        aux.extend(d.dabs.iter().enumerate().flat_map(|(i, q)| [q.x as f32, q.y as f32, d.dab(i).2]));
-    }
-    aux
+    (kernel, aux)
 }
 
 /// How [`guided_cross`] combines the filtered plane with its input.
@@ -2039,6 +2059,7 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
             p.extend_from_slice(&aff);
             let f32s = |v: &[f64]| v.iter().map(|x| (*x as f32).to_bits()).collect::<Vec<u32>>();
             let mut aux: Vec<f32> = Vec::new();
+            let mut shape_kernel = "shape";
             let mut own: Option<Buf> = None;
             let kind = match &comp.shape {
                 MaskShape::Linear { .. } | MaskShape::Radial { .. } if warped => None,
@@ -2082,8 +2103,7 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                             d
                         })
                         .collect();
-                    // pen pressure varies radius and flow per dab, which the kernel doesn't take: the CPU rasterizes it
-                    if dabs.iter().map(|d| d.dabs.len()).sum::<usize>() > MAX_DABS || dabs.iter().any(|d| !d.pressure.is_empty()) {
+                    if dabs.iter().map(|d| d.dabs.len()).sum::<usize>() > MAX_DABS {
                         None
                     } else if dabs.iter().any(|d| d.auto) {
                         // Auto Mask: stroke by stroke (each one refined before it's combined)
@@ -2094,8 +2114,9 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                             q[2] = 4;
                             q[3] = 0;
                             q.push(1);
-                            let aux = cx.gpu.upload(&brush_aux(&[d], false));
-                            cx.run("shape", &q, &[Some(lin), Some(&prep.log_l), Some(&aux), Some(&stroke), Some(&brush)], groups2(w, h, [16, 16]));
+                            let (kernel, aux) = brush_aux(std::slice::from_ref(d), false);
+                            let aux = cx.gpu.upload(&aux);
+                            cx.run(kernel, &q, &[Some(lin), Some(&prep.log_l), Some(&aux), Some(&stroke), Some(&brush)], groups2(w, h, [16, 16]));
                             let refined = d.auto.then(|| {
                                 let (sigma, eps) = lightcraft_pipeline::masks::auto_refine(d.r);
                                 guided_cross(cx, &prep.log_l, &stroke, w, h, sigma, eps, Combine::Max)
@@ -2115,7 +2136,7 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                         None
                     } else {
                         p.push(dabs.len() as u32);
-                        aux = brush_aux(&dabs.iter().collect::<Vec<_>>(), true);
+                        (shape_kernel, aux) = brush_aux(&dabs, true);
                         Some(4)
                     }
                 }
@@ -2126,14 +2147,16 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                 Some(k) => {
                     p[2] = k;
                     let aux = (!aux.is_empty()).then(|| cx.gpu.upload(&aux));
-                    cx.run("shape", &p, &[Some(lin), Some(&prep.log_l), aux.as_ref(), Some(&comp_plane), Some(&alpha)], groups2(w, h, [16, 16]));
+                    cx.run(shape_kernel, &p, &[Some(lin), Some(&prep.log_l), aux.as_ref(), Some(&comp_plane), Some(&alpha)], groups2(w, h, [16, 16]));
                     None
                 }
                 None => {
                     // no kernel: evaluate on the CPU
-                    let img = host.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(lin, w, h))).clone();
-                    let l = host.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(&prep.log_l, w, h))).clone();
-                    let mut v = lightcraft_pipeline::masks::shape_alpha(&comp.shape, frame, w, h, &img, &l, ev, plan.mattes.as_deref());
+                    let mattes = plan.mattes.as_deref();
+                    let mut v = cpu_masks::shape_alpha_without_guide(&comp.shape, frame, w, h, ev, mattes).unwrap_or_else(|| {
+                        let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h);
+                        cpu_masks::shape_alpha(&comp.shape, frame, w, h, img, l, ev, mattes)
+                    });
                     if comp.invert {
                         v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
                     }
@@ -2165,9 +2188,166 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
     (Some(alpha), terms)
 }
 
+/// Evaluate an overlay whose mask has no alpha in the visible mask buffer.
+fn cpu_overlay_mask(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Host, m: &lightcraft_develop::Mask) -> Plane {
+    let (w, h) = (plan.w, plan.h);
+    let ev = plan.settings.light.exposure as f32;
+    let mattes = plan.mattes.as_deref();
+    cpu_masks::evaluate_one_without_guide(m, &plan.frame, w, h, ev, mattes).unwrap_or_else(|| {
+        let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h);
+        cpu_masks::evaluate_one(m, &plan.frame, w, h, img, l, ev, mattes)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_brush_alpha_matches_cpu() {
+        use lightcraft_develop::{BrushStroke, Mask, MaskComponent, MaskOp, MaskShape, Process};
+        use lightcraft_geom::Point;
+        use lightcraft_pipeline::masks::evaluate_one;
+
+        let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gpu) = crate::device() else {
+            let why = crate::unavailable_reason().unwrap_or_default();
+            assert!(!why.contains("kernels failed to build"), "{why}");
+            return lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+        };
+        let _scope = crate::ctx::RenderScope::new(gpu);
+        let (w, h) = (64, 32);
+        // A synthetic colour and luminance edge across the brush path for Auto Mask.
+        let img = Rgb32f::from_fn(w, h, |x, _| if x < 35 { [0.10, 0.12, 0.18] } else { [0.36, 0.31, 0.22] });
+        let log_l = img.map(local::log_lum);
+        let lin = gpu.upload(rgb_words(&img));
+        let req = RenderRequest::fit(w, h);
+        let paint = BrushStroke {
+            points: vec![Point::new(0.125, 0.46875), Point::new(0.375, 0.46875), Point::new(0.875, 0.46875)],
+            pressure: vec![0.0, 1.0, 0.25],
+            size: 0.125,
+            feather: 70.0,
+            flow: 42.0,
+            density: 75.0,
+            ..Default::default()
+        };
+        let erase = BrushStroke {
+            points: vec![Point::new(0.3125, 0.5625), Point::new(0.5625, 0.5625)],
+            pressure: vec![0.8, 0.2],
+            erase: true,
+            ..paint.clone()
+        };
+        let mouse = BrushStroke { points: vec![Point::new(0.375, 0.6875), Point::new(0.75, 0.6875)], pressure: Vec::new(), ..paint.clone() };
+        let auto = BrushStroke { auto_mask: true, ..paint.clone() };
+        let fixed = BrushStroke { pressure: vec![0.6; 3], ..paint.clone() };
+        for process in [Process::V14, Process::V15, Process::V16] {
+            let s = DevelopSettings {
+                process: process.version(),
+                masks: [
+                    vec![paint.clone(), mouse.clone()],
+                    vec![paint.clone(), mouse.clone(), erase.clone()],
+                    vec![auto.clone(), mouse.clone(), erase.clone()],
+                    vec![fixed.clone()],
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(id, strokes)| Mask {
+                    id: id as u32,
+                    components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes } }],
+                    ..Default::default()
+                })
+                .collect(),
+                ..Default::default()
+            };
+            let plan = lightcraft_pipeline::plan(&img, &SourceInfo::default(), &s, &req);
+            let mut cx = Cx::new(gpu);
+            let prep = prepare(&mut cx, &lin, &plan, &req, &mut Planes::default());
+            let mut host = Host::default();
+            let (alpha, _) = masks(&mut cx, &lin, &prep, &plan, &mut host);
+            assert!(host.lin.is_none() && host.log_l.is_none(), "{process:?} read back inputs for CPU mask evaluation");
+            let got: Vec<f32> = cx.read(&alpha.expect("brush alpha buffer"), w * h * s.masks.len());
+            let planes = got.chunks_exact(w * h);
+            assert_eq!(planes.len(), s.masks.len());
+            for (m, plane) in s.masks.iter().zip(planes) {
+                let want = evaluate_one(m, &plan.frame, w, h, &img, &log_l, 0.0, None);
+                for (i, (&g, &c)) in plane.iter().zip(&want.data).enumerate() {
+                    assert!((g - c).abs() < 2e-4, "{process:?}, mask {}, pixel {i}: GPU {g}, CPU {c}", m.id);
+                }
+            }
+            assert!(got[..w * h].iter().zip(&got[w * h..2 * w * h]).any(|(&painted, &erased)| painted - erased > 0.01));
+        }
+    }
+
+    #[test]
+    fn source_matte_masks_match_cpu_without_a_host_guide() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+        use lightcraft_geom::Rect;
+        use lightcraft_pipeline::masks::{MatteKind, Mattes};
+        use lightcraft_pipeline::visualize::{MaskView, Overlay};
+        use lightcraft_raster::Image;
+
+        let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gpu) = crate::device() else {
+            let why = crate::unavailable_reason().unwrap_or_default();
+            assert!(!why.contains("kernels failed to build"), "{why}");
+            return lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+        };
+        let _scope = crate::ctx::RenderScope::new(gpu);
+        let src = Rgb32f::from_fn(64, 48, |x, _| if x < 28 { [0.10, 0.12, 0.18] } else { [0.36, 0.31, 0.22] });
+        let mut mattes = Mattes::default();
+        mattes.push(MatteKind::Sky, Image::from_fn(16, 12, |x, y| if 2 * y < x { 240 } else { 0 }));
+        mattes.push(MatteKind::Skin, Image::from_fn(16, 12, |x, y| if x < 8 && y > 3 { 210 } else { 0 }));
+        mattes.push(MatteKind::Hair, Image::from_fn(16, 12, |x, y| if x > 6 && y < 8 { 170 } else { 0 }));
+        let info = SourceInfo { mattes: Some(Arc::new(mattes)), ..Default::default() };
+        let people = |parts: &[&str]| MaskShape::People { person: 0, parts: parts.iter().map(ToString::to_string).collect() };
+        let cases = [
+            ("sky", MaskShape::Sky, false, false, false),
+            ("subject", MaskShape::Subject, false, false, false),
+            ("background", MaskShape::Background, true, false, false),
+            ("person parts", people(&["Face Skin", "Hair"]), false, true, false),
+            ("missing part", people(&["Teeth"]), false, false, true),
+        ];
+        for (label, shape, invert_component, invert_mask, needs_guide) in cases {
+            let refine = if matches!(shape, MaskShape::Sky) { 35.0 } else { 0.0 };
+            let visible = Mask {
+                id: 1,
+                invert: invert_mask,
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: invert_component, shape }],
+                ..Default::default()
+            };
+            let hidden = Mask { id: 2, visible: false, refine, ..visible.clone() };
+            let mut s = DevelopSettings { orientation: Orientation::Rotate90, masks: vec![visible, hidden], ..Default::default() };
+            s.crop.geometry.rect = Rect::new(0.08, 0.13, 0.86, 0.9);
+            s.crop.geometry.angle = 4.0;
+            s.geometry.horizontal = 12.0;
+            let mut req = RenderRequest::fit(48, 64);
+            req.overlay = Overlay::Mask { id: 2, view: MaskView::WhiteOnBlack, color: [0; 3], opacity: 100 };
+            let plan = lightcraft_pipeline::plan(&src, &info, &s, &req);
+            assert!(plan.frame.for_mask(true).mask_warp().is_some());
+            let (w, h) = (plan.w, plan.h);
+            let img = plan.frame.sample(&src, w, h);
+            let log_l = img.map(local::log_lum);
+            let lin = gpu.upload(rgb_words(&img));
+            let mut cx = Cx::new(gpu);
+            let prep = prepare(&mut cx, &lin, &plan, &req, &mut Planes::default());
+
+            let mut host = Host::default();
+            let (alpha, _) = masks(&mut cx, &lin, &prep, &plan, &mut host);
+            assert_eq!((host.lin.is_some(), host.log_l.is_some()), (needs_guide, needs_guide), "{label}, visible");
+            let visible_alpha: Vec<f32> = cx.read(&alpha.expect("visible alpha buffer"), w * h);
+            let mut host = Host::default();
+            let hidden = req.overlay.mask(&plan.settings).expect("hidden overlay mask");
+            let hidden_alpha = cpu_overlay_mask(&mut cx, &lin, &prep, &plan, &mut host, hidden);
+            let needs_guide = needs_guide || refine > 0.0;
+            assert_eq!((host.lin.is_some(), host.log_l.is_some()), (needs_guide, needs_guide), "{label}, overlay");
+            for (m, got) in [(&plan.settings.masks[0], &visible_alpha), (hidden, &hidden_alpha.data)] {
+                let want = cpu_masks::evaluate_one(m, &plan.frame, w, h, &img, &log_l, 0.0, info.mattes.as_deref());
+                for (i, (&g, &c)) in got.iter().zip(&want.data).enumerate() {
+                    assert!((g - c).abs() < 2e-4, "{label}, mask {}, pixel {i}: GPU {g}, CPU {c}", m.id);
+                }
+            }
+        }
+    }
 
     #[test]
     fn oversized_auxiliary_binding_skips_band_preparation() {

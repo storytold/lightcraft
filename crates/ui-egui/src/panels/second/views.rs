@@ -43,16 +43,14 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         crate::panels::scroll_focus::reveal_focus(ui, egui::Id::unique("second-grid-focus"));
     });
-    // The main grid evicts from this cache every frame. In other views (the loupe only
-    // evicts as it steps) this grid can be the only one scrolling through a library, so
-    // it evicts, keeping what the main window shows.
+    // When the main grid isn't open, this grid can be the only view scrolling through
+    // the library. Trim here too, keeping the loupe's neighbours and both windows' requests.
     let main_grid = !app.ui.fullscreen && matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid);
-    if !main_grid && app.renderer.thumb_textures() > 600 {
-        let mut keep = app.renderer.thumbs_in_use.clone();
-        if let Some(id) = active.filter(|_| app.ui.fullscreen || app.ui.view == crate::state::ViewMode::Detail) {
-            keep.extend(detail::thumbs_around(app, id));
-        }
-        app.renderer.evict_thumbs(&keep, 600);
+    if !main_grid && app.renderer.thumbs_over_limit() {
+        let keep = active
+            .filter(|_| app.ui.fullscreen || app.ui.view == crate::state::ViewMode::Detail)
+            .map_or_else(Default::default, |id| detail::thumbs_around(app, id));
+        app.renderer.evict_thumbs(&keep);
     }
 }
 

@@ -27,8 +27,10 @@
 //! the capture time: a time embedded in the file wins, and the sidecar's (`exif:DateTimeOriginal`,
 //! else `photoshop:DateCreated`, else `xmp:CreateDate`) fills in only when the file has none; develop
 //! settings are restored from `lc:settings` when present, else mapped from interoperable `crs:`
-//! fields ([`crate::crs`]). For raw/DNG files without a sidecar the file's embedded XMP is used.
-//! Manual reads also accept the first complete standard XMP APP1 in a bounded JPEG header (see `read_jpeg_xmp`).
+//! fields ([`crate::crs`]). Without a sidecar, a raw or a non-JPEG image gives the packet import takes
+//! (`files::embedded_packet`, which includes one written from an Exif rating), and a JPEG gives the first complete
+//! standard XMP APP1 in a bounded header (see `read_jpeg_xmp`). Only a raw's embedded packet gives develop settings:
+//! a rendered file's are already in its pixels and are dropped.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -1373,9 +1375,10 @@ fn file_path(p: &Photo) -> Option<&str> {
     }
 }
 
-/// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP. `Ok(None)` when
-/// the files hold none; a file that can't be opened or read, or a sidecar that isn't UTF-8 text, is an error naming
-/// it, not "no XMP".
+/// The XMP packet that describes a photo on disk: its sidecar, else the packet embedded in the original. A raw or a
+/// non-JPEG image gives the packet import takes from it (written from its Exif when only that states a rating); a
+/// JPEG's is read from its header alone. `Ok(None)` when the files hold none; a file that can't be opened or read, or
+/// a sidecar that isn't UTF-8 text, is an error naming it, not "no XMP".
 pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> std::result::Result<Option<(String, PathBuf)>, String> {
     let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
     if let Some(sc) = lookup.find(original) {
@@ -1386,14 +1389,28 @@ pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> st
             Err(_) => Err(format!("{}: the sidecar isn't UTF-8 text", sc.display())),
         };
     }
+    let in_original = |xmp: Option<String>| xmp.map(|x| (x, PathBuf::from(original)));
     if kind == MediaKind::Raw {
         let bytes = crate::read_file::read_regular(original, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| failed(Path::new(original), e))?;
-        return Ok(lightcraft_meta::embedded(&bytes).xmp.map(|x| (x, PathBuf::from(original))));
+        return Ok(in_original(crate::files::embedded_packet(&bytes)));
     }
     if kind == MediaKind::Image {
-        let mut file = crate::read_file::open_regular(original).map_err(|e| failed(Path::new(original), e))?;
-        let xmp = read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS).map_err(|e| failed(Path::new(original), e))?;
-        return Ok(xmp.map(|x| (x, PathBuf::from(original))));
+        let read = || -> std::io::Result<Option<String>> {
+            let mut file = crate::read_file::open_regular(original)?;
+            let mut soi = [0; 2];
+            let jpeg = read_all(&mut file, &mut soi)? && soi == [0xff, 0xd8];
+            file.seek(SeekFrom::Start(0))?;
+            if jpeg {
+                return read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS);
+            }
+            // HEIF, PSD, JPEG XL, PNG, TIFF and WebP can keep the packet anywhere in the file: read it whole, as import
+            // does, and take the packet import takes (#5700)
+            let len = file.metadata().map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))?;
+            let _permit = crate::memory::work_gate().acquire_urgent(len);
+            let bytes = crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES)?;
+            Ok(crate::files::embedded_packet(&bytes))
+        };
+        return Ok(in_original(read().map_err(|e| failed(Path::new(original), e))?));
     }
     Ok(None)
 }
@@ -1896,8 +1913,14 @@ impl Session {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
         let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
-        let sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
+        let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
+        // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
+        // keeps the develop settings in its embedded XMP (a sidecar's are always read).
+        if p.kind != MediaKind::Raw && from == Path::new(orig) {
+            sc.develop = None;
+            sc.warnings.clear();
+        }
         let sc = sc.with_file_orientation(orig);
         let mut warnings = sc.warnings.clone();
         for warning in &mut warnings {

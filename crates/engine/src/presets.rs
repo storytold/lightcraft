@@ -770,6 +770,25 @@ impl Session {
         Some(camera.trim()).filter(|c| !c.is_empty())
     }
 
+    /// Whether a photo's profile setting `id` names a profile this library can't render with: one that was deleted (a
+    /// history step or snapshot from before keeps its id), an imported camera profile whose file is missing or damaged,
+    /// or an imported LUT that couldn't be loaded. The photo then renders without it; the id stays, so the profile is
+    /// used again once it is back. `develop.profile` refuses to choose such a profile.
+    pub fn profile_is_missing(&self, id: &str) -> bool {
+        // (an empty id renders as Color)
+        if id.is_empty() || profile(id).is_some() {
+            return false;
+        }
+        if let Some(p) = self.lut_profiles.iter().find(|p| p.id == id) {
+            return !p.usable(&self.media.imported_profiles);
+        }
+        // a profile of a chosen folder: its file must still read as it was indexed
+        if let Some(e) = self.media.dcp_folders.snapshot.by_id(id) {
+            return self.media.dcp_folders.load(e).is_none();
+        }
+        !(self.dcp_profiles.iter().any(|p| p.id == id) && self.media.camera_profiles.contains_key(id))
+    }
+
     /// The imported profiles as (id, name, group): LUT profiles, then camera profiles (`.dcp`). A camera profile
     /// whose file is missing or damaged (not loaded when the library opened) is left out, so it can't be chosen; its
     /// entry stays and it is offered again once the file is back.

@@ -266,7 +266,7 @@ impl eframe::App for App {
         #[cfg(target_os = "macos")]
         if let Some(m) = self.4.as_mut()
             && m.update(&mut self.0, ctx)
-            && lightcraft_ui_egui::panels::notices::may_close(&mut self.0)
+            && self.0.may_close_after_saving_edits(ctx)
         {
             // Quit from the menu bar: save exactly what closing the window saves (settings and
             // library, after the unsaved-changes check; otherwise its prompt shows), then end the
@@ -711,6 +711,11 @@ fn main() -> eframe::Result {
             lightcraft_ui_egui::channel::name(),
             options,
             Box::new(move |cc| {
+                // Outside Windows, eframe creates the device without our probe. Cover the first
+                // frame and windows the compute renderer never adopts (#2826).
+                if let Some(rs) = &cc.wgpu_render_state {
+                    window_gpu::install_error_handler(&rs.device);
+                }
                 // the window's renderer is up (eframe calls this after creating it)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -109,12 +109,14 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .map(|p| p.to_string_lossy().to_string())
                 .collect()
         })),
-        pick_denoise_model: Some(Box::new(|| {
-            file_dialog()
-                .add_filter_nocase(lightcraft_ui_egui::i18n::tr("ONNX model"), &["onnx"])
-                .pick_file()
-                .map(|p| vec![p.to_string_lossy().into_owned()])
-                .unwrap_or_default()
+        pick_denoise_model: Some(Box::new(|allow_archive| {
+            let dialog = file_dialog();
+            let dialog = if allow_archive {
+                dialog.add_filter_nocase(lightcraft_ui_egui::i18n::tr("Denoise model"), &["onnx", "dtmodel"])
+            } else {
+                dialog.add_filter_nocase(lightcraft_ui_egui::i18n::tr("ONNX model"), &["onnx"])
+            };
+            dialog.pick_file().map(|p| vec![p.to_string_lossy().into_owned()]).unwrap_or_default()
         })),
         pick_preset_files: Some(Box::new(|| {
             file_dialog()

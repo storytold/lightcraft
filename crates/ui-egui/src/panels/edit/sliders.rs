@@ -38,12 +38,25 @@ pub fn apply_slider_out(
         let _ = set(app, v);
     }
     if out.drag_stopped {
-        // As with a cancel: only the drag's own interaction is ended. One another client began in its place is
-        // that client's to finish.
-        if owns_live(app) {
-            let _ = app.run("develop.endInteraction", json!({}));
-        }
-        release(app);
+        end_drag(app);
+    }
+}
+
+/// The drag is released: as with a cancel, only its own interaction is ended. One another client began in its
+/// place is that client's to finish.
+fn end_drag(app: &mut LightcraftApp) {
+    if owns_live(app) {
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
+    release(app);
+}
+
+/// A slider that is no longer drawn never sees its release, so the drag it began would stay open: end it, as a
+/// release would, when the control's slider goes away mid-drag (the applied profile was set to Color or deleted
+/// while its Amount was being dragged).
+pub(crate) fn end_hidden_drag(app: &mut LightcraftApp, id: &str) {
+    if app.ui.dragging_control.as_deref() == Some(id) {
+        end_drag(app);
     }
 }
 

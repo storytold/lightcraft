@@ -245,7 +245,7 @@ fn request_tile_renders(app: &mut LightcraftApp, id: PhotoId, slot: Slot, want: 
 
 /// Ask for the thumbnail a tile shows until its render is there.
 pub(crate) fn request_thumb(app: &mut LightcraftApp, id: PhotoId) {
-    app.renderer.thumbs_in_use.insert(id);
+    app.renderer.thumb_asked(id);
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let bucket = lightcraft_engine::media::thumb_bucket(256);
     // (a thumbnail already failed at this size is not asked again: asking would replace the filmstrip's failure with the same one)
@@ -633,7 +633,21 @@ fn compare_action(ui: &mut egui::Ui, id: &'static str, label: &'static str) -> b
     shown.ran
 }
 
-pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+/// Compare, Survey or Reference, whichever the view is, and then the thumbnail trim the grid and the
+/// loupe make for themselves: scrolling the filmstrip through a large library would otherwise keep
+/// every thumbnail and every failure it passed until the view changed. What the view shows asked for
+/// its thumbnail in this frame (the filmstrip's cells through `grid::request_thumb`, the tiles
+/// through `request_tile_renders`), and the trim keeps that (see `Renderer::evict_thumbs`).
+pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    match app.ui.view {
+        ViewMode::Survey => show_survey(app, ui),
+        ViewMode::Reference => show_reference(app, ui),
+        _ => show_compare(app, ui),
+    }
+    app.renderer.evict_thumbs(&Default::default());
+}
+
+fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let canvas = area_and_filmstrip(app, ui);
     let Some((sel, cand)) = compare_pair(app) else {
         super::empty_message(ui, canvas, "Nothing to compare", "Select two photos, then choose View → Compare (Shift+C)");
@@ -688,7 +702,7 @@ pub fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     ui.painter().line_segment(divider, Stroke::new(1.0, Tokens::get(ui.ctx()).divider));
 }
 
-pub fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let canvas = area_and_filmstrip(app, ui);
     let photos = survey_photos(app);
@@ -757,7 +771,7 @@ pub fn show_survey(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 
 /// Reference view: the reference photo (left, fixed) beside the active photo (right) — the one
 /// the Edit panel works on, so a look can be matched by eye.
-pub fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let canvas = area_and_filmstrip(app, ui);
     let reference = app.ui.reference.map(PhotoId).filter(|r| live(app, *r));
     let (Some(r), Some(active)) = (reference, app.session.active()) else {

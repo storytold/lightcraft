@@ -6,19 +6,21 @@
 //! plus `settings.json` beside them. Model files, archives and manifests are hostile input: sizes are capped, ids are
 //! validated before they become folder names, and nothing outside a model's own folder is ever touched.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use lightcraft_catalog::PhotoId;
 use lightcraft_denoise::archive;
-use lightcraft_denoise::hash::sha256_file;
+use lightcraft_denoise::hash::{sha256_file, sha256_reader};
 use lightcraft_denoise::known;
 use lightcraft_denoise::manifest::{self, DenoiserManifest, MAX_MANIFEST_BYTES, MAX_MODEL_BYTES};
+use lightcraft_develop::DenoiseModelPin;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
 use crate::denoise::{Pace, RunOn, Settings, forget_gpu_set_ups, installed_models, read_capped, read_settings, write_atomic, write_settings};
-use crate::model_download::State;
+use crate::model_download::{ApprovedDownload, State};
 use crate::{EngineError, Result, Session};
 
 fn fail(what: &str, e: impl std::fmt::Display) -> EngineError {
@@ -69,7 +71,11 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let mut models: Vec<Value> = Vec::new();
     for k in known::all() {
         let found = on_disk(&k.manifest.id);
-        models.push(row(&k.manifest, found.is_some(), chosen(&k.manifest.id), found.map_or(&Value::Null, |f| &f.accepted)));
+        if let Some(i) = found {
+            models.push(row(&i.manifest, true, chosen(&i.manifest.id), &i.accepted));
+        } else if k.download.is_some() {
+            models.push(row(&k.manifest, false, false, &Value::Null));
+        }
     }
     for i in installed.iter().filter(|i| known::find(&i.manifest.id).is_none()) {
         models.push(row(&i.manifest, true, chosen(&i.manifest.id), &i.accepted));
@@ -94,9 +100,44 @@ struct Source {
     /// The `.onnx` inside the archive; `None` when the file is the `.onnx`.
     entry: Option<&'static str>,
     file_name: String,
+    size_bytes: u64,
+    ignored_manifest: bool,
+    /// The catalog identity when an ONNX sidecar chooses a different one for the same file.
+    catalog_identity: Option<DenoiseModelPin>,
 }
 
-fn identify(path: &Path, c: &str, sha_known: Option<&str>) -> Result<Source> {
+fn local_manifest(sibling: &Path, c: &str) -> Result<DenoiserManifest> {
+    let bytes = read_capped(sibling, MAX_MANIFEST_BYTES).ok_or_else(|| bad(c, "denoise-model.json could not be read or is too large"))?;
+    let manifest = manifest::parse(&bytes).map_err(|e| bad(c, format!("denoise-model.json: {e} (see docs/denoise.md)")))?;
+    if manifest.id == lightcraft_denoise::builtin::ID {
+        return Err(bad(c, "the id `builtin` is LightCraft's own denoiser: give the model another id in its denoise-model.json"));
+    }
+    Ok(manifest)
+}
+
+fn bind_local_manifest(local: &mut DenoiserManifest, catalog: Option<&DenoiserManifest>, c: &str) -> Result<Option<DenoiseModelPin>> {
+    let Some(known) = catalog else {
+        return Ok(None);
+    };
+    // Keep the verified digest through consent and the staged copy, even for a custom identity.
+    if local.sha256.is_none() {
+        local.sha256 = known.sha256.clone();
+    }
+    if local.id != known.id || local.version != known.version {
+        return Ok(Some(DenoiseModelPin { id: known.id.clone(), version: known.version.clone(), sha256: known.sha256.clone() }));
+    }
+    // The catalog ID, version and verified weight hash resolve saved edits. Keep their rendering contract.
+    if (local.domain, local.tile, local.overlap, local.gain) != (known.domain, known.tile, known.overlap, known.gain) {
+        return Err(bad(c, "denoise-model.json cannot change the rendering parameters of the same catalog model ID and version"));
+    }
+    Ok(None)
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn identify(path: &Path, c: &str) -> Result<Source> {
     let meta = std::fs::metadata(path).map_err(|e| bad(c, format!("cannot read `{}`: {e}", path.display())))?;
     if !meta.is_file() {
         return Err(bad(c, format!("`{}` is not a file", path.display())));
@@ -104,39 +145,64 @@ fn identify(path: &Path, c: &str, sha_known: Option<&str>) -> Result<Source> {
     if meta.len() == 0 || meta.len() > MAX_MODEL_BYTES {
         return Err(bad(c, "a model file must be between 1 byte and 2 GiB"));
     }
-    let sha256 = match sha_known {
-        Some(h) => h.to_string(),
-        None => sha256_file(path).map_err(|e| fail(&format!("could not read {}", path.display()), e))?,
-    };
-    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    // an archive LightCraft knows (the file darktable publishes the model in)
-    if let Some(k) = known::all().into_iter().find(|k| k.download.as_ref().is_some_and(|d| d.sha256 == sha256)) {
-        return Ok(Source { manifest: k.manifest, entry: k.entry, file_name });
-    }
-    // the `.onnx` of a known model
-    if let Some(m) = known::by_sha256(&sha256) {
-        return Ok(Source { manifest: m, entry: None, file_name });
-    }
-    // an `.onnx` with its manifest beside it
+    let size_bytes = meta.len();
+    let file_name = file_name(path);
+    let onnx = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
     let sibling = path.with_file_name("denoise-model.json");
-    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
-        && let Some(bytes) = read_capped(&sibling, MAX_MANIFEST_BYTES)
-    {
-        let m = manifest::parse(&bytes).map_err(|e| bad(c, format!("{}: {e}", sibling.display())))?;
-        if m.id == lightcraft_denoise::builtin::ID {
-            return Err(bad(c, "the id `builtin` is LightCraft's own denoiser: give the model another id in its denoise-model.json"));
+    let local = (onnx && sibling.is_file()).then(|| local_manifest(&sibling, c));
+    let declares_hash = matches!(&local, Some(Ok(manifest)) if manifest.sha256.is_some());
+    let hash = (declares_hash || known::matches_known_file_size(size_bytes))
+        .then(|| std::fs::File::open(path).and_then(|file| sha256_reader(file.take(size_bytes + 1))))
+        .transpose()
+        .map_err(|e| fail(&format!("could not read {}", path.display()), e))?;
+    let catalog = hash.as_deref().and_then(known::by_sha256);
+    // A matching local sidecar can restore an identity already pinned in a photo.
+    let mut local_error = None;
+    if let Some(local) = local {
+        let checked = local.and_then(|mut manifest| {
+            if let Some(declared) = manifest.sha256.as_deref()
+                && Some(declared) != hash.as_deref()
+            {
+                return Err(bad(c, "denoise-model.json names a different file (its SHA-256 differs)"));
+            }
+            let catalog_identity = bind_local_manifest(&mut manifest, catalog.as_ref(), c)?;
+            Ok((manifest, catalog_identity))
+        });
+        match checked {
+            Ok((manifest, catalog_identity)) => {
+                return Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest: false, catalog_identity });
+            }
+            Err(error) => local_error = Some(error),
         }
-        return Ok(Source { manifest: m, entry: None, file_name });
     }
-    Err(bad(
-        c,
-        "LightCraft does not know this file. A denoise model is an .onnx file with a denoise-model.json beside it that says how to use it \
-         (see docs/denoise.md), or an archive LightCraft can fetch itself (`denoise.models.download`)",
-    ))
+    if let Some(hash) = hash {
+        let ignored_manifest = local_error.is_some();
+        if let Some(k) = known::by_archive_sha256(&hash) {
+            return Ok(Source { manifest: k.manifest, entry: k.entry, file_name, size_bytes, ignored_manifest, catalog_identity: None });
+        }
+        if let Some(manifest) = catalog {
+            return Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest, catalog_identity: None });
+        }
+    }
+    if let Some(error) = local_error {
+        return Err(error);
+    }
+    let why = if !onnx {
+        "LightCraft does not know this file. Choose an ONNX file with a denoise-model.json beside it or a recognized model archive (see docs/denoise.md)."
+    } else if path.with_file_name("model.json").is_file() {
+        "No denoise-model.json beside this .onnx file. The model.json there is another app's description, which LightCraft \
+         does not read: it needs its own denoise-model.json (see docs/denoise.md)"
+    } else {
+        "No denoise-model.json beside this .onnx file: LightCraft needs one that says how to use the model (see docs/denoise.md)"
+    };
+    Err(bad(c, why))
 }
 
-/// Install the model in `src`. A model that passes its self-test becomes the one in use (`activate`, the default): installing
-/// a model is how someone says they want it. `verified` is for a download whose hash was already checked.
+enum InstallSource {
+    Local(Option<Box<DenoiserManifest>>),
+    Download(Arc<ApprovedDownload>),
+}
+
 struct InstallFile<'a> {
     dir: &'a Path,
     run_on: RunOn,
@@ -144,13 +210,34 @@ struct InstallFile<'a> {
     command: &'a str,
     src: &'a Path,
     acknowledged: bool,
-    verified: bool,
+    source: &'a InstallSource,
+}
+
+fn download_hash(path: &Path, approved: &ApprovedDownload) -> Result<String> {
+    let file = std::fs::File::open(path).map_err(|e| fail("could not read the downloaded model", e))?;
+    let size = file.metadata().map_err(|e| fail("could not check the downloaded model", e))?.len();
+    if size != approved.spec.size_bytes {
+        return Err(EngineError::Other("the downloaded model no longer matches its approved size".into()));
+    }
+    let hash = sha256_reader(file.take(size + 1)).map_err(|e| fail("could not check the downloaded model", e))?;
+    if hash != approved.spec.sha256 {
+        return Err(EngineError::Other("the downloaded model no longer matches its approved SHA-256".into()));
+    }
+    Ok(hash)
 }
 
 fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Result<(Value, Arc<dyn crate::denoise::Model>)> {
-    let InstallFile { dir, run_on, accepted_at, command: c, src, acknowledged, verified } = request;
-    let ident = identify(src, c, None)?;
-    let m = ident.manifest.clone();
+    let InstallFile { dir, run_on, accepted_at, command: c, src, acknowledged, source } = request;
+    let (m, entry, download) = match source {
+        InstallSource::Local(inspected) => {
+            let ident = identify(src, c)?;
+            if inspected.as_deref().is_some_and(|shown| shown != &ident.manifest) {
+                return Err(bad(c, "the model description changed after inspection; reopen the file to review its terms"));
+            }
+            (ident.manifest, ident.entry, None)
+        }
+        InstallSource::Download(approved) => (approved.manifest.clone(), approved.entry, Some(approved.as_ref())),
+    };
     manifest::validate(&m).map_err(|e| bad(c, e.to_string()))?;
     if !acknowledged {
         return Err(bad(
@@ -166,24 +253,24 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
     let mut cleanup = InstallCleanup { home: home.clone(), armed: true };
     let (part, final_path) = (home.join("model.onnx.part"), home.join("model.onnx"));
     let _ = std::fs::remove_file(&part);
-    let placed: Result<()> = match ident.entry {
+    let placed: Result<()> = match entry {
         Some(entry) => {
+            if let Some(approved) = download {
+                download_hash(src, approved)?;
+            }
             archive::extract(src, entry, &part, MAX_MODEL_BYTES).map(|_| ()).map_err(|e| fail("could not take the model out of the archive", e))
         }
-        None if verified && std::fs::rename(src, &part).is_ok() => Ok(()),
+        None if download.is_some() && std::fs::rename(src, &part).is_ok() => Ok(()),
         None => std::fs::copy(src, &part).map(|_| ()).map_err(|e| fail("could not copy the model (is the disk full?)", e)),
     };
-    let sha256 = placed.and_then(|_| sha256_file(&part).map_err(|e| fail("could not check the model", e))).and_then(|h| match &m.sha256 {
-        Some(want) if *want != h => Err(EngineError::Other("the model file is not the one its description names (its SHA-256 differs)".into())),
-        _ => Ok(h),
-    });
-    let sha256 = match sha256 {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            return Err(e);
-        }
-    };
+    placed?;
+    let sha256 = match (entry, download) {
+        (None, Some(approved)) => download_hash(&part, approved),
+        _ => sha256_file(&part).map_err(|e| fail("could not check the model", e)),
+    }?;
+    if m.sha256.as_ref().is_some_and(|want| *want != sha256) {
+        return Err(EngineError::Other("the model file is not the one its description names (its SHA-256 differs)".into()));
+    }
     // Test the staged file first. A failed replacement preserves the installed model.
     let model = loader(&part, &m).map_err(|e| bad(c, e))?;
     let test = match model.self_test(run_on) {
@@ -204,7 +291,7 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
         "acceptedAt": accepted_at,
         "licence": m.licence.name,
         "commercial": m.licence.commercial,
-        "fileName": ident.file_name,
+        "fileName": file_name(src),
         "sha256": sha256,
         "selfTest": test,
     });
@@ -229,16 +316,25 @@ impl Drop for InstallCleanup {
     }
 }
 
+enum InstallActivation {
+    Explicit(bool),
+    IfUnset,
+}
+
 pub(crate) struct InstallJob {
     id: String,
-    activate: bool,
+    activation: InstallActivation,
     result: mpsc::Receiver<std::result::Result<(Value, Arc<dyn crate::denoise::Model>), String>>,
 }
 
-fn activate_install(s: &mut Session, result: &Value, model: Arc<dyn crate::denoise::Model>, activate: bool) -> Result<Value> {
+fn activate_install(s: &mut Session, result: &Value, model: Arc<dyn crate::denoise::Model>, activation: InstallActivation) -> Result<Value> {
     let dir = models_dir(s, "denoise.models.install")?;
     let id = result["installed"]["id"].as_str().ok_or_else(|| bad("denoise.models.install", "missing installed id"))?;
     let mut st = read_settings(&dir);
+    let activate = match activation {
+        InstallActivation::Explicit(activate) => activate,
+        InstallActivation::IfUnset => st.model.is_none(),
+    };
     if activate {
         st.model = Some(id.to_string());
         write_settings(&dir, &st).map_err(EngineError::Other)?;
@@ -252,7 +348,7 @@ fn activate_install(s: &mut Session, result: &Value, model: Arc<dyn crate::denoi
     Ok(v)
 }
 
-fn start_install(s: &mut Session, src: PathBuf, id: String, activate: bool, verified: bool) -> Result<Value> {
+fn start_install(s: &mut Session, src: PathBuf, id: String, activation: InstallActivation, source: InstallSource) -> Result<Value> {
     const C: &str = "denoise.models.install";
     if s.denoise.install.is_some() {
         return Err(bad(C, "another model is being installed"));
@@ -268,17 +364,17 @@ fn start_install(s: &mut Session, src: PathBuf, id: String, activate: bool, veri
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _held = crate::memory::work_gate().acquire(512 * 1024 * 1024);
-                install_file(&loader, InstallFile { dir: &dir, run_on, accepted_at: at, command: C, src: &src, acknowledged: true, verified })
+                install_file(&loader, InstallFile { dir: &dir, run_on, accepted_at: at, command: C, src: &src, acknowledged: true, source: &source })
                     .map_err(|e| plain(&e))
             }))
             .unwrap_or_else(|_| Err("the model installation stopped unexpectedly".into()));
-            if verified {
+            if matches!(source, InstallSource::Download(_)) {
                 let _ = std::fs::remove_file(&src);
             }
             let _ = tx.send(outcome);
         })
         .map_err(|e| bad(C, format!("could not start installation: {e}")))?;
-    s.denoise.install = Some(InstallJob { id: id.clone(), activate, result: rx });
+    s.denoise.install = Some(InstallJob { id: id.clone(), activation, result: rx });
     s.denoise.downloads.set_outcome(&id, State::Installing);
     Ok(json!({"started": id}))
 }
@@ -291,8 +387,14 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     if !acknowledged {
         return Err(bad(C, "the licence has not been accepted: show its terms first"));
     }
+    let inspected_model = p
+        .get("inspectedModel")
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("invalid inspected model: {e}"))))
+        .transpose()?;
+    let source = InstallSource::Local(inspected_model);
     if bool_or(p, "background", false) {
-        return start_install(s, PathBuf::from(path), "local-install".into(), activate, false);
+        return start_install(s, PathBuf::from(path), "local-install".into(), InstallActivation::Explicit(activate), source);
     }
     if s.denoise.install.is_some() {
         return Err(bad(C, "another model is being installed"));
@@ -306,37 +408,23 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
             command: C,
             src: Path::new(path),
             acknowledged,
-            verified: false,
+            source: &source,
         },
     )?;
-    activate_install(s, &result, model, activate)
+    activate_install(s, &result, model, InstallActivation::Explicit(activate))
 }
 
-/// Read only the small adjacent manifest; hashing and execution happen in the install worker.
+/// Identify the model and its terms without extracting or executing it.
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.models.inspect";
     let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
-    let src = Path::new(path);
-    if !src.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx")) {
-        return Err(bad(C, "choose an .onnx file with denoise-model.json beside it"));
-    }
-    let sibling = src.with_file_name("denoise-model.json");
-    let Some(bytes) = read_capped(&sibling, MAX_MANIFEST_BYTES) else {
-        let why = if sibling.is_file() {
-            "denoise-model.json could not be read or is too large"
-        } else if src.with_file_name("model.json").is_file() {
-            // other apps ship their models with a model.json of their own (#1381)
-            "No denoise-model.json beside this .onnx file. The model.json there is another app's description, which LightCraft \
-             does not read: it needs its own denoise-model.json (see docs/denoise.md)"
-        } else {
-            "No denoise-model.json beside this .onnx file: LightCraft needs one that says how to use the model (see docs/denoise.md)"
-        };
-        return Err(bad(C, why));
-    };
-    let m = manifest::parse(&bytes).map_err(|e| bad(C, format!("denoise-model.json: {e} (see docs/denoise.md)")))?;
+    let source = identify(Path::new(path), C)?;
     let dir = models_dir(s, C)?;
-    Ok(json!({"kind": "model", "domain": "denoise", "path": path, "fileName": src.file_name().map(|n| n.to_string_lossy()), "model": m,
-        "sizeBytes": std::fs::metadata(src).ok().map(|m| m.len()), "alreadyInstalled": dir.join(&m.id).join("model.onnx").is_file()}))
+    Ok(json!({
+        "kind": "model", "domain": "denoise", "path": path, "fileName": source.file_name,
+        "sizeBytes": source.size_bytes, "ignoredManifest": source.ignored_manifest, "alreadyInstalled": dir.join(&source.manifest.id).join("model.onnx").is_file(),
+        "model": source.manifest, "catalogIdentity": source.catalog_identity,
+    }))
 }
 
 /// What an error says, without the command it came from (for a line shown to the user).
@@ -347,8 +435,8 @@ fn plain(e: &EngineError) -> String {
     }
 }
 
-/// Install every download that has arrived: each was accepted when it was started, so it is installed and chosen without
-/// another question. Called by `denoise.models.downloads` and by every frame's `denoise.pump`.
+/// Install accepted downloads and choose the first downloaded model if no default was set.
+/// Called by `denoise.models.downloads` and by every frame's `denoise.pump`.
 pub(crate) fn finish_downloads(s: &mut Session) {
     if let Some(job) = &s.denoise.install {
         let outcome = match job.result.try_recv() {
@@ -360,7 +448,7 @@ pub(crate) fn finish_downloads(s: &mut Session) {
             && let Some(job) = s.denoise.install.take()
         {
             let state = match outcome {
-                Ok((v, model)) => match activate_install(s, &v, model, job.activate) {
+                Ok((v, model)) => match activate_install(s, &v, model, job.activation) {
                     Ok(_) => State::Installed,
                     Err(e) => State::Failed(plain(&e)),
                 },
@@ -370,10 +458,16 @@ pub(crate) fn finish_downloads(s: &mut Session) {
         }
     }
     if s.denoise.install.is_none()
-        && let Some((id, path, _sha)) = s.denoise.downloads.finished().into_iter().next()
-        && let Err(e) = start_install(s, path, id.clone(), true, true)
+        && let Some((id, path, approved)) = s.denoise.downloads.finished().into_iter().next()
     {
-        s.denoise.downloads.set_outcome(&id, State::Failed(plain(&e)));
+        let result = if id == approved.spec.id && id == approved.manifest.id {
+            start_install(s, path, id.clone(), InstallActivation::IfUnset, InstallSource::Download(approved))
+        } else {
+            Err(bad("denoise.models.download", "the downloaded model does not match the approved model ID"))
+        };
+        if let Err(e) = result {
+            s.denoise.downloads.set_outcome(&id, State::Failed(plain(&e)));
+        }
     }
 }
 
@@ -395,8 +489,9 @@ fn download(s: &mut Session, p: &Value) -> Result<Value> {
     if installed_models(&dir).iter().any(|i| i.manifest.id == spec.id) {
         return Err(bad(C, "that model is already installed"));
     }
-    let host = lightcraft_denoise::known::host(&spec.url).to_string();
-    s.denoise.downloads.start(spec, &dir, &s.activity, &k.manifest.name).map_err(|e| bad(C, e))?;
+    let host = known::host(&spec.url).to_string();
+    let approved = ApprovedDownload { spec, manifest: k.manifest, entry: k.entry };
+    s.denoise.downloads.start(approved, &dir, &s.activity).map_err(|e| bad(C, e))?;
     Ok(json!({"started": id, "from": host}))
 }
 
@@ -705,9 +800,9 @@ pub fn specs() -> Vec<CommandSpec> {
             photo_model
         ),
         cmd!(query "denoise.models.list", "Denoise Models", [], None, "{} → {dir, productsDir, model, runtime, auto, cacheGb, threads, runOn, models: [{id, name, version, licence{name, commercial, url, notice}, provenance, source, sizeBytes, sha256, tile, known, downloadHost, downloadSizeBytes, installed, selected, accepted}]} — `sizeBytes` is the ONNX model size. `downloadSizeBytes` is the transfer size, or null when there is no pinned download", always, list),
-        cmd!(query "denoise.models.inspect", "Inspect Denoise Model", [], None, "{path} → model terms from an adjacent manifest; never executes the file", always, inspect),
-        cmd!(query "denoise.models.install", "Install Denoise Model", [], None, "{path, acknowledged: true, activate?: true, background?: false} → {installed, model} or {started} — install a denoise model from a file: an .onnx with a denoise-model.json beside it, or an archive LightCraft knows (the darktable `.dtmodel`). `acknowledged` must be true: the user has been shown the model's licence and accepted it. Unless `activate` is false it becomes the default for new denoise edits", always, install),
-        cmd!(query "denoise.models.download", "Download Denoise Model", [], None, "{id, acknowledged: true} → {started, from} — fetch a model LightCraft has a pinned address for (see `downloadHost` in the list) in the background over HTTPS with lightcraft-fetch. `acknowledged` must be true: the user has been shown the model's terms and accepted them. It is checked against its size and SHA-256, installed and chosen by itself; `denoise.models.downloads` shows how far it is", always, download),
+        cmd!(query "denoise.models.inspect", "Inspect Denoise Model", [], None, "{path} → model terms from the catalog or an adjacent manifest; never executes the file", always, inspect),
+        cmd!(query "denoise.models.install", "Install Denoise Model", [], None, "{path, acknowledged: true, activate?: true, background?: false, inspectedModel?: manifest} → {installed, model} or {started} — install a denoise model from a file: an .onnx with a denoise-model.json beside it, or an archive LightCraft knows (the darktable `.dtmodel`). `acknowledged` must be true: the user has been shown the model's licence and accepted it. Pass the manifest from inspect as `inspectedModel` to reject a changed description. Unless `activate` is false it becomes the default for new denoise edits", always, install),
+        cmd!(query "denoise.models.download", "Download Denoise Model", [], None, "{id, acknowledged: true} → {started, from} — fetch a model LightCraft has a pinned address for (see `downloadHost` in the list) in the background over HTTPS with lightcraft-fetch. `acknowledged` must be true: the user has been shown the model's terms and accepted them. It is checked against its size and SHA-256, installed and chosen if no default model is set; `denoise.models.downloads` shows how far it is", always, download),
         cmd!(query "denoise.models.downloads", "Denoise Model Downloads", [], None, "{} → {running, downloads: [{id, state: running | done | installed | failed | cancelled, bytes, total, error, from}]} — also installs any download that has arrived", always, downloads),
         cmd!(query "denoise.models.downloadCancel", "Cancel Denoise Model Download", [], None, "{id} → {discarded} — stop a download, or delete a finished one that was not installed", always, download_cancel),
         cmd!(query "denoise.models.test", "Test Denoise Model", [], None, "{id} → {ok, result} — load an installed model and check it gives sensible pictures; needs the denoise runtime", always, test),
@@ -729,4 +824,32 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "denoise.pump", "Denoise Pump", [], None, "{pace?: pause | light | normal | full} → {active, running, queued, ready, generation, downloading} — called every frame by the app: takes in finished work and keeps one photo going", always, pump),
         cmd!(query "denoise.clear", "Clear Denoise Cache", [], None, "{} → {deleted, bytes} — delete every cached denoised picture of this library (they are made again when wanted)", always, clear),
     ]
+}
+
+#[cfg(all(test, feature = "rawnind-model"))]
+#[test]
+fn a_catalog_identity_keeps_the_original_rendering_parameters() {
+    let catalog = known::find("rawnind-bayer").unwrap().manifest;
+    let mut local = catalog.clone();
+    local.name = "My model label".into();
+    assert!(bind_local_manifest(&mut local, Some(&catalog), "inspect").unwrap().is_none());
+
+    local.overlap += 16;
+    assert!(bind_local_manifest(&mut local, Some(&catalog), "inspect").is_err());
+
+    local.id = "custom-overlap".into();
+    let restore = bind_local_manifest(&mut local, Some(&catalog), "inspect").unwrap().unwrap();
+    assert_eq!((restore.id, restore.version, restore.sha256), (catalog.id, catalog.version, catalog.sha256));
+}
+
+#[cfg(all(test, feature = "rawnind-model"))]
+#[test]
+fn a_sidecar_without_a_checksum_keeps_the_recognized_onnx_digest() {
+    let catalog = known::find("rawnind-bayer").unwrap().manifest;
+    for id in [catalog.id.as_str(), "custom-id"] {
+        let mut local = DenoiserManifest { id: id.into(), sha256: None, ..catalog.clone() };
+        bind_local_manifest(&mut local, Some(&catalog), "inspect").unwrap();
+        assert_eq!(local.id, id);
+        assert_eq!(local.sha256, catalog.sha256);
+    }
 }
