@@ -105,8 +105,9 @@ pub fn download_default(app: &mut LightcraftApp) -> Result<(), String> {
 /// The offer's window: what the database does, its size, and that Settings has it later.
 pub fn offer(ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     ui.label(egui::RichText::new(crate::i18n::tr("Download lens profiles?")).strong());
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     ui.add(
         egui::Label::new(crate::i18n::tr_format!(
             "LightCraft can correct distortion and vignetting for many lenses using the open lens database (lensfun, about {size} MB).",
@@ -114,7 +115,7 @@ pub fn offer(ui: &mut egui::Ui) {
         ))
         .wrap(),
     );
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     ui.add(
         egui::Label::new(
             egui::RichText::new(crate::i18n::tr("Nothing is downloaded until you choose Download. You can download it later from Settings."))

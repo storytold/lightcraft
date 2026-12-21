@@ -1200,90 +1200,99 @@ fn empty_folder_hint(browse: Option<&lightcraft_engine::Browse>) -> &'static str
 /// Include subfolders, Add to My Photos.
 fn folder_header(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_engine::Browse, ids: &[PhotoId], local_n: usize, cnt: &str) -> Rect {
     let t = Tokens::get(ui.ctx());
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+    let (gap, pad) = (space.gap, space.pad);
     // The path/count and actions need independent rows. The frame reserves the actual height,
     // including any wrapped actions, so the grid below never paints under the header.
-    let header = egui::Frame::NONE.fill(t.canvas).inner_margin(egui::Margin::symmetric(16, 6)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let count_w = ui
-                .painter()
-                .layout_no_wrap(cnt.to_owned(), Tokens::role(ui, TypeRole::Label), t.text_dim)
-                .size()
-                .x
-                .ceil()
-                .min((ui.available_width() * 0.45).floor());
-            let path_w = (ui.available_width() - count_w - 8.0).max(0.0).floor();
-            ui.allocate_ui_with_layout(vec2(path_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                folder_breadcrumbs(app, ui, &b.path);
+    let header = egui::Frame::NONE.fill(t.canvas).inner_margin(egui::Margin::symmetric(craft::theme::Space::S16.px() as i8, pad.control as i8)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap.item;
+                let count_w = ui
+                    .painter()
+                    .layout_no_wrap(cnt.to_owned(), Tokens::role(ui, TypeRole::Label), t.text_dim)
+                    .size()
+                    .x
+                    .ceil()
+                    .min((ui.available_width() * 0.45).floor());
+                let path_w = (ui.available_width() - count_w - gap.item).max(0.0).floor();
+                ui.allocate_ui_with_layout(vec2(path_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    folder_breadcrumbs(app, ui, &b.path);
+                });
+                let count = ui.add_sized(
+                    vec2(count_w, 24.0),
+                    egui::Label::new(egui::RichText::new(cnt).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim)).truncate(),
+                );
+                register(ui, "grid:count", count.rect);
+                craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
             });
-            let count = ui.add_sized(
-                vec2(count_w, 24.0),
-                egui::Label::new(egui::RichText::new(cnt).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim)).truncate(),
-            );
-            register(ui, "grid:count", count.rect);
-            craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            use craft::behavior::Proposal;
-            use craft::ui::contract::Bind;
-            let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-            let interactive = real && ui.is_enabled();
-            let sub = {
-                let checkbox = || {
-                    craft::ui::choice::Checkbox::new(Bind::given(b.subfolders))
-                        .id_salt(("folder-header-subfolders", &b.path))
-                        .label(crate::i18n::tr("Include subfolders").to_owned())
-                        .enabled(interactive)
-                };
-                if !real {
-                    // Sizing and SDK measurement allocate only, with no capture, live alias or edit.
-                    let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
-                    let size = checkbox().measure_in(&child, Proposal::Width(ui.available_width()));
-                    ui.allocate_exact_size(size, Sense::hover());
-                    None
-                } else {
-                    let shown = checkbox().show(ui);
-                    crate::widgets::register_response("check:includeSubfolders", shown.response.interact_rect, &shown.response);
-                    shown.events.committed().copied().filter(|sub| ui.is_enabled() && *sub != b.subfolders)
-                }
-            };
-            if let Some(sub) = sub {
-                let _ = app.run("library.browse", json!({"path": b.path, "subfolders": sub}));
-            }
-            // Counted once per view (cached); the ids are only gathered on a click.
-            if local_n > 0 {
-                let label = crate::i18n::tr_format!("Add {local_n} to My Photos", local_n = local_n);
-                let clicked = {
-                    // A release belongs to this folder/view, never a replacement visible set. The
-                    // cached generation is constant-time; do not hash every visible photo each frame.
-                    let generation = app.session.visible_shared().0;
-                    let button =
-                        || craft::ui::buttons::Button::new(label.clone()).id_salt(("folder-header-add", &b.path, generation)).enabled(interactive);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = gap.section;
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                use craft::behavior::Proposal;
+                use craft::ui::contract::Bind;
+                let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+                let interactive = real && ui.is_enabled();
+                let sub = {
+                    let checkbox = || {
+                        craft::ui::choice::Checkbox::new(Bind::given(b.subfolders))
+                            .id_salt(("folder-header-subfolders", &b.path))
+                            .label(crate::i18n::tr("Include subfolders").to_owned())
+                            .enabled(interactive)
+                    };
                     if !real {
+                        // Sizing and SDK measurement allocate only, with no capture, live alias or edit.
                         let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
-                        let size = button().measure_in(&child, Proposal::Width(ui.available_width()));
+                        let size = checkbox().measure_in(&child, Proposal::Width(ui.available_width()));
                         ui.allocate_exact_size(size, Sense::hover());
-                        false
+                        None
                     } else {
-                        let shown = button().show(ui);
-                        crate::widgets::register_response("button:addToLibrary", shown.response.interact_rect, &shown.response);
-                        ui.is_enabled() && shown.clicked()
+                        let shown = checkbox().show(ui);
+                        crate::widgets::register_response("check:includeSubfolders", shown.response.interact_rect, &shown.response);
+                        shown.events.committed().copied().filter(|sub| ui.is_enabled() && *sub != b.subfolders)
                     }
                 };
-                if clicked {
-                    let local: Vec<u64> = ids.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.local)).map(|id| id.0).collect();
-                    let n = local.len();
-                    match app.run("photo.addToLibrary", json!({"ids": local})) {
-                        Ok(_) => app.toast(ui.ctx(), crate::i18n::tr_format!("Added {n} photo{} to My Photos", if n == 1 { "" } else { "s" }, n = n)),
-                        Err(e) => app.toast(ui.ctx(), e),
+                if let Some(sub) = sub {
+                    let _ = app.run("library.browse", json!({"path": b.path, "subfolders": sub}));
+                }
+                // Counted once per view (cached); the ids are only gathered on a click.
+                if local_n > 0 {
+                    let label = crate::i18n::tr_format!("Add {local_n} to My Photos", local_n = local_n);
+                    let clicked = {
+                        // A release belongs to this folder/view, never a replacement visible set. The
+                        // cached generation is constant-time; do not hash every visible photo each frame.
+                        let generation = app.session.visible_shared().0;
+                        let button = || {
+                            craft::ui::buttons::Button::new(label.clone()).id_salt(("folder-header-add", &b.path, generation)).enabled(interactive)
+                        };
+                        if !real {
+                            let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
+                            let size = button().measure_in(&child, Proposal::Width(ui.available_width()));
+                            ui.allocate_exact_size(size, Sense::hover());
+                            false
+                        } else {
+                            let shown = button().show(ui);
+                            crate::widgets::register_response("button:addToLibrary", shown.response.interact_rect, &shown.response);
+                            ui.is_enabled() && shown.clicked()
+                        }
+                    };
+                    if clicked {
+                        let local: Vec<u64> =
+                            ids.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.local)).map(|id| id.0).collect();
+                        let n = local.len();
+                        match app.run("photo.addToLibrary", json!({"ids": local})) {
+                            Ok(_) => {
+                                app.toast(ui.ctx(), crate::i18n::tr_format!("Added {n} photo{} to My Photos", if n == 1 { "" } else { "s" }, n = n))
+                            }
+                            Err(e) => app.toast(ui.ctx(), e),
+                        }
                     }
                 }
-            }
-        });
-    });
+            });
+        },
+    );
     register(ui, "grid:folderHeader", header.response.rect);
     header.response.rect
 }
@@ -1312,7 +1321,7 @@ pub(crate) fn crumbs(path: &str) -> Vec<(&str, String)> {
 
 fn folder_breadcrumbs(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
     let t = Tokens::get(ui.ctx());
-    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
     let crumbs = crumbs(path);
     let parts: Vec<&str> = crumbs.iter().map(|(name, _)| *name).collect();
     // With all sidebars open even four ellipses and their separators can exceed the row.
@@ -1416,6 +1425,7 @@ pub fn drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
     egui::Area::new(egui::Id::unique("drag-photos")).order(egui::Order::Tooltip).interactable(false).fixed_pos(pos + vec2(14.0, 10.0)).show(
         ctx,
         |ui| {
+            // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
                 let label =
                     ui.add(egui::Label::new(egui::RichText::new(text).color(Color32::WHITE).font(Tokens::role(ui, TypeRole::BodyStrong))).extend());

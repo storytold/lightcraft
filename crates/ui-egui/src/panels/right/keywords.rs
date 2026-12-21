@@ -24,25 +24,26 @@ pub(super) fn keywords(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
 /// the painter and the suggestions.
 fn keywording(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     padded(ui, |ui| {
         let selection = app.session.selected();
         let have = crate::panels::keywording::add_field(app, ui, &selection);
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         let view = app.ui.keywording_view;
         crate::panels::keywording::view_switch(app, ui);
         if view == crate::state::KeywordingView::Enter && app.ui.keywording_view != view {
             leave_enter_keywords(app, ui, &selection);
         }
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         crate::panels::keywording::scope(app, ui, &selection);
         match app.ui.keywording_view {
             crate::state::KeywordingView::Enter => enter_keywords(app, ui, &selection),
             crate::state::KeywordingView::Keywords => crate::panels::keywording::chip_row(app, ui, &selection),
             _ => crate::panels::keywording::names_row(app, ui),
         }
-        ui.add_space(10.0);
+        ui.add_space(gap.section);
         keyword_set(app, ui);
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         // the painter: click photos in the grid to give them (or take away) a keyword
         ui.horizontal(|ui| {
             let painting = app.ui.keyword_painter.clone();
@@ -60,7 +61,7 @@ fn keywording(app: &mut LightcraftApp, ui: &mut egui::Ui) {
                 let _ = app.run("tool.keywordPainter", json!({"keyword": if painting.is_some() { serde_json::Value::Null } else { json!(k) }}));
             }
         });
-        ui.add_space(10.0);
+        ui.add_space(gap.section);
         // suggestions: keywords used together with the selection's keywords, else the most used
         // ones (what matches the text being typed is offered under the box itself)
         let suggestions = (*app.caches.suggestions(&app.session.catalog, &have, "", 12)).clone();
@@ -72,7 +73,7 @@ fn keywording(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let generation = app.session.library_generation();
             let active = app.session.active();
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(if grouped { 6.0 } else { 4.0 }, 4.0);
+                ui.spacing_mut().item_spacing = vec2(if grouped { crate::panels::keywording::GAP } else { gap.inline }, gap.row);
                 for (i, k) in suggestions.into_iter().enumerate() {
                     let whole = k.replace('|', " › ");
                     let name = names.get(i).unwrap_or(&whole);
@@ -359,10 +360,11 @@ fn keyword_set(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let selection = app.session.selected();
     let chips = app.caches.keyword_chips(&app.session.catalog, &selection);
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let sets = lightcraft_engine::cmd::keywords::keyword_sets_json(&app.session);
     let current = sets["current"].as_str().unwrap_or_default().to_string();
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = gap.inline;
         ui.label(egui::RichText::new(crate::i18n::tr("Keyword Set")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
         let recent = lightcraft_engine::cmd::keywords::RECENT;
         let face = crate::i18n::builtin_label(&current, current == recent).to_owned();

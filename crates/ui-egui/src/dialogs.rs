@@ -152,14 +152,15 @@ pub(crate) fn welcome_opening(page: usize, opening: &str, keys: Option<&str>, we
 /// The first-run tour: one page at a time, Back / Skip / Next under it. `close` is set when the
 /// tour is finished (Next on the last page) or skipped.
 fn welcome_body(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, page: &mut usize, close: &mut bool) {
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
     let pages = welcome_pages_host();
     let last = pages.len() - 1;
     *page = (*page).min(last);
     let (title, text, opening) = pages[*page];
-    ui.add_space(2.0);
+    ui.add_space(space.gap.tight);
     ui.label(egui::RichText::new(crate::i18n::tr(title)).font(Tokens::role(ui, TypeRole::Heading)).color(t.text));
     ui.label(egui::RichText::new(crate::i18n::tr(text)).color(t.text_label));
-    ui.add_space(2.0);
+    ui.add_space(space.gap.tight);
     // The pages that name a shortcut show the command's live binding, painted the way the menus
     // paint theirs (`menubar::shortcut_text`: `⌘⇧I` on macOS, `Ctrl+Shift+I` elsewhere) — never
     // a hard-coded key. A command whose binding was removed shows the menu path alone.
@@ -169,7 +170,7 @@ fn welcome_body(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, page: &mut u
         .map(|sc| crate::menus::menubar::shortcut_text(sc, mac));
     let opening = welcome_opening(*page, opening, keys.as_deref(), cfg!(target_arch = "wasm32"));
     ui.label(egui::RichText::new(opening).color(t.text_dim));
-    ui.add_space(8.0);
+    ui.add_space(space.gap.item);
     // progress dots, centred: the active page's is the accent
     let spacing = 12.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
@@ -178,7 +179,7 @@ fn welcome_body(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, page: &mut u
         let c = egui::pos2(x0 + i as f32 * spacing, rect.center().y);
         ui.painter().circle_filled(c, if i == *page { 2.5 } else { 1.5 }, if i == *page { t.accent } else { t.text_dim });
     }
-    ui.add_space(8.0);
+    ui.add_space(space.gap.item);
     use crate::button::{Button, Kind};
     let back = Button::new(crate::i18n::tr("Back")).widget("button:welcomeBack").enabled(*page > 0).min_width(72.0);
     let skip = Button::new(crate::i18n::tr("Skip")).kind(Kind::Ghost).widget("button:welcomeSkip").min_width(72.0);
@@ -656,7 +657,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 ui.set_min_width(width);
                 ui.set_max_width(max_width);
             }
-            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
             // (the import review and Print size their own lists to the dialog)
             fit_lists(ui, !import && !print, body_max, |ui| dialog_content(app, ui, &t, body_max, &mut confirm, &mut close, &mut dlg));
             if import {
@@ -1462,16 +1463,17 @@ fn whats_new_cached() -> std::rc::Rc<[WhatsNewBlock]> {
 
 /// The body of the WhatsNew dialog.
 fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::WhatsNew = dlg else { return };
     egui::ScrollArea::vertical().max_height(list_height(ui, 460.0)).auto_shrink([false, true]).show(ui, |ui| {
         for block in whats_new_cached().iter() {
             match block {
                 WhatsNewBlock::Change(h) => {
-                    ui.add_space(6.0);
+                    ui.add_space(gap.stack);
                     ui.label(egui::RichText::new(h.as_str()).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
                 }
                 WhatsNewBlock::Release(h) => {
-                    ui.add_space(8.0);
+                    ui.add_space(gap.item);
                     ui.label(egui::RichText::new(h.as_str()).font(Tokens::role(ui, TypeRole::Title)).color(t.text));
                 }
                 WhatsNewBlock::Bullet(b) => {
@@ -1489,7 +1491,7 @@ fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
 fn lightroom_result_body(ui: &mut egui::Ui, dlg: &mut Dialog) {
     let Dialog::LightroomResult { summary, library, details, .. } = dlg else { return };
     ui.label(summary.as_str());
-    ui.add_space(8.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
     if let Some(library) = library {
         ui.label(crate::i18n::tr("Destination library"));
         ui.add(egui::Label::new(library.as_str()).wrap().selectable(true));
@@ -1636,7 +1638,7 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
             None => {}
         }
         for (g, list) in &groups {
-            ui.add_space(6.0);
+            ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack);
             ui.label(egui::RichText::new(g).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
             egui::Grid::new(format!("meta-{g}")).num_columns(2).spacing([16.0, 3.0]).striped(true).show(ui, |ui| {
                 for (n, v) in list {
@@ -1659,6 +1661,7 @@ fn no_match_album(app: &LightcraftApp, id: Option<u64>) -> Option<&lightcraft_ca
 
 /// The body of the SmartRules dialog.
 fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, close: &mut bool, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::SmartRules { id, name, rules, instance, allow_matching, remove_missing, .. } = dlg else { return };
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     if real {
@@ -1683,7 +1686,7 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
     // No programmatic draft-revert/completion path is installed here: public `escaped`
     // also covers Escape-reason Revert and must not be treated as proof of a physical key.
     *close |= eligible && shown.escaped;
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     if let Some(saved) = no_match_album(app, *id).cloned() {
         smart_rules_no_match_body(app, ui, allow_matching, saved);
         return;
@@ -1715,7 +1718,7 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
     egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
         crate::panels::rules_editor::edit(ui, rules, &env, &mut app.smart_rules_refocus);
     });
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     if view.problems.is_empty() {
         count_line(ui, t, count, smart_rules_match_text);
     } else {
@@ -1861,7 +1864,7 @@ fn capture_time_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg
     let Dialog::CaptureTime { mode, time, days, hours, minutes, zone, each } = dlg else { return };
     let n = app.session.selected().len();
     field(ui, "Change", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
         for (i, (label, m)) in [("Set date & time", "set"), ("Shift by", "shift"), ("Time zone", "zone")].iter().enumerate() {
             if crate::widgets::text_button(ui, &format!("captureMode-{i}"), label, mode == m).clicked() {
                 *mode = m.to_string();
@@ -1944,7 +1947,7 @@ fn label_names_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg:
     let mut escaped = false;
     let sets = lightcraft_engine::cmd::manage::label_sets_json(&app.session);
     field(ui, "Set", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
         let mut choices = |ui: &mut egui::Ui| {
             for set in sets["sets"].as_array().into_iter().flatten() {
                 let name = set["name"].as_str().unwrap_or_default();
@@ -2060,7 +2063,7 @@ fn new_album_body(app: &mut LightcraftApp, ui: &mut egui::Ui, confirm: &mut bool
     }
     // a pin's photos replace the selection, so the checkbox would do nothing
     if !*folder && ids.is_none() && !app.session.selected().is_empty() {
-        ui.add_space(6.0);
+        ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack);
         let mut candidate_include = *include_selected;
         let shown = Checkbox::new(Bind::bound(&mut candidate_include))
             .id_salt("albumIncludeSelected")
@@ -2180,6 +2183,7 @@ fn export_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut
 
 /// The body of the KeywordTag dialog.
 fn keyword_tag_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, confirm: &mut bool, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::KeywordTag {
         editing,
         name,
@@ -2277,12 +2281,12 @@ fn keyword_tag_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, conf
     if field(ui, caller, "field:keywordTagName", "Keyword Name", "Keyword Name", name, true) {
         *confirm = true;
     }
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     caption(ui, "Synonyms");
     if field(ui, caller, "field:keywordSynonyms", "Synonyms", "Separated by commas", synonyms, false) {
         *confirm = true;
     }
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
 
     if editing.is_none() {
         if let Some(p) = parent.as_ref() {
@@ -2296,7 +2300,7 @@ fn keyword_tag_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, conf
             add_to_selected,
             !app.session.selection.ids.is_empty(),
         );
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
     }
     caption(ui, "Keyword Tag Options");
     for (on, label, alias) in [
@@ -2385,7 +2389,7 @@ fn move_photos_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let n = *files;
     ui.label(crate::i18n::tr_format!("Move {n} file{} to “{}”?", if n == 1 { "" } else { "s" }, name, n = n));
     ui.label(egui::RichText::new(crate::i18n::tr("Their files and XMP sidecars move on disk. Edit → Undo moves them back.")).color(t.text_dim));
-    ui.add_space(4.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
     use craft::ui::choice::Checkbox;
     use craft::ui::contract::{Bind, Props as _, Show as _};
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());

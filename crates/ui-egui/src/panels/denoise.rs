@@ -739,11 +739,12 @@ fn install_button(ui: &mut egui::Ui, enabled: bool, installing: bool) -> bool {
 }
 
 fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Option<&Value>, can_run: bool) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let id = m["id"].as_str().unwrap_or("").to_string();
     let (installed, selected) = (m["installed"].as_bool() == Some(true), m["selected"].as_bool() == Some(true));
     let dl_state = if installed { None } else { dl.and_then(|d| d["state"].as_str()) };
     let host = if can_run { m["downloadHost"].as_str().unwrap_or("").to_string() } else { String::new() };
-    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 3)).show(ui, |ui| {
+    egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, gap.tight as i8)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -982,6 +983,7 @@ pub(super) fn open_page(app: &mut LightcraftApp, url: &str) {
 /// why; otherwise the name/size, download host, licence and provenance, an optional page link,
 /// and the acceptance checkbox in `accepted`.
 pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info: &Value, accepted: &mut bool) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let kind = info["kind"].as_str().unwrap_or("unsupported");
     let file = info["fileName"].as_str().unwrap_or("");
     if kind == "unsupported" {
@@ -1053,7 +1055,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         ui.add(egui::Label::new(RichText::new(tr_format!("Trained on: {provenance}", provenance = provenance)).color(t.text_dim)).wrap());
     }
     if kind == "draft" {
-        ui.add_space(2.0);
+        ui.add_space(gap.tight);
         ui.label(RichText::new(tr("LightCraft does not know this model, so it assumed:")).color(t.text_label));
         for a in info["assumptions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             ui.add(
@@ -1071,7 +1073,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
             open_page(app, url);
         }
     }
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     check(ui, "denoiseModel.accept", accepted, "I have read these terms and accept them for my own use");
     let closing = if download {
         "Nothing is fetched until you accept. The model is kept on this computer only; LightCraft never uploads or shares it."

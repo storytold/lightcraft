@@ -596,7 +596,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                 }
             }
         });
-        ui.add_space(12.0);
+        ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.section);
         // Options edit only the dialog draft. Preview invalidation and final merge remain in poll/start_final.
         ui.vertical(|ui| {
             ui.set_width(220.0);
@@ -670,6 +670,7 @@ fn choices(ui: &mut egui::Ui, id: &str, label: &str, options: &[(&str, &str)], v
 
 /// Only the draft is written here: no preference save, merge job, selection or file operation.
 fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, photo_count: usize) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let mut draft = opts.clone();
     if draft.is_pano() {
         choices(
@@ -680,14 +681,14 @@ fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, photo_count: usize) {
             &mut draft.projection,
             false,
         );
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         let mut warp = draft.boundary_warp;
         if num(ui, &BOUNDARY_WARP, &mut warp) {
             draft.boundary_warp = warp.round();
         }
         check(ui, "check:merge.fillEdges", "Fill Edges", &mut draft.fill_edges, true);
         check(ui, "check:merge.autoCrop", "Auto Crop", &mut draft.auto_crop, true);
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
     }
     if draft.is_hdr() {
         check(ui, "check:merge.align", "Auto Align", &mut draft.align, true);
@@ -709,11 +710,11 @@ fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, photo_count: usize) {
                 draft.bracket = bracket.round() as u32;
             }
         }
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
     }
     check(ui, "check:merge.autoSettings", "Auto Settings", &mut draft.auto_settings, true);
     check(ui, "check:merge.stack", "Create Stack", &mut draft.stack, true);
-    ui.add_space(8.0);
+    ui.add_space(gap.item);
     Text::new(crate::i18n::tr_format!("{} photos", photo_count)).shade(Shade::Muted).show(ui);
     if !measuring(ui) {
         *opts = draft;

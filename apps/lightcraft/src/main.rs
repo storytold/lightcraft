@@ -352,7 +352,7 @@ fn stop_background_work_at_exit(app: &mut LightcraftApp, render_wait: std::time:
 }
 
 /// Import files passed on the command line once the library is open. Preserve an explicit Detail
-/// startup view; Grid and Last keep the existing Photo Grid launch behavior.
+/// startup view; Grid and Last open the remembered grid (#6404).
 fn start_launch_files(app: &mut LightcraftApp, files: Vec<String>) {
     if files.is_empty() {
         return;
@@ -361,7 +361,7 @@ fn start_launch_files(app: &mut LightcraftApp, files: Vec<String>) {
         log::warn!("import at launch: {e}");
     }
     if app.ui.settings.startup_view != lightcraft_ui_egui::state::StartupView::Detail {
-        app.ui.view = lightcraft_ui_egui::state::ViewMode::PhotoGrid;
+        app.ui.view = app.ui.grid();
     }
 }
 

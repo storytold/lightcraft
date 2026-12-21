@@ -634,7 +634,7 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, buttons: &[(&s
                     }
                     // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame
                     ui.set_width(420.0);
-                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.spacing_mut().item_spacing.y = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item;
                     ui.add(egui::Label::new(RichText::new(text).color(t.text_label)).wrap());
                 })
                 .output;
