@@ -1980,7 +1980,7 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
         let pan = app.ui.pan;
         let delta = resp.drag_delta();
         pan_image(app, canvas, img, delta);
-        if delta != egui::Vec2::ZERO && app.ui.pan != pan && resp.dragged_by(egui::PointerButton::Primary) {
+        if delta != egui::Vec2::ZERO && app.ui.pan != pan {
             // The render requests for this frame used the old pan. Hold them when the new pan is drawn.
             app.size_hold.extend(resp.ctx.input(|i| i.time));
             resp.ctx.request_repaint();
