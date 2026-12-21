@@ -539,7 +539,9 @@ impl LightcraftApp {
         let reply = self.tasks.reply_later.take();
         let generation = self.session.library_generation();
         let params = params.clone();
-        let started = crate::tasks::spawn(self, "Checking converted DNG", Some("dngRedo"), check, move |app, ctx, result| {
+        // (a panic in the check is answered to the control request with its message: it would wait for the reply in vain)
+        let guarded = move || lightcraft_engine::guard::catch("Checking converted DNG", check);
+        let started = crate::tasks::spawn(self, "Checking converted DNG", Some("dngRedo"), guarded, move |app, ctx, result| {
             if app.session.library_generation() != generation {
                 // (nothing was redone; the redo step belonged to the library before)
                 if let Some(reply) = reply {
@@ -547,7 +549,9 @@ impl LightcraftApp {
                 }
                 return;
             }
-            let r = result.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from);
+            let r = result
+                .map_err(CommandError::from)
+                .and_then(|checked| checked.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from));
             app.after_command("edit.redo", &params, &r);
             match (reply, r) {
                 (Some(reply), r) => {
