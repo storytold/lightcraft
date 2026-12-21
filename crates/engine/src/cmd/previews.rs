@@ -902,19 +902,82 @@ struct Ages {
     /// The raw decode version the proxy needs ([`crate::smart::source_version_for`]); 0 for a photo that is not a
     /// raw developed from its sensor data.
     source: u32,
+    /// How much of the original to read for the container it really is ([`Sniff`]), when its extension asks for an
+    /// older decode version than this build's.
+    sniff: Sniff,
+}
+
+/// A raw decodes by the container its bytes show, while [`lightcraft_catalog::Photo::format`] is its file's extension:
+/// a CRW, ERF or MEF saved under another accepted extension (`.raw`, say) decodes as one and needs its version. The
+/// decoder knows ERF and MEF by their maker (Epson, Mamiya) and a CRW by its own header, so the catalog's camera
+/// says how much of the original to read: the first bytes of a Canon's (or of a raw with no camera recorded), all of
+/// an Epson's or Mamiya's, nothing of another maker's. Only proxies stamped below this build's version are checked.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sniff {
+    No,
+    Start,
+    Whole,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Sniff {
+    fn of(p: &lightcraft_catalog::Photo, source: u32) -> Sniff {
+        if source == 0 || source >= crate::smart::SOURCE_VERSION {
+            return Sniff::No;
+        }
+        let maker = format!("{} {}", p.meta.make, p.meta.camera).to_ascii_uppercase();
+        if maker.contains("EPSON") || maker.contains("MAMIYA") {
+            Sniff::Whole
+        } else if maker.contains("CANON") || maker.trim().is_empty() {
+            Sniff::Start
+        } else {
+            Sniff::No
+        }
+    }
+
+    /// The decode version the original at `path` needs by its container; `None` when it can't be read or is no
+    /// raw this read can tell.
+    fn version(self, path: &str) -> Option<u32> {
+        use std::io::Read;
+        // (a CRW's byte order, header length and heap signature)
+        const START: u64 = 16;
+        const MAX_WHOLE: u64 = 1 << 30;
+        let limit = match self {
+            Sniff::No => return None,
+            Sniff::Start => START,
+            Sniff::Whole => MAX_WHOLE,
+        };
+        let file = std::fs::File::open(path).ok()?;
+        if self == Sniff::Whole && file.metadata().ok()?.len() > MAX_WHOLE {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(limit).read_to_end(&mut bytes).ok()?;
+        let format = lightcraft_raw::probe(&bytes)?;
+        Some(crate::smart::source_version_for(&format!("{format:?}")))
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Ages {
     fn of(p: &lightcraft_catalog::Photo) -> Ages {
-        Ages { look: preview_fitted_look(p), source: if p.develops_raw() { crate::smart::source_version_for(&p.format) } else { 0 } }
+        let source = if p.develops_raw() { crate::smart::source_version_for(&p.format) } else { 0 };
+        Ages { look: preview_fitted_look(p), source, sniff: Sniff::of(p, source) }
     }
     /// Whether the complete proxy at `path` is out of date in a way that applies to this photo: for the look (an older
-    /// fit, or an older encoding, [`crate::smart::is_stale_for`]) or for the raw decode. Never when any of
-    /// its versions comes from a newer build: rewriting it would take that one back (a build with all of them is the
-    /// one to bring it up to date).
-    fn stale(self, path: &std::path::Path) -> bool {
-        !crate::smart::from_newer_build(path) && (crate::smart::is_stale_for(path, self.look) || crate::smart::source_stale_below(path, self.source))
+    /// fit, or an older encoding, [`crate::smart::is_stale_for`]) or for the raw decode, by its extension or, read from
+    /// `original`, its container ([`Sniff`]). Never when any of its versions comes from a newer build: rewriting it
+    /// would take that one back (a build with all of them is the one to bring it up to date).
+    fn stale(self, path: &std::path::Path, original: Option<&crate::media::SourceRef>) -> bool {
+        let container = || {
+            let Some(crate::media::SourceRef::File { path: original, .. }) = original else { return false };
+            self.sniff.version(original).is_some_and(|v| crate::smart::source_stale_below(path, v))
+        };
+        !crate::smart::from_newer_build(path)
+            && (crate::smart::is_stale_for(path, self.look)
+                || crate::smart::source_stale_below(path, self.source)
+                || (self.sniff != Sniff::No && crate::smart::source_stale(path) && container()))
     }
 }
 
@@ -1002,7 +1065,7 @@ fn smart_run(
             let damaged = path.exists();
             let valid = damaged && crate::smart::is_valid(&path);
             let newer = valid && crate::smart::from_newer_build(&path);
-            let stale = valid && !newer && ages.stale(&path);
+            let stale = valid && !newer && ages.stale(&path, source.as_ref());
             if valid && !stale {
                 n.built += 1;
                 if newer {
@@ -1191,7 +1254,7 @@ fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>) {
     let stale: Vec<SmartJob> = jobs
         .into_iter()
         .map(|(id, path, source, ages)| (id, crate::smart::existing_file_path(dir, path), source, ages))
-        .filter(|(_, path, _, ages)| ages.stale(path))
+        .filter(|(_, path, source, ages)| ages.stale(path, source.as_ref()))
         .collect();
     if !stale.is_empty() {
         // `custom`: the folder is there already, and must not be recreated if it went away since
@@ -1482,7 +1545,7 @@ mod tests {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod smart_provenance_tests {
-    use super::{Ages, smart_run};
+    use super::{Ages, Sniff, smart_run};
     use crate::media::{SourceLevel, SourceRef};
     use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
     use std::sync::Arc;
@@ -1573,7 +1636,7 @@ mod smart_provenance_tests {
                 &dir,
                 false,
                 false,
-                vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION })],
+                vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION, sniff: Sniff::No })],
                 None,
             )
             .unwrap();
@@ -1585,7 +1648,7 @@ mod smart_provenance_tests {
             &dir,
             false,
             false,
-            vec![(PhotoId(1), legacy.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION })],
+            vec![(PhotoId(1), legacy.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION, sniff: Sniff::No })],
             None,
         )
         .unwrap();
@@ -1767,7 +1830,7 @@ mod smart_provenance_tests {
                     &dir,
                     false,
                     false,
-                    vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION })],
+                    vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION, sniff: Sniff::No })],
                     None,
                 )
                 .unwrap();
@@ -1791,7 +1854,7 @@ mod smart_provenance_tests {
                 let source = session.media.origin_ref(&origin, SourceLevel::Preview.max_edge());
                 super::refresh_stale(
                     &dir,
-                    vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION })],
+                    vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION, sniff: Sniff::No })],
                 );
                 assert_eq!(std::fs::read(&target).unwrap(), old);
                 assert!(!crate::smart::look_checked(&dir));
@@ -1802,7 +1865,7 @@ mod smart_provenance_tests {
                 let source = session.media.origin_ref(&origin, SourceLevel::Preview.max_edge());
                 super::refresh_stale(
                     &dir,
-                    vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION })],
+                    vec![(PhotoId(1), target.clone(), Some(source), Ages { look: true, source: crate::smart::SOURCE_VERSION, sniff: Sniff::No })],
                 );
                 assert!(!crate::smart::is_stale_for(&target, true));
                 assert!(crate::smart::look_checked(&dir));
@@ -1831,7 +1894,7 @@ mod smart_provenance_tests {
         let first_source = src(&mut session);
         session.media.file_loader = Some(Arc::new(move |_, _, _| Ok((image.clone(), Default::default()))));
         let second_source = src(&mut session);
-        let ages = Ages { look: true, source: crate::smart::SOURCE_VERSION };
+        let ages = Ages { look: true, source: crate::smart::SOURCE_VERSION, sniff: Sniff::No };
         super::refresh_stale(
             &dir,
             vec![(PhotoId(1), first.clone(), Some(first_source), ages), (PhotoId(2), second.clone(), Some(second_source.clone()), ages)],

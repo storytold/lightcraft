@@ -6554,6 +6554,78 @@ fn a_decode_change_for_some_raw_formats_rebuilds_only_their_smart_previews() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Review of #1273: a raw decodes by the container its bytes show, while `Photo::format` keeps the file's extension,
+/// so a CRW saved under another accepted raw extension (`.raw`) decodes with the revised white balance too. Its
+/// version-1 smart preview is rebuilt by Build Smart Previews and by the opening scan, while a `.raw` file of another
+/// container keeps its proxy.
+#[test]
+fn a_crw_under_another_raw_extension_has_its_smart_preview_rebuilt() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let src = temp_dir("smartsource-container-src");
+    let lib = temp_dir("smartsource-container-lib");
+    for (name, seed) in [("a.png", 3), ("b.png", 9)] {
+        write_png(&src.join(name), seed);
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    let paths: Vec<String> = ["a.png", "b.png"].iter().map(|n| src.join(n).to_string_lossy().to_string()).collect();
+    s.execute("library.import", &json!({ "paths": paths })).unwrap();
+    let find = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (other, crw) = (find(&s, "a.png"), find(&s, "b.png"));
+    // b.raw starts as a CRW does (byte order, header length, then the heap signature); a.raw is the PNG renamed
+    std::fs::copy(src.join("a.png"), src.join("a.raw")).unwrap();
+    std::fs::write(src.join("b.raw"), [b"II\x1a\0\0\0HEAPCCDR".as_slice(), &[0; 32]].concat()).unwrap();
+    for (id, name) in [(other, "a.raw"), (crw, "b.raw")] {
+        let mut raw = (**s.catalog.photo(id).unwrap()).clone();
+        raw.source = lightcraft_catalog::Source::File { path: src.join(name).to_string_lossy().into_owned() };
+        raw.format = "RAW".into();
+        raw.kind = lightcraft_catalog::MediaKind::Raw;
+        s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+    }
+    s.execute("library.select", &json!({"ids": [other.0, crw.0], "active": other.0})).unwrap();
+    let dir = s.media.smart_dir.clone().unwrap();
+    let file = |s: &Session, id| crate::smart::sharded_file_path(&dir, &s.catalog.photo(id).unwrap().clone());
+    let (other_file, crw_file) = (file(&s, other), file(&s, crw));
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let plain = s.media.file_loader.clone().unwrap();
+    // the pixels come from the PNGs whatever the original holds
+    let pixels: crate::media::FileLoader = std::sync::Arc::new(move |path, max_edge, dcp| plain(&path.replace(".raw", ".png"), max_edge, dcp));
+    s.media.file_loader = Some(look_loader(pixels, test_tone(1.5), calls.clone()));
+    let r = s.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!(r["built"].as_u64(), Some(2), "{r}");
+
+    // both proxies written before the white-balance change
+    for f in [&other_file, &crw_file] {
+        edit_smart_header(f, |h| h["source_version"] = json!(1));
+    }
+    let other_bytes = std::fs::read(&other_file).unwrap();
+    for id in [other, crw] {
+        s.media.forget(id);
+    }
+    calls.store(0, Ordering::SeqCst);
+    let r = s.execute("library.smartPreviews", &json!({})).unwrap();
+    assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(2), Some(1)), "{r}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "only the CRW's original is decoded");
+    assert!(std::fs::read(&other_file).unwrap() == other_bytes, "a .raw of another container keeps its proxy");
+    assert_eq!(smart_header(&crw_file)["source_version"], json!(crate::smart::SOURCE_VERSION));
+
+    // the opening scan finds it too
+    edit_smart_header(&crw_file, |h| h["source_version"] = json!(1));
+    crate::smart::mark_look_checked(&dir).unwrap();
+    std::fs::write(dir.join("source-version"), b"1\n").unwrap();
+    for id in [other, crw] {
+        s.media.forget(id);
+    }
+    calls.store(0, Ordering::SeqCst);
+    crate::cmd::previews::refresh_stale_smart_previews(&mut s).unwrap().join().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the CRW");
+    assert_eq!(smart_header(&crw_file)["source_version"], json!(crate::smart::SOURCE_VERSION));
+    assert!(std::fs::read(&other_file).unwrap() == other_bytes);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// An Auto white balance stores the numbers worked out on the photo's own pixels. A preset on Auto
 /// carries the temperature and tint of the photo it was saved from; importing with it, or through the
 /// import defaults, gives the photo its own Auto, as `develop.wb` does, not the preset's numbers.
