@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Raws can start from the camera's sharpening and noise reduction
+- Nikon Z cameras record their Picture Control's sharpening (and, on the Z 8, Z 9 and Z f, its clarity and mid-range
+  sharpening) and their noise reduction in every NEF. Turn on Settings → Import → **Use the sharpening and noise
+  reduction the camera recorded** and new raws start from those values instead of LightCraft's generic ones; a
+  default preset still goes on top, and Reset returns to them. Off by default; photos already in the library don't
+  change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
+
 ### Custom Order in albums
 - Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom
   bar), then drag photos in the grid; a line shows where they land. Dragging while another sort is on switches to

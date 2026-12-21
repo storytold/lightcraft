@@ -623,6 +623,7 @@ fn a_content_duplicate_of_a_trashed_photo_or_virtual_copy_is_a_new_live_photo() 
                     stated_orientation: None,
                     sidecar: None,
                     proraw_local_tone: false,
+                    camera_detail: None,
                 })),
             }],
             ..Default::default()

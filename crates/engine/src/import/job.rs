@@ -639,6 +639,7 @@ impl Prepared {
                         stated_orientation: info.stated_orientation,
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
+                        camera_detail: info.camera_detail,
                     })),
                 });
             } else {
@@ -1324,6 +1325,7 @@ impl ImportJob {
                         stated_orientation: info.stated_orientation,
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
+                        camera_detail: info.camera_detail,
                     })),
                 }));
                 continue;

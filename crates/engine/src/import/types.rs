@@ -250,6 +250,8 @@ pub struct FileFacts {
     pub sidecar: Option<crate::sidecar::SidecarData>,
     /// An Apple ProRAW carrying its local tone map ([`crate::media::ProbeInfo::proraw_local_tone`]).
     pub proraw_local_tone: bool,
+    /// The detail the raw's camera recorded in it ([`crate::media::ProbeInfo::camera_detail`]).
+    pub camera_detail: Option<lightcraft_develop::CameraDetail>,
 }
 
 /// What an import's folder walk left out (see [`super::Expansion`]).

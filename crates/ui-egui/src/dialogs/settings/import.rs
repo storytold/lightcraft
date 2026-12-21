@@ -184,6 +184,12 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
             let _ = app.run("library.preferences", json!({"import": {"rawPreset": v}}));
         }
     });
+    let mut camera_detail = d.camera_detail;
+    row(ui, t, "", |ui| {
+        if check(ui, "settings.cameraDetail", &mut camera_detail, "Use the sharpening and noise reduction the camera recorded") {
+            let _ = app.run("library.preferences", json!({"import": {"cameraDetail": camera_detail}}));
+        }
+    });
     let mut per = d.per_camera;
     row(ui, t, "", |ui| {
         if check(ui, "settings.perCamera", &mut per, "Use camera-specific defaults") {
