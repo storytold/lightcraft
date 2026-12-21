@@ -465,7 +465,9 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
     let Some(run) = task.run.as_mut() else { return };
-    let batches = run.next_batches();
+    // While files are being moved to the Trash (or its question is up), the engine refuses every
+    // batch that adds or restores a photo: the readied batches wait here and go in afterwards.
+    let batches = if app.trash_run.is_some() { Some(Vec::new()) } else { run.next_batches() };
     let finished = batches.is_none();
     if task.left.as_ref().is_some_and(|(sel, source)| *sel != app.session.selection || *source != app.session.source) {
         task.moved_on = true;

@@ -543,6 +543,32 @@ fn cancel_on_the_erase_question_still_moves_the_rest_and_asks_no_more() {
 }
 
 #[test]
+fn an_import_started_during_a_run_waits_and_goes_in_when_it_ends() {
+    let dir = Scratch::new("import-waits");
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg"]);
+    let img = lightcraft_raster::Rgba8 { width: 8, height: 8, data: vec![[7, 8, 9, 255]; 64] };
+    let png = lightcraft_codecs::encode_png(&lightcraft_codecs::EncodeImage::rgba8(&img), &lightcraft_codecs::EncodeMeta::default()).unwrap();
+    let incoming = dir.0.join("incoming");
+    std::fs::create_dir_all(&incoming).unwrap();
+    std::fs::write(incoming.join("new.png"), png).unwrap();
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    assert!(wait_arrived(&mut h, &gate, 1), "the file is on its way");
+    crate::import::start_paths(&mut h.app, vec![incoming.to_string_lossy().to_string()]).unwrap();
+    // (the worker has had time to ready its batch: it is held, not refused)
+    for _ in 0..30 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(h.app.import.as_ref().is_some_and(|t| t.failed == 0), "nothing is counted as failed");
+    assert_eq!(h.app.session.catalog.photos().count(), 1, "nothing was added while the files moved");
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| h.app.trash_run.is_none() && h.app.import.is_none()), "both end");
+    assert!(!in_library(&h, ids[0]) && !exists(&paths[0]), "the file went to the Trash");
+    assert!(h.app.session.catalog.photos().any(|p| matches!(&p.source, Source::File { path } if path.ends_with("new.png"))), "the import went in");
+}
+
+#[test]
 fn a_second_move_to_trash_waits_for_the_first() {
     let dir = Scratch::new("second");
     let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "b.jpg"]);
