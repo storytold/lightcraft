@@ -39,6 +39,7 @@ mod dialog_settings_text;
 mod dialog_tab;
 mod dialogs;
 mod disk_space;
+mod dng_redo;
 mod docking_acceptance;
 mod drag_contract;
 mod drop_import;
