@@ -339,9 +339,15 @@ pub(crate) fn read_mplumpack_within(
     let entries = read_zip_files_spending(bytes, MAX_ZIP_ENTRY, *budget, &mut spent);
     *budget = budget.saturating_sub(spent);
     let ZipFiles { files: entries, failed } = entries?;
+    let is_info = |n: &str| n.rsplit('/').next().is_some_and(|b| b.eq_ignore_ascii_case("PresetsInfo.plist"));
+    // the pack's group is in `PresetsInfo.plist`: when it can't be unpacked the looks aren't put in another group
+    // (an import of a good copy later would add each look again, as a second copy), and the pack fails whole
+    if failed.iter().any(|(n, _)| is_info(n)) {
+        return Err(failed.iter().map(|(i, e)| format!("{i}: {e}")).collect::<Vec<_>>().join("; "));
+    }
     let info = entries
         .iter()
-        .find(|(n, _)| n.rsplit('/').next().is_some_and(|b| b.eq_ignore_ascii_case("PresetsInfo.plist")))
+        .find(|(n, _)| is_info(n))
         .and_then(|(_, b)| parse_plist(b).ok())
         .and_then(|p| p.get("GroupName").and_then(Plist::str).map(str::trim).filter(|g| !g.is_empty()).map(str::to_string));
     let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string());
@@ -566,6 +572,32 @@ mod tests {
             assert_eq!(read.presets.map(|v| v.len()), Ok(1), "{file}");
             assert!(matches!(read.entry_errors.as_slice(), [(e, why)] if e == entry && !why.is_empty()), "{file}: {:?}", read.entry_errors);
         }
+    }
+
+    /// A pack whose `PresetsInfo.plist` (its group) can't be unpacked fails whole, naming the plist, whether chosen on
+    /// its own or inside a zip, instead of adding its looks under a group made up from the file name (CodeRabbit on
+    /// #6385): a later import of a good copy would add every look a second time.
+    #[test]
+    fn a_pack_whose_group_cant_be_unpacked_fails() {
+        use crate::preset_import::read_presets_and_profiles;
+        use crate::preset_import::tests::{cut_entry, zip};
+        let good = look(&layer("C", 1.0, "Normal", &[("MIPLClarityEffect", param("Clarity", 20.0))], ""), "<key>Name</key><string>Pop 1</string>");
+        let info = b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>GroupName</key><string>Magic Light</string></dict></plist>";
+        let pack = cut_entry(zip(&[("Pop 1.lmp", good.as_bytes()), ("PresetsInfo.plist", info)], true), 1);
+        let alone = read_presets_and_profiles("Looks.mplumpack", &pack, None);
+        assert!(alone.presets.as_ref().is_err_and(|e| e.contains("PresetsInfo.plist")), "{:?}", alone.presets.map(|v| v.len()));
+        // (a look of its own beside the pack, so the zip gives something and the pack is one failure in it)
+        let other =
+            look(&layer("S", 1.0, "Normal", &[("MIPLSaturationEffect", param("Saturation", 25.0))], ""), "<key>Name</key><string>Other</string>");
+        let in_zip = zip(&[("Archive/Looks.mplumpack", &pack), ("Archive/Other.lmp", other.as_bytes())], false);
+        let read = read_presets_and_profiles("download.zip", &in_zip, None);
+        let names = read.presets.map(|v| v.into_iter().map(|i| i.preset.name).collect::<Vec<_>>());
+        assert_eq!(names, Ok(vec!["Other".to_string()]));
+        assert!(
+            matches!(read.entry_errors.as_slice(), [(e, why)] if e == "Archive/Looks.mplumpack" && why.contains("PresetsInfo.plist")),
+            "{:?}",
+            read.entry_errors
+        );
     }
 
     #[test]

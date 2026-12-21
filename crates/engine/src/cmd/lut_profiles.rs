@@ -511,7 +511,10 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
             };
             // an entry that can't be unpacked is reported here, once (`look_profiles::files` reads the zip again
             // for its profiles and leaves these out), and the entries that could be are still read
-            failed.extend(entries.failed.iter().map(|(inner, e)| json!([stem(Path::new(inner)), e])));
+            // (named by the zip's file name and the path inside it, as a preset import names them: two zips' damaged
+            // `look.xmp` are two rows that say which to fix)
+            let zip_name = path.file_name().map_or_else(|| stem(path), |n| n.to_string_lossy().to_string());
+            failed.extend(entries.failed.iter().map(|(inner, e)| json!([format!("{zip_name}/{inner}"), e])));
             let entries = entries.files;
             for (inner, data) in entries {
                 if inner.to_ascii_lowercase().ends_with(".dcp") {
