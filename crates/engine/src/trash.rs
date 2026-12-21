@@ -189,12 +189,28 @@ pub struct Trashed {
     pub now: Whereabouts,
 }
 
+impl Trashed {
+    /// Remember the parent before moving the entry, including when this is a redo.
+    pub(crate) fn take(from: &Path, bin: &dyn Bin) -> Result<Self, BinError> {
+        let parent = RestoreParent::of(from).map_err(|e| BinError::Failed(format!("{}: its folder could not be identified: {e}", from.display())))?;
+        let now = match bin.trash(from)? {
+            None => Whereabouts::InTrash,
+            Some(path) => {
+                let mark = FileMark::of(&path);
+                Whereabouts::At { path, mark, parent }
+            }
+        };
+        Ok(Self { from: from.to_path_buf(), now })
+    }
+}
+
 /// What became of a file `photo.trashFiles` took.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Whereabouts {
     /// In the Trash, at this path: undo moves it back. `mark` is what the file looked like
-    /// there (`None`: it could not be read, and then it is not checked).
-    At { path: PathBuf, mark: Option<FileMark> },
+    /// there (`None`: it could not be read, and then it is not checked). The original directory
+    /// must be reachable at the recorded path before a restore.
+    At { path: PathBuf, mark: Option<FileMark>, parent: RestoreParent },
     /// In the Trash, the system did not say where: the person puts it back from there.
     InTrash,
     /// Erased (a disk without a Trash): it is not coming back.
@@ -203,6 +219,49 @@ pub enum Whereabouts {
     /// another file is there by then. `mark` is what the file looked like when it was put back
     /// (`None`: not checked).
     InPlace { mark: Option<FileMark> },
+}
+
+/// Identity of the directory that held the file, following any links in its path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreParent {
+    volume: u64,
+    file_id: u64,
+    created: Option<std::time::SystemTime>,
+}
+
+impl RestoreParent {
+    fn of(file: &Path) -> std::io::Result<Self> {
+        let folder = file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let meta = std::fs::metadata(folder)?;
+        if !meta.is_dir() {
+            return Err(std::io::Error::other("the parent is not a folder"));
+        }
+        let (volume, file_id) = Self::id(folder, &meta)?;
+        Ok(Self { volume, file_id, created: meta.created().ok() })
+    }
+
+    #[cfg(unix)]
+    fn id(_folder: &Path, meta: &std::fs::Metadata) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    #[cfg(windows)]
+    fn id(folder: &Path, _meta: &std::fs::Metadata) -> std::io::Result<(u64, u64)> {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_BACKUP_SEMANTICS lets Windows open a directory.
+        let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0200_0000).open(folder)?;
+        let info = winapi_util::file::information(&handle)?;
+        if info.file_index() == 0 {
+            return Err(std::io::Error::other("the folder has no file ID"));
+        }
+        Ok((info.volume_serial_number(), info.file_index()))
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn id(_folder: &Path, _meta: &std::fs::Metadata) -> std::io::Result<(u64, u64)> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// What tells a trashed file from another one that took its name in the Trash after it was
@@ -251,19 +310,6 @@ impl Restored {
     fn at(from: &Path) -> Restored {
         let sidecar = from.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp"));
         Restored { from: from.to_path_buf(), mark: if sidecar { None } else { FileMark::of(from) } }
-    }
-}
-
-impl Whereabouts {
-    /// Where a file went: in the Trash at `at`, or somewhere the system did not say.
-    pub(crate) fn in_trash(at: Option<PathBuf>) -> Whereabouts {
-        match at {
-            None => Whereabouts::InTrash,
-            Some(path) => {
-                let mark = FileMark::of(&path);
-                Whereabouts::At { path, mark }
-            }
-        }
     }
 }
 
@@ -340,10 +386,12 @@ impl Undone {
     /// Put `t` back, if it can be; where it is now.
     pub(crate) fn put(&mut self, t: &Trashed, bin: &dyn Bin, aliases: &[PathBuf], back: &mut Vec<PathBuf>) -> Place {
         match &t.now {
-            Whereabouts::At { path, mark } => {
+            Whereabouts::At { path, mark, parent } => {
                 // (another file under that name: not put back, the Trash is not asked)
                 let put = if FileMark::swapped(mark, path) {
                     Err("another file has its name in the Trash now".to_string())
+                } else if !RestoreParent::of(&t.from).is_ok_and(|now| now == *parent) {
+                    Err(format!("{}: the original folder changed or cannot be reached", t.from.display()))
                 } else {
                     bin.put_back(path, &t.from).map_err(|e| e.to_string())
                 };
@@ -415,8 +463,8 @@ fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, bool) {
     if FileMark::swapped(&r.mark, &r.from) {
         return (in_place(r), false);
     }
-    match bin.trash(&r.from) {
-        Ok(at) => (Trashed { from: r.from.clone(), now: Whereabouts::in_trash(at) }, true),
+    match Trashed::take(&r.from, bin) {
+        Ok(t) => (t, true),
         Err(_) => (in_place(r), false),
     }
 }
@@ -1885,8 +1933,8 @@ mod tests {
         }
     }
 
-    fn at(path: &str) -> Whereabouts {
-        Whereabouts::At { path: path.into(), mark: None }
+    fn in_trash(from: &str) -> Trashed {
+        trashed(from, Whereabouts::At { path: in_bin(from).into(), mark: None, parent: RestoreParent::of(Path::new(from)).unwrap() })
     }
 
     /// A file put back that is not there to be read, so it carries no mark.
@@ -1922,8 +1970,8 @@ mod tests {
         let [a, ax, b, c, e, x] = ["a.jpg", "a.xmp", "b.jpg", "c.jpg", "e.xmp", "x.jpg"].map(|n| format!("{d}/{n}"));
         let bin = FakeBin { stuck: vec![in_bin(&b)], ..Default::default() };
         let step = TrashStep::PutBack(vec![
-            taken(trashed(&a, at(&in_bin(&a))), vec![trashed(&ax, at(&in_bin(&ax)))]),
-            taken(trashed(&b, at(&in_bin(&b))), vec![trashed(&c, Whereabouts::InTrash)]),
+            taken(in_trash(&a), vec![in_trash(&ax)]),
+            taken(in_trash(&b), vec![trashed(&c, Whereabouts::InTrash)]),
             taken(trashed(&x, Whereabouts::Erased), vec![trashed(&e, Whereabouts::InPlace { mark: None })]),
         ]);
         let ran = step.run(&bin, &|_| false);
@@ -1939,11 +1987,7 @@ mod tests {
             groups,
             &[
                 Returned { original: Place::Back(restored(&a)), sidecars: vec![Place::Back(restored(&ax))], aliases: vec![] },
-                Returned {
-                    original: Place::Out(trashed(&b, at(&in_bin(&b)))),
-                    sidecars: vec![Place::Out(trashed(&c, Whereabouts::InTrash))],
-                    aliases: vec![]
-                },
+                Returned { original: Place::Out(in_trash(&b)), sidecars: vec![Place::Out(trashed(&c, Whereabouts::InTrash))], aliases: vec![] },
                 Returned { original: Place::Out(trashed(&x, Whereabouts::Erased)), sidecars: vec![Place::Back(restored(&e))], aliases: vec![] },
             ]
         );
@@ -1953,9 +1997,9 @@ mod tests {
         assert_eq!(
             list,
             &[
-                taken(trashed(&a, at(&in_bin(&a))), vec![trashed(&ax, at(&in_bin(&ax)))]),
-                taken(trashed(&b, at(&in_bin(&b))), vec![trashed(&c, Whereabouts::InTrash)]),
-                taken(trashed(&x, Whereabouts::Erased), vec![trashed(&e, at(&in_bin(&e)))]),
+                taken(in_trash(&a), vec![in_trash(&ax)]),
+                taken(in_trash(&b), vec![trashed(&c, Whereabouts::InTrash)]),
+                taken(trashed(&x, Whereabouts::Erased), vec![in_trash(&e)]),
             ]
         );
         let calls = bin.calls.lock().unwrap().clone();
@@ -1987,7 +2031,7 @@ mod tests {
             &[
                 taken(in_place(&a), vec![in_place(&ax)]),
                 taken(in_place(&b), vec![]),
-                taken(trashed(&c, at(&in_bin(&c))), vec![]),
+                taken(in_trash(&c), vec![]),
                 taken(trashed(&x, Whereabouts::InTrash), vec![]),
             ]
         );
@@ -2017,11 +2061,7 @@ mod tests {
         let in_place = |p: &str| trashed(p, Whereabouts::InPlace { mark: None });
         assert_eq!(
             list,
-            &[
-                taken(trashed(&a, at(&in_bin(&a))), vec![in_place(&ax)]),
-                taken(trashed(&b, at(&in_bin(&b))), vec![in_place(&bx)]),
-                taken(trashed(&c, at(&in_bin(&c))), vec![trashed(&cx, at(&in_bin(&cx)))]),
-            ]
+            &[taken(in_trash(&a), vec![in_place(&ax)]), taken(in_trash(&b), vec![in_place(&bx)]), taken(in_trash(&c), vec![in_trash(&cx)]),]
         );
     }
 }

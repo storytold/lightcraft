@@ -508,8 +508,8 @@ impl<'a> Worker<'a> {
 
     /// `p`'s file went (`others`: the other photos named that are the same file, from before it
     /// moved).
-    fn went(&mut self, p: &Planned, now: Whereabouts, others: &[&Planned]) {
-        let erased = now == Whereabouts::Erased;
+    fn went(&mut self, p: &Planned, original: Trashed, others: &[&Planned]) {
+        let erased = original.now == Whereabouts::Erased;
         self.gone.push(Gone { path: p.path.clone(), folder: p.folder.clone(), key: p.key.clone(), erased, group: self.groups.len() });
         let mut aliases = Vec::new();
         self.done.insert(p.file.clone(), p.id);
@@ -524,7 +524,7 @@ impl<'a> Worker<'a> {
                 aliases.push(q.file.clone());
             }
         }
-        self.groups.push((p.id, Taken { original: Trashed { from: p.file.clone(), now }, sidecars: Vec::new(), aliases }));
+        self.groups.push((p.id, Taken { original, sidecars: Vec::new(), aliases }));
         self.leave(p.id);
     }
 
@@ -614,10 +614,10 @@ impl<'a> Worker<'a> {
         }
         // Capture the disk being offered to the Trash; it can change during the call.
         let attempted_disk = if erasing { disk_of(&p.folder) } else { None };
-        match self.bin.trash(&p.file) {
-            Ok(at) => {
+        match Trashed::take(&p.file, self.bin) {
+            Ok(original) => {
                 self.confirmed.insert(p.folder.clone(), (TrashHere::Yes, None));
-                self.went(p, Whereabouts::in_trash(at), &others);
+                self.went(p, original, &others);
             }
             Err(BinError::NoTrash) => {
                 self.confirmed.insert(p.folder.clone(), (TrashHere::No, attempted_disk));
@@ -680,7 +680,7 @@ impl<'a> Worker<'a> {
         }
         match self.bin.erase(&entry) {
             // (its sidecars stay: only the file that was asked about is erased)
-            Ok(()) => self.went(p, Whereabouts::Erased, others),
+            Ok(()) => self.went(p, Trashed { from: p.file.clone(), now: Whereabouts::Erased }, others),
             Err(e) => self.fail(p, format!("{}: can't be erased: {e}", p.path)),
         }
     }
@@ -872,12 +872,12 @@ impl Sidecars<'_> {
                 self.leave_behind(sidecar);
                 continue;
             }
-            match self.bin.trash(&sidecar) {
-                Ok(at) => {
+            match Trashed::take(&sidecar, self.bin) {
+                Ok(trashed) => {
                     if let Some(entries) = self.listings.get_mut(&g.folder).and_then(Option::as_mut) {
                         entries.remove(&sidecar);
                     }
-                    moved.push(Trashed { from: sidecar.clone(), now: Whereabouts::in_trash(at) });
+                    moved.push(trashed);
                     self.forget_left(&sidecar);
                     self.taken.insert(sidecar);
                 }
@@ -927,7 +927,7 @@ pub struct TrashFinish {
     pub recovery: TrashRecovery,
 }
 
-/// Files with a known Trash location that could not be put back during finish. Keep this
+/// Files with a known Trash location that could not be put back. Keep this
 /// handle across retries. It carries the original Bin and uses no undo or redo history.
 pub struct TrashRecovery {
     bin: Arc<dyn Bin>,
@@ -936,6 +936,19 @@ pub struct TrashRecovery {
 }
 
 impl TrashRecovery {
+    /// Recover files left behind by Undo when its catalog redo is discarded.
+    pub(crate) fn from_history(s: &Session, groups: impl IntoIterator<Item = crate::trash::Returned>) -> Self {
+        let pending = groups
+            .into_iter()
+            .flat_map(|g| std::iter::once((g.original, g.aliases)).chain(g.sidecars.into_iter().map(|sidecar| (sidecar, Vec::new()))))
+            .filter_map(|(place, aliases)| match place {
+                Place::Out(file) if matches!(file.now, Whereabouts::At { .. }) => Some((file, aliases)),
+                _ => None,
+            })
+            .collect();
+        Self { bin: Arc::clone(&s.trash), library: Arc::clone(&s.library_identity), pending }
+    }
+
     pub fn pending(&self) -> usize {
         self.pending.len()
     }

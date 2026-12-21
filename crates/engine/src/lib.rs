@@ -568,6 +568,8 @@ pub struct Session {
     pub redo: Vec<UndoEntry>,
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
+    /// File restores left over when a new edit discarded the redo history.
+    pending_trash_restores: Vec<trash_job::TrashRecovery>,
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
     interaction_serial: u64,
@@ -865,6 +867,7 @@ impl Session {
             commits: 0,
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
+            pending_trash_restores: Vec::new(),
             interaction: None,
             interaction_serial: 0,
             skip_auto_write: false,
@@ -1295,9 +1298,8 @@ impl Session {
             let mut dropped = self.undo.remove(0);
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
-        for mut dropped in self.redo.drain(..) {
-            self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
-        }
+        let redo = std::mem::take(&mut self.redo);
+        self.discard_redo(redo);
         failure.map_or(Ok(()), Err)
     }
 
@@ -1717,10 +1719,40 @@ impl Session {
         if self.commits == commits {
             self.restore_redo(redo);
         } else {
-            for mut dropped in redo {
-                self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
+            self.discard_redo(redo);
+        }
+    }
+
+    fn discard_redo(&mut self, redo: Vec<UndoEntry>) {
+        let mut groups = Vec::new();
+        for mut dropped in redo {
+            self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
+            if let Some(trash::TrashStep::Again(mut returned)) = dropped.trash {
+                groups.append(&mut returned);
             }
         }
+        if groups.is_empty() {
+            return;
+        }
+        let recovery = trash_job::TrashRecovery::from_history(self, groups);
+        if recovery.pending() > 0 {
+            self.pending_trash_restores.push(recovery);
+        }
+    }
+
+    /// Files that still have a known Trash location after their redo history was discarded.
+    pub fn pending_trash_restores(&self) -> usize {
+        self.pending_trash_restores.iter().map(trash_job::TrashRecovery::pending).sum()
+    }
+
+    /// Retry those copies from the Trash without replaying catalog history.
+    /// Returns a message if some files still could not be put back.
+    pub fn retry_trash_restores(&mut self) -> Option<String> {
+        let mut recovery = std::mem::take(&mut self.pending_trash_restores);
+        let notes: Vec<_> = recovery.iter_mut().filter_map(|batch| batch.retry(self)).collect();
+        recovery.retain(|batch| batch.pending() > 0);
+        self.pending_trash_restores = recovery;
+        (!notes.is_empty()).then(|| notes.join("; "))
     }
 
     /// Put `redo`, set aside by [`Session::before_step`], in front of what the redo history holds now.

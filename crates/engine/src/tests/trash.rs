@@ -60,6 +60,8 @@
 //! - A different library refuses the handoff even when the photo records match.
 //! - When a changed record or refused commit leaves a file in the Trash, recovery can retry
 //!   that file while the files already restored stay in place.
+//! - Undo and compensation wait for the original destination folder to return.
+//! - A new edit can discard redo while leaving failed file restores available for retry.
 //! - Redo after the original was replaced leaves its sidecar too, until the original can go;
 //!   after another file with the sidecar's stem was added beside, the original goes and the sidecar
 //!   stays; a raw and a JPEG that share a sidecar take it again when both go.
@@ -727,6 +729,65 @@ fn a_file_that_did_not_come_back_is_tried_again_at_the_next_undo() {
     assert_eq!(undone, "Move 2 Photos' Files to Trash", "nothing left to say");
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "A");
     assert!(exists(&b) && in_bin(&dir).is_empty());
+}
+
+#[test]
+fn a_commit_keeps_failed_undo_restores_for_a_file_only_retry() {
+    for save_history in [false, true] {
+        let dir = Scratch::new("retry-after-commit");
+        let (photo, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "XMP"));
+        let mut s = session(&dir);
+        let id = add(&mut s, &photo);
+        trash(&mut s, &[id]);
+        std::fs::write(&photo, "IN THE WAY").unwrap();
+        let undone = s.undo_step().unwrap();
+        assert!(undone.contains("1 file could not be put back"), "{undone}");
+        assert!(has(&s, id) && exists(&sidecar));
+
+        let before = save_history.then(|| s.before_step());
+        let added = add(&mut s, &dir.file("b.jpg", "B"));
+        if let Some(before) = before {
+            s.step_kept(before);
+        }
+        assert!(s.redo.is_empty());
+        assert_eq!(s.pending_trash_restores(), 1);
+        assert!(s.retry_trash_restores().is_some());
+        assert_eq!(s.pending_trash_restores(), 1);
+        assert_eq!(std::fs::read_to_string(&photo).unwrap(), "IN THE WAY");
+
+        std::fs::remove_file(&photo).unwrap();
+        std::fs::write(&sidecar, "EDITED").unwrap();
+        let history = s.undo.len();
+        assert!(s.retry_trash_restores().is_none());
+        assert_eq!(s.pending_trash_restores(), 0);
+        assert_eq!(std::fs::read_to_string(&photo).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "EDITED");
+        assert!(has(&s, id) && has(&s, added) && in_bin(&dir).is_empty());
+        assert_eq!(s.undo.len(), history);
+        assert!(s.redo.is_empty());
+    }
+}
+
+#[test]
+fn undo_waits_for_the_original_directory_after_its_path_is_reused() {
+    let dir = Scratch::new("undo-replaced-folder");
+    let (photo, sidecar) = (dir.file("original/a.jpg", "A"), dir.file("original/a.xmp", "XMP"));
+    let mut s = session(&dir);
+    let id = add(&mut s, &photo);
+    trash(&mut s, &[id]);
+    std::fs::rename(dir.at("original"), dir.at("aside")).unwrap();
+    std::fs::create_dir(dir.at("original")).unwrap();
+
+    let undone = s.undo_step().unwrap();
+    assert!(undone.contains("2 files could not be put back") && undone.contains("original folder changed"), "{undone}");
+    assert!(has(&s, id) && !exists(&photo) && !exists(&sidecar));
+    assert_eq!(in_bin(&dir).len(), 2);
+
+    s.redo_step().unwrap();
+    std::fs::remove_dir(dir.at("original")).unwrap();
+    std::fs::rename(dir.at("aside"), dir.at("original")).unwrap();
+    s.undo_step().unwrap();
+    assert!(has(&s, id) && exists(&photo) && exists(&sidecar) && in_bin(&dir).is_empty());
 }
 
 #[test]
@@ -1529,6 +1590,38 @@ fn compensation_retries_only_files_it_could_not_put_back() {
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "A");
         assert!(exists(&sidecar) && in_bin(&dir).is_empty());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn compensation_waits_for_a_retargeted_parent_link_to_point_back() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("compensate-retargeted-folder");
+    let photo = dir.file("original/a.jpg", "A");
+    let sidecar = dir.file("original/a.xmp", "XMP");
+    let replacement = dir.file("other/b.jpg", "B");
+    let link = dir.at("alias");
+    std::os::unix::fs::symlink(dir.at("original"), &link).unwrap();
+    let mut s = session(&dir);
+    let id = PhotoId(add(&mut s, &dir.at("alias/a.jpg")));
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[id], C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+    s.commit("Relink", Op::Relink { id, file_name: "b.jpg".into(), source: Source::File { path: replacement }, format: None, kind: None }).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(dir.at("other"), &link).unwrap();
+
+    let mut finished = work.finish(&mut s, C);
+    let error = finished.result.unwrap_err().to_string();
+    assert!(error.contains("original folder changed"), "{error}");
+    assert_eq!(finished.recovery.pending(), 2);
+    assert!(!exists(&dir.at("other/a.jpg")) && !exists(&dir.at("other/a.xmp")));
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(dir.at("original"), &link).unwrap();
+    assert!(finished.recovery.retry(&s).is_none());
+    assert!(exists(&photo) && exists(&sidecar) && in_bin(&dir).is_empty());
 }
 
 #[test]
