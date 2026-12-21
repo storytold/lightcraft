@@ -4,6 +4,20 @@
 //! answers hover, press and the keyboard the same way, and its text always reads at WCAG AA on
 //! its fill.
 //!
+//! # Which kind goes where
+//!
+//! - Primary: one per place, the step to take.
+//! - Secondary: an action that needs weight: one of a group of peers inside a panel (the Edit
+//!   panel's Auto, B&W, HDR), or one standing alone among text, where without a fill it would
+//!   read as a label.
+//! - Ghost: what sits beside the thing it acts on: toolbar actions, a panel or section header's
+//!   actions (Reset, Clear, browse and options buttons), a banner's action. A banner filled with
+//!   a strong colour keeps Secondary.
+//! - Danger: the removal being asked for.
+//!
+//! The dense `text_button` follows the same rule (`text_button` is its Secondary,
+//! `text_button_quiet` its Ghost), and so do framework buttons (`Variant::GHOST`).
+//!
 //! ```ignore
 //! if Button::new("Import Photos…").primary().widget("button:emptyImportPhotos").show(ui).clicked() { … }
 //! Button::icon_only(Icon::Trash, "Delete mask").ghost().small().show(ui);
@@ -34,7 +48,8 @@ pub enum Kind {
     Secondary,
     /// A step that removes or erases something, when it is the one being asked for: filled red.
     Danger,
-    /// A quiet action among content (a toolbar, a banner's Hide): no fill until hovered.
+    /// A quiet action beside what it acts on (a toolbar, a header's Reset, a banner's Hide): no
+    /// fill until hovered.
     Ghost,
 }
 

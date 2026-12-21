@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use craft::behavior::Proposal;
+use craft::theme::TypeRole;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Shade, Text};
@@ -553,20 +554,21 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                     rect.center_bottom() - egui::vec2(0.0, 14.0),
                     egui::Align2::CENTER_CENTER,
                     crate::i18n::tr_format!("{stage}… {:.0}%", f * 100.0, stage = stage),
-                    t.font(12.0),
+                    crate::theme::Tokens::role(ui, TypeRole::Body),
                     t.text,
                 );
             } else if app.merge.retiring.is_some() {
                 // A real label, so screen readers hear it; `place` leaves the layout below the preview alone.
                 let at = egui::Rect::from_center_size(rect.center_bottom() - egui::vec2(0.0, 14.0), egui::vec2(rect.width(), 20.0));
-                let text = egui::RichText::new(crate::i18n::tr("Updating preview…")).font(t.font(12.0)).color(t.text);
+                let text =
+                    egui::RichText::new(crate::i18n::tr("Updating preview…")).font(crate::theme::Tokens::role(ui, TypeRole::Body)).color(t.text);
                 let status = ui.place(at, egui::Label::new(text).selectable(false));
                 if target.is_some() {
                     crate::widgets::announce_live(&status);
                 }
             }
             if let Some(e) = &app.merge.error {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, t.font(13.0), t.text);
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, crate::theme::Tokens::role(ui, TypeRole::Body), t.text);
             }
             // A previous preview may stay visible while the options change. Only describe
             // inclusions once this preview is current and its replacement has finished.

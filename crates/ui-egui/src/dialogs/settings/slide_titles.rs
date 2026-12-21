@@ -7,6 +7,7 @@
 //! preview ([`super::slide_layout::preview`]) to that screen; its Photo / Intro / Ending buttons
 //! pick what it shows ([`preview_shows`]).
 
+use craft::theme::TypeRole;
 use lightcraft_engine::slide_overlay::{PLATE_SIZE_MAX, SIZE_MIN};
 use lightcraft_engine::slide_title::{TitleContent, TitleScreen};
 use lightcraft_engine::slideshow::{SLIDE_MAX, SLIDE_MIN, Title};
@@ -217,7 +218,7 @@ pub fn sections(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     );
     let warnings = s.warnings(&app.session.slide_overlays);
     for w in warnings {
-        ui.label(egui::RichText::new(w).size(11.0).color(t.caution));
+        ui.label(egui::RichText::new(w).font(Tokens::role(ui, TypeRole::Caption)).color(t.caution));
     }
 }
 

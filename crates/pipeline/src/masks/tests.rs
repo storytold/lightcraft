@@ -707,7 +707,7 @@ fn many_far_flung_strokes_share_one_dab_budget() {
     let strokes = vec![s; 1000];
     let t = std::time::Instant::now();
     let mut out = Plane::new(w, h);
-    rasterize_brush(&strokes, &frame(w, h), w, h, &Rgb32f::new(w, h), &Plane::new(w, h), &mut out);
+    assert!(rasterize_brush(&strokes, &frame(w, h), None, &mut out).is_some());
     assert!(t.elapsed().as_secs() < 30, "took {:?}", t.elapsed());
     assert!(out.data.iter().any(|&v| v > 0.0), "the strokes crossing the photo still paint it");
 }
@@ -761,6 +761,31 @@ fn a_window_applies_the_same_masks_as_the_full_frame() {
     let full = max_masks(&f, 6000, 4000);
     let win = f.window(6000, 4000, crate::PixelWindow { x: 0, y: 0, w: 600, h: 400 });
     assert_eq!(max_masks(&win, 600, 400), full);
+}
+
+#[test]
+fn a_preview_applies_the_same_masks_as_the_full_export() {
+    let f = Frame::new(6000, 4000, &Default::default(), true);
+    let export = max_masks(&f, 6000, 4000);
+    // downscaled preview of the full-resolution source
+    assert_eq!(max_masks(&f, 1600, 1067), export);
+    // proxy whose rounded aspect differs from the original (2560x1707 vs 5016x3344: 32 vs 31 if rounded)
+    let orig = Frame::new(5016, 3344, &Default::default(), true);
+    let orig_cap = max_masks(&orig, 5016, 3344);
+    let proxy = crate::frame_for(
+        &Rgb32f::new(2560, 1707),
+        &crate::SourceInfo { native_long: Some(5016), native_size: Some((5016, 3344)), ..Default::default() },
+        &Default::default(),
+        true,
+    );
+    assert_eq!(max_masks(&proxy, 2560, 1707), orig_cap);
+    // fallback when a caller only supplies native_long
+    let proxy_long =
+        crate::frame_for(&Rgb32f::new(1600, 1067), &crate::SourceInfo { native_long: Some(6000), ..Default::default() }, &Default::default(), true);
+    assert_eq!(max_masks(&proxy_long, 1600, 1067), export);
+    // an upscaled render still obeys the alpha-plane memory budget
+    let upscaled = max_masks(&f, 12_000, 8000);
+    assert!(upscaled < export && upscaled as u64 * 12_000 * 8000 * 4 <= MAX_ALPHA_BYTES);
 }
 
 #[test]
@@ -939,7 +964,7 @@ fn local_auto_mask_keeps_the_full_frame_filter_fringe_when_painting_and_erasing(
         let (sigma, eps) = auto_refine(bd.r);
         let refined = guided_cross(&guide, &raw, sigma, eps);
         let mut actual = Plane::filled(w, h, if erase { 1.0 } else { 0.0 });
-        rasterize_brush(&[stroke], &f, w, h, &img, &guide, &mut actual);
+        assert!(rasterize_brush(&[stroke], &f, Some((&img, &guide)), &mut actual).is_some());
         for ((&paint, q), a) in raw.data.iter().zip(refined.data).zip(actual.data) {
             let coverage = paint.max(q);
             let expected = if erase { 1.0 - coverage } else { coverage };
