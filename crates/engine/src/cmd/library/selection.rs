@@ -413,7 +413,7 @@ pub(super) fn set_custom_order(s: &mut Session, a: AlbumId, order: Vec<PhotoId>,
         s.sort = lightcraft_catalog::Sort { key: lightcraft_catalog::SortKey::Custom, ascending: true, ..s.sort };
         // the switch is part of the step: undoing it shows the album in the sort it had before (#6373)
         if committed && let Some(step) = s.undo.last_mut() {
-            step.sort = Some(crate::SortSwap { from: s.sort, to: before });
+            step.sort = Some(crate::SortSwap { album: a, from: s.sort, to: before });
         }
     }
     Ok(json!({"order": order.iter().map(|x| x.0).collect::<Vec<_>>()}))

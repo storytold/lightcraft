@@ -145,6 +145,27 @@ fn undoing_the_move_keeps_a_sort_chosen_since() {
     assert_eq!(s.sort, chosen);
 }
 
+/// The sort is one value for the whole session: undoing or redoing a move made in album A leaves the sort
+/// alone while another source is shown.
+#[test]
+fn undoing_the_move_leaves_the_sort_when_another_source_is_shown() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+    let o = shown(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+    let custom = s.sort;
+    assert_eq!(custom.key, SortKey::Custom);
+    let b = s.execute("album.create", &json!({"name": "Other"})).unwrap()["id"].as_u64().unwrap();
+    for source in [json!({"kind": "all"}), json!({"kind": "album", "id": b})] {
+        s.execute("library.source", &source).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.sort, custom, "undo in another source leaves the sort");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.sort, custom, "redo in another source leaves the sort");
+    }
+}
+
 #[test]
 fn set_photo_order_lists_the_rest_after_and_persists() {
     let dir = std::env::temp_dir().join(format!("lc-custom-order-{}", std::process::id()));

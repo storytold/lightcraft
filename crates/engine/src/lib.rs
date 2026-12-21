@@ -292,9 +292,12 @@ pub struct UndoEntry {
 /// A sort an undo or redo step puts back: `to`, while the session is still in the `from` the step left it in
 /// (a sort chosen since is the person's, and stays). It goes by the sort's value: a sort chosen since that is
 /// that same `from` again (Custom Order chosen again after a move switched to it) is put back too, so undoing
-/// the move shows the album as before it rather than in a Custom Order with no saved order.
+/// the move shows the album as before it rather than in a Custom Order with no saved order. The sort is one
+/// value for the whole session, so it is put back only while `album`, the one the move was made in, is still
+/// the one shown.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SortSwap {
+    pub(crate) album: lightcraft_catalog::AlbumId,
     pub(crate) from: lightcraft_catalog::Sort,
     pub(crate) to: lightcraft_catalog::Sort,
 }
@@ -1908,11 +1911,11 @@ impl Session {
     }
 
     /// Puts back the sort an undo or redo step `swap` carries, if the session is still in the one the step left
-    /// it in; returns what the opposite step puts back.
+    /// it in and the album the step was made in is still the one shown; returns what the opposite step puts back.
     fn put_back_sort(&mut self, swap: Option<SortSwap>) -> Option<SortSwap> {
-        let swap = swap.filter(|w| self.sort == w.from)?;
+        let swap = swap.filter(|w| self.sort == w.from && self.custom_order_album() == Some(w.album))?;
         self.sort = swap.to;
-        Some(SortSwap { from: swap.to, to: swap.from })
+        Some(SortSwap { album: swap.album, from: swap.to, to: swap.from })
     }
 
     /// After an undo or redo that changed one photo (its edit, rating, flag, label, metadata or
