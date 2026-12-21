@@ -22,18 +22,37 @@ fn a_display_fit_shrinks_the_loupe_render_to_the_drawn_size() {
     assert_ne!(a.key, b.key, "the fit is part of the result key");
 }
 
+/// An explicit source edge (the user's Preview size): a cached view that covers the drawn size but
+/// is smaller than that edge is not the render (a 2560 px view for a 3840 px request drawn at
+/// 1920 px); a view that reaches the edge still is.
+#[test]
+fn a_cached_view_below_an_explicit_source_edge_is_not_used() {
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    let job = s.loupe_job(id, 3840, 3840, true).unwrap().with_display_fit(1920, 1920);
+    let (cache, key) = job.view_cache.clone().expect("the loupe keeps its view");
+    assert!(cache.put_at(job.cache_generation, key, Arc::new(Rgba8::from_fn(2560, 1707, |_, _| [128, 128, 128, 255]))));
+    assert!(job.cached_view().is_some(), "without an explicit edge, covering the display fit is enough");
+    let explicit = job.clone().with_source_edge(3840);
+    assert!(explicit.cached_view().is_none(), "a 2560 px view must not satisfy an explicit 3840 px edge through the display fit");
+    assert!(cache.put_at(job.cache_generation, key, Arc::new(Rgba8::from_fn(3840, 2560, |_, _| [128, 128, 128, 255]))));
+    assert!(explicit.cached_view().is_some(), "a view that reaches the explicit edge is reused");
+}
+
 #[test]
 fn renders_know_the_original_size_whichever_level_they_come_from() {
     // issue #960: noise reduction works in the original's pixels, so a grid cell drawn from the
     // 512-px thumbnail level denoises like a scaled-down export
     let p = Photo::new(PhotoId(1), Source::File { path: "/photos/a.ARW".into() }, "a.ARW", "ARW", 6000, 4000, "");
     assert_eq!(source_info(&p).native_long, Some(6000));
+    assert_eq!(source_info(&p).native_size, Some((6000, 4000)));
     let decoded = SourceInfo { raw: true, as_shot_temp: 4800.0, ..Default::default() };
     let thumb = DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(decoded.clone()));
     let info = thumb.info_or(source_info(&p));
-    assert_eq!(info, SourceInfo { native_long: Some(6000), ..decoded }, "the decoder's facts, the catalog's size");
+    assert_eq!(info, SourceInfo { native_long: Some(6000), native_size: Some((6000, 4000)), ..decoded }, "the decoder's facts, the catalog's size");
     let unknown = Photo::new(PhotoId(2), Source::File { path: "/photos/b.jpg".into() }, "b.jpg", "JPEG", 0, 0, "");
     assert_eq!(source_info(&unknown).native_long, None);
+    assert_eq!(source_info(&unknown).native_size, None);
     assert_eq!(source_info(&Photo::new(PhotoId(3), Source::Demo { scene: 0 }, "d", "ARW", 600, 400, "")).native_long, None);
 }
 
@@ -136,6 +155,51 @@ fn retained_camera_color_evicts_the_oldest_thumbnail_source() {
     assert!(!cache.has_source(PhotoId(1), SourceLevel::Thumb), "shared models are charged to each source conservatively");
     assert!(cache.has_source(PhotoId(2), SourceLevel::Thumb), "the newest source fits after eviction");
     assert!(cache.held() <= cache.budget());
+}
+
+#[test]
+fn preview_without_masks_renders_the_global_edits_and_cannot_replace_the_saved_preview() {
+    use serde_json::json;
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"values": {"light.exposure": 1.0}})).unwrap();
+    let global = s.loupe_job(id, 128, 128, true).unwrap();
+    for kind in ["radial", "linear"] {
+        s.execute("mask.add", &json!({"kind": kind})).unwrap();
+        s.execute("mask.adjust", &json!({"values": {"exposure": -2}})).unwrap();
+    }
+    let edited = s.loupe_job(id, 128, 128, true).unwrap();
+    let preview = edited.clone().without_masks();
+    assert_eq!(preview.settings, global.settings);
+    assert_ne!(preview.key, edited.key);
+    assert!(preview.view_cache.is_none() && preview.cache.is_none());
+    let light = |job: RenderJob| job.run().rendered.unwrap().image.data.iter().map(|p| u64::from(p[1])).sum::<u64>();
+    assert!(light(preview) > light(edited.clone()), "the darkening masks no longer affect the photo");
+    let restored = s.loupe_job(id, 128, 128, true).unwrap();
+    assert_eq!(restored.key, edited.key);
+    assert_eq!(restored.settings, edited.settings);
+}
+
+#[test]
+fn preview_without_masks_preserves_the_lens_blur_focus_selection() {
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("mask.add", &serde_json::json!({"kind":"linear"})).unwrap();
+    s.execute("mask.adjust", &serde_json::json!({"values":{"exposure":-2}})).unwrap();
+    let mut settings = (*s.develop_of(id).unwrap()).clone();
+    settings.lens_blur.enabled = true;
+    settings.lens_blur.amount = 90.0;
+    settings.lens_blur.focus_mask = s.active_mask;
+    s.set_develop(id, settings, "Focus on the gradient").unwrap();
+    let render = |job: RenderJob| job.run().rendered.unwrap().image.data;
+    let edited = s.loupe_job(id, 256, 256, true).unwrap();
+    let preview = render(edited.clone().without_masks());
+    assert!(preview != render(edited), "the local exposure must disappear");
+
+    // Hide the adjustment by hand. The gradient should still define what stays sharp.
+    s.execute("mask.visible", &serde_json::json!({"visible":false})).unwrap();
+    let global = render(s.loupe_job(id, 256, 256, true).unwrap());
+    assert!(preview == global, "hiding adjustments must keep Lens Blur focused on the same pixels");
 }
 
 #[test]

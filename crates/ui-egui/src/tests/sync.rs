@@ -181,6 +181,33 @@ fn the_dialog_keeps_its_changed_paths_when_automation_rescans_the_same_folder() 
 }
 
 #[test]
+fn switching_to_fast_sync_rescans_and_remembers_the_choice() {
+    use lightcraft_engine::sync::SyncMode;
+    let dir = Scratch::new("fast-mode");
+    let folder = dir.path("trip");
+    let mut h = changed_folder(&dir);
+    h.view.ctx.enable_accesskit();
+    std::fs::write(dir.path("trip/a.png"), b"replacement").unwrap();
+    std::fs::write(dir.path("trip/a.xmp"), b"contents not needed").unwrap();
+    open_and_scan(&mut h, &folder);
+    h.settle(SETTLE);
+    assert_eq!(counts(&h).changed, 1);
+    assert!(h.view.accesskit.as_ref().unwrap().nodes.iter().any(|(_, n)| n.label().is_some_and(|s| s.starts_with("Scan mode"))));
+    for (method, p) in [("ui.clickWidget", json!({"id":"combo:syncMode"})), ("ui.key", json!({"key":"End"})), ("ui.key", json!({"key":"Enter"}))] {
+        let response = h.request(method, p, T);
+        assert_eq!(response["ok"], true, "{response}");
+    }
+    assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog,Some(Dialog::SynchronizeFolder{counts:Some(c),..}) if c.mode==SyncMode::Fast)));
+    let c = counts(&h);
+    assert_eq!((c.changed, c.sidecars, c.missing, c.new), (0, 1, 1, 1));
+    assert!(!h.app.widgets.iter().any(|(id, _)| id == "syncReadMetadata"));
+    synchronize(&mut h);
+    assert_eq!(in_library(&h), ["a.png", "b.png", "c.png"]);
+    open_and_scan(&mut h, &folder);
+    assert_eq!(counts(&h).mode, SyncMode::Fast);
+}
+
+#[test]
 fn the_dialog_says_what_changed_in_the_folder() {
     let dir = Scratch::new("counts");
     let mut h = changed_folder(&dir);
@@ -479,6 +506,40 @@ fn a_local_folder_with_library_photos_offers_synchronize() {
     h.step();
     assert!(matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { .. })), "the dialog opens at once");
     assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(Dialog::SynchronizeFolder { counts: Some(_), .. }))));
+}
+
+/// Photos moved to another folder outside LightCraft: right-click that folder in Local ▸ Find Missing Photos Here
+/// relinks them to their files there, with no folder to choose.
+#[test]
+fn a_local_folders_menu_finds_the_missing_photos_moved_into_it() {
+    let dir = Scratch::new("find-here");
+    let mut h = imported_folder(&dir, || {
+        std::fs::create_dir_all(dir.path("moved")).unwrap();
+        for f in ["a.png", "b.png"] {
+            std::fs::rename(dir.0.join("trip").join(f), dir.0.join("moved").join(f)).unwrap();
+        }
+    });
+    let moved = dir.0.join("moved").to_string_lossy().to_string();
+    let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": moved}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    local_menu_offers_synchronize(&mut h, &moved);
+    let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
+    assert_eq!(r["ok"], true, "the folder's menu offers it: {r}");
+    assert!(h.step_until(T, |h| h.app.ui.last_find_missing.is_some()), "the search finished");
+    let found = h.app.ui.last_find_missing.as_ref().map(|v| v["found"].as_array().map_or(0, Vec::len));
+    assert_eq!(found, Some(2));
+    let files: Vec<String> = h
+        .app
+        .session
+        .catalog
+        .photos()
+        .filter_map(|p| match &p.source {
+            lightcraft_catalog::Source::File { path } => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(files.iter().all(|f| std::path::Path::new(f).starts_with(&moved)), "every photo is relinked there: {files:?}");
 }
 
 #[test]

@@ -239,7 +239,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             ]));
             continue;
         }
-        let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
+        let packet = s.sidecar_packet_of(&ph);
         // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
         // file), or a deleted record of only having browsed it in Local (restoring that one would do the same),
         // other than this photo and its virtual copies, that is on the DNG.
@@ -302,11 +302,21 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                         file_name: file_name.clone(),
                         source: Source::File { path: out.clone() },
                         format: Some("DNG".into()),
+                        kind: Some(lightcraft_catalog::MediaKind::Raw),
                     });
                     ops.extend(dng_size.and_then(|n| size_op(c, n)));
+                    // a DNG edits in Kelvin: the raw's stored scale does not follow
+                    ops.extend(c.source_relative_wb.map(|_| Op::SetSourceWb { id: c.id, wb: c.as_shot_wb, relative: None }));
                 }
-                ops.push(Op::Relink { id, file_name, source: Source::File { path: out.clone() }, format: Some("DNG".into()) });
+                ops.push(Op::Relink {
+                    id,
+                    file_name,
+                    source: Source::File { path: out.clone() },
+                    format: Some("DNG".into()),
+                    kind: Some(lightcraft_catalog::MediaKind::Raw),
+                });
                 ops.extend(dng_size.and_then(|n| size_op(&ph, n)));
+                ops.extend(ph.source_relative_wb.map(|_| Op::SetSourceWb { id, wb: ph.as_shot_wb, relative: None }));
                 relinked.push(id);
                 // the DNG is another file than the one a lens lookup remembered finding nothing in (the decode the
                 // lookup reads may differ): the photos pointed at it are looked up again
@@ -476,7 +486,9 @@ fn is_edit_copy_name(original_name: &str, dir: &str, copy: &str) -> bool {
 
 /// Stack an edit copy on top of its original, expanded so both show.
 fn stack_on_top(s: &mut Session, copy: u64, original: u64) {
-    let _ = s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false}));
+    if let Err(e) = s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false})) {
+        log::warn!("the edit copy was added but not stacked with its original: {e}");
+    }
 }
 
 /// The op that records `file_size` as `ph`'s file's length, everything else about its content kept, or `None` when it
@@ -499,8 +511,32 @@ fn size_op(ph: &lightcraft_catalog::Photo, file_size: u64) -> Option<Op> {
 /// file relinked), i.e. a change of [`lightcraft_catalog::Photo::preview_only`], and a
 /// preview-only photo this version hasn't checked yet: its stamp is refreshed so it isn't probed
 /// again (see [`lightcraft_catalog::Photo::preview_checked`]).
-pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: crate::media::ProbeInfo) -> Option<Op> {
-    let preview_checked = ph.preview_stamp(&info.preview_only);
+pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Op> {
+    // A partial probe must not erase the catalog's classification when it has no format.
+    let known_type = !info.format.is_empty();
+    let format = if known_type { &info.format } else { &ph.format };
+    let classification = (known_type && (ph.kind != info.kind || ph.format != info.format)).then(|| Op::Relink {
+        id,
+        file_name: ph.file_name.clone(),
+        source: ph.source.clone(),
+        format: Some(info.format.clone()),
+        kind: Some(info.kind),
+    });
+    match (classification, content_facts_op(id, ph, format, info)) {
+        (Some(classification), Some(content)) => Some(Op::Batch { ops: vec![classification, content] }),
+        (Some(op), None) | (None, Some(op)) => Some(op),
+        (None, None) => None,
+    }
+}
+
+/// Content facts after a caller's classification change, stamped for its effective format.
+pub(crate) fn content_facts_op(
+    id: lightcraft_catalog::PhotoId,
+    ph: &lightcraft_catalog::Photo,
+    format: &str,
+    info: &crate::media::ProbeInfo,
+) -> Option<Op> {
+    let preview_checked = lightcraft_catalog::preview_stamp_for(format, &info.preview_only);
     // a probe that can't tell the orientation (a raw shown from its preview) doesn't forget the
     // one on record while the bytes are the same; for other bytes only the probe's answer counts.
     // Without a hash on both sides the bytes can't be shown to be the same, and an equal size
@@ -514,13 +550,13 @@ pub(crate) fn content_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalo
         && info.preview_only == ph.preview_only
         && preview_checked == ph.preview_checked
         && file_orientation == ph.file_orientation;
-    (!same).then_some(Op::SetContent {
+    (!same).then(|| Op::SetContent {
         id,
         width: info.width,
         height: info.height,
         file_size: info.file_size,
-        content_hash: info.content_hash,
-        preview_only: info.preview_only,
+        content_hash: info.content_hash.clone(),
+        preview_only: info.preview_only.clone(),
         preview_checked,
         file_orientation,
     })
@@ -571,6 +607,34 @@ pub(crate) fn fill_missing_meta(id: lightcraft_catalog::PhotoId, ph: &lightcraft
     ops
 }
 
+/// A change to a metadata field the decode of the file may read (what the cached decode of a photo was made with).
+pub(crate) fn decoded_metadata_changed(old: &lightcraft_catalog::Meta, new: &lightcraft_catalog::Meta) -> bool {
+    old.camera != new.camera
+        || old.make != new.make
+        || old.lens != new.lens
+        || old.lens_make != new.lens_make
+        || old.shutter != new.shutter
+        || old.exposure_time != new.exposure_time
+        || old.focal_mm != new.focal_mm
+}
+
+/// A change to any metadata field a pending file probe could write back.
+pub(crate) fn render_metadata_changed(old: &lightcraft_catalog::Meta, new: &lightcraft_catalog::Meta) -> bool {
+    old.camera != new.camera
+        || old.make != new.make
+        || old.lens != new.lens
+        || old.lens_make != new.lens_make
+        || old.shutter != new.shutter
+        || old.exposure_time != new.exposure_time
+        || old.focal_mm != new.focal_mm
+        || old.aperture != new.aperture
+        || old.iso != new.iso
+        || old.flash != new.flash
+        || old.exposure_bias != new.exposure_bias
+        || old.serial_number != new.serial_number
+        || old.focus != new.focus
+}
+
 /// Repair only the shutter data an old import wrote, keeping independently edited metadata.
 fn repair_legacy_shutter(m: &mut lightcraft_catalog::Meta, src: &lightcraft_catalog::Meta) -> bool {
     if m.exposure_time.is_none()
@@ -613,12 +677,35 @@ pub(crate) fn lens_ops(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog:
     ops
 }
 
-/// The op that gives a raw the as-shot white balance its file reads now (`info`, a fresh probe), or none when the
-/// catalog already has it or the photo is not a raw edited in Kelvin. A raw imported before its camera's matrices
-/// gave it a Kelvin scale keeps the relative scale's 6500 / 0 until a decode or Reload reads the file (issue #730).
-pub(crate) fn as_shot_wb_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Op> {
-    let read = info.as_shot_wb.filter(|(t, tint)| t.is_finite() && tint.is_finite())?;
-    (ph.develops_raw() && !ph.relative_wb() && ph.as_shot_wb != Some(read)).then_some(Op::SetAsShotWb { id, wb: Some(read) })
+/// Evaluate white balance using the source classification the same batch will apply.
+pub(crate) fn reload_wb_op(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo, camera: &str, same_path: bool) -> Option<Op> {
+    let (kind, format) = if info.format.is_empty() { (ph.kind, ph.format.as_str()) } else { (info.kind, info.format.as_str()) };
+    let (wb, mode) = if kind == lightcraft_catalog::MediaKind::Raw && info.preview_only.is_none() {
+        let same_source = match (super::missing::stored_hash(ph), info.content_hash.as_deref()) {
+            (Some(old), Some(new)) => old == new,
+            _ => same_path && (info.file_size == 0 || ph.file_size == 0 || ph.file_size == info.file_size),
+        };
+        let inferred = lightcraft_catalog::relative_wb_camera(format, camera);
+        let relative = if !info.meta.camera.is_empty() {
+            lightcraft_catalog::relative_wb_camera(format, &info.meta.camera)
+        } else if same_source && format.eq_ignore_ascii_case(&ph.format) {
+            ph.source_relative_wb.unwrap_or(inferred)
+        } else {
+            inferred
+        };
+        let previous = ph.as_shot_wb.filter(|_| same_source && ph.relative_wb() == relative);
+        let measured = info.as_shot_wb.filter(|(t, tint)| !relative && t.is_finite() && tint.is_finite());
+        (measured.or(previous), (relative != inferred).then_some(relative))
+    } else if info.format.is_empty() {
+        return None;
+    } else {
+        (None, None)
+    };
+    if mode != ph.source_relative_wb {
+        Some(Op::SetSourceWb { id: ph.id, wb, relative: mode })
+    } else {
+        (wb != ph.as_shot_wb).then_some(Op::SetAsShotWb { id: ph.id, wb })
+    }
 }
 
 /// The ops that bring photo `id` and its same-file family up to date with what their file is now
@@ -635,7 +722,7 @@ pub(crate) fn reload_ops(
 ) {
     let Some(ph) = cat.photo(id) else { return };
     let mut lookup_changed = false;
-    let mut stamped = Vec::new();
+    let mut clear_misses = Vec::new();
     // Only current same-file family members share a probe.
     for c in targets.into_iter().filter_map(|id| cat.photo(id)).filter(|c| shares_reload_source(c, ph)) {
         let metadata = if metadata_target(c.id) {
@@ -645,13 +732,20 @@ pub(crate) fn reload_ops(
             let mut meta = c.meta.clone();
             repair_legacy_shutter(&mut meta, &info.meta).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
         };
+        let camera = metadata
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::SetMeta { meta, .. } => Some(meta.camera.as_str()),
+                _ => None,
+            })
+            .unwrap_or(&c.meta.camera);
+        let wb = reload_wb_op(c, info, camera, true);
         let lens = lens_ops(c.id, c, info);
         lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_meta_changed(c, &metadata);
-        if !c.lens_checked.is_empty() {
-            stamped.push(c.id);
-        }
+        clear_misses.extend(clear_lens_miss(c));
         let before = ops.len();
-        ops.extend(content_op(c.id, c, info.clone()).into_iter().chain(metadata).chain(lens).chain(as_shot_wb_op(c.id, c, info)));
+        ops.extend(content_op(c.id, c, info).into_iter().chain(metadata).chain(lens).chain(wb));
         if ops.len() != before {
             changed.push(c.id);
         }
@@ -659,7 +753,7 @@ pub(crate) fn reload_ops(
     // A changed lookup input makes every remembered miss for this read's file stale.
     // Clearing the stamp alone does not count as reloading a photo.
     if lookup_changed {
-        ops.extend(stamped.into_iter().map(|id| Op::SetLensChecked { id, checked: String::new() }));
+        ops.extend(clear_misses);
     }
 }
 
@@ -698,14 +792,15 @@ pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::
 
 /// The ops that drop the remembered lens miss ([`lightcraft_catalog::Photo::lens_checked`]) of each photo of `ids`
 /// and of the photos that refer to the same file ([`file_family`]), for a step that points them at a file not
-/// confirmed to have the same content. Each photo once; photos without a stamp get none.
+/// confirmed to have the same content. Each photo once; pending database replacements stay queued.
 pub(crate) fn clear_lens_stamps(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
     let mut seen = std::collections::HashSet::new();
-    ids.into_iter()
-        .flat_map(|id| file_family(cat, id))
-        .filter(|m| cat.photo(*m).is_some_and(|p| !p.lens_checked.is_empty()) && seen.insert(*m))
-        .map(|id| Op::SetLensChecked { id, checked: String::new() })
-        .collect()
+    ids.into_iter().flat_map(|id| file_family(cat, id)).filter(|m| seen.insert(*m)).filter_map(|id| clear_lens_miss(cat.photo(id)?)).collect()
+}
+
+fn clear_lens_miss(p: &lightcraft_catalog::Photo) -> Option<Op> {
+    let checked = super::lens_refresh::without_lens_miss(&p.lens_checked)?;
+    Some(Op::SetLensChecked { id: p.id, checked })
 }
 
 /// Copies share probe results only while both the family and the actual file agree.
@@ -785,15 +880,18 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             has_selection,
             duplicate
         ),
-        cmd!(
-            "photo.reload",
-            "Reload from Disk",
-            ["Photo"],
-            None,
-            "{ids?} — re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable), and the reply is {background: true, count} unless `wait: true`; a session without file access rejects file targets → {reloaded, failed?: [{id, path, error}]}",
-            has_selection,
-            reload
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.reload",
+                "Reload from Disk",
+                ["Photo"],
+                None,
+                "{ids?} — re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable), and the reply is {background: true, count} unless `wait: true`; a session without file access rejects file targets → {reloaded, failed?: [{id, path, error}]}",
+                has_selection,
+                reload
+            )
+        },
         cmd!(
             "photo.editExternal",
             "Edit Copy for External Editor",
@@ -810,6 +908,92 @@ pub fn edit_specs() -> Vec<CommandSpec> {
 mod tests {
     use super::*;
     use lightcraft_catalog::{Photo, PhotoId, Source};
+
+    #[test]
+    fn review_reload_reads_white_balance_after_classification_and_camera() {
+        use lightcraft_catalog::MediaKind;
+        for selected_copy in [false, true] {
+            let mut s = Session::new();
+            let mut photo = Photo::new(PhotoId(1), Source::File { path: "/source.arw".into() }, "source.arw", "PNG", 8, 8, "");
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+            for id in [PhotoId(2), PhotoId(3)] {
+                photo.id = id;
+                photo.copy_of = Some(PhotoId(1));
+                photo.kind = MediaKind::Raw;
+                photo.format = "ARW".into();
+                photo.preview_only = Some("old unsupported raw".into());
+                photo.meta.camera = if id.0 == 2 { "SONY ILCE-7M2".into() } else { String::new() };
+                s.catalog.apply(Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+            }
+            let mut info =
+                crate::media::ProbeInfo { kind: MediaKind::Raw, format: "ARW".into(), as_shot_wb: Some((4300.0, 7.0)), ..Default::default() };
+            info.meta.camera = "SONY ILCA-99M2".into();
+            let ids = if selected_copy { vec![1, 3] } else { vec![1] };
+            let items = crate::cmd::reload::plan(&mut s, &json!({"ids": ids})).unwrap();
+            crate::cmd::reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
+            for id in [PhotoId(1), PhotoId(2)] {
+                let photo = s.catalog.photo(id).unwrap();
+                assert_eq!(photo.as_shot_wb, Some((4300.0, 7.0)), "{id:?}");
+                assert!(!photo.relative_wb(), "{id:?}");
+            }
+            assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().meta.camera, "SONY ILCE-7M2");
+            let copy = s.catalog.photo(PhotoId(3)).unwrap();
+            assert_eq!(copy.as_shot_wb, Some((4300.0, 7.0)));
+            assert!(!copy.relative_wb());
+            assert_eq!(copy.meta.camera, if selected_copy { "SONY ILCA-99M2" } else { "" });
+        }
+    }
+
+    #[test]
+    fn reload_changes_the_offline_render_key_when_white_balance_mode_changes_without_a_measurement() {
+        const OLD_CAMERA: &str = "Unprofiled test camera";
+        let id = PhotoId(1);
+        let mut s = Session::new();
+        s.media.smart_dir = Some("Smart Previews".into());
+        s.media.availability.set_probe(std::sync::Arc::new(|path| path != "/source.arw"));
+        let mut photo = Photo::new(id, Source::File { path: "/source.arw".into() }, "source.arw", "ARW", 8, 8, "");
+        photo.kind = lightcraft_catalog::MediaKind::Raw;
+        photo.meta.camera = OLD_CAMERA.into();
+        assert!(photo.relative_wb(), "the original catalog record must begin in relative mode");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let old = s.render_job(id, 32, 32, false, true).unwrap();
+        let mut info =
+            crate::media::ProbeInfo { kind: lightcraft_catalog::MediaKind::Raw, format: "ARW".into(), width: 8, height: 8, ..Default::default() };
+        info.meta.camera = "SONY ILCA-99M2".into();
+        let items = crate::cmd::reload::plan(&mut s, &json!({"id": id.0})).unwrap();
+        crate::cmd::reload::apply(&mut s, items, vec![Ok(info)]).unwrap();
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!(p.meta.camera, OLD_CAMERA);
+        assert!(p.as_shot_wb.is_none() && !p.relative_wb());
+        let updated = s.render_job(id, 32, 32, false, true).unwrap();
+        assert_eq!(old.source_key, updated.source_key, "the original decode supplies its own white balance");
+        assert_ne!(old.key, updated.key);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.catalog.photo(id).unwrap().relative_wb());
+        assert_eq!(old.key, s.render_job(id, 32, 32, false, true).unwrap().key);
+    }
+
+    #[test]
+    fn reclassification_changes_the_offline_render_identity_for_legacy_white_balance() {
+        let id = PhotoId(1);
+        let mut s = Session::new();
+        s.media.smart_dir = Some("Smart Previews".into());
+        s.media.availability.set_probe(std::sync::Arc::new(|path| path != "/source.dng"));
+        let source = Source::File { path: "/source.dng".into() };
+        let mut photo = Photo::new(id, source.clone(), "source.dng", "ARW", 8, 8, "");
+        photo.kind = lightcraft_catalog::MediaKind::Raw;
+        photo.meta.camera = "SONY ILCA-99M2".into();
+        photo.as_shot_wb = Some((4300.0, 7.0));
+        photo.content_hash = Some("same bytes".into());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let before = s.render_job(id, 32, 32, false, true).unwrap();
+        assert!(crate::media::source_info(s.catalog.photo(id).unwrap()).legacy_relative_wb);
+        s.catalog.apply(Op::Relink { id, file_name: "source.dng".into(), source, format: Some("DNG".into()), kind: None }).unwrap();
+        let after = s.render_job(id, 32, 32, false, true).unwrap();
+        assert!(!crate::media::source_info(s.catalog.photo(id).unwrap()).legacy_relative_wb);
+        assert_eq!(before.source_key, after.source_key, "the original decode supplies its own white balance");
+        assert_ne!(before.key, after.key);
+    }
 
     /// Reload fills camera fields a photo lacks (a CR3 imported before CR3 metadata was read) and keeps
     /// everything already set.
@@ -888,7 +1072,7 @@ mod tests {
         info.meta.title = "File title".into();
         let mut ops = Vec::new();
         let mut changed = Vec::new();
-        reload_ops(&cat, source.id, &info, &mut ops, &mut changed, (1..=5).map(PhotoId), |id| id == source.id);
+        reload_ops(&cat, source.id, &info, &mut ops, &mut changed, cat.photos().map(|p| p.id), |id| id == source.id);
         for op in ops {
             cat.apply(op).unwrap();
         }
@@ -947,7 +1131,7 @@ mod tests {
             orientation: Some(Orientation::Normal),
             ..Default::default()
         };
-        assert!(content_op(ph.id, &ph, same.clone()).is_none());
+        assert!(content_op(ph.id, &ph, &same).is_none());
         // turned on disk: new size, hash and orientation
         let info = crate::media::ProbeInfo {
             width: 4000,
@@ -986,18 +1170,18 @@ mod tests {
             ..Default::default()
         };
         // same bytes: nothing about the content changes
-        assert!(content_op(ph.id, &ph, unknown.clone()).is_none());
+        assert!(content_op(ph.id, &ph, &unknown).is_none());
         // same bytes, now shown from the preview: that is stored, the orientation is kept
         let preview = crate::media::ProbeInfo { preview_only: Some("no decoder".into()), ..unknown.clone() };
-        let Some(Op::SetContent { file_orientation, preview_only, .. }) = content_op(ph.id, &ph, preview) else { panic!() };
+        let Some(Op::SetContent { file_orientation, preview_only, .. }) = content_op(ph.id, &ph, &preview) else { panic!() };
         assert_eq!((file_orientation, preview_only.as_deref()), (Some(Orientation::Rotate90), Some("no decoder")));
         // other bytes: the probe's answer (unknown) counts
         let other = crate::media::ProbeInfo { content_hash: Some("new".into()), ..unknown.clone() };
-        let Some(Op::SetContent { file_orientation, .. }) = content_op(ph.id, &ph, other) else { panic!() };
+        let Some(Op::SetContent { file_orientation, .. }) = content_op(ph.id, &ph, &other) else { panic!() };
         assert_eq!(file_orientation, None);
         // a probe that knows it wins, whatever was on record
         let known = crate::media::ProbeInfo { orientation: Some(Orientation::Normal), ..unknown };
-        let Some(Op::SetContent { file_orientation, .. }) = content_op(ph.id, &ph, known) else { panic!() };
+        let Some(Op::SetContent { file_orientation, .. }) = content_op(ph.id, &ph, &known) else { panic!() };
         assert_eq!(file_orientation, Some(Orientation::Normal));
     }
 
@@ -1011,13 +1195,13 @@ mod tests {
         ph.file_size = 10;
         ph.file_orientation = Some(Orientation::Rotate90);
         let unknown = crate::media::ProbeInfo { width: 6000, height: 4000, file_size: 10, orientation: None, ..Default::default() };
-        let Some(Op::SetContent { file_orientation, content_hash, file_size, .. }) = content_op(ph.id, &ph, unknown.clone()) else {
+        let Some(Op::SetContent { file_orientation, content_hash, file_size, .. }) = content_op(ph.id, &ph, &unknown) else {
             panic!("the orientation on record changes")
         };
         assert_eq!((file_orientation, content_hash, file_size), (None, None, 10));
         // nothing on record: nothing to drop, nothing changes
         ph.file_orientation = None;
-        assert!(content_op(ph.id, &ph, unknown).is_none());
+        assert!(content_op(ph.id, &ph, &unknown).is_none());
     }
 
     /// `forget_orientation_op` clears only the orientation (size, hash and preview state stay as
@@ -1244,7 +1428,7 @@ mod tests {
     fn corpus_reload_corrects_an_rw2_catalogued_without_lens_data() {
         let root = std::env::var_os("LIGHTCRAFT_CORPUS")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
+            .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
         let f = root.join("raw/rw2-panasonic-gx80.rw2");
         if !f.exists() {
             lightcraft_testkit::skip!(Corpus, "{} absent", f.display());
@@ -1271,5 +1455,32 @@ mod tests {
         s.execute("edit.undo", &json!({})).unwrap();
         let undone = s.catalog.photo(id).unwrap();
         assert!(undone.embedded_lens.is_none() && !undone.develop.optics.lens_profile, "one undo step");
+    }
+
+    #[test]
+    fn reload_classifies_only_copies_using_the_probed_file() {
+        let mut cat = lightcraft_catalog::Catalog::new();
+        let mut original = Photo::new(PhotoId(1), Source::File { path: "/original.dng".into() }, "original.dng", "DNG", 8, 8, "");
+        original.kind = lightcraft_catalog::MediaKind::Raw;
+        cat.apply(Op::AddPhoto { photo: Box::new(original.clone()) }).unwrap();
+        for (id, path) in [(2, "/original.dng"), (3, "/other.dng")] {
+            let mut copy = original.clone();
+            copy.id = PhotoId(id);
+            copy.copy_of = Some(original.id);
+            copy.source = Source::File { path: path.into() };
+            cat.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+        }
+        let info =
+            crate::media::ProbeInfo { width: 8, height: 8, format: "PNG".into(), kind: lightcraft_catalog::MediaKind::Image, ..Default::default() };
+        let mut ops = Vec::new();
+        let mut changed = Vec::new();
+        reload_ops(&cat, original.id, &info, &mut ops, &mut changed, cat.photos().map(|p| p.id), |id| id == original.id);
+        cat.apply(Op::Batch { ops }).unwrap();
+        for id in [1, 2] {
+            let p = cat.photo(PhotoId(id)).unwrap();
+            assert_eq!((p.kind, p.format.as_str()), (lightcraft_catalog::MediaKind::Image, "PNG"));
+        }
+        let other = cat.photo(PhotoId(3)).unwrap();
+        assert_eq!((other.kind, other.format.as_str()), (lightcraft_catalog::MediaKind::Raw, "DNG"));
     }
 }

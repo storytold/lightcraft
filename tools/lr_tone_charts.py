@@ -8,6 +8,9 @@
     python3 tools/lr_tone_charts.py fit RENDER_DIR OUT_RS [CHART_DIR]
         Reads the renders (and the charts' `curve__manifest.json` from CHART_DIR, by default RENDER_DIR), fits LightCraft's model of each setting to them and writes the model's constants
         (`lightcraft_pipeline::curve_stage_model`). The measurements themselves are not written out.
+    python3 tools/lr_tone_charts.py base RENDER_DIR OUT_RS [CHART_DIR]
+        Reads the neutral render (and the manifest, as `fit` does), fits the default base curve's knots to its grey steps and writes them
+        (`lightcraft_pipeline::default_tone_model`, docs/default-tone.md). The grey steps are not written out.
 
 The charts are original test data generated here; nothing in them comes from Adobe. Only Camera Raw's output is
 measured. Requires numpy, scipy and tifffile (tools/requirements-lr-tone-charts.txt).
@@ -277,8 +280,74 @@ def fit(render_dir, out_rs, chart_dir=None):
         f.write("\n".join(s))
 
 
+BASE_KNOTS = 12
+
+
+def monotone(xs, ys):
+    """`lightcraft_color::spline::MonotoneCurve`: the same tangents and Fritsch-Carlson limiter, as a function."""
+    n = len(xs)
+    d = np.diff(ys) / np.diff(xs)
+    ms = np.zeros(n)
+    ms[0], ms[-1] = d[0], d[-1]
+    for i in range(1, n - 1):
+        ms[i] = 0 if d[i - 1] * d[i] <= 0 else (d[i - 1] + d[i]) / 2
+    for i in range(n - 1):
+        if d[i] == 0:
+            ms[i] = ms[i + 1] = 0
+            continue
+        a, b = ms[i] / d[i], ms[i + 1] / d[i]
+        if a * a + b * b > 9:
+            t = 3 / np.sqrt(a * a + b * b)
+            ms[i], ms[i + 1] = t * a * d[i], t * b * d[i]
+
+    def at(q):
+        q = np.asarray(q, float)
+        i = np.clip(np.searchsorted(xs, q) - 1, 0, n - 2)
+        h = xs[i + 1] - xs[i]
+        t = (q - xs[i]) / h
+        v = ((2 * t ** 3 - 3 * t ** 2 + 1) * ys[i] + (t ** 3 - 2 * t ** 2 + t) * h * ms[i] + (-2 * t ** 3 + 3 * t ** 2) * ys[i + 1]
+             + (t ** 3 - t ** 2) * h * ms[i + 1])
+        return np.where(q <= xs[0], ys[0], np.where(q >= xs[-1], ys[-1], v))
+    return at
+
+
+def base(render_dir, out_rs, chart_dir=None):
+    """Fit the default base curve's knots to the neutral render's grey steps (chart value in, linear ProPhoto out) and
+    write them to `out_rs`: 12 knots evenly spaced in stops from the darkest step (0) to white (1)."""
+    from scipy.optimize import least_squares
+    patches = json.load(open(os.path.join(chart_dir or render_dir, "curve__manifest.json")))["patches"]
+    steps = np.array([q["v"] for q in patches if q["kind"] == "grey" and q["ok"]])
+    enc = grey_levels(os.path.join(render_dir, "curve__neutral.tif"), patches)
+    lin = np.where(enc <= 0.04045, enc / 12.92, ((enc + 0.055) / 1.055) ** 2.4)
+    lin = np.maximum.accumulate(np.clip(lin, 0, 1))
+    stops = np.log2(steps)
+    kx = np.linspace(stops.min(), 0.0, BASE_KNOTS)
+
+    def knots(p):
+        """Increasing knots from 0 at the darkest step to exactly 1 at white."""
+        w = np.exp(p)
+        return np.concatenate([[0.0], np.cumsum(w) / w.sum()])
+
+    err = lambda p: (srgb_encode(monotone(kx, knots(p))(stops)) - srgb_encode(lin)) * 255
+    p0 = np.log(np.maximum(np.diff(np.interp(kx, stops, lin)), 1e-5))
+    ky = knots(least_squares(err, p0, max_nfev=20000).x)
+    e = (srgb_encode(monotone(kx, ky)(stops)) - srgb_encode(lin)) * 255
+    print(f"base curve: rms {np.sqrt((e ** 2).mean()):.2f}  max {np.abs(e).max():.2f} (8-bit levels)")
+    row = lambda vs: "[" + ", ".join(f"{v:.6e}" for v in vs) + "]"
+    s = ["// Written by `tools/lr_tone_charts.py base`: LightCraft's default base curve, fitted to the tool's neutral",
+         "// grey-step chart (provenance in docs/default-tone.md). Knots of the curve only.",
+         "",
+         "/// The knots' range in stops of the chart's linear value: from the darkest grey step to white.",
+         f"pub const STOPS: (f64, f64) = ({kx[0]:.6e}, 0.0);",
+         "/// The curve's linear ProPhoto output at the knots, evenly spaced over [`STOPS`].",
+         f"pub const KNOTS: [f64; {BASE_KNOTS}] = {row(ky)};",
+         ""]
+    with open(out_rs, "w") as f:
+        f.write("\n".join(s))
+
+
 def main():
-    """Command line: `charts OUT_DIR` or `fit RENDER_DIR OUT_RS [CHART_DIR]`."""
+    """Command line: `charts OUT_DIR`, `fit RENDER_DIR OUT_RS [CHART_DIR]` or `base RENDER_DIR OUT_RS [CHART_DIR]`."""
     if len(sys.argv) == 3 and sys.argv[1] == "charts":
         out = sys.argv[2]
         os.makedirs(out, exist_ok=True)
@@ -288,6 +357,8 @@ def main():
             write_dng(os.path.join(out, f"curve__{name}.dng"), img, xmp(**settings))
     elif len(sys.argv) in (4, 5) and sys.argv[1] == "fit":
         fit(*sys.argv[2:])
+    elif len(sys.argv) in (4, 5) and sys.argv[1] == "base":
+        base(*sys.argv[2:])
     else:
         sys.exit(__doc__)
 

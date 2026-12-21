@@ -1769,13 +1769,17 @@ fn prompt_queue_and_kind_transitions_shield_the_first_frame() {
     assert_eq!(h.app.ui.settings.confirm_delete, before, "the transition frame did not click Settings");
     // Dismiss Unsaved, then switch from one settings notice to the next in a pointer frame.
     assert_eq!(h.request("ui.key", serde_json::json!({"key": "Escape"}), Duration::from_secs(20))["ok"], true);
-    h.app.notices = vec!["first notice".into()];
+    h.app.notices = vec![crate::panels::notices::Notice::new(crate::panels::notices::SETTINGS_FILE_PROBLEM, "first notice")];
     h.step();
     h.step();
     h.events.extend([egui::Event::PointerMoved(at), pointer_event(at, true), pointer_event(at, false)]);
-    h.app.notices = vec!["second notice".into()];
+    h.app.notices = vec![crate::panels::notices::Notice::new(crate::panels::notices::SETTINGS_FILE_PROBLEM, "second notice")];
     h.step();
-    assert_eq!(h.app.notices, vec!["second notice".to_string()], "the queued notice is still shown");
+    assert_eq!(
+        h.app.notices,
+        vec![crate::panels::notices::Notice::new(crate::panels::notices::SETTINGS_FILE_PROBLEM, "second notice")],
+        "the queued notice is still shown"
+    );
     assert_eq!(h.app.ui.settings.confirm_delete, before, "the notice transition did not click Settings");
     assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::Settings { .. })), "Settings survived both transitions");
 }
@@ -1835,7 +1839,10 @@ fn a_settings_notice_blocks_background_input_and_its_ok_button_works() {
     assert!(matches!(&h.app.ui.dialog, Some(crate::state::Dialog::Settings { .. })), "Settings is open");
     h.app.ui.settings.close_dialogs_outside = true;
     let confirm_delete = h.app.ui.settings.confirm_delete;
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     h.step();
     assert!(h.app.widgets.iter().any(|(id, _)| id == "button:noticeOk"), "the notice is laid out");
     assert!(h.app.widgets.iter().any(|(id, _)| id == "check:settings.confirmDelete"), "the covered checkbox is laid out");
@@ -2200,7 +2207,7 @@ fn disclosure_rows_publish_expanded_not_toggled() {
         let mut expanded = None;
         for _ in 0..3 {
             let mut output = ctx.run_ui(raw(egui::vec2(400.0, 300.0)), |ui| {
-                let _ = crate::widgets::section_header(ui, "test-section", "Light", open, None);
+                let _ = crate::widgets::section_header(ui, "test-section", "Light", open, None, false);
             });
             output.textures_delta.clear();
             if let Some(update) = output.platform_output.accesskit_update.take() {
@@ -2403,6 +2410,20 @@ fn background_preparation_advances_while_the_window_is_hidden() {
     let _ = ctx.run_logic(&visible, |ctx| app.logic(ctx));
     assert_eq!(app.prep_ticks, 3, "a shown pass advances it once");
 }
+
+/// #3947: the background preparation builds previews at Build Standard-Sized Previews' size (a
+/// chosen limit, else the standard 2560 px), so that build skips them instead of rendering them again.
+#[test]
+fn background_preparation_builds_at_the_standard_build_size() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let hidden = viewport_raw(egui::vec2(800.0, 600.0), false);
+    let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
+    assert_eq!(app.session.prep.edge, crate::state::STANDARD_PREVIEW_EDGE as usize);
+    app.ui.settings.preview_limit = 1600;
+    let _ = ctx.run_logic(&hidden, |ctx| app.logic(ctx));
+    assert_eq!(app.session.prep.edge, 1600, "a chosen limit");
+}
 /// CodeRabbit on #3077/#3080: a background build that couldn't start asks for a frame at its retry
 /// time, so the retry happens with no input and no other timed frame.
 #[test]
@@ -2443,6 +2464,8 @@ fn a_view_waiting_for_the_denoise_index_is_looked_at_without_further_input() {
     let paths: Vec<String> = photos.paths().iter().map(|p| p.to_string_lossy().into_owned()).collect();
     // the view prepared in an earlier session, and remembered
     let mut s = lightcraft_engine::Session::new().with_fs();
+    // (at the size the app asks for: `background_prep` sets it on every pass, #3947)
+    s.prep.edge = crate::state::STANDARD_PREVIEW_EDGE as usize;
     s.open_library(&lib, false).unwrap();
     s.execute("library.import", &serde_json::json!({"paths": paths})).unwrap();
     s.execute("denoise.pump", &serde_json::json!({"pace": "pause"})).unwrap();

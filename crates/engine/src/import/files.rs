@@ -75,23 +75,26 @@ pub fn expand(paths: &[String], skip: Option<&Path>) -> Vec<String> {
 
 /// [`expand`] with the walk bounded by `limits` → (files, whether a walk stopped at a bound).
 pub fn expand_within(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits) -> (Vec<String>, bool) {
-    expand_noting(paths, skip, limits, None)
+    expand_noting(paths, skip, limits, None, None)
 }
 
 /// [`expand_within`], handing the listing of every folder that is walked to `note`
-/// ([`crate::walk::files_in_noting`]).
+/// ([`crate::walk::files_in_noting`]). A Fast sync lists known originals and
+/// sidecars but never queues them as import candidates.
 pub(crate) fn expand_noting(
     paths: &[String],
     skip: Option<&Path>,
     limits: crate::walk::Limits,
     note: Option<crate::walk::NoteFolder>,
+    known: Option<&std::collections::HashSet<&Path>>,
 ) -> (Vec<String>, bool) {
-    let e = expand_report_noting(paths, skip, limits, note);
+    let e = expand_filtered(paths, skip, limits, note, false, &|_| false, known);
     (e.files, e.truncated)
 }
 
 /// What expanding import sources found, and what the walks left out ([`expand_report`]), so a
 /// review can say that it did not see everything.
+/// Skip counts add up over the sources, so a folder named twice (or inside another source) counts twice.
 #[derive(Clone, Debug, Default)]
 pub struct Expansion {
     /// Supported files, folders walked recursively and deduplicated by path, in walk order.
@@ -100,23 +103,18 @@ pub struct Expansion {
     pub truncated: bool,
     /// Folders whose contents couldn't be listed (permissions, a folder that vanished or went offline).
     pub unreadable: usize,
+    /// Links whose target metadata could not be read (an error other than `NotFound`); they are still listed.
+    pub inaccessible: usize,
     /// Files found inside the folders walked that are not a supported type (see [`is_supported`]),
     /// not counting XMP sidecars, which the import reads with their photos. A file named directly
-    /// is attempted whatever its extension and is never counted here. Both counts add up over the
-    /// sources, so a folder named twice (or inside another source) counts twice.
+    /// is attempted whatever its extension and is never counted here.
     pub unsupported: usize,
 }
 
 /// [`expand_within`] keeping the walks' diagnostics. A walk that stops at a bound is logged here
 /// (once per folder), as it always was.
 pub fn expand_report(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits) -> Expansion {
-    expand_report_noting(paths, skip, limits, None)
-}
-
-/// ([`expand_report`], handing the listing of every folder that is walked to `note`, as
-/// [`expand_noting`] does.)
-fn expand_report_noting(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits, note: Option<crate::walk::NoteFolder>) -> Expansion {
-    expand_report_knowing(paths, skip, limits, note, false, &|_| false)
+    expand_report_knowing(paths, skip, limits, None, false, &|_| false)
 }
 
 /// [`expand_noting`], taking the paths `known_file` says are files as files without asking the
@@ -141,9 +139,21 @@ pub(super) fn expand_report_knowing(
     paths: &[String],
     skip: Option<&Path>,
     limits: crate::walk::Limits,
+    note: Option<crate::walk::NoteFolder>,
+    timed: bool,
+    known_file: &dyn Fn(&Path) -> bool,
+) -> Expansion {
+    expand_filtered(paths, skip, limits, note, timed, known_file, None)
+}
+
+fn expand_filtered(
+    paths: &[String],
+    skip: Option<&Path>,
+    limits: crate::walk::Limits,
     mut note: Option<crate::walk::NoteFolder>,
     timed: bool,
     known_file: &dyn Fn(&Path) -> bool,
+    known: Option<&std::collections::HashSet<&Path>>,
 ) -> Expansion {
     let mut out = Expansion::default();
     for p in paths {
@@ -159,10 +169,13 @@ pub(super) fn expand_report_knowing(
                 }
                 keep
             };
-            let w = match note.as_mut() {
-                Some(note) if timed => crate::walk::files_in_noting_timed(p, skip, limits, keep, &mut **note),
-                Some(note) => crate::walk::files_in_noting(p, skip, limits, keep, &mut **note),
-                None => crate::walk::files_in(p, skip, limits, keep),
+            let w = match (note.as_mut(), known) {
+                (Some(note), _) if timed => crate::walk::files_in_noting_timed(p, skip, limits, keep, &mut **note),
+                (Some(note), Some(paths)) => {
+                    crate::walk::files_in_noting_except(p, skip, limits, keep, &mut **note, &|f| paths.contains(f) || is_xmp_sidecar(f))
+                }
+                (Some(note), None) => crate::walk::files_in_noting(p, skip, limits, keep, &mut **note),
+                (None, _) => crate::walk::files_in(p, skip, limits, keep),
             };
             if w.truncated {
                 log::warn!(
@@ -175,6 +188,7 @@ pub(super) fn expand_report_knowing(
             }
             out.truncated |= w.truncated;
             out.unreadable = out.unreadable.saturating_add(w.unreadable);
+            out.inaccessible = out.inaccessible.saturating_add(w.inaccessible);
             out.unsupported = out.unsupported.saturating_add(w.skipped.saturating_sub(sidecars));
             out.files.extend(w.files.into_iter().map(|f| f.to_string_lossy().to_string()));
         } else {
@@ -681,6 +695,9 @@ mod prepared_tests {
             sidecar: None,
             placed: None,
             backup: None,
+            written: Vec::new(),
+            auto_read: None,
+            scan: None,
         };
         let mut prepared = Prepared {
             scanned: 2,
