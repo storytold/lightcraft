@@ -25,10 +25,13 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 const C: &str = "activity.cancel";
                 if p.get("all").and_then(Value::as_bool) == Some(true) {
-                    return Ok(json!({"cancelled": s.activity.cancel_all()}));
+                    let cancelled = s.activity.cancel_all();
+                    s.record_prep_cancellation();
+                    return Ok(json!({"cancelled": cancelled}));
                 }
                 let id = p.get("id").and_then(Value::as_u64).ok_or_else(|| bad(C, "id or all"))?;
                 s.activity.cancel(id).map_err(|e| bad(C, e))?;
+                s.record_prep_cancellation();
                 Ok(json!({"cancelled": 1}))
             }
         ),

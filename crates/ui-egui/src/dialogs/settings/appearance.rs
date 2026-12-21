@@ -1,5 +1,6 @@
 use super::widgets::{choices, heading};
 use super::{RichText, Tokens, register};
+use craft::theme::TypeRole;
 
 /// Appearance Mode (`button:settingsAppearance-{0,1,2}`: Auto, Dark, Light) above the light and
 /// dark theme cards (`radio:theme-{id}`), each with a preview of the chosen theme. The card in
@@ -58,9 +59,9 @@ fn theme_card<V: PartialEq + Copy>(ui: &mut egui::Ui, t: &Tokens, card: ThemeCar
                 let inner = (width - 18.0).clamp(120.0, 240.0);
                 ui.set_width(inner);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(crate::i18n::tr(title)).font(t.semibold(12.0)).color(t.text));
+                    ui.label(RichText::new(crate::i18n::tr(title)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
                     if active {
-                        ui.label(RichText::new(crate::i18n::tr("In Use")).size(11.0).color(t.accent));
+                        ui.label(RichText::new(crate::i18n::tr("In Use")).font(Tokens::role(ui, TypeRole::Caption)).color(t.accent));
                     }
                 });
                 let shown = options.iter().find(|(v, _)| v == value).or(options.first()).map(|(_, k)| *k).unwrap_or_default();
@@ -195,7 +196,7 @@ fn theme_preview(ui: &mut egui::Ui, kind: crate::theme::ThemeKind, width: f32) {
         painter.circle_filled(pos2(stars_x + i as f32 * 5.0, bottom.center().y), 1.4, p.star);
     }
     let copy = Rect::from_min_size(pos2(stars_x + 28.0, bottom.top() + 2.5), vec2(30.0, 7.0));
-    painter.rect(copy, 3.0, p.button, Stroke::new(1.0, p.button_border), StrokeKind::Inside);
+    painter.rect_filled(copy, 3.0, p.button);
     // tool strip on the right edge, the first tool (Edit) active
     let strip = Rect::from_min_max(pos2(rect.right() - 12.0, top.bottom()), pos2(rect.right(), bottom.top()));
     painter.rect_filled(strip, 0.0, p.chrome);

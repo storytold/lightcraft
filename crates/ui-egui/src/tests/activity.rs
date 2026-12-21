@@ -11,6 +11,7 @@ use crate::{LightcraftApp, Services};
 
 // generous: merges and renders run on worker threads that a busy machine (a full workspace test run) slows a lot
 const T: Duration = Duration::from_secs(60);
+const SETTLE: Duration = Duration::from_secs(120);
 
 /// Build a headless instance with the procedural demo library loaded.
 fn demo() -> Headless {
@@ -60,6 +61,62 @@ fn click(h: &mut Headless, id: &str) {
     for _ in 0..4 {
         h.step();
     }
+}
+
+#[test]
+fn task_transitions_wake_an_idle_window_but_progress_does_not() {
+    let h = activity_only();
+    let ctx = &h.view.ctx;
+    let (wake, requests) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |info| {
+        if info.viewport_id == egui::ViewportId::ROOT && info.delay.is_zero() {
+            let _ = wake.send(());
+        }
+    });
+    let settle = || {
+        for _ in 0..3 {
+            let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
+        }
+        requests.try_iter().for_each(drop);
+    };
+    settle();
+    let task = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    assert!(requests.try_recv().is_ok(), "start");
+    settle();
+    task.progress(1, 10);
+    task.detail("first file");
+    assert!(requests.try_recv().is_err(), "counts and details wait for the next progress frame");
+    h.app.session.activity.cancel(task.id()).unwrap();
+    assert!(requests.try_recv().is_ok(), "cancel");
+    settle();
+    std::thread::spawn(move || drop(task)).join().unwrap();
+    assert!(requests.try_recv().is_ok(), "the worker finished");
+}
+
+#[test]
+fn an_unknown_total_does_not_speed_up_the_activity_stack() {
+    let mut h = activity_only();
+    let task = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    wait_visible(&mut h);
+    let ctx = h.view.ctx.clone();
+    let mut time = h.time();
+    let mut delay = |app: &mut LightcraftApp| {
+        let mut after = Duration::ZERO;
+        // Let the area settle before looking at what it schedules.
+        for _ in 0..5 {
+            time += 1.0;
+            let raw = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| crate::panels::activity::show(app, ui.ctx()));
+            out.textures_delta.clear();
+            after = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        after
+    };
+    let sweeping = delay(&mut h.app);
+    task.progress(1, 5);
+    let counted = delay(&mut h.app);
+    assert!(!counted.is_zero() && counted < Duration::MAX, "progress asks for a future frame");
+    assert!(sweeping >= counted, "the sweeping bar woke the window earlier: {sweeping:?} vs {counted:?}");
 }
 
 #[test]
@@ -539,7 +596,7 @@ fn merge_dialog_retries_a_failed_preview_when_it_opens_again() {
     std::fs::rename(&file, &away).unwrap();
     crate::merge::open(&mut h.app, "merge.panorama").unwrap();
     h.step();
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.merge.preview_task.is_none()));
+    assert!(h.step_until(SETTLE, |h| h.app.merge.preview_task.is_none()));
     assert!(h.app.merge.error.is_some(), "the preview failed");
     h.app.ui.dialog = None;
     h.step();
@@ -551,7 +608,7 @@ fn merge_dialog_retries_a_failed_preview_when_it_opens_again() {
         h.app.merge.preview.is_some() || h.app.merge.preview_task.is_some() || h.app.merge.error.is_some(),
         "the dialog shows a preview, one being made, or why not"
     );
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.merge.preview_task.is_none()));
+    assert!(h.step_until(SETTLE, |h| h.app.merge.preview_task.is_none()));
     assert!(h.app.merge.preview.is_some(), "{:?}", h.app.merge.error);
     h.app.ui.dialog = None;
     h.step();
@@ -596,7 +653,7 @@ fn batch_merge_runs_each_set_in_turn() {
     let rows = h.app.session.activity.list();
     assert_eq!((rows.len(), rows.first().map(|r| r.kind)), (1, Some("merge")));
     // the first merge finishes and the second starts by itself
-    assert!(h.step_until(super::ui_settle_timeout(), |h| h.app.merge.batch.len() == 1 && h.app.merge.final_task.is_some()));
+    assert!(h.step_until(SETTLE, |h| h.app.merge.batch.len() == 1 && h.app.merge.final_task.is_some()));
     assert_eq!(h.app.session.catalog.len(), 10);
     // cancelling the second drops the third
     let rows = h.app.session.activity.list();
@@ -823,6 +880,34 @@ fn immediate_library_commands_and_auto_sync_show_completion() {
     assert!(h.app.ui.toast.is_none());
 }
 
+#[test]
+fn a_stopped_preview_build_reports_progress_and_failures() {
+    use lightcraft_engine::cmd::previews::PreviewBuild;
+    use std::sync::{Arc, atomic::Ordering};
+
+    let mut h = activity_only();
+    let ctx = h.view.ctx.clone();
+    for (what, background, failed) in [("", false, 1), ("smart previews", false, 1), ("", true, 0)] {
+        let mut build = PreviewBuild::default();
+        build.total = 7;
+        build.what = what;
+        build.background = background;
+        build.done.store(3, Ordering::Relaxed);
+        build.failed.store(failed, Ordering::Relaxed);
+        let build = Arc::new(build);
+        h.app.session.preview_build = Some(build.clone());
+
+        h.app.session.execute("library.cancelPreviews", &json!({})).unwrap();
+        build.finished.store(true, Ordering::Release);
+        h.app.tick_preview_builds(&ctx);
+
+        let toast = h.app.ui.toast.take().expect("a stopped explicit build reports its progress").0;
+        let label = if what.is_empty() { "previews" } else { what };
+        assert!(toast.starts_with(&format!("Stopped ({label}): 3 photos processed")), "{toast}");
+        assert_eq!(toast.contains("1 couldn't be rendered"), failed > 0);
+    }
+}
+
 /// Given a preview build running and another waiting in line behind it, then the stack shows the running build only,
 /// and the waiting one starts by itself, in a frame, when the build ahead of it ends.
 #[test]
@@ -845,7 +930,9 @@ fn a_task_waiting_in_line_has_no_row_and_starts_when_the_lane_frees() {
     build.finished.store(true, Ordering::Release);
     drop(running);
     let t0 = std::time::Instant::now();
-    while h.app.session.activity.list().iter().any(|t| t.id == waiting && t.label == "Building previews") && t0.elapsed() < T {
+    while h.app.session.activity.list().iter().any(|t| t.id == waiting && t.label == "Building previews")
+        && t0.elapsed() < crate::headless::test_wait(T)
+    {
         h.step();
         let started = h.app.session.preview_build.as_ref().is_some_and(|b| !std::sync::Arc::ptr_eq(b, &build));
         if started {
