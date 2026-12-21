@@ -38,7 +38,7 @@ use crate::activity::TaskHandle;
 use crate::availability::Availability;
 use crate::cmd::bad;
 use crate::rename::MoveFs;
-use crate::sidecar::{SidecarNaming, sidecar_path};
+use crate::sidecar::{SidecarNaming, sidecar_candidates};
 use crate::trash::{Bin, BinError, Listing, Ran, SharedRestore, SidecarOwners, Taken, TrashHere, TrashStep, Trashed, Whereabouts, proven_alias};
 use crate::{EngineError, Result, Session};
 
@@ -534,7 +534,8 @@ impl TrashPlan {
         let planned = w.removed.iter().map(|id| (*id, paths.get(id).map(|p| p.to_string()))).collect();
         let mut pending = FileMarks::default();
         for id in &w.no_trash {
-            if let Some(mark @ EntryMark::Present(_)) = survey.originals.0.get(id) {
+            // (a file already gone is kept too: the later run lets that photo leave as missing)
+            if let Some(mark) = survey.originals.0.get(id) {
                 pending.0.insert(*id, mark.clone());
             }
         }
@@ -1220,15 +1221,15 @@ fn distinct_names(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
     a != b && a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a != b)
 }
 
-/// The 4 names a sidecar of `original` is looked for under: that of its stem and that of its whole
-/// name, each as `.xmp` and `.XMP`.
+/// The names a sidecar of `original` is looked for under: every one the app's own sidecar reader
+/// takes (both namings, as `.xmp`, `.XMP` and `.Xmp`, and the whole name with the photo extension
+/// in the other case).
 fn sidecar_names(original: &str) -> Vec<PathBuf> {
-    let mut names = Vec::with_capacity(4);
-    for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
-        let lower = sidecar_path(original, naming);
-        let upper = lower.with_extension("XMP");
-        names.push(lower);
-        names.push(upper);
+    let mut names: Vec<PathBuf> = Vec::new();
+    for name in sidecar_candidates(original, SidecarNaming::Stem) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
     }
     names
 }
@@ -1309,7 +1310,7 @@ impl Sidecars<'_> {
     }
 
     /// The sidecars beside `original` that are there now (`.xmp` and `.XMP` are one file on a
-    /// disk that ignores case), by their 4 possible names.
+    /// disk that ignores case), by the names the app reads a sidecar under.
     fn probe(&self, folder: &Path, original: &str) -> Vec<PathBuf> {
         let mut seen: Vec<PathBuf> = Vec::new();
         for name in sidecar_names(original).iter().filter_map(|p| p.file_name()) {

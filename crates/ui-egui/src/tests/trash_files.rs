@@ -335,12 +335,8 @@ fn a_question_left_open_while_another_library_opens_trashes_and_erases_nothing()
         // numbers in the question are other photos there
         h.app.session.open_library(dir.0.join("other/lib"), false).unwrap();
         h.settle(SETTLE);
-        if erase {
-            // the run that asked closes its question itself
-            assert!(!has(&h, "button:dialogOk"), "the Erase question closed");
-        } else {
-            click(&mut h, "button:dialogOk");
-        }
+        // the question closes itself (the run that asked it, or the poll when none is behind it)
+        assert!(!has(&h, "button:dialogOk"), "the question closed");
         assert!(toast(&h).contains("Another library was opened"), "{:?}", toast(&h));
         assert!(paths.iter().all(|p| exists(p)), "no file went anywhere");
         assert_eq!(h.app.ui.dialog, None);

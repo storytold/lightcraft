@@ -245,6 +245,15 @@ pub fn ask_erase_later(app: &mut LightcraftApp) {
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
     ask_erase_later(app);
     let generation = app.session.library_generation();
+    // a question left open across a library switch (no run behind it): its ids name other photos
+    // here, and it would list their files
+    if let Some(Dialog::TrashFiles(TrashAsk::Trash { library, .. } | TrashAsk::Erase { library, .. })) = &app.ui.dialog
+        && *library != generation
+        && app.trash_run.is_none()
+    {
+        app.ui.dialog = None;
+        app.toast_for(ctx, tr("Another library was opened since the question came up: nothing was moved to the Trash or erased"), 12.0);
+    }
     let Some(run) = app.trash_run.as_mut() else { return };
     ctx.request_repaint_after(Duration::from_millis(100));
     // another library was opened: these ids are other photos there

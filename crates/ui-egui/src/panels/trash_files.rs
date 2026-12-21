@@ -95,6 +95,10 @@ pub fn open(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
     if app.trash_run.is_some() {
         return Err(crate::i18n::tr("Files are already being moved to the Trash").to_string());
     }
+    // an Erase question from an earlier run is not queued anywhere else: this would replace it
+    if matches!(app.ui.dialog, Some(Dialog::TrashFiles(TrashAsk::Erase { .. }))) {
+        return Err(crate::i18n::tr("Answer the question about erasing files first").to_string());
+    }
     let emptying = p.get("recentlyDeleted").and_then(Value::as_bool).unwrap_or(false);
     let cat = &app.session.catalog;
     let photos: Vec<_> = if emptying {
@@ -257,8 +261,10 @@ pub(crate) fn report(
             )
         } else if erased > 0 {
             crate::i18n::tr_format!("Files erased: {files} (photos out of the library: {photos})", files = erased, photos = photos)
-        } else {
+        } else if trashed > 0 {
             crate::i18n::tr_format!("Files moved to the Trash: {files} (photos out of the library: {photos})", files = trashed, photos = photos)
+        } else {
+            crate::i18n::tr_format!("Photos out of the library: {photos}", photos = photos)
         });
     }
     let failed = r["failed"].as_array().map(Vec::as_slice).unwrap_or_default();
