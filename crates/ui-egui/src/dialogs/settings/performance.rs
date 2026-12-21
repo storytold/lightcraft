@@ -4,6 +4,7 @@ use super::widgets::{label_width, path_label};
 use super::{
     CACHE_SIZES, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, LABEL_W, LightcraftApp, PREVIEW_LIMITS, RichText, Tokens, Value, json, register,
 };
+use craft::theme::TypeRole;
 
 // --------------------------------------------------------------------------------- Performance
 
@@ -32,7 +33,8 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     // One line, the whole text on hover: the reason can be a long driver message (no adapter
     // among the backends …), and the GPU state is process-wide, so it may change between frames;
     // a hint that wrapped would move every control below it under the pointer.
-    ui.add(egui::Label::new(RichText::new(crate::i18n::tr(&status)).size(11.0).color(t.text_dim)).truncate()).on_hover_text(&status);
+    ui.add(egui::Label::new(RichText::new(crate::i18n::tr(&status)).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim)).truncate())
+        .on_hover_text(&status);
     row(ui, t, crate::i18n::tr("Preview size"), |ui| {
         let opts: Vec<(u32, String)> =
             PREVIEW_LIMITS.iter().map(|e| (*e, if *e == 0 { crate::i18n::tr("Automatic").to_string() } else { format!("{e} px") })).collect();
@@ -176,7 +178,7 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     for (mode, key, title) in [(Mode::Culling, "culling", "Culling (a folder before import)"), (Mode::Library, "library", "Library")] {
         let m = cur.mode(mode);
         ui.add_space(4.0);
-        ui.label(RichText::new(crate::i18n::tr(title)).font(t.semibold(12.0)).color(t.text));
+        ui.label(RichText::new(crate::i18n::tr(title)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
         let mut previews = m.previews;
         row(ui, t, crate::i18n::tr("Previews"), |ui| {
             if check(ui, &format!("settings.prep.{key}.previews"), &mut previews, "Build previews for every photo in view") {
@@ -199,7 +201,7 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         });
     }
     ui.add_space(4.0);
-    ui.label(RichText::new(crate::i18n::tr("Editing")).font(t.semibold(12.0)).color(t.text));
+    ui.label(RichText::new(crate::i18n::tr("Editing")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
     let mut ahead = cur.develop.ahead;
     row(ui, t, crate::i18n::tr("Photos ahead"), |ui| {
         let opts = [(0u8, "Off"), (1, "1"), (2, "2"), (3, "3"), (5, "5")];

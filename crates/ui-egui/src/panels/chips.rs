@@ -12,6 +12,7 @@ use serde_json::json;
 use crate::LightcraftApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
+use craft::theme::TypeRole;
 
 pub const HEIGHT: f32 = 32.0;
 const GAP: f32 = 6.0;
@@ -133,7 +134,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[FilterChip]) {
     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
     ui.painter().rect_filled(bar, 0.0, t.canvas);
     register(ui, "filterchips", bar);
-    let font = t.font(12.0);
+    let font = Tokens::role(ui, TypeRole::Label);
     let right = bar.right() - 16.0;
     let mut x = bar.left() + 20.0;
     let mut shown = 0;

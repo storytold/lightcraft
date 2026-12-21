@@ -24,6 +24,7 @@ pub(crate) use frame::FullscreenCursor;
 pub(crate) use frame::import_tick_allowed;
 #[cfg(test)]
 pub(crate) use screenshot::shot_ready;
+pub(crate) use shell::role_size;
 
 /// How long the Sky fallback notice stays up, in seconds.
 const LEGACY_SKY_NOTICE_SECONDS: f64 = 6.0;
@@ -220,6 +221,7 @@ impl LightcraftApp {
             export: None,
             export_queue: Default::default(),
             tasks: Default::default(),
+            lens_lookup: None,
             last_export_result: None,
             slideshow_export_reported: true,
             hover_preview: None,
@@ -435,6 +437,18 @@ impl LightcraftApp {
 
     /// The toast for a command that measured several frames: how many could not be measured (a conversion of a
     /// selection, a paste or a sync), or how many a roll measurement used.
+    /// A keyboard move in a Custom Order with nothing to move says so, instead of looking like it did nothing.
+    fn toast_unmoved(&mut self, id: &str, r: &Result<Value, CommandError>) {
+        if let Ok(v) = r
+            && matches!(id, "album.moveEarlier" | "album.moveLater")
+            && v.get("moved").and_then(Value::as_bool) == Some(false)
+        {
+            let text = if id == "album.moveLater" { "Already last in the album" } else { "Already first in the album" };
+            let until = self.tick_now() + TOAST_SECONDS;
+            self.ui.toast = Some((i18n::tr(text).into(), until, None));
+        }
+    }
+
     fn toast_measurements(&mut self, id: &str, r: &Result<Value, CommandError>) {
         // several frames, some of which could not be measured (a conversion of a selection, a paste or a sync)
         if matches!(id, "develop.negative" | "develop.paste" | "develop.pastePrevious" | "develop.sync")
@@ -497,6 +511,23 @@ impl LightcraftApp {
         } else {
             params
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "edit.redo"
+            && let Some(check) = self.session.dng_redo_job()
+        {
+            let generation = self.session.library_generation();
+            crate::tasks::spawn(self, "Checking converted DNG", Some("dngRedo"), check, move |app, ctx, result| {
+                if app.session.library_generation() != generation {
+                    return;
+                }
+                let r = result.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from);
+                app.after_command("edit.redo", &params, &r);
+                if let Err(e) = r {
+                    app.toast_error(ctx, crate::i18n::tr(&e.message));
+                }
+            })?;
+            return Ok(serde_json::json!({"checkingDng": true}));
+        }
         let r = self.session.execute(id, &params).map_err(CommandError::from);
         self.after_command(id, &params, &r);
         r
@@ -575,6 +606,7 @@ impl LightcraftApp {
                 self.ui.toast = Some((message, until, None));
             }
         }
+        self.toast_unmoved(id, r);
         self.toast_kept_notices(r.as_ref().ok());
         // a conversion that went on without a measurement: the scan could not be measured (rule: no partial result as success)
         if matches!(id, "develop.negative" | "develop.negativePick")
@@ -953,6 +985,8 @@ impl LightcraftApp {
         let loupe = self.ui.fullscreen || self.ui.view == state::ViewMode::Detail;
         let at = if loupe { self.session.active() } else { None };
         let backward = self.look_ahead.backward();
+        // the background build makes previews at Build Standard-Sized Previews' size (#3947)
+        self.session.prep.edge = self.ui.settings.standard_build_edge(self.session.loupe_edge) as usize;
         self.pace_previews(ctx);
         self.session.prep_tick(mode, at, backward);
         if self.session.preview_build.as_ref().is_some_and(|b| b.running()) {

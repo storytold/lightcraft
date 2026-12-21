@@ -6,6 +6,7 @@
 //! library. A model is fetched only when the user presses Download and accepts its terms.
 
 use crate::i18n::{tr, tr_format};
+use craft::theme::TypeRole;
 use egui::RichText;
 use lightcraft_catalog::PhotoId;
 use lightcraft_engine::denoise::PhotoState;
@@ -757,17 +758,17 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                         ui.label(RichText::new(tr("installed")).color(t.text_dim));
                     }
                 });
-                ui.label(RichText::new(licence_line(m)).font(t.font(11.5)).color(if m["licence"]["commercial"] == "yes" {
+                ui.label(RichText::new(licence_line(m)).font(Tokens::role(ui, TypeRole::Label)).color(if m["licence"]["commercial"] == "yes" {
                     t.text_dim
                 } else {
                     t.caution
                 }));
                 match m["accepted"]["selfTest"].as_object() {
                     Some(test) if test.get("ok").and_then(Value::as_bool) == Some(true) => {
-                        ui.label(RichText::new(tr("Tested and works on this computer")).font(t.font(11.5)).color(t.text_dim));
+                        ui.label(RichText::new(tr("Tested and works on this computer")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
                     }
                     Some(_) => {
-                        ui.label(RichText::new(tr("Failed its last test")).font(t.font(11.5)).color(t.caution));
+                        ui.label(RichText::new(tr("Failed its last test")).font(Tokens::role(ui, TypeRole::Label)).color(t.caution));
                     }
                     None => {}
                 }
@@ -788,12 +789,12 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                     (Some("done" | "installing"), _) => {
                         ui.horizontal(|ui| {
                             crate::progress::spinner(ui, 12.0);
-                            ui.label(RichText::new(tr("Downloaded and checked. Installing…")).font(t.font(11.5)).color(t.text_dim));
+                            ui.label(RichText::new(tr("Downloaded and checked. Installing…")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
                         });
                     }
                     (Some("failed"), Some(d)) => {
                         let why = download_failure(d);
-                        ui.add(egui::Label::new(RichText::new(why).font(t.font(11.5)).color(t.caution)).wrap());
+                        ui.add(egui::Label::new(RichText::new(why).font(Tokens::role(ui, TypeRole::Label)).color(t.caution)).wrap());
                     }
                     _ => {}
                 }
@@ -979,7 +980,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     let kind = info["kind"].as_str().unwrap_or("unsupported");
     let file = info["fileName"].as_str().unwrap_or("");
     if kind == "unsupported" {
-        ui.label(RichText::new(tr("This file cannot be used yet")).font(t.semibold(13.5)).color(t.caution));
+        ui.label(RichText::new(tr("This file cannot be used yet")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.caution));
         ui.add(
             egui::Label::new(
                 RichText::new(sentence(tr(info["reason"].as_str().unwrap_or("It is not a denoise model LightCraft understands"))))
@@ -992,7 +993,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     }
     let m = &info["model"];
     ui.horizontal(|ui| {
-        ui.label(RichText::new(m["name"].as_str().unwrap_or(file)).font(t.semibold(14.0)).color(t.text));
+        ui.label(RichText::new(m["name"].as_str().unwrap_or(file)).font(Tokens::role(ui, TypeRole::Title)).color(t.text));
         ui.label(RichText::new(mb(info["sizeBytes"].as_u64())).color(t.text_dim));
     });
     if info["alreadyInstalled"] == true {
@@ -1017,7 +1018,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         hint(ui, t, "Installs this model and sets it as the default for AI Denoise.");
     }
     let commercial = m["licence"]["commercial"].as_str().unwrap_or("unknown");
-    ui.label(RichText::new(licence_line(m)).font(t.semibold(12.5)).color(if commercial == "yes" { t.text } else { t.caution }));
+    ui.label(RichText::new(licence_line(m)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(if commercial == "yes" { t.text } else { t.caution }));
     let notice = m["licence"]["notice"].as_str().unwrap_or("");
     if !notice.is_empty() {
         ui.add(egui::Label::new(RichText::new(notice).color(t.text_label)).wrap());
@@ -1030,7 +1031,12 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         ui.add_space(2.0);
         ui.label(RichText::new(tr("LightCraft does not know this model, so it assumed:")).color(t.text_label));
         for a in info["assumptions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            ui.add(egui::Label::new(RichText::new(tr_format!("•  {assumption}", assumption = tr(a))).font(t.font(12.0)).color(t.text_dim)).wrap());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(tr_format!("•  {assumption}", assumption = tr(a))).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim),
+                )
+                .wrap(),
+            );
         }
     }
     if let Some(url) = m["source"].as_str().or(m["licence"]["url"].as_str()) {
@@ -1047,7 +1053,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     } else {
         "The model is kept on this computer only. LightCraft never uploads or shares it."
     };
-    ui.label(RichText::new(tr(closing)).font(t.font(11.5)).color(t.text_dim));
+    ui.label(RichText::new(tr(closing)).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
 }
 
 #[cfg(test)]

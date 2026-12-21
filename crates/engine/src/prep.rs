@@ -218,11 +218,17 @@ pub struct PrepState {
     pub(crate) light: Arc<AtomicBool>,
     /// The background build this preparation started.
     build: Option<Arc<PreviewBuild>>,
-    /// The view (its signature) whose build was started, or that the user stopped.
-    started_for: Option<u64>,
+    /// The view (its signature) whose build was started, with the [`Self::edge`] it builds at: a
+    /// new size in the same view is built again (review on #4096). And the view the user stopped
+    /// it in, which holds whatever the size.
+    started_for: Option<(u64, usize)>,
     declined_for: Option<u64>,
     /// A build that couldn't start: the view (its signature) and when it may try again.
     pub retry_at: Option<(u64, web_time::Instant)>,
+    /// The long edge (px) the frontend builds standard previews at (its Build Standard-Sized
+    /// Previews size; 0: [`crate::cmd::previews::standard_edge`]). The background build uses it
+    /// too, so a later build asked for skips what it made instead of rendering it again (#3947).
+    pub edge: usize,
     /// The view deferred by a face scan, eligible to continue from the grid.
     deferred_for_scan: Option<Deferred>,
     /// Which view ([`Session::view_identity`]) the build `started_for` was started in.
@@ -483,6 +489,11 @@ fn signature(ids: &[PhotoId], s: &Session, scope: Scope) -> u64 {
     h.finish().0 as u64
 }
 
+/// A build at `built` px covers a request for `wanted` px (the tolerance `already_built` uses).
+fn covers(built: usize, wanted: usize) -> bool {
+    built == wanted || (built > 0 && wanted > 0 && built as f64 >= wanted as f64 * 0.99)
+}
+
 /// What a build of the view `sig` over the photos `ids` (its scope) is remembered under: the view,
 /// and each photo's view-preview key, which holds everything its preview is made from (its develop
 /// settings, camera and lens profiles, denoised picture, decoder and renderer). A photo edited, or
@@ -546,7 +557,7 @@ thread_local! {
 /// most [`SPOT_CHECKS`] of them, and the photo on screen when it is one of them, is looked at, so a
 /// cache that was pruned or cleared since starts the build again.
 fn still_prepared(s: &mut Session, ids: &[u64], at: Option<PhotoId>) -> bool {
-    let edge = Some(crate::cmd::previews::standard_edge(s));
+    let edge = Some(s.prep_standard_edge());
     let step = ids.len().div_ceil(SPOT_CHECKS).max(1);
     let spread: Vec<u64> = ids.iter().copied().step_by(step).collect();
     let on_screen = at.map(|a| a.0).filter(|a| ids.contains(a) && !spread.contains(a));
@@ -660,8 +671,12 @@ impl Session {
             }
             if b.cancel.load(Ordering::Relaxed) {
                 if mine && wanted {
-                    // stopped from its row: not again for this view
-                    self.prep.declined_for = self.prep.started_for;
+                    // stopped from its row: not again for this view. (Its view already forgotten: this
+                    // preparation cancelled it itself, for another view or size, and the user stopped
+                    // nothing; an earlier stop in another view stays.)
+                    if let Some((sig, _)) = self.prep.started_for {
+                        self.prep.declined_for = Some(sig);
+                    }
                 } else {
                     // replaced by a build that was asked for, or switched off: may start again later
                     self.prep.started_for = None;
@@ -669,7 +684,7 @@ impl Session {
             } else if mine
                 && wanted
                 && b.error().is_some()
-                && let Some(sig) = self.prep.started_for.take()
+                && let Some((sig, _)) = self.prep.started_for.take()
             {
                 // the build started but its render workers could not (the error is shown): this view
                 // tries again after a while, as one whose build could not start
@@ -736,7 +751,7 @@ impl Session {
         {
             return;
         }
-        if self.prep.started_for == Some(sig) || self.prep.declined_for == Some(sig) {
+        if self.prep.started_for.is_some_and(|(s, e)| s == sig && covers(e, self.prep.edge)) || self.prep.declined_for == Some(sig) {
             self.prep.deferred_for_scan = None;
             return;
         }
@@ -754,12 +769,12 @@ impl Session {
             return;
         }
         self.prep.deferred_for_scan = None;
-        self.prep.started_for = Some(sig);
+        self.prep.started_for = Some((sig, self.prep.edge));
         self.prep.started_view = Some(view);
         if ids.is_empty() {
             return;
         }
-        let standard = crate::cmd::previews::standard_edge(self);
+        let standard = self.prep_standard_edge();
         // (the installed defringe model read first, as a render would: a session that hasn't
         // looked yet doesn't take the photos' corrections for changed)
         self.aidefringe_refresh(false);
@@ -798,6 +813,12 @@ impl Session {
         self.advance_plan(at, backward);
     }
 
+    /// The long edge the background build makes standard previews at: the frontend's
+    /// ([`PrepState::edge`]) when it set one, else the engine's [`crate::cmd::previews::standard_edge`].
+    fn prep_standard_edge(&self) -> usize {
+        if self.prep.edge > 0 { self.prep.edge } else { crate::cmd::previews::standard_edge(self) }
+    }
+
     fn update_prep_build(&mut self, build: &Arc<PreviewBuild>, wanted: bool, scope: Scope, at: Option<PhotoId>, backward: bool) {
         if !wanted {
             build.cancel.store(true, Ordering::Relaxed);
@@ -808,7 +829,12 @@ impl Session {
         if scanning {
             build.set_scan_hold(true);
         }
-        if self.prep.started_for.is_some_and(|sig| sig != self.view_signature(scope).0) {
+        // another view (a folder, a filter, another library) or another size: this build's previews are not the
+        // ones wanted. (One already stopping, from its row say, keeps its view until it has, so a stop still holds
+        // for that view when the size changes meanwhile: CodeRabbit on #4096.)
+        if self.prep.started_for.is_some_and(|(sig, edge)| {
+            sig != self.view_signature(scope).0 || (!covers(edge, self.prep.edge) && !build.cancel.load(Ordering::Relaxed))
+        }) {
             self.yield_preview_build(build);
             self.prep.started_for = None;
             return;
@@ -878,7 +904,7 @@ impl Session {
         const RENDERED_FROM: lightcraft_catalog::Aspects =
             lightcraft_catalog::Aspects::DEVELOP.with(lightcraft_catalog::Aspects::FILE).with(lightcraft_catalog::Aspects::PRESENCE);
         // (the loupe's size changed the standard edge: the jobs would make previews of the old size; CodeRabbit on #3936)
-        p.plan.edge() != Some(crate::cmd::previews::standard_edge(self))
+        p.plan.edge() != Some(self.prep_standard_edge())
             || !Arc::ptr_eq(&p.cache, &self.media.rendered)
             || p.cache.generation() != p.generation
             || (self.catalog.revision != p.revision && self.rendered_photos_changed(p, RENDERED_FROM))
@@ -938,7 +964,8 @@ impl Session {
     pub(crate) fn yield_preview_build(&mut self, build: &Arc<PreviewBuild>) {
         let hold_requested = build.running() && build.scan_hold_requested();
         if !build.cancel.swap(true, Ordering::Relaxed) && hold_requested && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(b, build)) {
-            self.prep.deferred_for_scan = self.prep.started_for.zip(self.prep.started_view).map(|(sig, view)| Deferred { sig, view });
+            self.prep.deferred_for_scan =
+                self.prep.started_for.map(|(sig, _)| sig).zip(self.prep.started_view).map(|(sig, view)| Deferred { sig, view });
         }
     }
 

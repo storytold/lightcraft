@@ -234,6 +234,35 @@ pub(super) fn watermark_preview(
     crate::widgets::register(ui, "image:exportWatermarkPreview", r.rect);
 }
 
+/// Whether a `limit_kb` JPEG size limit is tight ([`lightcraft_engine::export::size_limit_is_tight`])
+/// for the largest photo being exported at the dialog's size: its cropped size, as
+/// [`lightcraft_engine::export::output_size`] gives it to the export. The photos are the dialog's
+/// captured `photos` when it holds some (the export writes those), else the selection, else the
+/// active photo. The largest size is worked out again only when the catalog, the photos or the size
+/// change.
+pub(super) fn size_limit_tight(
+    app: &mut LightcraftApp,
+    photos: Option<&[lightcraft_catalog::PhotoId]>,
+    full_size: bool,
+    resize: &lightcraft_engine::export::Resize,
+    limit_kb: u32,
+) -> bool {
+    use lightcraft_engine::export::{ExportOptions, output_size, size_limit_is_tight};
+    let resize = (!full_size).then_some(*resize);
+    let s = &app.session;
+    let size = resize.map(|r| (r.mode as u8, r.value.to_bits(), r.height, r.dont_enlarge));
+    // the live selection counts only while the dialog holds no photos of its own
+    let live = photos.is_none().then_some((&s.selection.ids, s.selection.active));
+    let what = ("exportLargestOutput", photos, live, size);
+    let pixels = app.caches.dialog_count(&s.catalog, what, || {
+        let o = ExportOptions { resize, ..Default::default() };
+        let ids = photos.map_or_else(|| s.selected(), <[lightcraft_catalog::PhotoId]>::to_vec);
+        let largest = ids.iter().filter_map(|id| s.catalog.photo(*id)).map(|p| output_size(p, &o)).map(|(w, h)| w.saturating_mul(h)).max();
+        largest.unwrap_or(0)
+    });
+    size_limit_is_tight(limit_kb, pixels)
+}
+
 /// The 16-bit note: LZW's byte dictionary does worse on 16-bit samples than storing them, so
 /// 16-bit LZW TIFFs came out 10-33 % larger than uncompressed ones (issue #2882).
 pub(crate) const TIFF_LZW_NOTE_16: &str =

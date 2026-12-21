@@ -1,7 +1,8 @@
 use super::geometry::CanvasMap;
 use super::retouch::{SPOT_BODIES, SpotBodies, brush_circles, feather_band, grab_radius, spot_band, spot_under};
-use super::{Color32, LightcraftApp, Pos2, Rect, RightPanel, json, vec2};
+use super::{Color32, LightcraftApp, Pos2, Rect, RightPanel, Tokens, json, vec2};
 use crate::state::ViewMode;
+use craft::theme::TypeRole;
 
 // ------------------------------------------------------------------------ brush by mouse
 
@@ -178,7 +179,7 @@ pub(super) fn brush_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui
     brush_circles(&p, o, band);
     let label = format!("{} {:.0} · {} {:.0}", crate::i18n::tr("Size"), s * 1000.0, crate::i18n::tr("Feather"), f);
     let at = o + vec2(0.0, r + 14.0);
-    let galley = p.layout_no_wrap(label, egui::FontId::proportional(12.0), Color32::WHITE);
+    let galley = p.layout_no_wrap(label, Tokens::role(ui, TypeRole::Label), Color32::WHITE);
     let rect = Rect::from_center_size(at, galley.size() + vec2(10.0, 4.0));
     p.rect_filled(rect, 4.0, Color32::from_black_alpha(160));
     p.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);

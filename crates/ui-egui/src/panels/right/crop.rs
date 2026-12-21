@@ -1,5 +1,6 @@
 use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button, text_button_quiet};
 use crate::widgets::text_button_named;
+use craft::theme::TypeRole;
 
 use crate::icons::Icon;
 use craft::ui::choice::Checkbox;
@@ -883,14 +884,14 @@ fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_dev
                     "{} of 4 guides — drag along lines that should be vertical or horizontal.",
                     d.geometry.guides.len()
                 ))
-                .size(11.0)
+                .font(Tokens::role(ui, TypeRole::Caption))
                 .color(Tokens::get(ui.ctx()).text_dim),
             );
         }
         ui.add_space(8.0);
         let mut c = d.geometry.constrain_crop;
         if crop_checkbox(ui, "check:crop.constrain", "Constrain Crop", &mut c) {
-            let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
+            let _ = app.run("geometry.constrainCrop", json!({"enabled": c}));
         }
     });
 }
