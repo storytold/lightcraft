@@ -575,7 +575,8 @@ mod tests {
         let sq = CropGeometry { rect: Rect::new(0.25, 0.2 - 1.0 / 6.0, 0.75, 0.2 + 1.0 / 6.0), angle: 0.0 };
         let t = sq.refit_aspect((4000.0, 6000.0), (6000.0, 4000.0), 3.0);
         let r = t.rect_px(6000.0, 4000.0);
-        assert!((r.aspect() - 3.0).abs() < 1e-9 && (r.width() - 3000.0).abs() < 1e-6, "{r:?}");
+        let largest = crop_fit_angle(6000.0, 4000.0, 0.0, Some(3.0)).rect_px(6000.0, 4000.0);
+        assert!((r.aspect() - 3.0).abs() < 1e-9 && (r.width() - largest.width() / 2.0).abs() < 1e-6, "{r:?}");
         let (c0, c1) = (sq.rect.center(), t.rect.center());
         assert!((c0.x - c1.x).abs() < 1e-9 && (c0.y - c1.y).abs() < 1e-9, "centred where it was: {:?}", t.rect);
         // on a photo of the same shape it takes the ratio too, inside the turned photo

@@ -39,9 +39,10 @@
   changed it.
 
 ### Auto Sync keeps each photo's crop to its own aspect lock
-- When Auto Sync carries a new crop rectangle or angle to a photo with an aspect lock of its own, the crop now takes
-  that lock's ratio, at the same angle and relative size and centred where the active crop is as far as the photo
-  allows. Before, it took the active photo's shape while the photo stayed locked to another ratio (issue #6238).
+- When Auto Sync carries a new crop rectangle or angle, but not a new aspect lock, to a photo with a lock of its own,
+  the crop now takes that lock's ratio, at the same angle and relative size and centred where the active crop is as
+  far as the photo allows. Before, it took the active crop's shape while the photo stayed locked to another ratio
+  (issue #6238).
 
 ### Saturated colours keep their depth with imported camera profiles (process 23)
 - A camera profile you import (a `.dcp` file) that brings its own tone curve now applies that curve to each colour

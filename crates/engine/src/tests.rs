@@ -1683,6 +1683,7 @@ fn auto_sync_of_a_crop_angle_brings_the_active_rect_and_keeps_each_photos_lock()
         .into_iter()
         .find(|id| ![a, b, tall].contains(id) && dims(&s, *id) == dims(&s, a))
         .expect("the demo library has another photo of a's size");
+    assert!(dims(&s, a).is_some_and(|(w, h)| w != h), "a 1:1 lock must differ from the active photo's shape");
     s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
     s.execute("crop.set", &json!({"rect": [0.35, 0.35, 0.65, 0.65]})).unwrap();
     s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
