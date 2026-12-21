@@ -1466,6 +1466,9 @@ fn a_zip_entry_that_cant_be_unpacked_is_reported() {
     assert!(rows.iter().all(|n| n.contains(name)), "the entry is named: {r}");
     assert!(["inflate", "again"].iter().all(|z| rows.iter().any(|n| n.contains(z))), "so is its zip: {r}");
     assert!(failed.iter().all(|f| f[1].as_str().is_some_and(|e| !e.is_empty())), "a reason is given: {r}");
+    // the reader of profile XMP files reports it too when used on its own, not only through `profile.import`
+    let (_, alone) = crate::look_profiles::files(&[paths[0].to_string_lossy().to_string()]);
+    assert!(matches!(alone.as_slice(), [f] if f[0].as_str().is_some_and(|n| n.contains(name))), "{alone:?}");
     assert!(s.lut_profiles.iter().any(|p| p.name == "Inflate Good"), "the good entry is imported: {r}");
     let _ = std::fs::remove_dir_all(&src);
 }

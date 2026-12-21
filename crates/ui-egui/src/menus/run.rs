@@ -3266,14 +3266,26 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
         // a zip goes to both halves: one the profile half already listed as a problem is not counted again (#6016)
         let mut shown = v.clone();
         if let Some(failed) = shown["failed"].as_array_mut() {
-            // (the profile half names a file by its stem, this half by its path)
+            // (the profile half names a file by its stem, and a zip's entry by the zip's path and its own; this half
+            // names a file by its path)
             failed.retain(|f| {
-                let path = f.get(0).and_then(Value::as_str).map(std::path::Path::new);
+                let name = f.get(0).and_then(Value::as_str).unwrap_or_default();
+                let path = std::path::Path::new(name);
+                let is_zip = |p: &std::path::Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
                 // only a zip is sent to both halves: another file of the same name is another file
-                let zip = path.and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("zip"));
-                let stem = path.and_then(|p| p.file_stem()).and_then(|s| s.to_str());
+                let zip = is_zip(path);
+                let stem = path.file_stem().and_then(|s| s.to_str());
                 let reason = f.get(1).and_then(Value::as_str).unwrap_or_default();
-                !(zip && stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}"))))
+                if zip && stem.is_some_and(|stem| news.problems.contains(&format!("{stem}: {reason}"))) {
+                    return false;
+                }
+                // an entry of a zip that can't be unpacked: both halves name it by the zip's path and its own (#6073)
+                if path.ancestors().skip(1).any(is_zip) && news.problems.contains(&failed_line(f)) {
+                    return false;
+                }
+                // a zip this half read nothing from, with no reason but the entries the profile half named (#6073)
+                let entries: Vec<&str> = news.problems.iter().filter_map(|p| p.strip_prefix(name)?.strip_prefix('/')).collect();
+                !(zip && !entries.is_empty() && entries.join("; ") == reason)
             });
         }
         news.parts.extend(presets_sentence(&shown, profile_news));

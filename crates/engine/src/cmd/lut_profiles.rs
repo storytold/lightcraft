@@ -470,8 +470,8 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
 }
 
 /// `.cube` files in `paths` (folders searched, zip bundles opened), the files that couldn't be read with the reason
-/// (`[name, reason]`), and the zips among `paths` that couldn't be read or unpacked (reported here, so the profile XMP
-/// half doesn't read them again).
+/// (`[name, reason]`), and the zips among `paths` that couldn't be read (reported here, so the profile XMP half doesn't
+/// read them again; an entry of a zip that could be read but not unpacked is the XMP half's to report).
 fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<Value>, std::collections::HashSet<String>) {
     // (name, text, group)
     let mut out = Vec::new();
@@ -509,12 +509,8 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
-            // an entry that can't be unpacked is reported here, once (`look_profiles::files` reads the zip again
-            // for its profiles and leaves these out), and the entries that could be are still read
-            // (named by the zip's file name and the path inside it, as a preset import names them: two zips' damaged
-            // `look.xmp` are two rows that say which to fix)
-            let zip_name = path.file_name().map_or_else(|| stem(path), |n| n.to_string_lossy().to_string());
-            failed.extend(entries.failed.iter().map(|(inner, e)| json!([format!("{zip_name}/{inner}"), e])));
+            // an entry that can't be unpacked is reported once, by `look_profiles::files` (it reads the zip again for
+            // its profiles), and the entries that could be are still read
             let entries = entries.files;
             for (inner, data) in entries {
                 if inner.to_ascii_lowercase().ends_with(".dcp") {
@@ -632,8 +628,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         s.lut_profiles.push(p);
         imported.push(json!({"id": id, "name": display, "group": group}));
     }
-    // profiles written as XMP (`crs:PresetType="Look"`) among them. A zip the `.cube` half couldn't read or unpack
-    // is reported once, by it: it isn't read again. (Not by comparing rows: two files with the same name failing the
+    // profiles written as XMP (`crs:PresetType="Look"`) among them. A zip the `.cube` half couldn't read is
+    // reported once, by it: it isn't read again. (Not by comparing rows: two files with the same name failing the
     // same way are two rows.)
     let look_paths: Vec<String> = paths.iter().filter(|p| !failed_zips.contains(*p)).cloned().collect();
     let (looks, look_failed) = crate::look_profiles::files(&look_paths);
