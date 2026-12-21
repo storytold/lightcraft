@@ -28,6 +28,18 @@ impl LightcraftApp {
         self.dropped_files.split_off(self.deferred_dropped_file_count.min(self.dropped_files.len()))
     }
 
+    /// Files the system asked LightCraft to open (macOS: Finder's Open With, a double-click, a drop
+    /// on the Dock icon). They go where files dropped on the window go, but wait behind a dialog,
+    /// a running import or the library window instead of being refused: the user asked from
+    /// outside the window and never saw what it was showing.
+    pub fn open_from_os(&mut self, paths: Vec<std::path::PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.dropped_files.extend(paths.into_iter().map(|p| std::sync::Arc::new(InjectedDrop(p)) as egui::DroppedFileHandle));
+        self.defer_dropped_files();
+    }
+
     /// Import native drops as presets, face models or photos.
     pub(super) fn import_dropped_files(&mut self, ctx: &egui::Context) {
         // A drop that waited behind a prompt or the library window is not dropped again just

@@ -52,6 +52,9 @@ rfd = { workspace = true }
 zbus = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Finder's Open With, a double-click and a drop on the Dock icon arrive as the open-documents Apple
+# event (`os_open`), received through craft-platform's safe wrapper.
+craft = { workspace = true, features = ["platform-apple-events"] }
 muda = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
@@ -60,6 +63,8 @@ objc2-foundation = { workspace = true }
 [dev-dependencies]
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lightcraft-testkit = { workspace = true }
+# the bundle's document types (`src/tests/document_types.rs`)
+craft-plist = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }

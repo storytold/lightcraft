@@ -264,6 +264,27 @@ fn a_drop_while_a_dialog_is_open_leaves_the_dialog_and_imports_nothing() {
     assert!(h.app.ui.toast.is_some(), "the person is told why");
 }
 
+/// Issue #6069: files macOS asks LightCraft to open (Finder's Open With, the Dock icon) take the
+/// drop path, but an open dialog doesn't refuse them: they wait, and the review opens once it closes.
+#[test]
+fn files_the_system_opens_wait_behind_a_dialog_then_open_the_review() {
+    let dir = Scratch::new("os-open");
+    let mut h = app(&dir);
+    h.app.ui.dialog = Some(Dialog::WhatsNew);
+    h.app.open_from_os(vec![dir.path("trip/a.png").into()]);
+    for _ in 0..30 {
+        h.step();
+    }
+    assert!(matches!(h.app.ui.dialog, Some(Dialog::WhatsNew)), "the open dialog stays");
+    assert!(h.app.scan.is_none() && h.app.import.is_none(), "nothing starts behind it");
+    assert!(h.app.ui.toast.is_none(), "the files are not refused");
+    h.app.ui.dialog = None;
+    assert!(h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(Dialog::Import { .. }))), "the review opens once the dialog closes");
+    let Some(Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("no import review") };
+    assert_eq!(opts.candidates.len(), 1, "the file the system asked for");
+    assert_eq!(photos(&h), 0, "nothing is imported until the review is confirmed");
+}
+
 /// A prompt owns the library and the top layer: a drop while it is up stays queued (it is not
 /// imported behind the prompt), and the drop-hover card is not painted above it.
 #[test]

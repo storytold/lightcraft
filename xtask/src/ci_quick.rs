@@ -40,6 +40,7 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("contributors/", &["lightcraft-ui-egui"]),
     ("docs/whats-new.md", &["lightcraft-ui-egui"]),
     ("packaging/linux/flatpak/", &["lightcraft-ui-egui"]),
+    ("packaging/macos/Info.plist.in", &["lightcraft"]),
     ("docs/raw/coverage-sweep.tsv", &["lightcraft-raw"]),
     ("docs/raf-corpus.sha256", &["lightcraft-raw"]),
     ("docs/xmp-interop.md", &["lightcraft-engine"]),

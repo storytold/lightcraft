@@ -41,6 +41,8 @@ mod logging;
 #[cfg(target_os = "macos")]
 mod native_menu;
 #[cfg(target_os = "macos")]
+mod os_open;
+#[cfg(target_os = "macos")]
 mod panel_menu;
 #[cfg(any(target_os = "linux", windows))]
 mod profile_file;
@@ -134,6 +136,9 @@ struct App(LightcraftApp, PrefsWriter, Option<HostWindow>, NightlyExit, #[cfg(ta
 struct HostWindow {
     ctx: egui::Context,
     textures: Option<WindowTextures>,
+    /// Files Finder and the Dock ask the app to open, and their quit request.
+    #[cfg(target_os = "macos")]
+    os_open: os_open::OsOpen,
 }
 
 /// What the exit path must finish: the Nightly session record (if this window owns it) and whether
@@ -273,6 +278,10 @@ impl eframe::App for App {
             // process instead of closing the viewport while AppKit is terminating (PR #444).
             eframe::App::on_exit(self, None);
             std::process::exit(0);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(window) = &self.2 {
+            window.os_open.deliver(&mut self.0);
         }
         self.0.logic(ctx);
         // AppKit lays the traffic lights out for its own 28 pt title bar and resets that on resize,
@@ -706,6 +715,9 @@ fn main() -> eframe::Result {
             b.with_x11();
         }));
     }
+    // before the event loop starts, so the open-documents event that launched the app is caught too
+    #[cfg(target_os = "macos")]
+    let os_open = os_open::OsOpen::install();
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             lightcraft_ui_egui::channel::name(),
@@ -839,10 +851,17 @@ fn main() -> eframe::Result {
                 let window_device = std::env::var_os("LIGHTCRAFT_GPU_WINDOW").is_none_or(|v| v != "0");
                 let window_textures =
                     cc.wgpu_render_state.as_ref().filter(|_| gpu_on && window_device).map(|rs| adopt_window_device(rs, &cc.egui_ctx));
+                #[cfg(target_os = "macos")]
+                os_open.attach(&cc.egui_ctx);
                 Ok(Box::new(App(
                     app,
                     writer,
-                    Some(HostWindow { ctx: cc.egui_ctx.clone(), textures: window_textures }),
+                    Some(HostWindow {
+                        ctx: cc.egui_ctx.clone(),
+                        textures: window_textures,
+                        #[cfg(target_os = "macos")]
+                        os_open,
+                    }),
                     NightlyExit { session: session_state_in_callback, notice_shown: notice_shown_in_callback },
                     #[cfg(target_os = "macos")]
                     menu,

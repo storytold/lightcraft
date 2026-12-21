@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Open photos from Finder on macOS
+- Finder's **Open With** menu now lists LightCraft for the photos and raw files it imports. Dropping them on
+  LightCraft's Dock icon works too. They open the import review, as files dropped on the window do. LightCraft
+  doesn't become the default app for any of them.
+
 ### Leaving a text field saves your edit
 - Edits to Info, Copyright, Creator, the Auto Import album, slideshow text and template names, and effect preset
   names now save even when you hide the field, switch libraries, close the window or quit. Press Esc to cancel.
