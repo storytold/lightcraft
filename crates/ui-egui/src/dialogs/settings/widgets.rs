@@ -1,4 +1,5 @@
 use super::{GOTO, LABEL_W, RichText, Tokens, register};
+use craft::theme::TypeRole;
 
 /// `path` shortened to fit `max` (as `width` measures it) by dropping leading folders, after
 /// either kind of separator, so that its end stays (`…/Pictures/Library`,
@@ -64,7 +65,11 @@ pub(crate) fn heading(ui: &mut egui::Ui, t: &Tokens, text: &str) {
     // `text` is the heading's English name (its message key). It is shown translated and
     // registered as `heading:{text}` whatever the language, where a section starts: for the
     // filter, scripts and tests that look for one.
-    let r = ui.label(RichText::new(crate::i18n::tr(text)).font(t.semibold(12.5)).color(t.text));
+    let r = ui.label(RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
+    // Sizing needs the label's geometry, not its live alias or scroll request.
+    if !super::controls::live(ui) {
+        return;
+    }
     register(ui, format!("heading:{text}"), r.rect);
     // (chosen from what the filter found: the section is brought to the top of the page)
     if ui.data(|d| d.get_temp::<(&'static str, String)>(egui::Id::unique(GOTO))).is_some_and(|(_, section)| section == text) {
@@ -92,14 +97,27 @@ pub(crate) fn row<R>(ui: &mut egui::Ui, t: &Tokens, label: &str, add: impl FnOnc
 }
 
 pub(crate) fn hint(ui: &mut egui::Ui, t: &Tokens, text: &str) {
-    ui.label(RichText::new(crate::i18n::tr(text)).size(11.0).color(t.text_dim));
+    ui.label(RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim));
 }
 
 /// A checkbox addressable as `check:{id}`; true when toggled.
 pub(crate) fn check(ui: &mut egui::Ui, id: &str, value: &mut bool, label: &str) -> bool {
-    let r = ui.checkbox(value, crate::i18n::tr(label));
-    register(ui, format!("check:{id}"), r.rect);
-    r.changed()
+    use craft::ui::choice::Checkbox;
+    use craft::ui::contract::{Bind, Props as _, Show as _};
+
+    let out = Checkbox::new(Bind::given(*value)).id_salt(("settings-check", id)).label(crate::i18n::tr(label).to_owned()).show(ui);
+    if craft::ui::runtime::measure::active(ui.ctx()) {
+        return false;
+    }
+    crate::widgets::register_response(format!("check:{id}"), out.response.rect, &out.response);
+    if let Some(&on) = out.events.committed()
+        && ui.is_enabled()
+        && on != *value
+    {
+        *value = on;
+        return true;
+    }
+    false
 }
 
 /// Mutually exclusive buttons (`button:{id}-{index}`).

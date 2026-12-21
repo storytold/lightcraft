@@ -12,7 +12,7 @@
 
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use lightcraft_engine::import::{
-    ImportCandidate, ImportUprightMode, ImportWarning, ImportWarningCode, ScanInput, ScanOutput, ScanProgress, scan_with,
+    ImportCandidate, ImportUprightMode, ImportWarning, ImportWarningCode, MissingDate, ScanInput, ScanOutput, ScanProgress, scan_with,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,10 +21,12 @@ use std::sync::atomic::Ordering;
 use crate::LightcraftApp;
 use crate::render::Slot;
 use crate::theme::Tokens;
-use crate::widgets::register;
 
 mod body;
+mod controls;
 mod scan;
+#[cfg(test)]
+mod sdk_tests;
 mod tags;
 mod task;
 
@@ -35,9 +37,9 @@ pub(crate) use body::scan_note;
 #[cfg(test)]
 pub(crate) use body::thumb_edge;
 #[cfg(test)]
-use body::{DEFAULT_BELOW_GRID, badge_rect, dup_counts};
+use body::{DEFAULT_BELOW_GRID, badge_rect, candidate_tip, dup_counts};
 pub use body::{DEFAULT_FOLDER_TEMPLATE, body, example_destination, source_summary};
-pub(crate) use body::{DIALOG_SIZE, THUMB_SIZE_DEFAULT, note_dialog_bottom, thumb_size};
+pub(crate) use body::{DIALOG_SIZE, THUMB_SIZE_DEFAULT, note_body_room, note_dialog_bottom, thumb_size};
 #[cfg(test)]
 use body::{RECIPE_CONTROLS, note_recipe_value};
 pub(crate) use scan::StoppingScans;
@@ -46,8 +48,46 @@ pub(crate) use scan::cards_seen;
 #[cfg(test)]
 pub(crate) use scan::{HELD_RESOLVES, ScanEnd, scan_by_hand, stall_scan, stall_scan_of};
 pub use scan::{ScanTask, browse, open, poll_scan, running};
-pub(crate) use tags::{insert_at_cursor, tag_field_width, tag_help, tag_toggle, unknown_tags_warning};
+#[cfg(test)]
+pub(crate) use tags::tag_toggle;
+pub(crate) use tags::{insert_at_cursor, tag_help, template_field, unknown_tags_warning};
+pub(crate) use task::AutoRetries;
 pub use task::{ImportTask, start, start_paths, tick};
+
+/// The review and the watched folder offer the same layouts and fallback choices.
+pub(super) fn organize_picker(ui: &mut egui::Ui, id: &str, key: &str) -> Option<String> {
+    let opts = [
+        ("date", "By day (YYYY/YYYY-MM-DD)"),
+        ("month", "By month (YYYY/YYYY-MM)"),
+        ("yearMonth", "By month (YYYY-MM)"),
+        ("flat", "Into one folder"),
+        ("custom", "Custom template…"),
+    ];
+    controls::select(ui, id, "Organize into", if key.is_empty() { "date" } else { key }, &opts, true)
+}
+
+pub(super) fn missing_date_picker(ui: &mut egui::Ui, id: &str, current: MissingDate) -> Option<MissingDate> {
+    let choices = [("file", "Use file date"), ("unknown", "Unknown Date folder"), ("zero", "0000-00 folder")];
+    let key = match current {
+        MissingDate::File => "file",
+        MissingDate::Unknown => "unknown",
+        MissingDate::Zero => "zero",
+    };
+    controls::select(ui, id, "No capture date", key, &choices, true).map(|key| match key.as_str() {
+        "unknown" => MissingDate::Unknown,
+        "zero" => MissingDate::Zero,
+        _ => MissingDate::File,
+    })
+}
+
+pub(super) fn folder_param(template: &str) -> Result<String, String> {
+    let t = template.trim();
+    if let Some(e) = lightcraft_engine::rename::folder_template_error(t) {
+        return Err(e);
+    }
+    // A plain folder name ("Imports") is a one-level template too.
+    Ok(if t.contains(['{', '/', '\\']) { t.to_string() } else { format!("{t}/") })
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -77,10 +117,14 @@ pub struct ImportDialog {
     pub keywords: String,
     /// Copy: destination folder ("" = the library's Originals/).
     pub destination: String,
-    /// Copy: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or `custom` ([`ImportDialog::folder_template`]).
+    /// Copy: `date` (YYYY/YYYY-MM-DD), `month`, `yearMonth`, `flat` or `custom` ([`ImportDialog::folder_template`]).
     pub organize: String,
+    pub missing_date: MissingDate,
     /// Copy, `custom`: the folder template, e.g. `{date:%Y}/{date:%Y%m%d}`.
     pub folder_template: String,
+    /// The event for this review only, never part of a saved template.
+    #[serde(skip)]
+    pub event: String,
     /// Copy: file-name template for the copies ("" = keep the names).
     pub rename: String,
     /// Metadata preset name ("" = none).
@@ -100,6 +144,8 @@ pub struct ImportDialog {
     pub scan_limited: bool,
     /// Folders the scan couldn't list ([`ScanOutput::unreadable`]).
     pub unreadable: usize,
+    /// Links whose targets the scan could not inspect.
+    pub inaccessible: usize,
     /// Files in the scanned folders that are not a supported photo type, XMP sidecars not counted
     /// ([`ScanOutput::unsupported`]).
     pub unsupported: usize,
@@ -130,7 +176,7 @@ fn file_type(c: &ImportCandidate) -> String {
 
 impl ImportDialog {
     pub fn new(candidates: Vec<ImportCandidate>) -> Self {
-        let checked = candidates.iter().map(|c| c.duplicate.is_none() && c.error.is_none()).collect();
+        let checked = candidates.iter().map(|c| c.duplicate.is_none() && c.error.is_none() && c.restore_refused.is_none()).collect();
         ImportDialog { candidates, checked, on_deleted: "restore".into(), ..Default::default() }
     }
 
@@ -165,8 +211,14 @@ impl ImportDialog {
     /// (and brings in its first twin instead, [`ImportDialog::is_copy_twin`]).
     pub fn importable(&self, i: usize) -> bool {
         self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
+            && self.restore_refused(i).is_none()
             && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
             || self.is_copy_twin(i)
+    }
+    /// Why candidate `i` cannot be restored, when the choice for the deleted photos restores them (anything
+    /// but "Import as new", which does not need the file verified as the deleted photo's own).
+    pub fn restore_refused(&self, i: usize) -> Option<&str> {
+        self.candidates.get(i).and_then(|c| c.restore_refused.as_deref()).filter(|_| self.is_trashed(i) && self.on_deleted != "fresh")
     }
     /// Copying leaves a browsed photo out, so a file with the same bytes that no library photo has
     /// is what brings that content in: candidate `i` is that file (the scan names the browsed photo
@@ -239,6 +291,15 @@ impl ImportDialog {
                 *c = !choice.is_empty();
             }
         }
+        // a file a restore would refuse is importable only as new: its check follows the choice
+        for i in 0..self.candidates.len() {
+            if self.is_trashed(i) && self.candidates[i].restore_refused.is_some() {
+                let on = self.checked_by_default(i);
+                if let Some(c) = self.checked.get_mut(i) {
+                    *c = on;
+                }
+            }
+        }
     }
     /// A click on candidate `i` toggles its checkbox. With `shift`, every importable candidate
     /// from the last clicked one to `i` takes `i`'s new state, as in a file manager: click the
@@ -274,19 +335,18 @@ impl ImportDialog {
             .map(|(_, (c, _))| c.path.clone())
             .collect()
     }
+    fn needs_event(&self) -> bool {
+        self.copy
+            && (lightcraft_engine::import::uses_event(&self.rename)
+                || self.organize == "custom" && lightcraft_engine::import::uses_event(&self.folder_template))
+    }
+
     /// The `organize` param of `library.import` (`None` = the default, by day); an unusable
     /// custom folder template is an error.
     pub fn organize_param(&self) -> Result<Option<String>, String> {
         match self.organize.as_str() {
             "" => Ok(None),
-            "custom" => {
-                let t = self.folder_template.trim();
-                if let Some(e) = lightcraft_engine::rename::folder_template_error(t) {
-                    return Err(e);
-                }
-                // a plain folder name ("Imports") is a one-level template too
-                Ok(Some(if t.contains(['{', '/', '\\']) { t.to_string() } else { format!("{t}/") }))
-            }
+            "custom" => folder_param(&self.folder_template).map(Some),
             o => Ok(Some(o.to_string())),
         }
     }
@@ -465,6 +525,27 @@ mod tests {
     /// A browsed photo whose content is in Recently Deleted is promoted only by "Import as new" (the
     /// engine's `Fresh`, which purges the trashed twin); "Restore them" brings the trashed photo back
     /// and "Leave them" skips the file, so neither imports the browsed record and the notice stays off.
+    /// A deleted DNG photo's changed file can't be restored, but "Import as new" does not need it verified.
+    #[test]
+    fn a_file_a_restore_would_refuse_is_importable_only_as_new() {
+        let c = ImportCandidate {
+            path: "a.dng".into(),
+            existing: Some(7),
+            restore_refused: Some("this DNG could not be verified as the deleted photo's original".into()),
+            ..Default::default()
+        };
+        let mut d = ImportDialog::new(vec![c]);
+        d.set_trashed(vec![true]);
+        assert!(!d.importable(0) && !d.checked[0] && d.restore_refused(0).is_some(), "Restore refuses it");
+        d.click(0, false);
+        assert!(!d.checked[0] && d.selected_paths().is_empty(), "it can't be picked");
+        d.set_on_deleted("fresh");
+        assert!(d.importable(0) && d.checked[0] && d.restore_refused(0).is_none(), "as new it is checked");
+        assert_eq!(d.selected_paths(), ["a.dng"]);
+        d.set_on_deleted("restore");
+        assert!(!d.importable(0) && !d.checked[0] && d.selected_paths().is_empty());
+    }
+
     #[test]
     fn the_notice_follows_the_engines_promotion_of_a_browsed_photo_with_a_trashed_twin() {
         let c = ImportCandidate { path: "a.png".into(), local: true, duplicate: Some("content".into()), existing: Some(7), ..Default::default() };
@@ -587,6 +668,25 @@ mod tests {
         assert!(!long.intersects(cb), "{long:?} covers {cb:?}");
         assert_eq!(long.right(), img.right() - 4.0);
         assert!(img.contains_rect(long));
+    }
+
+    /// An unreadable file's tooltip starts with the scan error, where no long path can push it off the window (egui
+    /// tooltips don't scroll); a readable one has no error line (issue #3342).
+    #[test]
+    fn an_unreadable_cell_tooltip_says_why() {
+        let ok = ImportCandidate { path: "a.ARW".into(), format: "ARW".into(), file_size: 2_500_000, ..Default::default() };
+        assert_eq!(candidate_tip(&ok), "a.ARW\n0 × 0 · ARW · 2.5 MB");
+        let bad = ImportCandidate { error: Some(" Permission denied (os error 13)\n".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&bad), "Permission denied (os error 13)\na.ARW\n0 × 0 · ARW · 2.5 MB");
+        let deep = ImportCandidate { path: "folder/".repeat(600) + "a.ARW", ..bad.clone() };
+        assert_eq!(candidate_tip(&deep).lines().next(), Some("Permission denied (os error 13)"));
+        // the scan's `{path}: {reason}`: the tooltip has the path already
+        let with_path = ImportCandidate { error: Some("a.ARW: Permission denied (os error 13)".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&with_path), candidate_tip(&bad));
+        let other = ImportCandidate { error: Some("b.ARW: Permission denied".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&other).lines().next(), Some("b.ARW: Permission denied"));
+        let blank = ImportCandidate { error: Some("  ".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&blank), candidate_tip(&ok));
     }
 
     #[test]

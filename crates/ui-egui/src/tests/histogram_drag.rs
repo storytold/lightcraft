@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::headless::Headless;
+use crate::headless::{Headless, HeadlessView};
 use crate::{LightcraftApp, Services};
 
 const T: Duration = Duration::from_secs(20);
@@ -17,7 +17,11 @@ const CONTROLS: [&str; 5] = ["light.blacks", "light.shadows", "light.exposure", 
 
 /// The demo library in Detail with the Edit panel (the histogram sits first) on a selected photo.
 fn edit_panel() -> Headless {
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    edit_panel_in(lightcraft_engine::Session::with_demo())
+}
+
+fn edit_panel_in(session: lightcraft_engine::Session) -> Headless {
+    let app = LightcraftApp::new(session, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
     let id = h.app.session.visible_cloned()[0].0;
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id]}}), T);
@@ -107,6 +111,111 @@ fn dragging_the_exposure_zone_moves_the_exposure_in_one_undo_step() {
     let r = h.request("engine.execute", json!({"command": "edit.undo"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(value(&h, "light.exposure"), 0.0);
+}
+
+fn begin_histogram_drag(h: &mut Headless) -> egui::Pos2 {
+    use egui::{Event, Modifiers, PointerButton};
+    let plot = rect(h, "histogram");
+    let start = plot.center();
+    let end = start + egui::vec2(plot.width() * 0.1, 0.0);
+    h.events.extend([
+        Event::PointerMoved(start),
+        Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+    ]);
+    h.step();
+    h.events.push(Event::PointerMoved(start.lerp(end, 0.5)));
+    h.step();
+    h.events.push(Event::PointerMoved(end));
+    h.step();
+    end
+}
+
+#[test]
+fn replacing_the_histogram_reports_a_failed_drag_save_without_toggling() {
+    use std::sync::atomic::Ordering;
+    for (method, params) in [
+        ("engine.execute", json!({"command":"view.histogram"})),
+        ("engine.execute", json!({"command":"view.setHistogram","params":{"mode":"lab"}})),
+        ("ui.set", json!({"histogramMode":"lab"})),
+    ] {
+        let store = super::unsaved::Flaky::default();
+        let mut session = lightcraft_engine::Session::new();
+        let stores = lightcraft_engine::library::LibraryStores {
+            dir: "flaky".into(),
+            catalog: Box::new(store.clone()),
+            files: Box::new(lightcraft_catalog::MemStore::new()),
+            on_disk: false,
+        };
+        session.open_library_in(stores, true).unwrap();
+        let mut h = edit_panel_in(session);
+        let before = values(&h);
+        let undo = h.app.session.undo.len();
+        begin_histogram_drag(&mut h);
+        assert_ne!(values(&h), before);
+        store.fail.store(true, Ordering::SeqCst);
+        let refused = h.request(method, params.clone(), T);
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert!(refused["error"].as_str().is_some_and(|s| s.contains("disk full")), "{refused}");
+        assert!(h.app.session.unsaved().is_some());
+        assert!(h.app.ui.histogram && h.app.ui.histogram_mode == crate::state::HistogramMode::Rgb);
+        assert!(h.app.session.interaction.is_none() && h.app.ui.dragging_control.is_none());
+        store.fail.store(false, Ordering::SeqCst);
+        let saved = h.request(method, params, T);
+        assert_eq!(saved["ok"], true, "{saved}");
+        assert!(!h.app.ui.histogram || h.app.ui.histogram_mode == crate::state::HistogramMode::Lab);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(values(&h), before);
+    }
+}
+
+/// A control command can replace the plot while the user is still holding the pointer.
+#[test]
+fn leaving_the_rgb_histogram_commits_the_in_flight_edit_once() {
+    use egui::{Event, Modifiers, PointerButton};
+
+    for (command, next, replaced) in [
+        ("view.setHistogram", json!({"mode":"lab"}), false),
+        ("view.setHistogram", json!({"show":false}), false),
+        ("view.histogram", json!({}), false),
+        ("ui.set", json!({"histogramMode":"lab"}), false),
+        ("view.setHistogram", json!({"mode":"lab"}), true),
+    ] {
+        let mut h = edit_panel();
+        let before = values(&h);
+        let undo = h.app.session.undo.len();
+        let end = begin_histogram_drag(&mut h);
+        let changed = values(&h);
+        assert_ne!(before, changed);
+        assert!(h.app.run("view.setHistogram", json!({"mode": "lab", "show": "off"})).is_err());
+        assert!(h.app.session.interaction.is_some(), "a refused change leaves the drag alone");
+        h.app.run("view.setHistogram", json!({"mode": "rgb"})).unwrap();
+        assert!(h.app.session.interaction.is_some(), "the same plot remains interactive");
+        let other = if replaced {
+            h.app.run("develop.beginInteraction", json!({"label":"Other edit"})).unwrap();
+            Some(h.app.session.interaction_serial().unwrap())
+        } else {
+            None
+        };
+        if command == "ui.set" {
+            let reply = h.request(command, next, T);
+            assert_eq!(reply["ok"], true, "{reply}");
+        } else {
+            h.app.run(command, next).unwrap();
+        }
+        assert_eq!(h.app.session.interaction_serial(), other, "{command} must retire only the plot's own drag");
+        h.events.push(Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.step();
+        assert_eq!(h.app.session.interaction_serial(), other);
+        assert!(h.app.ui.dragging_control.is_none());
+        assert_eq!(values(&h), changed);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        if replaced {
+            h.app.run("develop.endInteraction", json!({})).unwrap();
+        }
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(values(&h), before);
+    }
 }
 
 /// The zone a press landed in stays locked for the whole drag: dragging from Exposure across the
@@ -292,4 +401,53 @@ fn a_drag_dispatches_live_and_commits_on_the_release() {
     assert!(h.app.session.interaction.is_none(), "the release commits the interaction");
     assert!(h.app.ui.dragging_control.is_none(), "and no control is left dragged");
     assert_eq!(h.app.session.undo.len() - before, 1, "the whole drag is one undo step");
+}
+
+/// A measuring run draws but writes nothing: the release it sees leaves the drag open, and the pass that
+/// draws for real still lands the whole drag as one undo step. (Before, the measuring run's own release
+/// check committed the interaction, closing it outside any real pass.)
+#[test]
+fn a_measuring_pass_does_not_finish_the_drag() {
+    let mut h = edit_panel();
+    let id = h.app.session.active().expect("the Edit panel's photo");
+    let hist = rect(&h, "histogram");
+    let from = egui::pos2(hist.left() + hist.width() * 0.5, hist.top() + hist.height() * 0.5);
+    let to = from + egui::vec2(hist.width() * 0.1, 0.0);
+    // a press and its moves with no release: the drag is still going when the frames below run
+    h.app.synthetic.push(egui::Event::PointerMoved(from));
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    for i in 1..=6 {
+        h.app.synthetic.push(egui::Event::PointerMoved(from + (to - from) * (i as f32 / 6.0)));
+    }
+    for _ in 0..12 {
+        h.step();
+    }
+    assert!(h.app.session.interaction.is_some(), "the drag holds the interaction open");
+    let dragged = value(&h, "light.exposure");
+    assert!(dragged > 0.4, "the draft followed the drag: {dragged}");
+    let undo = h.app.session.undo.len();
+    // the release reaches a measuring run of the histogram before any pass that draws for real
+    let ctx = h.view.ctx.clone();
+    let release = egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+    // the harness's own clock: the frames after this one continue from it, so none steps back
+    let raw = HeadlessView::raw_input(egui::vec2(1400.0, 1000.0), 1.0, h.time(), vec![release]);
+    let mut out = ctx.run_ui(raw, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            craft::ui::runtime::measure::run(&ctx, || crate::panels::edit::histogram(&mut h.app, ui, id));
+        });
+    });
+    out.textures_delta.clear();
+    assert!(h.app.session.interaction.is_some(), "a measuring run does not commit the drag");
+    assert_eq!(h.app.session.undo.len(), undo, "and records no undo step");
+    assert_eq!(value(&h, "light.exposure"), dragged, "and leaves the draft where the drag put it");
+    // the pass that draws for real lands the whole drag
+    h.settle(SETTLE);
+    assert!(h.app.session.interaction.is_none(), "the live pass commits the drag");
+    assert!(h.app.ui.dragging_control.is_none(), "and no control is left dragged");
+    assert_eq!(h.app.session.undo.len() - undo, 1, "the whole drag is one undo step");
 }

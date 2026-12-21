@@ -3,7 +3,7 @@ use super::products::{Active, Progress};
 use super::settings::Settings;
 use super::{Arc, Downloads, HashMap, Mutex, PathBuf, PhotoId, Serialize, VecDeque};
 
-/// Most photos waiting in the queue.
+/// Most photos waiting in the queue (one more while the photo of a stopped job waits to be made again).
 pub(super) const MAX_QUEUE: usize = 5000;
 
 /// Most selected photos the automatic queue looks at in one pump.
@@ -93,6 +93,9 @@ pub(super) struct Running {
     pub(super) progress: Arc<Progress>,
     pub(super) outcome: Arc<Mutex<Option<Outcome>>>,
     pub(super) started: web_time::Instant,
+    /// Stopped because the picture it makes stopped being its photo's. It stays stopped when the photo's key becomes
+    /// the job's again, so it no longer counts as that picture being made.
+    pub(super) superseded: bool,
 }
 
 pub(crate) struct State {
@@ -121,6 +124,9 @@ pub(crate) struct State {
     pub(super) reindexed: Option<(u64, web_time::Instant)>,
     pub(super) queue: VecDeque<PhotoId>,
     pub(super) running: Option<Running>,
+    /// Signals once the next worker's outcome is available to the frame pump.
+    #[cfg(test)]
+    pub(crate) next_outcome_ready: Option<std::sync::mpsc::Sender<()>>,
     pub(super) failed: HashMap<PhotoId, Failure>,
     /// Counts every change of what is ready, so the interface knows to draw again.
     pub generation: u64,
@@ -148,6 +154,8 @@ impl Default for State {
             reindexed: None,
             queue: VecDeque::new(),
             running: None,
+            #[cfg(test)]
+            next_outcome_ready: None,
             failed: HashMap::new(),
             generation: 0,
             made: 0,
