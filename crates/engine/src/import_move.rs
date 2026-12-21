@@ -22,7 +22,7 @@
 //! and on Unix it silently replaces an existing destination.)
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 /// A photo put in place by [`place`]; its source is untouched.
@@ -323,14 +323,14 @@ pub(crate) fn place(src: &Path, dir: &Path, name: &str, owns_stem: bool) -> Resu
 /// Import → **Copy**: copy `src` into `dir` as `name` (-1, -2… when taken) with the same checks as
 /// a move's copy — a new file (never overwriting one, even one that appears meanwhile), synced to
 /// disk and verified; a bad copy is removed and reported, so a card is never wiped on the strength
-/// of it. Returns the new path.
+/// of it. Returns the new path and open file.
 ///
 /// `expect` is the content hash the import's probe computed from its full read of the source
 /// ([`lightcraft_preview::hash_bytes`]): the copy is read back and checked against it, which spares
 /// a third read of the card (issue #134). It also catches a source that changed since the probe
 /// (whose recorded metadata and hash would be stale). Without one the copy is compared byte for
 /// byte with the source.
-pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightcraft_preview::Hash128>) -> Result<PathBuf, String> {
+pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightcraft_preview::Hash128>) -> Result<(PathBuf, File), String> {
     fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
@@ -339,7 +339,7 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lightc
     for i in 0..100_000u32 {
         let d = if i == 0 { dir.join(name) } else { dir.join(format!("{stem}-{i}{ext}")) };
         match copy_verified(src, &d, expect) {
-            Ok(()) => return Ok(d),
+            Ok(file) => return Ok((d, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("copy {}: {e} (nothing was imported from it; the original is untouched)", src.display())),
         }
@@ -373,13 +373,13 @@ pub(crate) fn backup_copy(file: &Path, root: &Path, backup: &Path, expect: Optio
         inject(Fault::CorruptBackup);
     }
     match r {
-        Ok(()) => Ok((dst, true)),
+        Ok(_) => Ok((dst, true)),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match same_bytes(file, &dst) {
             Ok(true) => Ok((dst, false)),
             Ok(false) => Err(format!("a different file is already at {}: it was left as it is, and no backup copy was made", dst.display())),
             Err(e) => Err(format!("backup copy: {}: {e}", dst.display())),
         },
-        Err(e) => Err(format!("backup copy to {}: {e} (no bad copy was left)", dst.display())),
+        Err(e) => Err(format!("backup copy to {}: {e}", dst.display())),
     }
 }
 
@@ -513,14 +513,14 @@ fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
         }
     }
     // Move keeps the byte-for-byte comparison: the source is deleted on the strength of it
-    copy_verified(src, dst, None)
+    copy_verified(src, dst, None).map(|_| ())
 }
 
 /// Copy into a new file, sync it to disk and verify it: against `expect` (the probe's hash of the
 /// source) when given, else byte for byte against the source. On any failure the partial copy is
 /// removed.
-pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<()> {
-    let mut out = OpenOptions::new().write(true).create_new(true).open(dst)?;
+pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_preview::Hash128>) -> io::Result<File> {
+    let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(dst)?;
     let r = (|| {
         let (mut inp, _) = open_input(src)?;
         if injected(Fault::FailWrite) {
@@ -540,8 +540,9 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
         if let Ok(m) = fs::metadata(src).and_then(|m| m.modified()) {
             let _ = out.set_modified(m);
         }
+        out.rewind()?;
         match expect {
-            Some(h) if hash_file(dst)? != h => {
+            Some(h) if hash_open_file(&mut out)? != h => {
                 Err(io::Error::other("the copy differs from the original as it was read for the import (a bad copy, or the file changed meanwhile)"))
             }
             Some(_) => Ok(()),
@@ -549,11 +550,43 @@ pub(crate) fn copy_verified(src: &Path, dst: &Path, expect: Option<lightcraft_pr
             None => Ok(()),
         }
     })();
-    drop(out);
-    if r.is_err() {
-        let _ = fs::remove_file(dst);
+    #[cfg(windows)]
+    if lightcraft_catalog::safe_file::open_file_id(&out).is_none() {
+        return finish_unidentified_copy(dst, out, r);
     }
-    r
+    if !lightcraft_catalog::safe_file::names_handle(dst, &out) {
+        return Err(io::Error::other("the destination changed during copy verification"));
+    }
+    match r {
+        Ok(()) => Ok(out),
+        Err(e) => {
+            drop(out);
+            let _ = fs::remove_file(dst);
+            Err(e)
+        }
+    }
+}
+
+/// Some Windows shares return neither file ID. Check the bytes at the actual
+/// destination against the verified writer. This grants no right to delete by
+/// name: on failure discard only the writer, even if its name was reused.
+#[cfg(windows)]
+pub(crate) fn finish_unidentified_copy(dst: &Path, mut out: File, verified: io::Result<()>) -> io::Result<File> {
+    use lightcraft_catalog::safe_file::{discard_open_output, open_regular};
+    let checked = verified.and_then(|()| {
+        let mut current = open_regular(dst, OpenOptions::new().read(true))?
+            .ok_or_else(|| io::Error::other("the destination disappeared during copy verification"))?;
+        out.rewind()?;
+        if out.metadata()?.len() != current.metadata()?.len() || !same_open_bytes(&mut out, &mut current, None)? {
+            return Err(io::Error::other("the destination changed during copy verification"));
+        }
+        Ok(())
+    });
+    if let Err(e) = checked {
+        discard_open_output(&out).map_err(|cleanup| io::Error::other(format!("{e}; could not remove the failed copy ({cleanup})")))?;
+        return Err(e);
+    }
+    Ok(out)
 }
 
 /// Largest write of [`copy_in_chunks`] (a file's last write is what is left). `io::copy` from one
@@ -579,10 +612,14 @@ pub(crate) fn copy_in_chunks<W: Write>(from: &mut impl Read, to: &mut W) -> io::
 /// [`lightcraft_preview::hash_bytes`] of a file's content, read in chunks.
 pub(crate) fn hash_file(path: &Path) -> io::Result<lightcraft_preview::Hash128> {
     let (mut f, _) = open_input(path)?;
+    hash_open_file(&mut f)
+}
+
+fn hash_open_file(f: &mut File) -> io::Result<lightcraft_preview::Hash128> {
     let mut h = lightcraft_preview::Hasher128::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = fill(&mut f, &mut buf)?;
+        let n = fill(f, &mut buf)?;
         if n == 0 {
             return Ok(h.finish());
         }
@@ -614,10 +651,14 @@ pub(crate) fn same_probed_bytes(a: &Path, b: &Path, expect: Option<lightcraft_pr
     if len_a != len_b {
         return Ok(false);
     }
+    same_open_bytes(&mut fa, &mut fb, expect)
+}
+
+fn same_open_bytes(fa: &mut File, fb: &mut File, expect: Option<lightcraft_preview::Hash128>) -> io::Result<bool> {
     let mut digest = expect.map(|_| lightcraft_preview::Hasher128::new());
     let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
-        let (na, nb) = (fill(&mut fa, &mut ba)?, fill(&mut fb, &mut bb)?);
+        let (na, nb) = (fill(fa, &mut ba)?, fill(fb, &mut bb)?);
         if na != nb || ba.get(..na) != bb.get(..nb) {
             return Ok(false);
         }

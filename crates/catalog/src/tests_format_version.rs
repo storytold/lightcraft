@@ -698,6 +698,33 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
     }
 }
 
+/// A reader through v22 would lose the raw alias on Add or refuse to replay a legacy DNG repair.
+#[test]
+fn dng_origins_wait_for_the_snapshot_upgrade_and_replay_together() {
+    let (base, _, _) = legacy_parts();
+    let mut added = (**base.photos().next().unwrap()).clone();
+    let id = added.id;
+    added.dng_origin = Some(Box::new(("raw".into(), "dng".into())));
+    let change = Op::SetDngOrigin { id, origin: added.dng_origin.clone() };
+    for version in [20, 21, 22] {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
+        assert!(journal.append(&[Op::AddPhoto { photo: Box::new(added.clone()) }]).is_err());
+        assert!(journal.append(&[Op::Batch { ops: vec![change.clone()] }]).is_err());
+        journal.append(&[Op::SetRating { id, rating: 4 }]).unwrap();
+        drop(journal);
+
+        let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!((report.upgraded_from, report.replayed), (Some(version), 1));
+        journal.append(std::slice::from_ref(&change)).unwrap();
+        drop(journal);
+        let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(catalog.photo(id).unwrap().dng_origin.as_deref(), Some(&("raw".into(), "dng".into())));
+    }
+}
+
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
 /// this match. When it does, bump `journal::VERSION`, add a row to the format table, and add the
 /// variant here under the new version. A version that only adds serialized fields raises
@@ -744,18 +771,20 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
             Op::SetLensChecked { .. } => 16,
             Op::SetSourceWb { .. } => 18,
+            Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
+    /// v27: `Photo.dng_origin`.
     /// v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
     /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
     /// v21 adds `Filter.missing` to saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 26;
-    let newest = since(&Op::SetAlbumPhotoOrder { id: AlbumId(1), order: vec![] });
+    const NEWEST_FIELDS: u32 = 27;
+    let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 

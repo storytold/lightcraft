@@ -183,6 +183,7 @@ impl GrainModel {
             | Process::V23
             | Process::V24
             | Process::V26
+            | Process::V28
                 if draft =>
             {
                 crate::crystal::CrystalGrain::draft(g, px_per_long).map(GrainModel::Crystal)
@@ -200,7 +201,8 @@ impl GrainModel {
             | Process::V22
             | Process::V23
             | Process::V24
-            | Process::V26 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
+            | Process::V26
+            | Process::V28 => crate::crystal::CrystalGrain::new(g, px_per_long).map(GrainModel::Crystal),
         }
     }
 }
@@ -297,6 +299,21 @@ pub fn mask_terms(j: &LocalAdjustments) -> [f32; MASK_TERMS] {
     ]
 }
 
+/// Process V28's camera-chroma bound (`monotone_chroma`).
+#[derive(Clone, Copy, Debug)]
+pub struct ChromaBound {
+    /// Linear Rec.2020 → linear sRGB, the gamut the bound is taken against whatever the destination.
+    pub reference: [[f32; 3]; 3],
+    /// Largest rise and fall of the fitted chroma's slope: a ray that allows both keeps the fit.
+    pub need: [f32; 2],
+}
+
+impl ChromaBound {
+    fn new(tone: &ToneMap) -> Self {
+        Self { reference: OutputSpace::Srgb.from_working(), need: chroma_slopes(tone) }
+    }
+}
+
 /// Everything the per-pixel stage computes once per render: the CPU loop below and the GPU kernel
 /// (`lightcraft-gpu`) both read their parameters from here, so the two cannot drift apart.
 pub struct FinishParams {
@@ -313,6 +330,10 @@ pub struct FinishParams {
     /// sampling, curve input) don't bake one they don't use.
     baked: std::sync::OnceLock<Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>>,
     pub tone: ToneMap,
+    /// V28's bound on the camera chroma along each colour ray. Absent on older
+    /// processes, when the camera supplies no chroma correction and when the tone
+    /// map applies per channel ([`Self::rgb_tone`]).
+    pub chroma_bound: Option<ChromaBound>,
     /// The tone map applies hue preserving on linear ProPhoto channels ([`crate::default_tone::rgb_tone`]) instead
     /// of scaling by luminance: process V18 with the fitted default curve ([`crate::default_tone`]), or process V23
     /// with an imported profile's own curve ([`SourceInfo::camera_tone_rgb`]), which Adobe applies that way (#5147).
@@ -436,19 +457,23 @@ impl FinishParams {
         let lr = crate::proraw::active(s, info);
         let lr_hs = lr.and_then(|_| crate::proraw::LrHs::new(l.highlights, l.shadows));
         let proraw = lr.map(|t| crate::proraw::ProRawMap::new(t, l.exposure, l.contrast, l.whites, l.blacks, lr_hs.is_some(), peak));
+        let tone = base_tone(s, info, peak);
         // (from the job's snapshot of the imported profiles, never a later lookup)
         let cube = info.profiles.lut(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32));
         let table = if cube.is_some() { None } else { table_at(s, info) };
         let to_out = space.from_working();
         // from V23; `base_tone` takes the camera curve exactly when the source is a raw with one
         let profile_rgb = s.process.process() >= Process::V23 && info.raw && info.camera_tone.is_some() && info.camera_tone_rgb;
+        let rgb_tone = profile_rgb || crate::default_tone::for_source(s, info).is_some();
         FinishParams {
             peak,
+            chroma_bound: (s.process.process() >= Process::V28 && !rgb_tone && tone.chroma_lut().iter().any(|&k| k != 1.0))
+                .then(|| ChromaBound::new(&tone)),
             // the channel mixer and the calibration primaries, composed (each only when its section is on)
             calib: crate::colorops::scene_colour_matrix(s),
             shadow_tint: if calibration { (s.calibration.shadows_tint / 100.0) as f32 } else { 0.0 },
-            tone: base_tone(s, info, peak),
-            rgb_tone: profile_rgb || crate::default_tone::for_source(s, info).is_some(),
+            tone,
+            rgb_tone,
             light: crate::light_v3::LightOps::new(s, info),
             cube,
             table,
@@ -709,7 +734,7 @@ pub fn base_tone(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> ToneMap {
         },
         // V17, with Whites moved out of the tone map: the curve stage applies Whites (`crate::curve_stage`). A raw
         // whose profile has no tone curve gets the fitted default curve (`crate::default_tone`) instead of its own.
-        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 => {
+        Process::V18 | Process::V19 | Process::V22 | Process::V23 | Process::V24 | Process::V26 | Process::V28 => {
             match crate::default_tone::for_source(s, info).or(info.camera_tone.filter(|_| info.raw)) {
                 Some(curve) => ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
                 None if info.raw => ToneMap::rolloff_hdr(l.contrast, 0.0, l.blacks, peak),
@@ -904,7 +929,7 @@ fn finish_pixels<const GLOBAL_ONLY: bool, T: Copy + Default + Send>(
             // Lightroom's chain (per channel, with its Highlights / Shadows)
             let mut d = match &fp.proraw {
                 Some(map) => proraw_tone(map, fp.lr_hs.as_ref(), c, base),
-                None => luminance_tone(&fp.tone, c, peak, fp.rgb_tone),
+                None => luminance_tone(fp, c),
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
@@ -1219,13 +1244,101 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
     (color, log_luminance)
 }
 
+/// The derivative of x*k(x) is linear on each interval, so its extrema
+/// are at the two ends. Compute them once to skip the search on safe rays.
+/// Past the last knot the slope is the final scale itself.
+fn chroma_slopes(tone: &ToneMap) -> [f32; 2] {
+    let mut rise = tone.chroma_lut()[crate::tone::CHROMA_N - 1];
+    let mut fall = 0.0f32;
+    for (i, k) in tone.chroma_lut().windows(2).enumerate() {
+        let delta = k[1] - k[0];
+        let left = k[0] + i as f32 * delta;
+        let right = k[1] + (i + 1) as f32 * delta;
+        rise = rise.max(left).max(right);
+        fall = fall.max(-left).max(-right);
+    }
+    [rise, fall]
+}
+
+/// Process V28. On a fixed ray each channel is o + r*q(o), with r = channel/Y - 1
+/// and q(o) = o*k(o) for the fitted scale k. The bound is taken against linear
+/// sRGB, s = reference*r, whatever the destination: R = 1/max(-s) and F = 1/max(s).
+/// While a colour is inside sRGB's lower boundary (k <= R) q may rise no faster
+/// than R, and outside it k may not rise. While it is inside sRGB's top
+/// (q/(P-o) <= F, P the peak) q may fall no faster than F, and outside it q/(P-o)
+/// may not fall. The result is the greatest q at or below the fit that satisfies
+/// both ([`chroma_envelope`]), then V26's highlight roll on the working channels.
+///
+/// Guarantee: after [`gamut_map_to`] into any destination containing sRGB, no
+/// channel falls as o rises. There is no black floor and no clip to that gamut
+/// here, so colours the destination cannot hold stay out of gamut until that map
+/// (and soft-proof warnings see them). Later edits can reorder channels.
+///
+/// Work in node units on both axes. Keep in sync with finish.wgsl.
+#[inline]
+fn monotone_chroma(tone: &ToneMap, bound: &ChromaBound, ray: [f32; 3], o: f32, peak: f32) -> [f32; 3] {
+    let s = mul3(&bound.reference, ray);
+    let rise = 1.0 / (-s[0].min(s[1]).min(s[2])).max(1e-9);
+    let fall = 1.0 / s[0].max(s[1]).max(s[2]).max(1e-9);
+    let n = (crate::tone::CHROMA_N - 1) as f32;
+    let x = o * n;
+    // Nonnegative weights preserve even a tiny last knot at and above SDR
+    // white. The legacy a + (b - a) * t can round it to zero at t = 1.
+    let knots = tone.chroma_lut();
+    let i = (x as usize).min(crate::tone::CHROMA_N - 2);
+    let f = x.min(n) - i as f32;
+    let mut q = x * ((1.0 - f) * knots[i] + f * knots[i + 1]);
+    if rise < bound.need[0] || fall < bound.need[1] {
+        q = chroma_envelope(knots, q, x, peak * n, rise, fall);
+    }
+    q = q.min((peak - o).max(0.0) * n / ray[0].max(ray[1]).max(ray[2]).max(1e-9));
+    ray.map(|r| o + r * (q / n))
+}
+
+/// The greatest q at x, at most `fit`, under [`monotone_chroma`]'s rule; `p` is the
+/// peak, all in node units. Every t left of x bounds q by
+/// max(q(t) + rise*(x-t), x*k(t)), every t right of it by
+/// max(q(t) + fall*(t-x), (p-x)*q(t)/(p-t)). With k >= 0 the least of these over
+/// an interval is at a node, except where q' = rise on a rising interval left of x:
+/// the two arms of a max slope the same way where they cross, q/(p-t) has no
+/// minimum inside an interval, and q' cannot be -fall where k rises. Past the last
+/// node k is constant and adds no bound.
+fn chroma_envelope(knots: &[f32], fit: f32, x: f32, p: f32, rise: f32, fall: f32) -> f32 {
+    let mut q = fit;
+    let mut prev = 0.0;
+    for (j, &k) in knots.iter().enumerate() {
+        let t = j as f32;
+        if x > t {
+            q = q.min((t * k + (x - t) * rise).max(x * k));
+        } else if t < p {
+            // (at t = p the second arm is unbounded)
+            q = q.min((t * k + (t - x) * fall).max((p - x) * (t * k) / (p - t)));
+        }
+        let delta = k - prev;
+        if j > 0 && delta > 0.0 && x > t - 1.0 {
+            // At t-u, q' = k + (t - 2u)*delta.
+            let u = (k + t * delta - rise) / (2.0 * delta);
+            if u > 0.0 && u < 1.0 && x >= t - u {
+                // (k < rise there, so the first arm is the larger one)
+                q = q.min((t - u) * (k - u * delta) + (x - (t - u)) * rise);
+            }
+        }
+        prev = k;
+    }
+    q
+}
+
 /// The tone map on luminance, with the curve's chroma scale and desaturation above `peak`.
-fn luminance_tone(tone: &ToneMap, c: [f32; 3], peak: f32, rgb: bool) -> [f32; 3] {
+fn luminance_tone(fp: &FinishParams, c: [f32; 3]) -> [f32; 3] {
+    let (tone, peak) = (&fp.tone, fp.peak);
     let yl = luminance_2020(c);
     let o = tone.apply(yl);
+    if let Some(bound) = &fp.chroma_bound {
+        return if yl > 1e-9 { monotone_chroma(tone, bound, c.map(|v| v / yl - 1.0), o, peak) } else { [0.0; 3] };
+    }
     // V18's fitted default curve and V23's imported profile curve apply hue preserving on linear ProPhoto
     // channels ([`FinishParams::rgb_tone`]) instead of scaling by the luminance change
-    let mut d = if rgb {
+    let mut d = if fp.rgb_tone {
         crate::default_tone::rgb_tone(c, |v| tone.apply(v))
     } else if yl > 1e-9 {
         c.map(|v| v * o / yl)
@@ -1739,6 +1852,107 @@ mod tests {
     /// Every process before V13, which renders global Shadows, negative Texture and the Global wheel as before.
     fn before_v13() -> impl Iterator<Item = Process> {
         Process::ALL.into_iter().filter(|p| *p < Process::V13)
+    }
+
+    #[test]
+    fn hdr_chroma_keeps_a_small_last_scale_on_saturated_rays() {
+        let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
+        let mut k = [4.0; 8];
+        k[7] = 1e-7;
+        let curve = crate::tone::CameraTone::new(knots).unwrap().with_chroma(k).unwrap();
+        let tone = ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, 4.0);
+        // Signed wide-gamut RGB with very little luminance. At the final knot,
+        // 4 + (1e-7 - 4) rounds to zero and loses the red contribution.
+        let ray = [1e6, -1e6 * (0.2627 / 0.678), 0.0];
+        let bound = ChromaBound::new(&tone);
+        let at = |o| monotone_chroma(&tone, &bound, ray, o, 4.0);
+        for space in OutputSpace::ALL {
+            let m = space.from_working();
+            let shown = |o| gamut_map_to(mul3(&m, at(o)), space.luma(), 4.0).0;
+            let mut prev = shown(0.75);
+            for i in 1..=256 {
+                let c = shown(0.75 + i as f32 / 512.0);
+                assert!(prev.iter().zip(c).all(|(a, b)| b >= a - 2e-6), "{space:?} {i}: {prev:?} to {c:?}");
+                prev = c;
+            }
+        }
+        assert!((at(1.0)[0] - 1.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn chroma_preserves_valid_scales_and_bounds_the_whole_interval() {
+        let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
+        let curve = crate::tone::CameraTone::new(knots).unwrap();
+        // A rising scale with the minimum of q(t) - rise*t strictly between
+        // nodes. Checking the knots alone would leave a reversal here.
+        let curve = curve.with_chroma([0.6, 0.6, 0.6, 0.6, 0.7, 1.0, 0.1, 1.3]).unwrap();
+        let tone = ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, 4.0);
+        let bound = ChromaBound::new(&tone);
+        let spaces = OutputSpace::ALL.map(|space| (space, space.from_working(), space.luma()));
+        for rgb in [[1.0, 1.0, 0.1], [1.0, 0.4, 0.2], [0.1, 0.2, 1.0], [1.0, 0.1, -0.1], [0.98, 1.0, 1.01]] {
+            let ray = rgb.map(|v| v / luminance_2020(rgb) - 1.0);
+            let mut previous = [[0.0f32; 3]; OutputSpace::ALL.len()];
+            for i in 0..=4096 {
+                let o = i as f32 / 1024.0;
+                let c = monotone_chroma(&tone, &bound, ray, o, 4.0);
+                for ((space, m, luma), prev) in spaces.iter().zip(&mut previous) {
+                    let out = gamut_map_to(mul3(m, c), *luma, 4.0).0;
+                    assert!(prev.iter().zip(out).all(|(a, b)| b >= a - 4e-6), "{rgb:?} {space:?} at {o}: {prev:?} to {out:?}");
+                    *prev = out;
+                }
+                assert!((luminance_2020(c) - o).abs() < 2e-6);
+                if rgb[0] == 0.98 && o < 3.5 {
+                    for (v, r) in c.into_iter().zip(ray) {
+                        assert!((v - o * (1.0 + r * tone.chroma_scale(o))).abs() < 1e-6);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The search visits a few t per interval; its result is the greatest q under
+    /// the rule over every t, never above the fit, and the fit for a constant k.
+    #[test]
+    fn chroma_envelope_matches_a_dense_search_over_every_t() {
+        let scale = |k: &[f32; 8], t: f32| {
+            let i = (t as usize).min(6);
+            let f = t.min(7.0) - i as f32;
+            (1.0 - f) * k[i] + f * k[i + 1]
+        };
+        let fits = [
+            [1.15, 1.1, 1.05, 1.0, 0.9, 0.55, 0.45, 0.8],
+            [1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 0.2, 0.1],
+            [0.6, 0.6, 0.6, 0.6, 0.7, 1.0, 0.1, 1.3],
+            [0.2, 2.0, 0.3, 1.8, 0.2, 1.5, 0.1, 0.0],
+            [0.7; 8],
+        ];
+        for k in fits {
+            // past the last node no t adds a bound
+            let grid: Vec<(f32, f32)> = (0..=14_000).map(|i| i as f32 / 2000.0).map(|t| (t, scale(&k, t))).collect();
+            // the peak in node units: SDR and 2 stops of HDR
+            for p in [7.0f32, 28.0] {
+                for (rise, fall) in [(0.6, 0.4), (1.1, 1.0), (2.5, 0.2)] {
+                    for j in 1..40 {
+                        let x = p * j as f32 / 40.0;
+                        let fit = x * scale(&k, x);
+                        let dense = grid.iter().fold(fit, |q, &(t, kt)| {
+                            if t <= x {
+                                q.min((t * kt + (x - t) * rise).max(x * kt))
+                            } else if t < p {
+                                q.min((t * kt + (t - x) * fall).max((p - x) * (t * kt) / (p - t)))
+                            } else {
+                                q
+                            }
+                        });
+                        let q = chroma_envelope(&k, fit, x, p, rise, fall);
+                        assert!(q <= fit && q <= dense + 1e-4 && q >= dense - 5e-3, "{k:?} {p} {rise} {fall} at {x}: {q} vs {dense}");
+                        if k == [0.7; 8] {
+                            assert!(q >= fit - 1e-5 * fit, "constant scale at {x}: {q} vs {fit}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

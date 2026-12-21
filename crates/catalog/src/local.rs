@@ -354,6 +354,7 @@ impl Op {
             | Op::Relink { id, .. }
             | Op::SetContent { id, .. }
             | Op::SetEmbeddedLens { id, .. }
+            | Op::SetDngOrigin { id, .. }
             | Op::SetLensChecked { id, .. }
             | Op::SetSidecarReadProfile { id, .. }
             | Op::SetAsShotWb { id, .. }

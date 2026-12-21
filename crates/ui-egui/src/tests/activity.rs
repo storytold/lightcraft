@@ -880,6 +880,34 @@ fn immediate_library_commands_and_auto_sync_show_completion() {
     assert!(h.app.ui.toast.is_none());
 }
 
+#[test]
+fn a_stopped_preview_build_reports_progress_and_failures() {
+    use lightcraft_engine::cmd::previews::PreviewBuild;
+    use std::sync::{Arc, atomic::Ordering};
+
+    let mut h = activity_only();
+    let ctx = h.view.ctx.clone();
+    for (what, background, failed) in [("", false, 1), ("smart previews", false, 1), ("", true, 0)] {
+        let mut build = PreviewBuild::default();
+        build.total = 7;
+        build.what = what;
+        build.background = background;
+        build.done.store(3, Ordering::Relaxed);
+        build.failed.store(failed, Ordering::Relaxed);
+        let build = Arc::new(build);
+        h.app.session.preview_build = Some(build.clone());
+
+        h.app.session.execute("library.cancelPreviews", &json!({})).unwrap();
+        build.finished.store(true, Ordering::Release);
+        h.app.tick_preview_builds(&ctx);
+
+        let toast = h.app.ui.toast.take().expect("a stopped explicit build reports its progress").0;
+        let label = if what.is_empty() { "previews" } else { what };
+        assert!(toast.starts_with(&format!("Stopped ({label}): 3 photos processed")), "{toast}");
+        assert_eq!(toast.contains("1 couldn't be rendered"), failed > 0);
+    }
+}
+
 /// Given a preview build running and another waiting in line behind it, then the stack shows the running build only,
 /// and the waiting one starts by itself, in a frame, when the build ahead of it ends.
 #[test]
