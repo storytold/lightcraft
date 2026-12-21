@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Lightroom catalog imports clear stale edits
+
+- When the import applies an edited photo's catalog develop settings, omitted sliders, masks and crop return to
+  their defaults. This clears stale values from cached XMP, file sidecars and existing records. If the catalog
+  supplies an invalid or deferred crop, the import keeps the crop it already has and applies the remaining
+  settings. Cached XMP still supplies metadata and heal and clone spots. For edited photos without readable
+  develop settings, the import continues to use the cached XMP when available.
+
 ### Leaving a text field saves your edit
 - Edits to Info, Copyright, Creator, the Auto Import album, slideshow text and template names, and effect preset
   names now save even when you hide the field, switch libraries, close the window or quit. Press Esc to cancel.
