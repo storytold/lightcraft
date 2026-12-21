@@ -1195,26 +1195,31 @@ fn sync_with_system_takes_the_host_default_until_a_language_is_picked() {
     use crate::control::{ControlRequest, Outcome};
     use crate::state::UiState;
     set_default_language(Locale::De);
-    let read = |saved: &str| serde_json::from_str::<UiState>(saved).unwrap().sanitized();
+    // The host's answer is whatever `default_language` gives: `LIGHTCRAFT_LANGUAGE`, when the
+    // environment sets it, wins over the installed German. The saved language is one that differs.
+    let host = default_language();
+    let other = if host == Locale::Fr { Locale::Es } else { Locale::Fr };
+    let read = |saved: serde_json::Value| serde_json::from_str::<UiState>(&saved.to_string()).unwrap().sanitized();
 
     // Given settings saved while syncing, the language is the system's now, not the one beside it
-    let synced = read(r#"{"language":"fr","followSystemLanguage":true}"#);
+    let synced = read(serde_json::json!({"language": other, "followSystemLanguage": true}));
     assert!(synced.follow_system_language);
-    assert_eq!(synced.language, Locale::De);
+    assert_eq!(synced.language, host);
     // And an older build's file, without the flag, keeps its explicit language
-    let explicit = read(r#"{"language":"fr"}"#);
+    let explicit = read(serde_json::json!({"language": other}));
     assert!(!explicit.follow_system_language);
-    assert_eq!(explicit.language, Locale::Fr);
+    assert_eq!(explicit.language, other);
     // And the flag is written only while on (an older build reads the same file as before)
     assert!(!serde_json::to_string(&explicit).unwrap().contains("followSystemLanguage"));
     let saved = serde_json::to_string(&synced).unwrap();
-    assert!(saved.contains(r#""followSystemLanguage":true"#) && saved.contains(r#""language":"de""#), "{saved}");
+    let host_json = format!(r#""language":{}"#, serde_json::to_string(&host).unwrap());
+    assert!(saved.contains(r#""followSystemLanguage":true"#) && saved.contains(&host_json), "{saved}");
 
     // And a fresh install, with no file, syncs from the start: its first language is the system's
     // by default, not a choice, so a later change of the system's language is followed
     let fresh = UiState::default();
     assert!(fresh.follow_system_language);
-    assert_eq!(fresh.language, Locale::De);
+    assert_eq!(fresh.language, host);
     assert!(serde_json::to_string(&fresh).unwrap().contains(r#""followSystemLanguage":true"#));
 
     let ctx = egui::Context::default();
@@ -1225,12 +1230,13 @@ fn sync_with_system_takes_the_host_default_until_a_language_is_picked() {
         assert_eq!(reply["ok"], true, "{reply}");
     };
     // When the control channel turns it on, the language follows the host at once
-    app.ui.language = Locale::Fr;
+    app.ui.language = other;
     app.ui.follow_system_language = false;
     set(&mut app, serde_json::json!({"followSystemLanguage": true}));
-    assert_eq!((app.ui.language, language()), (Locale::De, Locale::De));
+    assert_eq!((app.ui.language, language()), (host, host));
     // And no language's menu command is checked while it is on
     assert_eq!(crate::menubar::checked(&app, "app.language.german"), Some(false));
+    assert_eq!(crate::menubar::checked(&app, "app.language.french"), Some(false));
     // When a language is picked by its command, the sync is off and that language is kept
     app.run("app.language.french", serde_json::json!({})).unwrap();
     assert!(!app.ui.follow_system_language);

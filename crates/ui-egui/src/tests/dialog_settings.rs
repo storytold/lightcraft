@@ -395,20 +395,24 @@ fn each_tab_remembers_how_far_it_was_scrolled() {
 fn the_language_row_can_go_back_to_the_system_s_language() {
     // Given the system's language is Russian and a language chosen in Settings ▸ General
     crate::i18n::set_default_language(crate::i18n::Locale::Ru);
+    // (`LIGHTCRAFT_LANGUAGE`, when the environment sets it, wins over the installed default)
+    let host = crate::i18n::default_language();
+    // and a chosen language that is not the system's
+    let chosen = if host == crate::i18n::Locale::De { crate::i18n::Locale::Fr } else { crate::i18n::Locale::De };
     let mut h = demo([1600.0, 1000.0]);
     show(&mut h, "general");
     let picker = crate::i18n::Locale::for_picker();
     // (the first choice is Sync with System, so the languages follow it)
-    let german = 1 + picker.iter().position(|l| *l == crate::i18n::Locale::De).unwrap();
-    assert_eq!(h.request("ui.clickWidget", json!({"id": format!("button:settingsLanguage-{german}")}), T)["ok"], true);
+    let index = 1 + picker.iter().position(|l| *l == chosen).unwrap();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": format!("button:settingsLanguage-{index}")}), T)["ok"], true);
     h.settle(T);
-    assert_eq!((h.app.ui.language, h.app.ui.follow_system_language), (crate::i18n::Locale::De, false));
+    assert_eq!((h.app.ui.language, h.app.ui.follow_system_language), (chosen, false));
     // When Sync with System is chosen
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:settingsLanguage-0"}), T)["ok"], true);
     h.settle(T);
     // Then the language is the system's at once, and the choice is remembered
-    assert_eq!((h.app.ui.language, h.app.ui.follow_system_language), (crate::i18n::Locale::Ru, true));
-    assert_eq!(crate::i18n::language(), crate::i18n::Locale::Ru);
+    assert_eq!((h.app.ui.language, h.app.ui.follow_system_language), (host, true));
+    assert_eq!(crate::i18n::language(), host);
     let saved = serde_json::to_string(&h.app.ui).unwrap();
     assert!(saved.contains(r#""followSystemLanguage":true"#), "{saved}");
     crate::i18n::set_language(crate::i18n::Locale::En);
