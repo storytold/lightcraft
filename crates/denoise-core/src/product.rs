@@ -160,7 +160,10 @@ pub fn write(path: &Path, img: &Rgb32f, key: &str) -> Result<(), ProductError> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut f = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        // a new temp file: an entry already under the name (a link planted in the cache folder
+        // would be written through) is removed, never opened
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?);
         f.write_all(MAGIC)?;
         f.write_all(&[VERSION, 0, 0, 0])?;
         f.write_all(&(header.len() as u32).to_le_bytes())?;
@@ -175,6 +178,46 @@ pub fn write(path: &Path, img: &Rgb32f, key: &str) -> Result<(), ProductError> {
         f.flush()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Copy the product at `from`, made from `from_key`, to `to` under `to_key`: the same picture for a photo whose raw
+/// data are unchanged under another identity. Only the header's key is rewritten; the strips are copied as they
+/// are. A reader never sees half a file (it goes through a temporary file next to `to`).
+pub fn rekey(from: &Path, to: &Path, from_key: &str, to_key: &str) -> Result<(), ProductError> {
+    let mut input = std::io::BufReader::new(std::fs::File::open(from)?);
+    let Start { header, table, expected_len } = read_start(&mut input)?;
+    if header.key != from_key {
+        return Err(ProductError::Stale);
+    }
+    if std::fs::metadata(from)?.len() != expected_len {
+        return Err(ProductError::Format("the file is not the length its header says".into()));
+    }
+    let header = serde_json::to_vec(&Header { key: to_key.to_string(), ..header }).map_err(|e| ProductError::Format(e.to_string()))?;
+    let tmp = to.with_extension("tmp");
+    let result = (|| -> Result<(), ProductError> {
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?);
+        f.write_all(MAGIC)?;
+        f.write_all(&[VERSION, 0, 0, 0])?;
+        f.write_all(&(header.len() as u32).to_le_bytes())?;
+        f.write_all(&header)?;
+        for (len, crc) in &table {
+            f.write_all(&(*len as u32).to_le_bytes())?;
+            f.write_all(&crc.to_le_bytes())?;
+        }
+        std::io::copy(&mut input, &mut f)?;
+        f.flush()?;
+        drop(f);
+        std::fs::rename(&tmp, to)?;
         Ok(())
     })();
     if result.is_err() {
@@ -459,11 +502,43 @@ mod tests {
         std::env::temp_dir().join(format!("lc-denoise-{name}-{}.lcdn", std::process::id()))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_under_the_temp_name_is_not_written_through() {
+        let p = temp("planted");
+        let victim = temp("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        let _ = std::fs::remove_file(p.with_extension("tmp"));
+        std::os::unix::fs::symlink(&victim, p.with_extension("tmp")).unwrap();
+        write(&p, &picture(16, 4), "k").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert!(read_header_at(&p).is_ok());
+        for f in [p, victim] {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
     fn picture(w: usize, h: usize) -> Rgb32f {
         Rgb32f {
             width: w,
             height: h,
             data: (0..w * h).map(|i| [(i % w) as f32 / w as f32, (i / w) as f32 / h as f32, 0.001 + 0.5 * ((i % 7) as f32 / 7.0)]).collect(),
+        }
+    }
+
+    #[test]
+    fn a_rekeyed_product_reads_under_its_new_key_only() {
+        let img = picture(40, 300);
+        let (from, to) = (temp("rekey-from"), temp("rekey-to"));
+        write(&from, &img, "old").unwrap();
+        assert!(matches!(rekey(&from, &to, "other", "new"), Err(ProductError::Stale)));
+        assert!(!to.exists());
+        rekey(&from, &to, "old", "new").unwrap();
+        assert!(is_current(&to, "new") && !is_current(&to, "old"));
+        assert!(is_current(&from, "old"), "the original product is left as it was");
+        assert_eq!(read(&to, "new", 1).unwrap().data, read(&from, "old", 1).unwrap().data);
+        for f in [from, to] {
+            let _ = std::fs::remove_file(f);
         }
     }
 

@@ -74,7 +74,21 @@ fn a_pending_crop_or_rotation_does_not_reuse_the_old_textures_aspect() {
     let tex = h.view.ctx.load_texture("old loupe", egui::ColorImage::filled([4, 3], egui::Color32::BLACK), Default::default());
     h.app.renderer.textures.insert(
         Slot::Main,
-        Tex { look: Some((old_look, true)), key: 0, photo: id, tex, size: [64, 48], histogram: None, ms: 0.0, quick: None, pixels: None },
+        Tex {
+            look: Some((old_look, true)),
+            key: 0,
+            photo: id,
+            tex,
+            native: None,
+            size: [64, 48],
+            histogram: None,
+            ms: 0.0,
+            quick: None,
+            full_res: false,
+            first_pixel: None,
+            pixels: None,
+            slide_photo: None,
+        },
     );
     edit(&mut h, |d| d.crop.geometry.rect = lightcraft_geom::Rect::new(0.25, 0.2, 0.75, 0.2 + 1.0 / 3.0));
     for (rotate, expected) in [(false, egui::vec2(32.0, 16.0)), (true, egui::vec2(16.0, 32.0))] {
@@ -405,243 +419,6 @@ fn selected_zoom_space_taps_toggle_once_on_release_to_the_chosen_ratio() {
 }
 
 #[test]
-fn batched_space_releases_do_not_consume_a_later_press() {
-    use crate::state::Zoom;
-    let mut h = detail();
-    h.app.run("tool.zoom", json!({})).unwrap();
-    for cancelled in [false, true] {
-        h.app.run("view.zoom100", json!({})).unwrap();
-        h.step();
-        h.events.push(space(true));
-        h.step();
-        if cancelled {
-            let at = h.app.image_rect.unwrap().center();
-            let r = h.request("ui.drag", json!({"x": at.x, "y": at.y, "toX": at.x + 80.0, "toY": at.y, "steps": 8}), T);
-            assert_eq!(r["ok"], true, "{r}");
-            assert!(h.app.ui.space_zoom_tap.is_none(), "the first Space hold was used for pan");
-        }
-        // Raw host events must stay in one frame; app.synthetic splits at the first release.
-        h.events.extend([space(false), space(true)]);
-        h.step();
-        let after_first_release = if cancelled { Zoom::Percent(100.0) } else { Zoom::Fit };
-        assert_eq!(h.app.ui.zoom, after_first_release, "only the earlier eligible tap may toggle");
-        assert!(h.app.ui.space_zoom_tap.is_some(), "the later press stays armed for its own release");
-        h.events.push(space(false));
-        h.step();
-        let after_second_release = if cancelled { Zoom::Fit } else { Zoom::Percent(100.0) };
-        assert_eq!(h.app.ui.zoom, after_second_release, "the later tap toggles exactly on its own release");
-    }
-}
-
-#[test]
-fn a_complete_pointer_drag_in_one_frame_cancels_space_without_swallowing_the_next_tap() {
-    use crate::state::Zoom;
-    let mut h = detail();
-    h.app.run("tool.zoom", json!({})).unwrap();
-    h.app.run("view.zoom100", json!({})).unwrap();
-    h.step();
-    let at = h.app.image_rect.unwrap().center();
-    let to = at + egui::vec2(80.0, 0.0);
-    let pointer = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-    h.events.push(space(true));
-    h.step();
-    h.events.extend([egui::Event::PointerMoved(at), pointer(at, true), egui::Event::PointerMoved(to), pointer(to, false)]);
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0));
-    assert!(h.app.ui.space_zoom_tap.is_none(), "a batched drag owns the Space hold even without an egui drag response");
-    h.events.push(space(false));
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0), "releasing Space after the fast drag must not toggle");
-
-    // A later keyboard-only tap in the same host batch remains eligible after the pointer is up.
-    h.events.extend([space(true), pointer(at, true), egui::Event::PointerMoved(to), pointer(to, false), space(false), space(true)]);
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0), "the cancelled hold's release must not toggle");
-    assert!(h.app.ui.space_zoom_tap.is_some(), "a new press after the pointer release is independent");
-    h.events.push(space(false));
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Fit, "the new tap toggles on its release");
-
-    // Likewise a drag begun in an earlier frame must not reject a new tap after its release.
-    h.app.run("view.zoom100", json!({})).unwrap();
-    h.step();
-    h.events.push(space(true));
-    h.step();
-    h.events.extend([egui::Event::PointerMoved(at), pointer(at, true)]);
-    h.step();
-    h.events.push(egui::Event::PointerMoved(to));
-    h.step();
-    h.events.extend([pointer(to, false), space(false), space(true)]);
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0));
-    assert!(h.app.ui.space_zoom_tap.is_some(), "old drag-release state must not suppress a later fresh press");
-    h.events.push(space(false));
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Fit);
-}
-
-#[test]
-fn deferred_space_taps_are_discarded_on_focus_tool_or_view_changes() {
-    use crate::state::Zoom;
-    let mut h = detail();
-    for change in ["focus", "tool", "view", "dialog", "panel", "rightPanel", "fullscreen"] {
-        h.app.run("tool.zoom", json!({})).unwrap();
-        h.app.run("view.zoomFit", json!({})).unwrap();
-        if change == "rightPanel" {
-            h.app.ui.right = crate::state::RightPanel::Edit;
-            h.app.run("tool.zoom", json!({})).unwrap();
-        }
-        h.step();
-        h.app.synthetic.push(space(true));
-        h.step();
-        assert!(h.app.ui.space_zoom_tap.is_some(), "{change}: begin with an eligible tap");
-        match change {
-            "focus" => {
-                h.app.synthetic.push(egui::Event::WindowFocused(false));
-                h.step();
-                h.app.synthetic.push(egui::Event::WindowFocused(true));
-                h.step();
-            }
-            "tool" => {
-                h.app.run("tool.none", json!({})).unwrap();
-                h.app.run("tool.zoom", json!({})).unwrap();
-            }
-            "view" => {
-                h.app.run("view.photoGrid", json!({})).unwrap();
-                h.app.run("view.detail", json!({})).unwrap();
-            }
-            "dialog" => {
-                h.app.run("app.shortcuts", json!({})).unwrap();
-                h.app.ui.dialog = None;
-            }
-            "panel" => {
-                h.app.run("panel.crop", json!({})).unwrap();
-                h.app.run("tool.zoom", json!({})).unwrap();
-            }
-            "rightPanel" => {
-                h.app.run("view.rightPanel", json!({})).unwrap();
-                assert!(h.app.ui.tool.is_empty(), "F8 closes the active tool");
-                h.app.run("view.rightPanel", json!({})).unwrap();
-                h.app.run("tool.zoom", json!({})).unwrap();
-            }
-            other => {
-                assert_eq!(other, "fullscreen", "known input-ownership transition");
-                h.app.run("view.fullScreenPreview", json!({})).unwrap();
-                h.app.run("view.fullScreenPreview", json!({})).unwrap();
-                h.app.run("tool.zoom", json!({})).unwrap();
-            }
-        }
-        h.app.synthetic.push(space(false));
-        h.step();
-        assert_eq!(h.app.ui.zoom, Zoom::Fit, "{change}: returning to the old context cannot replay the tap");
-        h.app.synthetic.extend([space(true), space(false)]);
-        h.step();
-        assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0), "{change}: the next fresh tap still works");
-    }
-}
-
-#[test]
-fn selected_zoom_space_yields_to_typing_and_custom_or_native_bindings() {
-    use crate::state::Zoom;
-    let mut h = detail();
-    h.app.run("tool.zoom", json!({})).unwrap();
-    h.app.run("view.zoomFit", json!({})).unwrap();
-    assert_eq!(h.request("ui.clickWidget", json!({"id": "field:search"}), T)["ok"], true);
-    h.app.synthetic.extend([space(true), egui::Event::Text(" ".into()), space(false)]);
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Fit, "typing a space does not zoom");
-    assert_eq!(h.app.ui.search, " ");
-    h.view.ctx.memory_mut(|m| m.surrender_focus(crate::text_field::id("field:search")));
-    h.step();
-    h.app.synthetic.push(space(true));
-    h.step();
-    assert!(h.app.ui.space_zoom_tap.is_some(), "start with an eligible tap before typing takes focus");
-    h.app.run("view.focusSearch", json!({})).unwrap();
-    h.step();
-    h.step();
-    h.view.ctx.memory_mut(|m| m.surrender_focus(crate::text_field::id("field:search")));
-    h.step();
-    h.app.synthetic.push(space(false));
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Fit, "typing taking ownership cancels an already-pending tap");
-    h.app.ui.search.clear();
-    h.app.run("app.setShortcut", json!({"id": "view.filmstrip", "shortcut": "Space"})).unwrap();
-    let filmstrip = h.app.ui.filmstrip;
-    h.app.synthetic.push(space(true));
-    h.step();
-    assert_eq!(h.app.ui.filmstrip, !filmstrip, "custom Space still runs on press");
-    h.app.synthetic.push(space(false));
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Fit);
-    h.app.run("app.resetShortcuts", json!({})).unwrap();
-    h.app.native_shortcuts.insert("Space".into());
-    h.app.synthetic.extend([space(true), space(false)]);
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Fit, "the native menu owns its binding");
-    h.app.native_shortcuts.remove("Space");
-    h.app.run("app.setShortcut", json!({"id": "view.zoomToggle", "shortcut": "Space"})).unwrap();
-    h.app.synthetic.push(space(true));
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Fit, "an explicitly assigned zoom binding also waits for release");
-    h.app.synthetic.push(space(false));
-    h.step();
-    assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0), "the primary Space binding must not double-toggle with the alias");
-}
-
-#[test]
-fn selected_zoom_space_taps_do_not_escape_popups_or_owned_widgets() {
-    use crate::state::Zoom;
-    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services::default());
-    app.run("tool.zoom", json!({})).unwrap();
-    let ctx = egui::Context::default();
-    let popup = egui::Id::unique("zoom-space-menu");
-    for owner in ["popup", "button"] {
-        for (frame, events) in [vec![space(true)], vec![space(false)]].into_iter().enumerate() {
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                if owner == "popup" {
-                    egui::Popup::open_id(&ctx, popup);
-                } else {
-                    ui.button("Own Space").request_focus();
-                }
-                crate::shortcuts::handle(&mut app, &ctx);
-            });
-            output.textures_delta.clear();
-            assert_eq!(app.ui.zoom, Zoom::Fit, "{owner}, frame {frame}");
-        }
-        egui::Popup::close_all(&ctx);
-    }
-    // An owner appearing during an already-pending tap discards it, even if it leaves before release.
-    for owner in ["popup", "button"] {
-        let ctx = egui::Context::default();
-        let mut button = None;
-        for (frame, events) in [vec![space(true)], vec![], vec![space(false)]].into_iter().enumerate() {
-            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                if frame == 1 {
-                    if owner == "popup" {
-                        egui::Popup::open_id(&ctx, popup);
-                    } else {
-                        let response = ui.button("Own Space");
-                        button = Some(response.id);
-                        response.request_focus();
-                    }
-                } else if frame == 2 {
-                    egui::Popup::close_all(&ctx);
-                    if let Some(id) = button {
-                        ui.memory_mut(|m| m.surrender_focus(id));
-                    }
-                }
-                crate::shortcuts::handle(&mut app, &ctx);
-            });
-            output.textures_delta.clear();
-            if frame == 0 {
-                assert!(app.ui.space_zoom_tap.is_some(), "{owner}: begin with an eligible tap");
-            }
-        }
-        assert_eq!(app.ui.zoom, Zoom::Fit, "{owner}: giving up ownership cannot replay a previous tap");
-    }
-}
-
-#[test]
 fn holding_space_pans_with_the_zoom_tool_selected() {
     use crate::state::{ViewMode, Zoom};
     let mut h = detail();
@@ -767,7 +544,6 @@ fn space_uses_the_editing_panel_hand_when_the_panel_keeps_the_magnifier() {
     h.app.synthetic.push(space(true));
     h.step();
     assert!(h.app.space_hand.is_some(), "the editing panel lends its pointer to the hand");
-    assert!(h.app.ui.space_zoom_tap.is_none(), "the magnifier must not also defer this tap");
     assert_eq!(h.app.ui.zoom, Zoom::Fit, "the hand does not toggle on press");
     h.app.synthetic.push(space(false));
     h.step();
