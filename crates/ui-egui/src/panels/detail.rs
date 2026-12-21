@@ -19,6 +19,8 @@ mod brush;
 mod crop;
 mod filmstrip;
 mod geometry;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod hidden_preview_tests;
 pub(crate) mod host;
 mod info;
 mod lens_blur;
@@ -297,12 +299,14 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // hovering a preset or profile: the photo with that look, shown instead of the loupe render
     // once it is ready (nothing is committed)
     let hover_key = request_hover(app, &ask, [sw, sh]);
-    if !interacting {
+    // A screenshot can paint a hidden desktop viewport without needing its neighbours.
+    let prepare_neighbours = !interacting && !app.defer_previews(ui.ctx());
+    if prepare_neighbours {
         prefetch_neighbours(app, id, main_area, ppp, texture_side, !crop_tool);
     }
     // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
     request_stand_in(app, id, want, !crop_tool);
-    if !interacting {
+    if prepare_neighbours {
         // (what Settings ▸ Performance lets this mode prepare ahead)
         let prepare = prepare_ahead(app);
         look_ahead(app, id, want.max(8), !crop_tool, prepare);
@@ -1977,7 +1981,14 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
         app.ui.zoom_anim = true;
     }
     if zoomed && resp.dragged() {
-        pan_image(app, canvas, img, resp.drag_delta());
+        let pan = app.ui.pan;
+        let delta = resp.drag_delta();
+        pan_image(app, canvas, img, delta);
+        if delta != egui::Vec2::ZERO && app.ui.pan != pan {
+            // The render requests for this frame used the old pan. Hold them when the new pan is drawn.
+            app.size_hold.extend(resp.ctx.input(|i| i.time));
+            resp.ctx.request_repaint();
+        }
     }
 }
 

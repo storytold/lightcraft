@@ -667,11 +667,28 @@ fn a_gpu_lost_while_running_turns_the_gpu_off_next_time() {
     assert_eq!(gpu_lost_check_at(Some(&m), false), None, "said once");
     // the message box: LightCraft stopped (not "could not open its window"), and why
     let text = stopped_text("its window stopped drawing (the renderer panicked)", Some("device lost (Unknown): Device is lost"));
-    assert!(text.contains("reset the GPU (device lost (Unknown)") && text.contains("renders on the CPU from its next start"), "{text}");
+    assert!(text.contains("device lost (Unknown)") && text.contains("renders on the CPU from its next start"), "{text}");
     assert_eq!(stopped_text("its window stopped drawing", None), "its window stopped drawing");
     let (title, body) = lightcraft_ui_egui::i18n::stopped_message(&text, Some("/logs/lightcraft.log"));
     assert_eq!(title, "LightCraft stopped");
     assert!(body.starts_with("LightCraft stopped unexpectedly: its window stopped drawing") && body.ends_with("/logs/lightcraft.log"), "{body}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An allocation failure reports the available diagnostic and does not trigger a device-loss restart.
+#[test]
+fn gpu_out_of_memory_is_not_reported_as_device_loss() {
+    let d = dir("gpu-oom");
+    let marker = d.join("gpu-lost.marker");
+    let reason = "device error: Out of Memory";
+    assert!(record_gpu_lost(Some(&marker), reason));
+    let notice = gpu_lost_check_at(Some(&marker), false).unwrap();
+    let stopped = stopped_text("its window stopped drawing", Some(reason));
+    for text in [notice, stopped] {
+        assert!(text.contains(reason) && !text.contains("reset") && !text.contains("device was lost"), "{text}");
+    }
+    let payload: Box<dyn std::any::Any + Send> = Box::new("wgpu error: Out of Memory");
+    assert_eq!(lost_device_panic(payload.as_ref(), false), None);
     let _ = std::fs::remove_dir_all(&d);
 }
 

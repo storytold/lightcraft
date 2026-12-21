@@ -269,9 +269,12 @@ walks the drive.
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
-  command (runtime preference; `ui.inspect` → `perf.gpu` shows the adapter), a buffer larger than
-  the device's storage-buffer limit, or a render the device did not complete correctly (see
-  [Limits, failures and the CPU fallback](#limits-failures-and-the-cpu-fallback)).
+  command (runtime preference; `ui.inspect` → `perf.gpu` shows the adapter), a view render (with a
+  stage cache), an overlay, a row, or an auxiliary table larger than the device's storage-buffer
+  limit, or a render the device did not complete correctly (see
+  [Limits, failures and the CPU fallback](#limits-failures-and-the-cpu-fallback)). An export whose
+  frame buffers exceed that limit does not fall back: the GPU finishes it in row bands (see
+  [Limits](#limits-failures-and-the-cpu-fallback)).
 - wasm32: the crate compiles to the CPU fallback (WebGPU needs asynchronous device creation and a
   device shared with the canvas — open item below).
 
@@ -348,13 +351,21 @@ cannot vouch for:
 - **Readback.** The wait has a timeout (60 s); a failed wait, map error or missing map callback
   fails the render (before, a lost device left the readback waiting forever).
 - **Limits.** The device is created with the adapter's limits; every buffer is checked against
-  `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. A render with a
-  buffer over the limit (24 MP RGB f32 = 275 MiB; a 128 MiB WebGPU-default device; many masks)
-  falls back for that render, without a device error. Dispatches stay under 65535 workgroups per
-  dimension (`groups1` folds 1-D kernels onto two axes). Exports over the limit are not tiled:
-  most stages need neighbourhoods tens to hundreds of pixels wide (guided filters at clarity /
-  base radius, dehaze dark channel) and some need global values (airlight percentile), so tiles
-  would need wide overlaps and a two-pass plan — the CPU renders those exports instead.
+  `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. If RGB f32 or the packed mask
+  and chroma planes exceed that limit (24 MP RGB needs 275 MiB on a 128 MiB adapter), ordinary
+  8-bit and float HDR renders without a view's stage cache (exports) prepare the full frame on the CPU. This keeps neighbourhood
+  filters and global values such as dehaze airlight consistent. The GPU finishes one band of
+  rows at a time, using local buffer indices and full-frame coordinates for vignette, grain
+  and dither. The same input buffers are refilled after each checked readback. Mask and
+  detail planes are packed directly at the actual row count, including a short final band.
+  A failed band invalidates the entire result. Different band heights yield identical samples
+  for the same preparation. Whole-frame GPU preparation can round differently from CPU
+  preparation, so comparisons across that boundary use the CPU/GPU tolerances above.
+  A view's render (with a stage cache) is not banded: it falls back to the CPU render, which
+  reuses the cached stages instead of redoing the whole preparation on every slider frame.
+  Host memory still scales with the full frame. Oversized diagnostic overlays, a row that cannot fit, or an oversized auxiliary
+  table still trigger CPU fallback. Dispatches stay under 65535 workgroups per dimension
+  (`groups1` folds 1-D kernels onto two axes).
 - **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage, which
   writes alpha 255 everywhere: any pixel without it means work did not run, and the GPU is not used
   again (`incomplete image`). An entirely black result (n ≥ 4096 pixels) is re-rendered on the CPU
@@ -550,8 +561,12 @@ view shows a GPU-resident draft reads that texture back for the picture (`Screen
 A view's stages keep an uploaded source only up to 96 MB (a Preview-level source); a bigger one (the original a zoom window is cut from) is kept once, outside the views' stages, for all views of the photo (the Before and After windows and every pan share it; the Before window of a Before/After waits at first open until the After's job has handed the original over, or each would decode and upload its own copy) and given back when the app idles with no zoom window on screen (a zoomed view keeps it for its next pan: a 64 MP original is 800 MB to upload again; issue #323: kept per view it counted against the stage budget on every tick of a drag, and not kept every new window uploaded 288 MB again).
 - `library.memory` reports what the engine's caches hold (decoded thumbnail / preview / full-size
   sources, rendered previews) and the GPU renderer's device buffers (allocated, of which pooled
-  and retired); `ui.inspect` → `memory` adds the loupe's stage caches (CPU images, GPU buffers)
-  and the textures.
+  and retired), and beside them the `catalog`: how many photos it holds and the least their
+  records take, which no share of the budget limits. `ui.inspect` → `memory` adds the loupe's
+  stage caches (CPU images, GPU buffers), the textures, and the grid's `thumbnails`: how many
+  pictures, their bytes, the budget (a quarter of the memory budget) past which the ones off
+  screen are dropped (those on screen or asked for in the last two frames stay, over it if need
+  be) and the failures remembered (past 1,024 those of photos off screen are dropped).
 - Heap profile: build `lightcraft-cli` with `--features dhat-heap`; `library.memory` then also
   reports live/peak heap bytes and the run writes `dhat-heap.json` (`LIGHTCRAFT_DHAT_FILE`), whose
   allocation sites at the peak (`t-gmax`) show who holds the memory.
@@ -756,9 +771,10 @@ on the GPU. Settings ▸ Performance ▸ AI masks ▸ Run on: CPU keeps all of i
 ## Open items
 - WebGPU in the browser build (async init, single device per canvas).
 - Sky/Subject heuristics (replaced by the segmenter in M12); the ProRAW local tone map.
-- Tiling for sources / outputs beyond the buffer limit (24 MP+ on WebGPU-default limits, 60 MP+
-  on most desktop adapters; these render on the CPU now): tile with overlap equal to the largest
-  filter radius, with global values (airlight) from a first pass.
+- Streaming or tiled export, and whole-frame GPU preparation, for outputs beyond the buffer limit
+  (24 MP+ on WebGPU-default limits, 60 MP+ on most desktop adapters): these now prepare on the
+  CPU and finish on the GPU in row bands, with host memory still scaling with the frame. Tile with
+  overlap equal to the largest filter radius, with global values (airlight) from a first pass.
 - Integrated GPUs much slower than the CPU (issue #78's GT1): a measured per-device choice of the
   faster path for exports.
 - Large-radius blurs at full size (dehaze dark channel at 24 MP) dominate the export: a summed-area
