@@ -452,6 +452,7 @@ pub struct LightcraftApp {
     pub export_queue: std::collections::VecDeque<export_task::Queued>,
     /// Background file-system work of other commands (Find Missing Photos, auto import…).
     pub tasks: tasks::Tasks,
+    pub(crate) lens_lookup: Option<lens_db::Lookup>,
     /// The files of the last finished background export (`ui.inspect` → `export.last`).
     pub last_export_result: Option<Value>,
     /// The last slideshow export's end has been told (a toast).

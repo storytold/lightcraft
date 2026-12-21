@@ -10,13 +10,42 @@
 //! file-system calls), [`probe`] reads the files without the session, [`apply`] applies the results as LightCraft's
 //! own bookkeeping (journaled, not an undo step). Agents and tests use `library.refreshLensProfiles`.
 
-use lightcraft_catalog::{Catalog, Op, Photo, PhotoId};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+use lightcraft_catalog::{Aspects, Catalog, Op, Photo, PhotoId};
 use lightcraft_develop::LensSource;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
 use crate::media::{FileProbe, ProbeInfo};
 use crate::{Result, Session};
+
+// A pending replacement can also carry one ordinary miss for another database.
+const REPLACEMENT_PENDING: &str = "replacement-pending:";
+
+fn lens_checks(checked: &str) -> (Option<&str>, &str) {
+    match checked.strip_prefix(REPLACEMENT_PENDING) {
+        Some(stamps) => {
+            let (pending, miss) = stamps.split_once('|').unwrap_or((stamps, ""));
+            (Some(pending), miss)
+        }
+        None => (None, checked),
+    }
+}
+
+fn lens_check_value(pending: Option<&str>, miss: &str) -> String {
+    match pending {
+        Some(stamp) if !miss.is_empty() && miss != stamp => format!("{REPLACEMENT_PENDING}{stamp}|{miss}"),
+        Some(stamp) => format!("{REPLACEMENT_PENDING}{stamp}"),
+        None => miss.to_string(),
+    }
+}
+
+pub(crate) fn without_lens_miss(checked: &str) -> Option<String> {
+    let (pending, miss) = lens_checks(checked);
+    (!miss.is_empty()).then(|| lens_check_value(pending, ""))
+}
 
 /// A photo to probe again, and its file when listed (a result for a photo moved meanwhile is dropped).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +60,8 @@ pub struct Missing {
     pub lookup: String,
     /// A routine retry for a partial automatic profile can fill a gap but must never remove an existing correction.
     pub complete_only: bool,
+    /// An unfinished replacement lookup, which can replace or remove an automatic profile.
+    pub replacement: bool,
     /// Listed by a library-wide sweep nobody asked for by photo (`ids` `None`). While the library's format upgrade is
     /// deferred, [`apply`] leaves such a photo alone when its lens data needs that upgrade to be saved, so the sweep
     /// never makes a save write the upgrade (or fail trying); it is listed again once the library is upgraded.
@@ -38,8 +69,8 @@ pub struct Missing {
 }
 
 /// Each photo's virtual copies, gathered in one pass over the catalog.
-fn copies_of(cat: &Catalog) -> std::collections::HashMap<PhotoId, Vec<PhotoId>> {
-    let mut copies: std::collections::HashMap<PhotoId, Vec<PhotoId>> = std::collections::HashMap::new();
+fn copies_of(cat: &Catalog) -> HashMap<PhotoId, Vec<PhotoId>> {
+    let mut copies: HashMap<PhotoId, Vec<PhotoId>> = HashMap::new();
     for p in cat.photos() {
         if let Some(original) = p.copy_of {
             copies.entry(original).or_default().push(p.id);
@@ -48,36 +79,51 @@ fn copies_of(cat: &Catalog) -> std::collections::HashMap<PhotoId, Vec<PhotoId>> 
     copies
 }
 
-/// What a lookup of the file behind `p` keys on, across the photo and its virtual copies (`copies`, from
-/// [`copies_of`]; they share the file, and a reload of either clears the stamps): the file's content and size, the
-/// camera, lens maker, lens and focal length, and the current database profile. A change to any of them makes a lookup
-/// that read the file before it stale.
-fn lookup_key(cat: &Catalog, p: &Photo, copies: &std::collections::HashMap<PhotoId, Vec<PhotoId>>) -> String {
-    let mut family: Vec<&Photo> =
-        std::iter::once(p).chain(copies.get(&p.id).into_iter().flatten().filter_map(|id| cat.photo(*id)).map(|c| &**c)).collect();
-    family.sort_by_key(|p| p.id);
-    family
-        .iter()
-        .map(|p| {
-            let m = &p.meta;
-            format!(
-                "{}|{:?}|{}|{}|{}|{}|{:?}|{:?}",
-                p.id.0,
-                p.content_hash,
-                p.file_size,
-                m.camera,
-                m.lens_make,
-                m.lens,
-                m.focal_mm,
-                p.embedded_lens.as_ref().map(|_| crate::media::lens_key(p))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(";")
+/// A replacement depends only on the original and copies that share its file.
+/// Duplicating existing lookup inputs leaves the key unchanged.
+fn lookup_key(cat: &Catalog, p: &Photo, copies: &HashMap<PhotoId, Vec<PhotoId>>, replacement: bool) -> String {
+    let inputs = lookup_inputs(p);
+    let path = p.library_file();
+    let mut distinct: Vec<_> = copies
+        .get(&p.id)
+        .into_iter()
+        .flatten()
+        .filter_map(|id| cat.photo(*id))
+        .filter(|copy| !replacement || copy.library_file() == path)
+        .map(|copy| lookup_inputs(copy))
+        .filter(|copy| *copy != inputs)
+        .collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let mut key = inputs;
+    for copy in distinct {
+        key.push(';');
+        key.push_str(&copy);
+    }
+    key
+}
+
+fn lookup_inputs(p: &Photo) -> String {
+    let m = &p.meta;
+    format!(
+        "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        p.library_file(),
+        p.content_hash,
+        p.file_size,
+        m.camera,
+        m.lens_make,
+        m.lens,
+        m.focal_mm,
+        p.embedded_lens.as_ref().map(|_| crate::media::lens_key(p))
+    )
 }
 
 fn partial(p: &Photo) -> bool {
     p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database && l.warp.is_some() != l.vignette.is_some())
+}
+
+fn database_profile(p: &Photo) -> bool {
+    p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database)
 }
 
 /// A name match can rule out a second correction without opening the raw. The fit itself depends on the shot.
@@ -127,47 +173,152 @@ pub(crate) fn missing_with(
     ids: Option<&[PhotoId]>,
     again: bool,
     checked: &str,
+    known: impl FnMut(&str, &str, &str) -> Coverage,
+) -> Vec<Missing> {
+    list_missing(cat, ids, again, false, checked, &copies_of(cat), known)
+}
+
+fn list_missing(
+    cat: &Catalog,
+    ids: Option<&[PhotoId]>,
+    again: bool,
+    resume_pending: bool,
+    checked: &str,
+    copies: &HashMap<PhotoId, Vec<PhotoId>>,
     mut known: impl FnMut(&str, &str, &str) -> Coverage,
 ) -> Vec<Missing> {
     // a photo and its virtual copies list the photo once, in library order
-    let mut seen = std::collections::HashSet::new();
-    let mut triples: std::collections::HashMap<(&str, &str, &str), Coverage> = std::collections::HashMap::new();
+    let mut seen = HashSet::new();
+    let mut triples: HashMap<(&str, &str, &str), Coverage> = HashMap::new();
     let sweep = ids.is_none() && !again;
-    let copies = copies_of(cat);
     cat.photos()
         .filter(|p| ids.is_none_or(|ids| ids.contains(&p.id) || p.copy_of.is_some_and(|c| ids.contains(&c))))
         .map(|p| p.copy_of.and_then(|c| cat.photo(c)).map_or(&**p, |orig| &**orig))
         .filter(|p| p.develops_raw())
         .filter(|p| seen.insert(p.id))
-        .filter(|&p| {
+        .filter_map(|p| {
+            let path = p.library_file()?;
             let (camera, lens_make, lens) = (p.meta.camera.as_str(), p.meta.lens_make.trim(), p.meta.lens.trim());
-            if sweep && p.lens_checked == checked {
-                return false;
+            let (pending, miss) = lens_checks(&p.lens_checked);
+            let resume = resume_pending && pending == Some(checked);
+            // An ordinary read can leave an old database profile on a same-file copy even if the root has none.
+            let replacement = (again || resume)
+                && (database_profile(p)
+                    || (p.embedded_lens.is_none() && (pending.is_some() || lens.is_empty()))
+                    || copies
+                        .get(&p.id)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|id| cat.photo(*id))
+                        .any(|copy| copy.library_file() == Some(path) && database_profile(copy)));
+            if sweep && !replacement && miss == checked {
+                return None;
             }
             let mut candidate = || *triples.entry((camera, lens_make, lens)).or_insert_with(|| known(camera, lens_make, lens));
-            match &p.embedded_lens {
-                None => (lens.is_empty() && again) || candidate() != Coverage::Unknown,
-                Some(l) if again => l.source == LensSource::Database,
-                Some(_) => sweep && partial(p) && candidate() == Coverage::WarpAndVignette,
-            }
-        })
-        .filter_map(|p| {
-            p.library_file().map(|path| Missing {
+            let eligible = replacement
+                || match &p.embedded_lens {
+                    None => candidate() != Coverage::Unknown,
+                    Some(_) => sweep && partial(p) && candidate() == Coverage::WarpAndVignette,
+                };
+            eligible.then(|| Missing {
                 id: p.id,
                 path: path.to_string(),
                 checked: checked.to_string(),
-                lookup: lookup_key(cat, p, &copies),
-                complete_only: sweep && p.embedded_lens.is_some(),
+                lookup: lookup_key(cat, p, copies, replacement),
+                complete_only: sweep && !replacement && p.embedded_lens.is_some(),
+                replacement,
                 automatic: ids.is_none(),
             })
         })
         .collect()
 }
 
+type Probed = (Missing, std::result::Result<ProbeInfo, String>);
+
+/// A lens refresh planned once, with bounded reads and journal commits.
+pub struct Plan {
+    remaining: std::vec::IntoIter<Missing>,
+    copies: HashMap<PhotoId, Vec<PhotoId>>,
+    revision: u64,
+}
+
+impl Plan {
+    /// An automatic desktop sweep can resume unfinished replacements for this database.
+    pub fn new(s: &mut Session, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Result<Self> {
+        let copies = copies_of(&s.catalog);
+        let checked = crate::lens_profiles::stamp(db);
+        let again = again && ids.is_none();
+        let items =
+            list_missing(&s.catalog, ids, again, ids.is_none(), &checked, &copies, |camera, lens_make, lens| coverage(db, camera, lens_make, lens));
+        if again {
+            // Record the queue before any worker starts so even batches never handed to a
+            // worker stay eligible when this library is opened again.
+            for batch in items.chunks(crate::import::batch_size()) {
+                let ops: Vec<_> = batch
+                    .iter()
+                    .filter(|item| item.replacement)
+                    .filter_map(|item| {
+                        let p = s.catalog.photo(item.id)?;
+                        let (_, miss) = lens_checks(&p.lens_checked);
+                        let pending = lens_check_value(Some(&checked), miss);
+                        (p.lens_checked != pending).then_some(Op::SetLensChecked { id: item.id, checked: pending })
+                    })
+                    .collect();
+                if !ops.is_empty() {
+                    s.apply_system(Op::Batch { ops })?;
+                }
+            }
+        }
+        Ok(Self { remaining: items.into_iter(), copies, revision: s.catalog.revision })
+    }
+
+    pub fn len(&self) -> usize {
+        self.remaining.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn next_batch(&mut self) -> Vec<Missing> {
+        self.remaining.by_ref().take(crate::import::batch_size()).collect()
+    }
+
+    /// Hand off the next batch, advancing only if the worker actually started.
+    pub fn try_start_batch<E>(&mut self, start: impl FnOnce(Vec<Missing>) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        let count = self.len().min(crate::import::batch_size());
+        start(self.remaining.as_slice()[..count].to_vec())?;
+        self.remaining.by_ref().take(count).for_each(drop);
+        Ok(())
+    }
+
+    pub fn apply(&mut self, s: &mut Session, mut results: Vec<Probed>) -> Result<Vec<PhotoId>> {
+        // A copy can be created or removed while the worker reads. Check for possible membership
+        // changes since our last batch. Our own lens and metadata ops leave membership alone.
+        if s.catalog.revision != self.revision && s.catalog.photos_changed_since(self.revision, Aspects::PRESENCE).is_none_or(|ids| !ids.is_empty()) {
+            self.copies = copies_of(&s.catalog);
+        }
+        // A newer replacement can take over the queue without changing a photo's profile yet.
+        results.retain(|(item, _)| {
+            !item.replacement || s.catalog.photo(item.id).and_then(|p| lens_checks(&p.lens_checked).0) == Some(item.checked.as_str())
+        });
+        let found = apply_with_copies(s, results, &self.copies);
+        self.revision = s.catalog.revision;
+        found
+    }
+}
+
 /// Probe each listed photo's file as Reload would. Doesn't touch the session.
-pub fn probe(probe: &FileProbe, list: Vec<Missing>) -> Vec<(Missing, std::result::Result<ProbeInfo, String>)> {
+pub fn probe(probe: &FileProbe, list: Vec<Missing>) -> Vec<Probed> {
+    probe_batch(probe, list, &AtomicUsize::new(0), &AtomicBool::new(false))
+}
+
+/// Probe a batch off the session, counting attempts and stopping between files. Unread files
+/// return errors just like failed reads, so neither can be marked as checked.
+pub fn probe_batch(probe: &FileProbe, list: Vec<Missing>, done: &AtomicUsize, cancel: &AtomicBool) -> Vec<Probed> {
     let paths: Vec<String> = list.iter().map(|x| x.path.clone()).collect();
-    list.into_iter().zip(crate::import::probe_with(probe, &paths)).collect()
+    list.into_iter().zip(crate::import::probe_all(Some(probe), &paths, done, cancel)).collect()
 }
 
 /// Apply [`probe`]'s results: each photo and its virtual copies get the lens data their file gives now, in one batch
@@ -178,72 +329,77 @@ pub fn probe(probe: &FileProbe, list: Vec<Missing>) -> Vec<(Missing, std::result
 /// lens data the library's journal can't hold before its deferred format upgrade is skipped whole (no lens data, name
 /// or stamp). Returns the photos that gained or
 /// changed a profile.
-pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeInfo, String>)>) -> Result<Vec<PhotoId>> {
+pub fn apply(s: &mut Session, results: Vec<Probed>) -> Result<Vec<PhotoId>> {
+    let copies = copies_of(&s.catalog);
+    apply_with_copies(s, results, &copies)
+}
+
+fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<PhotoId, Vec<PhotoId>>) -> Result<Vec<PhotoId>> {
     let mut ops = Vec::new();
     let mut found = Vec::new();
     let mut changed = Vec::new();
-    // each photo's virtual copies, gathered once for the whole batch (the catalog doesn't change until it's applied)
-    let copies = copies_of(&s.catalog);
     for (item, info) in results {
         let Ok(info) = info else { continue };
         // the photo moved or left the library while its file was read: the result is stale, for its copies too
-        if s.catalog.photo(item.id).and_then(|p| p.library_file()) != Some(item.path.as_str()) {
+        let Some(root) = s.catalog.photo(item.id).filter(|p| p.library_file() == Some(item.path.as_str())) else {
             continue;
-        }
-        // the file's lookup inputs changed while it was read (a reload cleared the stamp): the result read the old
-        // file, so it can't vouch for the new one. Its lens data still applies; only the stamp is withheld.
-        let stale = s.catalog.photo(item.id).is_some_and(|p| lookup_key(&s.catalog, p, &copies) != item.lookup) && !item.lookup.is_empty();
-        // An ordinary retry is additive. Never downgrade a working correction on an incomplete read,
-        // or overwrite a more recent lookup, a manual choice or a copy that now points elsewhere.
-        if item.complete_only && (stale || info.preview_only.is_some()) {
+        };
+        // The file's lookup inputs changed while it was read, so it can't vouch for the new one.
+        let stale = !item.lookup.is_empty() && lookup_key(&s.catalog, root, copies, item.replacement) != item.lookup;
+        let fresh = !stale && info.preview_only.is_none();
+        // Retries of working profiles must leave them and any pending marker alone on a preview-only or stale read.
+        if (item.complete_only || item.replacement) && !fresh {
             continue;
         }
         let incomplete = item.complete_only
             && !info.embedded_lens.as_ref().is_some_and(|l| l.source == LensSource::Database && l.warp.is_some() && l.vignette.is_some());
         let family = std::iter::once(item.id).chain(copies.get(&item.id).into_iter().flatten().copied());
+        let mut root_miss = None;
+        let mut family_complete = true;
         for id in family {
             let Some(p) = s.catalog.photo(id) else { continue };
-            if item.complete_only && !can_complete(p, &item, &info) {
-                // A partial photo whose file changed on disk (another hash or size) can't take this read's data. Stamp it
-                // like a full read that could not complete the profile, or every library open reads the raw again.
-                if partial(p) && p.library_file() == Some(item.path.as_str()) && p.lens_checked != item.checked {
-                    ops.push(Op::SetLensChecked { id, checked: item.checked.clone() });
+            let same_file = p.library_file() == Some(item.path.as_str());
+            let from_database = database_profile(p);
+            if item.replacement && !same_file {
+                continue;
+            }
+            if p.embedded_lens.is_some() && !(from_database && (item.complete_only || item.replacement)) {
+                family_complete &= !(same_file && from_database);
+                if id == item.id && item.replacement {
+                    root_miss = Some(info.embedded_lens.is_none());
                 }
                 continue;
             }
-            // nothing found for a photo without a database profile: a file's own correction is Reload's business
-            let from_database = p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database);
-            if !incomplete && (info.embedded_lens.is_some() || from_database) {
-                let mine = crate::cmd::convert::lens_ops(id, p, &info);
-                if item.automatic && s.library.as_ref().is_some_and(|lib| lib.journal().needs_snapshot_for(&mine)) {
+            let can_apply = !item.complete_only || can_complete(p, &item, &info);
+            if can_apply {
+                let Some(lens_changed) = apply_photo_lookup(s, p, &info, item.automatic, incomplete, &mut ops) else {
+                    family_complete &= !same_file;
                     continue;
-                }
-                if !mine.is_empty() {
-                    ops.extend(mine);
+                };
+                if lens_changed {
                     changed.push(id);
                     if info.embedded_lens.is_some() {
                         found.push(id);
                     }
                 }
+            } else {
+                family_complete &= !(same_file && from_database);
+                // A partial photo whose file changed on disk (another hash or size) can't take this read's data. Stamp it
+                // like a full read that could not complete the profile, or every library open reads the raw again.
+                if !partial(p) {
+                    continue;
+                }
             }
-            let named = info.meta.lens.trim();
-            if p.meta.lens.trim().is_empty() && !named.is_empty() {
-                let mut meta = p.meta.clone();
-                meta.lens = named.to_string();
-                ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+            let missed = !can_apply || incomplete || info.embedded_lens.is_none();
+            if id == item.id {
+                root_miss = Some(missed);
+            } else {
+                record_lookup(p, &item, missed, fresh, can_apply, &mut ops);
             }
-            // read against this database: remembered when it gave nothing, so the next start doesn't read it again.
-            // A preview-only read ran no lookup (the raw couldn't be decoded, so nothing was looked up in the
-            // database): it stamps nothing, so the file is read again once it can be decoded.
-            // A copy relinked to another file wasn't read: its stamp is left as it is.
-            if p.library_file() != Some(item.path.as_str()) {
-                continue;
-            }
-            let checked =
-                if (incomplete || info.embedded_lens.is_none()) && info.preview_only.is_none() && !stale { item.checked.as_str() } else { "" };
-            if p.lens_checked != checked {
-                ops.push(Op::SetLensChecked { id, checked: checked.to_string() });
-            }
+        }
+        // The root's pending replacement includes any database profiles the read left alone on same-file copies.
+        if let Some(missed) = root_miss {
+            record_lookup(root, &item, missed, fresh, family_complete, &mut ops);
         }
     }
     if !ops.is_empty() {
@@ -253,6 +409,44 @@ pub fn apply(s: &mut Session, results: Vec<(Missing, std::result::Result<ProbeIn
         s.media.forget(*id);
     }
     Ok(found)
+}
+
+/// Append lens and name changes. A deferred journal upgrade leaves the photo untouched.
+fn apply_photo_lookup(s: &Session, p: &Photo, info: &ProbeInfo, automatic: bool, incomplete: bool, ops: &mut Vec<Op>) -> Option<bool> {
+    let lens = if incomplete { Vec::new() } else { crate::cmd::convert::lens_ops(p.id, p, info) };
+    if automatic && !lens.is_empty() && s.library.as_ref().is_some_and(|lib| lib.journal().needs_snapshot_for(&lens)) {
+        return None;
+    }
+    let changed = !lens.is_empty();
+    ops.extend(lens);
+    let named = info.meta.lens.trim();
+    if p.meta.lens.trim().is_empty() && !named.is_empty() {
+        let mut meta = p.meta.clone();
+        meta.lens = named.to_string();
+        ops.push(Op::SetMeta { id: p.id, meta: Box::new(meta) });
+    }
+    Some(changed)
+}
+
+fn record_lookup(p: &Photo, item: &Missing, missed: bool, fresh: bool, replacement_complete: bool, ops: &mut Vec<Op>) {
+    if p.library_file() != Some(item.path.as_str()) {
+        return;
+    }
+    let (mut pending, _) = lens_checks(&p.lens_checked);
+    let matching = pending == Some(item.checked.as_str());
+    let settled = fresh && replacement_complete && !(item.complete_only && missed);
+    // A full replacement can supersede an older database's queue. Ordinary reads can only finish a matching one.
+    if (pending.is_some() && !fresh) || (matching && !settled) {
+        return;
+    }
+    if settled && (item.replacement || matching) {
+        pending = None;
+    }
+    let miss = if fresh && missed { item.checked.as_str() } else { "" };
+    let checked = lens_check_value(pending, miss);
+    if p.lens_checked != checked {
+        ops.push(Op::SetLensChecked { id: p.id, checked });
+    }
 }
 
 fn can_complete(p: &Photo, item: &Missing, info: &ProbeInfo) -> bool {

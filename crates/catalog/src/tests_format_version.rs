@@ -633,7 +633,7 @@ fn v13_analysis_loads_unarranged_and_is_upgraded() {
 }
 
 #[test]
-fn upgrades_from_v15_through_v26_preserve_denoiser_choices_and_prior_ignored_faces() {
+fn upgrades_from_v15_through_v27_preserve_denoiser_choices_and_prior_ignored_faces() {
     // Include an intentionally unpinned denoise edit: these earlier builds already migrated the
     // old global model, so opening their catalogs must not ask for it or pin the edit to it.
     let body = r#"{"photos":{
@@ -645,7 +645,7 @@ fn upgrades_from_v15_through_v26_preserve_denoiser_choices_and_prior_ignored_fac
     },"albums":{},"next_photo":3,"next_album":1}"#;
     // From format 16, a lens lookup stamp can appear alongside an earlier feature build's ignored region.
     let lens_record = r#"{"op":"setLensChecked","id":2,"checked":"1:00000000000000ff"}"#;
-    for version in 15..=26 {
+    for version in 15..=27 {
         let snapshot = format!("{{\"format\":\"lightcraft-catalog\",\"version\":{version},\"seq\":0,\"catalog\":{body}}}").into_bytes();
         let store = MemStore::new();
         store.set(SNAPSHOT, snapshot.clone());
@@ -1020,6 +1020,53 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
     }
 }
 
+/// A reader through v26 would lose the raw alias on Add or refuse to replay a DNG origin update.
+#[test]
+fn dng_origins_wait_for_the_snapshot_upgrade_and_replay_together() {
+    let (base, _, _) = legacy_parts();
+    let mut added = (**base.photos().next().unwrap()).clone();
+    let id = added.id;
+    added.dng_origin = Some(Box::new(("raw".into(), "dng".into())));
+    let change = Op::SetDngOrigin { id, origin: added.dng_origin.clone() };
+    for version in [20, 21, 22, 26] {
+        let files = MemStore::new();
+        files.set(SNAPSHOT, snap_at(version, &base, ""));
+        let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+        let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
+        assert!(journal.append(&[Op::AddPhoto { photo: Box::new(added.clone()) }]).is_err());
+        assert!(journal.append(&[Op::Batch { ops: vec![change.clone()] }]).is_err());
+        journal.append(&[Op::SetRating { id, rating: 4 }]).unwrap();
+        drop(journal);
+
+        let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+        assert_eq!((report.upgraded_from, report.replayed), (Some(version), 1));
+        journal.append(std::slice::from_ref(&change)).unwrap();
+        drop(journal);
+        let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
+        assert_eq!(catalog.photo(id).unwrap().dng_origin.as_deref(), Some(&("raw".into(), "dng".into())));
+    }
+}
+
+#[test]
+fn v27_dng_origins_remain_writable_and_survive_the_face_ignore_upgrade() {
+    let (base, _, _) = legacy_parts();
+    let id = base.photos().next().unwrap().id;
+    let origin = Some(Box::new(("raw".into(), "dng".into())));
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(27, &base, ""));
+    let blocked = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, report) = Journal::open(Box::new(blocked)).unwrap();
+    assert_eq!(report.upgraded_from, None);
+    assert!(!journal.needs_snapshot_for_dng_origin());
+    journal.append(&[Op::SetDngOrigin { id, origin: origin.clone() }]).unwrap();
+    drop(journal);
+
+    let (_, catalog, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!((report.upgraded_from, report.replayed), (Some(27), 1));
+    assert_eq!(snapshot_version(&files), u64::from(VERSION));
+    assert_eq!(catalog.photo(id).unwrap().dng_origin, origin);
+}
+
 /// Guard for the version rule (see `journal` → *Format versions*): adding an [`Op`] variant breaks
 /// this match. When it does, bump `journal::VERSION`, add a row to the format table, and add the
 /// variant here under the new version. A version that only adds serialized fields raises
@@ -1066,18 +1113,21 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
             Op::SetLensChecked { .. } => 16,
             Op::SetSourceWb { .. } => 18,
+            Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
             Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
-    /// v27: `RegionKind::IgnoredFace`; v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
+    /// v28: `RegionKind::IgnoredFace`.
+    /// v27: `Photo.dng_origin`.
+    /// v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
     /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
     /// v21 adds `Filter.missing` to saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 27;
-    let newest = since(&Op::SetAlbumPhotoOrder { id: AlbumId(1), order: vec![] });
+    const NEWEST_FIELDS: u32 = 28;
+    let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
@@ -1317,7 +1367,7 @@ fn ignored_face_ops_wait_for_a_current_snapshot_if_the_upgrade_cannot_be_saved()
     use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, VignettePolynomial};
     use lightcraft_meta::RegionKind;
 
-    for version in 18..=26 {
+    for version in 18..=27 {
         let (base, log, _) = legacy_parts();
         let files = MemStore::new();
         files.set(SNAPSHOT, snap_at(version, &base, ""));

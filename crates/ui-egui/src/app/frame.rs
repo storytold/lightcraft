@@ -116,7 +116,7 @@ impl LightcraftApp {
         lightroom_import::tick(self, ctx);
         recheck::tick(self);
         tasks::poll(self, ctx);
-        // after the poll: a lookup that just finished is cleared, so photos queued meanwhile are looked up now
+        // Apply the previous lens lookup batch before scheduling the next one.
         crate::lens_db::tick(self);
         updates_ui::tick(self, ctx);
         self.tick_preview_builds(ctx);

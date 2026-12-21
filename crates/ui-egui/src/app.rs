@@ -221,6 +221,7 @@ impl LightcraftApp {
             export: None,
             export_queue: Default::default(),
             tasks: Default::default(),
+            lens_lookup: None,
             last_export_result: None,
             slideshow_export_reported: true,
             hover_preview: None,
@@ -510,6 +511,23 @@ impl LightcraftApp {
         } else {
             params
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "edit.redo"
+            && let Some(check) = self.session.dng_redo_job()
+        {
+            let generation = self.session.library_generation();
+            crate::tasks::spawn(self, "Checking converted DNG", Some("dngRedo"), check, move |app, ctx, result| {
+                if app.session.library_generation() != generation {
+                    return;
+                }
+                let r = result.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from);
+                app.after_command("edit.redo", &params, &r);
+                if let Err(e) = r {
+                    app.toast_error(ctx, crate::i18n::tr(&e.message));
+                }
+            })?;
+            return Ok(serde_json::json!({"checkingDng": true}));
+        }
         let r = self.session.execute(id, &params).map_err(CommandError::from);
         self.after_command(id, &params, &r);
         r
