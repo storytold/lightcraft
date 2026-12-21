@@ -1123,6 +1123,44 @@ fn a_picture_that_appears_while_its_job_runs_is_ready_only_when_the_job_reports(
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+/// A lossless conversion keeps the raw data under a new content identity: the photo keeps the denoised picture its
+/// model made instead of asking the model again.
+#[test]
+fn convert_to_dng_keeps_the_denoised_picture() {
+    use lightcraft_catalog::Op;
+    let mut x = setup("denoise-convert", true);
+    let id = photo(&x.s);
+    let raw = x.dir.join("nef/ramp.nef");
+    std::fs::create_dir_all(raw.parent().unwrap()).unwrap();
+    std::fs::copy(x.dir.join("originals/ramp.dng"), &raw).unwrap();
+    let mut original = (*x.s.catalog.photo(id).unwrap().clone()).clone();
+    original.format = "NEF".into();
+    original.file_name = "ramp.nef".into();
+    original.source = lightcraft_catalog::Source::File { path: raw.to_string_lossy().into() };
+    x.s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    x.s.catalog.apply(Op::AddPhoto { photo: Box::new(original) }).unwrap();
+    x.s.denoise_photo_changed(id, false);
+    set_amount(&mut x.s, 80.0);
+    pump_until_ready(&mut x.s, 1);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    let runs = x.runs.load(Ordering::Relaxed);
+    let before = x.s.catalog.photo(id).unwrap().clone();
+
+    x.s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+    let after = x.s.catalog.photo(id).unwrap().clone();
+    assert_ne!(after.content_hash, before.content_hash, "the generated file has its own identity");
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready, "the picture follows the photo to the DNG");
+    assert_eq!(x.runs.load(Ordering::Relaxed), runs, "the model was not run again");
+    x.s.execute("edit.undo", &json!({})).unwrap();
+    x.s.denoise.touch();
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready, "the old picture stays for Undo");
+    assert_eq!(x.runs.load(Ordering::Relaxed), runs, "Undo does not run the model again either");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
 #[test]
 fn the_denoise_switch_validates_arguments_and_accepts_explicit_targets_without_selection() {
     let mut x = setup("toggle", false);

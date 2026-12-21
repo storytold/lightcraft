@@ -24,8 +24,7 @@ const MAGIC: &[u8] = b"LCSP1\n";
 
 /// Raw proxies retain their sensor/preview interpretation; rendered-image identities stay unchanged.
 pub(crate) fn raw_interpretation(p: &Photo) -> Option<bool> {
-    // Keep the existing ORF proxy policy until the shared-decoder migration.
-    (p.kind == lightcraft_catalog::MediaKind::Raw && !p.format.eq_ignore_ascii_case("ORF")).then(|| p.develops_raw())
+    (p.kind == lightcraft_catalog::MediaKind::Raw).then(|| p.develops_raw())
 }
 
 /// The proxy's file name by content and raw interpretation, so matching copies share one.
@@ -57,6 +56,8 @@ pub struct PreviewPath {
     current: PathBuf,
     previous: Option<PathBuf>,
     raw: Option<bool>,
+    // A content-only sensor ORF cannot identify which withdrawn decoder wrote its pixels.
+    legacy_sensor_orf: bool,
 }
 
 impl PreviewPath {
@@ -66,13 +67,23 @@ impl PreviewPath {
             let h = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(p)).finish();
             shard(dir, &format!("{:032x}.lcsp", h.0))
         });
-        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw }
+        let legacy_sensor_orf = raw == Some(true) && p.format.eq_ignore_ascii_case("ORF");
+        Self { dir: dir.to_path_buf(), current: sharded_file_path(dir, p), previous, raw, legacy_sensor_orf }
     }
 
-    /// Current and content-only legacy identities, in both folder layouts.
+    /// Current and content-only legacy identities, including files retained only for recovery.
     pub(crate) fn candidates(&self) -> Vec<PathBuf> {
+        self.paths(true)
+    }
+
+    /// Raw facts do not identify an old ORF writer; only this decoder's sensor identity is trusted.
+    pub(crate) fn load_candidates(&self) -> Vec<PathBuf> {
+        self.paths(!self.legacy_sensor_orf)
+    }
+
+    fn paths(&self, legacy: bool) -> Vec<PathBuf> {
         std::iter::once(&self.current)
-            .chain(self.previous.iter())
+            .chain(self.previous.iter().filter(|_| legacy))
             .flat_map(|path| std::iter::once(path.clone()).chain(path.file_name().map(|name| self.dir.join(name))))
             .collect()
     }
@@ -109,7 +120,7 @@ impl PreviewPath {
     /// A headless job can choose the proxy route without retaining pixels for the whole queue.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_candidate(&self) -> bool {
-        self.candidates().iter().any(|path| compatible_header(path, self.raw))
+        self.load_candidates().iter().any(|path| compatible_header(path, self.raw))
     }
 
     /// Existing but incompatible/damaged proxies must not make the opening refresh look complete.
@@ -117,8 +128,8 @@ impl PreviewPath {
     pub(crate) fn needs_refresh(&self, is_stale: impl FnOnce(&Path) -> bool) -> bool {
         // An opening scan checks framing, interpretation and versions. Full JPEG validation
         // belongs to the worker about to reuse or render the pixels.
-        let mut found = false;
-        for path in self.candidates() {
+        let mut found = self.legacy_sensor_orf && self.candidates().iter().any(|path| path.exists());
+        for path in self.load_candidates() {
             if path.exists() {
                 found = true;
                 if compatible_header(&path, self.raw) {
@@ -129,6 +140,28 @@ impl PreviewPath {
         found
     }
 
+    /// Give the file this identity's usable proxy holds to `to`, for a photo whose raw data are unchanged under
+    /// another identity (a lossless conversion): the same interpretation only, and nothing that `to` already has.
+    /// The proxy is linked, or copied where links are not possible; the old name stays for Undo.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn carry_to(&self, to: &PreviewPath) -> std::io::Result<bool> {
+        if self.raw != to.raw || to.load().is_ok() {
+            return Ok(false);
+        }
+        let Ok((from, _)) = self.load_with_path() else { return Ok(false) };
+        let target = to.write_path();
+        if let Some(dir) = target.parent()
+            && !dir.is_dir()
+        {
+            std::fs::create_dir(dir)?;
+        }
+        if std::fs::hard_link(&from, target).is_err() {
+            let bytes = lightcraft_catalog::safe_file::read_regular(&from, FILE_MAX as u64)?;
+            lightcraft_catalog::safe_file::write_new(target, &bytes)?;
+        }
+        Ok(true)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn load(&self) -> Result<crate::media::DecodedSource, String> {
         self.load_with_path().map(|(_, source)| source)
@@ -137,7 +170,7 @@ impl PreviewPath {
     /// Framing alone cannot establish that the JPEG decodes or the facts match its consumer.
     pub(crate) fn load_with_path(&self) -> Result<(PathBuf, crate::media::DecodedSource), String> {
         let mut error = None;
-        for path in self.candidates() {
+        for path in self.load_candidates() {
             match load_compatible(&path, self.raw) {
                 Ok(source) => return Ok((path, source)),
                 Err(e) if error.is_none() && !matches!(path.try_exists(), Ok(false)) => {
@@ -866,6 +899,9 @@ const LOOK_PENDING: &str = "look-scan-pending";
 
 /// The marker file in a smart previews folder: the [`SOURCE_VERSION`] its raws' proxies were last checked at.
 const SOURCE_MARKER: &str = "source-version";
+/// Folder scan only. New ORF names require another pass even when each
+/// individual proxy still carries the latest source encoding.
+const PROXY_LAYOUT: u64 = 1;
 
 /// The versions the marker `name` in `dir` records, in order: none when it is missing or unreadable, and the list
 /// stops at the first word that is not a number.
@@ -909,7 +945,9 @@ fn marker_is_current(versions: &[u64], lens_key: u64) -> bool {
 /// Whether the smart previews folder `dir` has been checked for raws' proxies from an older raw decode at this
 /// build's [`SOURCE_VERSION`] (or a newer one). A missing or unreadable marker counts as not.
 pub fn source_checked(dir: &Path) -> bool {
-    marker(dir, SOURCE_MARKER).first().is_some_and(|&v| v >= u64::from(SOURCE_VERSION))
+    let versions = marker(dir, SOURCE_MARKER);
+    let source = u64::from(SOURCE_VERSION);
+    versions.first().is_some_and(|&v| v > source || (v == source && versions.get(1).is_some_and(|&layout| layout >= PROXY_LAYOUT)))
 }
 
 /// Record that the proxies in `dir` were checked at this build's camera-look fit version and encode
@@ -945,7 +983,10 @@ pub(crate) fn invalidate_look_check_for_write(dir: &Path, lens_key: u64) -> Resu
 
 /// Record that the raws' proxies in `dir` were checked at this build's [`SOURCE_VERSION`] (a newer one recorded stays).
 pub fn mark_source_checked(dir: &Path) -> Result<(), String> {
-    mark(dir, SOURCE_MARKER, &[u64::from(SOURCE_VERSION)], None)
+    if source_checked(dir) {
+        return Ok(());
+    }
+    mark(dir, SOURCE_MARKER, &[u64::from(SOURCE_VERSION), PROXY_LAYOUT], None)
 }
 
 /// Load a size-bounded proxy. Bound the actual read too, since a file can grow after metadata.

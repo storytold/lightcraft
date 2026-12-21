@@ -597,6 +597,18 @@ impl LightcraftApp {
             // These commands finish synchronously, so their completion would otherwise
             // be invisible once the activity stack is gone. Never show success on error.
             let completed = match id {
+                "photo.convertToDng" => r.as_ref().ok().and_then(|v| v["warnings"].as_array()).map(|warnings| {
+                    let names = warnings
+                        .iter()
+                        .filter_map(|w| self.session.catalog.photo(lightcraft_catalog::PhotoId(w[0].as_u64()?)))
+                        .map(|p| p.file_name.as_str())
+                        .collect::<Vec<_>>();
+                    format!(
+                        "{} {}",
+                        i18n::tr("DNG converted but Smart Preview could not be copied. Run Build Smart Previews before going offline."),
+                        names.join(", ")
+                    )
+                }),
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Library"))),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),

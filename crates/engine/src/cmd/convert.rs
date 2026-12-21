@@ -424,12 +424,49 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
         converted.push(json!({"id": plan.id.0, "path": plan.dng.path, "original": plan.original, "reused": plan.reused}));
         ops.append(&mut plan.ops);
     }
+    let mut result = json!({});
     if !ops.is_empty() {
         let n = converted.len();
+        let before: Vec<_> =
+            verified.iter().filter(|(_, proof)| proof.before.is_some()).filter_map(|(id, _)| s.catalog.photo(*id).cloned()).collect();
         s.commit_lossless_conversion(&format!("Convert {n} Photo{} to DNG", if n == 1 { "" } else { "s" }), Op::Batch { ops }, verified)
             .map_err(|e| bad(C, e.to_string()))?;
+        let warnings = carry_conversion_caches(s, &before);
+        if !warnings.is_empty() {
+            result["warnings"] = json!(warnings);
+        }
     }
-    Ok(json!({"converted": converted, "skipped": skipped}))
+    result["converted"] = Value::Array(converted);
+    result["skipped"] = Value::Array(skipped);
+    Ok(result)
+}
+
+/// The conversion keeps the raw data and gives the photo the DNG's content identity: what was made from the
+/// raw under the old one (its Smart Preview, its AI Denoise picture) moves to the new, so the photo keeps editing
+/// offline and keeps its denoised picture. A proxy the new identity cannot use (another raw interpretation, an
+/// ORF's of unknown decoder) is left alone.
+fn carry_conversion_caches(s: &mut Session, before: &[std::sync::Arc<lightcraft_catalog::Photo>]) -> Vec<Value> {
+    #[cfg(target_arch = "wasm32")]
+    let warnings = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut warnings = Vec::new();
+    for old in before {
+        let Some(new) = s.catalog.photo(old.id).cloned() else { continue };
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(dir) = s.media.smart_dir.as_deref() {
+            let target = crate::smart::PreviewPath::new(dir, &new);
+            match crate::smart::PreviewPath::new(dir, old).carry_to(&target) {
+                Ok(true) => s.media.smart_availability.invalidate(&target.candidates()),
+                Ok(false) => {}
+                Err(e) => warnings.push(json!([
+                    old.id.0,
+                    format!("DNG converted but Smart Preview could not be copied. Run Build Smart Previews before going offline. {e}")
+                ])),
+            }
+        }
+        s.denoise_carry_over(old, &new);
+    }
+    warnings
 }
 
 fn relink_converted_source(
@@ -473,7 +510,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Convert to DNG",
         ["Photo"],
         None,
-        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed; a photo whose DNG another photo already uses (a deleted one too) is skipped → {converted: [{id, path, original, reused}], skipped}",
+        "{ids?} — write each raw photo as a lossless DNG next to it (settings embedded) and relink the photo to it; originals are kept. A DNG next to it that holds the same raw data and sensor/colour tags is reused instead of writing another (`reused`); a reused DNG keeps the settings it was written with, which may be older than the library's, and Local browse records of it that hold nothing of the person's are removed; a photo whose DNG another photo already uses (a deleted one too) is skipped → {converted: [{id, path, original, reused}], skipped, warnings?: [[id, message]]}",
         has_selection,
         convert
     )]

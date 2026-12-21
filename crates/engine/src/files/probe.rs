@@ -155,6 +155,12 @@ fn xmp_has_rating(x: &str) -> bool {
     lightcraft_meta::parse_xmp(x).ok().and_then(|d| d.metadata.rating).is_some()
 }
 
+/// The XMP packet import takes from a whole file's bytes, also what Read Metadata from File takes when the photo has no
+/// sidecar: the embedded packet, else one written from the file's Exif when that states a rating.
+pub(crate) fn embedded_packet(bytes: &[u8]) -> Option<String> {
+    embedded_or_exif_xmp(bytes, &lightcraft_meta::extract(bytes))
+}
+
 fn embedded_or_exif_xmp(bytes: &[u8], m: &lightcraft_meta::Metadata) -> Option<String> {
     match lightcraft_meta::embedded(bytes).xmp {
         Some(x) if !xmp_has_rating(&x) && m.rating.is_some() => {
