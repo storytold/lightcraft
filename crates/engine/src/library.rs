@@ -126,28 +126,58 @@ pub fn library_state(dir: &Path) -> std::io::Result<bool> {
 /// The default library location: `$LIGHTCRAFT_LIBRARY` if set, else `LightCraft Library` in the
 /// user's Pictures folder ([`pictures_folder`]). A library already in `~/Pictures/LightCraft Library`
 /// stays the default, so one made before LightCraft followed a renamed or translated Pictures folder
-/// keeps opening (issue #6044).
+/// keeps opening (issue #6044). That is checked on disk, so a launch that opens another library
+/// asks [`is_default_dir`] instead, which never looks in a folder.
 pub fn default_dir() -> Option<PathBuf> {
+    match default_location()? {
+        DefaultLocation::Fixed(dir) => Some(dir),
+        DefaultLocation::Pictures { home, pictures } => Some(default_dir_in(home.as_deref(), &pictures)),
+    }
+}
+
+/// Whether `dir` is one of the places [`default_dir`] can name: the library in `~/Pictures` or
+/// the one in the desktop's Pictures folder (or the one place a Nightly profile or
+/// `$LIGHTCRAFT_LIBRARY` names). Neither is looked in, so a share that doesn't answer can't hold
+/// up a launch that opens a library somewhere else.
+pub fn is_default_dir(dir: &Path) -> bool {
+    match default_location() {
+        Some(DefaultLocation::Fixed(fixed)) => dir == fixed,
+        Some(DefaultLocation::Pictures { home, pictures }) => {
+            dir == pictures.join(DEFAULT_NAME) || home.is_some_and(|h| dir == legacy_default_dir(&h))
+        }
+        None => false,
+    }
+}
+
+/// Where [`default_dir`] looks, before anything is read from disk.
+enum DefaultLocation {
+    /// The one place a Nightly profile or `$LIGHTCRAFT_LIBRARY` names.
+    Fixed(PathBuf),
+    /// `LightCraft Library` in `pictures`, unless `~/Pictures` (in `home`) already holds one.
+    Pictures { home: Option<PathBuf>, pictures: PathBuf },
+}
+
+fn default_location() -> Option<DefaultLocation> {
     // A Nightly profile opens its own library: an inherited LIGHTCRAFT_LIBRARY could otherwise point
     // Nightly's catalog at Stable's library (the launch-profile validator refuses that variable too).
     if let Some(root) = crate::config::profile_root() {
-        return Some(root.join("Library"));
+        return Some(DefaultLocation::Fixed(root.join("Library")));
     }
     if let Some(p) = std::env::var_os("LIGHTCRAFT_LIBRARY").filter(|p| !p.is_empty()) {
-        return Some(PathBuf::from(p));
+        return Some(DefaultLocation::Fixed(PathBuf::from(p)));
     }
-    let home = home_folder()?;
-    Some(default_dir_in(&home, &pictures_folder_in(&home, desktop_pictures())))
+    let home = pictures_home();
+    let pictures = pictures_folder_in(home.as_deref(), desktop_pictures())?;
+    Some(DefaultLocation::Pictures { home, pictures })
 }
 
 /// The user's Pictures folder: the one the desktop names (`XDG_PICTURES_DIR` in `user-dirs.dirs`
 /// on Linux and the BSDs, which a desktop in another language sets to its own name, such as
 /// `~/Afbeeldingen`; the Pictures known folder on Windows, which can be moved), else `Pictures` in
 /// the home folder (always on macOS, where the Finder only translates the name it shows). `None`
-/// when there is no home folder.
+/// only when there is neither.
 pub fn pictures_folder() -> Option<PathBuf> {
-    let home = home_folder()?;
-    Some(pictures_folder_in(&home, desktop_pictures()))
+    pictures_folder_in(pictures_home().as_deref(), desktop_pictures())
 }
 
 /// The Pictures folder the desktop names, if it names one.
@@ -159,10 +189,22 @@ fn desktop_pictures() -> Option<PathBuf> {
     named
 }
 
+/// The home folder the Pictures folder is found in: [`home_folder`], and on Windows `HOME` when
+/// `USERPROFILE` isn't set (as the default export folder always allowed). Only an absolute one: a
+/// relative one would be taken against the working folder.
+fn pictures_home() -> Option<PathBuf> {
+    pictures_home_from(cfg!(windows), |name| std::env::var_os(name))
+}
+
+fn pictures_home_from(windows: bool, var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let fallback = || windows.then(|| var("HOME")).flatten().filter(|h| !h.is_empty()).map(PathBuf::from);
+    home_folder_from(windows, &var).or_else(fallback).filter(|h| h.is_absolute())
+}
+
 /// [`pictures_folder`] for `home` and the folder the desktop named (`desktop`).
-fn pictures_folder_in(home: &Path, desktop: Option<PathBuf>) -> PathBuf {
+fn pictures_folder_in(home: Option<&Path>, desktop: Option<PathBuf>) -> Option<PathBuf> {
     // a relative answer would be taken against the working folder: `~/Pictures` instead
-    desktop.filter(|p| p.is_absolute()).unwrap_or_else(|| home.join("Pictures"))
+    desktop.filter(|p| p.is_absolute()).or_else(|| home.map(|h| h.join("Pictures")))
 }
 
 /// Where the default library was made before it followed the desktop's Pictures folder.
@@ -173,9 +215,10 @@ fn legacy_default_dir(home: &Path) -> PathBuf {
 /// [`default_dir`] for `home` and its Pictures folder: the library in `~/Pictures` while there is
 /// one (or it can't be told whether there is: the old default is kept rather than a new, empty
 /// library made beside it), else the one in `pictures`.
-fn default_dir_in(home: &Path, pictures: &Path) -> PathBuf {
-    let legacy = legacy_default_dir(home);
-    if library_state(&legacy).unwrap_or(true) {
+fn default_dir_in(home: Option<&Path>, pictures: &Path) -> PathBuf {
+    if let Some(legacy) = home.map(legacy_default_dir)
+        && library_state(&legacy).unwrap_or(true)
+    {
         return legacy;
     }
     pictures.join(DEFAULT_NAME)
@@ -183,8 +226,9 @@ fn default_dir_in(home: &Path, pictures: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod default_dir_tests {
-    use super::{DEFAULT_NAME, default_dir_in, pictures_folder_in};
-    use std::path::PathBuf;
+    use super::{DEFAULT_NAME, default_dir_in, pictures_folder_in, pictures_home_from};
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
 
     fn temp_home(label: &str) -> PathBuf {
         let home = std::env::temp_dir().join(format!("lightcraft-default-dir-{label}-{}", std::process::id()));
@@ -196,9 +240,9 @@ mod default_dir_tests {
     #[test]
     fn a_translated_pictures_folder_gets_the_new_library() {
         let home = temp_home("translated");
-        let pictures = pictures_folder_in(&home, Some(home.join("Afbeeldingen")));
+        let pictures = pictures_folder_in(Some(&home), Some(home.join("Afbeeldingen"))).unwrap();
         assert_eq!(pictures, home.join("Afbeeldingen"));
-        let dir = default_dir_in(&home, &pictures);
+        let dir = default_dir_in(Some(&home), &pictures);
         assert!(dir.starts_with(home.join("Afbeeldingen")), "{}", dir.display());
         assert!(!dir.starts_with(home.join("Pictures")), "{}", dir.display());
         let _ = std::fs::remove_dir_all(&home);
@@ -210,10 +254,28 @@ mod default_dir_tests {
         let legacy = home.join("Pictures").join(DEFAULT_NAME);
         std::fs::create_dir_all(&legacy).unwrap();
         // an empty folder there is not a library: the desktop's Pictures folder gets it
-        assert!(default_dir_in(&home, &home.join("Afbeeldingen")).starts_with(home.join("Afbeeldingen")));
+        assert!(default_dir_in(Some(&home), &home.join("Afbeeldingen")).starts_with(home.join("Afbeeldingen")));
         std::fs::write(legacy.join(lightcraft_catalog::journal::SNAPSHOT), b"").unwrap();
-        assert_eq!(default_dir_in(&home, &home.join("Afbeeldingen")), legacy);
+        assert_eq!(default_dir_in(Some(&home), &home.join("Afbeeldingen")), legacy);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Windows without `USERPROFILE` still finds a Pictures folder (the default export folder
+    /// read `HOME` there before #6044), and the desktop's own folder needs no home at all.
+    #[test]
+    fn the_pictures_folder_is_found_without_userprofile() {
+        let home = if cfg!(windows) { "C:\\Users\\example" } else { "/home/example" };
+        let only_home = |name: &str| (name == "HOME").then(|| OsString::from(home));
+        let found = pictures_home_from(true, only_home);
+        assert_eq!(found.as_deref(), Some(Path::new(home)));
+        assert!(pictures_folder_in(found.as_deref(), None).is_some_and(|p| p.starts_with(home)));
+        // the other platforms read HOME already; an empty or relative one is no home
+        assert_eq!(pictures_home_from(true, |_| Some(OsString::new())), None);
+        assert_eq!(pictures_home_from(false, |_| Some(OsString::from("relative"))), None);
+        // the desktop's absolute folder is used with no home
+        let desktop = Path::new(home).join("Afbeeldingen");
+        assert_eq!(pictures_folder_in(None, Some(desktop.clone())), Some(desktop));
+        assert_eq!(pictures_folder_in(None, None), None);
     }
 }
 

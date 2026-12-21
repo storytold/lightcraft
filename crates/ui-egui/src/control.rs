@@ -785,8 +785,9 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
 pub const NO_EXPORT_FOLDER: &str = "Choose an export folder first.";
 
 /// Default export folder: `LightCraft Exports` in the user's Pictures folder, the one the desktop
-/// names (`lightcraft_engine::library::pictures_folder`; issue #6044). Empty when no home folder is
-/// known.
+/// names (`lightcraft_engine::library::pictures_folder`; issue #6044), found from `HOME` on Windows
+/// when `USERPROFILE` isn't set. Empty only when there is neither a Pictures folder nor a home
+/// folder: the export then asks for a folder ([`NO_EXPORT_FOLDER`]) instead of writing anywhere.
 pub fn default_export_dir() -> String {
     lightcraft_engine::library::pictures_folder().map(|p| p.join("LightCraft Exports").to_string_lossy().into_owned()).unwrap_or_default()
 }

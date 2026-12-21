@@ -609,13 +609,15 @@ fn main() -> eframe::Result {
         lightcraft_ui_egui::i18n::set_language(ui.language);
     }
     // --library, else LIGHTCRAFT_LIBRARY, else the list of recent libraries if Settings say Ask
-    // me, else the library last opened from Settings, else the default location
+    // me, else the library last opened from Settings, else the default location (looked for only
+    // then: it can look in a folder on a share that doesn't answer)
     let launch = lightcraft_ui_egui::panels::library_problem::launch_plan(
         in_memory,
         library_dir,
         env_library,
         prefs.as_ref().map(|u| &u.settings),
-        lightcraft_engine::library::default_dir(),
+        lightcraft_engine::library::default_dir,
+        lightcraft_engine::library::is_default_dir,
     );
     // GPU compute: off if the preference says so, or if the last launch died creating the device
     // (issue #136) — before anything can create it
@@ -796,6 +798,15 @@ fn main() -> eframe::Result {
                     }
                     lightcraft_ui_egui::panels::settings::remember_library(&mut settings.recent_libraries, &dir);
                     settings.library_path = dir;
+                }
+                // so is one opened from the default location, which follows the desktop's Pictures
+                // folder and can name another one next time (issue #6044). Not on Nightly, whose
+                // library is the one in its profile, wherever the profile is.
+                if problem.is_none()
+                    && lightcraft_engine::config::profile_root().is_none()
+                    && let Some(dir) = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy().into_owned())
+                {
+                    lightcraft_ui_egui::panels::library_problem::remember_default_library(&mut app.ui.settings, &launch, &dir);
                 }
                 // after the snapshot above, so the writer saves the switched-off preference
                 if let Some(notice) = gpu_crash {
