@@ -91,6 +91,40 @@ fn moving_in_another_sort_switches_to_custom() {
     assert_eq!(shown(&mut s), vec![o[1], o[2], o[3], o[4], o[0]]);
 }
 
+/// Undoing the move that switched the view to Custom Order shows the album as it was before it, in the
+/// sort it had; redoing it switches again (#6373).
+#[test]
+fn undoing_the_move_that_switched_to_custom_brings_the_sort_back() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
+    let sort = s.sort;
+    let before = shown(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [before[0]]})).unwrap();
+    let moved = shown(&mut s);
+    assert_ne!(moved, before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.sort, sort);
+    assert_eq!(shown(&mut s), before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.sort.key, SortKey::Custom);
+    assert_eq!(shown(&mut s), moved);
+}
+
+/// A sort chosen after the move is the person's: undoing the move leaves it.
+#[test]
+fn undoing_the_move_keeps_a_sort_chosen_since() {
+    let mut s = Session::with_demo();
+    album(&mut s);
+    s.execute("library.sort", &json!({"key": "fileName", "ascending": true})).unwrap();
+    let o = shown(&mut s);
+    s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+    s.execute("library.sort", &json!({"key": "rating"})).unwrap();
+    let chosen = s.sort;
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.sort, chosen);
+}
+
 #[test]
 fn set_photo_order_lists_the_rest_after_and_persists() {
     let dir = std::env::temp_dir().join(format!("lc-custom-order-{}", std::process::id()));

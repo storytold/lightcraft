@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Undo after the first Custom Order move
+- Dragging photos in an album while another sort is on switches the view to Custom Order. Undoing that move now also
+  brings back the sort that was shown before it, so the album looks as it did before the drag; redo switches to Custom
+  Order again. A sort chosen after the move stays (issue #6373).
+
 ### Custom Order in albums
 - Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom
   bar), then drag photos in the grid; a line shows where they land. Dragging while another sort is on switches to
