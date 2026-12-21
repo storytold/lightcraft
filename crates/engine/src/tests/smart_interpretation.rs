@@ -145,6 +145,21 @@ fn a_damaged_proxy_with_an_offline_original_does_not_repeat_the_opening_scan() {
 }
 
 #[test]
+fn opening_refresh_keeps_a_usable_flat_proxy_if_the_shard_cannot_be_written() {
+    let mut x = Lib::new("refresh-write-error", true);
+    let dir = x.smart_dir();
+    let target = crate::smart::sharded_file_path(&dir, &x.photo());
+    let flat = dir.join(target.file_name().unwrap());
+    let bytes = write_proxy(&flat, Some(&SourceInfo { raw: true, ..Default::default() }), true);
+    std::fs::create_dir_all(&target).unwrap();
+    crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+    assert!(crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).is_none());
+    assert_eq!(std::fs::read(&flat).unwrap(), bytes);
+    assert!(x.status());
+    assert!(!x.build()["failed"].as_array().unwrap().is_empty(), "an explicit retry reports the write failure");
+}
+
+#[test]
 fn stale_interpretation_mismatch_does_not_complete_the_refresh() {
     let mut x = Lib::new("stale-mismatch", false);
     let dir = x.smart_dir();
@@ -154,6 +169,7 @@ fn stale_interpretation_mismatch_does_not_complete_the_refresh() {
     assert_eq!((r["built"].clone(), r["staleKept"].clone()), (json!(0), json!(0)), "{r}");
     assert!(r["failed"][0][1].as_str().unwrap().contains("Reload"), "{r}");
     let loader = x.s.media.file_loader.clone().unwrap();
+    let original = loader.clone();
     let activity = x.s.activity.clone();
     x.s.media.file_loader = Some(Arc::new(move |path, edge, options| {
         assert!(activity.list().iter().any(|row| row.kind == "smartPreviews"), "the opening refresh holds an activity row");
@@ -161,6 +177,7 @@ fn stale_interpretation_mismatch_does_not_complete_the_refresh() {
         loader(path, edge, options)
     }));
     crate::cmd::previews::refresh_stale_smart_previews(&mut x.s).unwrap().join().unwrap();
+    x.s.media.file_loader = Some(original);
     assert!(!crate::smart::look_checked(&dir), "a mismatch must not complete the opening refresh");
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
     x.s.execute("library.smartPreviews", &json!({"id": x.id.0, "background": true})).unwrap();

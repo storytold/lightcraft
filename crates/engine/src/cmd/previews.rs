@@ -1240,6 +1240,7 @@ fn smart_run(
                 let original =
                     source.ok_or_else(|| "original unavailable; reconnect it and use Build Smart Previews".to_string()).and_then(|s| s.load_source());
                 let unavailable = original.is_err();
+                let mut loaded = false;
                 let mut mismatch = false;
                 let r = original
                     .and_then(|src| {
@@ -1249,6 +1250,7 @@ fn smart_run(
                         if crate::lens_profiles::generation() != generation {
                             return Err("lens database changed while decoding the smart preview; retry the build".to_string());
                         }
+                        loaded = true;
                         // Undo can restore preview-only ORF catalog facts, but not the old
                         // decoder. Never store new sensor pixels under that JPEG identity.
                         if let Some(expected) = expected_raw
@@ -1282,7 +1284,7 @@ fn smart_run(
                             }
                         }
                     }
-                    Err(e) if stale && (unavailable || (refresh_only && !mismatch)) => {
+                    Err(e) if stale && (!loaded || (refresh_only && !mismatch)) => {
                         // Keep usable pixels on refresh failure. Explicit builds still report write errors.
                         log::info!("smart preview {} keeps its older look: {e}", existing.display());
                         n.built += 1;

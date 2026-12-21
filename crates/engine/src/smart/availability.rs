@@ -2,12 +2,17 @@
 //! that an older ORF proxy contains sensor pixels, or that a JPEG can actually be decoded.
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use lightcraft_catalog::Photo;
+
+use crate::availability::{Availability as FileAvailability, Waker};
+
+type ProxyIdentity = (u64, std::time::SystemTime, Option<bool>);
+
 #[derive(Clone, Debug, Default)]
-struct Validated(Arc<Mutex<HashMap<PathBuf, (u64, std::time::SystemTime, Option<bool>)>>>);
+struct Validated(Arc<Mutex<HashMap<PathBuf, ProxyIdentity>>>);
 
 impl Validated {
     fn check(&self, path: &Path, expected: Option<bool>) -> bool {
@@ -37,13 +42,10 @@ impl Validated {
     }
 }
 
-use lightcraft_catalog::Photo;
-
-use crate::availability::{Availability as FileAvailability, Waker};
-
 /// Cached validation is separate for ordinary, preview-derived and sensor-derived proxies.
 #[derive(Clone, Debug)]
 pub struct Availability {
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     validated: Validated,
     any: FileAvailability,
     preview: FileAvailability,
@@ -59,7 +61,13 @@ impl Default for Availability {
             cache.set_probe(Arc::new(move |path| files.check(Path::new(path), expected)));
             cache
         };
-        Self { any: cache(None), preview: cache(Some(false)), sensor: cache(Some(true)), validated }
+        Self {
+            any: cache(None),
+            preview: cache(Some(false)),
+            sensor: cache(Some(true)),
+            #[cfg(any(test, not(target_arch = "wasm32")))]
+            validated,
+        }
     }
 }
 
