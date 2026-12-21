@@ -126,49 +126,20 @@ pub fn library_state(dir: &Path) -> std::io::Result<bool> {
 /// The default library location: `$LIGHTCRAFT_LIBRARY` if set, else `LightCraft Library` in the
 /// user's Pictures folder ([`pictures_folder`]). A library already in `~/Pictures/LightCraft Library`
 /// stays the default, so one made before LightCraft followed a renamed or translated Pictures folder
-/// keeps opening (issue #6044). That is checked on disk, so a launch that opens another library
-/// asks [`is_default_dir`] instead, which never looks in a folder.
+/// keeps opening (issue #6044). That is checked on disk: a launch asks for it only when nothing
+/// else names the library.
 pub fn default_dir() -> Option<PathBuf> {
-    match default_location()? {
-        DefaultLocation::Fixed(dir) => Some(dir),
-        DefaultLocation::Pictures { home, pictures } => Some(default_dir_in(home.as_deref(), &pictures)),
-    }
-}
-
-/// Whether `dir` is one of the places [`default_dir`] can name: the library in `~/Pictures` or
-/// the one in the desktop's Pictures folder (or the one place a Nightly profile or
-/// `$LIGHTCRAFT_LIBRARY` names). Neither is looked in, so a share that doesn't answer can't hold
-/// up a launch that opens a library somewhere else.
-pub fn is_default_dir(dir: &Path) -> bool {
-    match default_location() {
-        Some(DefaultLocation::Fixed(fixed)) => dir == fixed,
-        Some(DefaultLocation::Pictures { home, pictures }) => {
-            dir == pictures.join(DEFAULT_NAME) || home.is_some_and(|h| dir == legacy_default_dir(&h))
-        }
-        None => false,
-    }
-}
-
-/// Where [`default_dir`] looks, before anything is read from disk.
-enum DefaultLocation {
-    /// The one place a Nightly profile or `$LIGHTCRAFT_LIBRARY` names.
-    Fixed(PathBuf),
-    /// `LightCraft Library` in `pictures`, unless `~/Pictures` (in `home`) already holds one.
-    Pictures { home: Option<PathBuf>, pictures: PathBuf },
-}
-
-fn default_location() -> Option<DefaultLocation> {
     // A Nightly profile opens its own library: an inherited LIGHTCRAFT_LIBRARY could otherwise point
     // Nightly's catalog at Stable's library (the launch-profile validator refuses that variable too).
     if let Some(root) = crate::config::profile_root() {
-        return Some(DefaultLocation::Fixed(root.join("Library")));
+        return Some(root.join("Library"));
     }
     if let Some(p) = std::env::var_os("LIGHTCRAFT_LIBRARY").filter(|p| !p.is_empty()) {
-        return Some(DefaultLocation::Fixed(PathBuf::from(p)));
+        return Some(PathBuf::from(p));
     }
     let home = pictures_home();
     let pictures = pictures_folder_in(home.as_deref(), desktop_pictures())?;
-    Some(DefaultLocation::Pictures { home, pictures })
+    Some(default_dir_in(home.as_deref(), &pictures))
 }
 
 /// The user's Pictures folder: the one the desktop names (`XDG_PICTURES_DIR` in `user-dirs.dirs`

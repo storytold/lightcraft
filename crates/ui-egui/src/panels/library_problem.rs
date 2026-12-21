@@ -301,15 +301,14 @@ pub enum Launch {
 ///
 /// `default` is called only when nothing else names the library: finding the default location
 /// can look in a folder on a share that doesn't answer (`lightcraft_engine::library::default_dir`).
-/// `is_default` tells, without looking in any folder, whether the library last opened is one the
-/// default location can name (`lightcraft_engine::library::is_default_dir`).
+/// The library last opened is always `remembered`, wherever it is: one missing is reported, never
+/// made anew, even in the default location (issues #3239, #6044).
 pub fn launch_plan(
     memory: bool,
     flag: Option<PathBuf>,
     env: Option<PathBuf>,
     settings: Option<&AppSettings>,
     default: impl FnOnce() -> Option<PathBuf>,
-    is_default: impl Fn(&Path) -> bool,
 ) -> Launch {
     if memory {
         return Launch::Open { dir: None, alt_asks: false, remembered: false };
@@ -320,12 +319,9 @@ pub fn launch_plan(
     if settings.is_some_and(|s| s.at_launch == LaunchLibrary::Ask) {
         return Launch::Ask;
     }
-    match settings.map(|s| s.library_path.clone()).filter(|p| !p.is_empty()).map(PathBuf::from) {
-        // the default location is made when it's missing (first launch); a remembered library isn't
-        Some(last) => {
-            let remembered = !is_default(&last);
-            Launch::Open { dir: Some(last), alt_asks: true, remembered }
-        }
+    match settings.map(|s| s.library_path.clone()).filter(|p| !p.is_empty()) {
+        Some(last) => Launch::Open { dir: Some(PathBuf::from(last)), alt_asks: true, remembered: true },
+        // the default location is made when it's missing (first launch)
         None => Launch::Open { dir: default(), alt_asks: true, remembered: false },
     }
 }

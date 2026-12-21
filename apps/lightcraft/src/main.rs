@@ -617,7 +617,6 @@ fn main() -> eframe::Result {
         env_library,
         prefs.as_ref().map(|u| &u.settings),
         lightcraft_engine::library::default_dir,
-        lightcraft_engine::library::is_default_dir,
     );
     // GPU compute: off if the preference says so, or if the last launch died creating the device
     // (issue #136) — before anything can create it
