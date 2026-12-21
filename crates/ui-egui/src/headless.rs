@@ -91,6 +91,8 @@ pub struct HeadlessView {
     frames: u64,
     /// The pretend host's clipboard: what the UI last copied, and what a paste request pastes.
     pub clipboard: String,
+    /// Image data in the simulated clipboard. No native clipboard is touched.
+    pub clipboard_image: Option<egui::ColorImage>,
     /// Events the host owes the next frame (a paste request's paste, as a desktop host sends it).
     pub(crate) owed: Vec<egui::Event>,
     #[cfg(test)]
@@ -123,6 +125,7 @@ impl HeadlessView {
             size: [1600, 1000],
             frames: 0,
             clipboard: String::new(),
+            clipboard_image: None,
             owed: vec![],
             #[cfg(test)]
             accesskit: None,
@@ -182,8 +185,16 @@ impl HeadlessView {
             self.cursor_image = out.platform_output.cursor_image.take();
         }
         for c in &out.platform_output.commands {
-            if let egui::OutputCommand::CopyText(text) = c {
-                self.clipboard.clone_from(text);
+            match c {
+                egui::OutputCommand::CopyText(text) => {
+                    self.clipboard.clone_from(text);
+                    self.clipboard_image = None;
+                }
+                egui::OutputCommand::CopyImage(image) => {
+                    self.clipboard.clear();
+                    self.clipboard_image = Some(image.clone());
+                }
+                _ => {}
             }
         }
         let mut commands = out.viewport_output.remove(&ViewportId::ROOT).map(|v| v.commands).unwrap_or_default();
@@ -421,6 +432,7 @@ impl Headless {
         let app = &mut self.app;
         let mut cursor = egui::CursorIcon::Default;
         let commands = self.view.run(raw, |ui| {
+            crate::panels::left::reset_local_listing_pending(ui.ctx());
             app.logic(ui.ctx());
             app.ui(ui);
             cursor = ui.ctx().output(|output| output.cursor_icon);
@@ -460,9 +472,11 @@ impl Headless {
         self.app.renderer.in_flight() > 0
             || self.app.renderer.measuring_scopes()
             || crate::panels::left::fs_cached_running(&self.view.ctx) > 0
+            || crate::panels::left::local_listing_pending(&self.view.ctx)
             || self.app.caches.album_recount_running()
             || self.app.caches.timeline_pending
             || self.app.merge.busy()
+            || self.app.caches.count_running(&self.view.ctx)
             || self.app.scan.is_some()
             || self.app.sync.is_some()
             || self.app.sync_run.is_some()
@@ -474,6 +488,7 @@ impl Headless {
             || self.app.survey_motion.moving(self.time)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
+            || !self.app.after_folder_shortcut.is_empty()
             || !self.app.pending_gestures.is_empty()
             || !self.events.is_empty()
     }
@@ -597,7 +612,7 @@ impl Headless {
         };
         // let injected input (clicks, keys, drags) play out before the next request
         let t1 = Instant::now();
-        while (!self.app.synthetic.is_empty() || !self.events.is_empty()) && t1.elapsed() < timeout {
+        while (!self.app.synthetic.is_empty() || !self.app.after_folder_shortcut.is_empty() || !self.events.is_empty()) && t1.elapsed() < timeout {
             self.step();
         }
         self.step();

@@ -6,6 +6,7 @@ use serde_json::json;
 use crate::LightcraftApp;
 use crate::state::Dialog;
 use crate::theme::Tokens;
+use craft::theme::TypeRole;
 
 mod confirm;
 mod cull;
@@ -52,10 +53,10 @@ pub const WHATS_NEW: &str = include_str!("../../../docs/whats-new.md");
 
 /// A translated line of What's New with the symbols the dialog shows. The notes are written like the
 /// docs, with symbols Inter lacks (issue #1950): ▸ between menu items shows as → (as in the
-/// translations), the activity stack's ✕ as ×, and the sidebar's full-width ＋, which only the CJK
-/// faces have, as +.
+/// translations), the activity stack's ✕ as ×, the sidebar's full-width ＋, which only the CJK
+/// faces have, as +, and the Presets panel's ⋯ button as ….
 pub(crate) fn whats_new_glyphs(text: &str) -> String {
-    text.replace('▸', "→").replace('✕', "×").replace('＋', "+")
+    text.replace('▸', "→").replace('✕', "×").replace('＋', "+").replace('⋯', "…")
 }
 
 /// The tour's window title and the labels of its next and last-page buttons: translated in every
@@ -156,7 +157,7 @@ fn welcome_body(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, page: &mut u
     *page = (*page).min(last);
     let (title, text, opening) = pages[*page];
     ui.add_space(2.0);
-    ui.label(egui::RichText::new(crate::i18n::tr(title)).font(t.semibold(16.0)).color(t.text));
+    ui.label(egui::RichText::new(crate::i18n::tr(title)).font(Tokens::role(ui, TypeRole::Heading)).color(t.text));
     ui.label(egui::RichText::new(crate::i18n::tr(text)).color(t.text_label));
     ui.add_space(2.0);
     // The pages that name a shortcut show the command's live binding, painted the way the menus
@@ -421,21 +422,36 @@ pub(crate) fn footer_button_responses(ui: &mut egui::Ui, salt: impl egui::AsIdSa
 }
 
 /// The footer of the generic dialog: Cancel and the confirm, the confirm on the right with Cancel to its left (macOS
-/// and GNOME's order), filled with the accent when it is the dialog's primary action.
+/// and GNOME's order), filled with the accent when it is the dialog's primary action. A rendered single-photo Export
+/// dialog puts Copy Active Photo before them.
 struct Footer {
     buttons: Vec<FooterSpec>,
+    copy: Option<usize>,
     ok: Option<usize>,
     informational: bool,
     primary: bool,
 }
 
 impl Footer {
-    /// Cancel (none in a dialog that only shows something) and the confirm (none when it has no label).
+    /// Copy Active Photo (only in a rendered single-photo Export dialog), Cancel (none in a dialog that only shows
+    /// something) and the confirm (none when it has no label).
     fn of(app: &LightcraftApp, dlg: &Dialog) -> Footer {
         let informational = is_informational(dlg);
         let sam = SamState::of(app);
         let primary = !informational && confirm_style(dlg) == ConfirmStyle::Primary;
-        let mut footer = Footer { buttons: Vec::new(), ok: None, informational, primary };
+        let mut footer = Footer { buttons: Vec::new(), copy: None, ok: None, informational, primary };
+        if !cfg!(target_arch = "wasm32")
+            && let Dialog::Export { opts, photos: None, .. } = dlg
+            && opts.format.is_rendered()
+        {
+            footer.copy = Some(footer.buttons.len());
+            footer.buttons.push(FooterSpec {
+                label: crate::i18n::tr("Copy Active Photo").to_string(),
+                name: "button:exportClipboard".into(),
+                enabled: crate::export_task::can_copy_photo(app),
+                primary: false,
+            });
+        }
         if !informational {
             let label = crate::i18n::tr(cancel_label(dlg, &sam)).to_string();
             footer.buttons.push(FooterSpec { label, name: "button:dialogCancel".into(), enabled: true, primary: false });
@@ -541,6 +557,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
     // before the dialog: drawing it closes a dropdown the key or click lands outside of
     let popup_was_open = egui::Popup::is_any_open(&ctx) || popup_open(&ctx);
     let mut footer = Footer::of(app, &dlg);
+    let copying = crate::export_task::is_copying(app);
     let (informational, ok_at) = (footer.informational, footer.ok);
     // The backdrop dims the window under the dialog. Like a macOS sheet, the dialog leaves the integrated title bar
     // lit: the window buttons the OS draws over it do not dim. It is an area below the dialog's layer.
@@ -568,7 +585,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
         .initial_focus(craft::ui::runtime::focus::Initial::Keep);
     if !footer.buttons.is_empty() {
         let (buttons, can_now, picked) = (&mut footer.buttons, &can_now, &picked);
-        let (ok, primary) = (footer.ok, footer.primary);
+        let (ok, primary, copy) = (footer.ok, footer.primary, footer.copy);
         let salt = id;
         dialog = dialog.footer(move |ui, _| {
             // the confirm follows the draft the body just wrote
@@ -578,8 +595,14 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
                 button.enabled = can;
                 button.primary = primary && can;
             }
-            if let Some(at) = footer_buttons(ui, salt, &buttons[..]) {
-                picked.set(Some(at));
+            let (at, responses) = footer_button_responses(ui, salt, buttons);
+            if let Some(button) = copy.and_then(|i| responses.get(i)) {
+                let note = crate::i18n::tr("Uses size, sharpening and watermark. Copies 8-bit sRGB pixels without file metadata.");
+                let why = if copying { "A photo is already being copied." } else { "Select a photo to copy." };
+                button.clone().on_hover_text(note).on_disabled_hover_text(crate::i18n::tr(why));
+            }
+            if at.is_some() {
+                picked.set(at);
             }
         });
     }
@@ -693,6 +716,7 @@ fn shell(app: &mut LightcraftApp, host: &mut egui::Ui, blocked: bool) {
             at_start: &at_start,
             informational,
             ok_at,
+            copy_at: footer.copy,
             confirm,
             close,
             raw_blocked,
@@ -712,6 +736,7 @@ struct Closing<'a> {
     at_start: &'a Dialog,
     informational: bool,
     ok_at: Option<usize>,
+    copy_at: Option<usize>,
     confirm: bool,
     close: bool,
     raw_blocked: bool,
@@ -729,8 +754,21 @@ struct Closing<'a> {
 fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, closing: Closing<'_>) {
     use craft::ui::runtime::overlay::CloseReason;
 
-    let Closing { at_start, informational, ok_at, mut confirm, mut close, raw_blocked, blocked, window, title_bar, popup_was_open, closed, picked } =
-        closing;
+    let Closing {
+        at_start,
+        informational,
+        ok_at,
+        copy_at,
+        mut confirm,
+        mut close,
+        raw_blocked,
+        blocked,
+        window,
+        title_bar,
+        popup_was_open,
+        closed,
+        picked,
+    } = closing;
     let import = matches!(dlg, Dialog::Import { .. });
     // The startup dialog is recorded once it was presented, not when the logic tick picked it: a host that runs
     // `logic` and quits before a visible frame does not burn the tour, and a crash while it is up still does not
@@ -763,6 +801,10 @@ fn settle_dialog(app: &mut LightcraftApp, ctx: &egui::Context, mut dlg: Dialog, 
             None => {}
         }
         match picked {
+            Some(at) if Some(at) == copy_at => {
+                confirm = false;
+                export::copy_photo(app, ctx, &dlg);
+            }
             Some(at) if Some(at) == ok_at && !informational => confirm = true,
             // Cancel, or the Close of a dialog that only shows something
             Some(_) => close = true,
@@ -884,6 +926,7 @@ fn dialog_title(app: &LightcraftApp, dlg: &Dialog) -> String {
         Dialog::ManageEffects { .. } => "Manage Effect Presets",
         Dialog::DeleteEffects { names } if names.len() == 1 => "Delete Effect Preset",
         Dialog::DeleteEffects { .. } => "Delete Effect Presets",
+        Dialog::DeleteProfileGroup { .. } => "Delete Profile Group",
         Dialog::DeletePresetGroup { .. } => "Delete Preset Group",
         Dialog::RemoveFolder { disk: true, .. } => "Remove Disk from Library",
         Dialog::RemoveFolder { .. } => "Remove Folder from Library",
@@ -983,7 +1026,11 @@ fn fixed_ok_label(app: &LightcraftApp, dlg: &Dialog, informational: bool) -> &'s
         Dialog::DenoiseModel { .. } if !informational => "Install",
         Dialog::FaceModel { info, .. } if !informational && info["download"].is_string() => "Download",
         Dialog::FaceModel { .. } if !informational => "Install",
-        Dialog::ConfirmDelete { .. } | Dialog::DeleteKeyword { .. } | Dialog::DeleteEffects { .. } | Dialog::DeletePresetGroup { .. } => "Delete",
+        Dialog::ConfirmDelete { .. }
+        | Dialog::DeleteKeyword { .. }
+        | Dialog::DeleteEffects { .. }
+        | Dialog::DeleteProfileGroup { .. }
+        | Dialog::DeletePresetGroup { .. } => "Delete",
         Dialog::EmptyRecentlyDeleted { .. } => "Empty",
         Dialog::SaveEffect { .. }
         | Dialog::NewAlbum { .. }
@@ -1104,16 +1151,17 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
         {
             app.toast(ctx, e)
         }
-        // the SAM 3 dialog stays open to show the download (or why it can't start)
-        Err(e) if matches!(dlg, Dialog::SamModel { .. }) => {
+        // the SAM 3 dialog stays open to show the download (or why it can't start); a refused paste stays open too,
+        // with its chosen groups for a retry (the command already shows its refusal)
+        Err(e) if matches!(dlg, Dialog::SamModel { .. } | Dialog::PasteSettings { .. }) => {
             if let Dialog::SamModel { error, .. } = dlg {
                 *error = Some(e);
             }
         }
-        // Rename Group asked in another library closes: no other name makes that prompt go through
+        // a Rename Group (or profile rename / move) prompt asked in another library closes: no other name makes it go through
         Err(e)
             if matches!(&dlg, Dialog::TextPrompt { command, params, .. }
-                if command == "preset.renameGroup"
+                if confirm::records_library(command)
                     && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))) =>
         {
             app.toast_error(ctx, e);
@@ -1145,6 +1193,12 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             app.toast(ctx, e);
             closed = !dlg.waits_for_path_copy();
         }
+        // a group that can't be deleted (changed meanwhile, another library, a prefs file that won't save) says why,
+        // and so does a copy that stayed behind
+        r if matches!(dlg, Dialog::DeleteProfileGroup { .. }) => {
+            crate::panels::profiles::tell_group_deletion(app, ctx, r);
+            closed = true;
+        }
         // photos whose capture time doesn't read are left as they were: say so
         Ok(r) if matches!(dlg, Dialog::CaptureTime { .. }) && r["unreadable"].as_u64().is_some_and(|n| n > 0) => {
             app.toast(ctx, crate::i18n::tr("Photos whose capture time can't be read were left as they were"));
@@ -1174,9 +1228,16 @@ const BACKDROP_SHOWN: &str = "dialog-backdrop-shown";
 /// listed (one opened by automation) has no verb to name and keeps "OK".
 fn prompt_verb(command: &str) -> &'static str {
     match command {
-        "album.rename" | "folder.rename" | "version.rename" | "preset.rename" | "preset.renameGroup" | "mask.renameEffect" => "Rename",
+        "album.rename"
+        | "folder.rename"
+        | "version.rename"
+        | "preset.rename"
+        | "preset.renameGroup"
+        | "mask.renameEffect"
+        | "profile.renameImported"
+        | "profile.renameGroup" => "Rename",
         "folder.create" | "mask.setEffectGroup" | "app.newLibrary" | "preset.createGroup" => "Create",
-        "preset.move" => "Move",
+        "preset.move" | "profile.moveImported" => "Move",
         "keyword.saveSet" | "filter.savePreset" | "curve.savePreset" | "metadata.savePreset" => "Save",
         "photo.tagFromTracklog" => "Add Locations",
         _ => "OK",
@@ -1407,11 +1468,11 @@ fn whats_new_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
             match block {
                 WhatsNewBlock::Change(h) => {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(h.as_str()).font(t.semibold(12.5)).color(t.text));
+                    ui.label(egui::RichText::new(h.as_str()).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
                 }
                 WhatsNewBlock::Release(h) => {
                     ui.add_space(8.0);
-                    ui.label(egui::RichText::new(h.as_str()).font(t.semibold(14.0)).color(t.text));
+                    ui.label(egui::RichText::new(h.as_str()).font(Tokens::role(ui, TypeRole::Title)).color(t.text));
                 }
                 WhatsNewBlock::Bullet(b) => {
                     ui.label(egui::RichText::new(format!("•  {b}")).color(t.text_label));
@@ -1576,7 +1637,7 @@ fn all_metadata_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
         }
         for (g, list) in &groups {
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(g).font(t.semibold(12.5)).color(t.text));
+            ui.label(egui::RichText::new(g).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
             egui::Grid::new(format!("meta-{g}")).num_columns(2).spacing([16.0, 3.0]).striped(true).show(ui, |ui| {
                 for (n, v) in list {
                     ui.label(egui::RichText::new(n).color(t.text_dim));
@@ -1637,9 +1698,18 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
         dialog_check(ui, "field:smartMissing", &text, &mut keep);
         *remove_missing = !keep;
     }
-    // problems, count and albums: cached until the catalog or the rules change (not per frame)
+    // problems and albums: cached until the catalog or the rules change (not per frame); the count is made on a
+    // worker and the last one stays shown while the catalog changes
     let now = (app.session.clock)();
-    let view = app.caches.rules_view(&app.session.catalog, rules, *id, *remove_missing, &now);
+    let library = app.session.library_generation();
+    let (view, count) = app.caches.rules_view(
+        &app.session.catalog,
+        library,
+        rules,
+        crate::caches::Editing { id: *id, remove_missing: *remove_missing },
+        &now,
+        ui.ctx(),
+    );
     let env = crate::panels::rules_editor::Env { problems: view.problems.clone(), today: now, albums: view.albums.clone() };
     // a drag that began in another dialog is not this one's, whatever its rules say
     egui::ScrollArea::vertical().max_height(list_height(ui, 360.0)).auto_shrink([false, true]).show(ui, |ui| {
@@ -1647,12 +1717,42 @@ fn smart_rules_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, clos
     });
     ui.add_space(4.0);
     if view.problems.is_empty() {
-        let status = ui.label(egui::RichText::new(smart_rules_match_text(view.count)).color(t.text_dim));
-        if real {
-            crate::widgets::announce_live(&status);
-        }
+        count_line(ui, t, count, smart_rules_match_text);
     } else {
         ui.label(egui::RichText::new(crate::i18n::tr("Fix the marked rules to save this album.")).color(t.caution));
+        reserve_row(ui, egui::TextStyle::Small);
+    }
+}
+
+/// Room for one row of `style` text with nothing in it (not an empty label: that is a node with no name).
+fn reserve_row(ui: &mut egui::Ui, style: egui::TextStyle) {
+    let height = ui.text_style_height(&style);
+    ui.allocate_space(egui::vec2(1.0, height));
+}
+
+/// A live count line: `text` of the count, "Counting…" before the first one is made, or a caution when the count
+/// failed; below it, "updating…" while the catalog has changed under the count shown, until the next one is made. The
+/// count and "Counting…" are one polite live region, so a screen reader hears the count arrive; "updating…" is not,
+/// or it would be read out on every change the library makes. (Both rows stay when there is nothing to say, so the
+/// dialog doesn't change height as counts come and go.)
+fn count_line(ui: &mut egui::Ui, t: &Tokens, count: crate::caches::Count, text: impl FnOnce(usize) -> String) {
+    let line = match count.n {
+        Some(n) => egui::RichText::new(text(n)).color(t.text_dim),
+        None if count.updating => egui::RichText::new(crate::i18n::tr("Counting…")).color(t.text_dim),
+        // (the log has the reason)
+        None => egui::RichText::new(crate::i18n::tr("Couldn't count the photos")).color(t.caution),
+    };
+    let status = ui.push_id("smartCountStatus", |ui| ui.label(line)).inner;
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        crate::widgets::announce_live(&status);
+    }
+    if count.n.is_some() && count.updating {
+        let row = ui.label(egui::RichText::new(crate::i18n::tr("updating…")).small().italics().color(t.text_dim));
+        if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+            crate::widgets::register(ui, "label:countUpdating", row.rect);
+        }
+    } else {
+        reserve_row(ui, egui::TextStyle::Small);
     }
 }
 
@@ -1696,18 +1796,16 @@ fn new_smart_album_body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, 
         *confirm = true;
     }
     let rules = app.session.view_rules();
-    let n = smart_filter_preview_count(app, &rules);
+    // counted on a worker, for these rules and (for "in the last…" rules) this minute; not for every change the
+    // library makes meanwhile
+    let now = (app.session.clock)();
+    let count = app.caches.smart_album_count(&app.session.catalog, app.session.library_generation(), &rules, &now, ui.ctx());
     ui.label(
         egui::RichText::new(crate::i18n::tr_format!("Matches: {}", crate::i18n::filter_label(&rules, &app.session.catalog))).color(t.text_label),
     );
-    ui.label(
-        egui::RichText::new(crate::i18n::tr_format!(
-            "{n} photo{} now · updates automatically as photos change",
-            if n == 1 { "" } else { "s" },
-            n = n
-        ))
-        .color(t.text_dim),
-    );
+    count_line(ui, t, count, |n| {
+        crate::i18n::tr_format!("{n} photo{} now · updates automatically as photos change", if n == 1 { "" } else { "s" }, n = n)
+    });
 }
 
 /// A framework number field over a whole number, `suffix` written after it (" d"), registered as `name`.
@@ -2254,6 +2352,21 @@ fn delete_effects_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     ui.label(egui::RichText::new(crate::i18n::tr("Masks keep their sliders. Export presets first to keep a copy.")).color(t.text_dim));
 }
 
+/// The body of the DeleteProfileGroup dialog.
+fn delete_profile_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let Dialog::DeleteProfileGroup { group, ids, .. } = dlg else { return };
+    let count = ids.len();
+    ui.label(if count == 1 {
+        crate::i18n::tr_format!("Delete the group “{group}” and its profile?", group = group)
+    } else {
+        crate::i18n::tr_format!("Delete the group “{group}” and its {n} profiles?", group = group, n = count)
+    });
+    ui.label(
+        egui::RichText::new(crate::i18n::tr("Photos using them develop with their own colour again. The files you imported stay where they are."))
+            .color(t.text_dim),
+    );
+}
+
 /// The body of the DeletePresetGroup dialog. Presets have no undo.
 fn delete_preset_group_body(ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
     let Dialog::DeletePresetGroup { name, ids, .. } = dlg else { return };
@@ -2336,6 +2449,7 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
     if blocked || crate::panels::library_problem::blocks_dialog_input(app) {
         return;
     }
+    use craft::ui::contract::Bind;
     use craft::ui::patterns::form_dialogs::{AboutDialog, AboutInfo, AboutLink};
     // The channel's name and version line (Nightly: `0.21.0 (nightly-v1)`), and on Nightly the exact source
     // commit, so a report can name the build (plain text, as the catalogs carry no translated sentence for it).
@@ -2354,7 +2468,8 @@ pub(crate) fn show_root(app: &mut LightcraftApp, root: &mut egui::Ui, blocked: b
             "MIT OR Apache-2.0. Fonts: {} (OFL). Icons: original.",
             crate::theme::font_credits(app.chinese_font.is_some())
         ));
-    let dialog = AboutDialog::new(&info, credits::framework_credits());
+    // The app owns the open state. An unbound dialog remembers that OK closed it and opens only a backdrop next time.
+    let dialog = AboutDialog::new(&info, credits::framework_credits()).opened(Bind::given(true));
     let (out, record) = craft::ui::runtime::inspect::record(root, egui::Id::unique("about-app-contract"), |ui| {
         craft::ui::runtime::overlay::stack_place(ui, STACK_DIALOG, egui::Id::unique("lightcraft.dialog"), dialog_id(&Dialog::About), |ui| {
             dialog.show(ui)
@@ -2417,7 +2532,8 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             }
         }
         Dialog::CreatePreset { name, group, groups } => {
-            if dialog_field(ui, "field:presetName", name, "Preset name") {
+            let hint = crate::i18n::tr_ctx(crate::i18n::DEVELOP_PRESETS_CONTEXT, "Preset name");
+            if dialog_field(ui, "field:presetName", name, hint) {
                 *confirm = true;
             }
             crate::text_field::TextField::singleline("field:presetGroup", group)
@@ -2454,6 +2570,7 @@ fn dialog_content(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, body_m
             crate::panels::mask_effects::manage_body(app, ui, search, selected, rename, confirm_delete, new_group)
         }
         Dialog::DeleteEffects { .. } => delete_effects_body(ui, t, dlg),
+        Dialog::DeleteProfileGroup { .. } => delete_profile_group_body(ui, t, dlg),
         Dialog::DeletePresetGroup { .. } => delete_preset_group_body(ui, t, dlg),
         Dialog::ConfirmDelete { count } => {
             let what =

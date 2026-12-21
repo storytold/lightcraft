@@ -155,10 +155,12 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                 "album": {"type": "integer", "description": "Also add to this album id"},
                 "mode": {"type": "string", "enum": ["add", "copy", "move"], "description": "add (default) = reference the files in place; copy = copy them into `destination` (default: the library's Originals/); move = as copy, then each original and its XMP sidecars are removed from the source once the copy is verified and catalogued (duplicates and failures keep their sources; `kept` lists sources left in place and why; undo leaves the moved files at the destination)"},
                 "destination": {"type": "string", "description": "Copy or move: destination folder"},
+                "event": {"type": "string", "description": "Event name for this import, required when organize or rename uses {event}. It cannot add folder levels."},
                 "backup": {"type": "string", "description": "Copy or move: also copy each file into this folder, under the same folders and name as in the destination, verified like the main copy (off when absent). `backups` lists the copies made; `backupFailed` lists photos imported without one and why (a move keeps their originals). Must be outside the destination"},
-                "organize": {"type": "string", "description": "Copy or move: folders inside the destination — date (YYYY/YYYY-MM-DD, default), month (YYYY/YYYY-MM), flat, or a folder template such as {date:%Y}/{date:%Y%m%d} (→ 2026/20260114; the template's / make the levels, tokens as for rename; relative, no ..). Dated by capture time, else the import time"},
+                "organize": {"type": "string", "description": "Copy or move: folders inside the destination — date (YYYY/YYYY-MM-DD, default), month (YYYY/YYYY-MM), yearMonth (YYYY-MM), flat, or a folder template such as {date:%Y}/{date:%Y%m%d} (→ 2026/20260114; the template's / make the levels, tokens as for rename; relative, no ..). Dated by capture time"},
+                "missingDate": {"type": "string", "enum": ["file", "unknown", "zero"], "description": "Copy or move without a capture date: file (file date then import date, default), unknown (Unknown Date folder) or zero (0000-00 folder). Ignored for flat."},
                 "onDeleted": {"type": "string", "enum": ["restore", "skip", "fresh"], "description": "A file that is in Recently Deleted: restore (default) = bring the photo back with its edits (`restored` lists it; relinked to the file when its own is gone); skip = leave it there (the duplicate is reported with existingDeleted); fresh = delete the trashed record and import the file as a new photo"},
-                "rename": {"type": "string", "description": "Copy or move: file-name template, e.g. {date:%Y%m%d_%H%M%S}_{seq:3} (command_run photo.renameTokens lists the tags); the extension is kept"}
+                "rename": {"type": "string", "description": "Copy or move: file-name template, e.g. {camera_serial_number}_{date:%Y%m%d%H%M%S}_{num}. Both import templates support {camera_serial_number}, {camera_make} and {lens_make} in addition to shared tags (command_run photo.renameTokens lists the tags); the extension is kept"}
             }),
             &["paths"],
         ),
@@ -271,6 +273,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "startNumber": {"type": "integer", "description": "First {seq} value (default 1)"},
                     "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "none"]},
                     "removeLocation": {"type": "boolean"},
+                    "filmCameraAsExif": {"type": "boolean", "description": "Write the photo's film camera and film lens as the file's camera Model and LensModel (default false: they stay the scanner's); the replaced device is kept in the file's lc:scanCamera and lc:scanLens. Only with metadata all and a rendered format: not for original or dng, which copy the source file's own Exif, and not for avif, which has no XMP to keep them in (its Model and LensModel stay the scanner's); rendereddng is rendered"},
                     "colorSpace": {"type": "string", "enum": ["srgb", "displayP3", "adobeRgb", "proPhoto", "rec2020"], "description": "Output colour space (default sRGB; AVIF is always sRGB; lossy JPEG XL writes adobeRgb/proPhoto as rec2020). adobeRgb = Adobe RGB (1998) compatible; the embedded ICC profile is generated from the published primaries"},
                     // the values in words, not an `enum`: the Gemini API refuses a tool list with a non-string enum (issue #4496)
                     "bitDepth": {"type": "integer", "description": "Bits per channel (8, 10, 16 or 32): PNG 8|16 (default 8), TIFF 8|16|32 (default 16; 32 = linear float with a linear profile), PSD 8|16 (default 16), AVIF 8|10, JPEG XL 8|16; JPEG/WebP are 8-bit"},
@@ -935,7 +938,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                 return ToolResult::error(format!("no photos found in {paths:?}"));
             }
             let mut p = json!({"paths": files});
-            for k in ["album", "mode", "destination", "backup", "organize", "rename", "onDeleted"] {
+            for k in ["album", "mode", "destination", "backup", "organize", "missingDate", "rename", "event", "onDeleted"] {
                 if let Some(v) = args.get(k).filter(|v| !v.is_null()) {
                     p[k] = v.clone();
                 }
@@ -1038,6 +1041,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                         "startNumber",
                         "metadata",
                         "removeLocation",
+                        "filmCameraAsExif",
                         "rights",
                         "watermark",
                         "colorSpace",

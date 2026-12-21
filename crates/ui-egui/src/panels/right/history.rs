@@ -1,5 +1,6 @@
 use super::{Align2, Icon, LightcraftApp, PhotoId, Rect, Tokens, header, json, padded, paint, pos2, text_button, vec2};
 use crate::panels::detail::host;
+use craft::theme::TypeRole;
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::Divider;
 
@@ -71,11 +72,11 @@ pub(super) fn versions(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                     pos2(x, r.top() + 18.0),
                     Align2::LEFT_CENTER,
                     &v.name,
-                    t.semibold(13.0),
+                    Tokens::role(ui, TypeRole::BodyStrong),
                     t.text,
                 );
                 let painter = ui.painter().with_clip_rect(r);
-                painter.text(pos2(x, r.top() + 38.0), Align2::LEFT_CENTER, short_time(&v.created), t.font(11.0), t.text_dim);
+                painter.text(pos2(x, r.top() + 38.0), Align2::LEFT_CENTER, short_time(&v.created), Tokens::role(ui, TypeRole::Caption), t.text_dim);
                 if current {
                     paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(14.0, 14.0)), Icon::Check, t.accent);
                 }
@@ -229,7 +230,7 @@ pub(super) fn activity(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) 
                     pos2(r.left() + 24.0, r.center().y),
                     Align2::LEFT_CENTER,
                     crate::i18n::history_label(&h.label, &app.session.presets),
-                    t.font(12.5),
+                    Tokens::role(ui, TypeRole::Body),
                     text,
                 );
                 if resp.clicked() {

@@ -1297,6 +1297,50 @@ fn a_collection_listed_twice_imports_once_and_a_conflicting_one_is_skipped_with_
     );
     assert_eq!(s.undo.len(), 1);
 }
+/// A collection member whose `collection` is missing, NULL, text or a fraction names no collection. It used to read as
+/// collection 0 (and 11.5 as 11), so the collection with that id took in photos that aren't its own; now such members
+/// join no album, with one warning. A whole number stored as a REAL (11.0) still names its collection.
+#[test]
+fn a_member_whose_collection_is_not_a_whole_number_joins_no_album() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.collections.push(row(json!({"id_local":0,"name":"Zero","creationId":"collection"})));
+    data.collections.push(row(json!({"id_local":11,"name":"Eleven","creationId":"collection"})));
+    data.members.extend([
+        row(json!({"collection":0,"image":1,"positionInCollection":"a"})),
+        row(json!({"collection":11,"image":2,"positionInCollection":"a"})),
+        row(json!({"collection":11.0,"image":1,"positionInCollection":"b"})),
+        row(json!({"collection":null,"image":2,"positionInCollection":"c"})),
+        row(json!({"collection":"x","image":2,"positionInCollection":"d"})),
+        row(json!({"image":2,"positionInCollection":"e"})),
+        row(json!({"collection":11.5,"image":1,"positionInCollection":"f"})),
+    ]);
+    let r = apply(&mut s, data, false).unwrap();
+    let id = |source: &str| PhotoId(r["mapping"][source].as_u64().unwrap());
+    assert_eq!(album_named(&s, "Zero").photos, [id("1")], "{r}");
+    assert_eq!(album_named(&s, "Eleven").photos, [id("2"), id("1")], "{r}");
+    assert_eq!(album_named(&s, "Keepers").photos, [id("2"), id("1")], "{r}");
+    assert_eq!(r["warnings"], json!(["AgLibraryCollectionImage: 4 records added to no album; their collection is not a collection id"]));
+}
+/// A collection left out for sharing collection 0's id says the photos under that id go to the first only when a
+/// member names it: a member whose `collection` is NULL is not one of them.
+#[test]
+fn a_member_naming_no_collection_is_not_listed_under_id_0() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.collections.push(row(json!({"id_local":0,"name":"Zero","creationId":"collection"})));
+    data.collections.push(row(json!({"id_local":0,"name":"Also zero","creationId":"collection"})));
+    data.members.push(row(json!({"collection":null,"image":1,"positionInCollection":"a"})));
+    let r = apply(&mut s, data, false).unwrap();
+    assert!(album_named(&s, "Zero").photos.is_empty(), "{r}");
+    assert_eq!(
+        r["warnings"],
+        json!([
+            "collection “Also zero”: not imported, it has the id of collection “Zero”",
+            "AgLibraryCollectionImage: 1 record added to no album; its collection is not a collection id"
+        ])
+    );
+}
 /// The search for the nearest set ends on a parent loop that got past `validate` (A in B in A, a collection in
 /// itself) and on a chain of plain collections deeper than 64: the album goes to the top level, flagged as moved.
 #[test]
@@ -2648,6 +2692,10 @@ fn record(values: &[SqlValue]) -> Vec<u8> {
                 body.extend(n.to_be_bytes());
                 6
             }
+            SqlValue::Real(n) => {
+                body.extend(n.to_be_bytes());
+                7
+            }
             SqlValue::Text(s) => {
                 body.extend(s.as_bytes());
                 13 + 2 * s.len() as u64
@@ -2656,7 +2704,6 @@ fn record(values: &[SqlValue]) -> Vec<u8> {
                 body.extend(b);
                 12 + 2 * b.len() as u64
             }
-            _ => panic!("unexpected SqlValue in a test record: {value:?}"),
         };
         header.extend(varint(serial));
     }
@@ -2665,14 +2712,69 @@ fn record(values: &[SqlValue]) -> Vec<u8> {
     out.extend(body);
     out
 }
+#[test]
+fn a_reference_names_a_record_only_by_a_whole_number() {
+    let r = row(json!({
+        "int": 7, "zero": 0, "negative": -3, "real": 7.0, "fraction": 7.5, "text": "7", "null": null, "nan_like": "NaN",
+        "past_f64": 9_007_199_254_740_993_i64, "max": i64::MAX, "edge": 9_223_372_036_854_775_808.0,
+        "low_edge": -9_223_372_036_854_775_808.0, "too_big": 1e19, "too_small": -1e19
+    }));
+    let got: Vec<_> = [
+        "int",
+        "zero",
+        "negative",
+        "real",
+        "fraction",
+        "text",
+        "null",
+        "nan_like",
+        "missing",
+        "past_f64",
+        "max",
+        "edge",
+        "low_edge",
+        "too_big",
+        "too_small",
+    ]
+    .iter()
+    .map(|k| (*k, id_of(&r, k)))
+    .collect();
+    assert_eq!(
+        got,
+        [
+            ("int", Some(7)),
+            ("zero", Some(0)),
+            ("negative", Some(-3)),
+            ("real", Some(7)),
+            ("fraction", None),
+            ("text", None),
+            ("null", None),
+            ("nan_like", None),
+            ("missing", None),
+            // an integer rounds through f64 as `number` reads the `id_local` it names
+            ("past_f64", Some(number(&r, "past_f64"))),
+            ("max", Some(number(&r, "max"))),
+            // 2^63, the first value past i64::MAX: a cast would saturate onto record i64::MAX
+            ("edge", None),
+            ("low_edge", Some(i64::MIN)),
+            ("too_big", None),
+            ("too_small", None),
+        ]
+    );
+}
 fn leaf(page: &mut [u8], offset: usize, rows: &[Vec<SqlValue>]) {
+    let rows: Vec<_> = rows.iter().enumerate().map(|(i, values)| (i as u64 + 1, values.clone())).collect();
+    leaf_with_rowids(page, offset, &rows);
+}
+/// A table leaf page holding `rows`, each `(rowid, values)`.
+fn leaf_with_rowids(page: &mut [u8], offset: usize, rows: &[(u64, Vec<SqlValue>)]) {
     page[offset] = 13;
     page[offset + 3..offset + 5].copy_from_slice(&(rows.len() as u16).to_be_bytes());
     let mut end = page.len();
-    for (i, values) in rows.iter().enumerate() {
+    for (i, (rowid, values)) in rows.iter().enumerate() {
         let payload = record(values);
         let mut cell = varint(payload.len() as u64);
-        cell.extend(varint(i as u64 + 1));
+        cell.extend(varint(*rowid));
         cell.extend(payload);
         end -= cell.len();
         page[end..end + cell.len()].copy_from_slice(&cell);
@@ -2977,6 +3079,94 @@ fn images_with_incomplete_records_are_skipped_not_fatal() {
         assert_eq!(catalog.skipped, [SkippedImage { image: 1, reason }]);
         assert!(catalog.warnings.is_empty(), "{reason:?}: {:?}", catalog.warnings);
     }
+}
+
+/// [`native_catalog_rows`] with each table's rows stored as SQLite stores a rowid alias: a row whose first value is a
+/// whole number `n` (in an `id_local INTEGER PRIMARY KEY` table) gets rowid `n` and NULL in its place in the record,
+/// so a record with id 0 has rowid 0. Rows must come in rowid order, ids in `0..2^56` (the test `varint`'s range).
+fn native_catalog_by_rowid(tables: &[(&str, &str, Vec<Vec<SqlValue>>)]) -> Vec<u8> {
+    let mut bytes = native_catalog_rows(tables, None);
+    for (i, (name, columns, rows)) in tables.iter().enumerate() {
+        assert!(columns.starts_with("id_local INTEGER PRIMARY KEY"), "{name}: no rowid alias");
+        let mut last = None;
+        let rows: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .map(|(at, values)| {
+                let mut values = values.clone();
+                let rowid = match values[0] {
+                    SqlValue::Integer(id) => u64::try_from(id).ok().filter(|id| *id < 1 << 56).expect("an id in 0..2^56"),
+                    // a NULL alias takes the next rowid, as in [`leaf`]
+                    _ => last.map_or(at as u64 + 1, |r: u64| r + 1),
+                };
+                assert!(last.is_none_or(|r| r < rowid), "{name}: rows out of rowid order");
+                last = Some(rowid);
+                values[0] = SqlValue::Null;
+                (rowid, values)
+            })
+            .collect();
+        let page = &mut bytes[(i + 1) * 2048..(i + 2) * 2048];
+        page.fill(0);
+        leaf_with_rowids(page, 0, &rows);
+    }
+    bytes
+}
+
+/// A `rootFile`, `folder` or `rootFolder` that is NULL, text or a fraction names no record. It used to read as 0 (and
+/// 1.5 as 1), so the image took the path of the record with that id; now it is skipped like an image whose record is
+/// gone.
+#[test]
+fn an_image_whose_path_reference_is_not_a_whole_number_is_skipped() {
+    use SqlValue::{Integer as I, Null as N, Real as R, Text as T};
+    // (table, column, reason): the reference that is bad, and the reason the import gives
+    let links = [(3, 2, SkipReason::MissingFile), (2, 1, SkipReason::MissingFolder), (1, 1, SkipReason::MissingRoot)];
+    let mut wrong = Vec::new();
+    for (table, column, reason) in links {
+        for bad in [N, T("x".into()), R(0.5), R(1.5)] {
+            let mut tables = one_row(photo_tables(("/catalog/", "")));
+            // a record with id 0 (rowid 0, as SQLite stores it) before each step of the chain, where a reference
+            // read as 0 would land
+            tables[0].2.insert(0, vec![I(0), T("/zero/".into()), T("Zero".into()), T(String::new())]);
+            tables[1].2.insert(0, vec![I(0), I(1), T("Zero/".into())]);
+            tables[2].2.insert(0, vec![I(0), I(1), T("zero.ARW".into())]);
+            let at = usize::from(table < 3);
+            tables[table].2[at][column] = bad.clone();
+            let path = std::env::temp_dir().join(format!("lightcraft-bad-link-{reason:?}-{}.lrcat", std::process::id()));
+            std::fs::write(&path, native_catalog_by_rowid(&tables)).unwrap();
+            let catalog = read(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let got = (catalog.photos.iter().map(|p| p.path.clone()).collect::<Vec<_>>(), catalog.skipped);
+            if got != (Vec::new(), vec![SkippedImage { image: 1, reason }]) {
+                wrong.push(format!("{} = {bad:?}: {got:?}", tables[table].0));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What a person sees: an image whose `rootFile` is NULL used to import as the file whose id is 0, merging into that
+/// file's photo and replacing its rating. It is skipped now, and the photo keeps its own rating.
+#[test]
+fn an_image_naming_no_file_does_not_merge_into_the_photo_of_file_0() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-null-root-file-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Photos")).unwrap();
+    std::fs::write(dir.join("Photos/test.ARW"), b"original").unwrap();
+    let mut tables = one_row(photo_tables((dir.to_str().unwrap(), "")));
+    tables[2].2[0][0] = I(0); // the file's id is 0 (its rowid, as SQLite stores it) …
+    tables[3].2[0][2] = I(0); // … and photo 1 (rating 5) is that file's
+    tables[3].2.push(vec![N, T("stray".into()), N, T("ARW".into()), I(20), I(10), I(1), I(0)]);
+    let source = dir.join("source.lrcat");
+    std::fs::write(&source, native_catalog_by_rowid(&tables)).unwrap();
+    let mut s = crate::Session::new();
+    s.media.file_probe = Some(Arc::new(|_| Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, ..Default::default() })));
+    let r = s.execute("library.importLightroom", &json!({"path": source})).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let photos: Vec<_> = s.catalog.photos().map(|p| (p.file_name.clone(), p.rating)).collect();
+    assert_eq!(photos, [("test.ARW".to_string(), 5)], "{r}");
+    assert_eq!(r["mapping"].as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()), Some(vec!["1".to_string()]), "{r}");
+    assert_eq!(r["skipped"], json!([{"image": 2, "reason": "missingFile"}]), "{r}");
 }
 
 #[test]
@@ -3411,6 +3601,199 @@ fn a_new_virtual_copy_does_not_inherit_its_masters_zeroed_capture_date() {
     assert!(s.catalog.photos().all(|p| p.captured.as_deref() != Some(ZERO)), "{r}");
 }
 
+/// A side-table row whose `image` is missing, NULL, text or not a whole number names no photo. It used to read as
+/// photo 0 (or 2.5 as photo 2), so a catalog with a photo whose `id_local` is 0 gave that photo other rows' keywords,
+/// develop settings, XMP, history, snapshots and album membership. Such rows are left out with a warning per table;
+/// the rows that name photo 0 still go to it. Every table is checked before the test fails, so each one shows.
+#[test]
+fn side_table_rows_without_a_photo_id_go_to_no_photo() {
+    use SqlValue::{Integer as I, Null as N, Real as R, Text as T};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-side-image-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("side.lrcat");
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    tables[2].2.push(vec![I(2), I(1), T("two.ARW".into())]);
+    tables[3].2 = vec![
+        vec![I(0), T("zero".into()), I(1), T("ARW".into()), I(20), I(10), I(1), I(0)],
+        vec![I(2), T("two".into()), I(2), T("ARW".into()), I(20), I(10), I(2), I(0)],
+    ];
+    let xmp = |title: &str| {
+        T(format!(
+            "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+             <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title><rdf:Alt>\
+             <rdf:li xml:lang=\"x-default\">{title}</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"
+        ))
+    };
+    // each table: photo 0's own row first, then rows that name no photo (a later row for the same key used to win)
+    tables.extend([
+        (
+            "Adobe_imageDevelopSettings",
+            "id_local INTEGER PRIMARY KEY, image, text",
+            vec![vec![N, I(0), T("s = { Exposure2012 = 0.5 }".into())], vec![N, N, T("s = { Exposure2012 = 1.75 }".into())]],
+        ),
+        (
+            "Adobe_AdditionalMetadata",
+            "id_local INTEGER PRIMARY KEY, image, xmp",
+            vec![vec![N, I(0), xmp("Own title")], vec![N, T("x".into()), xmp("Stray title")]],
+        ),
+        (
+            "AgLibraryKeyword",
+            "id_local INTEGER PRIMARY KEY, name",
+            ["Own", "Two", "StrayNull", "StrayText", "StrayReal"].iter().map(|k| vec![N, T((*k).into())]).collect(),
+        ),
+        (
+            "AgLibraryKeywordImage",
+            "id_local INTEGER PRIMARY KEY, image, tag",
+            vec![vec![N, I(0), I(1)], vec![N, I(2), I(2)], vec![N, N, I(3)], vec![N, T("abc".into()), I(4)], vec![N, R(2.5), I(5)]],
+        ),
+        (
+            "Adobe_libraryImageDevelopHistoryStep",
+            "id_local INTEGER PRIMARY KEY, image, name",
+            vec![vec![N, I(0), T("Own step".into())], vec![N, N, T("Stray step".into())]],
+        ),
+        (
+            "Adobe_libraryImageDevelopSnapshot",
+            "id_local INTEGER PRIMARY KEY, image, name",
+            vec![vec![N, I(0), T("Own snapshot".into())], vec![N, N, T("Stray snapshot".into())]],
+        ),
+        ("AgLibraryCollection", "id_local INTEGER PRIMARY KEY, name", vec![vec![N, T("Own album".into())], vec![N, T("Stray album".into())]]),
+        ("AgLibraryCollectionImage", "id_local INTEGER PRIMARY KEY, collection, image", vec![vec![N, I(1), I(0)], vec![N, I(2), N]]),
+    ]);
+    std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+    let catalog = read(&path).unwrap();
+    let photo = |id: i64| catalog.photos.iter().find(|p| p.source_id == id).unwrap();
+    let names = |rows: &[Row]| rows.iter().map(|r| text(r, "name").to_string()).collect::<Vec<_>>();
+    let mut wrong = Vec::new();
+    let mut check = |what: &str, ok: bool, got: String| {
+        if !ok {
+            wrong.push(format!("{what}: {got}"));
+        }
+    };
+    check("photo 0 keywords", photo(0).keywords == ["Own"], format!("{:?}", photo(0).keywords));
+    check("photo 0 develop", photo(0).settings == "s = { Exposure2012 = 0.5 }", photo(0).settings.clone());
+    check("photo 0 XMP", photo(0).xmp.contains("Own title") && !photo(0).xmp.contains("Stray"), photo(0).xmp.clone());
+    check("photo 0 history", names(&photo(0).history) == ["Own step"], format!("{:?}", names(&photo(0).history)));
+    check("photo 0 snapshots", names(&photo(0).snapshots) == ["Own snapshot"], format!("{:?}", names(&photo(0).snapshots)));
+    check("photo 2 keywords", photo(2).keywords == ["Two"], format!("{:?}", photo(2).keywords));
+    let expected = [
+        "Adobe_imageDevelopSettings: 1 record skipped; its image is not a photo id",
+        "Adobe_AdditionalMetadata: 1 record skipped; its image is not a photo id",
+        "AgLibraryKeywordImage: 3 records skipped; their image is not a photo id",
+        "Adobe_libraryImageDevelopHistoryStep: 1 record skipped; its image is not a photo id",
+        "Adobe_libraryImageDevelopSnapshot: 1 record skipped; its image is not a photo id",
+        "AgLibraryCollectionImage: 1 record added to no album; its image is not a photo id",
+    ];
+    check("warnings", catalog.warnings == expected, format!("{:?}", catalog.warnings));
+    let mut s = crate::Session::new();
+    let report = s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+    let zero = PhotoId(report["mapping"]["0"].as_u64().unwrap());
+    check("Own album", album_named(&s, "Own album").photos == [zero], format!("{:?}", album_named(&s, "Own album").photos));
+    check("Stray album", album_named(&s, "Stray album").photos.is_empty(), format!("{:?}", album_named(&s, "Stray album").photos));
+    let keywords = &s.catalog.photo(zero).unwrap().meta.keywords;
+    check("imported photo 0 keywords", *keywords == ["Own"], format!("{keywords:?}"));
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A photo's `id_local` is read through f64 ([`number`]), so past 2^53 it is rounded. Its side-table rows are rounded
+/// the same way and still find it, with no warning, as before this check existed.
+#[test]
+fn side_table_rows_find_a_photo_whose_id_is_past_f64_precision() {
+    use SqlValue::{Integer as I, Null as N, Text as T};
+    let dir = std::env::temp_dir().join(format!("lightcraft-lrcat-large-image-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("large.lrcat");
+    for id in [9_007_199_254_740_993_i64, 1_152_921_504_606_846_977, i64::MAX] {
+        let mut tables = one_row(photo_tables(("/catalog/", "")));
+        tables[3].2 = vec![vec![I(id), T("big".into()), I(1), T("ARW".into()), I(20), I(10), I(1), I(0)]];
+        tables.extend([
+            ("Adobe_imageDevelopSettings", "id_local INTEGER PRIMARY KEY, image, text", vec![vec![N, I(id), T("s = { Exposure2012 = 0.5 }".into())]]),
+            ("AgLibraryKeyword", "id_local INTEGER PRIMARY KEY, name", vec![vec![N, T("Own".into())]]),
+            ("AgLibraryKeywordImage", "id_local INTEGER PRIMARY KEY, image, tag", vec![vec![N, I(id), I(1)]]),
+            ("Adobe_libraryImageDevelopSnapshot", "id_local INTEGER PRIMARY KEY, image, name", vec![vec![N, I(id), T("Own snapshot".into())]]),
+            ("AgLibraryCollection", "id_local INTEGER PRIMARY KEY, name", vec![vec![N, T("Own album".into())]]),
+            ("AgLibraryCollectionImage", "id_local INTEGER PRIMARY KEY, collection, image", vec![vec![N, I(1), I(id)]]),
+        ]);
+        std::fs::write(&path, native_catalog_rows(&tables, None)).unwrap();
+        let catalog = read(&path).unwrap();
+        let photo = &catalog.photos[0];
+        assert_eq!(
+            (photo.keywords.as_slice(), photo.settings.as_str(), photo.snapshots.len()),
+            (&["Own".to_string()][..], "s = { Exposure2012 = 0.5 }", 1),
+            "{id}"
+        );
+        assert!(catalog.warnings.is_empty(), "{id}: {:?}", catalog.warnings);
+        let mut s = crate::Session::new();
+        s.execute("library.importLightroom", &json!({"path": path})).unwrap();
+        assert_eq!(album_named(&s, "Own album").photos.len(), 1, "{id}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An XMP packet that can't be decoded is reported under its photo's id; a row that names no photo is reported under
+/// its table, not as photo 0's.
+#[test]
+fn an_undecodable_xmp_packet_is_reported_under_its_own_image() {
+    use SqlValue::{Blob as B, Integer as I, Null as N};
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    tables.push((
+        "Adobe_AdditionalMetadata",
+        "id_local INTEGER PRIMARY KEY, image, xmp",
+        vec![vec![N, I(1), B(b"bad".to_vec())], vec![N, N, B(b"bad".to_vec())]],
+    ));
+    let catalog = read_tables(&tables, "xmp-label");
+    assert_eq!(
+        catalog.warnings,
+        [
+            "image 1: truncated XMP header",
+            "Adobe_AdditionalMetadata: truncated XMP header",
+            "Adobe_AdditionalMetadata: 1 record skipped; its image is not a photo id"
+        ]
+    );
+}
+
+/// History-step and snapshot settings that can't be decoded are reported under their photo's id; a row whose image
+/// is not a photo id (NULL, or 2.5, which `number` reads as photo 2) is reported under its table instead.
+#[test]
+fn undecodable_settings_are_reported_under_their_own_image() {
+    use SqlValue::{Blob as B, Integer as I, Null as N, Real as R};
+    let bad = || B(b"bad".to_vec());
+    let mut tables = one_row(photo_tables(("/catalog/", "")));
+    for table in ["Adobe_libraryImageDevelopHistoryStep", "Adobe_libraryImageDevelopSnapshot"] {
+        tables.push((table, "id_local INTEGER PRIMARY KEY, image, text", vec![vec![N, I(1), bad()], vec![N, N, bad()], vec![N, R(2.5), bad()]]));
+    }
+    let catalog = read_tables(&tables, "settings-label");
+    assert_eq!(
+        catalog.warnings,
+        [
+            "image 1: history step 1: truncated settings header; archived without its settings",
+            "Adobe_libraryImageDevelopHistoryStep: history step 2: truncated settings header; skipped",
+            "Adobe_libraryImageDevelopHistoryStep: history step 3: truncated settings header; skipped",
+            "Adobe_libraryImageDevelopHistoryStep: 2 records skipped; their image is not a photo id",
+            "image 1: snapshot 1: truncated settings header; archived without its settings",
+            "Adobe_libraryImageDevelopSnapshot: snapshot 2: truncated settings header; skipped",
+            "Adobe_libraryImageDevelopSnapshot: snapshot 3: truncated settings header; skipped",
+            "Adobe_libraryImageDevelopSnapshot: 2 records skipped; their image is not a photo id",
+        ]
+    );
+}
+
+#[test]
+fn a_side_table_row_names_a_photo_only_by_a_whole_number() {
+    let image = |v: Value| image_of(&row(json!({"image": v})));
+    assert_eq!(image(json!(2)), Some(2));
+    assert_eq!(image(json!(0)), Some(0));
+    assert_eq!(image(json!(2.0)), Some(2));
+    assert_eq!(image(json!(-3)), Some(-3));
+    // as `number` reads a photo's `id_local`: rounded through f64, saturating at i64::MAX
+    assert_eq!(image(json!(9_007_199_254_740_993_i64)), Some(9_007_199_254_740_992));
+    assert_eq!(image(json!(i64::MAX)), Some(i64::MAX));
+    for bad in [json!(null), json!(2.5), json!("2"), json!(1e19), json!(-1e19), json!(u64::MAX)] {
+        assert_eq!(image(bad.clone()), None, "{bad}");
+    }
+    assert_eq!(image_of(&row(json!({"tag": 1}))), None);
+}
+
 /// A catalogue photo whose XMP names a profile made for one camera: an offline record (its file isn't read, so its
 /// camera isn't known) keeps the profile, since a camera that isn't known is not another camera; a photo of the library
 /// from another camera keeps its own profile, and the import says how many photos did (`keptOwnProfile`), as a file
@@ -3670,4 +4053,447 @@ fn an_untouched_catalog_photo_and_a_kept_own_profile() {
     let r = apply(&mut s, data, true).unwrap();
     assert_eq!(r["mapping"]["9004"].as_u64(), Some(id.0), "{r}");
     assert_eq!(r["keptOwnProfile"], 1, "{r}");
+}
+
+/// Two catalogue rows for one file that isn't in the library yet (here offline) make one record, as two rows for a
+/// library photo do: the second row composes onto what the first staged and its settings win. Before, the second row
+/// found the first row's record by its path, but not in the library (it was only staged), and added a second record
+/// for the same file, starting from the first one's state.
+#[test]
+fn two_rows_for_a_file_not_in_the_library_make_one_record() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9007, "a-twin-of-a-new-file".into());
+    twin.image = row(json!({"id_local":9007,"rating":2,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    twin.settings = "s = { Exposure2012 = -0.75 }".into();
+    data.photos.push(twin);
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!(s.catalog.len(), 1, "one record for the file: {r}");
+    assert_eq!(r["imported"], 1, "{r}");
+    let id = s.catalog.photos().next().unwrap().id;
+    assert_eq!((r["mapping"]["1"].as_u64(), r["mapping"]["9007"].as_u64()), (Some(id.0), Some(id.0)), "{r}");
+    let photo = s.catalog.photo(id).unwrap();
+    assert_eq!(photo.develop.light.exposure, -0.75, "the last row's settings: {r}");
+    assert_eq!(photo.rating, 2, "the last row's rating: {r}");
+    // (one undo takes the record back out)
+    s.undo_step().unwrap();
+    assert_eq!(s.catalog.len(), 0);
+}
+
+/// The develop state of a record (its settings, import look, edit time, the profile a sidecar read recorded) and
+/// whether the import counted it as keeping its own profile: what a later untouched row of a file not in the library
+/// decides, as the row alone would.
+fn develop_state(s: &crate::Session, r: &Value, source: u64) -> (lightcraft_develop::DevelopSettings, bool, Option<String>, Option<String>, bool) {
+    let p = s.catalog.photo(PhotoId(r["mapping"][source.to_string()].as_u64().unwrap())).unwrap();
+    let kept = r.get("keptOwnProfile").is_some();
+    ((*p.develop).clone(), p.import_look.is_some(), p.edited.clone(), p.sidecar_read_profile.clone(), kept)
+}
+
+/// A later catalogue row that the other app marks untouched, of a file not in the library that an earlier row of the
+/// same import added (offline here), gives the record the develop state the untouched row alone gives it, however the
+/// earlier row left it: not the earlier row's edit time (a later import would take the record for an edited one and
+/// skip the catalogue's settings), nor the earlier row's own profile kept over one made for another camera (the report
+/// would count a photo that no longer has it), nor the profile the earlier row's packet was read beside. With
+/// `updateExisting` too: the record is this import's own, not a library photo put back to its import look.
+#[test]
+fn an_untouched_later_row_of_a_staged_record_gives_it_the_rows_own_develop_state() {
+    let restricted = crate::cmd::lut_profiles::LutProfile {
+        id: "lut:staged-kept-s1".into(),
+        name: "Staged Kept S1".into(),
+        group: "Staged Kept".into(),
+        file: String::new(),
+        look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+    };
+    let session = |preset: bool| {
+        let mut s = crate::Session::new();
+        s.lut_profiles.push(restricted.clone());
+        if preset {
+            // a default preset for raws naming the profile made for the other camera: the import look keeps the
+            // record's own profile
+            s.presets.push(lightcraft_develop::Preset {
+                id: "user.1.staged-kept".into(),
+                name: "Staged Kept".into(),
+                group: "User".into(),
+                settings: json!({"profile": {"id": "lut:staged-kept-s1"}, "detail": {"sharpen_amount": 61.0}}),
+                favorite: false,
+                builtin: false,
+            });
+            s.import_defaults.raw_preset = Some("user.1.staged-kept".into());
+        }
+        s
+    };
+    // (a packet names the camera of a file a film camera's scan made, `lc:scanCamera`: the record made from the
+    // catalog's row alone has no other)
+    let with_camera = |packet: String| {
+        let lc = format!("xmlns:lc=\"{}\"", lightcraft_meta::LC_NS);
+        let camera = "lc:scanCamera=\"Testmaker Synthetic X2\"";
+        let out = if packet.contains(&lc) {
+            packet.replacen(&lc, &format!("{lc} {camera}"), 1)
+        } else {
+            packet.replacen("<rdf:Description rdf:about=\"\"", &format!("<rdf:Description rdf:about=\"\" {lc} {camera}"), 1)
+        };
+        assert_ne!(out, packet);
+        out
+    };
+    // two offline rows of the file: the first edited (its settings, and either our own packet naming the profile made
+    // for another camera than the file's, which it keeps its own profile over, or the other app's partial packet, whose
+    // read it records), the second untouched (with our packet, one naming the file's camera only: as the record has it
+    // from the first, so whether it keeps its own profile over the default preset's is told by the same camera)
+    let rows = |s: &crate::Session, ours: bool| {
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        let mut named = Photo::new(PhotoId(0), lightcraft_catalog::Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.profile.id = "lut:staged-kept-s1".into();
+        named.develop = Arc::new(d);
+        data.photos[0].xmp = if ours {
+            with_camera(crate::sidecar::sidecar_packet(&named, &s.catalog))
+        } else {
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#
+                .into()
+        };
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid) = (9008, "an-untouched-twin-of-a-new-file".into());
+        twin.image = row(json!({"id_local":9008,"rating":2,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+        (twin.settings, twin.untouched) = (String::new(), true);
+        twin.xmp = if ours {
+            with_camera(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about=""/>
+</rdf:RDF></x:xmpmeta>"#
+                    .into(),
+            )
+        } else {
+            String::new()
+        };
+        data.photos.push(twin);
+        data
+    };
+    let mut failures = Vec::new();
+    for (ours, preset, update_existing) in (0..8).map(|i| (i & 4 != 0, i & 2 != 0, i & 1 != 0)) {
+        {
+            let case = format!("our packet {ours}, default preset {preset}, updateExisting {update_existing}");
+            // the untouched row alone
+            let mut alone = session(preset);
+            let mut data = rows(&alone, ours);
+            data.photos.remove(0);
+            let r = apply(&mut alone, data, update_existing).unwrap();
+            let expected = develop_state(&alone, &r, 9008);
+            assert!(expected.2.is_none(), "{case}: an untouched record is unedited: {r}");
+            // the edited row first: the record it stages carries its edit, kept profile and read
+            let mut first = session(preset);
+            let mut data = rows(&first, ours);
+            data.photos.pop();
+            let r = apply(&mut first, data, update_existing).unwrap();
+            let edited = develop_state(&first, &r, 1);
+            assert!(edited.2.is_some(), "{case}: the first row edits the record: {r}");
+            if ours {
+                assert!(edited.4, "{case}: the first row keeps the record's own profile: {r}");
+            } else {
+                assert!(edited.3.is_some(), "{case}: the first row records its packet's read: {r}");
+            }
+            // both rows: one record, as the untouched row alone leaves it
+            let mut s = session(preset);
+            let data = rows(&s, ours);
+            let r = apply(&mut s, data, update_existing).unwrap();
+            assert_eq!(s.catalog.len(), 1, "{case}: {r}");
+            let got = develop_state(&s, &r, 9008);
+            let mut wrong = |ok: bool, what: &str| {
+                if !ok {
+                    failures.push(format!("{case}: {what}"));
+                }
+            };
+            // (the import look a record of the file's camera, as the first row's packet named it, gets: the default
+            // preset's profile is made for another camera, so the record keeps its own)
+            let mut look = (**s.catalog.photo(PhotoId(r["mapping"]["9008"].as_u64().unwrap())).unwrap()).clone();
+            let look_kept = crate::import::apply_import_look(&s, &mut look);
+            assert_eq!(look_kept, preset && ours, "{case}: kept over the default preset's profile on the camera's file only");
+            wrong(got.2.is_none(), "the earlier row's edit time stays");
+            wrong(got.4 == look_kept, "kept own profile is not what the untouched row's import look keeps");
+            // (the untouched row's own packet, read: the profile the record ends with, as the import records it)
+            let read = if ours { Some(got.0.profile.id.clone()) } else { expected.3.clone() };
+            wrong(got.3 == read, "the earlier row's packet read stays");
+            wrong(got.1 == look.import_look.is_some(), "the import look is not the untouched row's");
+            wrong(got.0 == *look.develop, "the settings are not the untouched row's import look");
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// An edited later catalogue row of a file not in the library, after an untouched row of it that added the record
+/// (offline here), composes onto what that row gave the record, the default preset's import look included, as the rows
+/// of a library photo do; importing the same catalogue again with `updateExisting` then leaves the record as it was. Its
+/// metadata composes from both rows. Every combination of a packet, a default preset and `updateExisting`, as
+/// [`an_untouched_later_row_of_a_staged_record_gives_it_the_rows_own_develop_state`] does.
+#[test]
+fn an_edited_later_row_after_an_untouched_one_gives_the_record_the_rows_own_develop_state() {
+    let restricted = crate::cmd::lut_profiles::LutProfile {
+        id: "lut:edited-later-s1".into(),
+        name: "Edited Later S1".into(),
+        group: "Edited Later".into(),
+        file: String::new(),
+        look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+    };
+    let session = |preset: bool| {
+        let mut s = crate::Session::new();
+        s.lut_profiles.push(restricted.clone());
+        if preset {
+            s.presets.push(lightcraft_develop::Preset {
+                id: "user.1.edited-later".into(),
+                name: "Edited Later".into(),
+                group: "User".into(),
+                settings: json!({"profile": {"id": "lut:edited-later-s1"}, "detail": {"sharpen_amount": 61.0}}),
+                favorite: false,
+                builtin: false,
+            });
+            s.import_defaults.raw_preset = Some("user.1.edited-later".into());
+        }
+        s
+    };
+    // (a packet naming the camera of the file, `lc:scanCamera`, which a record made from the row alone has no other)
+    let with_camera = |packet: String| {
+        let lc = format!("xmlns:lc=\"{}\"", lightcraft_meta::LC_NS);
+        let camera = "lc:scanCamera=\"Testmaker Synthetic X2\"";
+        let out = if packet.contains(&lc) {
+            packet.replacen(&lc, &format!("{lc} {camera}"), 1)
+        } else {
+            packet.replacen("<rdf:Description rdf:about=\"\"", &format!("<rdf:Description rdf:about=\"\" {lc} {camera}"), 1)
+        };
+        assert_ne!(out, packet);
+        out
+    };
+    // two offline rows of the file: the first untouched (with our packet naming the camera only, or none), the second
+    // edited (Exposure -0.75, with our packet naming the camera and the profile made for another camera, or the other
+    // app's partial packet)
+    let rows = |s: &crate::Session, ours: bool| {
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        data.photos[0].keywords = vec!["First".into()];
+        (data.photos[0].settings, data.photos[0].untouched) = (String::new(), true);
+        data.photos[0].xmp = if ours {
+            with_camera(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about=""/>
+</rdf:RDF></x:xmpmeta>"#
+                    .into(),
+            )
+        } else {
+            String::new()
+        };
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid) = (9010, "an-edited-twin-of-a-new-file".into());
+        twin.image = row(json!({"id_local":9010,"rating":2,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+        (twin.settings, twin.untouched) = ("s = { Exposure2012 = -0.75 }".into(), false);
+        twin.keywords = Vec::new();
+        let mut named = Photo::new(PhotoId(0), lightcraft_catalog::Source::File { path: "/missing/test.ARW".into() }, "test.ARW", "ARW", 20, 10, "t");
+        let mut d = lightcraft_develop::DevelopSettings::default();
+        d.profile.id = "lut:edited-later-s1".into();
+        named.develop = Arc::new(d);
+        twin.xmp = if ours {
+            with_camera(crate::sidecar::sidecar_packet(&named, &s.catalog))
+        } else {
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#
+                .into()
+        };
+        data.photos.push(twin);
+        data
+    };
+    let mut failures = Vec::new();
+    for (ours, preset, update_existing) in (0..8).map(|i| (i & 4 != 0, i & 2 != 0, i & 1 != 0)) {
+        let case = format!("our packet {ours}, default preset {preset}, updateExisting {update_existing}");
+        // both rows: one record, the edited row's settings on what the untouched row gave it (the default preset's
+        // import look included), as the rows of a library photo compose
+        let mut s = session(preset);
+        let data = rows(&s, ours);
+        let mut index = ImportIndex::default();
+        let missing_sources = HashSet::new();
+        let mut run = |s: &mut crate::Session, update_existing: bool| {
+            let undo0 = s.undo.len();
+            let files = crate::import::ImportReport::default();
+            let context = ApplyPrepared { update_existing, files, index: &mut index, archive_path: None, missing_sources: &missing_sources, undo0 };
+            apply_prepared(s, data.clone(), context).unwrap().report
+        };
+        let r = run(&mut s, update_existing);
+        assert_eq!(s.catalog.len(), 1, "{case}: {r}");
+        let got = develop_state(&s, &r, 9010);
+        assert_eq!(got.0.light.exposure, -0.75, "{case}: the edited row's settings: {r}");
+        assert!(got.2.is_some(), "{case}: the edited row edits the record: {r}");
+        // (our packet of the edited row states every setting, sharpening included: it gives its own)
+        if preset && !ours {
+            assert_eq!(got.0.detail.sharpen_amount, 61.0, "{case}: the untouched row's import look stays under the edited row: {r}");
+        }
+        let p = s.catalog.photo(PhotoId(r["mapping"]["9010"].as_u64().unwrap())).unwrap();
+        assert_eq!(p.meta.keywords, vec!["First".to_string()], "{case}: the first row's keywords stay: {r}");
+        assert_eq!(p.rating, 2, "{case}: the last row's rating: {r}");
+        // the same catalogue again with `updateExisting`: the record is as the first import left it
+        let r = run(&mut s, true);
+        assert_eq!(s.catalog.len(), 1, "{case}: {r}");
+        let again = develop_state(&s, &r, 9010);
+        if again != got {
+            failures.push(format!("{case}: the reimport changed the record: {again:?} != {got:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A catalogue's later edited row of a file not in the library composes onto the earlier row's settings, as the rows of
+/// a library photo do, so importing the same catalogue again with `updateExisting` gives the record it already has.
+#[test]
+fn a_reimport_of_two_edited_rows_of_one_new_file_leaves_the_record_as_it_was() {
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    // A: contrast +17 (and exposure); B: exposure only
+    data.photos[0].settings = "s = { Exposure2012 = 1.25, Contrast2012 = 17 }".into();
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9013, "an-exposure-only-twin".into());
+    twin.image = row(json!({"id_local":9013,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    twin.settings = "s = { Exposure2012 = -0.75 }".into();
+    data.photos.push(twin);
+    let mut s = crate::Session::new();
+    let mut index = ImportIndex::default();
+    let missing_sources = HashSet::new();
+    let mut run = |s: &mut crate::Session, update_existing: bool| {
+        let undo0 = s.undo.len();
+        let files = crate::import::ImportReport::default();
+        let context = ApplyPrepared { update_existing, files, index: &mut index, archive_path: None, missing_sources: &missing_sources, undo0 };
+        apply_prepared(s, data.clone(), context).unwrap().report
+    };
+    let r = run(&mut s, false);
+    assert_eq!(s.catalog.len(), 1, "{r}");
+    let first = develop_state(&s, &r, 9013);
+    assert_eq!(first.0.light.exposure, -0.75, "the last row's exposure: {r}");
+    assert_eq!(first.0.light.contrast, 17.0, "the earlier row's contrast stays under it, as for a library photo: {r}");
+    let r = run(&mut s, true);
+    assert_eq!(s.catalog.len(), 1, "{r}");
+    assert_eq!(develop_state(&s, &r, 9013), first, "{r}");
+}
+
+/// Two master rows of one file not in the library make one record, but a virtual copy of the first row's master
+/// starts from that row's own settings, not from the last master row's.
+#[test]
+fn a_virtual_copy_of_the_first_of_two_master_rows_of_a_new_file_keeps_that_rows_settings() {
+    let mut data = sample();
+    // A (source 1): contrast +17; B (source 9014): contrast -30; the copy (source 2) of A sets exposure only
+    data.photos.iter_mut().find(|p| p.source_id == 1).unwrap().settings = "s = { Contrast2012 = 17 }".into();
+    data.photos.iter_mut().find(|p| p.source_id == 2).unwrap().settings = "s = { Exposure2012 = -0.5 }".into();
+    let mut twin = data.photos.iter().find(|p| p.source_id == 1).unwrap().clone();
+    (twin.source_id, twin.uuid) = (9014, "a-second-master-row".into());
+    twin.image = row(json!({"id_local":9014,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    twin.settings = "s = { Contrast2012 = -30 }".into();
+    data.photos.push(twin);
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!(s.catalog.len(), 2, "one record for the file and the copy: {r}");
+    let master = s.catalog.photo(PhotoId(r["mapping"]["1"].as_u64().unwrap())).unwrap();
+    assert_eq!(r["mapping"]["9014"], r["mapping"]["1"], "{r}");
+    assert_eq!(master.develop.light.contrast, -30.0, "the last master row wins: {r}");
+    let copy = s.catalog.photo(PhotoId(r["mapping"]["2"].as_u64().unwrap())).unwrap();
+    assert_eq!(copy.copy_of, Some(master.id), "{r}");
+    assert_eq!(copy.develop.light.contrast, 17.0, "the copy keeps its master row's contrast: {r}");
+    assert_eq!(copy.develop.light.exposure, -0.5, "{r}");
+}
+
+/// Two catalogue rows of one file are one photo, and an album lists it once (in collection order): a new album, and
+/// photos added to an album an earlier import made. Both for a file not in the library (offline here), whose rows now
+/// make one record, and for a library photo both rows resolve to.
+#[test]
+fn two_rows_of_one_file_in_a_collection_make_one_album_member() {
+    let rows = || {
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid) = (9011, "a-twin-in-a-collection".into());
+        twin.image = row(json!({"id_local":9011,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+        data.photos.push(twin);
+        data.members.push(row(json!({"collection":10,"image":9011,"positionInCollection":"c"})));
+        data
+    };
+    let keepers = |s: &crate::Session| s.catalog.albums().find(|a| a.name == "Keepers").unwrap().photos.clone();
+    // a file not in the library: one record, once in the new album
+    let mut s = crate::Session::new();
+    let r = apply(&mut s, rows(), true).unwrap();
+    assert_eq!(s.catalog.len(), 1, "{r}");
+    let id = PhotoId(r["mapping"]["1"].as_u64().unwrap());
+    assert_eq!(keepers(&s), vec![id], "{r}");
+    // a library photo both rows resolve to: once in the new album
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |_| {});
+    let r = apply(&mut s, rows(), true).unwrap();
+    assert_eq!((r["mapping"]["1"].as_u64(), r["mapping"]["9011"].as_u64()), (Some(id.0), Some(id.0)), "{r}");
+    assert_eq!(keepers(&s), vec![id], "{r}");
+    // the album an earlier import made without the photo: the reimport adds it once
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |_| {});
+    let mut data = rows();
+    data.members.retain(|m| number(m, "collection") != 10);
+    // (one import index for both runs, as a library on disk keeps it: the reimport finds the album again)
+    let mut index = ImportIndex::default();
+    let missing_sources = HashSet::new();
+    let mut run = |s: &mut crate::Session, data| {
+        let undo0 = s.undo.len();
+        let files = crate::import::ImportReport::default();
+        let context = ApplyPrepared { update_existing: true, files, index: &mut index, archive_path: None, missing_sources: &missing_sources, undo0 };
+        apply_prepared(s, data, context).unwrap().report
+    };
+    let r = run(&mut s, data);
+    assert_eq!(keepers(&s), Vec::<PhotoId>::new(), "{r}");
+    let r = run(&mut s, rows());
+    assert_eq!(s.catalog.albums().filter(|a| a.name == "Keepers").count(), 1, "{r}");
+    assert_eq!(keepers(&s), vec![id], "{r}");
+}
+
+/// The report's missing files list a file once however many catalogue rows name it (two rows of one file make one
+/// record).
+#[test]
+fn two_rows_of_one_missing_file_list_it_once() {
+    let mut s = crate::Session::new();
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    let mut twin = data.photos[0].clone();
+    (twin.source_id, twin.uuid) = (9012, "a-twin-of-a-missing-file".into());
+    twin.image = row(json!({"id_local":9012,"fileFormat":"ARW","fileWidth":20,"fileHeight":10}));
+    data.photos.push(twin);
+    let r = apply(&mut s, data, true).unwrap();
+    assert_eq!(s.catalog.len(), 1, "{r}");
+    assert_eq!(r["missing"], json!(["/missing/test.ARW"]), "{r}");
+}
+
+/// With `updateExisting` off, a library photo with edits of its own keeps them, and with them the record of the
+/// profile its settings had when another app's sidecar was read: the row's packet (the other app's) is not what the
+/// photo's settings came from. Before, the row's read recorded its profile over the kept settings, so a later save
+/// compared the library's own profile with one no read had given it.
+#[test]
+fn a_kept_library_edit_keeps_its_sidecar_read_profile() {
+    let mut s = crate::Session::new();
+    let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+        p.format = "ARW".into();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        Arc::make_mut(&mut p.develop).light.exposure = 0.3;
+        p.edited = Some("before".into());
+    });
+    assert_eq!(s.catalog.photo(id).unwrap().sidecar_read_profile, None);
+    let mut data = sample();
+    data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+    data.members.retain(|m| number(m, "image") != 2);
+    data.photos[0].xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="+1.00"/>
+</rdf:RDF></x:xmpmeta>"#
+        .into();
+    let r = apply(&mut s, data, false).unwrap();
+    assert_eq!(r["preservedExistingEdits"], 1, "{r}");
+    let photo = s.catalog.photo(id).unwrap();
+    assert_eq!(photo.develop.light.exposure, 0.3, "the library's own edit stays: {r}");
+    assert_eq!(photo.sidecar_read_profile, None, "no read of the row's packet is recorded over the kept edit: {r}");
 }

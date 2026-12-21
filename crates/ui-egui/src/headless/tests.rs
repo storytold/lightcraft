@@ -102,6 +102,28 @@ fn a_rejected_model_file_says_why_in_settings() {
 use super::*;
 use std::sync::Arc;
 
+#[test]
+fn denoise_manifest_help_copies_a_valid_example() {
+    let mut h = demo([1400.0, 900.0]);
+    let t = Duration::from_secs(10);
+    assert_eq!(h.request("engine.execute", json!({"command": "app.language.english"}), t)["ok"], true);
+    let dir = std::env::temp_dir().join(format!("lc-manifest-help-{}", std::process::id()));
+    h.app.session.set_denoise_models_dir(Some(dir));
+    h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "denoise".into() });
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "denoise:manifestHelp"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.painted_text().iter().any(|s| s.contains("Save denoise-model.json")));
+    h.request("ui.scroll", json!({"dy": -500.0}), t);
+    h.settle(SETTLE);
+    let r = h.request("ui.clickWidget", json!({"id": "denoise:copyManifestExample"}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let manifest = lightcraft_denoise::manifest::parse(h.view.clipboard.as_bytes()).unwrap();
+    assert_eq!(manifest.id, "my-bayer-model");
+}
+
 /// The pretend host has a clipboard, as a desktop does: text the UI copies lands in it, and a
 /// cut, copy or paste request (from a context menu) comes back as that event on the next frame.
 #[test]
@@ -2410,6 +2432,59 @@ fn export_dialog_rights_under_metadata_none() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Issue #3033: with a size limit the dialog says the limit picks the quality, and warns when
+/// the limit leaves too little data per pixel at the size the export writes: the cropped size,
+/// worked out again when the crop changes but not on every frame.
+#[test]
+fn export_dialog_warns_when_a_size_limit_is_tight() {
+    let mut h = demo([1200.0, 1400.0]);
+    let t = Duration::from_secs(10);
+    let shown = |h: &mut Headless, last: Value| {
+        h.app.ui.dialog = None;
+        h.app.session.last_export = Some(last);
+        h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), t);
+        h.step();
+        let text = h.painted_text().join("\n");
+        (text.contains("The limit picks the highest quality"), text.contains("smooth areas can turn blotchy"))
+    };
+    assert_eq!(shown(&mut h, json!({"format": "jpeg", "limitKb": 1})), (true, true), "1 KB is tight at any size");
+    assert_eq!(shown(&mut h, json!({"format": "jpeg", "limitKb": 1024, "longEdge": 512})), (true, false));
+    assert_eq!(shown(&mut h, json!({"format": "jpeg", "longEdge": 512})), (false, false), "no limit, nothing to say");
+
+    // full size: a limit at 0.4 bits per pixel of the whole frame, which a crop to a quarter of it
+    // leaves at 1.6
+    h.app.session.selection.ids.clear();
+    let id = h.app.session.selection.active.expect("an active photo");
+    let p = h.app.session.catalog.photo(id).expect("the photo");
+    let kb = (0.4 * f64::from(p.width) * f64::from(p.height) / 8192.0) as u64;
+    let full = json!({"format": "jpeg", "limitKb": kb, "resize": null});
+    assert_eq!(shown(&mut h, full.clone()), (true, true), "uncropped");
+    let scans = h.app.caches.dialog_count_scans;
+    h.step();
+    h.step();
+    assert_eq!(h.app.caches.dialog_count_scans, scans, "unchanged frames don't look the photos up again");
+    let mut d = (*h.app.session.develop_of(id).expect("settings")).clone();
+    d.crop.geometry.rect = lightcraft_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.5, y1: 0.5 };
+    h.app.session.set_develop(id, d, "Crop").expect("crop");
+    assert_eq!(shown(&mut h, full), (true, false), "cropped to a quarter");
+}
+
+/// Issue #3033: the toast after a background export names the quality a size limit settled on.
+#[test]
+fn export_toast_names_the_quality_a_size_limit_settled_on() {
+    let mut h = demo([1200.0, 900.0]);
+    h.app.services.write_shared = Some(std::sync::Arc::new(|_: &str, _: &[u8]| Ok(())));
+    let p = json!({"format": "jpeg", "quality": 90, "limitKb": 8, "width": 512, "dir": "/lc-test-out", "background": true});
+    let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), Duration::from_secs(10));
+    assert_eq!(r["ok"], true, "{r}");
+    let t0 = Instant::now();
+    while h.app.export.is_some() && t0.elapsed() < Duration::from_secs(120) {
+        h.step();
+    }
+    let toast = h.app.ui.toast.as_ref().map(|(m, ..)| m.clone()).unwrap_or_default();
+    assert!(toast.contains("JPEG quality ") && toast.contains(" to fit the size limit"), "{toast}");
+}
+
 /// Review of #1966: a `path` whose extension names no format exports JPEG here, so its
 /// `bitDepth` is checked against JPEG's, not let through to an 8-bit file.
 #[test]
@@ -3128,6 +3203,61 @@ fn drag_photos_onto_an_album() {
     assert!(h.app.ui.dragging_photos.is_none(), "the drag ended");
 }
 
+/// Custom Order: dragging a thumbnail onto the left half of another one in a regular album
+/// moves it there, and the sort becomes Custom Order (Lightroom Classic's drag to reorder).
+#[test]
+fn drag_photos_to_reorder_an_album() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(4).map(|p| p.0).collect();
+    let r = h.request("engine.execute", json!({"command": "album.create", "params": {"name": "Story"}}), t);
+    let album = r["result"]["id"].as_u64().unwrap_or_else(|| panic!("{r}"));
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]]}}), t);
+    h.request("engine.execute", json!({"command": "album.addPhotos", "params": {"id": album, "ids": ids}}), t);
+    h.request("engine.execute", json!({"command": "library.source", "params": {"kind": "album", "id": album}}), t);
+    h.request("engine.execute", json!({"command": "library.sort", "params": {"key": "fileName", "ascending": true}}), t);
+    h.settle(SETTLE);
+    let shown: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let rect = |h: &mut Headless, id: &str| {
+        let w = h.request("ui.widgets", json!({"filter": id}), t);
+        let r =
+            w["result"].as_array().and_then(|a| a.iter().find(|x| x["id"] == id)).map(|x| x["rect"].clone()).unwrap_or_else(|| panic!("{id}: {w}"));
+        let f = |i: usize| r[i].as_f64().unwrap();
+        (f(0), f(1), f(2), f(3))
+    };
+    let (x, y, w, hh) = rect(&mut h, &format!("thumb:{}", shown[3]));
+    let (tx, ty, _, th) = rect(&mut h, &format!("thumb:{}", shown[1]));
+    let r = h.request("ui.drag", json!({"x": x + w / 2.0, "y": y + hh / 2.0, "toX": tx + 6.0, "toY": ty + th / 2.0, "steps": 12}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.sort.key, lightcraft_catalog::SortKey::Custom);
+    let now: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    assert_eq!(now, vec![shown[0], shown[3], shown[1], shown[2]]);
+    assert!(h.app.ui.dragging_photos.is_none(), "the drag ended");
+    // exporting the selection numbers it in Custom Order, however it was selected
+    let out = std::env::temp_dir().join(format!("lc-ui-custom-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    h.app.services.write_shared = Some(Arc::new(|p: &str, bytes: &[u8]| lightcraft_engine::export::write_file(p, bytes)));
+    let picked: Vec<u64> = now.iter().rev().copied().collect();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": picked}}), t);
+    let p = json!({"dir": out.to_string_lossy(), "longEdge": 32, "naming": "{seq}_{name}", "background": true});
+    let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let t0 = Instant::now();
+    while h.app.export.is_some() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the export finishes");
+        h.step();
+    }
+    for (i, id) in now.iter().enumerate() {
+        let name = h.app.session.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap().file_name.clone();
+        let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s).to_string();
+        let want = format!("{:03}_{stem}", i + 1);
+        let found = std::fs::read_dir(&out).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with(&want));
+        assert!(found, "{want} in {:?}", std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>());
+    }
+    let _ = std::fs::remove_dir_all(&out);
+}
+
 /// Issue #10: a raw shown from its embedded JPEG (an undecodable raw variant) says so — a badge
 /// on its grid thumbnail, a pill on the loupe, a notice in Edit and Info — and other photos
 /// show none of it.
@@ -3371,6 +3501,32 @@ fn info_fields_keep_typing_and_save() {
     // the copyright status picker is on the panel too
     let w = h.request("ui.widgets", json!({"filter": "copyrightStatus"}), t);
     assert!(w["result"].to_string().contains("field:copyrightStatus"), "{w}");
+}
+
+/// The Film group of the Info panel: a typed film stock is saved when the field loses focus, and a film field where
+/// the selected photos differ is marked mixed.
+#[test]
+fn info_film_fields_save_and_mark_mixed() {
+    let mut h = demo([1300.0, 1000.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail", "right": "info"}), t);
+    h.settle(SETTLE);
+    click_field_in_view(&mut h, "filmStock", t);
+    h.request("ui.key", json!({"key": "A", "cmd": true}), t);
+    h.request("ui.text", json!({"text": "Ilford HP5 Plus"}), t);
+    h.step();
+    h.step();
+    h.request("ui.key", json!({"key": "Tab"}), t);
+    h.settle(Duration::from_secs(5));
+    let id = h.app.session.active().unwrap();
+    assert_eq!(h.app.session.catalog.photo(id).unwrap().meta.film_stock, "Ilford HP5 Plus");
+
+    let ids: Vec<lightcraft_catalog::PhotoId> = h.app.session.visible_cloned().into_iter().take(2).collect();
+    let other = h.app.session.catalog.photo(ids[1]).unwrap().meta.clone();
+    assert_ne!(other.film_stock, "Ilford HP5 Plus");
+    let shown = h.app.session.catalog.photo(id).unwrap().meta.clone();
+    let mixed = crate::panels::right::mixed_meta(&h.app.session.catalog, &ids, &shown);
+    assert!(mixed.contains(&"filmStock") && !mixed.contains(&"filmCamera"), "{mixed:?}");
 }
 
 /// Info panel fields are shared text fields. The caption takes several lines: Return starts a
@@ -3842,6 +3998,34 @@ fn hide_restore_all_then_single(h: &mut Headless, path: &str, path2: &str, hidde
         // (with Home hidden for this test, the folder is back inside Home's tree instead)
         assert!(hide_ids(h).contains(&format!("source:local:{path}")));
     }
+}
+
+#[test]
+fn queued_browse_transitions_reveal_a_previously_collapsed_local_branch() {
+    let root = std::env::temp_dir().join(format!("lc-queued-browse-{}", std::process::id()));
+    let child = root.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let mut h = Headless::new(
+        LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, local_places: Some(Vec::new()), ..Default::default() }),
+        [1400.0, 1400.0],
+        1.0,
+    );
+    let t = Duration::from_secs(30);
+    assert_eq!(h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), t)["ok"], true);
+    h.app.run("local.addRoot", json!({"path": root})).unwrap();
+    assert_eq!(h.request("engine.execute", json!({"command": "library.browse", "params": {"path": child}}), t)["ok"], true);
+    assert!(h.settle(t));
+    assert_eq!(h.request("engine.execute", json!({"command": "folder.collapseAll", "params": {"kind": "local", "path": root}}), t)["ok"], true);
+    let row = format!("source:local:{}", child.display());
+    h.step();
+    assert!(!h.app.widgets.iter().any(|(id, _)| id == &row), "explicit collapse remains closed");
+    let away = h.send("engine.execute", json!({"command": "library.source", "params": {"kind": "all"}})).unwrap();
+    let back = h.send("engine.execute", json!({"command": "library.browse", "params": {"path": child}})).unwrap();
+    h.step();
+    assert_eq!(away.try_recv().unwrap()["ok"], true);
+    assert_eq!(back.try_recv().unwrap()["ok"], true);
+    assert!(h.step_until(t, |h| h.app.widgets.iter().any(|(id, _)| id == &row)), "the new visit reveals the ancestor");
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Local: Remove from Local hides a sidebar location (nothing on disk changes) and the
@@ -5889,7 +6073,7 @@ fn composition_grid_tracks_the_photo_without_editing_it_or_replacing_crop_guides
 }
 
 /// F: full-screen preview (arrows step, I cycles the info overlay, Esc exits); ⌘I cycles the
-/// overlay in Detail; ⇧⌘F asks the host for window full screen.
+/// overlay in Detail; ⇧⌘F (⌃⌘F on macOS) asks the host for window full screen.
 #[test]
 fn full_screen_preview_and_info_overlay_by_keyboard() {
     use crate::state::InfoOverlay;
@@ -5920,9 +6104,11 @@ fn full_screen_preview_and_info_overlay_by_keyboard() {
     assert_eq!(h.app.ui.info_overlay, InfoOverlay::Exposure);
     h.request("ui.key", json!({"key": "i", "cmd": true}), t);
     assert_eq!(h.app.ui.info_overlay, InfoOverlay::Off);
-    h.request("ui.key", json!({"key": "f", "cmd": true, "shift": true}), t);
+    // ⌃⌘F on macOS (the system's key), ⇧⌘F elsewhere
+    let window_full_screen = json!({"key": "f", "cmd": true, "ctrl": cfg!(target_os = "macos"), "shift": !cfg!(target_os = "macos")});
+    h.request("ui.key", window_full_screen.clone(), t);
     assert!(h.app.window_is_fullscreen);
-    h.request("ui.key", json!({"key": "f", "cmd": true, "shift": true}), t);
+    h.request("ui.key", window_full_screen, t);
     assert!(!h.app.window_is_fullscreen);
     h.settle(SETTLE);
 }
@@ -6389,7 +6575,7 @@ fn the_loupe_says_rendering_while_an_edit_renders() {
 }
 
 /// View Options' Show message when loading or rendering photos (on by default): turned off in
-/// the window, the loupe does not say "Rendering…" while an edit renders; `view.viewOptions
+/// the window, the loupe does not say "Rendering…" for the first moments of an edit's render (only one that stays slow says so: see the next test); `view.viewOptions
 /// {loupeMessages}` turns it back on for an agent (refusing a value that is not true or false).
 #[test]
 fn view_options_turn_the_rendering_message_off() {
@@ -6427,6 +6613,32 @@ fn view_options_turn_the_rendering_message_off() {
     assert!(h.step_until(SETTLE, |h| !pill(h)), "gone once the render lands");
 }
 
+/// With the message off, a render that is still on its way after a long wait (several seconds, not the
+/// half second the message waits) says "Rendering…" anyway: the old photo on screen with no sign of work
+/// looks like a frozen app. A short wait stays quiet, as the setting asks.
+#[test]
+fn a_render_that_stays_slow_says_so_even_with_the_message_off() {
+    use crate::render::Slot;
+    use std::{cell::Cell, rc::Rc};
+    let pill = |h: &Headless| h.app.widgets.iter().any(|(w, _)| w == "loupe:rendering");
+    let mut h = demo([1000.0, 700.0]);
+    let t = Duration::from_secs(10);
+    h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+    h.settle(SETTLE);
+    h.app.ui.settings.loupe_messages = false;
+    let open = Rc::new(Cell::new(false));
+    h.app.renderer.set_offload(Box::new(super::RenderGate::new(open.clone())));
+    h.request("engine.execute", json!({"command": "develop.set", "params": {"control": "light.exposure", "value": 0.5}}), t);
+    for _ in 0..45 {
+        h.step();
+    }
+    assert!(h.app.renderer.is_pending(Slot::Main), "the edit's render is held");
+    assert!(!pill(&h), "a short wait stays quiet with the message off");
+    assert!(h.step_until(SETTLE, pill), "a long wait says so");
+    open.set(true);
+    assert!(h.step_until(SETTLE, |h| !pill(h)), "gone once the render lands");
+}
+
 /// With nothing to show yet, the loupe says "Rendering…" in its middle only while View Options'
 /// Show message when loading or rendering photos is on.
 #[test]
@@ -6449,6 +6661,25 @@ fn an_empty_loupe_says_rendering_only_with_the_message_on() {
         let said = h.painted_text().iter().any(|text| text == "Rendering…");
         assert_eq!(said, on, "message on: {on}");
     }
+}
+
+/// With the message off, a render that stays slow over an empty canvas says so anyway, but not at once.
+#[test]
+fn a_slow_render_over_an_empty_loupe_says_so_even_with_the_message_off() {
+    use std::{cell::Cell, rc::Rc};
+    let mut h = demo([1000.0, 700.0]);
+    let t = Duration::from_secs(10);
+    h.app.ui.settings.loupe_messages = false;
+    h.app.renderer.set_offload(Box::new(super::RenderGate::new(Rc::new(Cell::new(false)))));
+    h.request("ui.set", json!({"view": "detail", "right": "none"}), t);
+    let start = h.time();
+    let late = (0..600).any(|_| {
+        h.app.renderer.textures.clear();
+        h.step();
+        h.app.loupe_shown.map(|l| l.1) == Some("none") && h.painted_text().iter().any(|text| text == "Rendering…")
+    });
+    assert!(late, "a long wait over an empty canvas says so");
+    assert!(h.time() - start > 1.0, "but not at once");
 }
 
 /// A render that fails while the loupe shows a stand-in (the embedded JPEG, a thumbnail) left

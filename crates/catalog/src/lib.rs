@@ -188,6 +188,12 @@ pub enum Op {
         id: AlbumId,
         photos: Vec<PhotoId>,
     },
+    /// The album's Custom Order ([`Album::photo_order`]; empty clears it). Ids that aren't members
+    /// and repeats are dropped. Format version 16.
+    SetAlbumPhotoOrder {
+        id: AlbumId,
+        order: Vec<PhotoId>,
+    },
     SetAlbumCover {
         id: AlbumId,
         cover: Option<PhotoId>,
@@ -256,13 +262,18 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         preview_checked: String,
     },
+    /// The verified raw and DNG hashes paired by a conversion or legacy Restore.
+    SetDngOrigin {
+        id: PhotoId,
+        origin: Option<Box<(String, String)>>,
+    },
     /// The lens data a photo's file carries (what Reload finds when it was read after import).
     SetEmbeddedLens {
         id: PhotoId,
         lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     },
-    /// Database and lookup rules used in a failed attempt to find or complete a lens profile (see
-    /// [`Photo::lens_checked`]; empty = none). Bookkeeping: nothing a tally or a render depends on.
+    /// Remember a lens lookup miss or pending database replacement (see [`Photo::lens_checked`]).
+    /// This bookkeeping affects neither tallies nor rendering.
     SetLensChecked {
         id: PhotoId,
         #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -405,6 +416,34 @@ impl Aspects {
 
 /// The most photos remembered as touched; older changes are then answered with "anything may have changed".
 const MAX_TOUCHED: usize = 8192;
+
+/// The names Lightroom Classic's default colour label set gives the colours in German, French,
+/// Spanish and Italian, as it writes them into a catalog (`Adobe_images.colorLabels`) and into
+/// `xmp:Label` (issue #4560). The set takes the names in the interface language when it is chosen and
+/// keeps them, so a catalog made in German says `Rot` for red. Observed, not derived: the Spanish and
+/// Italian names are feminine (`Roja`, `Rossa`). No name stands for two colours; Italian green is
+/// Spanish `Verde`.
+const LIGHTROOM_LABEL_NAMES: [(&str, ColorLabel); 19] = [
+    ("Rot", ColorLabel::Red),
+    ("Gelb", ColorLabel::Yellow),
+    ("Grün", ColorLabel::Green),
+    ("Blau", ColorLabel::Blue),
+    ("Lila", ColorLabel::Purple),
+    ("Rouge", ColorLabel::Red),
+    ("Jaune", ColorLabel::Yellow),
+    ("Vert", ColorLabel::Green),
+    ("Bleu", ColorLabel::Blue),
+    ("Violet", ColorLabel::Purple),
+    ("Roja", ColorLabel::Red),
+    ("Amarilla", ColorLabel::Yellow),
+    ("Verde", ColorLabel::Green),
+    ("Azul", ColorLabel::Blue),
+    ("Púrpura", ColorLabel::Purple),
+    ("Rossa", ColorLabel::Red),
+    ("Gialla", ColorLabel::Yellow),
+    ("Blu", ColorLabel::Blue),
+    ("Viola", ColorLabel::Purple),
+];
 
 /// [`Catalog::plans`] as last worked out: derived from the albums, like [`index::Indexes`], so no
 /// part of what a catalog is; a copy starts without it.
@@ -714,16 +753,18 @@ impl Catalog {
         out
     }
 
-    /// A loop through `filter`'s own album field (not its rules): smart album `owner` filtered to
-    /// itself, or to an album that leads back to it.
+    /// What is wrong with `filter`'s own album field (not its rules): it names an album that is
+    /// gone (a view of an album, saved as a smart album, after that album was deleted), or, for
+    /// smart album `owner`, itself or an album that leads back to it.
     pub fn album_filter_problem(&self, filter: &Filter, owner: Option<AlbumId>) -> Option<rules::Problem> {
-        let (a, owner) = (filter.album?, owner?);
-        (a == owner || self.album_reaches(a, owner)).then(|| rules::Problem {
-            path: Vec::new(),
-            field: Some("album".into()),
-            issue: rules::Issue::AlbumLoop,
-            message: format!("its album filter (album {}) would make this album include itself", a.0),
-        })
+        let a = filter.album?;
+        let problem = |issue, message| rules::Problem { path: Vec::new(), field: Some("album".into()), issue, message };
+        if !self.albums.contains_key(&a) {
+            return Some(problem(rules::Issue::NoSuchAlbum, format!("its album filter names album {}, which is gone", a.0)));
+        }
+        let owner = owner?;
+        (a == owner || self.album_reaches(a, owner))
+            .then(|| problem(rules::Issue::AlbumLoop, format!("its album filter (album {}) would make this album include itself", a.0)))
     }
 
     /// The photos of an album: the stored list, or a smart album's current matches (id order).
@@ -784,12 +825,18 @@ impl Catalog {
     pub fn custom_label_name(&self, l: ColorLabel) -> Option<&str> {
         self.label_names.get(&l).map(String::as_str)
     }
-    /// The label a name stands for: a custom name first, then a colour's own name (any case).
+    /// The label a name stands for: a custom name first, then a colour's own name, then the name
+    /// Lightroom's default label set gives it in another language (any case).
     pub fn label_from_name(&self, name: &str) -> Option<ColorLabel> {
         let name = name.trim();
         // any case, accents included (Été / été), as rules compare names
         let name_lower = name.to_lowercase();
-        self.label_names.iter().find(|(_, n)| n.trim().to_lowercase() == name_lower).map(|(l, _)| *l).or_else(|| ColorLabel::parse(name))
+        self.label_names
+            .iter()
+            .find(|(_, n)| n.trim().to_lowercase() == name_lower)
+            .map(|(l, _)| *l)
+            .or_else(|| ColorLabel::parse(name))
+            .or_else(|| LIGHTROOM_LABEL_NAMES.iter().find(|(n, _)| n.to_lowercase() == name_lower).map(|(_, l)| *l))
     }
 
     // ---- writes
@@ -1029,7 +1076,7 @@ impl Catalog {
             Op::Relink { kind: Some(_), .. } => self.changes.now = Aspects::ALL,
             Op::SetFile { .. } | Op::Relink { .. } => self.changes.now = Aspects::FILE,
             Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
-            Op::SetLensChecked { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
+            Op::SetLensChecked { .. } | Op::SetDngOrigin { .. } | Op::SetSidecarReadProfile { .. } => self.changes.now = Aspects::NONE,
             Op::SetDevelop { .. } | Op::SetVersions { .. } | Op::SetHistory { .. } | Op::PushHistory { .. } | Op::SetHistoryCursor { .. } => {
                 self.changes.now = Aspects::DEVELOP
             }
@@ -1041,6 +1088,7 @@ impl Catalog {
             | Op::MoveAlbum { .. }
             | Op::SetAlbumOrder { .. }
             | Op::SetAlbumPhotos { .. }
+            | Op::SetAlbumPhotoOrder { .. }
             | Op::SetAlbumCover { .. }
             | Op::SetAlbumRules { .. }
             | Op::AddStack { .. }
@@ -1239,9 +1287,29 @@ impl Catalog {
                         if a.folder { "folders can't hold photos" } else { "smart albums update automatically" }.into(),
                     ));
                 }
-                let old = std::mem::replace(&mut a.photos, photos);
+                // photos taken out leave the custom order: added again, they go at the end
+                let kept: Vec<PhotoId> = {
+                    let members: std::collections::HashSet<PhotoId> = photos.iter().copied().collect();
+                    a.photo_order.iter().copied().filter(|p| members.contains(p)).collect()
+                };
+                let old_photos = std::mem::replace(&mut a.photos, photos);
                 self.index.album_changed(id, Some(&a.photos));
-                Op::SetAlbumPhotos { id, photos: old }
+                if kept.len() == a.photo_order.len() {
+                    Op::SetAlbumPhotos { id, photos: old_photos }
+                } else {
+                    let old_order = std::mem::replace(&mut a.photo_order, kept);
+                    Op::Batch { ops: vec![Op::SetAlbumPhotos { id, photos: old_photos }, Op::SetAlbumPhotoOrder { id, order: old_order }] }
+                }
+            }
+            Op::SetAlbumPhotoOrder { id, order } => {
+                let a = self.album_mut(id)?;
+                if (a.folder || a.smart.is_some()) && !order.is_empty() {
+                    return Err(CatalogError::Invalid("only regular albums have a custom order".into()));
+                }
+                let members: std::collections::HashSet<PhotoId> = a.photos.iter().copied().collect();
+                let mut seen = std::collections::HashSet::new();
+                let order: Vec<PhotoId> = order.into_iter().filter(|p| members.contains(p) && seen.insert(*p)).collect();
+                Op::SetAlbumPhotoOrder { id, order: std::mem::replace(&mut a.photo_order, order) }
             }
             Op::SetAlbumCover { id, cover } => {
                 let a = self.album_mut(id)?;
@@ -1326,6 +1394,10 @@ impl Catalog {
             Op::SetEmbeddedLens { id, lens } => {
                 let p = self.photo_mut(id)?;
                 Op::SetEmbeddedLens { id, lens: std::mem::replace(&mut p.embedded_lens, lens) }
+            }
+            Op::SetDngOrigin { id, origin } => {
+                let p = self.photo_mut(id)?;
+                Op::SetDngOrigin { id, origin: std::mem::replace(&mut p.dng_origin, origin) }
             }
             Op::SetLensChecked { id, checked } => {
                 let p = self.photo_mut(id)?;
@@ -1666,6 +1738,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetContent { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetLensChecked { .. }
+        | Op::SetDngOrigin { .. }
         | Op::SetSidecarReadProfile { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetSourceWb { .. }
@@ -1686,6 +1759,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::MoveAlbum { .. }
         | Op::SetAlbumOrder { .. }
         | Op::SetAlbumPhotos { .. }
+        | Op::SetAlbumPhotoOrder { .. }
         | Op::SetAlbumCover { .. }
         | Op::AddStack { .. }
         | Op::RemoveStack { .. }
@@ -1817,6 +1891,8 @@ mod tests_album_order;
 #[cfg(test)]
 mod tests_background;
 #[cfg(test)]
+mod tests_custom_order;
+#[cfg(test)]
 mod tests_folder_index;
 #[cfg(test)]
 mod tests_folder_records;
@@ -1840,6 +1916,8 @@ mod tests_log_thread;
 mod tests_looping_albums;
 #[cfg(test)]
 mod tests_opened_folder;
+#[cfg(test)]
+mod tests_policy;
 #[cfg(test)]
 mod tests_repair;
 #[cfg(test)]

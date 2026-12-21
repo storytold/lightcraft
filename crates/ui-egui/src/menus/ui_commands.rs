@@ -154,6 +154,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // in grids S expands/collapses stacks (the engine command it shadows)
     ("view.softProof", "Soft Proofing", Some("S"), "View"),
     ("view.histogram", "Histogram", Some("Cmd+Shift+H"), "Window"),
+    ("view.setHistogram", "Set Histogram Mode and Channels", None, ""),
     ("view.pixelValues", "Pixel Values", None, "Window"),
     ("view.vectorscope", "Vectorscope", None, "Window"),
     ("view.waveform", "Waveform", None, "Window"),
@@ -185,11 +186,14 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("local.addRoot", "Add Folder to Local", None, ""),
     ("local.hide", "Remove from Local", None, ""),
     ("local.restoreHidden", "Show Hidden Local Locations", None, ""),
+    ("folder.expandAll", "Expand All Subfolders", Some("Cmd+Right"), ""),
+    ("folder.collapseAll", "Collapse All Subfolders", Some("Cmd+Left"), ""),
     // {on?}: the Info panel's Target Photo / Selected Photos choice (on = Selected Photos)
     ("view.infoSelectedPhotos", "Show Metadata for Selected Photos", None, ""),
     ("view.fullScreenPreview", "Full Screen Preview", Some("F"), "View"),
     ("view.lightsOut", "Lights Out", Some("Shift+L"), "View"),
-    ("view.enterFullScreen", "Enter Full Screen", Some("Cmd+Shift+F"), "View"),
+    // macOS: the system's own key for window full screen (⌃⌘F, 🌐F on newer keyboards)
+    ("view.enterFullScreen", "Enter Full Screen", Some(if cfg!(target_os = "macos") { "Ctrl+Cmd+F" } else { "Cmd+Shift+F" }), "View"),
     ("view.infoOverlay", "Cycle Info Overlay", Some("Cmd+I"), "View>Loupe Overlay"),
     ("view.viewOptions", "View Options…", Some("Cmd+J"), "View>Loupe Overlay"),
     ("view.chooseLayoutImage", "Choose Layout Image…", None, "View"),
@@ -199,7 +203,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.navigator", "Navigator", None, "Window"),
     ("panel.edit", "Edit Panel", Some("E"), "Window"),
     ("panel.profiles", "Profile Browser", None, "Window"),
-    ("panel.crop", "Crop & Rotate", Some("C"), "Window"),
+    ("panel.crop", "Crop & Geometry", Some("C"), "Window"),
     ("panel.remove", "Remove", Some("H"), "Window"),
     ("panel.masking", "Masking", Some("M"), "Window"),
     ("panel.redeye", "Red Eye", None, "Window"),
@@ -277,6 +281,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("dialog.pasteSettings", "Paste Selected Settings…", Some("Cmd+Shift+V"), "Edit"),
     ("view.focusSearch", "Find…", Some("Cmd+F"), "Edit"),
     ("dialog.export", "Export…", None, "File"),
+    ("app.copyPhoto", "Copy Photo to Clipboard", None, "File"),
     ("dialog.print", "Print…", Some("Cmd+P"), "File"),
     ("app.print", "Print to PDF", None, ""),
     ("dialog.contactSheet", "Contact Sheet PDF…", None, "File"),
@@ -299,6 +304,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.importLightroom", "Import Lightroom Catalog…", None, "File"),
     ("file.addFromDevice", "Import from Device", None, ""),
     ("file.findMissing", "Find Missing Photos…", None, "File"),
+    ("file.findMissingOnOtherDrives", "Find Missing Photos on Other Drives", None, "File"),
     ("file.backupLibrary", "Back Up Library…", None, "File"),
     ("file.restoreLibrary", "Restore Library from Backup…", None, "File"),
     ("photo.locate", "Locate Missing File…", None, ""),
@@ -311,6 +317,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.importCameraProfiles", "Import Camera Profiles…", None, ""),
     ("file.importCameraProfileFolder", "Import Folder of Camera Profiles…", None, ""),
     ("file.addCameraProfileFolder", "Add Camera Profile Folder…", None, ""),
+    // the profile menu's and browser's Import Profiles…: only .cube and .dcp files (alone or in a folder; a zip for its .cube files)
+    ("file.importProfiles", "Import Profiles…", None, ""),
     ("file.exportPresets", "Export Presets…", None, "File"),
     // Masking panel ▸ Effect menu
     ("dialog.saveMaskEffect", "Save Current Settings as New Effect Preset…", None, ""),
@@ -357,4 +365,16 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // the active photo is a film negative: switch the conversion on and open its panel
     ("photo.convertNegative", "Convert Negative", None, "Photo"),
     ("app.exportPrevious", "Export with Previous", Some("Cmd+Alt+Shift+E"), "File"),
+    // the rating keys (0–5) and the color-label keys (6–9), a command each so each can have another key in Help ▸ Keyboard
+    // Shortcuts; they run `photo.rate` / `photo.label` as the Photo menu's rows do (`crate::shortcuts::culling_command`)
+    ("photo.rate0", "Clear rating", Some("0"), ""),
+    ("photo.rate1", "Rate ★", Some("1"), ""),
+    ("photo.rate2", "Rate ★★", Some("2"), ""),
+    ("photo.rate3", "Rate ★★★", Some("3"), ""),
+    ("photo.rate4", "Rate ★★★★", Some("4"), ""),
+    ("photo.rate5", "Rate ★★★★★", Some("5"), ""),
+    ("photo.labelRed", "Red label", Some("6"), ""),
+    ("photo.labelYellow", "Yellow label", Some("7"), ""),
+    ("photo.labelGreen", "Green label", Some("8"), ""),
+    ("photo.labelBlue", "Blue label", Some("9"), ""),
 ];

@@ -15,6 +15,7 @@
 //!
 //! The layout follows the usual video-scope conventions; the drawing, glyphs and colours are our own.
 
+use craft::theme::TypeRole;
 use std::sync::Arc;
 
 use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
@@ -82,12 +83,12 @@ pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     paint_graticule(&p, plot, &t, reach, set, &space);
     // the colour under the pointer, while it is over the photo (of a frame in the space being shown: a frame of
     // another one is never put on this graticule)
-    if let Some((rgb, _)) = super::hovered_color(app, ui.ctx(), id).filter(|(_, of)| *of == app.ui.scope_space) {
+    if let Some((rgb, _)) = super::marker(app, ui.ctx(), id, &state) {
         paint_marker(&p, plot, reach, rgb, &t, &space);
     }
     // with nothing to plot yet, why, in its place
     if let Some(status) = status(&state) {
-        p.text(plot.rect.center(), Align2::CENTER_CENTER, status, t.font(12.5), t.text_label);
+        p.text(plot.rect.center(), Align2::CENTER_CENTER, status, Tokens::role(ui, TypeRole::Body), t.text_label);
     }
     if crate::panels::detail::host::live(ui) {
         targets(ui, id, plot, reach, set, &space);

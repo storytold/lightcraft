@@ -173,6 +173,49 @@ fn size_limit_respected() {
     assert!(b.len() <= kb as usize * 1024);
 }
 
+/// The quantisation tables of a JPEG: what its quality sets, whatever the pixels.
+fn quant_tables(jpeg: &[u8]) -> Vec<u8> {
+    let (mut i, mut tables) = (2, Vec::new());
+    while jpeg[i] == 0xFF && jpeg[i + 1] != 0xDA {
+        let len = usize::from(u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]));
+        if jpeg[i + 1] == 0xDB {
+            tables.extend_from_slice(&jpeg[i + 4..i + 2 + len]);
+        }
+        i += 2 + len;
+    }
+    assert!(!tables.is_empty(), "no quantisation tables");
+    tables
+}
+
+// Issue #3033: a size limit can cut the quality far below the requested one, so each file says
+// what it settled on; without a limit the file is written at the requested quality and says nothing
+#[test]
+fn a_size_limit_reports_the_quality_it_settled_on() {
+    let mut s = crate::Session::with_demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(1).collect();
+    let limited = ExportOptions::from_json(&json!({"format": "jpeg", "quality": 90, "limitKb": 8, "width": 512}));
+    let (files, written, _) = lanes_batch(&mut s, &ids, &limited, 1, true, usize::MAX);
+    let files = files.unwrap();
+    let q = files[0]["quality"].as_u64().unwrap_or_else(|| panic!("no quality: {files:?}"));
+    assert!((1..90).contains(&q), "{files:?}");
+    assert!(files[0]["bytes"].as_u64().unwrap() <= 8 * 1024, "{files:?}");
+    // the number is the file's: it has the tables that quality writes (not the same bytes: a GPU
+    // render may differ from a CPU one by an LSB, see `shape`)
+    let at_q = encode_image(&test_image(), &ExportOptions { quality: q as u8, ..Default::default() }).unwrap();
+    assert_eq!(quant_tables(&written[0].1), quant_tables(&at_q), "reported quality {q}");
+    let plain = ExportOptions::from_json(&json!({"format": "jpeg", "quality": 90, "width": 512}));
+    let (files, _, _) = lanes_batch(&mut s, &ids, &plain, 1, true, usize::MAX);
+    assert!(files.unwrap()[0].get("quality").is_none());
+}
+
+#[test]
+fn a_size_limit_is_tight_below_half_a_bit_per_pixel() {
+    assert!(size_limit_is_tight(1024, 5152 * 7728), "1 MB over 40 MP is about 0.2 bits per pixel");
+    assert!(!size_limit_is_tight(1024, 1365 * 2048), "about 3 bits per pixel");
+    assert!(!size_limit_is_tight(200, 1365 * 2048), "0.6 bits per pixel: a smooth demo scene fits at quality 87");
+    assert!(!size_limit_is_tight(1024, 0));
+}
+
 #[test]
 fn hdr_jpeg_size_limit_respected() {
     let img = Rgba8::from_fn(256, 192, |x, y| {
@@ -188,12 +231,31 @@ fn hdr_jpeg_size_limit_respected() {
     let opts = ExportOptions { hdr: true, quality: 100, limit_kb: Some(u32::MAX), ..Default::default() };
     let full = encode_gain_map_jpeg(&img, &hdr, &opts, None).unwrap();
     let kb = (full.len() / 2048) as u32;
-    let limited = encode_gain_map_jpeg(&img, &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None).unwrap();
+    let (limited, q) = encoding::encode_gain_map_with_quality(&img, &hdr, &ExportOptions { limit_kb: Some(kb), ..opts.clone() }, None).unwrap();
     assert!(limited.len() <= kb as usize * 1024, "{} bytes exceeds {kb} KB", limited.len());
+    assert!(q.is_some_and(|q| q < 100), "the limit lowered the quality: {q:?}");
     let decoded = lightcraft_codecs::gainmap::read_jpeg(&limited).unwrap();
     assert!(decoded.meta.alternate_headroom > 1.0, "the gain map must survive size limiting");
     let impossible = encode_gain_map_jpeg(&img, &hdr, &ExportOptions { limit_kb: Some(1), ..opts }, None);
     assert!(impossible.is_err_and(|e| e.contains("cannot fit within 1 KB")));
+}
+
+#[test]
+fn clipboard_watermark_survives_removal_of_the_graphic_during_rendering() {
+    let path = std::env::temp_dir().join(format!("lc-copy-mark-{}.png", std::process::id()));
+    let bytes = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&test_image()), &EncodeMeta::default()).unwrap();
+    std::io::Write::write_all(&mut std::fs::File::create_new(&path).unwrap(), &bytes).unwrap();
+    let wm = Watermark { image: path.to_string_lossy().into(), opacity: 1.0, rotation: 90, ..Default::default() };
+    let logo = watermark_logo(&wm.image).unwrap();
+    let photo = test_image();
+    let mut expected = photo.clone();
+    draw_watermark(&mut expected, &wm);
+    std::fs::remove_file(path).unwrap();
+    assert!(photo.data != expected.data);
+    let options = ExportOptions { watermark: Some(wm), ..Default::default() };
+    let mut copy = photo;
+    encoding::finish_8bit_in_place(&mut copy, &options, Some(&logo));
+    assert!(copy.data == expected.data, "the validated logo must still be on the clipboard image");
 }
 
 #[test]
@@ -2121,6 +2183,7 @@ fn photos_of_one_batch_with_the_same_name_never_replace_or_skip_each_other() {
         sidecars: vec![("xmp", bytes.to_vec())],
         gpu_fallback: None,
         location_removed: None,
+        limit_quality: None,
     };
     for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Unique] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2156,6 +2219,7 @@ fn the_conflict_policy_still_applies_to_files_already_on_disk() {
         sidecars: Vec::new(),
         gpu_fallback: None,
         location_removed: None,
+        limit_quality: None,
     };
     for (conflict, want) in [(Conflict::Overwrite, Some("out/a.jpg")), (Conflict::Skip, None), (Conflict::Unique, Some("out/a-2.jpg"))] {
         let o = ExportOptions { conflict, ..Default::default() };
@@ -2202,6 +2266,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
             sidecars: Vec::new(),
             gpu_fallback: None,
             location_removed: None,
+            limit_quality: None,
         };
         placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.to_string(), None, None, &guard, Ok(e)).unwrap();
     }
@@ -2335,6 +2400,7 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
                 sidecars: Vec::new(),
                 gpu_fallback: None,
                 location_removed: None,
+                limit_quality: None,
             };
             placer.place(lightcraft_catalog::PhotoId(i as u64 + 1), name.into(), None, None, &guard, Ok(e)).unwrap();
         }
@@ -2345,4 +2411,96 @@ fn names_keep_both_photos_on_the_real_disk(tag: &str, first: &str, second: &str)
         assert_eq!(on_disk, vec![b"one".to_vec(), b"two".to_vec()], "{first} and {second}, round {round}: both photos, in two files");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What was shot on film is embedded as `lc:` properties. Make, Model and LensModel stay the scanner's unless the
+/// export is told to write the film camera there: then they name the film camera and lens, the scanner is kept in
+/// `lc:scanCamera` and `lc:scanLens`, and reading the file back puts the scanner back as the photo's camera.
+#[test]
+fn film_notes_are_embedded_and_the_film_camera_replaces_the_scanner_only_when_asked() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.lens_make, p.meta.lens) = ("Optik".into(), "Scanner lens".into());
+    (p.meta.film_stock, p.meta.film_camera, p.meta.film_lens) = ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into());
+    let embedded = |o: &ExportOptions| {
+        let m = export_metadata(&p, &Catalog::new(), o).unwrap();
+        let jpg = encode_with_metadata(&test_image(), o, Some(&m)).unwrap();
+        let xmp = lightcraft_meta::embedded(&jpg).xmp.expect("an XMP packet");
+        (lightcraft_meta::extract(&jpg), lightcraft_meta::parse_xmp(&xmp).unwrap().metadata.film, xmp)
+    };
+
+    let (exif, film, _) = embedded(&ExportOptions::default());
+    assert_eq!((exif.make.as_deref(), exif.model.as_deref(), exif.lens_model.as_deref()), (Some("Epson"), Some("V600"), Some("Scanner lens")));
+    assert_eq!(
+        (film.stock.as_deref(), film.camera.as_deref(), film.lens.as_deref()),
+        (Some("Portra 400"), Some("Pentax K1000"), Some("SMC 50mm f/2"))
+    );
+    assert_eq!((film.scan_camera, film.scan_lens), (None, None));
+
+    let no_camera = ExportOptions { metadata: MetadataPolicy::AllExceptCamera, ..Default::default() };
+    let (_, film, _) = embedded(&no_camera);
+    assert_eq!((film.stock.as_deref(), film.camera, film.lens), (Some("Portra 400"), None, None), "the stock is not camera identity");
+
+    let as_exif = ExportOptions { film_camera_as_exif: true, ..Default::default() };
+    let (exif, film, xmp) = embedded(&as_exif);
+    assert_eq!((exif.make, exif.model.as_deref(), exif.lens_model.as_deref()), (None, Some("Pentax K1000"), Some("SMC 50mm f/2")));
+    assert_eq!((film.scan_camera.as_deref(), film.scan_lens.as_deref()), (Some("Epson V600"), Some("Scanner lens")));
+    // the option does nothing under a policy that leaves the camera out
+    let (exif, _, _) = embedded(&ExportOptions { film_camera_as_exif: true, ..no_camera });
+    assert_eq!(exif.model, None);
+
+    // read back, as an import does: the file's Exif now says Pentax K1000, the packet says what it replaced
+    let mut back = Photo::new(PhotoId(2), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+    let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+    crate::sidecar::merge_into(&mut back, &sc, &[], "now");
+    assert_eq!((back.meta.make.as_str(), back.meta.camera.as_str()), ("Epson", "Epson V600"), "camera and its make come back as they were");
+    assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), ("Optik", "Scanner lens"));
+    assert_eq!((back.meta.film_camera.as_str(), back.meta.film_stock.as_str()), ("Pentax K1000", "Portra 400"));
+
+    // a scanner field that was blank stays blank on re-import, and a lens maker comes back without a lens name
+    for (camera, lens_make, lens) in [("", "", ""), ("Epson V600", "Optik", "")] {
+        let mut q = p.clone();
+        q.meta.camera = camera.into();
+        q.meta.make = if camera.is_empty() { String::new() } else { "Epson".into() };
+        (q.meta.lens_make, q.meta.lens) = (lens_make.into(), lens.into());
+        let m = export_metadata(&q, &Catalog::new(), &as_exif).unwrap();
+        let jpg = encode_with_metadata(&test_image(), &as_exif, Some(&m)).unwrap();
+        let xmp = lightcraft_meta::embedded(&jpg).xmp.expect("an XMP packet");
+        let mut back = Photo::new(PhotoId(3), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+        (back.meta.camera, back.meta.lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+        let sc = crate::sidecar::parse_sidecar(&xmp, crate::crs::Target::Rendered).unwrap();
+        crate::sidecar::merge_into(&mut back, &sc, &[], "now");
+        assert_eq!((back.meta.camera.as_str(), back.meta.make.as_str()), (camera, q.meta.make.as_str()), "camera {camera:?}");
+        assert_eq!((back.meta.lens_make.as_str(), back.meta.lens.as_str()), (lens_make, lens), "lens {lens:?}");
+    }
+}
+
+/// `filmCameraAsExif` is a stored export option: off unless given, and refused when it is not a boolean.
+#[test]
+fn film_camera_as_exif_is_an_off_by_default_boolean_option() {
+    assert!(!ExportOptions::from_json(&json!({})).film_camera_as_exif);
+    assert!(ExportOptions::from_json(&json!({"filmCameraAsExif": true})).film_camera_as_exif);
+    assert!(ExportOptions::from_params(&json!({"filmCameraAsExif": "yes"})).is_err());
+}
+
+/// `filmCameraAsExif` replaces the scanner in Exif only where the file keeps it in XMP: an AVIF has no XMP, so its Exif
+/// keeps the scanner's Make and Model, while a JPEG gets the film camera.
+#[test]
+fn film_camera_as_exif_keeps_the_scanner_in_a_format_without_xmp() {
+    use lightcraft_catalog::{Catalog, Photo, PhotoId, Source};
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "scan.jpg", "jpeg", 10, 10, "2026-09-30T00:00:00");
+    (p.meta.make, p.meta.camera) = ("Epson".into(), "Epson V600".into());
+    (p.meta.film_camera, p.meta.film_lens) = ("Pentax K1000".into(), "SMC 50mm f/2".into());
+    let exif_of = |format| {
+        let o = ExportOptions { format, film_camera_as_exif: true, ..Default::default() };
+        let m = export_metadata(&p, &Catalog::new(), &o).unwrap();
+        let file = encode_with_metadata(&test_image(), &o, Some(&m)).unwrap();
+        lightcraft_meta::extract(&file)
+    };
+    let avif = exif_of(ExportFormat::Avif);
+    assert_eq!((avif.make.as_deref(), avif.model.as_deref()), (Some("Epson"), Some("V600")));
+    let jpeg = exif_of(ExportFormat::Jpeg);
+    assert_eq!((jpeg.make, jpeg.model.as_deref()), (None, Some("Pentax K1000")));
 }

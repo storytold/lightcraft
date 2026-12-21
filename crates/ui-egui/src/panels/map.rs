@@ -30,9 +30,10 @@ pub mod search;
 pub mod tiles;
 pub mod tracks;
 
+use craft::theme::TypeRole;
 use std::collections::HashSet;
 
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use egui::{Align2, Color32, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lightcraft_catalog::PhotoId;
 use lightcraft_catalog::rules::GpsArea;
 use lightcraft_engine::map::{Bounds, CLUSTER_CELL, Cluster, LocationFilter, MapPoint, Viewport, fit_bounds};
@@ -1191,7 +1192,7 @@ pub fn mini_map(app: &mut LightcraftApp, ui: &mut egui::Ui, photo: PhotoId, pos:
     // the tile provider's credit, always visible (tile licences require it)
     let credit = app.session.map.attribution();
     if !credit.is_empty() {
-        let g = painter.layout(credit, FontId::proportional(9.5), t.map_credit_text, (w - 8.0).max(20.0));
+        let g = painter.layout(credit, Tokens::role_ctx(painter.ctx(), TypeRole::Caption), t.map_credit_text, (w - 8.0).max(20.0));
         let r = Rect::from_min_size(pos2(rect.right() - g.size().x - 6.0, rect.bottom() - g.size().y - 4.0), g.size() + vec2(6.0, 4.0));
         painter.rect_filled(r, 2.0, t.map_credit_plate);
         painter.galley(r.min + vec2(3.0, 2.0), g, t.map_credit_text);
@@ -1326,7 +1327,7 @@ pub(crate) fn incomplete_note(app: &LightcraftApp, m: &crate::state::MapUi) -> O
 /// Show Map records the approval in `m`.
 fn private_view_note(ui: &mut egui::Ui, canvas_rect: Rect, (key, incomplete, text): TileGate<(u64, u64, u64)>, m: &mut crate::state::MapUi) {
     let t = Tokens::get(ui.ctx());
-    let galley = ui.painter().layout(text, FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
+    let galley = ui.painter().layout(text, Tokens::role(ui, TypeRole::Body), t.text, (canvas_rect.width() - 80.0).max(120.0));
     let button_h = 24.0;
     let size = vec2(galley.size().x.max(120.0) + 24.0, galley.size().y + button_h + 30.0);
     let card = Rect::from_center_size(canvas_rect.center(), size);
@@ -1351,7 +1352,7 @@ fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &cra
     // Untagged: what the filmstrip holds, and what to do with it
     if map_ui.filter == LocationFilter::Untagged && app.map_points.without > 0 {
         let text = crate::i18n::tr("Untagged: the filmstrip shows the photos without a location. Drag them onto the map to place them.");
-        let g = ui.painter().layout(text.to_string(), FontId::proportional(12.0), t.text, (canvas_rect.width() - 80.0).max(120.0));
+        let g = ui.painter().layout(text.to_string(), Tokens::role(ui, TypeRole::Body), t.text, (canvas_rect.width() - 80.0).max(120.0));
         let top = canvas_rect.top() + if map_ui.show_filter_bar { FILTER_BAR_H + 12.0 } else { 12.0 };
         let r = Rect::from_center_size(pos2(canvas_rect.center().x, top + g.size().y / 2.0 + 6.0), g.size() + vec2(20.0, 12.0));
         ui.painter().rect_filled(r, 6.0, t.chrome);
@@ -1364,7 +1365,7 @@ fn map_notes(app: &LightcraftApp, ui: &egui::Ui, canvas_rect: Rect, map_ui: &cra
         let n = app.map_points.without;
         let text = if n == 1 { crate::i18n::tr("1 photo without GPS").to_string() } else { crate::i18n::tr_format!("{n} photos without GPS", n = n) };
         let at = pos2(canvas_rect.left() + 12.0, canvas_rect.bottom() - TOOLBAR_H - 10.0);
-        let galley = ui.painter().layout_no_wrap(text, FontId::proportional(11.5), t.text);
+        let galley = ui.painter().layout_no_wrap(text, Tokens::role(ui, TypeRole::Label), t.text);
         let r = Rect::from_min_size(pos2(at.x, at.y - galley.size().y - 8.0), galley.size() + vec2(14.0, 8.0));
         ui.painter().rect_filled(r, 4.0, t.chrome);
         ui.painter().galley(r.min + vec2(7.0, 4.0), galley, t.text);
@@ -1765,9 +1766,12 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, (at, 
     crate::widgets::register(ui, "map:hoverThumb", card);
     if ids.len() > 1 {
         let text = crate::i18n::tr_format!("{n} of {count}", n = index + 1, count = ids.len());
-        let b = Rect::from_min_size(pos2(card.right() - 58.0, card.top() + 4.0), vec2(54.0, 16.0));
+        // sized from the text (a three-digit count is wider than the usual pill), right-aligned on the card
+        let g = p.layout_no_wrap(text, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text);
+        let w = (g.size().x + 12.0).max(54.0);
+        let b = Rect::from_min_size(pos2(card.right() - 4.0 - w, card.top() + 4.0), vec2(w, 16.0));
         p.rect_filled(b, 8.0, t.map_selected_bubble);
-        p.text(b.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.text);
+        p.galley(b.center() - g.size() / 2.0, g, t.text);
         // over the card: the next frame shows the photo stepped to
         for (icon, key, step, x) in
             [(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)]
@@ -1834,14 +1838,14 @@ fn render_cluster_badge(p: &Painter, t: &Tokens, pos: Pos2, count: usize, select
 
     p.rect_filled(badge_rect, 11.0, badge_color);
     p.rect_stroke(badge_rect, 11.0, border_stroke, StrokeKind::Inside);
-    p.text(pos, Align2::CENTER_CENTER, label, FontId::proportional(12.0), text_color);
+    p.text(pos, Align2::CENTER_CENTER, label, Tokens::role_ctx(p.ctx(), TypeRole::Label), text_color);
     if selected {
         let text = selected_count.to_string();
         let w = (text.len() as f32 * 6.5 + 8.0).max(16.0);
         let bubble = Rect::from_center_size(pos2(badge_rect.right() - 2.0, badge_rect.top() - 2.0), vec2(w, 16.0));
         p.rect_filled(bubble, 8.0, t.map_selected_bubble);
         p.rect_stroke(bubble, 8.0, Stroke::new(1.0, t.map_edge_hover), StrokeKind::Inside);
-        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.0), t.map_mark_text);
+        p.text(bubble.center(), Align2::CENTER_CENTER, text, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.map_mark_text);
     }
 }
 
@@ -1879,11 +1883,12 @@ fn drop_indicator(p: &Painter, t: &Tokens, at: Pos2, n: usize) {
         let w = (text.len() as f32 * 6.5 + 10.0).max(18.0);
         let bubble = Rect::from_center_size(pos2(at.x + 12.0, at.y - 22.0), vec2(w, 16.0));
         p.rect_filled(bubble, 8.0, t.accent);
-        p.text(bubble.center(), Align2::CENTER_CENTER, text, FontId::proportional(10.5), t.map_mark_text);
+        p.text(bubble.center(), Align2::CENTER_CENTER, text, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.map_mark_text);
     }
 }
 
 fn render_top_filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, map_ui: &mut crate::state::MapUi, center: LatLon) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     let bar_rect = filter_bar_box(canvas);
     crate::widgets::register(ui, "map:filterBar", bar_rect);
@@ -1903,9 +1908,9 @@ fn render_top_filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let mut chosen = None;
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
     bar_ui.horizontal_centered(|ui| {
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         ui.label(egui::RichText::new(crate::i18n::tr("Location Filter:")).strong().color(t.text));
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
 
         let filters = [
             (LocationFilter::VisibleOnMap, "Visible On Map", count("visible")),
@@ -1924,7 +1929,7 @@ fn render_top_filter_bar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
         }
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(10.0);
+            ui.add_space(gap.item);
             ui.label(egui::RichText::new(format!("{:.4}°, {:.4}°", center.lat, center.lon)).small().color(t.text_dim));
         });
     });
@@ -1943,6 +1948,7 @@ pub const TOOLBAR_ITEMS: [(&str, &str); 6] =
     [("style", "Map Style"), ("tracklog", "Tracklog"), ("fit", "Fit to Photos"), ("zoom", "Zoom"), ("pins", "Hide Pins"), ("lock", "Lock Markers")];
 
 fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, map_ui: &mut crate::state::MapUi, zoom: &mut f64) -> bool {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let mut fit_clicked = false;
     let hidden = map_ui.toolbar_hidden.clone();
     let shown = |key: &str| !hidden.iter().any(|h| h == key);
@@ -1956,7 +1962,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
     bar_ui.horizontal_centered(|ui| {
         // first, so it stays reachable when the bar is wider than the map: what the bar shows
-        ui.add_space(6.0);
+        ui.add_space(gap.item);
         // the navigator panel folds and unfolds as the Library's side panel does (its sidebar button)
         let nav = "Show/hide the Navigator and Saved Locations panel (O)";
         if crate::widgets::icon_button(ui, "map:navigator:toggle", Icon::Sidebar, vec2(24.0, 24.0), map_ui.navigator_open, true, nav).clicked() {
@@ -1976,7 +1982,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
         let current = app.session.map.effective_source();
         let max_zoom = f64::from(current.max_zoom());
         if shown("style") {
-            ui.add_space(12.0);
+            ui.add_space(gap.section);
             ui.label(egui::RichText::new(crate::i18n::tr("Map Style:")).small().color(t.text_dim));
             // only the sources usable now: the Esri layers are not offered (docs/map.md)
             let offered = app.session.map.offered();
@@ -1993,7 +1999,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
             }
         }
         if shown("tracklog") {
-            ui.add_space(12.0);
+            ui.add_space(gap.section);
             // the menu's Recent Tracklogs (Clear, and on the web a load) change app.ui.map, which this
             // frame's map_ui overwrites at its end: run it on the frame's list and keep what it leaves
             app.ui.map.recent_tracks = map_ui.recent_tracks.clone();
@@ -2001,13 +2007,13 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
             map_ui.recent_tracks = app.ui.map.recent_tracks.clone();
         }
         if shown("fit") {
-            ui.add_space(6.0);
+            ui.add_space(gap.item);
             let fit = ui.add(egui::Button::new(crate::i18n::tr("Fit to Photos")).frame_when_inactive(false));
             crate::widgets::register(ui, "map:fit", fit.rect);
             fit_clicked = fit.clicked();
         }
         if shown("zoom") {
-            ui.add_space(12.0);
+            ui.add_space(gap.section);
             if ui.add(egui::Button::new("-").frame_when_inactive(false)).clicked() {
                 *zoom = (*zoom - 1.0).max(min_zoom(max_zoom));
             }
@@ -2018,7 +2024,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
             }
         }
         if shown("pins") {
-            ui.add_space(12.0);
+            ui.add_space(gap.section);
             let pins_btn = ui.selectable_label(!map_ui.show_pins, crate::i18n::tr("Hide Pins"));
             crate::widgets::register(ui, "map:hidePins", pins_btn.rect);
             if pins_btn.on_hover_text(crate::i18n::tr("Hide the photo pins (H); saved locations and the track log stay")).clicked() {
@@ -2026,7 +2032,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
             }
         }
         if shown("lock") {
-            ui.add_space(6.0);
+            ui.add_space(gap.item);
             let lock_btn = ui.selectable_label(map_ui.locked, crate::i18n::tr("Lock Markers"));
             crate::widgets::register(ui, "map:lockMarkers", lock_btn.rect);
             if lock_btn.on_hover_text(crate::i18n::tr("Pins can't be dragged to move photos")).clicked() {
@@ -2040,7 +2046,7 @@ fn render_bottom_toolbar(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rec
     let credit = app.session.map.attribution();
     if !credit.is_empty() {
         let p = ui.painter();
-        let g = p.layout(credit, FontId::proportional(10.0), t.map_credit_text, (canvas.width() - 24.0).max(40.0));
+        let g = p.layout(credit, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.map_credit_text, (canvas.width() - 24.0).max(40.0));
         let r = Rect::from_min_size(pos2(canvas.right() - g.size().x - 8.0, bar_rect.top() - g.size().y - 6.0), g.size() + vec2(8.0, 4.0));
         p.rect_filled(r, 2.0, t.map_credit_plate);
         p.galley(r.min + vec2(4.0, 2.0), g, t.map_credit_text);
@@ -2124,11 +2130,12 @@ fn render_legend_overlay(ui: &mut egui::Ui, canvas: Rect, _map_ui: &mut crate::s
     for (i, (color, text)) in items.iter().enumerate() {
         let y = legend_rect.top() + 20.0 + i as f32 * 28.0;
         p.circle_filled(pos2(legend_rect.left() + 20.0, y), 5.0, *color);
-        p.text(pos2(legend_rect.left() + 34.0, y), Align2::LEFT_CENTER, crate::i18n::tr(text), FontId::proportional(11.0), t.text);
+        p.text(pos2(legend_rect.left() + 34.0, y), Align2::LEFT_CENTER, crate::i18n::tr(text), Tokens::role(ui, TypeRole::Label), t.text);
     }
 }
 
 fn render_loupe_popover(app: &mut LightcraftApp, ui: &mut egui::Ui, pin_pos: Pos2, photo_id: PhotoId, map_ui: &mut crate::state::MapUi) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     let card_w = 230.0;
     let card_h = 100.0;
@@ -2142,29 +2149,29 @@ fn render_loupe_popover(app: &mut LightcraftApp, ui: &mut egui::Ui, pin_pos: Pos
     let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_rect));
 
     card_ui.vertical(|ui| {
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             ui.label(egui::RichText::new(&ph.file_name).strong().color(t.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
+                ui.add_space(gap.item);
                 if ui.add(egui::Button::new("X").frame_when_inactive(false)).clicked() {
                     map_ui.active_pin_photo = None;
                 }
             });
         });
 
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         if let Some(ref cap) = ph.captured {
             ui.horizontal(|ui| {
-                ui.add_space(8.0);
+                ui.add_space(gap.item);
                 ui.label(egui::RichText::new(cap).small().color(t.text_dim));
             });
         }
 
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             if ui.button(crate::i18n::tr("Open in Detail")).clicked() {
                 app.ui.view = ViewMode::Detail;
             }
@@ -2191,6 +2198,7 @@ fn render_left_navigator(
     let (rect, canvas_rect) = rects;
     let (left_w, nav_h) = nav_dims;
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let left_rect = Rect::from_min_size(rect.min, vec2(left_w, rect.height()));
 
     ui.painter().rect_filled(left_rect, 0.0, t.chrome);
@@ -2225,15 +2233,16 @@ fn render_left_navigator(
     panel_ui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
     panel_ui.vertical(|ui| {
         // Navigator mini-map header
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             ui.label(egui::RichText::new(crate::i18n::tr("Navigator")).strong().color(t.text));
         });
 
-        ui.add_space(4.0);
-        let mini_w = left_w - 16.0;
-        let mini_rect = Rect::from_min_size(pos2(left_rect.left() + 8.0, ui.cursor().top()), vec2(mini_w, nav_h));
+        ui.add_space(gap.row);
+        // the mini-map lines up with the header's title, inset by the same gap on both sides
+        let mini_w = left_w - 2.0 * gap.item;
+        let mini_rect = Rect::from_min_size(pos2(left_rect.left() + gap.item, ui.cursor().top()), vec2(mini_w, nav_h));
         let nav_resp = ui.allocate_rect(mini_rect, Sense::click_and_drag());
 
         let nav_max = f64::from(app.session.map.effective_source().max_zoom().saturating_sub(2).max(1));
@@ -2281,7 +2290,7 @@ fn render_left_navigator(
         // Frame
         ui.painter().rect_stroke(mini_rect, 4.0, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
 
-        ui.add_space(14.0);
+        ui.add_space(gap.section);
         // the saved locations above, the albums below (open: about half the space left), so the
         // source can change without leaving the map; only the space below the mini-map is shared,
         // and when it is short the saved locations give way first (down to none), never overlapping
@@ -2312,6 +2321,7 @@ const ALBUMS_HEADER_H: f32 = 28.0;
 /// sidebar does for its list: it follows an album drag, scrolls while one is held near its edge, offers the
 /// top level as a drop target and opens the folders down to an album just made.
 fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state::MapUi) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     use crate::panels::left;
     let t = Tokens::get(ui.ctx());
     // (with the sidebar drawn, it adopts the drag and takes the reveal: its list is the one that shows them)
@@ -2324,9 +2334,9 @@ fn albums(app: &mut LightcraftApp, ui: &mut egui::Ui, map_ui: &mut crate::state:
         map_ui.albums_open = true;
     }
     ui.painter().line_segment([ui.max_rect().left_top(), ui.max_rect().right_top()], Stroke::new(1.0, t.button_border));
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     let header = ui.horizontal(|ui| {
-        ui.add_space(6.0);
+        ui.add_space(gap.stack);
         let open = map_ui.albums_open;
         let name = crate::i18n::tr("Albums");
         let toggle = crate::widgets::icon_button(

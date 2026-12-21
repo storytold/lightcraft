@@ -532,6 +532,20 @@ impl MediaCache {
         self.resolve_camera_profile(p, &p.develop.profile.id).map(|(tag, d)| (tag, d.profile))
     }
 
+    /// [`MediaCache::camera_profile_of`] for the profile setting `id`: an imported camera profile only.
+    pub fn camera_profile_named(&self, id: &str) -> Option<(String, Arc<DcpProfile>)> {
+        if !crate::cmd::dcp_profiles::is_dcp_id(id) {
+            return None;
+        }
+        self.camera_profiles.get(id).map(|d| (format!("{id}#{:016x}", d.fingerprint), d.profile.clone()))
+    }
+
+    /// Every imported camera profile as [`MediaCache::camera_profile_named`] gives it, by id: what an import's worker
+    /// decodes with, as the session would.
+    pub(crate) fn camera_profiles_by_id(&self) -> HashMap<String, (String, Arc<DcpProfile>)> {
+        self.camera_profiles.keys().filter_map(|id| self.camera_profile_named(id).map(|found| (id.clone(), found))).collect()
+    }
+
     /// What the imported camera profiles decode to, as one number: it changes when a profile is added, removed or
     /// replaced by other data under the same id, whatever the catalog did.
     pub fn camera_profiles_stamp(&self) -> u64 {
@@ -570,20 +584,29 @@ impl MediaCache {
     /// folders' automatic profile of the photo's camera ([`Self::auto_camera_profile`]) mixed in when there is one.
     /// A render job reads it while it takes its snapshot of the imported profiles ([`Self::with_profiles_for`]), so
     /// its key and its pixels come from the same content. Read from the index alone: no profile file is opened.
-    pub fn camera_profile_salt(&self, p: &Photo, profile_id: &str) -> u64 {
+    pub fn camera_profile_salt(&self, p: &Photo, profile_id: &str) -> u128 {
         if crate::cmd::dcp_profiles::is_dcp_id(profile_id) {
             return self
                 .camera_profiles
                 .get(profile_id)
-                .map(|d| d.fingerprint)
-                .or_else(|| self.dcp_folders.snapshot.by_id(profile_id).map(|e| self.dcp_folders.usable_fingerprint(e)))
+                .map(|d| u128::from(d.fingerprint))
+                .or_else(|| self.dcp_folders.snapshot.by_id(profile_id).map(|e| u128::from(self.dcp_folders.usable_fingerprint(e))))
                 .unwrap_or(0);
         }
         let creative = self.imported_profiles.fingerprint_for(profile_id, crate::presets::photo_camera(&p.meta));
         match self.auto_camera_profile(p) {
-            Some(e) => Hasher128::new().u64(creative).u64(self.dcp_folders.usable_fingerprint(e)).finish().0 as u64,
+            Some(e) => Hasher128::new().u64(creative as u64).u64((creative >> 64) as u64).u64(self.dcp_folders.usable_fingerprint(e)).finish().0,
             None => creative,
         }
+    }
+
+    /// Whether `a` was decoded as settings of photo `p` that have the profile setting `profile_id` need: with the camera
+    /// profile it names (or, with none chosen, its camera's automatic one) and the lens chosen by hand for `p` (a raw's
+    /// Remove Hot Pixels, which moves a single photosite, is not asked). The import look of a photo may name another
+    /// camera profile than its settings do.
+    pub(crate) fn decoded_fits(&self, a: &DecodedSource, p: &Photo, profile_id: &str) -> bool {
+        let wanted = self.resolve_camera_profile(p, profile_id).map(|(tag, _)| tag);
+        a.camera_profile.as_deref() == wanted.as_deref() && a.fits_lens(chosen_lens(p).as_deref())
     }
 
     /// A cached decoded source may stand in for photo `p` developed with camera profile `wanted`.

@@ -1,5 +1,6 @@
 //! The bottom bar: second window, view modes, sort, rating/flags pill, copy/paste settings, zoom and view toggles.
 
+use craft::theme::TypeRole;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::controls::disclosure::DisclosureGlyph;
@@ -8,7 +9,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::value_drag::Slider;
 use egui::{Rect, pos2, vec2};
 use lightcraft_catalog::Flag;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::icons::{Icon, paint};
@@ -111,7 +112,7 @@ fn centre(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, from: f32, to:
     let t = Tokens::get(ui.ctx());
     let has_clip = app.session.clipboard.is_some();
     let label = crate::i18n::tr(if has_clip { "Paste Edit Settings" } else { "Copy Edit Settings" });
-    let copy_width = (ui.painter().layout_no_wrap(label.to_string(), t.font(13.0), t.text_label).size().x + 24.0).max(136.0);
+    let copy_width = (ui.painter().layout_no_wrap(label.to_string(), Tokens::role(ui, TypeRole::Body), t.text_label).size().x + 24.0).max(136.0);
     let centre_width = PILL_W + 10.0 + copy_width + 4.0 + 30.0;
     let room = to - from;
     if room < PILL_W {
@@ -234,12 +235,10 @@ fn settings_transfer_sdk(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens,
         && settings_transfer_owner(app) == context
     {
         // Paste remains selection-wide in Compare. Do not use Pick's target_active adapter.
-        let r = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
-        // (a paste that left frames unmeasured has said so already: its toast stays)
-        let unmeasured = r.as_ref().ok().and_then(|v| v.get("notMeasured")).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-        if !unmeasured {
-            let msg = if has_clip { "Settings pasted" } else { "Edit settings copied" };
-            app.toast(ui.ctx(), crate::i18n::tr(msg));
+        // Paste feedback is shared by every entry point; a pending or refused paste is not success.
+        let result = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
+        if !has_clip && result.is_ok() {
+            app.toast(ui.ctx(), crate::i18n::tr("Edit settings copied"));
         }
         context = settings_transfer_owner(app);
     }
@@ -452,6 +451,9 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
     use lightcraft_catalog::SortKey::*;
     let cur = app.session.sort;
     MenuItem::heading(crate::i18n::tr("Sort by")).show(ui);
+    // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
+    let in_album = crate::panels::grid::custom_order_album(app).is_some();
+    let shown_key = app.session.view_sort().key;
     for (label, key, k) in [
         ("Capture Date", CaptureDate, "captureDate"),
         ("Import Date", ImportDate, "importDate"),
@@ -462,9 +464,13 @@ fn sort_rows(app: &LightcraftApp, ui: &mut egui::Ui, enabled: bool, pick: &mut O
         ("File Size", FileSize, "fileSize"),
         ("Random", Random, "random"),
     ] {
-        if sort_choice(ui, &format!("sort:key:{k}"), label, cur.key == key, enabled) {
+        if sort_choice(ui, &format!("sort:key:{k}"), label, shown_key == key, enabled) {
             *pick = Some(("library.sort", json!({"key": k})));
         }
+    }
+    // Custom Order: the order set by hand in a regular album (drag photos in the grid)
+    if sort_choice(ui, "sort:key:custom", "Custom Order", shown_key == Custom, enabled && in_album) {
+        *pick = Some(("library.sort", json!({"key": "custom"})));
     }
     if cur.key == Random {
         let row = MenuItem::new(crate::i18n::tr("Reshuffle")).id_salt("sort-reshuffle").enabled(enabled).show(ui);
