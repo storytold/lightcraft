@@ -20,6 +20,33 @@ use lightcraft_engine::catalog::Store;
 
 pub(crate) const RECOVERY_LOCK_REQUIRED: &str = "recovering the damaged catalog log requires this page to hold the browser's library lock";
 
+#[cfg(any(test, target_arch = "wasm32"))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum OpfsCreateRetry {
+    Write,
+    Committed,
+    Collision,
+}
+
+/// Decide what to do after OPFS confirms the destination matches the held handle.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) async fn opfs_create_retry(
+    empty_modified: f64,
+    modified: f64,
+    size: f64,
+    data: &[u8],
+    read: impl AsyncFnOnce() -> Result<Vec<u8>, String>,
+) -> Result<OpfsCreateRetry, String> {
+    if size == 0.0 && modified == empty_modified {
+        return Ok(OpfsCreateRetry::Write);
+    }
+    // A close may have committed the copy. Read only a plausible match, and compare every byte.
+    if !data.is_empty() && size == data.len() as f64 && read().await?.as_slice() == data {
+        return Ok(OpfsCreateRetry::Committed);
+    }
+    Ok(OpfsCreateRetry::Collision)
+}
+
 /// What has to be written for a dirty file.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FlushOp {
@@ -983,6 +1010,20 @@ mod tests {
         assert_eq!(names, [copy.as_str(), "catalog.snap", "catalog.log"]);
         assert_eq!(disk[&copy], bad);
         assert!(disk["catalog.log"].is_empty());
+    }
+
+    #[test]
+    fn opfs_retries_an_unchanged_empty_destination_and_recognizes_a_committed_copy() {
+        let data = b"damaged journal";
+        let original = 1.0;
+        let changed = 2.0;
+        let size = data.len() as f64;
+        let skip_read = async || Err("unexpected read".to_string());
+        assert_eq!(block_on(opfs_create_retry(original, original, 0.0, data, skip_read)).unwrap(), OpfsCreateRetry::Write);
+        assert_eq!(block_on(opfs_create_retry(original, changed, 0.0, data, skip_read)).unwrap(), OpfsCreateRetry::Collision);
+        assert_eq!(block_on(opfs_create_retry(original, changed, size + 1.0, data, skip_read)).unwrap(), OpfsCreateRetry::Collision);
+        assert_eq!(block_on(opfs_create_retry(original, changed, size, data, async || Ok(data.to_vec()))).unwrap(), OpfsCreateRetry::Committed);
+        assert_eq!(block_on(opfs_create_retry(original, changed, size, data, async || Ok(vec![0; data.len()]))).unwrap(), OpfsCreateRetry::Collision);
     }
 
     #[test]
