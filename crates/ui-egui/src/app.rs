@@ -374,6 +374,7 @@ impl LightcraftApp {
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
+        self.ui.note_grid();
         self.selection_changes();
         // A script can move to another photo and back before a single frame is drawn.
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
@@ -1156,6 +1157,7 @@ impl LightcraftApp {
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
         self.drain_ui_completions(ctx);
+        self.ui.note_grid();
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);
         // The fork's AccessKit root language and bidi runs follow the locale; presentation only.
