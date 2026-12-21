@@ -38,20 +38,19 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
   go on being appended to the library as it is, so that they can be saved at all where there is no room for a copy of
   its files. (If the session ends without that snapshot, the next open keeps the log as it is then, which holds
   those changes, and tells so; the files kept earlier stay beside it.)
-- A library whose log was damaged is upgraded like any other. What it was is then its snapshot, kept under the name
-  above, and its log, kept as `catalog.log.damaged-<seq>`: the snapshot alone is the library without the changes
-  that log held. If the snapshot can't be kept, the library is refused and left as it was; if the damaged log can't
-  be replaced after the upgrade was written, it is refused too, and its way back (the kept snapshot and
-  `catalog.log.damaged-<seq>`) stays (changes made in it would be appended after the damage, where the next open
-  would not read them).
+- A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept
+  log, `catalog.log.damaged-<seq>` with a suffix such as `-2` if needed. The snapshot alone omits the changes held in
+  that log. If the snapshot can't be kept, the library is refused and left as it was. If the damaged log can't be
+  replaced after the upgrade was written, the library is refused and both kept files stay. Appending to the damaged
+  log would put new changes after the damage, where the next open would miss them.
 - Nothing removes the kept files. They are as large as the library was; LightCraft says so once when it has upgraded
   a library (and `library.info` lists it under `settingsWarnings`). Delete them once the older version is no longer
-  wanted. The browser build keeps none (it always runs the newest version).
+  wanted. The browser build keeps damaged logs but no rollback snapshots.
 
-**To go back**, with LightCraft closed: move `catalog.snap` and `catalog.log` away, then rename each kept file that exists
-to `catalog.snap` and `catalog.log` (a library that had no log, or only a log, kept only the one file: rename only that
-one, and leave the other name unused). Where the log was damaged, the kept log is `catalog.log.damaged-<seq>`: it takes
-the place of `catalog.log` like any kept log (the older version reads it up to the damage and handles it as it did
-before), beside the kept snapshot when there is one. The older version opens the library as it was when it was upgraded (where the upgrade came
-from a later snapshot: as it was when it was opened, so the changes made between that and the upgrade are not carried
-back either); changes made since, in the newer version, are in the files that were moved away.
+**To go back**, record the exact filenames in the upgrade notice before closing LightCraft. A damaged log and its
+snapshot can have different suffixes. Several logs can share a change number, so use the name shown for this upgrade.
+
+With LightCraft closed, move the current `catalog.snap` and `catalog.log` aside. Rename the kept snapshot to
+`catalog.snap` and the kept log to `catalog.log`. If only one file was kept, restore it and leave the other name unused.
+The older version reads a damaged log up to the damage. It opens the library as it was at upgrade time or, for a
+deferred upgrade, when the session began. Later changes remain in the files you moved aside.

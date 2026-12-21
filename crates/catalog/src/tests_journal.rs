@@ -426,17 +426,18 @@ fn the_last_free_damaged_log_name_is_used() {
 
 /// A store that misbehaves around the damaged-log copies: `rival` appears under its name right
 /// after a read found nothing there (another open of the same folder, between a read and a
-/// write), `damaged_unreadable` fails any read of a copy, `damaged_unwritable` any write of one.
+/// write). The remaining fields can make a copy unreadable, unwritable, or fail to sync.
 struct Copies {
     files: MemStore,
     rival: Option<(String, Vec<u8>)>,
     damaged_unreadable: bool,
     damaged_unwritable: bool,
+    sync_fails: bool,
 }
 
 impl Copies {
     fn new(files: &MemStore) -> Copies {
-        Copies { files: files.clone(), rival: None, damaged_unreadable: false, damaged_unwritable: false }
+        Copies { files: files.clone(), rival: None, damaged_unreadable: false, damaged_unwritable: false, sync_fails: false }
     }
 }
 
@@ -464,6 +465,12 @@ impl Store for Copies {
             return Err(std::io::Error::other("disk full"));
         }
         self.files.write_new_with(name, fill)
+    }
+    fn sync(&mut self) -> std::io::Result<()> {
+        if self.sync_fails {
+            return Err(std::io::Error::other("folder sync failed"));
+        }
+        self.files.sync()
     }
     fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.files.append(name, data)
@@ -515,6 +522,32 @@ fn the_same_damaged_log_kept_by_another_open_meanwhile_is_the_copy() {
     assert_eq!(report.damaged, Some(name1.clone()));
     assert_eq!(m.get(&name1).unwrap(), mine);
     assert_eq!(m.get(&format!("{name1}-2")), None, "no second copy of the same bytes");
+}
+
+#[test]
+fn a_damaged_log_copy_must_sync_before_recovery_and_on_retry() {
+    for copy_appears_during_open in [false, true] {
+        let (m, _, _) = sample_catalog_with_log();
+        let name = first_copy_name(&m, "x");
+        let bad = damaged_at_record_three(&m.get(LOG).unwrap(), "x");
+        m.set(LOG, bad.clone());
+        let original_snapshot = m.get(SNAPSHOT);
+        let mut first = Copies::new(&m);
+        first.rival = copy_appears_during_open.then(|| (name.clone(), bad.clone()));
+
+        for mut store in [first, Copies::new(&m)] {
+            store.sync_fails = true;
+            let Err(e) = Journal::open(Box::new(store)) else { panic!("recovery succeeded without syncing the kept copy") };
+            assert!(e.to_string().contains("folder sync failed"), "{e}");
+            assert_eq!(m.get(&name).as_deref(), Some(bad.as_slice()));
+            assert_eq!(m.get(LOG).as_deref(), Some(bad.as_slice()));
+            assert_eq!(m.get(SNAPSHOT), original_snapshot);
+        }
+
+        let (_, _, report) = Journal::open(Box::new(Copies::new(&m))).unwrap();
+        assert_eq!(report.damaged.as_deref(), Some(name.as_str()));
+        assert_eq!(m.get(&format!("{name}-2")), None);
+    }
 }
 
 /// The identical copy is found under a later name too, not only under the first.

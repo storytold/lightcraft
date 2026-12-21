@@ -535,6 +535,7 @@ const MAX_DAMAGED_COPIES: u32 = 100;
 /// A name is claimed with [`Store::write_new_with`], which fails when the name is taken, so a copy
 /// that appears between the read and the write (a second open of the same folder) is never
 /// replaced either. The entry is checked again for an identical copy ([`Store::matches_file`]).
+/// A new or reused copy is synced before the original log can be replaced.
 fn keep_damaged_log(store: &mut dyn Store, seq: u64, log: &[u8]) -> std::io::Result<String> {
     let holds_log = |store: &mut dyn Store, name: &str| {
         store.matches_file(name, log).map_err(|e| std::io::Error::new(e.kind(), format!("can't read {name}: {e}")))
@@ -542,22 +543,20 @@ fn keep_damaged_log(store: &mut dyn Store, seq: u64, log: &[u8]) -> std::io::Res
     for copy in 1..=MAX_DAMAGED_COPIES {
         let name = damaged_log_name(seq, copy);
         match holds_log(store, &name)? {
-            Some(true) => return Ok(name),
+            Some(true) => {}
             Some(false) => continue,
-            None => {}
-        }
-        match store.write_new_with(&name, &mut |w| w.write_all(log)) {
-            Ok(_) => {
-                store.sync()?;
-                return Ok(name);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if holds_log(store, &name)? == Some(true) {
-                    return Ok(name);
+            None => match store.write_new_with(&name, &mut |w| w.write_all(log)) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if holds_log(store, &name)? != Some(true) {
+                        continue;
+                    }
                 }
-            }
-            Err(e) => return Err(e),
+                Err(e) => return Err(e),
+            },
         }
+        store.sync()?;
+        return Ok(name);
     }
     Err(std::io::Error::other(format!(
         "{MAX_DAMAGED_COPIES} damaged logs of change {seq} are already kept in the library folder ({} to {}), so this one can't be; \

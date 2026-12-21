@@ -86,7 +86,7 @@ impl Files {
     }
 
     /// Note that a file exists in storage without reading it: [`Files::create`] never makes a file
-    /// of that name (a kept damaged log past the start-up read limit).
+    /// of that name.
     pub fn hold(&self, name: &str) {
         self.lock().held.insert(name.to_string());
     }
@@ -273,11 +273,11 @@ pub fn damaged_logs(listed: Vec<String>) -> Vec<String> {
 }
 
 /// Read the library into `files` at start-up: the files of [`LIBRARY_FILES`] and the kept damaged
-/// logs among the `listed` names (an error listing the folder stops start-up, like a file that
-/// can't be read: see [`preload_library`]). `read` gets a file name and returns what browser
-/// storage holds. Only the first [`MAX_DAMAGED_READS`] copies (and [`MAX_DAMAGED_BYTES`] of them)
-/// are read; the others are held by name ([`Files::hold`]), so none is ever replaced. What was read
-/// and the `segments` probe are then taken as [`preload_start_up`] takes them.
+/// logs among the `listed` names. A folder listing error or a read error for a file in
+/// [`LIBRARY_FILES`] stops start-up. Reads of kept copies are bounded by [`MAX_DAMAGED_READS`] and
+/// [`MAX_DAMAGED_BYTES`]. Any listed copy whose bytes weren't obtained is held by name
+/// ([`Files::hold`]), so it can't be replaced. The reads and the `segments` probe are then passed
+/// to [`preload_start_up`].
 pub async fn read_start_up<R, F>(files: &Files, listed: Result<Vec<String>, String>, read: R, segments: Result<bool, String>) -> Result<(), String>
 where
     R: FnMut(String) -> F,
@@ -310,11 +310,12 @@ where
             continue;
         }
         reads_left -= 1;
-        let copy = read(name.clone()).await;
-        if let Ok(Some(data)) = &copy {
+        if let Ok(Some(data)) = read(name.clone()).await {
             bytes_left = bytes_left.saturating_sub(data.len());
+            reads.push((name, Ok(Some(data))));
+        } else {
+            files.hold(&name);
         }
-        reads.push((name, copy));
     }
     Ok(reads)
 }
@@ -754,6 +755,26 @@ mod tests {
         let read = |_: String| async { panic!("nothing is read when the folder can't be listed") };
         let e = block_on(read_start_up(&files, Err("NotAllowedError".to_string()), read, Ok(false))).unwrap_err();
         assert!(e.contains("couldn't list the library") && e.contains("NotAllowedError"), "{e}");
+    }
+
+    #[test]
+    fn start_up_holds_an_unreadable_damaged_log_by_name() {
+        let files = Files::default();
+        let unreadable = "catalog.log.damaged-7";
+        let readable = "catalog.log.damaged-7-2";
+        let listed = Ok(vec![unreadable.to_string(), readable.to_string()]);
+        let read = |name: String| async move {
+            match name.as_str() {
+                "catalog.log" => Ok(Some(b"current log".to_vec())),
+                name if name == unreadable => Err("NotReadableError".to_string()),
+                name if name == readable => Ok(Some(b"kept log".to_vec())),
+                _ => Ok(None),
+            }
+        };
+        block_on(read_start_up(&files, listed, read, Ok(false))).unwrap();
+        assert_eq!(files.get("catalog.log").as_deref(), Some(&b"current log"[..]));
+        assert_eq!(files.get(readable).as_deref(), Some(&b"kept log"[..]));
+        assert!(!files.create(unreadable, b"new copy"));
     }
 
     /// Only the library files and the first copies, within the byte limit, are read; every other
