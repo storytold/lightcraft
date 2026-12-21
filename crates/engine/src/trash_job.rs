@@ -4,14 +4,15 @@
 //! 2. [`TrashPlan::survey`] (any thread): identify each folder's disk and whether it has a
 //!    Trash, before any file moves, so the person can be asked about erasing first.
 //! 3. [`TrashPlan::work`] (shared session borrow): refresh ownership and move the files,
-//!    one by one, until cancelled, then move the sidecars of those that went.
+//!    one by one, then move their sidecars, stopping either phase on cancellation.
 //! 4. [`TrashWork::finish`] (session): the photos whose files went leave the library, as one undo
 //!    step. The result also carries any files whose compensating put-back can be retried.
 //!
-//! Moving to the Trash checks for another photo of the file in its recorded and real folders.
-//! Before the first permanent erase, one catalog pass indexes paths and symbolic-link hops that
+//! Before the first move or erase, one catalog pass indexes paths and symbolic-link hops that
 //! reach a selected entry, regardless of their names. A photo that stays can keep that entry.
-//! A folder with no Trash must still be on the surveyed disk, and erasure uses its surveyed path.
+//! Finish checks for new owners and puts back reversible moves they depend on. Callers allowing
+//! permanent erasure must serialize ownership-changing edits with work through finish. A folder
+//! with no Trash must still be on the surveyed disk, and erasure uses its surveyed path.
 //!
 //! `photo.trashFiles` and `library.emptyRecentlyDeleted {files: "trash"}`, the commands that run
 //! these steps, come in the next pull request; until then nothing calls them, so no file is
@@ -27,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lightcraft_catalog::{Catalog, CatalogError, Op, PhotoId, Source, file_name_index_key, folder_index_key, photo_folder_index_key};
+use lightcraft_catalog::{Aspects, Catalog, CatalogError, Op, PhotoId, Source, file_name_index_key, folder_index_key, photo_folder_index_key};
 use serde_json::{Value, json};
 
 use crate::activity::TaskHandle;
@@ -235,6 +236,7 @@ impl TrashPlan {
 
     /// Move or erase files until cancelled. Pass the survey used to ask for erase consent.
     /// The session borrow keeps catalog ownership stable until the last file operation.
+    /// When allowing erasure, the caller must prevent ownership changes until finish returns.
     pub(crate) fn work(
         self,
         s: &Session,
@@ -261,14 +263,17 @@ impl TrashPlan {
         let TrashPlan { named, no_file, browsed, bin, library, going } = self;
         // The other photos of one selected file are found one folder and name at a time.
         let mut by_place: HashMap<(String, String), Vec<&Planned>> = HashMap::new();
-        let mut erase_entries = HashSet::new();
+        let mut entries = HashSet::new();
         for p in &named {
             by_place.entry((place_key(&real_folders, p), p.name.clone())).or_default().push(p);
+            let Some(name) = p.file.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { continue };
+            if let Some(folder) = real_folders.get(&p.folder).and_then(Option::as_ref) {
+                entries.insert((folder.clone(), name.clone()));
+            }
             if erase.contains(&p.id)
                 && let Some(disk) = survey.folders.get(&p.folder).and_then(|f| f.disk.as_ref())
-                && let Some(name) = p.file.file_name()
             {
-                erase_entries.insert((disk.canonical.clone(), name.to_string_lossy().to_lowercase()));
+                entries.insert((disk.canonical.clone(), name));
             }
         }
         let mut w = Worker {
@@ -279,8 +284,9 @@ impl TrashPlan {
             by_place: &by_place,
             catalog: &s.catalog,
             going: &going,
-            erase_entries,
-            erase_owners: None,
+            entries,
+            entry_owners: None,
+            moved_links: HashMap::new(),
             erase,
             cancel,
             confirmed: HashMap::new(),
@@ -330,6 +336,7 @@ impl TrashPlan {
         let mut sidecars = Sidecars {
             fs,
             bin: bin.as_ref(),
+            cancel,
             beside: &beside,
             listings: HashMap::new(),
             taken: HashSet::new(),
@@ -367,6 +374,9 @@ impl TrashPlan {
             browsed,
             bin,
             library,
+            revision: s.catalog.revision,
+            moved_links: w.moved_links,
+            real_folders,
         })
     }
 }
@@ -375,6 +385,10 @@ impl TrashPlan {
 /// its current real path, falling back to the folder as recorded.
 fn place_key(real_folders: &HashMap<PathBuf, Option<PathBuf>>, p: &Planned) -> String {
     real_folders.get(&p.folder).and_then(Option::as_ref).map_or_else(|| p.key.clone(), |c| folder_index_key(&c.to_string_lossy()))
+}
+
+fn real_entry(folders: &HashMap<PathBuf, Option<PathBuf>>, path: &Path) -> Option<PathBuf> {
+    Some(folders.get(path.parent()?)?.as_ref()?.join(path.file_name()?))
 }
 
 /// Whether a photo that stays in the library may use `sidecar`: one in its folder (any letter
@@ -443,8 +457,10 @@ struct Worker<'a> {
     by_place: &'a HashMap<(String, String), Vec<&'a Planned>>,
     catalog: &'a Catalog,
     going: &'a HashSet<PhotoId>,
-    erase_entries: HashSet<(PathBuf, String)>,
-    erase_owners: Option<EraseOwners>,
+    entries: HashSet<EntryKey>,
+    entry_owners: Option<EntryOwners>,
+    /// The original targets of moved symlinks, for following a new owner's path at finish.
+    moved_links: MovedLinks,
     erase: &'a HashSet<PhotoId>,
     cancel: &'a AtomicBool,
     /// What a real attempt said about a folder's Trash this run (over the survey's hint), and for
@@ -570,13 +586,14 @@ impl<'a> Worker<'a> {
             self.leave(p.id);
             return;
         }
-        match std::fs::symlink_metadata(&p.file) {
+        let symlink = match std::fs::symlink_metadata(&p.file) {
             Ok(meta) => {
                 let t = meta.file_type();
                 if !(t.is_file() || (t.is_symlink() && std::fs::metadata(&p.file).is_ok_and(|m| m.is_file()))) {
                     self.fail(p, format!("{}: not a file", p.path));
                     return;
                 }
+                t.is_symlink()
             }
             // gone from a folder that is there: the photo just leaves. A folder that isn't
             // there says nothing about the file (a disk that is away): the photo stays
@@ -594,7 +611,7 @@ impl<'a> Worker<'a> {
                 self.fail(p, format!("{}: can't be read: {e}", p.path));
                 return;
             }
-        }
+        };
         // the other photos named that are this file, before it moves: when one of them stayed
         // (for whatever reason), the file stays with it
         let others = self.others(p);
@@ -612,17 +629,39 @@ impl<'a> Worker<'a> {
             // (a link now leads to another disk: what was learned of the old one says nothing)
             self.confirmed.remove(&p.folder);
         }
+        self.trash_one(p, &others, erasing, symlink);
+    }
+
+    fn trash_one(&mut self, p: &Planned, others: &[&Planned], erasing: bool, symlink: bool) {
+        let entry = real_entry(self.real_folders, &p.file);
+        self.index_owners();
+        if self.stopped_at(p) {
+            return;
+        }
+        if entry.as_deref().is_some_and(|entry| self.held(p.id, entry, false)) {
+            self.share(p);
+            return;
+        }
+        let target = symlink.then(|| std::fs::read_link(&p.file).ok()).flatten();
         // Capture the disk being offered to the Trash; it can change during the call.
         let attempted_disk = if erasing { disk_of(&p.folder) } else { None };
+        if self.stopped_at(p) {
+            return;
+        }
         match Trashed::take(&p.file, self.bin) {
             Ok(original) => {
+                if let (Some(entry), Some(target)) = (entry, target)
+                    && let Some(key) = EntryOwners::key(&entry)
+                {
+                    self.moved_links.entry(key).or_default().push((entry, target));
+                }
                 self.confirmed.insert(p.folder.clone(), (TrashHere::Yes, None));
-                self.went(p, original, &others);
+                self.went(p, original, others);
             }
             Err(BinError::NoTrash) => {
                 self.confirmed.insert(p.folder.clone(), (TrashHere::No, attempted_disk));
                 if erasing {
-                    self.erase_one(p, &others);
+                    self.erase_one(p, others);
                 } else {
                     self.no_trash.push(p.id.0);
                     self.stay(p);
@@ -630,6 +669,22 @@ impl<'a> Worker<'a> {
             }
             Err(BinError::Failed(why)) => self.fail(p, why),
         }
+    }
+
+    fn index_owners(&mut self) {
+        self.entry_owners.get_or_insert_with(|| EntryOwners::new(catalog_paths(self.catalog), &self.entries, &HashMap::new(), self.cancel));
+    }
+
+    fn held(&self, id: PhotoId, entry: &Path, erasing: bool) -> bool {
+        self.entry_owners.iter().flat_map(|owners| owners.of(entry)).any(|owner| {
+            owner.id != id
+                && !self.left.contains(&owner.id)
+                && (owner.through_link
+                    || !self.going.contains(&owner.id)
+                    || self.kept.contains(&owner.id)
+                    || erasing && !self.erase.contains(&owner.id))
+                && (entry.file_name() == Some(owner.name.as_os_str()) || crate::walk::same_link(&entry.with_file_name(&owner.name), entry))
+        })
     }
 
     /// Erase one entry only if no photo that will stay uses it directly or through a link.
@@ -641,26 +696,16 @@ impl<'a> Worker<'a> {
             self.stay(p);
             return;
         };
-        let mine = &disk.canonical;
         let Some(name) = p.file.file_name() else {
             self.fail(p, format!("{}: no file name to erase", p.path));
             return;
         };
-        self.erase_owners.get_or_insert_with(|| EraseOwners::new(self.catalog, &self.erase_entries, self.cancel));
+        self.index_owners();
         if self.stopped_at(p) {
             return;
         }
-        let entry = mine.join(name);
-        if self.erase_owners.as_ref().and_then(|owners| owners.entries.get(&(mine.clone(), name.to_string_lossy().to_lowercase()))).is_some_and(
-            |owners| {
-                owners.iter().any(|owner| {
-                    owner.id != p.id
-                        && !self.left.contains(&owner.id)
-                        && (owner.through_link || !self.going.contains(&owner.id) || self.kept.contains(&owner.id) || !self.erase.contains(&owner.id))
-                        && (owner.name.as_os_str() == name || crate::walk::same_link(&mine.join(&owner.name), &entry))
-                })
-            },
-        ) {
+        let entry = disk.canonical.join(name);
+        if self.held(p.id, &entry, true) {
             self.share(p);
             return;
         }
@@ -686,27 +731,39 @@ impl<'a> Worker<'a> {
     }
 }
 
-/// The catalog paths that reach entries eligible for erasure, indexed on the first erase.
-#[derive(Default)]
-struct EraseOwners {
-    entries: HashMap<(PathBuf, String), Vec<EraseOwner>>,
+fn catalog_paths(catalog: &Catalog) -> impl Iterator<Item = (PhotoId, &str)> {
+    catalog.photos().filter_map(|p| match &p.source {
+        Source::File { path } => Some((p.id, path.as_str())),
+        Source::Demo { .. } => None,
+    })
 }
 
-struct EraseOwner {
+type EntryKey = (PathBuf, String);
+type MovedLinks = HashMap<EntryKey, Vec<(PathBuf, PathBuf)>>;
+
+/// The catalog paths that reach selected entries, either directly or through a link.
+#[derive(Default)]
+struct EntryOwners {
+    entries: HashMap<EntryKey, Vec<EntryOwner>>,
+}
+
+struct EntryOwner {
     id: PhotoId,
     name: OsString,
     through_link: bool,
 }
 
-impl EraseOwners {
-    fn new(catalog: &Catalog, wanted: &HashSet<(PathBuf, String)>, cancel: &AtomicBool) -> Self {
+impl EntryOwners {
+    fn new<'a>(paths: impl Iterator<Item = (PhotoId, &'a str)>, wanted: &HashSet<EntryKey>, moved_links: &MovedLinks, cancel: &AtomicBool) -> Self {
         let mut owners = Self::default();
+        if wanted.is_empty() {
+            return owners;
+        }
         let mut folders = HashMap::new();
-        for photo in catalog.photos() {
+        for (id, path) in paths {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let Source::File { path } = &photo.source else { continue };
             let mut at = PathBuf::from(path);
             let mut followed = HashSet::new();
             while let (Some(parent), Some(name)) = (at.parent(), at.file_name()) {
@@ -718,19 +775,41 @@ impl EraseOwners {
                 }
                 let key = (folder.clone(), name.to_string_lossy().to_lowercase());
                 if wanted.contains(&key) {
-                    owners.entries.entry(key).or_default().push(EraseOwner {
-                        id: photo.id,
+                    owners.entries.entry(key.clone()).or_default().push(EntryOwner {
+                        id,
                         name: name.to_os_string(),
                         through_link: !followed.is_empty(),
                     });
                 }
                 // Resolve each link's parent before interpreting its target, including relative targets.
-                let Ok(to) = std::fs::read_link(&entry) else { break };
+                let to = match std::fs::read_link(&entry) {
+                    Ok(to) => Some(to),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => moved_links.get(&key).and_then(|links| {
+                        links
+                            .iter()
+                            .find(|(path, _)| *path == entry)
+                            .or_else(|| match links.as_slice() {
+                                [link] => Some(link),
+                                _ => None,
+                            })
+                            .map(|(_, to)| to.clone())
+                    }),
+                    Err(_) => None,
+                };
+                let Some(to) = to else { break };
                 followed.insert(entry);
                 at = folder.join(to);
             }
         }
         owners
+    }
+
+    fn key(entry: &Path) -> Option<EntryKey> {
+        Some((entry.parent()?.to_path_buf(), entry.file_name()?.to_string_lossy().to_lowercase()))
+    }
+
+    fn of(&self, entry: &Path) -> impl Iterator<Item = &EntryOwner> {
+        Self::key(entry).and_then(|key| self.entries.get(&key)).into_iter().flatten()
     }
 }
 
@@ -803,6 +882,7 @@ impl SidecarListing {
 struct Sidecars<'a> {
     fs: &'a dyn MoveFs,
     bin: &'a dyn Bin,
+    cancel: &'a AtomicBool,
     beside: &'a Kept,
     /// One listing per folder, taken on first need after the originals moved.
     listings: HashMap<PathBuf, Option<SidecarListing>>,
@@ -868,7 +948,7 @@ impl Sidecars<'_> {
             if self.taken.contains(&sidecar) {
                 continue;
             }
-            if g.erased || !self.is_free(g, &sidecar) {
+            if g.erased || self.cancel.load(Ordering::Relaxed) || !self.is_free(g, &sidecar) || self.cancel.load(Ordering::Relaxed) {
                 self.leave_behind(sidecar);
                 continue;
             }
@@ -918,6 +998,114 @@ pub struct TrashWork {
     browsed: usize,
     bin: Arc<dyn Bin>,
     library: Arc<()>,
+    revision: u64,
+    real_folders: HashMap<PathBuf, Option<PathBuf>>,
+    moved_links: MovedLinks,
+}
+
+struct NewOwners<'a> {
+    originals: EntryOwners,
+    beside: Kept,
+    real_folders: &'a HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl<'a> NewOwners<'a> {
+    fn find(
+        s: &Session,
+        revision: u64,
+        leaving: &[PhotoId],
+        groups: &HashMap<PhotoId, Taken>,
+        real_folders: &'a HashMap<PathBuf, Option<PathBuf>>,
+        moved_links: &MovedLinks,
+    ) -> Option<Self> {
+        if s.catalog.revision == revision || groups.values().all(|g| g.original.now == Whereabouts::Erased) {
+            return None;
+        }
+        let leaving: HashSet<_> = leaving.iter().copied().collect();
+        let paths: Vec<_> = match s.catalog.photos_changed_since(revision, Aspects::FILE.with(Aspects::PRESENCE)) {
+            Some(ids) => ids.into_iter().filter(|id| !leaving.contains(id)).filter_map(|id| file_of(s, id).map(|p| (id, p))).collect(),
+            None => catalog_paths(&s.catalog).filter(|(id, _)| !leaving.contains(id)).collect(),
+        };
+        if paths.is_empty() {
+            return None;
+        }
+        let wanted = groups
+            .values()
+            .filter(|g| g.original.now != Whereabouts::Erased)
+            .filter_map(|g| EntryOwners::key(&real_entry(real_folders, &g.original.from)?))
+            .collect();
+        // Completing already-started moves or putting them back is required even after a stop.
+        let originals = EntryOwners::new(paths.iter().copied(), &wanted, moved_links, &AtomicBool::new(false));
+        let mut beside = Kept::default();
+        let mut folders = HashMap::new();
+        for (_, path) in paths {
+            beside.add(path);
+            let path = Path::new(path);
+            if let Some(parent) = path.parent() {
+                let key = folders.entry(parent).or_insert_with(|| parent.canonicalize().ok().map(|p| folder_index_key(&p.to_string_lossy())));
+                if let Some(key) = key {
+                    beside.add_under(key, path);
+                }
+            }
+        }
+        Some(Self { originals, beside, real_folders })
+    }
+
+    fn holds(&self, entry: &Path) -> bool {
+        // The moved entry is absent. An existing alternate-case entry is independent.
+        self.originals.of(entry).any(|owner| {
+            entry.file_name() == Some(owner.name.as_os_str())
+                || entry.with_file_name(&owner.name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+    }
+
+    fn holds_sidecar(&self, path: &Path) -> bool {
+        let Some(of) = path.file_stem().map(|n| n.to_string_lossy().to_lowercase()) else { return false };
+        [
+            photo_folder_index_key(&path.to_string_lossy()),
+            real_entry(self.real_folders, path).and_then(|p| photo_folder_index_key(&p.to_string_lossy())),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|key| self.beside.holds(&key, &of))
+    }
+
+    /// Put back new owners' files, leaving the remaining groups available to undo.
+    fn compensate(
+        &self,
+        s: &Session,
+        removed: &[PhotoId],
+        groups: &mut HashMap<PhotoId, Taken>,
+        recovery: &mut TrashRecovery,
+        failed: &mut Vec<Value>,
+    ) -> (Vec<PhotoId>, usize) {
+        let mut restored = Vec::new();
+        let mut sidecars_left = 0;
+        for id in removed {
+            let Some(mut group) = groups.remove(id) else { continue };
+            let put_original = group.original.now != Whereabouts::Erased
+                && real_entry(self.real_folders, &group.original.from).is_some_and(|entry| self.holds(&entry));
+            for sidecar in group.sidecars.extract_if(.., |sidecar| put_original || self.holds_sidecar(&sidecar.from)) {
+                let path = sidecar.from.clone();
+                if let Some(why) = recovery.restore(s, [(sidecar, Vec::new())]) {
+                    failed.push(json!({"id": id.0, "path": path, "why": why}));
+                } else {
+                    sidecars_left += 1;
+                }
+            }
+            if put_original {
+                let path = group.original.from.clone();
+                if let Some(why) = recovery.compensate(s, [group]) {
+                    failed.push(json!({"id": id.0, "path": path, "why": why}));
+                } else {
+                    restored.push(*id);
+                }
+            } else {
+                groups.insert(*id, group);
+            }
+        }
+        (restored, sidecars_left)
+    }
 }
 
 /// The command result and the files that can still be put back after compensation.
@@ -1033,12 +1221,15 @@ impl TrashWork {
             groups,
             mut missing,
             mut shared,
-            sidecars_left,
+            mut sidecars_left,
             no_trash,
             mut failed,
             stopped,
             browsed,
             library,
+            revision,
+            real_folders,
+            moved_links,
             ..
         } = self;
         if !Arc::ptr_eq(&library, &s.library_identity) {
@@ -1088,6 +1279,16 @@ impl TrashWork {
                 }
             }
             failed.push(json!({"id": id.0, "path": planned.get(id).cloned().flatten(), "why": why}));
+        }
+        if let Some(owners) = NewOwners::find(s, revision, &removed, &groups, &real_folders, &moved_links) {
+            let first_failure = failed.len();
+            let (restored, sidecars) = owners.compensate(s, &removed, &mut groups, recovery, &mut failed);
+            if failed.len() > first_failure {
+                first_unresolved.get_or_insert(first_failure);
+            }
+            sidecars_left += sidecars;
+            let restored: HashSet<_> = restored.iter().map(|id| *owner.get(id).unwrap_or(id)).collect();
+            shared.extend(removed.iter().copied().filter(|id| restored.contains(owner.get(id).unwrap_or(id))));
         }
         let taken: Vec<_> = removed.iter().filter_map(|id| groups.remove(id).map(|taken| (*id, taken))).collect();
         let files = || taken.iter().flat_map(|(_, group)| group.files());

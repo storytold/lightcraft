@@ -24,9 +24,8 @@
 //! - Undo when a file is no longer in the Trash, or when something else is now at its place:
 //!   the photo comes back, nothing is overwritten, and the answer says what could not be put back.
 //! - Photos only browsed in Local are not touched; photos without a file just leave the library.
-//! - A name many folders share costs no file checks: only the photos in the file's own folder
-//!   (and that folder reached through a link) are checked for moving to the Trash. Erasing
-//!   checks catalog paths and symbolic-link hops regardless of their names.
+//! - Move and erase check catalog paths and symbolic-link hops regardless of their names.
+//!   Same-name files in unrelated folders need no pairwise file identity checks.
 //! - Given a raw and a JPEG that both go, beside a video that keeps their shared sidecar, then
 //!   the sidecar is counted as left once.
 //! - Given nothing can go, but one photo is on a disk without a Trash, then that is not an error:
@@ -523,8 +522,7 @@ fn a_file_a_browsed_photo_or_another_spelling_of_its_path_still_uses_stays() {
     );
     assert!(exists(&a) && has(&s, local.0) && !has(&s, lib));
     // a photo recorded through a link to its folder is trashed while a photo of the same file at
-    // its real path stays: one file, whatever the two paths say. (The other way round is not
-    // guarded: the file goes to the Trash, from where Undo brings it back.)
+    // its real path stays: one file, whatever the two paths say.
     #[cfg(unix)]
     {
         let b = dir.file("real/b.jpg", "B");
@@ -1235,6 +1233,7 @@ fn a_stop_right_after_a_file_went_lets_its_other_spelling_leave_with_it() {
     const C: &str = "photo.trashFiles";
     let dir = Scratch::new("stop-link");
     let real = dir.file("real/b.jpg", "B");
+    let sidecar = dir.file("real/b.xmp", "<xmp/>");
     std::os::unix::fs::symlink(dir.0.join("photos/real"), dir.0.join("photos/link")).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let mut s = Session::new();
@@ -1246,6 +1245,8 @@ fn a_stop_right_after_a_file_went_lets_its_other_spelling_leave_with_it() {
     let r = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap().finish(&mut s, C).result.unwrap();
     assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64(), r["stopped"].as_u64()), (Some(2), Some(1), Some(0)), "{r}");
     assert!(!has(&s, one) && !has(&s, two) && !exists(&real));
+    assert!(exists(&sidecar));
+    assert_eq!(r["sidecarsLeft"], 1, "{r}");
 }
 
 #[cfg(target_os = "linux")]
@@ -1449,6 +1450,79 @@ fn erasing_keeps_an_entry_used_by_differently_named_links() {
     assert!(ids.iter().all(|id| !has(&s, *id)));
     assert!(keepers.iter().all(|id| has(&s, *id)));
     assert!(exists(&dir.at("nas/near.jpg")) && exists(&dir.at("far.jpg")));
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_keeps_an_entry_used_by_a_differently_named_link_chain() {
+    let dir = Scratch::new("trash-renamed-links");
+    let target = dir.file("album/a.jpg", "A");
+    let unrelated = dir.file("other/a.jpg", "B");
+    std::os::unix::fs::symlink("a.jpg", dir.at("album/intermediate.jpg")).unwrap();
+    let alias = dir.at("alias.jpg");
+    std::os::unix::fs::symlink("album/intermediate.jpg", &alias).unwrap();
+    let mut s = session(&dir);
+    let keeper = add(&mut s, &alias);
+    let ids = [add(&mut s, &target), add(&mut s, &unrelated)];
+
+    let r = trash(&mut s, &ids);
+    assert_eq!(r["shared"], 1, "{r}");
+    assert_eq!(r["trashed"], 1, "{r}");
+    assert!(has(&s, keeper) && exists(&alias) && !exists(&unrelated));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_owner_added_after_work_can_use_a_chain_of_moved_entries() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("late-linked-owner");
+    let target = dir.file("a.jpg", "A");
+    let other = dir.file("b.jpg", "B");
+    let link = dir.at("link.jpg");
+    std::os::unix::fs::symlink("a.jpg", &link).unwrap();
+    let mut s = session(&dir);
+    let ids = [PhotoId(add(&mut s, &link)), PhotoId(add(&mut s, &target)), PhotoId(add(&mut s, &other))];
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &ids, C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+    assert_eq!(in_bin(&dir).len(), 3);
+
+    let alias = dir.at("new.jpg");
+    std::os::unix::fs::symlink("link.jpg", &alias).unwrap();
+    let keeper = add(&mut s, &alias);
+    let r = work.finish(&mut s, C).result.unwrap();
+    assert_eq!(r["shared"], 2, "{r}");
+    assert_eq!(r["trashed"], 1, "{r}");
+    assert!(has(&s, keeper) && exists(&alias) && !exists(&other));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(exists(&other) && in_bin(&dir).is_empty());
+}
+
+#[test]
+fn a_photo_relinked_after_work_keeps_its_sidecar() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("late-sidecar-owner");
+    let photo = dir.file("a.jpg", "A");
+    let sidecar = dir.file("a.xmp", "<xmp/>");
+    let mut s = session(&dir);
+    let id = PhotoId(add(&mut s, &photo));
+    let keeper = PhotoId(add(&mut s, &dir.at("b.dng")));
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[id], C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+    assert!(!exists(&sidecar));
+
+    s.commit(
+        "Relink",
+        Op::Relink { id: keeper, file_name: "a.dng".into(), source: Source::File { path: dir.at("a.dng") }, format: None, kind: None },
+    )
+    .unwrap();
+    let r = work.finish(&mut s, C).result.unwrap();
+    assert_eq!(r["sidecarsLeft"], 1, "{r}");
+    assert_eq!(r["trashed"], 1, "{r}");
+    assert!(has(&s, keeper.0) && exists(&sidecar) && !exists(&photo));
 }
 
 #[cfg(target_os = "linux")]
