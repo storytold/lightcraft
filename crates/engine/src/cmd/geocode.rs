@@ -419,23 +419,18 @@ impl PlaceNames {
     }
 
     /// The towns Fill Location looks the nearest one up in: those of the places file when All places is chosen and
-    /// the user built one that holds some (a regional extract may hold sights only), else the town list; the
-    /// built-in sample of Canada only when there is no town list (it names nothing outside Canada).
+    /// the user built one that holds some (a regional extract may hold sights only), else the town list. Never the
+    /// built-in sample of Canada: it is for searching, and a point just across the border (Detroit) would be given
+    /// the nearest Canadian town (Windsor), a place written into the photo's metadata.
     fn fill_names(&mut self, dir: &Path) -> std::result::Result<Arc<GeoNames>, String> {
-        let mut sample = None;
         if self.all
             && let Some(towns) = self.load_poi_towns(dir).map_err(|e| e.to_string())?
             && !towns.is_empty()
+            && self.poi.as_ref().is_none_or(|p| p.0.as_os_str() != SAMPLE_NAME)
         {
-            if self.poi.as_ref().is_none_or(|p| p.0.as_os_str() != SAMPLE_NAME) {
-                return Ok(towns);
-            }
-            sample = Some(towns);
+            return Ok(towns);
         }
-        match self.load(dir) {
-            Ok(list) => Ok(list),
-            Err(e) => sample.ok_or_else(|| format!("{e}: download the place names first (Photo → Metadata → Download Place Names)")),
-        }
+        self.load(dir).map_err(|e| format!("{e}: download the place names first (Photo → Metadata → Download Place Names)"))
     }
 
     /// The gazetteer in `dir`, parsed once and re-read only when the cities file's size or time changes.
@@ -1644,6 +1639,12 @@ mod tests {
         assert!(r["places"].as_array().is_some_and(|p| !p.is_empty()), "the sample finds Canadian places: {r}");
         let r = s.execute("map.search", &json!({"query": "louvre", "dataset": ds})).unwrap();
         assert!(r["places"].as_array().is_some_and(Vec::is_empty), "and no others: {r}");
+        // Fill Location never uses the sample: a photo taken in Detroit is not given the nearest Canadian town
+        set_gps(&mut s, id, Some((42.33, -83.05)), "");
+        std::fs::remove_file(dir.join(GEONAMES_FILES[0])).unwrap();
+        s.execute("map.placeSource", &json!({"all": true, "dataset": ds})).unwrap();
+        assert!(s.execute("metadata.reverseGeocode", &json!({"ids": [id.0], "dataset": ds})).is_err(), "no town list: nothing to fill from");
+        assert!(s.catalog.photo(id).unwrap().meta.city.is_empty(), "no Canadian town written");
         // a damaged places file goes back to Towns the first time something searches, in words
         std::fs::write(dir.join(POI_FILE), b"junk").unwrap();
         let st = s.execute("map.placeSource", &json!({"all": true, "dataset": ds})).unwrap();
