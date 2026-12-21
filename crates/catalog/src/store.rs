@@ -374,13 +374,15 @@ impl Store for FsStore {
     }
 
     fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
-        let mut data = Vec::new();
-        fill(&mut data)?;
-        // a hard link (or an exclusive create) publishes the complete, synced file under `name`
-        // only if nothing is there; no step replaces it (and the folder is synced already)
+        crate::safe_file::write_new_with(&self.folder, &self.path(name), fill)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
         self.folder.check()?;
-        crate::safe_file::write_new(&self.path(name), &data)?;
-        Ok(data.len() as u64)
+        // A retry may find a complete copy whose directory entry was never synced.
+        #[cfg(unix)]
+        std::fs::File::open(&self.dir)?.sync_all()?;
+        Ok(())
     }
 
     fn write_atomic_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {

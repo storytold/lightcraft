@@ -135,6 +135,63 @@ pub fn sync_dir(dir: &Path) {
     }
 }
 
+/// Stream a catalog file to a unique staging name and publish it only in the opened folder.
+pub(crate) fn write_new_with(folder: &crate::OpenedFolder, path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
+    use std::io::{Read, Seek};
+
+    use crate::store::check_staging;
+
+    folder.check()?;
+    let (tmp, mut file) = create_temp(path, false)?;
+    let published = (|| {
+        let (n, checksum) = {
+            let inner = ChecksumWriter::new(io::BufWriter::new(&mut file));
+            let mut writer = Limited { inner, n: 0, limit: FAIL_AFTER.with(Cell::get) };
+            fill(&mut writer)?;
+            writer.flush()?;
+            (writer.n, writer.inner.checksum.finalize())
+        };
+        sync_file(&file)?;
+        file.rewind()?;
+        let mut read_back = ChecksumWriter::new(io::sink());
+        let read = io::copy(&mut (&file).take(n.saturating_add(1)), &mut read_back)?;
+        if read != n || read_back.checksum.finalize() != checksum {
+            return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
+        }
+        check_staging(folder, &tmp, &file)?;
+        publish_new(&tmp, path)?;
+        Ok(n)
+    })();
+    // A hard link leaves the staging name in place. Remove it only while it still names our file.
+    if check_staging(folder, &tmp, &file).is_ok() {
+        let _ = fs::remove_file(&tmp);
+    }
+    published
+}
+
+struct ChecksumWriter<W> {
+    inner: W,
+    checksum: crc32fast::Hasher,
+}
+
+impl<W: Write> ChecksumWriter<W> {
+    fn new(inner: W) -> Self {
+        Self { inner, checksum: crc32fast::Hasher::new() }
+    }
+}
+
+impl<W: Write> Write for ChecksumWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.checksum.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// A new, empty temp file next to `path` (hidden, unique in this process and folder). When
 /// `private`, it is created readable by its owner only (`0600` on Unix) before any byte is written.
 fn create_temp(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
@@ -146,7 +203,7 @@ fn create_temp(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
     for _ in 0..1000 {
         let tmp = dir.join(format!(".lightcraft-{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         if private {
             use std::os::unix::fs::OpenOptionsExt;
@@ -421,6 +478,26 @@ mod tests {
         let mut v: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         v.sort();
         v
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn streamed_exclusive_write_leaves_a_replacement_staging_file_alone() {
+        let dir = temp("new-staging-replaced");
+        let folder = crate::OpenedFolder::at(&dir).unwrap();
+        let dest = dir.join("catalog.log.damaged");
+        let mut staging = PathBuf::new();
+        let error = write_new_with(&folder, &dest, &mut |writer| {
+            writer.write_all(b"damaged log")?;
+            staging = dir.join(&names(&dir)[0]);
+            fs::remove_file(&staging)?;
+            fs::write(&staging, b"replacement")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("staging file was replaced"));
+        assert_eq!(fs::read(staging).unwrap(), b"replacement");
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
