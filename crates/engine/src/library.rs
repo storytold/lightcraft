@@ -123,8 +123,10 @@ pub fn library_state(dir: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// The default library location: `$LIGHTCRAFT_LIBRARY` if set, else `~/Pictures/LightCraft Library`
-/// (`%USERPROFILE%\Pictures\LightCraft Library` on Windows).
+/// The default library location: `$LIGHTCRAFT_LIBRARY` if set, else `LightCraft Library` in the
+/// user's Pictures folder ([`pictures_folder`]). A library already in `~/Pictures/LightCraft Library`
+/// stays the default, so one made before LightCraft followed a renamed or translated Pictures folder
+/// keeps opening (issue #6044).
 pub fn default_dir() -> Option<PathBuf> {
     // A Nightly profile opens its own library: an inherited LIGHTCRAFT_LIBRARY could otherwise point
     // Nightly's catalog at Stable's library (the launch-profile validator refuses that variable too).
@@ -134,8 +136,85 @@ pub fn default_dir() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("LIGHTCRAFT_LIBRARY").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(p));
     }
-    let home = if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") }?;
-    Some(PathBuf::from(home).join("Pictures").join(DEFAULT_NAME))
+    let home = home_folder()?;
+    Some(default_dir_in(&home, &pictures_folder_in(&home, desktop_pictures())))
+}
+
+/// The user's Pictures folder: the one the desktop names (`XDG_PICTURES_DIR` in `user-dirs.dirs`
+/// on Linux and the BSDs, which a desktop in another language sets to its own name, such as
+/// `~/Afbeeldingen`; the Pictures known folder on Windows, which can be moved), else `Pictures` in
+/// the home folder (always on macOS, where the Finder only translates the name it shows). `None`
+/// when there is no home folder.
+pub fn pictures_folder() -> Option<PathBuf> {
+    let home = home_folder()?;
+    Some(pictures_folder_in(&home, desktop_pictures()))
+}
+
+/// The Pictures folder the desktop names, if it names one.
+fn desktop_pictures() -> Option<PathBuf> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let named = dirs::picture_dir();
+    #[cfg(target_arch = "wasm32")]
+    let named = None;
+    named
+}
+
+/// [`pictures_folder`] for `home` and the folder the desktop named (`desktop`).
+fn pictures_folder_in(home: &Path, desktop: Option<PathBuf>) -> PathBuf {
+    // a relative answer would be taken against the working folder: `~/Pictures` instead
+    desktop.filter(|p| p.is_absolute()).unwrap_or_else(|| home.join("Pictures"))
+}
+
+/// Where the default library was made before it followed the desktop's Pictures folder.
+fn legacy_default_dir(home: &Path) -> PathBuf {
+    home.join("Pictures").join(DEFAULT_NAME)
+}
+
+/// [`default_dir`] for `home` and its Pictures folder: the library in `~/Pictures` while there is
+/// one (or it can't be told whether there is: the old default is kept rather than a new, empty
+/// library made beside it), else the one in `pictures`.
+fn default_dir_in(home: &Path, pictures: &Path) -> PathBuf {
+    let legacy = legacy_default_dir(home);
+    if library_state(&legacy).unwrap_or(true) {
+        return legacy;
+    }
+    pictures.join(DEFAULT_NAME)
+}
+
+#[cfg(test)]
+mod default_dir_tests {
+    use super::{DEFAULT_NAME, default_dir_in, pictures_folder_in};
+    use std::path::PathBuf;
+
+    fn temp_home(label: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("lightcraft-default-dir-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    #[test]
+    fn a_translated_pictures_folder_gets_the_new_library() {
+        let home = temp_home("translated");
+        let pictures = pictures_folder_in(&home, Some(home.join("Afbeeldingen")));
+        assert_eq!(pictures, home.join("Afbeeldingen"));
+        let dir = default_dir_in(&home, &pictures);
+        assert!(dir.starts_with(home.join("Afbeeldingen")), "{}", dir.display());
+        assert!(!dir.starts_with(home.join("Pictures")), "{}", dir.display());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_library_already_in_home_pictures_keeps_opening() {
+        let home = temp_home("legacy");
+        let legacy = home.join("Pictures").join(DEFAULT_NAME);
+        std::fs::create_dir_all(&legacy).unwrap();
+        // an empty folder there is not a library: the desktop's Pictures folder gets it
+        assert!(default_dir_in(&home, &home.join("Afbeeldingen")).starts_with(home.join("Afbeeldingen")));
+        std::fs::write(legacy.join(lightcraft_catalog::journal::SNAPSHOT), b"").unwrap();
+        assert_eq!(default_dir_in(&home, &home.join("Afbeeldingen")), legacy);
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
 
 /// The user's home folder (`%USERPROFILE%` on Windows, `$HOME` elsewhere); `None` when the host has
