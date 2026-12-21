@@ -344,7 +344,7 @@ impl Session {
         // the photo's source is read only for a preset that needs it (one white balance number):
         // the panel asks for every visible row on every frame
         let info = if crate::cmd::wb_partial_names_one_field(&preset.settings) { self.source_info(id) } else { Default::default() };
-        let fits = |profile: &str| profile_fits(&self.lut_profiles, profile, photo_camera(&photo.meta));
+        let fits = |profile: &str| self.profile_fits_camera(profile, photo_camera(&photo.meta));
         Some(apply_preset_to_photo_reporting(preset, &current, original.as_ref(), amount, &info, &fits))
     }
 
@@ -773,7 +773,20 @@ impl Session {
     /// to other photos (Auto Sync, Sync and Paste Settings, [`Self::carried_onto`]) go by.
     pub fn profile_fits_photo(&self, id: &str, photo: lightcraft_catalog::PhotoId) -> bool {
         let camera = self.catalog.photo(photo).map(|p| photo_camera(&p.meta)).unwrap_or_default();
-        profile_fits(&self.lut_profiles, id, camera)
+        self.profile_fits_camera(id, camera)
+    }
+
+    /// [`profile_fits`] for the profiles a session knows: the imported ones, and those of the camera profile folders
+    /// (made for the camera their `UniqueCameraModel` names, found the way [`crate::dcp_folders::same_camera`] does).
+    pub fn profile_fits_camera<'a>(&self, id: &str, camera: impl Into<PhotoCamera<'a>>) -> bool {
+        let camera = camera.into();
+        match self.media.dcp_folders.snapshot.by_id(id) {
+            Some(e) => {
+                let joined = format!("{} {}", camera.make, camera.camera);
+                e.camera_model.is_empty() || camera.camera.trim().is_empty() || crate::dcp_folders::same_camera(&joined, &e.camera_model)
+            }
+            None => profile_fits(&self.lut_profiles, id, camera),
+        }
     }
 
     /// `partial` (settings carried from another photo or a preset onto photo `photo`, whose settings are `current`)
@@ -792,7 +805,7 @@ impl Session {
     ) -> DevelopSettings {
         let camera = self.catalog.photo(photo).map(|p| photo_camera(&p.meta)).unwrap_or_default();
         let asked = lightcraft_develop::apply_partial(current, partial, 1.0);
-        if !profile_left_out(partial, source, &|id| profile_fits(&self.lut_profiles, id, camera)) {
+        if !profile_left_out(partial, source, &|id| self.profile_fits_camera(id, camera)) {
             return asked;
         }
         let fitted = lightcraft_develop::apply_partial(current, &without_profile(partial), 1.0);
@@ -809,11 +822,16 @@ impl Session {
         if self.profile_fits_photo(id, photo) {
             return None;
         }
-        let p = self.lut_profiles.iter().find(|x| x.id == id)?;
-        let model = p.camera_model().unwrap_or_default();
+        let (name, model) = match self.media.dcp_folders.snapshot.by_id(id) {
+            Some(e) => (e.name.as_str(), e.camera_model.as_str()),
+            None => {
+                let p = self.lut_profiles.iter().find(|x| x.id == id)?;
+                (p.name.as_str(), p.camera_model().unwrap_or_default())
+            }
+        };
         let camera = self.catalog.photo(photo).map(|ph| ph.meta.camera.clone()).unwrap_or_default();
         // (a photo whose camera isn't recorded fits every profile: this one's camera is another)
-        Some(format!("profile “{}” is made for the {model} only; this photo is from {camera}", p.name))
+        Some(format!("profile “{name}” is made for the {model} only; this photo is from {camera}"))
     }
 
     /// [`Self::imported_profiles`] as the profile menu and browser offer them for the active photo: without those
@@ -1005,7 +1023,13 @@ pub fn fit_profile<'a>(
     own: &Profile,
     next: &mut DevelopSettings,
 ) -> bool {
-    if next.profile.id == own.id || profile_fits(luts, &next.profile.id, camera) {
+    let camera = camera.into();
+    fit_profile_with(&|id| profile_fits(luts, id, camera), own, next)
+}
+
+/// [`fit_profile`] with `fits` deciding whether a profile goes on the photo ([`Session::profile_fits_camera`]).
+pub fn fit_profile_with(fits: &dyn Fn(&str) -> bool, own: &Profile, next: &mut DevelopSettings) -> bool {
+    if next.profile.id == own.id || fits(&next.profile.id) {
         return false;
     }
     let asked = std::mem::replace(&mut next.profile, own.clone());

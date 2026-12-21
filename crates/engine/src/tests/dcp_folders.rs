@@ -153,6 +153,13 @@ fn a_raw_without_a_chosen_camera_profile_develops_with_its_cameras_default_one()
     assert_ne!(s.media.camera_profile_salt(&arw, &arw.develop.profile.id), salt);
     // chosen by its id: it develops with that one, also a DNG
     let neutral = s.media.dcp_folders.snapshot.for_camera("SONY ILCE-7M4", DEFAULT)[1].id();
+    // (a DNG from that camera: a profile made for another camera is refused)
+    s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
+    assert!(s.execute("develop.profile", &json!({"id": neutral})).is_err(), "a photo from another camera");
+    let mut sony = dng_sony.clone();
+    sony.id = s.catalog.alloc_photo_id();
+    let id = sony.id;
+    s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(sony) }).unwrap();
     s.execute("library.select", &json!({"ids": [id.0], "active": id.0})).unwrap();
     s.execute("develop.profile", &json!({"id": neutral})).unwrap();
     let chosen = s.catalog.photo(id).unwrap();
@@ -416,4 +423,16 @@ fn a_scan_that_was_replaced_does_not_overwrite_the_newer_index() {
     let saved: Index = serde_json::from_slice(&std::fs::read(config.join(crate::dcp_folders::INDEX_FILE)).unwrap()).unwrap();
     assert_eq!(saved.entries.len(), f.snapshot.index.entries.len(), "the saved index is the newer one");
     assert_eq!(saved.entries.len(), 2);
+}
+
+#[test]
+fn a_folder_profile_made_for_one_camera_does_not_fit_a_photo_from_another() {
+    let root = temp_dir("fits");
+    fill(&root);
+    let mut s = Session::new();
+    s.media.dcp_folders = folders(&root);
+    let nikon = s.media.dcp_folders.snapshot.for_camera("NIKON CORPORATION NIKON Z 8", DEFAULT)[0].id();
+    assert!(s.profile_fits_camera(&nikon, lightcraft_pipeline::imported::PhotoCamera::new("NIKON CORPORATION", "NIKON Z 8")));
+    assert!(!s.profile_fits_camera(&nikon, lightcraft_pipeline::imported::PhotoCamera::new("Canon", "Canon EOS R5")));
+    assert!(s.profile_fits_camera(&nikon, lightcraft_pipeline::imported::PhotoCamera::default()), "a photo whose camera isn't recorded fits any");
 }

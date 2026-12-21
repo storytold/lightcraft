@@ -2182,7 +2182,7 @@ impl Session {
     fn develop_op_with(&self, id: PhotoId, settings: DevelopSettings, label: &str, carried: bool, keep: LensBlurKeep) -> Option<Op> {
         let photo = self.catalog.photo(id)?;
         let mut settings = settings;
-        if presets::fit_profile(&self.lut_profiles, presets::photo_camera(&photo.meta), &photo.develop.profile, &mut settings) {
+        if presets::fit_profile_with(&|id| self.profile_fits_camera(id, presets::photo_camera(&photo.meta)), &photo.develop.profile, &mut settings) {
             self.note_kept_own_profile(id);
         }
         self.pin_denoiser(id, &mut settings);
