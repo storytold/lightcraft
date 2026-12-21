@@ -253,7 +253,8 @@ fn menu(app: &mut LightcraftApp, ui: &mut egui::Ui, tpl: &Template, name: &str) 
 
 /// A group heading inside the browser.
 fn group(ui: &mut egui::Ui, t: &Tokens, text: &str) {
-    ui.add_space(2.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.tight);
     ui.label(RichText::new(crate::i18n::tr(text)).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim));
 }
 
@@ -286,7 +287,8 @@ pub fn section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     set_hovered(&ctx, over);
 
     // save the current settings as a new template
-    ui.add_space(4.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.row);
     ui.horizontal(|ui| {
         let mem = egui::Id::unique("settingsSlideshowTemplateNewName");
         let mut name: String = ui.data(|d| d.get_temp(mem)).unwrap_or_default();

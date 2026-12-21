@@ -242,6 +242,29 @@ fn startup_view_grid_with_file() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// #6404: a launch with files opens the remembered grid, and keeps it remembered.
+#[test]
+fn startup_view_grid_with_file_keeps_the_remembered_grid() {
+    use lightcraft_ui_egui::state::{StartupView, ViewMode};
+    for startup in [StartupView::Grid, StartupView::Last] {
+        let (root, mut h) = startup_headless("startup-remembered-grid", startup, false);
+        let mut ui = h.app.ui.clone();
+        ui.view = ViewMode::SquareGrid;
+        ui.last_grid = ViewMode::SquareGrid;
+        h.app.ui = ui.sanitized();
+        let file = root.join("square.png");
+        startup_png(&file, 200);
+
+        start_launch_photo(&mut h, &file);
+        h.app.ui.note_grid();
+
+        assert_eq!(h.app.ui.view, ViewMode::SquareGrid, "{startup:?}: the launch opens the remembered grid");
+        assert_eq!(h.app.ui.last_grid, ViewMode::SquareGrid, "{startup:?}: the remembered grid is kept");
+        drop(h);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 #[test]
 fn startup_view_without_files_preserves_preferences() {
     use lightcraft_ui_egui::state::{StartupView, ViewMode};

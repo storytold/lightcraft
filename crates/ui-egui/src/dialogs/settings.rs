@@ -186,8 +186,9 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
     let open_first = typed.ending == Some(crate::text_field::Ending::Return);
     // (with something typed the page is what was found, of any tab: no tab is the open one)
     let filtering = !filter.text.trim().is_empty();
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        ui.spacing_mut().item_spacing = egui::vec2(gap.inline, gap.row);
         for (id, label) in TABS {
             if crate::widgets::text_button(ui, &format!("settingsTab-{id}"), label, shown == *id && !filtering).clicked() {
                 *tab = id.to_string();
@@ -219,7 +220,7 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
         if height - (slide_h + PREVIEW_CHROME_DRAWN) >= PINNED_PAGE_MIN_HEIGHT {
             let before = ui.cursor().top();
             crate::panels::slide_layout::preview(app, ui, &Tokens::get(ui.ctx()), slide_h);
-            ui.add_space(2.0);
+            ui.add_space(gap.tight);
             ui.separator();
             height = (height - (ui.cursor().top() - before)).max(PINNED_PAGE_MIN_HEIGHT);
             pinned = true;
@@ -257,7 +258,7 @@ pub fn window(app: &mut LightcraftApp, ui: &mut egui::Ui, tab: &mut String, max_
             .min_scrolled_height(height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(2.0);
+                ui.add_space(gap.tight);
                 page(ui);
             });
         register(ui, "settings:pageRoom", area.inner_rect);
@@ -421,7 +422,8 @@ fn sections(app: &mut LightcraftApp, now: f64) -> Vec<Section> {
 fn results(ui: &mut egui::Ui, found: &[Section], words: &str, open_first: bool, focus_first: bool) -> Option<(&'static str, String)> {
     let t = Tokens::get(ui.ctx());
     if found.is_empty() {
-        ui.add_space(8.0);
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+        ui.add_space(gap.item);
         ui.label(RichText::new(crate::i18n::tr("No setting matches what is typed.")).color(t.text_label));
         hint(ui, &t, "Try one word, or part of one: the names of tabs and sections, labels and explanations are all looked through.");
         return None;
