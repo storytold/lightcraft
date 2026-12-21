@@ -819,6 +819,14 @@ Latin stays upright. Advanced Japanese composition remains open. Regression cove
 
 Offline Fill view fills missing City, State and Country in the current folder/filter/subfolder scope, with cancellation and one Undo step. Saved catalog values are visible in All Metadata; nearest populated place is approximate. No ranked gap is closed.
 
+### Camera chroma (LR-PROF-CAMERACOLOR, LRC-DEV-PROCESS)
+
+[Process V28](process-versions.md) keeps each channel in order along a colour ray through the
+camera chroma stage, after the gamut map into any destination containing sRGB (#3865).
+`camera_chroma_keeps_channels_in_order` exercises rising and falling saturation on V18, V26 and V28;
+`camera_chroma_bound_starts_at_v28` checks that a V26 photo (and a saved 20 or 27) keeps the earlier rendering.
+GPU equivalence covers V18, V26 and V28 in SDR and HDR.
+
 ## Revision history
 
 | Date | Change | Summary |

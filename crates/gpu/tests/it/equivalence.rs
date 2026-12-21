@@ -284,6 +284,79 @@ fn camera_tone_and_relative_wb() {
     let info = SourceInfo { camera_tone: Some(curve), ..info };
     check("camera chroma curve", &src, &info, &DevelopSettings::default(), &RenderRequest::fit(320, 240));
     check("camera chroma curve edited", &src, &info, &s, &RenderRequest::fit(320, 240));
+
+    // Include both directions of a steep change and the extension past SDR white.
+    let curve = curve.with_chroma([1.1, 1.0, 0.8, 1.2, 0.9, 0.3, 0.7, 1.0]).unwrap();
+    let info = SourceInfo { camera_tone: Some(curve), ..info };
+    let ramp = Arc::new(Rgb32f::from_fn(512, 32, |x, y| {
+        let ray = if y < 16 { [1.0, 1.0, 0.1] } else { [1.0, 0.6, 0.2] };
+        ray.map(|v| v * x as f32 / 96.0)
+    }));
+    let req = RenderRequest::fit(512, 32);
+    for p in [Process::V18, Process::V26, Process::V28] {
+        let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+        check(&format!("{p:?} chroma rebound"), &ramp, &info, &s, &req);
+        s.hdr.enabled = true;
+        check_hdr(&format!("{p:?} HDR chroma rebound"), &ramp, &info, &s, &req, true);
+    }
+
+    // V28 leaves colours outside the destination for the proof warnings, painted alike.
+    use lightcraft_pipeline::{DisplaySpace, OutputSpace, Proof};
+    let green = Arc::new(Rgb32f::from_fn(512, 32, |x, _| [0.05, 1.0, 0.05].map(|v| v * (0.1 + x as f32 / 1280.0))));
+    let s = DevelopSettings { process: Process::V28.version(), ..Default::default() };
+    let proof = Some(Proof { space: OutputSpace::Srgb, dest_warning: true, ..Default::default() });
+    check_warned("V28 destination warning", &green, &info, &s, &RenderRequest { proof, ..req });
+    let proof = Some(Proof { space: OutputSpace::Rec2020, display_warning: true, ..Default::default() });
+    let display = DisplaySpace::of(OutputSpace::DisplayP3, 1);
+    check_warned("V28 display warning", &green, &info, &s, &RenderRequest { proof, display, ..req });
+}
+
+#[test]
+fn camera_chroma_ramps_stay_in_order_on_gpu() {
+    use lightcraft_pipeline::{DeepSamples, DisplaySpace, OutputDepth, OutputSpace, tone::CameraTone};
+
+    if !gpu() {
+        return;
+    }
+    let curve = CameraTone::new(std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2])).unwrap();
+    // All nonblack combinations of three levels per primary, including the
+    // gamut edges. Equal luminance steps on each ray, independent of hue.
+    let (w, h) = (512, 26);
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let n = y + 1;
+        let c = [n % 3, n / 3 % 3, n / 9].map(|v| v as f32);
+        let lum = lightcraft_color::luminance_2020(c);
+        c.map(|v| (v / lum) * (x as f32 / 128.0))
+    }));
+    let req = RenderRequest { depth: OutputDepth::F32Hdr, ..RenderRequest::fit(w, h) };
+    for k in [[0.0, 4.0, 0.0, 4.0, 0.0, 4.0, 0.0, 4.0], [4.0, 0.0, 4.0, 0.0, 4.0, 0.0, 4.0, 1e-7]] {
+        let info = SourceInfo { raw: true, camera_tone: curve.with_chroma(k), ..Default::default() };
+        let mut s = DevelopSettings { process: Process::V28.version(), ..Default::default() };
+        s.detail.sharpen_amount = 0.0;
+        s.detail.nr_color = 0.0;
+        for hdr in [false, true] {
+            s.hdr.enabled = hdr;
+            for space in OutputSpace::ALL {
+                let result = lightcraft_gpu::try_render(&src, &info, &s, &RenderRequest { space, ..req }, None).unwrap();
+                let DeepSamples::F32(samples) = result.deep.unwrap().samples else { panic!("float samples") };
+                for (y, row) in samples.chunks_exact(3 * w).enumerate() {
+                    assert!(row[3 * w - 3..].iter().any(|&v| v > 0.5));
+                    for (a, b) in row.iter().zip(&row[3..]) {
+                        assert!(b + 1e-5 * s.hdr.peak() >= *a, "row {y}, {k:?}, HDR {hdr}, {space:?}: {a} to {b}");
+                    }
+                }
+            }
+        }
+        // on a display (8-bit and dithered: a level of noise)
+        s.hdr.enabled = false;
+        let display = DisplaySpace::of(OutputSpace::DisplayP3, 1);
+        let shown = lightcraft_gpu::try_render(&src, &info, &s, &RenderRequest { display, ..RenderRequest::fit(w, h) }, None).unwrap().image;
+        for (y, row) in shown.data.chunks_exact(w).enumerate() {
+            for (a, b) in row.iter().zip(&row[1..]) {
+                assert!((0..3).all(|c| b[c] >= a[c].saturating_sub(1)), "row {y}, {k:?}: {a:?} to {b:?}");
+            }
+        }
+    }
 }
 
 /// An Apple ProRAW-like profile tone curve for Lightroom's chain (`lightcraft_pipeline::proraw`).
