@@ -790,6 +790,7 @@ impl Session {
         self.prep.started_for = Some((sig, self.prep.edge));
         self.prep.started_view = Some(view);
         if ids.is_empty() {
+            self.finish_empty_prep();
             return;
         }
         let standard = self.prep_standard_edge();
@@ -1185,6 +1186,15 @@ impl Session {
         self.activity.any_of(&["faces"])
     }
 
+    /// The settled view has no visible photos or none in scope. No previews were built.
+    fn finish_empty_prep(&mut self) {
+        self.prep.retry_at = None;
+        if std::mem::take(&mut self.prep.unfinished) {
+            self.prep.reset_settle();
+            self.save_automatic_prep(None);
+        }
+    }
+
     /// Plan one more slice of the build's photos; once all are planned, start the build, from `at` (the photo in the
     /// loupe) when there is one.
     fn advance_plan(&mut self, at: Option<PhotoId>, backward: bool) {
@@ -1205,14 +1215,7 @@ impl Session {
                 self.prep.plan = Some(planning);
                 return;
             }
-            Ok(true) if planning.plan.selected == 0 => {
-                self.prep.retry_at = None;
-                if std::mem::take(&mut self.prep.unfinished) {
-                    self.prep.reset_settle();
-                    self.save_automatic_prep(None);
-                }
-                return;
-            }
+            Ok(true) if planning.plan.selected == 0 => return self.finish_empty_prep(),
             Ok(true) => {
                 let plan = planning.plan;
                 marker = Some(Prepared { view: plan.view_marker(), edge: planning.standard });

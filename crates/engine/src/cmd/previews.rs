@@ -3,6 +3,7 @@
 //! Runs on a background thread (the app keeps working; progress / cancel by command, and a row in
 //! the activity stack, issue #345), or inline with `wait` (CLI, MCP, tests).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -182,15 +183,12 @@ impl PreviewBuild {
 
     /// Index of the next photo to build in `queue` (`None`: none left): the first one still there
     /// from the focus on in the direction of travel, then the rest the other way.
-    pub(crate) fn next_index<T>(&self, queue: &[Option<T>]) -> Option<usize> {
-        let n = queue.len();
-        let at = self.focus.load(Ordering::Relaxed).min(n.saturating_sub(1));
-        let there = |i: &usize| queue.get(*i).is_some_and(Option::is_some);
-        if self.backward.load(Ordering::Relaxed) {
-            (0..=at).rev().find(there).or_else(|| (at..n).find(there))
-        } else {
-            (at..n).find(there).or_else(|| (0..at).rev().find(there))
-        }
+    pub(crate) fn next_index<T>(&self, queue: &BTreeMap<usize, T>) -> Option<usize> {
+        let at = self.focus.load(Ordering::Relaxed);
+        let forward = || queue.range(at..).next();
+        let backward = || queue.range(..=at).next_back();
+        let next = if self.backward.load(Ordering::Relaxed) { backward().or_else(forward) } else { forward().or_else(backward) };
+        next.map(|(&index, _)| index)
     }
 
     pub fn error(&self) -> Option<String> {
@@ -649,7 +647,7 @@ fn online_only(jobs: &[RenderJob]) -> bool {
 /// Getting photos ready).
 fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>, lanes: usize, force: bool, light: &AtomicBool) {
     let total = jobs.len();
-    let queue = std::sync::Mutex::new(jobs.into_iter().map(Some).collect::<Vec<_>>());
+    let queue = Mutex::new(jobs.into_iter().enumerate().collect::<BTreeMap<_, _>>());
     let work = || {
         loop {
             if state.stopping() {
@@ -660,18 +658,15 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 if state.error().is_some() {
                     break;
                 }
-                let nothing_left = || {
-                    let q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.next_index(&q).is_none()
-                };
+                let nothing_left = || queue.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
                 let Some(lane) = state.admit_background_lane(&nothing_left) else { break };
                 Some(lane)
             } else {
                 None
             };
             let next = {
-                let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.next_index(&q).and_then(|i| q.get_mut(i)).and_then(Option::take)
+                let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                state.next_index(&q).and_then(|i| q.remove(&i))
             };
             let Some((id, photo_jobs)) = next else { break };
             // A lane that stopped while waiting for the queue leaves this photo for a later build.

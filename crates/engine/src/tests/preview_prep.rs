@@ -261,26 +261,27 @@ fn standard_previews_are_as_big_as_the_loupe() {
 /// follows them when they jump.
 #[test]
 fn the_background_build_starts_where_the_user_is() {
+    use std::collections::BTreeMap;
+
     use crate::cmd::previews::PreviewBuild;
     let b = PreviewBuild { order: (10..20).collect(), ..Default::default() };
-    let mut queue: Vec<Option<u64>> = (10..20).map(Some).collect();
+    let mut queue: BTreeMap<_, u64> = (10..20).enumerate().collect();
     b.focus_on(PhotoId(14), false);
     let mut took = Vec::new();
     for _ in 0..3 {
         let i = b.next_index(&queue).unwrap();
-        took.push(queue[i].take().unwrap());
+        took.push(queue.remove(&i).unwrap());
     }
     assert_eq!(took, vec![14, 15, 16], "forward from the photo on screen");
     b.focus_on(PhotoId(12), true);
     let i = b.next_index(&queue).unwrap();
-    assert_eq!(queue[i], Some(12), "jumped back: from there, backwards");
-    queue[i] = None;
-    assert_eq!(b.next_index(&queue).map(|i| queue[i]), Some(Some(11)));
+    assert_eq!(queue.remove(&i), Some(12), "jumped back: from there, backwards");
+    assert_eq!(b.next_index(&queue).map(|i| queue[&i]), Some(11));
     // the end reached: the rest the other way
     b.focus_on(PhotoId(19), false);
-    for _ in 0..6 {
+    for expected in [19, 18, 17, 13, 11, 10] {
         let i = b.next_index(&queue).unwrap();
-        queue[i] = None;
+        assert_eq!(queue.remove(&i), Some(expected));
     }
     assert!(b.next_index(&queue).is_none(), "all taken");
 }
@@ -886,6 +887,30 @@ fn an_unfinished_build_reopens_in_the_grid_and_skips_cached_previews() {
     let mut s = reopen(&root);
     s.prep_tick(mode, None, false);
     assert!(s.preview_build.is_none() && !s.prep_planning(), "the completed library stays idle in the grid");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_empty_grid_clears_the_resume_flag_only_after_settling() {
+    let (mut s, root, _) = library("prep-empty-grid", 4);
+    let mode = crate::prep::Mode::Library;
+    s.prep.unfinished = true;
+    s.save_prefs().unwrap();
+    s.prep.settle = Some(std::time::Duration::from_secs(3600));
+    s.filter.text = "no matching photos".into();
+    assert!(s.visible().is_empty());
+    s.prep_tick(mode, None, false);
+    assert!(saved_unfinished(&root), "a transient empty view preserves the interrupted pass");
+
+    s.prep.not_before = Some(web_time::Instant::now());
+    s.prep_tick(mode, None, false);
+    assert!(!saved_unfinished(&root));
+    assert!(s.prep.prepared.is_empty() && s.prep_retry_in().is_none());
+    s.filter.text.clear();
+    assert!(!s.visible().is_empty());
+    s.prep_tick(mode, None, false);
+    assert!(s.preview_build.is_none() && !s.prep_planning() && s.prep_retry_in().is_none());
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
