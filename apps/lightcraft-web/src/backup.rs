@@ -51,6 +51,62 @@ pub struct BackupReport {
     pub warnings: Vec<String>,
 }
 
+/// Both File backup and graphics recovery must refuse stale small files, even when only the
+/// view save failed (that failure does not appear in `Session::unsaved`).
+pub fn prepare_library(
+    session: &mut lightcraft_engine::Session,
+    ui: &lightcraft_ui_egui::UiState,
+    files: &crate::files::Files,
+) -> Result<crate::files::Files, String> {
+    use lightcraft_ui_egui::i18n::tr;
+    session.end_interaction().map_err(|e| {
+        tr("Backup not started: the current edit could not be saved ({error}). Keep this page open and retry once saving succeeds.")
+            .replace("{error}", &e.to_string())
+    })?;
+    // A previous failed edit remains queued even after storage starts working again. Recovery
+    // does not run the ordinary logic pump, so this entry point must retry that save itself.
+    session.persist().map_err(|e| {
+        tr("Backup not started: library changes could not be saved ({error}). Keep this page open and retry once saving succeeds.")
+            .replace("{error}", &e.to_string())
+    })?;
+    session.save_view();
+    if let Some(why) = unsaved_refusal(session.unsaved()) {
+        return Err(why);
+    }
+    if let Some(error) = files.error() {
+        return Err(tr(
+            "Backup not started: browser storage is failing ({error}), so the backup may miss recent changes. Free up storage space and retry once saving succeeds.",
+        ).replace("{error}", &error));
+    }
+    capture_library(session, ui, files)
+}
+
+/// Report delivery, known omissions and uncertain coverage without claiming the user saved the ZIP.
+pub fn backup_outcome(result: &Result<BackupReport, String>, hosted: bool) -> String {
+    use lightcraft_ui_egui::i18n::tr;
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => return tr("Backup failed. Keep this page open; do not reload until your work is protected. {error}").replace("{error}", error),
+    };
+    let mut outcome = tr(if hosted {
+        "Library backup handed to the host page. Confirm the host saved the ZIP before reloading."
+    } else {
+        "Library backup download started. Confirm the ZIP is saved before reloading."
+    })
+    .to_string();
+    for warning in &report.warnings {
+        outcome.push('\n');
+        outcome.push_str(warning);
+    }
+    if !report.missing.is_empty() {
+        outcome.push('\n');
+        outcome.push_str(tr("Backup excludes unavailable originals. Keep these source photos separately:"));
+        outcome.push('\n');
+        outcome.push_str(&report.missing.join("\n"));
+    }
+    outcome
+}
+
 /// Freeze a restorable catalog and small files without writing to the failing browser store.
 /// The catalog itself includes pending operations and the current interactive edit.
 pub fn capture_library(
@@ -92,11 +148,12 @@ pub fn valid_hash(h: &str) -> bool {
 /// library files, so it would report success while missing them; `None` when everything is saved.
 pub fn unsaved_refusal(unsaved: Option<(usize, &str)>) -> Option<String> {
     let (ops, why) = unsaved?;
-    let changes = if ops == 1 { "1 change".to_string() } else { format!("{ops} changes") };
-    Some(format!(
-        "Backup not started: {changes} could not be saved to browser storage yet ({why}), so the backup would miss them. \
-         Free up storage space; LightCraft retries the save with every change. Back up once nothing is left unsaved."
-    ))
+    let source = if ops == 1 {
+        "Backup not started: one change could not be saved to browser storage yet ({error}), so the backup may miss recent changes. Free up storage space and retry once saving succeeds."
+    } else {
+        "Backup not started: {count} changes could not be saved to browser storage yet ({error}), so the backup may miss recent changes. Free up storage space and retry once saving succeeds."
+    };
+    Some(lightcraft_ui_egui::i18n::tr(source).replace("{count}", &ops.to_string()).replace("{error}", why))
 }
 
 /// Zip entry name for an original.
@@ -268,6 +325,25 @@ pub fn parse_central(cd: &[u8]) -> Result<Vec<ZipEntry>, String> {
     Ok(out)
 }
 
+/// What a restore writes, each storage key once, checked against the whole directory before any
+/// payload is read: a backup names a file once, so a directory naming the same destination again
+/// is damaged or altered, and its entries' bytes can't add up to more than the file holds (a
+/// directory can point many entries at one stored range and have each read, checked and written).
+pub fn restore_plan<'a>(entries: &'a [ZipEntry], dir: &str, file_len: u64) -> Result<Vec<(String, &'a ZipEntry)>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut plan = Vec::new();
+    let mut bytes = 0u64;
+    for e in entries {
+        let Some(key) = restore_key(&e.name, dir) else { continue };
+        if !seen.insert(key.clone()) {
+            return Err(format!("{}: listed twice (damaged or altered backup)", e.name));
+        }
+        bytes = bytes.checked_add(e.size).filter(|&b| b <= file_len).ok_or_else(|| format!("{}: entries larger than the backup itself", e.name))?;
+        plan.push((key, e));
+    }
+    Ok(plan)
+}
+
 /// Offset of an entry's data from its local header's first 30 bytes.
 pub fn data_offset(entry: &ZipEntry, local: &[u8]) -> Result<u64, String> {
     if rd32(local, 0) != Some(LOCAL_SIG) {
@@ -358,6 +434,93 @@ mod tests {
     }
 
     #[test]
+    fn backup_refuses_view_save_failure_and_recaptures_after_storage_recovers() {
+        use lightcraft_engine::{Session, library::LibraryStores};
+        use serde_json::json;
+        let live = crate::files::Files::default();
+        let mut session = Session::new();
+        session
+            .open_library_in(
+                LibraryStores { dir: "browser:test".into(), catalog: Box::new(live.store()), files: Box::new(live.store()), on_disk: false },
+                true,
+            )
+            .unwrap();
+        // Opening a new library does not write the unchanged default view. Persist a real
+        // selection first, then change it again while the store refuses the view update.
+        let initial = session.active().unwrap();
+        let (previous, selected) = {
+            let mut others = session.catalog.photos().map(|p| p.id).filter(|&id| id != initial);
+            (others.next().unwrap(), others.next().unwrap())
+        };
+        session.execute("library.select", &json!({"ids": [previous.0]})).unwrap();
+        session.save_view();
+        let old_view = live.get("view.json").unwrap();
+        session.execute("library.select", &json!({"ids": [selected.0]})).unwrap();
+        live.set_error(Some("view-only quota failure".into()));
+        assert!(session.unsaved().is_none(), "view failures do not count as unsaved catalog operations");
+        assert!(prepare_library(&mut session, &Default::default(), &live).err().unwrap().contains("view-only quota failure"));
+        assert_eq!(live.get("view.json").unwrap(), old_view);
+        live.set_error(None);
+        let captured = prepare_library(&mut session, &Default::default(), &live).unwrap();
+        assert_ne!(captured.get("view.json").unwrap(), old_view);
+        let mut restored = Session::new();
+        restored
+            .open_library_in(
+                LibraryStores {
+                    dir: "browser:restored".into(),
+                    catalog: Box::new(captured.store()),
+                    files: Box::new(captured.store()),
+                    on_disk: false,
+                },
+                true,
+            )
+            .unwrap();
+        assert_eq!(restored.selection.active, Some(selected));
+    }
+
+    #[test]
+    fn backup_retries_a_queued_catalog_save_after_storage_recovers_without_a_logic_tick() {
+        use lightcraft_engine::{Session, catalog::Journal, library::LibraryStores};
+        use serde_json::json;
+        let live = crate::files::Files::default();
+        let mut session = Session::new();
+        session
+            .open_library_in(
+                LibraryStores { dir: "browser:test".into(), catalog: Box::new(live.store()), files: Box::new(live.store()), on_disk: false },
+                true,
+            )
+            .unwrap();
+        let id = session.active().unwrap();
+        live.set_error(Some("synthetic quota failure".into()));
+        assert!(session.execute("photo.rate", &json!({"rating": 5})).is_err());
+        assert!(prepare_library(&mut session, &Default::default(), &live).is_err());
+        assert!(session.unsaved().is_some());
+        live.set_error(None);
+        let captured = prepare_library(&mut session, &Default::default(), &live).unwrap();
+        let (_, restored, _) = Journal::open(Box::new(captured.store())).unwrap();
+        assert_eq!(restored.photo(id).unwrap().rating, 5);
+        assert!(session.unsaved().is_none());
+    }
+
+    #[test]
+    fn backup_outcome_keeps_unknown_coverage_separate_from_named_missing_photos() {
+        let report = BackupReport {
+            originals: 1,
+            bytes: 10.0,
+            missing: vec!["missing.raw (abc)".into()],
+            warnings: vec!["Unlisted originals may be omitted".into()],
+        };
+        let outcome = backup_outcome(&Ok(report), true);
+        assert!(outcome.contains("host page"));
+        assert!(outcome.contains("Unlisted originals may be omitted"));
+        assert!(outcome.contains("missing.raw (abc)"));
+        assert!(!outcome.contains("download started"));
+        let failed = backup_outcome(&Err("synthetic ZIP failure".into()), false);
+        assert!(failed.contains("do not reload"));
+        assert!(failed.contains("synthetic ZIP failure"));
+    }
+
+    #[test]
     fn written_backups_read_back() {
         let files: [(&str, &[u8]); 3] =
             [("README.txt", README.as_bytes()), ("library/catalog.log", b"{\"seq\":1}\n"), ("originals/abc123/IMG 1.jpg", &[0, 1, 2, 3, 255])];
@@ -413,6 +576,23 @@ mod tests {
         assert_eq!(original_entry("abc", ".."), "originals/abc/original");
         assert!(valid_library_dir("library") && valid_library_dir("library-restored-17"));
         assert!(!valid_library_dir("library-../x") && !valid_library_dir("originals") && !valid_library_dir("library-"));
+    }
+
+    #[test]
+    fn restore_plan_refuses_repeated_and_oversized_entries() {
+        let entry = |name: &str, size: u64| ZipEntry { name: name.into(), crc: 0, size, header: 0, method: 0 };
+        let ok = [entry("README.txt", 10), entry("library/catalog.log", 10), entry("originals/abc123/a.jpg", 100)];
+        let plan = restore_plan(&ok, "d", 200).unwrap();
+        assert_eq!(plan.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["d/catalog.log", "originals/abc123"]);
+        // one stored range named 3 times would be read, checked and written 3 times
+        let twice = [entry("originals/abc123/a.jpg", 100), entry("originals/abc123/b.jpg", 100)];
+        assert!(restore_plan(&twice, "d", 1000).unwrap_err().contains("twice"));
+        let twice = [entry("library/catalog.log", 10), entry("library/catalog.log", 10)];
+        assert!(restore_plan(&twice, "d", 1000).is_err());
+        // entries claiming more bytes than the file has
+        let big = [entry("library/catalog.log", 150), entry("originals/abc123/a.jpg", 100)];
+        assert!(restore_plan(&big, "d", 200).is_err());
+        assert!(restore_plan(&[entry("library/catalog.log", u64::MAX), entry("library/presets.json", 1)], "d", u64::MAX).is_err());
     }
 
     #[test]

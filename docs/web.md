@@ -54,13 +54,17 @@ gzip size (5.25 MB). `wasm-opt -Oz`, when installed, shrinks it further.
 
 **Fonts.** The browser has no system fonts to fall back on, so CJK text comes from
 [craft-fonts](https://github.com/storytold/craft-fonts), the optional `CRAFT_FONTS_DIR` build
-input (`CRAFT_FONTS_DIR=../craft-fonts cargo xtask web`; release builds always set it). On wasm32
-`crates/engine/build.rs` embeds BIZ UDPGothic Regular (UI and watermark fallback) and Noto Sans
-Thai Regular (~214 KiB, for Thai file and folder names in every UI language). The web
-bundle also ships Noto Sans CJK SC Regular as `lightcraft_zh_hans.otf` and loads it before the UI
-starts. Keeping the 16 MB Chinese face separate leaves the module under Cloudflare's 25 MiB
-per-file limit (the older Japanese-only module measured 21.8 MB). Without `CRAFT_FONTS_DIR`, the
-web build still works, but Chinese and Japanese text lack glyphs.
+input (`CRAFT_FONTS_DIR=../craft-fonts CRAFT_FONTS_REQUIRED=1 cargo xtask web`; release builds
+always set both, and without `CRAFT_FONTS_REQUIRED` a face missing from the manifest is only a
+warning). On wasm32 `crates/engine/build.rs` embeds BIZ UDPGothic Regular (UI and watermark
+fallback), Noto Sans Thai Regular (~214 KiB) and Noto Sans Hebrew Regular (~65 KiB), for Thai and
+Hebrew file and folder names in every UI language (a Hebrew name's words stay in logical order,
+see [localization-parity](localization-parity.md)), and Noto Sans Georgian Regular for the
+Georgian interface. The web bundle also ships Noto Sans CJK SC Regular as `lightcraft_zh_hans.otf`
+and loads it before the UI starts. Keeping the 16 MB Chinese face separate leaves the module under
+Cloudflare's 25 MiB per-file limit (the older Japanese-only module measured 21.8 MB). Without
+`CRAFT_FONTS_DIR`, the web build still works, but Chinese, Japanese, Thai, Georgian and Hebrew
+text lack glyphs.
 
 ## Deploying: headers
 
@@ -93,12 +97,8 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     the background within a frame or two, each file replaced atomically, in modification order
     (`apps/lightcraft-web/src/files.rs`). View state and UI prefs are saved every second when they
     change (a tab can close without notice).
-  - Known limitation: the browser storage has no file locks, so two tabs of the same origin open
-    the same library and the last one to write a snapshot wins (the desktop app and the CLI lock
-    a library folder: `catalog.lock`, issue #99). Use one tab at a time; a guard through the Web
-    Locks API (`navigator.locks`) is still to do.
   - `originals/<content hash>`: the bytes of every imported photo. The catalog refers to them as
-    `web/<hash>/<file name>`; the main thread keeps recently used originals in memory (≤ 768 MB)
+    `web/<hash>/<file name>`; the main thread keeps recently used originals in memory (768 MiB eviction budget)
     and loads the rest on demand (the active photo is prefetched).
   - `thumbs/<key>.jpg` + `thumbs/index.json`: the rendered-thumbnail cache, with the desktop's
     budget (2 GB, least recently used pruned to 80 %).
@@ -106,14 +106,28 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   A new library starts with the procedural demo photos. URL options: `?store=idb` forces
   IndexedDB, `?store=memory` keeps nothing, `?reset` deletes the stored library first (after a
   confirmation: it deletes every imported photo too).
+
+  For a temporary embedded session use `?host=parent&store=memory&workers=0` (the parameters can appear in any order).
+  Inline rendering lets the app read imported photos from memory. Default render workers cannot fetch
+  those originals without a storage backend. The originals cache evicts older entries to meet a 768 MiB budget. A single larger
+  original stays in memory after the others are evicted. An evicted original cannot be reloaded from browser storage. Keep the source files.
+  Reloading discards the temporary catalog, edits and settings. The frame takes no library Web Lock.
+  Backup preserves the current catalog, edits, UI preferences and resident originals; catalogued originals
+  already evicted from memory are listed as missing. Restore requires browser storage and is unavailable
+  in a memory session. A same-origin host receives exports and backups in a `lightcraft:save` message;
+  this means handed to the page, not confirmed saved by that page. For a cross-origin parent or a frame
+  with an opaque origin, exports and backups download instead.
+  The `lightcraft:dirty` signal tracks pending writes, flushes and save errors. Even a periodic UI
+  settings write can turn it on. Without a backend to flush those writes, it can stay on after
+  export. A false signal also gives no guarantee that temporary work will survive a reload.
 - **Keeping the library safe** (experimental: the library lives only in this browser):
   - The app asks for persistent storage (`navigator.storage.persist()`); when the browser doesn't
     grant it, a notice says the library may be evicted under storage pressure.
   - **File ▸ Back Up Library…** downloads a zip of the library files and the stored originals
     it can read (known missing or unreadable ones are named in `MISSING-ORIGINALS.txt`;
     `originals/<hash>/<file name>`, so an unzipped backup is browsable; entries are stored, not
-    compressed; at most 4 GB). While a save is failing it refuses to start and says how many
-    changes are unsaved and why: presets, prefs and view state come from the stored files, so
+    compressed; at most 4 GB). While a save is failing it refuses to start and explains why:
+    presets, prefs and view state come from the saved in-memory file mirror, so
     it would miss them (issue #1508). **File ▸ Restore Library from Backup…** reads such a zip into a
     new library folder (`library-restored-<time>/`; originals already stored are skipped, every
     entry's checksum is verified, and each restored original must match its content hash) and
@@ -145,8 +159,16 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     the ZIP is saved before reloading. In `?store=memory`, reload discards the temporary session:
     restore its backup in a browser-storage session and keep the source photos. There is no
     automatic graphics restart or silent reload.
-    The recovery panel uses the active UI language's locale catalog. Its registered
-    `web.recoveryBackup` command and File ▸ Back Up Library share the same backup action.
+    The Rust/web-sys modal dialog uses the active UI language, native controls and system colours.
+    Tab and Shift-Tab stay within its controls and keyboard-scrollable status; Escape cannot dismiss
+    the warning. Changes are announced in a live status region. Its registered `web.recoveryBackup`
+    command and File ▸ Back Up Library share the same backup action and live session. The recovery
+    button and exported command invoke that action directly, even if eframe never ticks again.
+    A same-origin embedding page can invoke it through `lightcraft:cmd` too; it receives the ZIP
+    through `lightcraft:save`, and must save it before the user reloads.
+    Editing, incoming file opens, and other automation commands stay paused after context loss,
+    including after WebGL restoration. Queued commands are refused, not replayed. The heading follows
+    lost → restored → lost again, and another loss invalidates an earlier backup's reload permission.
     Missing or unreadable originals do not prevent saving the catalog, edits, and available
     photos: a visible warning names them, and `MISSING-ORIGINALS.txt` inside the ZIP records the
     same omissions. Keep those source files separately. This also covers originals evicted from
@@ -154,15 +176,17 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
     If browser storage cannot list its originals, backup still reads the known catalog and
     resident-memory originals. The completion warning and `BACKUP-WARNINGS.txt` explain that
     other stored photos may be omitted; a successful download does not certify complete source
-    coverage. The completion event's `report.warnings` carries the same warnings separately
-    from its named `report.missing` photos.
+    coverage. These warnings remain separate from the known missing originals; an enumeration failure
+    is not a claim that every omitted file has been named.
     After library saves succeed, backup captures a separate current catalog snapshot and UI
     preferences; it refuses to start while library saves or browser storage report an error.
+    Recovery attempts also run the normal storage-save retry path without a frame. After freeing
+    storage space, retry backup once saving succeeds; editing does not need to resume.
     A normal backup already in flight cannot enable the recovery panel's reload: completion must
     match that panel's requested backup.
     Both backup entry points hold one non-cancellable **Backing up library** activity row until
-    the ZIP download starts or backup fails. The recovery panel also keeps its own backup button
-    disabled while that same action is running; File backup has no separate preparing toast.
+    the ZIP download starts, the ZIP is handed to the host page, or backup fails. The recovery panel
+    keeps its backup button disabled while that same action is running; File backup has no separate preparing toast.
 - **Importing photos with no filesystem.** *File ▸ Import Photos…* (<kbd>⇧⌘I</kbd>) opens the
   browser's file picker. You can also drop files anywhere on the page. The bytes are written to
   storage, then imported and decoded by the same engine code as the desktop app
@@ -187,6 +211,32 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   (no params: a command that takes photo ids then acts on the selection). Any other text that
   isn't an object rejects the promise and runs nothing, as the control channel and MCP do, so a
   typo can't run a command on the selection. This is how the headless-Chrome checks drive the page.
+- **Embedding (`?host=parent`).** A same-origin page framing LightCraft in an `<iframe>` speaks
+  to it over `postMessage`, the protocol PdfCraft, GridCraft and DeckCraft share
+  (`apps/lightcraft-web/src/host.rs`, issue #2270). LightCraft posts `lightcraft:ready`
+  `{version}` once it listens (`lightcraft:failed` `{error}` if it couldn't start); the page sends
+  `lightcraft:open` `{name, bytes}` to add a photo (as one dropped on the window; `name` gives the
+  format) and `lightcraft:cmd` `{id, params}` to run a command, answered by `lightcraft:response`
+  `{ok, value}` (no request id, as in the sibling bridges: responses come back in the order the
+  commands were sent, one per `cmd` that had an id). Everything that would be downloaded (exports and the library backup; the
+  preset, keyword and curve file dialogs have no web implementation yet) reaches the page as
+  `lightcraft:save` `{name, bytes}` (a transferred `ArrayBuffer`) instead, and `lightcraft:dirty`
+  `{dirty}` says, whenever it changes, whether closing now would lose something (a write to
+  browser storage still queued or running, or changes storage refused), so the page can ask
+  before closing a window with edits. Only the parent window on the page's own origin is heard or
+  answered. A page with an opaque origin (`"null"`: a sandboxed iframe, a `data:` page), or a
+  parent on another origin, gets no bridge, and exports keep downloading. The library still lives
+  in the iframe's browser storage.
+- **Embedding in the page's own document (`data-host="page"`).** A page that loads LightCraft into its own
+  document, with no iframe, puts `data-host="page"` on the app's canvas. The same messages then travel as
+  non-bubbling `CustomEvent`s on the canvas: LightCraft dispatches `lightcraft:ready`, `lightcraft:failed`,
+  `lightcraft:dirty`, `lightcraft:save` and `lightcraft:response` with the message's fields as `detail`, and the page
+  dispatches `lightcraft:open` and `lightcraft:cmd` on the canvas (`detail` is the fields; the event name is the
+  type). Add the listeners before the module starts, because `lightcraft:ready` is sent as soon as the app listens.
+  Only the exact value `page` turns it on. When the page asks for both, `?host=parent` wins. In this mode the page
+  and LightCraft share one document, so any script on the page can drive the app and receive what it saves: use it
+  only on a page you control. A photo handed in is held to the same size limit as in the iframe mode and refused
+  before its bytes are copied.
 - **The page title names the open photo**: `<file name> — LightCraft`, with ` •` after the name while
   changes are not yet written to browser storage (`LightcraftApp::page_title`). eframe's web runner
   ignores the window title the desktop app sets, and a host that embeds the page reads this title to
@@ -208,7 +258,7 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
 - **Preset files** (import/export `.json`) aren't wired to browser pickers yet.
 - **Control channel / MCP.** These are desktop-only, because they need a TCP socket.
 - **AVIF export** is untested in the browser; it's the one encoder that may not be wasm-safe.
-- **JPEG XL export** is native only: the encoder (`jixel`) starts threads of its own, which wasm32 has not got; the
+- **JPEG XL export** is native only: the shared `craft-jxl` encoder is not available on wasm32; the
   web build reports "not available in this build". JPEG XL import works.
 
 ## Measuring

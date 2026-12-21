@@ -13,7 +13,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use crate::backend::Backend;
 use crate::backup::{
-    ACTIVE_LIBRARY, BackupReport, README, ZipWriter, data_offset, find_central, original_entry, parse_central, restore_key, restored_dir_name,
+    ACTIVE_LIBRARY, BackupReport, README, ZipWriter, data_offset, find_central, original_entry, parse_central, restore_plan, restored_dir_name,
     tail_len, valid_hash, verify, verify_original,
 };
 use crate::files::{Files, LIBRARY_FILES};
@@ -50,13 +50,17 @@ pub fn confirm(text: &str) -> bool {
 pub fn show_blocking(text: &str) {
     let Some(doc) = document() else { return };
     // A modal recovery dialog occupies the browser's top layer and would hide this fatal message.
-    if let Some(recovery) = doc.get_element_by_id("lightcraft_graphics_recovery") {
-        recovery.remove();
-    }
+    crate::recovery::dismiss();
     let el = match doc.get_element_by_id("lightcraft_blocking") {
         Some(el) => el,
         None => {
-            let Ok(el) = doc.create_element("div") else { return };
+            let el = match doc.create_element("div") {
+                Ok(el) => el,
+                Err(e) => {
+                    log::warn!("creating the blocking message: {e:?}");
+                    return;
+                }
+            };
             el.set_id("lightcraft_blocking");
             let _ = el.set_attribute(
                 "style",
@@ -153,14 +157,19 @@ pub fn download_blob(name: &str, blob: &web_sys::Blob) -> Result<(), String> {
     Ok(())
 }
 
+/// Where a finished backup goes: the browser's downloads ([`download_blob`]), or the page framing
+/// LightCraft (`?host=parent`). Awaited, so the backup counts as done only once it is handed over.
+pub type Deliver = Box<dyn FnOnce(String, web_sys::Blob) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>>>>>;
+
 /// File ▸ Back Up Library…: a zip of the library files (as the app has them, saved or not) and
 /// every original in storage, built entry by entry into the browser's memory (outside the wasm
-/// heap) and downloaded. `names`: content hash → the photo's file name.
+/// heap) and handed to `deliver`. `names`: content hash → the photo's file name.
 pub async fn backup(
     files: Files,
     backend: Option<Backend>,
     resident: HashMap<String, std::sync::Arc<[u8]>>,
     names: HashMap<String, String>,
+    deliver: Deliver,
 ) -> Result<BackupReport, String> {
     let parts = js_sys::Array::new();
     let mut zip = ZipWriter::default();
@@ -172,7 +181,7 @@ pub async fn backup(
         bytes += (header.len() + data.len()) as f64;
         Ok(())
     };
-    add(&mut zip, "README.txt", README.as_bytes())?;
+    add(&mut zip, "README.txt", lightcraft_ui_egui::i18n::tr(README).as_bytes())?;
     for name in LIBRARY_FILES {
         if let Some(d) = files.get(name) {
             add(&mut zip, &format!("library/{name}"), &d)?;
@@ -212,7 +221,8 @@ pub async fn backup(
                     if let Some(data) = in_memory() {
                         Some(data)
                     } else {
-                        missing.push(format!("{} ({hash}): {error}", names.get(hash).map_or("original", String::as_str)));
+                        missing
+                            .push(format!("{} ({hash}): {error}", names.get(hash).map_or(lightcraft_ui_egui::i18n::tr("original"), String::as_str)));
                         continue;
                     }
                 }
@@ -225,14 +235,13 @@ pub async fn backup(
                 add(&mut zip, &original_entry(hash, name), &data)?;
                 originals += 1;
             }
-            None => missing.push(format!("{} ({hash})", names.get(hash).map_or("original", String::as_str))),
+            None => missing.push(format!("{} ({hash})", names.get(hash).map_or(lightcraft_ui_egui::i18n::tr("original"), String::as_str))),
         }
     }
     if !missing.is_empty() {
-        let warning = format!(
-            "These originals were unavailable and are NOT included in this backup. The catalog and edits are included. Keep or locate these source photos separately:\n\n{}\n",
-            missing.join("\n")
-        );
+        let warning = lightcraft_ui_egui::i18n::tr(
+            "These originals were unavailable and are NOT included in this backup. The catalog and edits are included. Keep or locate these source photos separately:\n\n{missing}\n",
+        ).replace("{missing}", &missing.join("\n"));
         add(&mut zip, "MISSING-ORIGINALS.txt", warning.as_bytes())?;
     }
     if !warnings.is_empty() {
@@ -244,48 +253,15 @@ pub async fn backup(
     opts.set_type("application/zip");
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &opts).map_err(|e| format!("{e:?}"))?;
     let day: String = String::from(js_sys::Date::new_0().to_iso_string()).chars().take(10).collect();
-    download_blob(&format!("lightcraft-library-backup-{day}.zip"), &blob)?;
+    deliver(format!("lightcraft-library-backup-{day}.zip"), blob).await?;
     Ok(BackupReport { originals, bytes: bytes + tail.len() as f64, missing, warnings })
 }
 
 /// Complete a host backup in both the normal UI and the graphics-loss DOM panel.
-pub fn backup_completed(backup_id: u32, result: Result<BackupReport, String>) {
-    let detail = match result {
-        Ok(report) => {
-            if report.missing.is_empty() && report.warnings.is_empty() {
-                notice(lightcraft_ui_egui::i18n::tr("Library backup download started. Confirm the ZIP is saved before reloading."));
-            } else {
-                let mut outcome =
-                    lightcraft_ui_egui::i18n::tr("Library backup download started. Confirm the ZIP is saved before reloading.").to_string();
-                for warning in &report.warnings {
-                    outcome.push('\n');
-                    outcome.push_str(warning);
-                }
-                if !report.missing.is_empty() {
-                    outcome.push('\n');
-                    outcome.push_str(lightcraft_ui_egui::i18n::tr("Backup excludes unavailable originals. Keep these source photos separately:"));
-                    outcome.push('\n');
-                    outcome.push_str(&report.missing.join("\n"));
-                }
-                notice(outcome);
-            }
-            serde_json::json!({"backupId": backup_id, "report": report})
-        }
-        Err(error) => {
-            notice(format!(
-                "{} {error}",
-                lightcraft_ui_egui::i18n::tr("Backup failed. Keep this page open; do not reload until your work is protected.")
-            ));
-            serde_json::json!({"backupId": backup_id, "error": error})
-        }
-    };
-    let options = web_sys::CustomEventInit::new();
-    if let Ok(detail) = js_sys::JSON::parse(&detail.to_string()) {
-        options.set_detail(&detail);
-        if let (Some(doc), Ok(event)) = (document(), web_sys::CustomEvent::new_with_event_init_dict("lightcraft-backup-complete", &options)) {
-            let _ = doc.dispatch_event(&event);
-        }
-    }
+pub fn backup_completed(backup_id: u32, result: Result<BackupReport, String>, hosted: bool) {
+    let outcome = crate::backup::backup_outcome(&result, hosted);
+    notice(&outcome);
+    crate::recovery::backup_completed(backup_id, result.is_ok(), &outcome);
 }
 
 /// Bytes `start..end` of a picked file.
@@ -308,8 +284,7 @@ pub async fn restore(file: web_sys::File, backend: Backend) -> Result<String, St
     }
     let dir = restored_dir_name(js_sys::Date::now());
     let mut written = 0usize;
-    for e in &entries {
-        let Some(key) = restore_key(&e.name, &dir) else { continue };
+    for (key, e) in restore_plan(&entries, &dir, len)? {
         // originals are named by their content: one already stored is the same file
         if key.starts_with("originals/") && backend.exists(&key).await? {
             continue;
@@ -339,7 +314,13 @@ pub fn pick_and_restore(backend: Backend, before_reload: impl FnOnce() + 'static
         return;
     }
     let Some(doc) = document() else { return };
-    let Ok(input) = doc.create_element("input").map(|e| e.unchecked_into::<web_sys::HtmlInputElement>()) else { return };
+    let input = match doc.create_element("input") {
+        Ok(e) => e.unchecked_into::<web_sys::HtmlInputElement>(),
+        Err(e) => {
+            log::warn!("creating the file input: {e:?}");
+            return;
+        }
+    };
     input.set_type("file");
     input.set_accept(".zip,application/zip");
     let inp = input.clone();

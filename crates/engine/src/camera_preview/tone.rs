@@ -1,5 +1,5 @@
 use super::look_fit::dro_off;
-use super::pairs::{Pairs, displayed, luma};
+use super::pairs::{Pair, Pairs, displayed, luma};
 use super::{CameraTone, Rgb32f, ToneMap, luminance_2020};
 
 /// How the per-photo tone curve is fitted ([`fit_pairs_ordered`] tries them in order).
@@ -38,6 +38,21 @@ pub(super) fn highlights(sensor: &Rgb32f, reference: &Rgb32f) -> Pairs {
         .collect()
 }
 
+/// The [`highlights`] whose sensor pixel is clipped (`clipped`, the proxy's clip mask).
+pub(super) fn clipped_highlights(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool]) -> Pairs {
+    if sensor.data.len() != reference.data.len() || clipped.len() != sensor.data.len() {
+        return Vec::new();
+    }
+    sensor
+        .data
+        .iter()
+        .zip(&reference.data)
+        .zip(clipped)
+        .filter(|((x, y), c)| **c && x.iter().chain(y.iter()).all(|v| v.is_finite() && *v >= 0.0) && luminance_2020(**y) >= 0.85)
+        .map(|((x, y), _)| (x.map(f64::from), y.map(f64::from)))
+        .collect()
+}
+
 /// Smallest ratio between the scene luminance of the brightest and of the darkest 1/32 of the
 /// pairs a tone curve is fitted to (its last and first knot). Below it the training pairs are
 /// nearly uniform (under 0.26 EV from their darker to their brighter parts): the curve would be
@@ -60,8 +75,12 @@ const NARROW_TONE_RANGE: f32 = 1.5;
 
 /// What a narrow tone curve is checked against ([`highlights_hold`]).
 pub(super) struct HighlightCheck {
+    /// Effective decoded JPEG primaries. Unknown or unsupported encodings use a conservative check.
+    pub(super) jpeg_space: Option<lightcraft_codecs::NamedSpace>,
     /// The frame's [`highlights`].
     pub(super) pairs: Pairs,
+    /// The highlights whose sensor pixel is clipped. The bright-pair retry checks them separately.
+    pub(super) clipped: Pairs,
     /// The photo's curve will be lowered to Sony's without DRO ([`with_dro_off_tone`]) after the
     /// fit, so the check looks at it lowered.
     pub(super) dro: bool,
@@ -77,14 +96,23 @@ pub(super) struct HighlightCheck {
 /// [`NARROW_TONE_RANGE`]: true for wider ones, and for frames without such pixels.
 pub(super) fn highlights_hold(tone: &CameraTone, check: &HighlightCheck, colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
     let knots = tone.knots();
-    if knots[31][0] >= knots[0][0] * NARROW_TONE_RANGE {
-        return true;
-    }
+    knots[31][0] >= knots[0][0] * NARROW_TONE_RANGE || keeps_highlights(tone, check, colour)
+}
+
+/// The comparison of [`highlights_hold`], whatever the curve's range: [`fit_partial`]'s second
+/// attempt asks it of every curve, as its bright pairs widen the curve while the clipped part of a
+/// sky stays out of them.
+pub(super) fn keeps_highlights(tone: &CameraTone, check: &HighlightCheck, colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
+    keeps(tone, check, &check.pairs, colour)
+}
+
+/// [`keeps_highlights`] for one set of bright pairs (the check's, or its clipped ones).
+pub(super) fn keeps(tone: &CameraTone, check: &HighlightCheck, pairs: &[Pair], colour: impl Fn([f64; 3]) -> [f64; 3]) -> bool {
     // the curve as the photo will get it
     let used = if check.dro { dro_off(tone) } else { *tone };
     let (map, neutral) = (ToneMap::camera(&used, 0.0, 0.0, 0.0), ToneMap::new(0.0, 0.0, 0.0));
     let (mut look, mut fallback) = (0.0, 0.0);
-    for (x, target) in &check.pairs {
+    for (x, target) in pairs {
         let (rendered, base) = (displayed(colour(*x), &map), displayed(*x, &neutral));
         if check.grey {
             look += (luma(rendered) - luma(*target)).powi(2);
@@ -98,7 +126,7 @@ pub(super) fn highlights_hold(tone: &CameraTone, check: &HighlightCheck, colour:
     }
     let hold = look.is_finite() && look <= fallback;
     if !hold && lightcraft_pipeline::profiling() {
-        eprintln!("[profile] camera look: narrow tone curve renders the bright areas worse than the fallback ({look:.3} > {fallback:.3})");
+        eprintln!("[profile] camera look: the tone curve renders bright areas worse than the fallback ({look:.3} > {fallback:.3})");
     }
     hold
 }
@@ -240,11 +268,26 @@ fn median(values: &mut [f64]) -> Option<f64> {
     values.get(values.len() / 2).copied()
 }
 
+/// Widest scene range, in stops between its first and last knot, that the isotonic pooling of
+/// [`fit_tone_conditional`] may hold at one output level. Pooling evens out bins whose JPEG medians fall
+/// as the scene gets brighter. Over a few knots that is noise, but over a wide range it is the camera JPEG
+/// rendering one part of the frame darker than another for the same scene luminance (vignetting, local
+/// tone), which no tone curve can follow. In an ILCE-7M3 burst of a white sheet under tungsten light
+/// (FE 55 mm F1.8 at f/1.8, DRO on), the JPEG, relative to the raw, is about 1.4 EV darker at the
+/// frame's long edges than in its middle, and the sheet is brightest in the raw just there. The JPEG's median then
+/// fell from 0.41 to 0.30 as the scene rose from 0.21 to 0.41. Pooling held knots 12-31 (1.2 stops) at
+/// one level and knots 3-8 (0.6 stops) at another, and the render posterised the sheet into a flat
+/// grey (10 green levels left in a 500 px patch). The quantile look of the same frames missed
+/// [`MIN_IMPROVEMENT`](super::pairs::MIN_IMPROVEMENT) by 0.04. Such a curve is refused. On the public
+/// samples the widest pooled block of an accepted fallback look is 0.14 stops (a G7 X Mark III CR3).
+const MAX_POOLED_STOPS: f32 = 0.5;
+
 /// The earlier tone fit, kept as the fallback of [`ToneFit`]: the JPEG's median per equal-population
 /// bin of scene luminance, then pooled-adjacent-violators isotonic regression. It follows the
 /// per-pixel pairs closely when the two images are registered, which is why it can clear the
 /// acceptance gates where [`fit_tone`] just misses them, but on lens-corrected JPEGs of busy scenes
-/// the pooling leaves flat steps (issue #475).
+/// the pooling leaves flat steps (issue #475). `None` when a pooled block spans more than
+/// [`MAX_POOLED_STOPS`] of the scene.
 pub(super) fn fit_tone_conditional(mut pairs: Vec<(f64, f64)>) -> Option<CameraTone> {
     if pairs.len() < 128 || !pairs.iter().all(|(x, y)| x.is_finite() && *x > 0.0 && y.is_finite()) {
         return None;
@@ -273,6 +316,18 @@ pub(super) fn fit_tone_conditional(mut pairs: Vec<(f64, f64)>) -> Option<CameraT
             blocks.truncate(blocks.len() - 2);
             blocks.push(((a * an as f32 + b * bn as f32) / (an + bn) as f32, an + bn));
         }
+    }
+    let mut first = 0;
+    for &(_, n) in &blocks {
+        let last = first + n - 1;
+        let stops = (knots.get(last)?[0] / knots.get(first)?[0]).log2();
+        if stops > MAX_POOLED_STOPS {
+            if lightcraft_pipeline::profiling() {
+                eprintln!("[profile] camera tone: conditional medians pooled over knots {first}-{last} ({stops:.2} stops), refused");
+            }
+            return None;
+        }
+        first += n;
     }
     let mut i = 0;
     for (y, n) in blocks {
