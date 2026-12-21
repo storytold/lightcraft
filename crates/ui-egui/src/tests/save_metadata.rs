@@ -25,7 +25,7 @@ fn photos_whose_metadata_cannot_be_saved_are_counted_with_the_first_reason() {
     assert_eq!(saved["failed"].as_array().map(Vec::len), Some(2), "{saved}");
     let reason = saved["failed"][0]["error"].as_str().unwrap();
     let toast = crate::panels::shown_toast(&app.ui, app.tick_now()).map(|t| t.0).unwrap_or_default();
-    assert!(toast.contains("2 photos") && toast.contains(reason), "{toast:?} / {saved}");
+    assert!(toast.contains("save metadata for 2 photos") && toast.contains(reason), "{toast:?} / {saved}");
 
     // a save that writes everything clears the earlier failure
     let saved = app.run("photo.saveMetadataToFile", json!({"ids": [3]})).unwrap();
