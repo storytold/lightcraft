@@ -1135,7 +1135,7 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
             row.rect.contains(at) && item.fill.is_none() && !on_triangle
         })
     };
-    if out.response.contains_pointer() && double.is_some_and(on_row) {
+    if focus_on_press && out.response.contains_pointer() && double.is_some_and(on_row) {
         let focused = craft::ui::runtime::focus::focused_rec(ui.ctx());
         if let Some(rec) = focused {
             ui.memory_mut(|memory| memory.surrender_focus(rec.stop.root));
