@@ -300,15 +300,16 @@ pub(super) fn zip_effects(
 }
 
 /// Effects found in `bytes` of file `file` (a `.zip` is opened: the local presets inside).
-/// `dir_group`: the group the file's folder gives. Errors are `(file, message)`.
+/// `dir_group`: the group the file's folder gives. Errors are `(file, message)`. False: nothing was
+/// found and nothing reported, so the file isn't one of effects.
 pub fn found_in(file: &str, bytes: &[u8], dir_group: Option<String>, out: &mut Vec<Found>, failed: &mut Vec<(String, String)>) -> bool {
     let dir = std::path::Path::new(file).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
     if ext_of(file) == "zip" {
         let Ok(entries) = read_zip_files(bytes) else { return false };
         // an entry that can't be unpacked is reported; the others are still read
+        let mut any = !entries.failed.is_empty();
         failed.extend(entries.failed.into_iter().map(|(inner, e)| (format!("{file}/{inner}"), e)));
         let mut take_effect = zip_effects(file, dir_group, out, failed);
-        let mut any = false;
         for (inner, data) in entries.files {
             any |= take_effect(&inner, &data);
         }

@@ -319,15 +319,21 @@ pub fn read_lmp(path: &str, bytes: &[u8], group: Option<String>) -> Result<Impor
 }
 
 /// Read a Luminar looks collection (`.mplumpack`, a zip): every look, grouped by the pack's
-/// `GroupName` (else the pack's file name).
-pub fn read_mplumpack(path: &str, bytes: &[u8]) -> Result<Vec<Imported>, String> {
+/// `GroupName` (else the pack's file name). The entries that couldn't be read while others could
+/// are added to `entry_errors`: `(path inside the pack, reason)`.
+pub(crate) fn read_mplumpack(path: &str, bytes: &[u8], entry_errors: &mut Vec<(String, String)>) -> Result<Vec<Imported>, String> {
     let mut budget = MAX_ZIP_TOTAL;
-    read_mplumpack_within(path, bytes, &mut budget)
+    read_mplumpack_within(path, bytes, &mut budget, entry_errors)
 }
 
 /// [`read_mplumpack`] unpacking at most `budget` bytes, which it spends: packs inside one zip
 /// share the zip's budget.
-pub(crate) fn read_mplumpack_within(path: &str, bytes: &[u8], budget: &mut usize) -> Result<Vec<Imported>, String> {
+pub(crate) fn read_mplumpack_within(
+    path: &str,
+    bytes: &[u8],
+    budget: &mut usize,
+    entry_errors: &mut Vec<(String, String)>,
+) -> Result<Vec<Imported>, String> {
     // spent as each entry unpacks: a pack that fails part way still used its budget
     let mut spent = 0;
     let entries = read_zip_files_spending(bytes, MAX_ZIP_ENTRY, *budget, &mut spent);
@@ -342,19 +348,25 @@ pub(crate) fn read_mplumpack_within(path: &str, bytes: &[u8], budget: &mut usize
     let pack = info.or_else(|| stem.as_deref().and_then(group_from_dir)).unwrap_or_else(|| "Luminar Looks".into());
     let mut out = Vec::new();
     // (an entry that can't be unpacked is reported as one that can't be read)
-    let mut errors: Vec<String> = failed.iter().map(|(inner, e)| format!("{inner}: {e}")).collect();
+    let mut errors = failed;
     for (inner, data) in &entries {
         if !Path::new(inner).extension().is_some_and(|e| e.eq_ignore_ascii_case("lmp")) {
             continue;
         }
         match read_lmp(inner, data, Some(pack.clone())) {
             Ok(i) => out.push(i),
-            Err(e) => errors.push(format!("{inner}: {e}")),
+            Err(e) => errors.push((inner.clone(), e)),
         }
     }
+    // no look could be read: the pack fails, with each entry's reason
     if out.is_empty() {
-        return Err(if errors.is_empty() { "no looks in this collection".into() } else { errors.join("; ") });
+        return Err(if errors.is_empty() {
+            "no looks in this collection".into()
+        } else {
+            errors.iter().map(|(i, e)| format!("{i}: {e}")).collect::<Vec<_>>().join("; ")
+        });
     }
+    entry_errors.extend(errors);
     Ok(out)
 }
 
@@ -538,6 +550,22 @@ mod tests {
         let e = read_presets("Glow.lmp", only.as_bytes(), None).unwrap_err();
         assert!(e.contains("OrtonFilter.Amount"), "{e}");
         assert!(read_presets("x.lmp", b"<plist><dict/></plist>", None).is_err());
+    }
+
+    /// A pack's readable looks are imported and its unreadable one is named, whether the pack is chosen on its own or
+    /// inside a zip (wanikhawar and CodeRabbit on #6385). Before, a pack that gave any look dropped its errors.
+    #[test]
+    fn a_packs_unreadable_look_is_named_next_to_its_good_one() {
+        use crate::preset_import::read_presets_and_profiles;
+        use crate::preset_import::tests::{cut_entry, zip};
+        let good = look(&layer("C", 1.0, "Normal", &[("MIPLClarityEffect", param("Clarity", 20.0))], ""), "<key>Name</key><string>Pop 1</string>");
+        let pack = cut_entry(zip(&[("Pop 1.lmp", good.as_bytes()), ("Cut.lmp", good.as_bytes())], true), 1);
+        let in_zip = zip(&[("Archive/Looks.mplumpack", &pack)], false);
+        for (file, bytes, entry) in [("Looks.mplumpack", &pack, "Cut.lmp"), ("download.zip", &in_zip, "Archive/Looks.mplumpack/Cut.lmp")] {
+            let read = read_presets_and_profiles(file, bytes, None);
+            assert_eq!(read.presets.map(|v| v.len()), Ok(1), "{file}");
+            assert!(matches!(read.entry_errors.as_slice(), [(e, why)] if e == entry && !why.is_empty()), "{file}: {:?}", read.entry_errors);
+        }
     }
 
     #[test]

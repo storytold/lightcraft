@@ -328,3 +328,18 @@ fn zips_and_camera_raw_xmp_presets_import() {
     assert!(s.execute("mask.importEffects", &json!({})).is_err());
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// Given a zip whose only entry is a local adjustment preset that can't be unpacked, its import reports that entry
+/// once, and doesn't add that the zip isn't a local adjustment preset (wanikhawar and CodeRabbit on #6385).
+#[test]
+fn a_zips_unreadable_effect_is_its_only_failure() {
+    use crate::preset_import::tests::{cut_entry, zip};
+    let lib = temp_dir("cut-effect");
+    let path = lib.join("kit.zip").to_string_lossy().into_owned();
+    std::fs::write(&path, cut_entry(zip(&[("Kit/Glow.lceffect", br#"{"effects": [{"name": "Glow"}]}"#)], true), 0)).unwrap();
+    let mut s = Session::with_demo();
+    let r = s.execute("mask.importEffects", &json!({"path": path})).unwrap();
+    let failed = r["failed"].as_array().unwrap();
+    assert!(matches!(failed.as_slice(), [f] if f[0] == format!("{path}/Kit/Glow.lceffect")), "{r}");
+    let _ = std::fs::remove_dir_all(&lib);
+}

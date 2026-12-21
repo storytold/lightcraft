@@ -665,8 +665,8 @@ pub struct ReadFile {
     pub presets: Result<Vec<Imported>, String>,
     /// The profiles written as XMP among them, given even when the presets fail.
     pub profiles: Vec<crate::look_profiles::LookFile>,
-    /// The entries of a zip that couldn't be read while others could: `(path inside the zip,
-    /// reason)`. Each is a failure of its own, reported next to what the zip gave.
+    /// The entries of a zip (or a Luminar pack) that couldn't be read while others could: `(path
+    /// inside the zip, reason)`. Each is a failure of its own, reported next to what the zip gave.
     pub entry_errors: Vec<(String, String)>,
 }
 
@@ -735,7 +735,11 @@ fn read(
                     continue;
                 }
                 let read = if iext == "mplumpack" {
-                    crate::preset_luminar::read_mplumpack_within(&inner, &data, &mut budget)
+                    // (what of the pack can't be read is named by its path through the zip)
+                    let mut in_pack = Vec::new();
+                    let read = crate::preset_luminar::read_mplumpack_within(&inner, &data, &mut budget, &mut in_pack);
+                    errors.extend(in_pack.into_iter().map(|(look, e)| (format!("{inner}/{look}"), e)));
+                    read
                 } else {
                     // (zips inside are passed over above: no entry errors come from below)
                     read(&inner, &data, dir_group, zip_look_group(&inner, &stem), &mut |_, _| false, profiles, &mut Vec::new())
@@ -758,7 +762,7 @@ fn read(
             Ok(out)
         }
         "lmp" => crate::preset_luminar::read_lmp(name, bytes, group).map(|i| vec![i]),
-        "mplumpack" => crate::preset_luminar::read_mplumpack(name, bytes),
+        "mplumpack" => crate::preset_luminar::read_mplumpack(name, bytes, entry_errors),
         "lrtemplate" => {
             let text = String::from_utf8_lossy(bytes);
             let (title, props, values) = lrtemplate_props(text.trim_start_matches('\u{feff}'))?;
@@ -977,10 +981,10 @@ text]], z = ZSTR "loc" }"#,
         let pad = vec![b' '; 2 << 20];
         let pack = zip(&[("a.lmp", b"<plist/>"), ("pad.txt", &pad)], true);
         let mut budget = 3 << 20;
-        let first = crate::preset_luminar::read_mplumpack_within("one.mplumpack", &pack, &mut budget).unwrap_err();
+        let first = crate::preset_luminar::read_mplumpack_within("one.mplumpack", &pack, &mut budget, &mut Vec::new()).unwrap_err();
         assert!(!first.contains("too much"), "{first}");
         assert_eq!(budget, (1 << 20) - 8);
-        let second = crate::preset_luminar::read_mplumpack_within("two.mplumpack", &pack, &mut budget).unwrap_err();
+        let second = crate::preset_luminar::read_mplumpack_within("two.mplumpack", &pack, &mut budget, &mut Vec::new()).unwrap_err();
         assert!(second.contains("too much"), "{second}");
     }
 
@@ -990,7 +994,7 @@ text]], z = ZSTR "loc" }"#,
         let pad = vec![b' '; 2 << 20];
         let pack = zip(&[("a.txt", &pad), ("b.txt", &pad)], true);
         let mut budget = 3 << 20;
-        let first = crate::preset_luminar::read_mplumpack_within("one.mplumpack", &pack, &mut budget).unwrap_err();
+        let first = crate::preset_luminar::read_mplumpack_within("one.mplumpack", &pack, &mut budget, &mut Vec::new()).unwrap_err();
         assert!(first.contains("too much"), "{first}");
         assert_eq!(budget, 0);
     }
@@ -1006,7 +1010,7 @@ text]], z = ZSTR "loc" }"#,
         pack[central + 10] = 8; // central header: method deflate
         pack[central + 24..central + 28].copy_from_slice(&(pad.len() as u32).to_le_bytes());
         let mut budget = 3 << 20;
-        let err = crate::preset_luminar::read_mplumpack_within("one.mplumpack", &pack, &mut budget).unwrap_err();
+        let err = crate::preset_luminar::read_mplumpack_within("one.mplumpack", &pack, &mut budget, &mut Vec::new()).unwrap_err();
         assert!(!err.contains("too much"), "{err}");
         assert!(budget < 3 << 20, "{budget}");
     }
@@ -1094,15 +1098,21 @@ text]], z = ZSTR "loc" }"#,
         assert!(read_presets("broken.zip", &only_broken, None).unwrap_err().contains("Broken.lrtemplate"));
     }
 
+    /// `z` with its `nth` entry's packed size far past the end of the file (an interrupted download): that entry can't
+    /// be unpacked, the others can.
+    pub(crate) fn cut_entry(mut z: Vec<u8>, nth: usize) -> Vec<u8> {
+        let cut = z.windows(4).enumerate().filter(|(_, w)| *w == b"PK\x01\x02").map(|(i, _)| i).nth(nth).unwrap();
+        z[cut + 20..cut + 24].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        z
+    }
+
     /// Given a zip of two good presets and a third entry cut short (an interrupted download), the two presets are read
     /// and the third is reported on its own, with its reason, instead of the archive failing whole (#6073).
     #[test]
     fn a_zips_good_presets_are_read_past_an_entry_that_cant_be_unpacked() {
-        let mut z =
+        let z =
             zip(&[("Pack/Warm Fade.lrtemplate", TEMPLATE.as_bytes()), ("Pack/Bright.xmp", XMP.as_bytes()), ("Pack/Cut.xmp", XMP.as_bytes())], true);
-        // the third central record's packed size: far past the end of the file
-        let cut = z.windows(4).enumerate().filter(|(_, w)| *w == b"PK\x01\x02").map(|(i, _)| i).nth(2).unwrap();
-        z[cut + 20..cut + 24].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        let z = cut_entry(z, 2);
         let read = read_presets_and_profiles("pack.zip", &z, None);
         assert_eq!(read.presets.map(|v| v.len()), Ok(2));
         assert!(matches!(read.entry_errors.as_slice(), [(entry, e)] if entry == "Pack/Cut.xmp" && !e.is_empty()), "{:?}", read.entry_errors);
