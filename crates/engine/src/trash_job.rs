@@ -788,7 +788,7 @@ impl EntryOwners {
                         links
                             .iter()
                             .find(|(path, _)| *path == entry)
-                            .or_else(|| match links.as_slice() {
+                            .or(match links.as_slice() {
                                 [link] => Some(link),
                                 _ => None,
                             })
