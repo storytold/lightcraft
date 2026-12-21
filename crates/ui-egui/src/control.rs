@@ -582,6 +582,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // (session state: "said once per session" must survive a ui.set)
                     u.legacy_sky_noticed = app.ui.legacy_sky_noticed;
                     u.legacy_subject_noticed = app.ui.legacy_subject_noticed;
+                    // Lens lookups and the startup download check live only in the running session.
+                    u.lens_download_checked = app.ui.lens_download_checked;
+                    u.lens_refreshed = app.ui.lens_refreshed;
+                    u.lens_lookup_ids = std::mem::take(&mut app.ui.lens_lookup_ids);
+                    u.lens_lookup_committed_local = std::mem::take(&mut app.ui.lens_lookup_committed_local);
+                    u.lens_replacement_ids = std::mem::take(&mut app.ui.lens_replacement_ids);
+                    u.lens_lookup_library = app.ui.lens_lookup_library;
                     // the crop pan in progress or kept (runtime only, so a rebuild would drop it and
                     // the photo and frame would jump back)
                     u.crop_pan = app.ui.crop_pan;
@@ -1191,6 +1198,45 @@ fn preview_cache_json(app: &crate::LightcraftApp) -> serde_json::Value {
         "diskBudget": disk.map(|d| d.budget()),
         "loupeEdge": app.session.loupe_edge,
     })
+}
+
+#[test]
+fn ui_set_preserves_lens_lookup_runtime_state() {
+    use lightcraft_catalog::PhotoId;
+
+    let ctx = egui::Context::default();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    let library = app.session.library_generation();
+    app.ui.lens_lookup_queue(library).push(PhotoId(1));
+    app.ui.lens_lookup_committed_local.insert(PhotoId(2));
+    app.ui.lens_replacement_ids.push(PhotoId(3));
+    app.ui.lens_refreshed = Some((library, 4, 5));
+    app.ui.lens_download_checked = true;
+
+    let (req, _) = ControlRequest::new(
+        "ui.set",
+        json!({
+            "showClipping": true,
+            "lensDownloadChecked": false,
+            "lensRefreshed": null,
+            "lensLookupIds": [],
+            "lensLookupCommittedLocal": [],
+            "lensReplacementIds": [],
+            "lensLookupLibrary": null,
+        }),
+    );
+    let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(app.ui.show_clipping);
+    assert!(app.ui.lens_download_checked);
+    assert_eq!(app.ui.lens_refreshed, Some((library, 4, 5)));
+    assert_eq!(app.ui.lens_lookup_library, Some(library));
+    assert_eq!(app.ui.lens_lookup_ids, [PhotoId(1)]);
+    assert_eq!(app.ui.lens_lookup_committed_local, std::collections::HashSet::from([PhotoId(2)]));
+    assert_eq!(app.ui.lens_replacement_ids, [PhotoId(3)]);
+    for key in req.params.as_object().unwrap().keys().filter(|key| key.starts_with("lens")) {
+        assert!(reply["result"].get(key).is_none(), "serialized runtime field {key}");
+    }
 }
 
 #[cfg(test)]

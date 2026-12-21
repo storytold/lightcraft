@@ -36,6 +36,7 @@ pub(crate) struct Lookup {
     total: u64,
     found: usize,
     failed: bool,
+    read_failed: bool,
     retry_at: Option<Instant>,
 }
 
@@ -193,15 +194,25 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
             return;
         }
         if job.failed {
-            let message = if job.explicit.is_none() {
-                crate::i18n::tr_format!("Could not save the lens profile lookup ({found} found). Reopen the library to try again.", found = job.found)
-            } else {
-                crate::i18n::tr_format!(
+            let message = match job.explicit {
+                None => crate::i18n::tr_format!(
+                    "Could not save the lens profile lookup ({found} found). Reopen the library to try again.",
+                    found = job.found
+                ),
+                Some(ExplicitLookup::Missing { .. }) => crate::i18n::tr_format!(
                     "Could not save the lens profile lookup ({found} found). For photos still missing a profile, turn Enable Lens Corrections off and back on to try again.",
                     found = job.found
-                )
+                ),
+                Some(ExplicitLookup::ReplaceLocal(_)) => crate::i18n::tr_format!(
+                    "Could not save the lens profile lookup ({found} found). Select the affected photos and choose Photo → Reload from Disk to try again.",
+                    found = job.found
+                ),
             };
             app.toast_error_now(message);
+        } else if job.read_failed {
+            app.toast_error_now(crate::i18n::tr(
+                "Could not read every file for the lens profile lookup. Select the affected photos and choose Photo → Reload from Disk to try again.",
+            ));
         } else if let Some(ctx) = app.tasks.repaint.clone() {
             match job.found {
                 0 => {}
@@ -230,9 +241,8 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
         let explicit = if sweep {
             None
         } else if !app.ui.lens_replacement_ids.is_empty() {
-            let mut ids = std::mem::take(&mut app.ui.lens_replacement_ids);
-            ids.retain(|id| app.session.catalog.photo(*id).is_some_and(|p| p.local));
-            Some(ExplicitLookup::ReplaceLocal(ids))
+            // A photo added to My Photos after the sweep was planned still needs its explicit replacement.
+            Some(ExplicitLookup::ReplaceLocal(std::mem::take(&mut app.ui.lens_replacement_ids)))
         } else if !app.ui.lens_lookup_ids.is_empty() {
             Some(ExplicitLookup::Missing {
                 ids: std::mem::take(&mut app.ui.lens_lookup_ids),
@@ -260,8 +270,20 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = app.session.activity.start("lensLookup", LABEL, Cancel::Flag(cancel.clone()));
     guard.progress(0, total);
-    let job =
-        Lookup { key, explicit, plan, probe, guard, cancel, done: Arc::new(AtomicUsize::new(0)), total, found: 0, failed: false, retry_at: None };
+    let job = Lookup {
+        key,
+        explicit,
+        plan,
+        probe,
+        guard,
+        cancel,
+        done: Arc::new(AtomicUsize::new(0)),
+        total,
+        found: 0,
+        failed: false,
+        read_failed: false,
+        retry_at: None,
+    };
     launch_batch(app, job, now, start);
 }
 
@@ -271,16 +293,19 @@ fn launch_batch(app: &mut LightcraftApp, mut job: Lookup, now: Instant, start: i
         Err(e) => {
             log::warn!("{e}");
             if job.retry_at.is_some() {
-                let message = if job.explicit.is_none() {
-                    crate::i18n::tr_format!(
+                let message = match job.explicit {
+                    None => crate::i18n::tr_format!(
                         "Could not finish looking up lens profiles ({found} found). Reopen the library to try again.",
                         found = job.found
-                    )
-                } else {
-                    crate::i18n::tr_format!(
+                    ),
+                    Some(ExplicitLookup::Missing { .. }) => crate::i18n::tr_format!(
                         "Could not finish looking up lens profiles ({found} found). For photos still missing a profile, turn Enable Lens Corrections off and back on to try again.",
                         found = job.found
-                    )
+                    ),
+                    Some(ExplicitLookup::ReplaceLocal(_)) => crate::i18n::tr_format!(
+                        "Could not finish looking up lens profiles ({found} found). Select the affected photos and choose Photo → Reload from Disk to try again.",
+                        found = job.found
+                    ),
                 };
                 app.toast_error_now(message);
                 return;
@@ -297,7 +322,8 @@ fn launch_batch(app: &mut LightcraftApp, mut job: Lookup, now: Instant, start: i
 
 fn start_batch(app: &mut LightcraftApp, job: &mut Lookup) -> Result<(), String> {
     let (key, probe, done, cancel) = (job.key, job.probe.clone(), job.done.clone(), job.cancel.clone());
-    let finish = move |app: &mut LightcraftApp, _: &egui::Context, results| {
+    let replacement = matches!(&job.explicit, Some(ExplicitLookup::ReplaceLocal(_)));
+    let finish = move |app: &mut LightcraftApp, _: &egui::Context, (results, read_failed)| {
         // A library switch or database reload makes the whole batch stale. Cancellation alone
         // still keeps every finished read, including reads that were in progress when asked to stop.
         if lookup_key(app) != key {
@@ -305,6 +331,7 @@ fn start_batch(app: &mut LightcraftApp, job: &mut Lookup) -> Result<(), String> 
         }
         let Some(job) = &mut app.lens_lookup else { return };
         job.guard.progress(job.done.load(Relaxed) as u64, job.total);
+        job.read_failed |= read_failed;
         match job.plan.apply(&mut app.session, results) {
             Ok(found) => {
                 job.found += found.len();
@@ -327,7 +354,13 @@ fn start_batch(app: &mut LightcraftApp, job: &mut Lookup) -> Result<(), String> 
         }
     };
     job.plan.try_start_batch(|batch| {
-        let work = move || lens_refresh::probe_batch(&probe, batch, &done, &cancel);
+        let work = move || {
+            let results = lens_refresh::probe_batch(&probe, batch, &done, &cancel);
+            // Cancelled batches also return errors for files they never attempted.
+            let read_failed =
+                replacement && !cancel.load(Relaxed) && results.iter().any(|(_, result)| !matches!(result, Ok(info) if info.preview_only.is_none()));
+            (results, read_failed)
+        };
         crate::tasks::spawn(app, LABEL, None, work, finish)
     })
 }
@@ -418,6 +451,18 @@ pub(crate) mod tests {
         });
         assert!(app.tasks.is_running(LABEL));
         assert!(app.lens_lookup.as_ref().unwrap().plan.len() < remaining);
+    }
+
+    pub(crate) fn exhaust_start_retry(app: &mut LightcraftApp) {
+        use super::{START_RETRY_DELAY, refresh_at};
+        use web_time::Instant;
+
+        let now = Instant::now();
+        let fail = |_: &mut LightcraftApp, _: &mut super::Lookup| Err("injected spawn failure".into());
+        refresh_at(app, now, fail);
+        assert!(app.ui.toast.as_ref().unwrap().0.contains("Retrying"));
+        refresh_at(app, now + START_RETRY_DELAY, fail);
+        assert!(app.lens_lookup.is_none());
     }
 
     /// The Optics panel says which profile is loaded and from where, or why there is none.

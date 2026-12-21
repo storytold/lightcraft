@@ -405,8 +405,8 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> 
         // The file's lookup inputs changed while it was read, so it can't vouch for the new one.
         let stale = !item.lookup.is_empty() && lookup_key(&s.catalog, root, copies, item.replacement, item.automatic) != item.lookup;
         let fresh = !stale && info.preview_only.is_none();
-        // Retries of working profiles must leave them and any pending marker alone on a preview-only or stale read.
-        if (item.complete_only || item.replacement) && !fresh {
+        // Explicit reads must still match the catalog. Retries of working profiles also require a full read.
+        if (!item.automatic && stale) || ((item.complete_only || item.replacement) && !fresh) {
             continue;
         }
         let incomplete = item.complete_only

@@ -224,6 +224,40 @@ fn a_photo_browsed_under_local_is_looked_up_when_asked_for_by_id() {
 }
 
 #[test]
+fn an_explicit_local_lookup_drops_a_result_for_old_contents_at_the_same_path() {
+    use crate::cmd::{lens_refresh, reload};
+    use crate::media::ProbeInfo;
+
+    let mut s = Session::new();
+    let mut p = compact(1);
+    p.local = true;
+    p.content_hash = Some("original bytes".into());
+    let id = p.id;
+    let mut old = ProbeInfo { content_hash: p.content_hash.clone(), embedded_lens: Some(lens(-0.01)), ..Default::default() };
+    old.meta.lens = "Lens from the old file".into();
+    let revised =
+        ProbeInfo { width: p.width, height: p.height, file_size: p.file_size, content_hash: Some("revised bytes".into()), ..Default::default() };
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+
+    let db = compacts();
+    let stale = lens_refresh::missing(&s.catalog, &db, Some(&[id]), false).pop().unwrap();
+    let items = reload::plan(&mut s, &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(reload::apply(&mut s, items, vec![Ok(revised)]).unwrap().reloaded, [id]);
+    let fresh = lens_refresh::missing(&s.catalog, &db, Some(&[id]), false).pop().unwrap();
+    assert_eq!(stale.path, fresh.path);
+    assert_ne!(stale.lookup, fresh.lookup);
+    lens_refresh::apply(&mut s, vec![(fresh, Ok(ProbeInfo::default()))]).unwrap();
+    let before = s.catalog.photo(id).unwrap().clone();
+    assert!(!before.lens_checked.is_empty(), "the current file's miss was recorded");
+
+    assert!(lens_refresh::apply(&mut s, vec![(stale, Ok(old))]).unwrap().is_empty());
+    let after = s.catalog.photo(id).unwrap();
+    assert_eq!(after.lens_checked, before.lens_checked);
+    assert_eq!(after.embedded_lens, before.embedded_lens);
+    assert_eq!(after.meta, before.meta);
+}
+
+#[test]
 fn a_library_sweep_drops_the_result_when_the_photo_returns_to_local() {
     use crate::cmd::lens_refresh::{Plan, missing};
     use crate::media::ProbeInfo;

@@ -261,8 +261,13 @@ fn replacing_the_database_updates_local_profiles_committed_by_an_unfinished_look
         assert_ne!(old, replacement);
         finish_batch(&mut app); // Discard the invalidated batch.
 
-        for _ in 0..3 {
+        for batch in 0..3 {
             tick(&mut app);
+            if batch == 0 && matches!(when, DuringSweep) {
+                assert!(app.tasks.is_running(LABEL), "the sweep is already planned");
+                let promoted = (1..=requested).find(|&n| installed(&app, n) == Some(old)).unwrap();
+                assert_eq!(app.session.execute("photo.addToLibrary", &json!({"ids": [promoted]})).unwrap()["added"], 1);
+            }
             if !app.tasks.is_running(LABEL) {
                 break;
             }
@@ -274,6 +279,61 @@ fn replacing_the_database_updates_local_profiles_committed_by_an_unfinished_look
         }
         assert_eq!(installed(&app, unrelated), Some(old), "{when:?}, unrelated Local photo");
         assert!(app.tasks.is_empty());
+    }
+}
+
+#[test]
+fn failed_local_replacements_can_be_retried_with_reload_from_disk() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    use lightcraft_develop::{EmbeddedLens, EmbeddedWarp, LensSource};
+    use lightcraft_engine::media::ProbeInfo;
+
+    use crate::lens_db::{LABEL, tests::exhaust_start_retry, tick};
+
+    if !in_lens_db_child("tests::lens_lookup::failed_local_replacements_can_be_retried_with_reload_from_disk") {
+        return;
+    }
+
+    let id = PhotoId(1);
+    let profile =
+        |radius| EmbeddedLens { warp: Some(EmbeddedWarp { radius, ..Default::default() }), source: LensSource::Database, ..Default::default() };
+    let (old, new) = (profile(0.6), profile(0.5));
+    for start_fails in [true, false] {
+        let mut session = Session::new();
+        let mut photo = Photo::new(id, Source::File { path: "/photos/1.cr3".into() }, "1.cr3", "CR3", 600, 400, "");
+        photo.kind = MediaKind::Raw;
+        photo.local = true;
+        photo.embedded_lens = Some(Box::new(old));
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        session.media.file_probe = Some(Arc::new(|_| Err("offline".into())));
+        let mut app = crate::LightcraftApp::new(session, Default::default());
+        let ctx = egui::Context::default();
+        app.ui.lens_lookup_queue(app.session.library_generation());
+        app.ui.lens_replacement_ids.push(id);
+
+        let failure = if start_fails {
+            exhaust_start_retry(&mut app);
+            "Could not finish looking up lens profiles"
+        } else {
+            tick(&mut app);
+            assert!(crate::tasks::wait_for(&mut app, &ctx, LABEL, Duration::from_secs(10)));
+            tick(&mut app);
+            "Could not read every file"
+        };
+        let toast = &app.ui.toast.as_ref().unwrap().0;
+        assert!(toast.contains(failure) && toast.contains("Photo → Reload from Disk"), "{toast}");
+        assert_eq!(app.session.catalog.photo(id).unwrap().embedded_lens.as_deref(), Some(&old));
+
+        app.session.media.file_probe =
+            Some(Arc::new(move |_| Ok(ProbeInfo { width: 600, height: 400, embedded_lens: Some(new), ..Default::default() })));
+        assert_eq!(app.run("photo.reload", json!({"ids": [id.0]})).unwrap()["background"], true);
+        assert!(crate::tasks::wait_for(&mut app, &ctx, crate::reload::LABEL, Duration::from_secs(10)));
+        let photo = app.session.catalog.photo(id).unwrap();
+        assert!(photo.local);
+        assert_eq!(photo.embedded_lens.as_deref(), Some(&new));
     }
 }
 
