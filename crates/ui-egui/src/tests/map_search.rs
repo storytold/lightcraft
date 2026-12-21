@@ -169,6 +169,7 @@ fn louvre() -> FoundPlace {
         country: "France".into(),
         country_code: "FR".into(),
         area: false,
+        clear_place: false,
     }
 }
 

@@ -602,24 +602,39 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
     let notice = check_all(s, &dir);
     if s.place_names.all {
         let poi = s.place_names.load_poi(&dir).map_err(|e| bad(C, e.to_string()))?.ok_or_else(|| bad(C, ALL_MISSING))?;
-        let places: Vec<Value> = poi.search(query, limit).iter().map(poi_json).collect();
+        let mut places: Vec<Value> = poi.search(query, limit).iter().map(poi_json).collect();
+        // the places file may not cover the place (the built-in sample is Canada only): the downloaded towns of
+        // 15 000+ fill the list, so any town can still be found and applied
+        if places.len() < limit
+            && let Ok(names) = s.place_names.load(&dir)
+        {
+            for f in names.search(query, limit) {
+                let near = |v: &Value| {
+                    v["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&f.name))
+                        && v["lat"].as_f64().is_some_and(|x| (x - f.lat).abs() < 0.3)
+                        && v["lon"].as_f64().is_some_and(|x| (x - f.lon).abs() < 0.3)
+                };
+                if places.len() < limit && !places.iter().any(near) {
+                    places.push(town_json(&f));
+                }
+            }
+        }
         return Ok(json!({"places": places, "attribution": GEONAMES_ATTRIBUTION}));
     }
     let names =
         s.place_names.load(&dir).map_err(|e| bad(C, format!("{e}: download the place names first (Photo → Metadata → Download Place Names)")))?;
-    let places: Vec<Value> = names
-        .search(query, limit)
-        .into_iter()
-        .map(|f| {
-            // a town names itself as its City and is an area, not a point (see `map.applyPlace`)
-            let mut v = json!(f);
-            v["city"] = json!(f.name);
-            v["kind"] = json!("town");
-            v["area"] = json!(true);
-            v
-        })
-        .collect();
+    let places: Vec<Value> = names.search(query, limit).into_iter().map(|f| town_json(&f)).collect();
     Ok(json!({"places": places, "notice": notice, "attribution": GEONAMES_ATTRIBUTION}))
+}
+
+/// A town of the place names as `map.search` lists it: it names itself as its City and is an area, not a point
+/// (see `map.applyPlace`).
+fn town_json(f: &lightcraft_geocode::Found) -> Value {
+    let mut v = json!(f);
+    v["city"] = json!(f.name);
+    v["kind"] = json!("town");
+    v["area"] = json!(true);
+    v
 }
 
 /// The towns of a places file as the gazetteer `GeoNames` reads: the dump's own columns, with its State and Country
@@ -711,6 +726,8 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
     // a town is an area (its position is only its centre); a sight is a point
     let area = given.get("area").and_then(Value::as_bool).unwrap_or(false);
     let overwrite = bool_or(p, "overwrite", false);
+    // typed coordinates: the photos' place text no longer matches the new position, so it is cleared
+    let clear = bool_or(p, "clearPlace", false);
     let mut ops = Vec::new();
     let mut owned = Vec::new();
     let targets: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some()).collect();
@@ -722,6 +739,11 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(ph) = s.catalog.photo(id) else { continue };
         let (mut kept, mut meta) = (ph.meta.clone(), ph.meta.clone());
         fill(&mut kept, &place, false);
+        if clear {
+            for f in [&mut meta.location, &mut meta.city, &mut meta.state, &mut meta.country, &mut meta.country_code] {
+                f.clear();
+            }
+        }
         fill(&mut meta, &place, true);
         let no_gps = kept.gps.is_none();
         if let Some(g) = gps {
@@ -1041,7 +1063,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Apply Place to Photos",
                 [],
                 None,
-                "{ids?, place: one of map.search's places ({location?, city?, state?, country?, iso? or countryCode?, lat?, lon?, area?}), overwrite?: bool (the user's yes; default false: refused when a photo has other text in one of these fields or another GPS position, or when a photo without GPS would get the centre of an area, `area: true`: a town), dryRun?: bool} → {changed, replaces, areaGps, attribution} — writes the GeoNames place's Location (a point of interest's own name), City, State/Province, Country, ISO country code and position (GPS) to the photos (`ids`, else the selection) as one undo step; empty fields are filled, replacing text or a position needs overwrite (dryRun counts the photos it would replace in, `replaces`, and those that would get an area's centre, `areaGps`, and changes nothing). Only on an explicit request, one place at a time; show the attribution with the result",
+                "{ids?, place: one of map.search's places ({location?, city?, state?, country?, iso? or countryCode?, lat?, lon?, area?}), clearPlace?: bool (first clear the photos' Location, City, State/Province, Country and ISO country code, so typed coordinates give them only a position; counts as a replacement), overwrite?: bool (the user's yes; default false: refused when a photo has other text in one of these fields or another GPS position, or when a photo without GPS would get the centre of an area, `area: true`: a town), dryRun?: bool} → {changed, replaces, areaGps, attribution} — writes the GeoNames place's Location (a point of interest's own name), City, State/Province, Country, ISO country code and position (GPS) to the photos (`ids`, else the selection) as one undo step; empty fields are filled, replacing text or a position needs overwrite (dryRun counts the photos it would replace in, `replaces`, and those that would get an area's centre, `areaGps`, and changes nothing). Only on an explicit request, one place at a time; show the attribution with the result",
                 has_selection,
                 apply_place
             )
@@ -1503,6 +1525,28 @@ mod tests {
 
     /// `map.applyPlace` fills empty place fields, replaces typed text only with `overwrite` (`dryRun`
     /// says it would), needs photos, and is one undo step.
+    /// Typed coordinates carry no place text: with `clearPlace` the photos get the position and lose the text that
+    /// no longer matches it, after the user's yes.
+    #[test]
+    fn apply_coordinates_with_clear_place_replaces_the_position_and_wipes_the_text() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        set_gps(&mut s, id, Some((45.76, 4.84)), "Lyon");
+        let place = json!({"lat": 48.86, "lon": 2.34});
+        let ask = json!({"ids": [id.0], "place": place, "clearPlace": true});
+        let meta = |s: &Session| s.catalog.photo(id).unwrap().meta.clone();
+        let before = meta(&s);
+        assert!(s.execute("map.applyPlace", &ask).is_err(), "text and position would be replaced: asked first");
+        assert_eq!(meta(&s), before, "a refusal writes nothing");
+        s.execute("map.applyPlace", &json!({"ids": [id.0], "place": place, "clearPlace": true, "overwrite": true})).unwrap();
+        let m = meta(&s);
+        assert!(m.city.is_empty() && m.gps.is_some_and(|(la, _)| la > 48.0), "{m:?}");
+        // without the flag the text stays (a position alone is applied as before)
+        set_gps(&mut s, id, Some((45.76, 4.84)), "Lyon");
+        s.execute("map.applyPlace", &json!({"ids": [id.0], "place": place, "overwrite": true})).unwrap();
+        assert_eq!(meta(&s).city, "Lyon");
+    }
+
     #[test]
     fn apply_place_fills_empty_fields_and_asks_before_replacing() {
         let mut s = Session::with_demo();
@@ -1639,6 +1683,10 @@ mod tests {
         assert!(r["places"].as_array().is_some_and(|p| !p.is_empty()), "the sample finds Canadian places: {r}");
         let r = s.execute("map.search", &json!({"query": "louvre", "dataset": ds})).unwrap();
         assert!(r["places"].as_array().is_some_and(Vec::is_empty), "and no others: {r}");
+        // the sample covers Canada only: a town of the downloaded list (London, UK) is still found next to London, Ontario
+        let r = s.execute("map.search", &json!({"query": "london", "dataset": ds})).unwrap();
+        let isos: Vec<_> = r["places"].as_array().unwrap().iter().filter_map(|p| p["iso"].as_str()).collect();
+        assert!(isos.contains(&"GB") && isos.contains(&"CA"), "the sample's places, then the towns not already in them: {r}");
         // Fill Location never uses the sample: a photo taken in Detroit is not given the nearest Canadian town
         set_gps(&mut s, id, Some((42.33, -83.05)), "");
         std::fs::remove_file(dir.join(GEONAMES_FILES[0])).unwrap();

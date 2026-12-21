@@ -42,6 +42,9 @@ pub struct FoundPlace {
     pub country_code: String,
     /// A town: its position is only its centre.
     pub area: bool,
+    /// Typed coordinates: no place text goes with them, so the photos' own (now wrong) text is cleared.
+    #[serde(rename = "clearPlace")]
+    pub clear_place: bool,
 }
 
 /// A search result: what the list shows, where it is, and how close the map shows it.
@@ -85,7 +88,21 @@ pub fn hits(app: &mut LightcraftApp, query: &str) -> Result<Vec<Hit>, String> {
     if let Some(c) = r.get("coordinates")
         && let (Some(lat), Some(lon)) = (num(c, "lat"), num(c, "lon"))
     {
-        return Ok(vec![Hit { label: format!("{lat:.5}, {lon:.5}"), lat, lon, kind: Kind::Coordinates, zoom: 15.0, place: None }]);
+        let label = format!("{lat:.5}, {lon:.5}");
+        // coordinates can be applied too: the GPS position replaces the photos' and their place text is cleared
+        let place = FoundPlace {
+            name: label.clone(),
+            lat,
+            lon,
+            location: String::new(),
+            city: String::new(),
+            state: String::new(),
+            country: String::new(),
+            country_code: String::new(),
+            area: false,
+            clear_place: true,
+        };
+        return Ok(vec![Hit { label, lat, lon, kind: Kind::Coordinates, zoom: 15.0, place: Some(place) }]);
     }
     let found: Vec<Hit> = r["places"]
         .as_array()
@@ -110,6 +127,7 @@ pub fn hits(app: &mut LightcraftApp, query: &str) -> Result<Vec<Hit>, String> {
                 country: text("country"),
                 country_code: text("iso"),
                 area: p["area"].as_bool().unwrap_or(false),
+                clear_place: false,
             };
             Some(Hit { label, lat, lon, kind: Kind::Place, zoom: zoom_for(p["kind"].as_str().unwrap_or_default()), place: Some(place) })
         })
@@ -343,10 +361,16 @@ fn pin_card(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, rect: Rect, 
     } else {
         let selected = app.session.selected().len();
         let b = card
-            .add_enabled(selected > 0, egui::Button::new(crate::i18n::tr("Apply to Selected Photos")).min_size(vec2(0.0, ROW_H - 2.0)))
-            .on_hover_text(crate::i18n::tr(
-                "Writes this place's City, State/Province, Country, ISO country code, Location (a museum's or a street's own name) and GPS position to the selected photos. Empty fields are filled; you're asked before any text or position is replaced, and before photos get the centre of a larger area (a town, a region) as their position.",
-            ));
+            .add_enabled(
+                selected > 0,
+                egui::Button::new(crate::i18n::tr(if place.clear_place { "Set GPS of Selected Photos" } else { "Apply to Selected Photos" }))
+                    .min_size(vec2(0.0, ROW_H - 2.0)),
+            )
+            .on_hover_text(crate::i18n::tr(if place.clear_place {
+                "Sets the GPS position of the selected photos to these coordinates and clears their Location, City, State/Province, Country and ISO country code, which no longer match. You're asked before any text or position is replaced."
+            } else {
+                "Writes this place's City, State/Province, Country, ISO country code, Location (a museum's or a street's own name) and GPS position to the selected photos. Empty fields are filled; you're asked before any text or position is replaced, and before photos get the centre of a larger area (a town, a region) as their position."
+            }));
         crate::widgets::register(&card, "map:search:apply", b.rect);
         if refocus {
             b.request_focus();
