@@ -932,18 +932,25 @@ fn a_damaged_older_library_keeps_its_snapshot() {
 
 /// Given an older library whose log is damaged, when the upgrade is written but the damaged log
 /// can't be replaced, then the library is refused (working in it would add changes after the
-/// damage, where the next open would not read them), with the snapshot it was kept; and it
-/// opens, repaired, once the log can be written.
+/// damage, where the next open would not read them). The refusal names the two files kept for
+/// this upgrade even when their suffixes differ. It opens, repaired, once the log can be written.
 #[test]
 fn a_damaged_older_library_is_not_worked_in_with_its_damaged_log_in_place() {
     let (m, snap, log) = v6_library();
     let mut lines: Vec<String> = String::from_utf8(log).unwrap().lines().map(str::to_string).collect();
     lines[1] = lines[1].replacen("\"crc\":", "\"crc\":1", 1);
-    m.set(LOG, format!("{}\n", lines.join("\n")).into_bytes());
+    let damaged = format!("{}\n", lines.join("\n")).into_bytes();
+    m.set(LOG, damaged.clone());
+    for occupied in ["catalog.snap.v6-4", "catalog.log.damaged-4", "catalog.log.damaged-4-2"] {
+        m.set(occupied, b"earlier copy".to_vec());
+    }
+    let kept_snap = "catalog.snap.v6-4-2";
+    let kept_log = "catalog.log.damaged-4-3";
     let store = Refusing { files: m.clone(), refuse: |name| name == LOG };
     let e = Journal::open(Box::new(store)).err().expect("refused");
-    assert!(matches!(&e, CatalogError::Io(why) if why.contains("damaged log")), "{e}");
-    assert_eq!(m.get("catalog.snap.v6-4"), Some(snap), "its way back stays");
+    assert!(matches!(&e, CatalogError::Io(why) if why.contains("damaged log") && why.contains(kept_snap) && why.contains(kept_log)), "{e}");
+    assert_eq!(snapshot_version(&m), u64::from(VERSION));
+    assert_eq!((m.get(kept_snap), m.get(kept_log)), (Some(snap), Some(damaged)), "its way back stays");
 
     let (_, c, r) = Journal::open(Box::new(m.clone())).unwrap();
     assert_eq!(c.photos().count(), 3);

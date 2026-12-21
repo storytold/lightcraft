@@ -41,16 +41,20 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept
   log, `catalog.log.damaged-<seq>` with a suffix such as `-2` if needed. The snapshot alone omits the changes held in
   that log. If the snapshot can't be kept, the library is refused and left as it was. If the damaged log can't be
-  replaced after the upgrade was written, the library is refused and both kept files stay. Appending to the damaged
-  log would put new changes after the damage, where the next open would miss them.
+  replaced after the upgrade was written, the library is refused. The error names the kept damaged log and its
+  matching snapshot if one was kept. Appending to the damaged log would put new changes after the damage, where the
+  next open would miss them.
 - Nothing removes the kept files. They are as large as the library was; LightCraft says so once when it has upgraded
   a library (and `library.info` lists it under `settingsWarnings`). Delete them once the older version is no longer
   wanted. The browser build keeps damaged logs but no rollback snapshots.
 
-**To go back**, record the exact filenames in the upgrade notice before closing LightCraft. A damaged log and its
-snapshot can have different suffixes. Several logs can share a change number, so use the name shown for this upgrade.
+**To go back**, record the exact filenames in the upgrade notice before closing LightCraft. If the refusal names both
+files, record them before retrying, since a retry can repair the log without reporting the earlier upgrade. A damaged
+log and its snapshot can have different suffixes. Several logs can share a change number, so use the name shown for
+this upgrade. A library that had a snapshot requires that kept snapshot to go back.
 
 With LightCraft closed, move the current `catalog.snap` and `catalog.log` aside. Rename the kept snapshot to
-`catalog.snap` and the kept log to `catalog.log`. If only one file was kept, restore it and leave the other name unused.
+`catalog.snap` and the kept log to `catalog.log`. If the original library had only one file, restore it and leave the
+other name unused.
 The older version reads a damaged log up to the damage. It opens the library as it was at upgrade time or, for a
 deferred upgrade, when the session began. Later changes remain in the files you moved aside.

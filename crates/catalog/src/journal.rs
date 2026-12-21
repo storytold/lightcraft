@@ -148,12 +148,12 @@ impl Default for SnapshotPolicy {
 
 /// How much an upgrade to this build's format is needed (see [`Journal::upgrade`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Upgrade {
+enum Upgrade<'a> {
     /// The library may go on as it is if it can't be upgraded now.
     May,
     /// The library can't be used as it is: its damaged log would be appended to after the damage,
     /// so the snapshot must also have replaced that log.
-    Repair,
+    Repair { damaged_log: &'a str },
 }
 
 /// The files kept for one upgrade (see [`Journal::keep_replaced`]).
@@ -846,15 +846,15 @@ impl Journal {
         if let Some(at) = damaged_at {
             let name = keep_damaged_log(&mut *j.store, j.seq, &log).map_err(io)?;
             log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq);
-            report.damaged = Some(name);
             match older {
                 // (its log goes either way: the snapshot it was is kept like any other upgrade's)
                 Some(from) => {
-                    report.kept = j.upgrade(&catalog, from, snap.as_deref(), &[], Upgrade::Repair)?.unwrap_or_default();
+                    report.kept = j.upgrade(&catalog, from, snap.as_deref(), &[], Upgrade::Repair { damaged_log: &name })?.unwrap_or_default();
                     report.upgraded_from = Some(from);
                 }
                 None => j.snapshot(&catalog)?,
             }
+            report.damaged = Some(name);
         } else {
             if good_end < log.len() {
                 report.torn_bytes = (log.len() - good_end) as u64;
@@ -903,7 +903,7 @@ impl Journal {
     /// The kept files stay unless the library on disk is known to be in its old format still:
     /// also when the snapshot was committed and something after it failed (emptying the log),
     /// and when what is on disk can't be read to say.
-    fn upgrade(&mut self, catalog: &Catalog, from: u32, snap: Option<&[u8]>, log: &[u8], how: Upgrade) -> Result<Option<Vec<String>>> {
+    fn upgrade(&mut self, catalog: &Catalog, from: u32, snap: Option<&[u8]>, log: &[u8], how: Upgrade<'_>) -> Result<Option<Vec<String>>> {
         let refused = |what: &str, e: String| CatalogError::Io(format!("the library is in an older format (v{from}) and {what}: {e}"));
         let kept = match self.keep_replaced(from, snap, log) {
             Ok(kept) => kept,
@@ -920,8 +920,20 @@ impl Journal {
                 // and its way back stays. Its log's records are in the snapshot and are passed
                 // over when it is read. Not so a damaged log, which would be appended to after
                 // its damage: the next open has to deal with it first.
-                Some(Some(VERSION)) if how != Upgrade::Repair => log::warn!("catalog: upgraded to format v{VERSION}, but: {e}"),
-                Some(Some(VERSION)) => return Err(refused("was upgraded, but its damaged log is still in place", e.to_string())),
+                Some(Some(VERSION)) => match how {
+                    Upgrade::May => log::warn!("catalog: upgraded to format v{VERSION}, but: {e}"),
+                    Upgrade::Repair { damaged_log } => {
+                        let copies = match kept.names.first() {
+                            Some(snapshot) => format!(
+                                "The kept snapshot \"{snapshot}\" and damaged log \"{damaged_log}\" belong together. Record both filenames before retrying."
+                            ),
+                            None => format!("The damaged log was kept as \"{damaged_log}\"."),
+                        };
+                        return Err(CatalogError::Io(format!(
+                            "the library was upgraded from format v{from}, but its damaged log is still in place: {e}. {copies}"
+                        )));
+                    }
+                },
                 // what is on disk can't be read to say: the way back stays
                 None => return Err(refused("it can't be told whether its upgrade was written", e.to_string())),
                 // Nothing lost: the old files are intact and still load. No copy of them from this
