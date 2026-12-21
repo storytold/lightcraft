@@ -334,7 +334,13 @@ pub(crate) fn check_held_file(path: &Path, file: &std::fs::File, replaced: &'sta
 
         let named = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
         let (held, named) = (information(file)?, information(&named)?);
-        if held.file_index() == 0 || (held.volume_serial_number(), held.file_index()) != (named.volume_serial_number(), named.file_index()) {
+        if held.file_index() == 0 || named.file_index() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This storage does not provide the file identity needed for catalog recovery. Copy the whole library to a local NTFS drive, keep the original, and open the copy.",
+            ));
+        }
+        if (held.volume_serial_number(), held.file_index()) != (named.volume_serial_number(), named.file_index()) {
             return Err(io::Error::other(replaced));
         }
     }
@@ -412,7 +418,7 @@ impl Store for FsStore {
     }
 
     fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
-        crate::safe_file::write_new_with(&self.folder, &self.path(name), fill)
+        crate::safe_file::write_new_with(&self.folder, &self.path(name), fill, || {})
     }
 
     fn sync(&mut self) -> io::Result<()> {
