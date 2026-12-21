@@ -154,6 +154,10 @@ impl LightcraftApp {
         }
         // the sidebar starts the checks of the library's files; another library opened drops them, sidebar or not
         self.caches.drop_other_library_check(self.session.library_generation(), &self.session.media.availability);
+        // (a check that has started gathers its files to the end, sidebar or not)
+        if self.caches.step_file_list(&self.session.catalog, &self.session.media.availability) {
+            ctx.request_repaint();
+        }
         self.session.persist_if_dirty();
         self.expire_gestures();
         self.collect_screenshots(ctx);

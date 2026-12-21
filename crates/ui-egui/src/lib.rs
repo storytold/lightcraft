@@ -575,7 +575,9 @@ pub struct Caches {
     /// check was asked for ([`Caches::missing_count`]).
     files_swept: Option<(u64, u64, f64)>,
     files_unchecked: bool,
-    /// Whether the list of every file is being made for the checks.
+    /// The photos being gathered for a check of every file, a step each frame.
+    files_gathering: Option<caches::FileList>,
+    /// Whether the list of every file is being made from them for the checks.
     files_listing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The Missing Photos count.
     pub missing: missing_count::MissingCount,

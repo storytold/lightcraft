@@ -247,6 +247,41 @@ fn opening_another_library_checks_its_files_before_the_rest_of_the_first_ones() 
 }
 
 #[test]
+fn a_check_of_every_file_gathers_a_large_library_over_several_frames() {
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let l = log.clone();
+    let mut files = lightcraft_engine::availability::Availability::default();
+    files.set_probe(Arc::new(move |p: &str| {
+        l.lock().unwrap_or_else(PoisonError::into_inner).push(p.to_string());
+        true
+    }));
+    files.run_in_background(Arc::new(|| {}));
+    let library = |dir: &str, n: usize| {
+        let mut c = lightcraft_catalog::Catalog::new();
+        let ops: Vec<Op> = (0..n).map(|i| Op::AddPhoto { photo: Box::new(photo(c.alloc_photo_id(), dir, &format!("IMG_{i:04}.jpg"))) }).collect();
+        c.apply(Op::Batch { ops }).unwrap();
+        c
+    };
+    let (first, second) = (library("first", 2500), library("second", 2500));
+    let mut caches = crate::Caches::default();
+    assert!(caches.check_files(&first, 1, &files, 0.0));
+    assert!(caches.gathering_files(), "one frame does not look at every photo");
+    // library 2 is opened before the first one's files are all gathered
+    assert!(caches.check_files(&second, 2, &files, 1.0));
+    let mut frames = 0;
+    while caches.step_file_list(&second, &files) && frames < 100 {
+        frames += 1;
+    }
+    let t0 = std::time::Instant::now();
+    while (caches.listing_files() || !files.idle()) && t0.elapsed() < T {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let seen = log.lock().unwrap_or_else(PoisonError::into_inner);
+    assert_eq!(seen.len(), 2500, "every file of the open library was checked");
+    assert!(seen.iter().all(|p| p.contains("/second/")), "and none of the one that was left");
+}
+
+#[test]
 fn another_library_opened_with_the_sidebar_hidden_drops_the_check_of_the_first() {
     let mut s = lightcraft_engine::Session::new();
     let ops: Vec<Op> =

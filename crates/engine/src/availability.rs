@@ -8,18 +8,20 @@
 //! [`RECHECK`]. Everywhere else (CLI, MCP, tests) the default is synchronous: every question is a
 //! fresh check, as before.
 //!
-//! The same worker can check a list of files, such as every library photo's, now and then
-//! ([`Availability::sweep`]), one at a time and only while nothing is asked. That is for the
-//! Missing Photos count ([`Availability::is_gone`]): one stream of checks on a share, not one per
-//! thing that wants to know. The app starts the sweeps; nothing here does.
+//! A second worker can check a list of files, such as every library photo's, now and then
+//! ([`Availability::sweep`]), one at a time, starting no check while something is asked. That is
+//! for the Missing Photos count ([`Availability::is_gone`]): one stream of checks on a share, not
+//! one per thing that wants to know. The app starts the sweeps; nothing here does. The sweep has a
+//! thread of its own so that a check of it that hangs (a dropped share) holds up no answer to what
+//! is asked: at most that one check runs beside the one for what is asked.
 //!
 //! A sweep of a large library on a share takes tens of minutes, and its `stat`s compete with the
-//! reads of an import or a scan on the same share. So the worker starts no sweep check while the
+//! reads of an import or a scan on the same share. So its worker starts no check while the
 //! caller says files are busy ([`Availability::sweep_yields_to`]); what is asked still gets
-//! answered (within [`YIELD_POLL`]), and the sweep goes on where it stopped when the work ends.
+//! answered, and the sweep goes on where it stopped when the work ends.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// Checks whether a path exists (injectable: tests use a slow one).
@@ -52,7 +54,10 @@ struct State {
     sweep: VecDeque<String>,
     /// The files found not there (and not found there since).
     gone: HashSet<String>,
-    worker: bool,
+    /// Whether the worker for what is asked runs: something asked waits or is being checked.
+    ask_worker: bool,
+    /// Whether the worker for the sweeps runs.
+    sweep_worker: bool,
     /// Bumped when the sweep under way is dropped for another one ([`Availability::restart_sweeps`]).
     sweep_epoch: u64,
     /// Whether file work a sweep gives way to is going on.
@@ -70,6 +75,17 @@ struct State {
 const MAX_GONE_LOG: usize = 8192;
 
 impl State {
+    /// Keep the answer for `path`: whether it differs from the one known before, and whether the
+    /// file was found gone or back by it.
+    fn record(&mut self, path: String, ok: bool) -> (bool, bool) {
+        let gone_changed = if ok { self.gone.remove(&path) } else { self.gone.insert(path.clone()) };
+        if gone_changed {
+            self.note_gone_change(path.clone());
+        }
+        let prev = self.known.insert(path, (ok, std::time::Instant::now()));
+        (prev.map(|p| p.0) != Some(ok), gone_changed)
+    }
+
     /// `path` was found gone or back.
     fn note_gone_change(&mut self, path: String) {
         self.gone_generation += 1;
@@ -92,11 +108,13 @@ pub struct Availability {
     probe: ExistsProbe,
     background: Option<Waker>,
     state: Arc<Mutex<State>>,
+    /// Signalled when the worker for what is asked has nothing left (the sweep's worker waits).
+    asked_done: Arc<Condvar>,
 }
 
 impl Default for Availability {
     fn default() -> Self {
-        Self { probe: Arc::new(fs_exists), background: None, state: Arc::default() }
+        Self { probe: Arc::new(fs_exists), background: None, state: Arc::default(), asked_done: Arc::default() }
     }
 }
 
@@ -157,7 +175,7 @@ impl Availability {
         if cached.is_none_or(|(_, at)| now.saturating_duration_since(at) >= RECHECK) && !st.queued.contains(path) {
             st.queued.insert(path.to_string());
             st.queue.push_back(path.to_string());
-            self.start(st, wake);
+            self.start_asking(st, wake);
         }
         cached.map(|c| c.0)
     }
@@ -206,13 +224,14 @@ impl Availability {
             return false;
         }
         st.sweep = paths.into();
-        self.start(st, wake);
+        self.start_sweeping(st, wake);
         true
     }
 
     /// Drop what the sweep under way has left (another library was opened: its files are not the
     /// ones to check now) and say which sweeps may start from here ([`Availability::sweep_in`]): a
-    /// list of files being made for the old one is then refused.
+    /// list of files being made for the old one is then refused, and the check the old one has
+    /// under way records nothing.
     pub fn restart_sweeps(&self) -> u64 {
         let mut st = lock(&self.state);
         st.sweep.clear();
@@ -255,74 +274,110 @@ impl Availability {
     /// unlike [`Availability::pending`] and [`Availability::sweeping`] at 0, none under way either.
     pub fn idle(&self) -> bool {
         let st = lock(&self.state);
-        // (the worker records its last answer before it finds nothing left and stops)
-        !st.worker && st.queue.is_empty() && st.sweep.is_empty()
+        // (each worker records its last answer before it finds nothing left and stops)
+        !st.ask_worker && !st.sweep_worker && st.queue.is_empty() && st.sweep.is_empty()
     }
 
-    /// Start the worker, unless it runs.
-    fn start(&self, mut st: MutexGuard<'_, State>, wake: &Waker) {
-        if !st.worker {
-            st.worker = true;
+    /// Start the worker for what is asked, unless it runs.
+    fn start_asking(&self, mut st: MutexGuard<'_, State>, wake: &Waker) {
+        if !st.ask_worker {
+            st.ask_worker = true;
             drop(st);
-            self.spawn_worker(wake.clone());
+            self.spawn_ask_worker(wake.clone());
         }
     }
 
-    fn spawn_worker(&self, wake: Waker) {
-        let (state, probe) = (self.state.clone(), self.probe.clone());
+    /// Start the worker for the sweeps, unless it runs.
+    fn start_sweeping(&self, mut st: MutexGuard<'_, State>, wake: &Waker) {
+        if !st.sweep_worker {
+            st.sweep_worker = true;
+            drop(st);
+            self.spawn_sweep_worker(wake.clone());
+        }
+    }
+
+    fn spawn_ask_worker(&self, wake: Waker) {
+        let (state, probe, asked_done) = (self.state.clone(), self.probe.clone(), self.asked_done.clone());
         let started = std::thread::Builder::new().name("lc-availability".into()).spawn(move || {
             loop {
-                // what was asked first; a sweep's next file when nothing is (unless it is asked
-                // about too, or was checked a moment ago)
-                let (path, asked) = {
+                let path = {
                     let mut st = lock(&state);
-                    let giving_way = if st.queue.is_empty() && !st.sweep.is_empty() { st.busy.clone() } else { None };
-                    if let Some(busy) = giving_way {
-                        drop(st);
-                        if busy() {
-                            // (the worker stays: a question asked meanwhile is answered within YIELD_POLL)
-                            std::thread::sleep(YIELD_POLL);
-                            continue;
-                        }
-                        st = lock(&state);
-                    }
-                    match st.queue.pop_front() {
-                        Some(p) => (p, true),
-                        None => loop {
-                            let Some(p) = st.sweep.pop_front() else {
-                                st.worker = false;
-                                return;
-                            };
-                            let fresh = st.known.get(&p).is_some_and(|(_, at)| at.elapsed() < RECHECK);
-                            if !fresh && !st.queued.contains(&p) {
-                                break (p, false);
-                            }
-                        },
-                    }
+                    let Some(p) = st.queue.pop_front() else {
+                        st.ask_worker = false;
+                        asked_done.notify_all();
+                        return;
+                    };
+                    p
                 };
                 let ok = probe(&path);
-                let wakes = {
+                let (changed, gone_changed) = {
                     let mut st = lock(&state);
-                    if asked {
-                        st.queued.remove(&path);
-                    }
-                    let gone_changed = if ok { st.gone.remove(&path) } else { st.gone.insert(path.clone()) };
-                    if gone_changed {
-                        st.note_gone_change(path.clone());
-                    }
-                    let prev = st.known.insert(path, (ok, std::time::Instant::now()));
-                    let changed = prev.map(|p| p.0) != Some(ok);
-                    (asked && changed) || gone_changed
+                    st.queued.remove(&path);
+                    st.record(path, ok)
                 };
-                if wakes {
+                if changed || gone_changed {
                     wake();
                 }
             }
         });
         if started.is_err() {
-            // try again on the next question; a sweep nobody works on would refuse every new one
+            // try again on the next question
+            lock(&self.state).ask_worker = false;
+            self.asked_done.notify_all();
+        }
+    }
+
+    fn spawn_sweep_worker(&self, wake: Waker) {
+        let (state, probe, asked_done) = (self.state.clone(), self.probe.clone(), self.asked_done.clone());
+        let started = std::thread::Builder::new().name("lc-availability-sweep".into()).spawn(move || {
+            loop {
+                // the sweep's next file, when nothing asked waits or is being checked (unless it is
+                // asked about too, or was checked a moment ago)
+                let (path, epoch) = {
+                    let mut st = lock(&state);
+                    while st.ask_worker {
+                        st = asked_done.wait(st).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    if let Some(busy) = st.busy.clone().filter(|_| !st.sweep.is_empty()) {
+                        drop(st);
+                        if busy() {
+                            std::thread::sleep(YIELD_POLL);
+                            continue;
+                        }
+                        st = lock(&state);
+                        if st.ask_worker {
+                            continue;
+                        }
+                    }
+                    loop {
+                        let Some(p) = st.sweep.pop_front() else {
+                            st.sweep_worker = false;
+                            return;
+                        };
+                        let fresh = st.known.get(&p).is_some_and(|(_, at)| at.elapsed() < RECHECK);
+                        if !fresh && !st.queued.contains(&p) {
+                            break (p, st.sweep_epoch);
+                        }
+                    }
+                };
+                let began = std::time::Instant::now();
+                let ok = probe(&path);
+                let gone_changed = {
+                    let mut st = lock(&state);
+                    // the answer of a sweep dropped meanwhile must not pass for a check by the next
+                    // one, and it is older than one recorded since this check began
+                    let outdated = st.sweep_epoch != epoch || st.known.get(&path).is_some_and(|(_, at)| *at >= began);
+                    !outdated && st.record(path, ok).1
+                };
+                if gone_changed {
+                    wake();
+                }
+            }
+        });
+        if started.is_err() {
+            // a sweep nobody works on would refuse every new one
             let mut st = lock(&self.state);
-            st.worker = false;
+            st.sweep_worker = false;
             st.sweep.clear();
         }
     }
@@ -479,6 +534,53 @@ mod tests {
         hold.store(false, Ordering::SeqCst);
         wait_until("the check", || a.idle());
         assert!(a.is_gone("gone"), "recorded by the time the checks are idle");
+    }
+
+    /// A background `Availability` whose first check of "slow" hangs until the flag is cleared and
+    /// then finds it gone; every other check finds the file there. Also counts the checks of "slow".
+    fn first_check_hangs() -> (Availability, Arc<std::sync::atomic::AtomicBool>, Arc<AtomicUsize>) {
+        let mut a = Availability::default();
+        let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let (h, c) = (hold.clone(), checks.clone());
+        a.set_probe(Arc::new(move |p: &str| {
+            if p != "slow" || c.fetch_add(1, Ordering::SeqCst) > 0 {
+                return true;
+            }
+            while h.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            false
+        }));
+        a.run_in_background(Arc::new(|| {}));
+        (a, hold, checks)
+    }
+
+    #[test]
+    fn a_sweep_check_that_hangs_holds_up_no_answer_and_records_nothing_once_the_sweep_is_dropped() {
+        let (a, hold, checks) = first_check_hangs();
+        let before = a.gone_generation();
+        assert!(a.sweep(vec!["slow".into()]));
+        wait_until("the sweep takes the file", || checks.load(Ordering::SeqCst) == 1);
+        wait_until("an answer while the sweep hangs", || a.exists("asked") == Some(true));
+        // another library is opened, which has the same file
+        let new = a.restart_sweeps();
+        assert!(a.sweep_in(new, vec!["slow".into()]));
+        hold.store(false, Ordering::SeqCst);
+        wait_until("the new sweep", || a.idle());
+        assert_eq!(checks.load(Ordering::SeqCst), 2, "the new sweep looked for itself");
+        assert_eq!(a.gone_changes_since(before), Some((before, vec![])), "the dropped sweep's answer is not kept");
+    }
+
+    #[test]
+    fn a_sweep_check_that_hangs_does_not_replace_a_newer_answer() {
+        let (a, hold, checks) = first_check_hangs();
+        assert!(a.sweep(vec!["slow".into()]));
+        wait_until("the sweep takes the file", || checks.load(Ordering::SeqCst) == 1);
+        wait_until("the newer answer", || a.exists("slow") == Some(true));
+        hold.store(false, Ordering::SeqCst);
+        wait_until("the sweep", || a.idle());
+        assert!(a.exists("slow") == Some(true) && !a.is_gone("slow"), "the older answer came in last");
     }
 
     #[test]

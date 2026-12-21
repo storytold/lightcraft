@@ -381,7 +381,7 @@ fn new_album_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 /// How many library photos have no file (Local browse records are not checked; see
 /// `Photo::library_file`): what the background checks of the files found ([`crate::Caches::missing_count`]).
 /// While this panel is drawn, every file is checked when the library opens and every few minutes,
-/// one at a time on the availability worker; the files of photos that come in are checked as they do. On a network
+/// one at a time on a thread of their own; the files of photos that come in are checked as they do. On a network
 /// share that is one stream of checks, never a pass over the library per edit.
 pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize {
     let (library, now) = (app.session.library_generation(), app.tick_now());
@@ -389,7 +389,7 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize
     // the count first: it notes the photos that changed unfollowed, which makes a check of every file due now
     let n = app.caches.missing_count(&s.catalog, library, &s.media.availability);
     let checking = app.caches.check_files(&s.catalog, library, &s.media.availability, now);
-    if app.caches.missing_walking() {
+    if app.caches.missing_walking() || app.caches.gathering_files() {
         ui.ctx().request_repaint();
     } else if checking {
         // (a check that ends wakes nobody when every file is there: a frame now and then notes when it ended)

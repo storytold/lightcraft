@@ -404,7 +404,7 @@ impl Headless {
         let files = &session.media.availability;
         let sidebar = self.app.widgets.iter().any(|(w, _)| w == "sidebarTitle");
         // (the list first: its thread starts the sweep before it says it is done)
-        !caches.files_listing.load(std::sync::atomic::Ordering::Acquire)
+        !caches.listing_files()
             && files.idle()
             && (!sidebar || (!caches.files_unchecked && caches.missing.follows(&session.catalog, session.library_generation(), files)))
     }
