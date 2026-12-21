@@ -227,9 +227,9 @@ pub(super) fn map_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     ui.data_mut(|m| m.insert_temp(id, d));
     ui.add_space(8.0);
-    place_names(app, ui, t);
-    ui.add_space(8.0);
     esri_key(app, ui, t);
+    ui.add_space(8.0);
+    place_names(app, ui, t);
 }
 
 /// Which place names the Map search and Fill Location from GPS look in: the towns of 15 000 people or more (a small
