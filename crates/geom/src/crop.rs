@@ -203,18 +203,49 @@ impl CropGeometry {
         if shape == RefitShape::Free && same(self.rect, own) {
             return crop_fit_angle(tw, th, self.angle, None);
         }
-        let r = self.rect_px(fw, fh);
         // a degenerate rect has no aspect to keep: left as it is (the render copes with it)
-        let Some(aspect) = Some(r.width() / r.height()).filter(|a| a.is_finite() && *a > 0.0) else {
+        let Some(aspect) = self.px_aspect(fw, fh) else {
             return *self;
         };
-        let largest = crop_fit_angle(fw, fh, self.angle, Some(aspect)).rect_px(fw, fh);
-        let k = Some(r.width() / largest.width()).filter(|k| k.is_finite() && *k > 0.0).map_or(1.0, |k| k.min(1.0));
         let new_aspect = match shape {
             RefitShape::Photo => tw / th,
             RefitShape::TurnedPhoto => th / tw,
             RefitShape::Locked | RefitShape::Free => aspect,
         };
+        self.refit_with(fw, fh, tw, th, aspect, new_aspect)
+    }
+
+    /// This crop, made on a `from` (w, h) image, for an image of size `to` with the pixel aspect
+    /// ratio `ratio` (an aspect lock the image keeps of its own): it keeps its angle, its size
+    /// relative to the largest crop of its aspect, and its centre as far as the turned image allows,
+    /// as [`CropGeometry::refit`] does. The same crop when it has that ratio on an image of the same
+    /// shape; invalid sizes or ratio, or a crop of no size, keep the crop as it is.
+    pub fn refit_aspect(&self, (fw, fh): (f64, f64), (tw, th): (f64, f64), ratio: f64) -> CropGeometry {
+        if ![fw, fh, tw, th, ratio].iter().all(|v| v.is_finite() && *v > 0.0) {
+            return *self;
+        }
+        let Some(aspect) = self.px_aspect(fw, fh) else {
+            return *self;
+        };
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-6 * b;
+        if close(fw / fh, tw / th) && close(aspect, ratio) {
+            return *self;
+        }
+        self.refit_with(fw, fh, tw, th, aspect, ratio)
+    }
+
+    /// The crop's pixel aspect ratio on a `w × h` image; `None` for a crop of no size.
+    fn px_aspect(&self, w: f64, h: f64) -> Option<f64> {
+        let r = self.rect_px(w, h);
+        Some(r.width() / r.height()).filter(|a| a.is_finite() && *a > 0.0)
+    }
+
+    /// [`CropGeometry::refit`]'s fit: this crop, of pixel aspect `aspect` on the `fw × fh` image,
+    /// as a crop of pixel aspect `new_aspect` on the `tw × th` one.
+    fn refit_with(&self, fw: f64, fh: f64, tw: f64, th: f64, aspect: f64, new_aspect: f64) -> CropGeometry {
+        let r = self.rect_px(fw, fh);
+        let largest = crop_fit_angle(fw, fh, self.angle, Some(aspect)).rect_px(fw, fh);
+        let k = Some(r.width() / largest.width()).filter(|k| k.is_finite() && *k > 0.0).map_or(1.0, |k| k.min(1.0));
         let t = crop_fit_angle(tw, th, self.angle, Some(new_aspect)).rect_px(tw, th);
         let c = self.rect.center();
         let rect = Rect::from_center(Point::new(c.x * tw, c.y * th), t.width() * k, t.height() * k).scale(1.0 / tw, 1.0 / th);
@@ -535,6 +566,24 @@ mod tests {
         assert!((px(t, 500.0, 500.0).aspect() - 16.0 / 9.0).abs() < 1e-9);
         assert_eq!(t.angle, 8.0);
         assert!(t.is_within_image(500.0, 500.0));
+    }
+
+    #[test]
+    fn refit_aspect_gives_the_crop_the_ratio_where_it_was() {
+        // a square, half the largest one, high on a portrait, onto a landscape locked to 3:1: 3:1 at
+        // half the largest 3:1, where it was (it fits there, so it isn't moved in)
+        let sq = CropGeometry { rect: Rect::new(0.25, 0.2 - 1.0 / 6.0, 0.75, 0.2 + 1.0 / 6.0), angle: 0.0 };
+        let t = sq.refit_aspect((4000.0, 6000.0), (6000.0, 4000.0), 3.0);
+        let r = t.rect_px(6000.0, 4000.0);
+        assert!((r.aspect() - 3.0).abs() < 1e-9 && (r.width() - 3000.0).abs() < 1e-6, "{r:?}");
+        let (c0, c1) = (sq.rect.center(), t.rect.center());
+        assert!((c0.x - c1.x).abs() < 1e-9 && (c0.y - c1.y).abs() < 1e-9, "centred where it was: {:?}", t.rect);
+        // on a photo of the same shape it takes the ratio too, inside the turned photo
+        let tilted = CropGeometry { angle: 4.0, ..sq };
+        let t = tilted.refit_aspect((4000.0, 6000.0), (2000.0, 3000.0), 0.8);
+        assert!((t.rect_px(2000.0, 3000.0).aspect() - 0.8).abs() < 1e-9 && t.is_within_image(2000.0, 3000.0), "{:?}", t.rect);
+        assert_eq!(sq.refit_aspect((4000.0, 6000.0), (2000.0, 3000.0), 1.0), sq, "it has the ratio already");
+        assert_eq!(sq.refit_aspect((4000.0, 6000.0), (6000.0, 4000.0), f64::NAN), sq);
     }
 
     #[test]

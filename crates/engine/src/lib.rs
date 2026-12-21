@@ -3304,9 +3304,10 @@ impl Session {
     /// never spot removal or red eye (they belong to one photo's pixels), nor the rendering process
     /// (Sync doesn't carry it either), nor history / snapshot restores. A changed crop geometry (the
     /// rect and its angle go together, [`Session::auto_sync_delta`]) is refitted to each photo's
-    /// shape as Sync does ([`lightcraft_develop::Crop::refit`]). A new lock alone is fitted to each
-    /// photo's crop at its own angle, unless the crop already has its shape; unlocking leaves the
-    /// crop as it is. The flips, and a lock the edit didn't change, stay each photo's own.
+    /// shape as Sync does ([`lightcraft_develop::Crop::refit`]), in the shape of the photo's own lock
+    /// when it has one the edit didn't change. A new lock alone is fitted to each photo's crop at its
+    /// own angle, unless the crop already has its shape; unlocking leaves the crop as it is. The
+    /// flips, and a lock the edit didn't change, stay each photo's own.
     /// Constrain Crop then fits each photo's own crop: the active photo's fitted crop is never
     /// copied over another's.
     ///
@@ -3355,7 +3356,13 @@ impl Session {
                 {
                     let fit = new.crop.refit(from, to);
                     if rect_changed {
-                        synced.crop.geometry.rect = fit.geometry.rect;
+                        // A lock the edit didn't change stays the target's own (#6238): the rect takes its shape.
+                        let own_lock = synced.crop.aspect.filter(|_| !aspect_changed);
+                        let ratio = own_lock.map(|(aw, ah)| aw as f64 / ah as f64).filter(|r| r.is_finite() && *r > 0.0);
+                        synced.crop.geometry.rect = match ratio {
+                            Some(ratio) => new.crop.geometry.refit_aspect(from, to, ratio).rect,
+                            None => fit.geometry.rect,
+                        };
                     } else if let Some((aw, ah)) = fit.aspect {
                         // Only the lock travelled. A crop that already has its shape (locking a crop
                         // Auto Sync carried, as it is) stays where it is; any other is centred in the
