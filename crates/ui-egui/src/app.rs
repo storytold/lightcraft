@@ -515,26 +515,52 @@ impl LightcraftApp {
         } else {
             params
         };
+        // The redo is not done yet, and the answer says so (`pending`). A control request is answered instead with the
+        // redo's own result or refusal when the check ends (`control::handle`).
         #[cfg(not(target_arch = "wasm32"))]
         if id == "edit.redo"
-            && let Some(check) = self.session.dng_redo_job()
+            && let Some(started) = self.start_dng_redo(&params)
         {
-            let generation = self.session.library_generation();
-            crate::tasks::spawn(self, "Checking converted DNG", Some("dngRedo"), check, move |app, ctx, result| {
-                if app.session.library_generation() != generation {
-                    return;
-                }
-                let r = result.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from);
-                app.after_command("edit.redo", &params, &r);
-                if let Err(e) = r {
-                    app.toast_error(ctx, crate::i18n::tr(&e.message));
-                }
-            })?;
-            return Ok(serde_json::json!({"checkingDng": true}));
+            started?;
+            return Ok(serde_json::json!({"pending": true, "checkingDng": true}));
         }
         let r = self.session.execute(id, &params).map_err(CommandError::from);
         self.after_command(id, &params, &r);
         r
+    }
+
+    /// Redo of a Convert to DNG step whose DNG must be read again first: the read runs on a worker thread, then the
+    /// redo is applied. A control request waiting in [`crate::tasks::Tasks::reply_later`] gets the redo's result or
+    /// refusal then; otherwise a refusal is toasted. `None` when the redo needs no check, so the engine runs it in
+    /// place.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_dng_redo(&mut self, params: &Value) -> Option<Result<(), CommandError>> {
+        let check = self.session.dng_redo_job()?;
+        let reply = self.tasks.reply_later.take();
+        let generation = self.session.library_generation();
+        let params = params.clone();
+        let started = crate::tasks::spawn(self, "Checking converted DNG", Some("dngRedo"), check, move |app, ctx, result| {
+            if app.session.library_generation() != generation {
+                // (nothing was redone; the redo step belonged to the library before)
+                if let Some(reply) = reply {
+                    let _ = reply.send(crate::control::failure("edit.redo: another library was opened before the DNG check ended"));
+                }
+                return;
+            }
+            let r = result.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from);
+            app.after_command("edit.redo", &params, &r);
+            match (reply, r) {
+                (Some(reply), r) => {
+                    let _ = reply.send(match r {
+                        Ok(v) => crate::control::success(v),
+                        Err(e) => crate::control::failure(e.message),
+                    });
+                }
+                (None, Err(e)) => app.toast_error(ctx, crate::i18n::tr(&e.message)),
+                (None, Ok(_)) => {}
+            }
+        });
+        Some(started.map_err(CommandError::from))
     }
 
     /// After `id` succeeded with `params`: a `crop.aspect` that chose a ratio updates the one picked in the menu ([`Self::set_picked_aspect`]).

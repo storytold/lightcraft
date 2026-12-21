@@ -494,7 +494,7 @@ use control ids and ranges from `develop.controls` rather than translated labels
 | Set absolute slider values | `develop.set {values: {"light.exposure": 0.7}}` | Undoable edit of the active photo; also accepts `{control, value}` |
 | Move a relative control | `develop.adjust {control: "light.exposure", delta: 0.1}` | Adds to the current value, clamped to the control's range |
 | Change photo | `library.select {ids: [photoId]}` / `library.next {}` / `library.previous {}` | Changes the active photo; next/previous follow the current view's order |
-| Undo / redo | `edit.undo {}` / `edit.redo {}` | Restore settings; poll again for feedback |
+| Undo / redo | `edit.undo {}` / `edit.redo {}` | Restore settings; poll again for feedback. A redo of Convert to DNG that must read the DNG again first (always on Windows, elsewhere when the file changed) is answered when the redo is done, with its `{redone}`, or with the error that refused it (the DNG changed); the window's own Redo answers `{pending: true, checkingDng: true}` and toasts a refusal |
 
 With Auto Sync enabled, `develop.set` and `develop.adjust` can also change the other selected photos.
 Only changed settings propagate; spot removal, red eye and the rendering process stay per photo.
