@@ -816,6 +816,40 @@ fn an_explicit_lookup_can_fill_a_copy_whose_same_file_original_already_has_a_pro
     assert_eq!(lens_of(&s, ids[1]), Some(profile));
 }
 
+#[test]
+fn an_explicit_lookup_fills_the_requested_photo_after_a_copy_chooses_a_profile() {
+    use crate::cmd::lens_refresh::Plan;
+    use crate::media::ProbeInfo;
+
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let mut s = Session::new();
+    let original = raw(1, "50mm F1.8", false);
+    let id = original.id;
+    let copy_id = PhotoId(2);
+    let copy = with_lens(Photo { id: copy_id, copy_of: Some(id), ..original.clone() }, Some(lens(-0.02)), true);
+    for photo in [original, copy] {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+
+    let mut plan = Plan::new(&mut s, &db, Some(&[id]), false).unwrap();
+    let item = plan.next_batch().pop().unwrap();
+    let file = lightcraft_meta::Metadata {
+        make: Some("Testcam".into()),
+        model: Some("TC-1".into()),
+        lens_model: Some("Testcam 50mm f/1.8".into()),
+        focal_length: Some(50.0),
+        ..Default::default()
+    };
+    let profile = crate::lens_profiles::lookup(&db, &file, 600.0, 400.0, lightcraft_geom::Orientation::Normal).unwrap();
+
+    let chosen = EmbeddedLens { source: LensSource::Chosen, ..lens(-0.03) };
+    s.catalog.apply(Op::SetEmbeddedLens { id: copy_id, lens: Some(Box::new(chosen)) }).unwrap();
+    let info = ProbeInfo { embedded_lens: Some(profile), ..Default::default() };
+    assert_eq!(plan.apply(&mut s, vec![(item, Ok(info))]).unwrap(), [id]);
+    assert_eq!(lens_of(&s, id), Some(profile));
+    assert_eq!(lens_of(&s, copy_id), Some(chosen));
+}
+
 /// A metadata-only reload (content unchanged) also clears a virtual copy's stamp, since the copy shares the file the lookup keys on.
 #[test]
 fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {

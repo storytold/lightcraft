@@ -115,13 +115,15 @@ fn lookup_file(p: &Photo, automatic: bool) -> Option<&str> {
 /// A replacement depends only on eligible photos that share the file. An explicit lookup depends on its file's family.
 /// Duplicating existing lookup inputs leaves the key unchanged.
 fn lookup_key(cat: &Catalog, p: &Photo, copies: &Copies, replacement: bool, automatic: bool) -> String {
-    let inputs = lookup_inputs(p, automatic);
+    // Ordinary explicit reads protect existing profiles when applying the result to each photo.
+    let include_profile = automatic || replacement;
+    let inputs = lookup_inputs(p, automatic, include_profile);
     let path = lookup_file(p, automatic);
     let mut distinct: Vec<_> = copies
         .other_ids(p, if automatic && !replacement { None } else { path })
         .filter_map(|id| cat.photo(id))
         .filter(|copy| (automatic && !replacement) || lookup_file(copy, automatic) == path)
-        .map(|copy| lookup_inputs(copy, automatic))
+        .map(|copy| lookup_inputs(copy, automatic, include_profile))
         .filter(|copy| *copy != inputs)
         .collect();
     distinct.sort_unstable();
@@ -134,7 +136,7 @@ fn lookup_key(cat: &Catalog, p: &Photo, copies: &Copies, replacement: bool, auto
     key
 }
 
-fn lookup_inputs(p: &Photo, automatic: bool) -> String {
+fn lookup_inputs(p: &Photo, automatic: bool, include_profile: bool) -> String {
     let m = &p.meta;
     format!(
         "{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
@@ -145,7 +147,7 @@ fn lookup_inputs(p: &Photo, automatic: bool) -> String {
         m.lens_make,
         m.lens,
         m.focal_mm,
-        p.embedded_lens.as_ref().map(|_| crate::media::lens_key(p))
+        (include_profile && p.embedded_lens.is_some()).then(|| crate::media::lens_key(p))
     )
 }
 
