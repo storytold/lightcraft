@@ -38,6 +38,11 @@
   rectangle or angle as the two together, refitted the same way, and leaves each photo's own aspect lock unless you
   changed it.
 
+### Auto Sync keeps each photo's crop to its own aspect lock
+- When Auto Sync carries a new crop rectangle or angle to a photo with an aspect lock of its own, the crop now takes
+  that lock's ratio, at the same angle and relative size and centred where the active crop is as far as the photo
+  allows. Before, it took the active photo's shape while the photo stayed locked to another ratio (issue #6238).
+
 ### Saturated colours keep their depth with imported camera profiles (process 23)
 - A camera profile you import (a `.dcp` file) that brings its own tone curve now applies that curve to each colour
   channel instead of to brightness alone, the way the profile was made to be applied. Saturated colours under a

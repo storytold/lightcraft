@@ -1671,30 +1671,46 @@ fn auto_sync_of_one_crop_edge_refits_the_whole_crop_onto_another_shape() {
 }
 
 /// A new angle on the active photo (its crop still fits, so only the angle changes) goes over with
-/// the active rect (issue #5909); each photo keeps its own aspect lock, which the edit didn't change.
+/// the active rect (issue #5909); each photo keeps its own aspect lock, which the edit didn't change,
+/// and the rect takes that lock's shape, on a photo of the active one's shape too (issue #6238).
 #[test]
 fn auto_sync_of_a_crop_angle_brings_the_active_rect_and_keeps_each_photos_lock() {
     let mut s = demo();
     let (a, b, tall) = photos_by_shape(&mut s);
+    let dims = |s: &Session, id: lightcraft_catalog::PhotoId| s.catalog.photo(id).map(|p| (p.width, p.height));
+    let square = s
+        .visible_cloned()
+        .into_iter()
+        .find(|id| ![a, b, tall].contains(id) && dims(&s, *id) == dims(&s, a))
+        .expect("the demo library has another photo of a's size");
     s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
     s.execute("crop.set", &json!({"rect": [0.35, 0.35, 0.65, 0.65]})).unwrap();
     s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
     s.execute("crop.set", &json!({"rect": [0.15, 0.15, 0.5, 0.6]})).unwrap();
     s.execute("library.select", &json!({"ids": [tall.0]})).unwrap();
     s.execute("crop.aspect", &json!({"aspect": "4x5"})).unwrap();
-    let before: Vec<_> = [b, tall].iter().map(|id| s.develop_of(*id).unwrap().crop).collect();
+    s.execute("library.select", &json!({"ids": [square.0]})).unwrap();
+    s.execute("crop.aspect", &json!({"aspect": "1x1"})).unwrap();
+    let before: Vec<_> = [b, tall, square].iter().map(|id| s.develop_of(*id).unwrap().crop).collect();
     assert_eq!(before[1].aspect, Some((400, 500)));
-    s.execute("library.select", &json!({"ids": [a.0, b.0, tall.0], "active": a.0})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0, tall.0, square.0], "active": a.0})).unwrap();
     s.execute("develop.autoSync", &json!({"on": true})).unwrap();
     let rect = s.develop_of(a).unwrap().crop.geometry.rect;
     s.execute("crop.straighten", &json!({"angle": 3.0})).unwrap();
     assert_eq!(s.develop_of(a).unwrap().crop.geometry.rect, rect, "the small crop still fits: only the angle changed");
-    for (id, was) in [b, tall].iter().zip(&before) {
+    for (id, was) in [b, tall, square].iter().zip(&before) {
         let d = s.develop_of(*id).unwrap();
         assert_eq!(d.crop.geometry.angle, 3.0, "the angle is synced");
         assert_eq!(d.crop.aspect, was.aspect, "its own lock");
     }
     assert_eq!(s.develop_of(b).unwrap().crop.geometry.rect, rect, "same shape: the active rect");
+    for (id, lock) in [(tall, 4.0 / 5.0), (square, 1.0)] {
+        let r = crop_px(&s, id);
+        assert!((r.aspect() - lock).abs() < 1e-3, "the rect takes the photo's own lock {lock}: {r:?}");
+        let d = s.develop_of(id).unwrap();
+        let (w, h) = s.oriented_dims(id, d.orientation).unwrap();
+        assert!(d.crop.geometry.is_within_image(w, h), "inside the turned photo: {r:?}");
+    }
 }
 
 /// A crop of no size (or a hair wide), as a sidecar can set it, made the render's

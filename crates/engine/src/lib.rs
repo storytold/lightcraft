@@ -2213,7 +2213,7 @@ impl Session {
     /// (Sync doesn't carry it either), nor history / snapshot restores. A changed crop geometry (the
     /// rect and its angle go together, [`Session::auto_sync_delta`]) or aspect lock is refitted to
     /// each photo's shape as Sync does ([`lightcraft_develop::Crop::refit`]); the flips, and a lock
-    /// the edit didn't change, stay each photo's own.
+    /// the edit didn't change, stay each photo's own, and a carried rect takes that lock's shape.
     /// Constrain Crop then fits each photo's own crop: the active photo's fitted crop is never
     /// copied over another's.
     ///
@@ -2255,7 +2255,13 @@ impl Session {
                 {
                     let fit = new.crop.refit(from, to);
                     if rect_changed {
-                        synced.crop.geometry.rect = fit.geometry.rect;
+                        // A lock the edit didn't change stays the target's own (#6238): the rect takes its shape.
+                        let own_lock = synced.crop.aspect.filter(|_| !aspect_changed);
+                        let ratio = own_lock.map(|(aw, ah)| aw as f64 / ah as f64).filter(|r| r.is_finite() && *r > 0.0);
+                        synced.crop.geometry.rect = match ratio {
+                            Some(ratio) => new.crop.geometry.refit_aspect(from, to, ratio).rect,
+                            None => fit.geometry.rect,
+                        };
                     } else if let Some((aw, ah)) = fit.aspect {
                         // Only the lock travelled. Centre it in the target's own rotated frame.
                         let ratio = aw as f64 / ah as f64;
