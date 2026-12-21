@@ -9,7 +9,7 @@
 
 use craft::behavior::{EditEvent, EditEvents, Mixed, NumberCodec, Proposal, Reader};
 use craft::ui::contract::{Bind, MemoProps, MemoView, Outbox, Props as _, Show as _, Sizing};
-use craft::ui::form::SliderField;
+use craft::ui::form::{FieldDecimals, SliderField};
 use craft::ui::runtime::env::{WheelScope, with_env};
 use craft::ui::runtime::keys::{ScalarKeyPolicy, ScalarKeyTrigger};
 use craft::ui::value_drag::{DragModifier, DragModifiers, SliderScale, TrackFace};
@@ -29,6 +29,14 @@ pub struct SliderOut {
     /// The gesture was abandoned (Escape during a drag, the row going away): what it changed goes back.
     pub cancelled: bool,
 }
+
+/// The crop angle: the one control whose value reads `+1.40°` (a sign, two decimals, the degree sign) and that is also
+/// registered as `cropAngleField`. Everything that makes its row look or behave differently is keyed on this id, which
+/// the row's memo key already holds (`spec_key`).
+const CROP_ANGLE: &str = "crop.angle";
+
+/// How far a scrub of the crop angle's value or caption moves it per point, in degrees.
+const ANGLE_SCRUB: f64 = 0.05;
 
 /// The instruction a slider's value gives on hover and to screen readers.
 pub(crate) const VALUE_HINT: &str = "Click to type a value, drag to change it";
@@ -207,7 +215,8 @@ pub(crate) fn field_on(ui: &mut Ui, row: &Row<'_>, spoken: Option<&str>, kelvin:
     let held = ui.input(|input| input.pointer.any_down()).then(|| ui.data(|data| data.get_temp::<f64>(id.with("scrub-slope")))).flatten();
     let slope = held.unwrap_or_else(|| track_slope(spec, row.value, kelvin));
     ui.data_mut(|data| data.insert_temp(id.with("scrub-slope"), slope));
-    let scrub_rate = slope / f64::from(span);
+    // the Straighten value scrubs 0.05° a point, as the angle field of the Crop panel always did
+    let scrub_rate = if spec.id == CROP_ANGLE { ANGLE_SCRUB } else { slope / f64::from(span) };
     let mut sent = Vec::new();
     let props = RowProps {
         spec: *spec,
@@ -299,6 +308,15 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
                 .inner_margin(super::panel_margin(0.0, 0.0))
                 .show(ui, |ui| {
                     let face = (enabled && ui.is_enabled()).then(|| track_face(&spec.track)).flatten();
+                    let angle = spec.id == CROP_ANGLE;
+                    // the product's whole-value grammar: +12 is absolute, either decimal separator, K or %; an angle may
+                    // also carry its degree sign
+                    let mut codec = NumberCodec::new(Reader::new(), usize::from(spec.decimals))
+                        .parse_with(move |text| super::typed_value(&number_spec, if angle { text.trim().trim_end_matches('°') } else { text }));
+                    if angle {
+                        // a turned angle is written as the readout writes it: a sign, every decimal
+                        codec = codec.fixed().explicit_plus();
+                    }
                     let mut field = SliderField::new(name.clone(), Bind::given(value).reset(spec.default), spec.min..=spec.max)
                         .id(id)
                         .step(spec.step)
@@ -308,16 +326,16 @@ fn show_row(props: &mut RowProps<'_>, ui: &mut Ui) {
                         .scrub_step(scrub_rate)
                         // Shift drags a tenth as far, as Lightroom's sliders do
                         .pointer_modifiers(DragModifiers::new(Some(DragModifier::Shift), None))
-                        // the product's whole-value grammar: +12 is absolute, either decimal separator, K or %
-                        .number_codec(
-                            NumberCodec::new(Reader::new(), usize::from(spec.decimals))
-                                .parse_with(move |text| super::typed_value(&number_spec, text)),
-                        )
+                        .number_codec(codec)
                         .scale(if spec.id == "wb.temp" { kelvin_scale(kelvin) } else { SliderScale::Linear })
                         .fill(false)
                         .tooltip(crate::i18n::tr(VALUE_HINT).to_owned())
                         .enabled(enabled)
                         .sizing(Sizing::FillWidth);
+                    if angle {
+                        // `+1.40°`: a sign on a turned angle, two decimals always, then the degree sign
+                        field = field.field_decimals(FieldDecimals::Fixed(2)).explicit_plus().unit("°".to_owned());
+                    }
                     if let Some(face) = face {
                         field = field.track_face(face);
                     }
@@ -429,7 +447,10 @@ fn publish(
     // the field has applied its commit or put its text back first, so nothing is lost.
     // (The framework's key stage takes the keys from egui's events; it still says which keys are down.)
     let keyed = key_went_down(ctx, "Enter", egui::Id::unique(("lc-slider-enter-down", spec.id)).with(row.salt))
-        | key_went_down(ctx, "Escape", egui::Id::unique(("lc-slider-escape-down", spec.id)).with(row.salt));
+        | key_went_down(ctx, "Escape", egui::Id::unique(("lc-slider-escape-down", spec.id)).with(row.salt))
+        // An Escape pressed and let go within one input batch (a quick tap, automation) is never among the keys down;
+        // the key stage still says the pass had an Escape that cancelled.
+        | craft::ui::runtime::keys::escape_mods(ctx).is_some();
     // On the opening release's pass the key arrives before the field has the focus: it gives the keyboard back on
     // the next pass, once the focus has landed.
     let pending_key = egui::Id::unique(("lc-slider-blur-pending", spec.id)).with(row.salt);
@@ -515,6 +536,10 @@ fn publish(
         }
         let hit = super::WidgetHit { enabled: if prefix == "sliderValue" { row.enabled && ui.is_enabled() } else { hit.enabled }, ..hit };
         super::register_hit(ctx, format!("{prefix}:{}", spec.id), target, hit);
+        // the Crop panel's angle was a field of its own, `cropAngleField`: the value part answers to that name too
+        if prefix == "sliderValue" && spec.id == CROP_ANGLE {
+            super::register_hit(ctx, "cropAngleField", target, hit);
+        }
         // `sliderField:` is the editor: it is there while a value is being typed, as the old field was
         if prefix == "sliderValue" && focus.is_some_and(|focus| focus.stop.text) && !giving_back {
             super::register_hit(ctx, format!("sliderField:{}", spec.id), target, hit);

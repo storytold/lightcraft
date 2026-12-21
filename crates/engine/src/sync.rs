@@ -330,6 +330,8 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
         match (c.duplicate.as_deref(), &c.error) {
             (Some("path"), _) => {}
             (Some(_), _) => changes.duplicates += 1,
+            // (a deleted photo's file, as the library has it: not new)
+            (None, None) if c.restore_refused.is_some() => {}
             (None, Some(_)) => changes.unreadable.push(c),
             // (a file only looked at in Local is not in the library yet: it is new)
             (None, None) => changes.new.push(ImportCandidate { existing: None, local: false, ..c }),
@@ -982,6 +984,8 @@ impl SyncCommit {
                 }
             }
             SyncStep::Sidecars(read) => {
+                // Only count kept profiles if the commit goes through, matching a failed nested command.
+                let before = s.take_kept_own_profile();
                 let mut ops = Vec::new();
                 for (id, path, sc) in read {
                     match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
@@ -989,10 +993,19 @@ impl SyncCommit {
                         Err(e) => report.failed.push((path, e.to_string())),
                     }
                 }
+                let noted = s.take_kept_own_profile();
+                for id in before {
+                    s.note_kept_own_profile(id);
+                }
                 let n = ops.len();
                 if n > 0 {
                     match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
-                        Ok(()) => report.read += n,
+                        Ok(()) => {
+                            for id in noted {
+                                s.note_kept_own_profile(id);
+                            }
+                            report.read += n;
+                        }
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }
                 }

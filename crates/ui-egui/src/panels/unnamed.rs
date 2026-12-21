@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::theme::Tokens;
+use craft::theme::TypeRole;
 
 /// One unnamed face: which photo and region, the box to show it by, and a suggested name.
 #[derive(Clone, Debug, PartialEq)]
@@ -288,8 +289,8 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     let waiting = list.is_waiting();
     let count = if list.total > list.faces.len() && !waiting { format!("{} of {}", list.faces.len(), list.total) } else { list.total.to_string() };
     let p = ui.painter();
-    p.text(at, Align2::LEFT_CENTER, "Unnamed faces", t.semibold(15.0), t.text);
-    p.text(pos2(right, at.y), Align2::RIGHT_CENTER, count, t.font(13.0), t.text_dim);
+    p.text(at, Align2::LEFT_CENTER, "Unnamed faces", Tokens::role(ui, TypeRole::Heading), t.text);
+    p.text(pos2(right, at.y), Align2::RIGHT_CENTER, count, Tokens::role(ui, TypeRole::Body), t.text_dim);
     let sub = if !list.ready && list.faces.is_empty() {
         "Turn on face recognition in Settings to find the faces in your photos.".to_string()
     } else if list.faces.is_empty() && app.caches.faces_pending > 0 {
@@ -303,7 +304,7 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     } else {
         "Click faces to select them, Shift-click for a range, then type a name.".to_string()
     };
-    let line = p.text(pos2(at.x, at.y + 24.0), Align2::LEFT_CENTER, &sub, t.font(12.0), t.text_dim);
+    let line = p.text(pos2(at.x, at.y + 24.0), Align2::LEFT_CENTER, &sub, Tokens::role(ui, TypeRole::Body), t.text_dim);
     if real {
         // the line is painted: this puts what it says in the accessibility tree
         ui.interact(line, ui.scope_id().with("unnamed-status"), egui::Sense::hover())
@@ -387,8 +388,14 @@ pub fn tile(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed, i: usize
     }
     if let Some(name) = &f.suggestion {
         p.rect_filled(strip, 0.0, Color32::from_black_alpha(165));
-        let label = super::people::fit(p, name, t.font(11.5), r.width() - 18.0);
-        p.text(pos2(r.left() + 5.0, strip.center().y), Align2::LEFT_CENTER, format!("{label}?"), t.font(11.5), Color32::from_gray(225));
+        let label = super::people::fit(p, name, Tokens::role(ui, TypeRole::Caption), r.width() - 18.0);
+        p.text(
+            pos2(r.left() + 5.0, strip.center().y),
+            Align2::LEFT_CENTER,
+            format!("{label}?"),
+            Tokens::role(ui, TypeRole::Caption),
+            Color32::from_gray(225),
+        );
     }
     if let (Some(a), Some(who)) = (&accept, &f.suggestion)
         && a.clicked()

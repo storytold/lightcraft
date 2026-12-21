@@ -312,6 +312,27 @@ fn copy_is_verified_against_the_probe_hash() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[cfg(windows)]
+#[test]
+fn copies_without_file_ids_check_the_path_and_clean_up_only_the_writer() {
+    use crate::import_move::finish_unidentified_copy;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    let dir = temp_dir("unidentified-copy");
+    let dst = dir.join("dest");
+    let moved = dir.join("moved");
+    let mut out = OpenOptions::new().read(true).write(true).create_new(true).open(&dst).unwrap();
+    out.write_all(b"photo").unwrap();
+    let out = finish_unidentified_copy(&dst, out, Ok(())).unwrap();
+    assert_eq!(fs::read(&dst).unwrap(), b"photo");
+    fs::rename(&dst, &moved).unwrap();
+    fs::write(&dst, b"other").unwrap();
+    assert!(finish_unidentified_copy(&dst, out, Ok(())).is_err());
+    assert_eq!(fs::read(&dst).unwrap(), b"other");
+    assert!(!moved.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A file replaced after Review Import probed it is not imported on the strength of the old probe:
 /// its copy no longer matches the probe's hash, so it's reported as failed and nothing is left.
 #[test]
@@ -828,6 +849,40 @@ fn a_move_keeps_the_original_when_its_backup_is_gone_before_the_end() {
     assert!(r["kept"][0]["reason"].as_str().unwrap().contains("no backup copy"), "{r}");
     assert!(card.join("a.png").is_file(), "the original stays: {r}");
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A synchronous Copy prepares the entire card before committing. Its verified outputs
+/// must not consume one descriptor each. Limit only the child running this test.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn copy_import_can_exceed_the_descriptor_limit() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    const CHILD: &str = "LIGHTCRAFT_TEST_COPY_DESCRIPTOR_LIMIT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::import_move::copy_import_can_exceed_the_descriptor_limit", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(String::from_utf8_lossy(&output.stdout).contains(CHILD), "the import child did not run");
+        return;
+    }
+    let mut limit = getrlimit(Resource::Nofile);
+    limit.current = Some(limit.current.unwrap_or(64).min(64));
+    setrlimit(Resource::Nofile, limit).unwrap();
+    let dir = super::TestDir::new("copy-descriptors");
+    let card = dir.join("card");
+    for i in 0..80 {
+        write_png(&card.join(format!("{i}.png")), i);
+    }
+    let mut s = session();
+    let p = json!({"paths":[card],"mode":"copy","destination":dir.join("dest"), "organize":"flat"});
+    let r = s.execute("library.import", &p).unwrap();
+    assert_eq!(len(&r, "failed"), 0, "{r}");
+    assert_eq!(len(&r, "imported"), std::fs::read_dir(card).unwrap().count());
+    println!("{CHILD}");
 }
 
 /// A rollback removes the files `place` made, and leaves one that another process put at the same path since (the

@@ -6,6 +6,7 @@
 //! overlays on the active photo's slide. Sliders change the settings in memory while dragged and
 //! save them when let go; text fields save when the edit ends (Return or leaving the field).
 
+use craft::theme::TypeRole;
 use egui::RichText;
 use lightcraft_engine::export::Anchor;
 use lightcraft_engine::slide_overlay::{
@@ -256,7 +257,7 @@ pub fn sections(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         hint(ui, t, "The export watermark, drawn on the photo and sized relative to it.");
     }
     for warning in app.session.slide_overlays.warnings() {
-        ui.label(RichText::new(warning).size(11.0).color(t.caution));
+        ui.label(RichText::new(warning).font(Tokens::role(ui, TypeRole::Caption)).color(t.caution));
     }
 }
 
@@ -465,7 +466,7 @@ fn text_overlays(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) -> bool
     let texts = app.session.slide_overlays.texts.clone();
     rows.prepare(app.session.library_generation(), &texts);
     ui.add_space(6.0);
-    ui.label(RichText::new(crate::i18n::tr("Text overlays")).font(t.semibold(11.5)).color(t.text));
+    ui.label(RichText::new(crate::i18n::tr("Text overlays")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
     let n = texts.len();
     for (i, o) in texts.iter().enumerate() {
         let Some(owner) = rows.ids.get(i).copied() else { continue };

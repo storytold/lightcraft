@@ -5770,6 +5770,7 @@ name = "lightcraft-catalog"
 version = "0.23.0"
 dependencies = [
  "chrono",
+ "craft-i18n",
  "crc32fast",
  "dhat",
  "libc",
@@ -5778,6 +5779,7 @@ dependencies = [
  "lightcraft-meta",
  "lightcraft-raw",
  "lightcraft-testkit",
+ "lightcraft-wincolor",
  "log",
  "proptest",
  "serde",

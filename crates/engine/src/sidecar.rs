@@ -185,6 +185,8 @@ pub struct SidecarData {
     pub city: Option<String>,
     pub state: Option<String>,
     pub country: Option<String>,
+    /// The position (`exif:GPSLatitude` / `exif:GPSLongitude`, signed degrees), when the packet has a valid one.
+    pub gps: Option<(f64, f64)>,
     pub alt_text: Option<String>,
     pub extended_description: Option<String>,
     pub keywords: Option<Vec<String>>,
@@ -251,6 +253,7 @@ pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, frame: lightcra
         city: m.city.clone(),
         state: m.state.clone(),
         country: m.country.clone(),
+        gps: lightcraft_catalog::rules::valid_gps(m.gps.as_ref().map(|g| (g.latitude, g.longitude))),
         alt_text: m.alt_text.clone(),
         extended_description: m.extended_description.clone(),
         keywords: (!m.keywords.is_empty() || !m.hierarchical_keywords.is_empty())
@@ -380,6 +383,10 @@ pub struct Merged {
     pub kept_own_profile: bool,
 }
 
+/// How far (in degrees, per axis) a sidecar's position may differ from the photo's and still be the same position:
+/// the XMP writer rounds to a millionth of a minute (about 1.7e-8°), so this covers it with room to spare.
+const GPS_SAME_DEGREES: f64 = 1e-7;
+
 /// Apply sidecar data to a photo record (the sidecar wins, except that a capture time embedded in
 /// the file is kept). The develop settings are read in the library's imported profiles `luts`
 /// ([`resolved_develop`]) and keep the camera rule ([`crate::presets::fit_profile`]): every read of a
@@ -429,6 +436,15 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, luts: &[crate::cmd::lut_profi
     if sc.scan_lens.is_some() || sc.scan_lens_make.is_some() {
         m.lens = sc.scan_lens.clone().unwrap_or_default();
         m.lens_make = sc.scan_lens_make.clone().unwrap_or_default();
+    }
+    // a position another app (or LightCraft, with auto-write) put in the sidecar; a sidecar without one leaves the
+    // photo's (from its file) as it is. The XMP writer rounds a position to a millionth of a minute (about 1.7e-8°), so
+    // a position within GPS_SAME_DEGREES of the photo's on both axes is the same position and the photo keeps its own.
+    if let Some((lat, lon)) = sc.gps {
+        let same = m.gps.is_some_and(|(a, b)| (a - lat).abs() <= GPS_SAME_DEGREES && (b - lon).abs() <= GPS_SAME_DEGREES);
+        if !same {
+            m.gps = sc.gps;
+        }
     }
     if let Some(marked) = sc.copyright_marked {
         m.copyright_status = lightcraft_catalog::CopyrightStatus::from_marked(Some(marked));
@@ -641,6 +657,8 @@ impl SidecarData {
         if other.country.is_some() {
             self.country = other.country;
         }
+        // (no `if` here: with the film-scan fields main added above, `override_with` is at the complexity limit)
+        self.gps = other.gps.or(self.gps);
         if other.alt_text.is_some() {
             self.alt_text = other.alt_text;
         }
@@ -1103,8 +1121,8 @@ pub const OWNED: &[&str] = &[
     "lc:*",
 ];
 
-/// Properties replaced only when LightCraft has a value (capture time; GPS, which LightCraft
-/// doesn't read from sidecars): otherwise the sidecar's own value stays. Anything else LightCraft
+/// Properties replaced only when LightCraft has a value (capture time; GPS, which a sidecar
+/// without one leaves as the file has it): otherwise the sidecar's own value stays. Anything else LightCraft
 /// writes (`xmp:CreatorTool`) goes only into new sidecars.
 pub const OWNED_IF_STATED: &[&str] = &["exif:DateTimeOriginal", "photoshop:DateCreated", "exif:GPSLatitude", "exif:GPSLongitude"];
 
@@ -2572,6 +2590,22 @@ mod tests {
         assert_eq!(q.meta, p.meta);
         assert_eq!((q.rating, q.flag, q.label), (p.rating, p.flag, p.label));
         assert_eq!(q.edited.as_deref(), Some("now"));
+    }
+
+    #[test]
+    fn a_sidecar_position_the_writer_rounded_leaves_the_photos_position_alone() {
+        // 48°51'29.6" from Exif: the writer's millionth-of-a-minute rounding reads back a slightly different f64
+        let mut p = photo();
+        p.meta.gps = Some((48.0 + 51.0 / 60.0 + 29.6 / 3600.0, 2.0 + 17.0 / 60.0 + 40.2 / 3600.0));
+        let sc = parse_sidecar(&sidecar_packet(&p, &lightcraft_catalog::Catalog::new()), crate::crs::Target::Rendered).unwrap();
+        let mut q = p.clone();
+        merge_into(&mut q, &sc, &[], "now");
+        assert_eq!(q.meta.gps, p.meta.gps);
+        // a sidecar that really moves the photo still wins
+        let mut moved = sc;
+        moved.gps = Some((48.86, 2.295));
+        merge_into(&mut q, &moved, &[], "now");
+        assert_eq!(q.meta.gps, Some((48.86, 2.295)));
     }
 
     #[test]

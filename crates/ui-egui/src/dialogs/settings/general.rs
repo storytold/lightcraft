@@ -31,7 +31,7 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
         choices(
             ui,
             "settingsStartup",
-            &[(StartupView::Last, "Last view"), (StartupView::Grid, "Photo Grid"), (StartupView::Detail, "Detail View")],
+            &[(StartupView::Last, "Last view"), (StartupView::Grid, "Grid"), (StartupView::Detail, "Detail View")],
             &mut app.ui.settings.startup_view,
         );
     });
@@ -88,7 +88,7 @@ pub(super) fn general_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens
     hint(
         ui,
         t,
-        "A missing photo is looked for at the same path on the other drives (another drive letter, or another disk under /media or /Volumes). A file there is relinked when its size and the capture time in its header match, or, with the whole-file comparison, when its content is the one the library knows. A file that can't be confirmed (taken at another time, on several drives, or for a photo from a Lightroom catalog that gave no size or content) is left for you to check with Locate. File ▸ Find Missing Photos on Other Drives runs it any time.",
+        "A missing photo is looked for at the same path on the other drives (another drive letter, or another disk under /media or /Volumes). A file there is relinked when its size and the capture time in its header match, or, with the whole-file comparison, when its content is the one the library knows. A file that can't be confirmed (taken at another time, on several drives, or for a photo from a Lightroom catalog that gave no size or content) is left for you to check with Locate. File → Find Missing Photos on Other Drives runs it any time.",
     );
 }
 

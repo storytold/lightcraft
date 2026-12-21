@@ -403,12 +403,17 @@ pub struct Photo {
     /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// Raw input and verified DNG output. A later replacement must not claim the old raw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dng_origin: Option<Box<(String, String)>>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded_lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     /// Database and lookup rules last used to read this raw without finding a profile or completing a partial one.
-    /// Empty until such a read. Opening the library skips that retry until the database or rules change (#3767).
+    /// An ordinary sweep skips a matching stamp (#3767). A pending replacement marker requests a retry
+    /// even for a complete database profile. A pending replacement and a miss from another database
+    /// can coexist. Empty when neither applies.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lens_checked: String,
     /// An Apple ProRAW carrying its camera's local tone mapping (DNG `ProfileGainTableMap`): new
@@ -521,6 +526,12 @@ pub fn preview_stamp_for(format: &str, preview_only: &Option<String>) -> String 
 }
 
 impl Photo {
+    /// An alias for finding the converted photo. Restore must still verify the DNG itself.
+    pub fn imported_raw_hash(&self) -> Option<&str> {
+        let (raw, output) = self.dng_origin.as_deref()?;
+        (self.copy_of.is_none() && self.content_hash.as_ref() == Some(output)).then_some(raw)
+    }
+
     /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps, plus an Import step
     /// ([`HistoryStep::start`]) at the bottom; the cursor moves with its step, or to the oldest step
     /// kept after the Import step when its own is dropped. Returns how many were dropped.
@@ -569,6 +580,7 @@ impl Photo {
             as_shot_wb: None,
             source_relative_wb: None,
             content_hash: None,
+            dng_origin: None,
             embedded_lens: None,
             lens_checked: String::new(),
             proraw_local_tone: false,
@@ -790,12 +802,28 @@ pub struct Album {
     /// hand (see [`crate::Catalog::album_children`]); `None`: listed by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
+    /// Custom Order: the photos in the order the user set by hand ([`crate::SortKey::Custom`],
+    /// format version 16). Only members; photos added later (not listed) follow in the order they
+    /// were added. Empty: no custom order yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub photo_order: Vec<PhotoId>,
 }
 
 impl Album {
     /// A regular (manual) album.
     pub fn new(id: AlbumId, name: impl Into<String>) -> Album {
-        Album { id, name: name.into(), parent: None, folder: false, photos: Vec::new(), cover: None, smart: None, quick: false, order: None }
+        Album {
+            id,
+            name: name.into(),
+            parent: None,
+            folder: false,
+            photos: Vec::new(),
+            cover: None,
+            smart: None,
+            quick: false,
+            order: None,
+            photo_order: Vec::new(),
+        }
     }
     pub fn is_smart(&self) -> bool {
         self.smart.is_some()

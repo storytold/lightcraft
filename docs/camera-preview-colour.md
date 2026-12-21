@@ -341,6 +341,10 @@ should come before the full file-local fit for these models is open until one is
 
 ## Smart previews and the look version
 
+**Before downgrading**, check that you can reconnect your originals. LightCraft includes the raw interpretation in Smart Preview names for RAW formats other than ORF, even for files such as DNGs that have no embedded preview. ORF previews keep their content-only name, which older builds can still find. Older builds that look up previews by file content alone cannot find the other files. First [restore the pre-upgrade catalog](catalog-persistence.md#going-back-to-an-older-version) if the older build cannot read the upgraded library. Reconnect originals and run Build Smart Previews for all RAW photos other than ORF, including DNGs, in the older build before going offline.
+
+**After upgrading**, cached renders, grid thumbnails and loupe previews of RAW photos other than ORF that open from their embedded JPEG are keyed by that interpretation too, so the ones cached before the upgrade no longer match and are drawn again once. This is the same one-time cache loss as a render cache version bump. Photos developed from their sensor data keep their cache hits. If such a photo's original is offline and it has no Smart Preview, its grid thumbnail and loupe preview cannot be redrawn until the original is reconnected.
+
 A smart preview keeps the result of the fit twice: the colour matrix is baked into its pixels and the tone and chroma curves are stored in its header. When the fit changes, a preview built earlier keeps the old look until it is rebuilt, and the render cache version does not reach it (renders are keyed on the library's files, proxies are files of their own).
 
 Version 27 introduced resolved-profile geometry for non-CR3 files. Version 28 extends it to eligible CR3s for file-local fits, pooled calibration and merge/DNG colour tags. Render cache version 89 invalidates thumbnails fitted with the earlier geometry. Existing Smart Previews keep the lens database identity recorded when their originals were decoded.
@@ -354,6 +358,11 @@ A proxy older than the constant is brought up to date by the existing Build Smar
 - Build Smart Previews does the same for the photos it is run on (`refreshed` in its result), whatever the marker says;
 - when the original can't be read (offline drive), the proxy and its curve are kept exactly as they are (`staleKept`). The old version in its header is the mark: the next Build Smart Previews with the original online rebuilds it. A rebuilt proxy carries the current version, so nothing is rebuilt twice. A proxy is only ever rebuilt from the original, never from another proxy;
 - the two never write the same proxy at once: each proxy is checked and written under one lock.
+
+Older RAW Smart Previews may have a content-only name. LightCraft can still use them when their stored decoder
+facts agree with the catalog. Without those facts, it cannot tell sensor data from the embedded JPEG. For an
+unusable preview, reconnect the original and choose **Build Smart Previews**. When the original is offline,
+the opening scan leaves the file in place and finishes so it need not scan the whole library on each open.
 
 A raw's proxy also holds the source its decode made, which the fit does not decide: previews of sensors too small to
 bin at preview size are demosaiced like full-size developments. `SOURCE_VERSION` in `crates/engine/src/smart.rs` is

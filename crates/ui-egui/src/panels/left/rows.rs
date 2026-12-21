@@ -1119,6 +1119,28 @@ fn show_side_list(ui: &mut egui::Ui, spec: &SideSpec<'_>, source: &SideRows) -> 
     if let Some(key) = &current_lead {
         ui.data_mut(|d| d.insert_temp(lead_id, key.clone()));
     }
+    // a double click on a row (not its triangle) goes to its photos: the
+    // list gives up the focus the press gave it, as after a click on a
+    // photo, so the arrows move between the photos, not through the list
+    let double = ui.input(|i| {
+        let pointer = &i.pointer;
+        let twice = pointer.button_double_clicked(egui::PointerButton::Primary);
+        if twice { pointer.interact_pos() } else { None }
+    });
+    let on_row = |at: Pos2| {
+        out.shown.iter().any(|row| {
+            let item = &source.rows[source.index[&row.key]];
+            let mut openers = row.openers.iter();
+            let on_triangle = openers.any(|(_, r)| r.rect.contains(at));
+            row.rect.contains(at) && item.fill.is_none() && !on_triangle
+        })
+    };
+    if focus_on_press && out.response.contains_pointer() && double.is_some_and(on_row) {
+        let focused = craft::ui::runtime::focus::focused_rec(ui.ctx());
+        if let Some(rec) = focused {
+            ui.memory_mut(|memory| memory.surrender_focus(rec.stop.root));
+        }
+    }
     let focused_key = out
         .response
         .has_focus()
