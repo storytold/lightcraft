@@ -21,61 +21,17 @@ mod hue_sat;
 mod look_fit;
 mod mono;
 mod pairs;
+pub(crate) use pairs::plausible_matrix;
 mod proxy;
 mod tone;
 
 #[cfg(test)]
-use colour::PROXY;
-#[cfg(test)]
 pub(crate) use colour::{PROFILE_PROXY, dng_colour, dng_tone_eligible};
-pub(crate) use colour::{file_local_look, starting_colour_tags, with_starting_colour};
 #[cfg(test)]
-pub(super) fn starting_colour_with(
-    raw: &mut RawImage,
-    fit: impl FnOnce(&RawImage, &CameraTransform) -> (Option<CameraLook>, bool),
-    monochrome: impl FnOnce(&RawImage, &CameraTransform) -> Option<CameraLook>,
-    dark: impl FnOnce(&RawImage, &CameraTransform) -> Option<CameraLook>,
-) -> (Xy, CameraTransform, Option<CameraLook>) {
-    let (xy, t, look) = colour::starting_colour_with(raw, fit, monochrome, dark);
-    fitted_white(xy, t, look)
-}
-
-/// [`colour::starting_colour`] recomputed at the white the fitted camera-to-working matrix
-/// (`look.matrix · t.matrix`) gives for the as-shot multipliers, so an accepted JPEG fit
-/// returns them with the fitted matrix rather than the fallback model they were fitted on.
-/// A tone-only look carries the identity matrix and keeps its colour on the transform, so
-/// its white is the transform's white already; the hue/saturation table and tone curve stay
-/// with the look.
-pub(crate) fn starting_colour(
-    raw: &mut RawImage,
-    bytes: &[u8],
-    lens: Option<&LensGeometry>,
-    embedded: Option<&lightcraft_develop::EmbeddedLens>,
-) -> (Xy, CameraTransform, Option<CameraLook>) {
-    let (xy, t, look) = colour::starting_colour(raw, bytes, lens, embedded);
-    fitted_white(xy, t, look)
-}
-
-/// Fold the look's fitted matrix into the transform once the fit is accepted.
-///
-/// The look's matrix acts on balanced camera RGB. The as-shot white is derived from the
-/// camera's own neutral through the camera model (t.matrix * diag(t.wb)) WITHOUT the look
-/// matrix, because the look matrix is a hue/saturation correction that preserves neutrals
-/// (like a DNG ProfileHueSatMap). The transform stores the camera model at that white;
-/// the loader and DNG writer apply the look's matrix on top, so it is applied exactly once.
-fn fitted_white(xy: Xy, mut t: CameraTransform, look: Option<CameraLook>) -> (Xy, CameraTransform, Option<CameraLook>) {
-    let Some(mut look) = look else { return (xy, t, None) };
-    if look.matrix == Mat3::IDENTITY {
-        return (xy, t, Some(look));
-    }
-    // Fold the fitted matrix into the transform so the loader applies it exactly once.
-    // The look matrix acts on balanced camera RGB; the transform's matrix does too.
-    // Multiply look.matrix into t.matrix and clear it from the look.
-    t.matrix = look.matrix.mul(&t.matrix);
-    look.matrix = Mat3::IDENTITY;
-    (xy, t, Some(look))
-}
-
+use colour::{PROXY, starting_colour_at, starting_colour_with};
+pub(crate) use colour::{
+    correspondence_correction, file_local_look, starting_colour, starting_colour_at_file_gain, starting_colour_tags, with_starting_colour,
+};
 pub(crate) use hue_sat::HueSat;
 #[cfg(test)]
 use hue_sat::{MIN_LUMINANCE_KEPT, NO_LUMINANCE_KEPT, fit_hue_sat, hue_saturation, restore_weight};
@@ -83,22 +39,26 @@ use hue_sat::{MIN_LUMINANCE_KEPT, NO_LUMINANCE_KEPT, fit_hue_sat, hue_saturation
 pub(crate) use look_fit::fit_preview;
 #[cfg(test)]
 use look_fit::{
-    FIT_PREVIEW_MAX_PIXELS, SENSOR_CLIP, at_most, clips_more, correct_vignetting, fit_look, fit_look_with, sony_dro_off_tone, with_dro_off_tone,
+    FIT_PREVIEW_MAX_PIXELS, ProxyFrame, SENSOR_CLIP, at_most, camera_vignetting_amount, clips_more, correct_vignetting, fit_dng_tone, fit_look,
+    fit_look_with, fit_preview_with, measured_colour, sony_dro_off_tone, vignetting_gains, with_dro_off_tone, with_pooled_tone, with_profile_colour,
     without_clipped,
 };
 #[cfg(test)]
 use mono::{fit_dark_tone, fit_tone_only, monochrome, monochrome_look, to_prophoto};
 #[cfg(test)]
 use pairs::{
-    Attempt, Pairs, TONE_FITS, collect_pairs, colour_pair, displayed, fit_attempt, fit_pairs, fit_pairs_ordered, fit_pairs_with, fit_partial,
-    fit_tone_with_shadows, luma, rank_correlation_ties, search_ordered,
+    Attempt, Pairs, TONE_FITS, ToneExtras, collect_pairs, colour_pair, displayed, fit_attempt, fit_pairs, fit_pairs_ordered, fit_pairs_with,
+    fit_partial, fit_partial_on, fit_partial_with, fit_tone_choices, fit_tone_with_shadows, jpeg_clipped, luma, rank_correlation_ties,
+    search_ordered,
 };
+#[cfg(test)]
 pub(crate) use proxy::LensGeometry;
 #[cfg(test)]
 use proxy::{
-    Cr3Framing, MIN_PREVIEW_FRACTION, alignment, estimate_cr3_framing, into_lens_geometry, proxies, reference_at, sensor_proxy, structure_agrees,
+    Cr3Framing, MIN_PREVIEW_FRACTION, THIN_TOLERANCE, alignment, estimate_cr3_framing, extend_tone, into_lens_geometry, proxies, reference_at,
+    samples_from_proxies, sensor_proxy, structure_agrees,
 };
-pub(crate) use proxy::{fit_profile, lens_geometry, profile_pairs};
+pub(crate) use proxy::{fit_profile, fit_profile_tone, lens_geometry, profile_samples};
 #[cfg(test)]
 use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 
@@ -130,7 +90,32 @@ use tone::{HighlightCheck, ToneFit, fit_tone, fit_tone_conditional, highlights};
 /// 13: the sensor proxy of every per-file fit gets the embedded vignetting correction the render applies (Fujifilm
 /// RAF; other makes with a lens database), so the render no longer applies it twice, at the position a lens warp samples;
 /// the warped candidate's alignment leaves out the pixels outside the sensor instead of reading them as black.
-pub const LOOK_VERSION: u32 = 13;
+/// 14: bundled camera profiles also match the Nikon model spellings that differ in case, spacing or the Z8 alias,
+/// so previews made without the profile are rebuilt.
+/// 15: a photo no look fits keeps its camera profile's colour instead of the neutral fallback.
+/// 16: a camera profile's pooled tone curve continues a photo's own past what its JPEG showed.
+/// 17: only a look with the profile's colour continues along its pooled tone curve.
+/// 18: continuing a photo's curve keeps it as it was where its JPEG taught it (`thinned_knots`).
+/// 26: a lens database's vignetting correction reaches the sensor proxy only in the share the camera JPEG shows
+/// (`camera_vignetting_amount`, ranked within chromaticity classes), not whole: JPEGs that show less of it fitted looks too
+/// dark, with skewed colour. The same for a DNG's tone fit; a CR3 proxy gets the gain where its framed pixels come from.
+/// 27: geometry-gated external lens and camera framing for JPEG calibration correspondences.
+/// 28: a fitted matrix whose rows aren't led by their own channel is refused (#3973).
+/// 29: resolved lens geometry can align CR3 camera-JPEG colour and tone samples against the existing framing fallback.
+/// 30: the bundled NIKON D780, D750 and D90 profiles.
+/// 31: the conditional-median tone fallback is refused when its pooling holds more than half a stop of the scene at
+/// one level (`tone::MAX_POOLED_STOPS`).
+/// 32: a look fitted to the camera JPEG is fitted and rendered at unit gain, without the file's baseline exposure on
+/// it (a Fujifilm RAF's `RawExposureBias`, +0.72 EV on an X-T50), so the fit keeps the brightest unclipped pixels.
+/// 33: a fitted matrix that tints grey by more than MAX_NEUTRAL_TINT is refitted with the smallest neutral anchor that brings grey back (#5230).
+/// 34: allow a well-measured minority colour to determine the per-photo matrix (#4972).
+/// 35: older Nikon NEFs (D70) are fitted with the as-shot white balance the decoder now reads (#6035).
+/// 36: highly saturated camera JPEG pixels can be left out of the per-photo tone fit (#4898).
+/// 37: retry the partial look with unclipped bright pairs (#631). Check clipping in the decoded JPEG's colour space
+/// and keep the retry's holdouts out of chroma training.
+/// 38: a partial look of a model with measured spectral matrices and no camera profile takes their colour instead of
+/// the generic one, and keeps the generic partial look when that misses the gates.
+pub const LOOK_VERSION: u32 = 38;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
@@ -142,74 +127,3 @@ pub(crate) struct CameraLook {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod fitted_matrix_test {
-    use super::*;
-
-    /// An accepted JPEG fit supplies the camera's real colour matrix (for a CR2, fitted from the
-    /// embedded JPEG by `fit_preview`): the fitted look's matrix is kept separate from the transform
-    /// and applied exactly once by the loader/DNG writer. The as-shot white and transform remain
-    /// those of the camera model (fallback or spectral); the look matrix corrects hue/saturation
-    /// without shifting the white point.
-    #[test]
-    fn starting_colour_uses_fitted_matrix() {
-        let area = lightcraft_raw::Rect::new(0, 0, 2, 2);
-        let mut raw = RawImage {
-            format: RawFormat::Cr2,
-            width: 2,
-            height: 2,
-            cpp: 1,
-            data: lightcraft_raw::RawData::U16(vec![0; 4]),
-            cfa: None,
-            bits: 14,
-            black: Default::default(),
-            white: vec![16383.0],
-            active_area: area,
-            crop: area,
-            orientation: Default::default(),
-            color: ColorData::default(),
-            wb_multipliers: Some([2.0, 1.0, 1.5]),
-            linearized: false,
-            pixel_aspect: 1.0,
-            opcodes: Default::default(),
-            metadata: lightcraft_raw::Metadata {
-                make: Some("Canon".to_owned()),
-                model: Some("Canon EOS 5D Mark IV".to_owned()),
-                ..Default::default()
-            },
-            lens_metadata: Default::default(),
-        };
-        let fallback_xy = lightcraft_raw::color::as_shot_white_xy(&raw);
-        let fallback_t = lightcraft_raw::color::camera_transform(&raw, fallback_xy);
-        assert!(fallback_t.matrix_is_fallback, "a CR2 without matrices starts on the fallback model");
-        let fitted = CameraLook {
-            matrix: Mat3([[1.6, -0.4, -0.2], [-0.2, 1.4, -0.2], [0.0, -0.3, 1.3]]),
-            tone: CameraTone::new(std::array::from_fn(|i| {
-                let x = 0.006 * 1.13f32.powi(i as i32);
-                [x, x]
-            }))
-            .unwrap(),
-            hue_sat: None,
-        };
-        let fitted_clone = fitted.clone();
-        let (xy, t, look) = starting_colour_with(
-            &mut raw,
-            |_, t| {
-                assert!(t.matrix_is_fallback, "the fit sees the raw on the fallback model");
-                (Some(fitted_clone), false)
-            },
-            |_, _| panic!("no black-and-white JPEG fit after an accepted fit"),
-            |_, _| panic!("no dark tone fit after an accepted fit"),
-        );
-        // The fitted matrix is folded into t.matrix; look.matrix becomes IDENTITY.
-        assert_eq!(look.as_ref().map(|l| l.matrix), Some(Mat3::IDENTITY), "look matrix cleared to identity");
-        // The transform matrix is the fitted matrix multiplied by the fallback matrix.
-        let expected_matrix = fitted.matrix.mul(&fallback_t.matrix);
-        assert_eq!(t.matrix, expected_matrix, "transform matrix is fitted * fallback");
-        // White balance and white point unchanged (look matrix is neutral-preserving).
-        assert_eq!(xy, fallback_xy, "as-shot white unchanged by neutral-preserving look matrix");
-        assert_eq!(t.wb, fallback_t.wb, "white balance unchanged");
-        assert_eq!(t.white_xy, xy, "transform is at the white it was computed for");
-    }
-}

@@ -13,3 +13,33 @@ All 17 shipped non-English catalogs contain the new labels. The normal CI, persp
 ## Regression coverage
 
 The standard-library-only `display_names` integration tests scan production Rust string literals for the retired display names and preserve explicit compatibility exceptions. They also test identifier, comment and raw-string handling. These focused checks do not replace application or visual testing.
+
+## Import backup copy
+
+The import dialog's option to copy each imported file to a second folder is labelled **Backup to**, and its parameter is `backup`. Both are ordinary descriptive words for what the option does: it keeps a backup copy. The label does not use another photo library's name for its version of this option. Checked 2026-11-27 against the naming standard's names list; no trademark search was run, since the label is plain descriptive wording.
+
+## Temp slider scale
+
+The setting that spreads the Kelvin Temp slider is labelled **Temp slider scale**, with the choices **Standard**, **Logarithmic** and **Even in mireds**. Each is an ordinary descriptive word for how the track is spread. The stored value of Standard stays `lightroom`: an internal name, not shown. No trademark search was run, since the labels are plain descriptive wording.
+
+## Scope colour spaces
+
+The scopes' colour space choice (#5362) labels its spaces **sRGB**, **Display P3**, **Adobe RGB (1998) compatible** and **Rec. 2020**, the labels the export dialog's colour spaces already use; a scope's header names the space shortly as **Adobe RGB (1998)**, never the bare "Adobe RGB". These are names of colour spaces we render into, not names of our feature: `standards/naming.md` lists Adobe RGB (1998) as a compatibility name that may stay, and Display P3 and Rec. 2020 are the interchange names of those spaces (ICC profiles, CSS `display-p3`, ITU-R BT.2020). The feature itself is called **Color Space**, plain descriptive wording. Checked 2026-12-12 against the naming standard's rules and names list; no trademark search was run, since no new feature name is introduced.
+
+## Crop to Frame
+
+The Convert Negative panel's button that crops a film scan to its exposed frame is labelled **Crop to Frame**, and its command is `crop.toFilmFrame`. Both are plain descriptive words for what it does: it crops to the frame of the film. They do not use another product's name for a similar function. Checked 2026-12-16 against the naming standard's rules and names list; no trademark search was run, since no product name is used.
+
+The Crop to Frame choices are labelled **Film format** (Auto, 35 mm, Half frame, Panoramic, 6×4.5, 6×6, 6×7, 6×8, 6×9) and **Method** (Auto, Film holder, Picture), with the command parameters `format` and `method`. The format labels are the film sizes (35 mm and 120 film, frame dimensions in centimeters) and the methods say what the detector reads: the holder around the film, or the picture. No other company's feature or product name is used. Checked 2026-12-16 against the naming standard's rules and names list; no trademark search was run, since no product name is used.
+
+## Convert Negative toning controls
+
+The Convert Negative panel's Advanced controls for the film model are labelled **Border**, **Color Separation**, **Highlight Hue**, **Highlight Amount**, **Highlight Reach**, **Shadow Hue**, **Shadow Amount**, **Shadow Reach**, **Mid-tone Hue**, **Mid-tone Amount**, **Highlight Roll-off** and **Shadow Roll-off** (under the small headings Highlight Tint, Shadow Tint and Mid-tone Tint). They are plain descriptive words for what each control does to the film model (the measurement border, the colour separation before the tone curve, the colour of the toning, how far it reaches, the roll-off into white and black). Checked 2026-12-16 against the naming standard's rules; no trademark search was run, since no product name is used.
+
+## Film fields
+
+The three metadata fields for scanned film (#5897) are labelled **Film stock**, **Film camera** and **Film lens**, in an Info panel group labelled **Film**, with a **Film stock from library** (and camera, lens) menu under each field. The stored ids are `filmStock`, `filmCamera` and `filmLens`, and the XMP properties `lc:filmStock`, `lc:filmCamera` and `lc:filmLens`. Each label is the plain word for what the field records. Checked 2026-12-16 against the naming standard's rules and names list; no trademark search was run, since no product or feature name is used. The export option that writes the film camera and lens as the file's camera and lens is labelled **Film camera and lens in Exif** (`filmCameraAsExif`); Exif is the name of the metadata standard the fields belong to, not a product name.
+
+## Measure Selection as a Roll and Negative Measurement
+
+The button that measures several selected scans of film negatives together (#5780) is labelled **Measure Selection as a Roll**, and the settings group that holds a scan's measurement in the copy, paste, sync and preset checklists is **Negative Measurement** (its partner is **Convert Negative**). Both are plain descriptive words for what they do: a roll is a roll of film, and the measurement is the scan's measurement. They use no other product's feature name. Checked 2026-12-16 against the naming standard's rules; no trademark search was run, since no product name is used.
