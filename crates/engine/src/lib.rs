@@ -103,6 +103,7 @@ mod sync_same;
 pub mod text;
 pub mod tracklog;
 pub mod trash;
+pub mod trash_job;
 mod view;
 pub mod walk;
 
@@ -282,8 +283,19 @@ pub struct UndoEntry {
     pub(crate) stem_shares: rename::StemShares,
     /// Session-only selection displaced by removing photos from the displayed album.
     album_selection: Option<Box<(lightcraft_catalog::AlbumId, Selection)>>,
+    /// Files to put back from the Trash (undo), or to move there again (redo), once `op` is
+    /// applied: a step of `photo.trashFiles`.
+    pub(crate) trash: Option<trash::TrashStep>,
     /// The file bytes changed in a verified lossless DNG conversion, but its sensor data was kept.
     pub(crate) preserve_faces: Option<Arc<ConversionHashes>>,
+}
+
+/// An undo or redo step's label, with what could not be done about its files.
+fn noted(label: String, note: Option<String>) -> String {
+    match note {
+        Some(note) => format!("{label} ({note})"),
+        None => label,
+    }
 }
 
 /// The one photo an undo step changes, when it changes exactly one through its edit, rating, flag,
@@ -635,6 +647,8 @@ pub struct Session {
     pub media: media::MediaCache,
     /// Current time provider (ISO 8601); injectable for tests and wasm.
     pub clock: Box<dyn Fn() -> String + Send>,
+    /// The Trash `photo.trashFiles` moves files to (the system's; tests use one of their own).
+    pub trash: std::sync::Arc<dyn trash::Bin>,
     depth: u32,
     /// [`Session::start_waiting`] is starting tasks (the commands it runs don't start more themselves).
     starting_waiting: bool,
@@ -887,6 +901,7 @@ impl Session {
             pending_log: Vec::new(),
             media: media::MediaCache::default(),
             clock: Box::new(|| "2026-09-30T12:00:00".to_string()),
+            trash: std::sync::Arc::new(trash::SystemBin),
             depth: 0,
             starting_waiting: false,
             active_mask: None,
@@ -1270,6 +1285,7 @@ impl Session {
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            trash: None,
             stem_shares: rename::StemShares::new(),
             album_selection,
             preserve_faces,
@@ -1596,7 +1612,10 @@ impl Session {
         }
         let Some(entries) = self.undo.get(self.undo.len() - n..) else { return };
         // Folder moves, partially applied file steps and lossless conversions stay on their own.
-        if entries.iter().any(|e| e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces.is_some()) {
+        // (and so do steps that moved files to the Trash: their undo is file work too)
+        if entries.iter().any(|e| {
+            e.folder.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || e.preserve_faces.is_some() || e.trash.is_some()
+        }) {
             return;
         }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };
@@ -1608,6 +1627,7 @@ impl Session {
             folder: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            trash: None,
             stem_shares,
             album_selection: None,
             preserve_faces: None,
@@ -1738,6 +1758,9 @@ impl Session {
             self.step_kept(before);
             return Err(err);
         }
+        // (a `photo.trashFiles` step brings its files back too, as an undo does; what could not come back is
+        // not an error here: those photos show as missing)
+        let _ = self.trash_step(e.trash.as_ref());
         // Dropping the queued step, rather than logging its reversal after it, keeps a write cut short (a crash, a full
         // disk) from saving the step without its reversal: each op is its own record in the log.
         match step.pending.filter(|at| at.saturating_add(1) == self.pending_log.len()) {
@@ -1756,6 +1779,28 @@ impl Session {
     fn apply_silent(&mut self, op: Op) -> Result<()> {
         self.apply_catalog(op)?;
         Ok(())
+    }
+
+    /// The file work of a `photo.trashFiles` step being undone or redone, once its catalog op is
+    /// applied: files come back from the Trash, or go there again. Returns the step that
+    /// reverses it and what could not be done (the catalog step stands either way: a photo
+    /// whose file did not come back shows as missing).
+    fn trash_step(&self, step: Option<&trash::TrashStep>) -> (Option<trash::TrashStep>, Option<String>) {
+        let Some(step) = step else { return (None, None) };
+        let bin = self.trash.clone();
+        let library = trash_job::LibraryHolds::new(self);
+        let ran = step.run(bin.as_ref(), &|sidecar| library.holds(sidecar));
+        // (a file that did not come back is left alone: it is checked again as any other)
+        self.files_found(&ran.back);
+        (Some(ran.next), ran.note)
+    }
+
+    /// Files put back where they were: they are there now, whatever was cached about them (a
+    /// photo whose file the sweep found gone is not missing any more).
+    pub(crate) fn files_found(&self, paths: &[std::path::PathBuf]) {
+        for path in paths.iter().filter_map(|p| p.to_str()) {
+            self.media.availability.found(path);
+        }
     }
 
     pub fn undo_step(&mut self) -> Result<String> {
@@ -1777,6 +1822,7 @@ impl Session {
                 return Err(err);
             }
         };
+        let (trash, note) = self.trash_step(e.trash.as_ref());
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         self.show_undone(&e.op);
         self.reconcile_view();
@@ -1788,11 +1834,12 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            trash,
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
             preserve_faces: e.preserve_faces.clone(),
         });
-        Ok(e.label)
+        Ok(noted(e.label, note))
     }
 
     /// The step that takes back what an undo or redo step (`e`) left in the catalog when it failed part-way
@@ -1818,6 +1865,8 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: e.stem_shares.clone(),
             album_selection: None,
+            // (the files stay where they are, as a folder does)
+            trash: None,
             preserve_faces: e.preserve_faces.clone(),
         })
     }
@@ -1883,6 +1932,7 @@ impl Session {
                 return Err(err);
             }
         };
+        let (trash, note) = self.trash_step(e.trash.as_ref());
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
         // white balance from before the redo back)
@@ -1897,11 +1947,12 @@ impl Session {
             folder: e.folder.as_ref().map(FolderMove::reversed),
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            trash,
             stem_shares: std::mem::take(&mut e.stem_shares),
             album_selection,
             preserve_faces: e.preserve_faces.clone(),
         });
-        Ok(e.label)
+        Ok(noted(e.label, note))
     }
 
     /// After an undo or redo that changed one photo (its edit, rating, flag, label, metadata or
