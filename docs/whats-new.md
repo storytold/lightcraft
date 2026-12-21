@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Undo after the first Custom Order move
+- Dragging photos in an album while another sort is on switches the view to Custom Order. Undoing that move now also
+  brings back the sort that was shown before it, so the album looks as it did before the drag; redo switches to Custom
+  Order again. A sort chosen after the move stays (issue #6373).
+
 ### Lightroom catalog imports clear stale edits
 
 - When the import applies an edited photo's catalog develop settings, omitted sliders, masks and crop return to
