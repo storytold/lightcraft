@@ -236,6 +236,7 @@ fn imported_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     if let Some((text, failed)) = ui.data(|d| d.get_temp::<(String, Vec<String>)>(news_id())) {
         let r = ui.label(RichText::new(text).size(11.5).color(if failed.is_empty() { t.text_label } else { t.caution }));
         register(ui, "settings:cameraProfileNews", r.rect);
+        live(ui, &r);
         for f in failed.iter().take(5) {
             ui.label(RichText::new(f).size(11.0).color(t.text_dim));
         }
@@ -395,6 +396,7 @@ fn imported_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 RichText::new(crate::i18n::tr_format!("{n} camera profiles from the folders are hidden", n = hidden)).size(11.5).color(t.text_dim),
             );
             register(ui, "settings:hiddenCameraProfiles", r.rect);
+            live(ui, &r);
             let b = ui.button(crate::i18n::tr("Show Them Again"));
             register(ui, "button:showHiddenCameraProfiles", b.rect);
             show_hidden = b.clicked();
@@ -479,10 +481,12 @@ fn folders_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         };
         let r = ui.label(text);
         register(ui, "settings:folderProfileCount", r.rect);
+        live(ui, &r);
         let failed = report["failedCount"].as_u64().unwrap_or(0);
         if failed > 0 {
             let r = ui.label(RichText::new(crate::i18n::tr_format!("{n} unreadable", n = failed)).color(t.caution));
             register(ui, "settings:folderProfileFailed", r.rect);
+            live(ui, &r);
             let tip: Vec<String> = report["failed"]
                 .as_array()
                 .map(|a| a.iter().take(10).filter_map(|f| Some(format!("{}: {}", f["path"].as_str()?, f["error"].as_str()?))).collect())
@@ -562,4 +566,10 @@ fn folders_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             register(ui, "settings:folderProfileForActive", r.rect);
         });
     }
+}
+
+/// Make `r`, a status that changes away from where the user is (a scan finishes, an import ends, profiles are hidden),
+/// a polite live region: a screen reader says its new text without taking focus.
+fn live(ui: &egui::Ui, r: &egui::Response) {
+    ui.ctx().accesskit_node_builder(r.id, |node| node.set_live(egui::accesskit::Live::Polite));
 }
