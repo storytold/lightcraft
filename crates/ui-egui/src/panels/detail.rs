@@ -1977,7 +1977,14 @@ pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response,
         app.ui.zoom_anim = true;
     }
     if zoomed && resp.dragged() {
-        pan_image(app, canvas, img, resp.drag_delta());
+        let pan = app.ui.pan;
+        let delta = resp.drag_delta();
+        pan_image(app, canvas, img, delta);
+        if delta != egui::Vec2::ZERO && app.ui.pan != pan && resp.dragged_by(egui::PointerButton::Primary) {
+            // The render requests for this frame used the old pan. Hold them when the new pan is drawn.
+            app.size_hold.extend(resp.ctx.input(|i| i.time));
+            resp.ctx.request_repaint();
+        }
     }
 }
 

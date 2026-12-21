@@ -324,7 +324,7 @@ fn probe(backends: Backends, compose_window: bool) -> Result<WgpuSetupExisting, 
 }
 
 /// wgpu's default handler for errors outside an error scope panics ("Handling wgpu errors as
-/// fatal by default"); this one logs.
+/// fatal by default"). Log them until the compute renderer adopts the device.
 pub fn install_error_handler(device: &wgpu::Device) {
     device.on_uncaptured_error(std::sync::Arc::new(|e| log::error!("window: wgpu error: {e}")));
 }
