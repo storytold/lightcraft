@@ -101,8 +101,9 @@ thread_local! {
     static FALLBACK_PUBLISHES: Cell<u64> = const { Cell::new(0) };
     #[cfg(all(test, unix))]
     static NO_FULL_FLUSH: Cell<bool> = const { Cell::new(false) };
+    /// Plain `fsync` fallbacks on regular files (not folders: `sync_dir` uses `sync_file` too).
     #[cfg(all(test, unix))]
-    static PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
+    static FILE_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How many file and folder syncs this module made **on the calling thread** (for tests: a
@@ -147,7 +148,9 @@ fn full_flush_unsupported(e: &io::Error) -> bool {
 #[cfg(unix)]
 fn plain_fsync(f: &File) -> io::Result<()> {
     #[cfg(test)]
-    PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+    if f.metadata().is_ok_and(|m| m.is_file()) {
+        FILE_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+    }
     loop {
         match rustix::fs::fsync(f) {
             Err(rustix::io::Errno::INTR) => continue,
@@ -874,16 +877,20 @@ mod tests {
         let d = temp("nofullflush");
         let p = d.join("repro.xmp");
         fs::write(&p, b"old").unwrap();
-        let fsyncs = PLAIN_FSYNCS.with(Cell::get);
+        let file_fsyncs = || FILE_PLAIN_FSYNCS.with(Cell::get);
+        let before = file_fsyncs();
         NO_FULL_FLUSH.with(|c| c.set(true));
         let replaced = write_atomic(&p, b"new sidecar");
+        let after_replace = file_fsyncs();
         let created = write_new(&d.join("repro.dng"), b"dng");
+        let after_create = file_fsyncs();
         NO_FULL_FLUSH.with(|c| c.set(false));
         replaced.unwrap();
         created.unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"new sidecar");
         assert_eq!(names(&d), vec!["repro.dng", "repro.xmp"], "no temp file left");
-        assert!(PLAIN_FSYNCS.with(Cell::get) > fsyncs, "flushed with fsync, not left unflushed");
+        assert!(after_replace > before, "the replaced sidecar was flushed with fsync, not left unflushed");
+        assert!(after_create > after_replace, "the new file was flushed with fsync, not left unflushed");
         let _ = fs::remove_dir_all(&d);
     }
 
