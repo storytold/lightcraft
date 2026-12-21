@@ -735,7 +735,10 @@ fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str
         r
     });
     if let Some(edit) = edit.filter(|edit| edit.text != edit.start || edit.clears()) {
-        let _ = app.run("photo.setMeta", json!({"ids": edit.targets.as_ref(), key: edit.text}));
+        // a refused edit (a country code that isn't two letters) says why instead of silently reverting
+        if let Err(e) = app.run("photo.setMeta", json!({"ids": edit.targets.as_ref(), key: edit.text})) {
+            app.toast_error(ui.ctx(), e);
+        }
     }
     ui.add_space(Env::of(ui).tokens.space.gap.section);
 }

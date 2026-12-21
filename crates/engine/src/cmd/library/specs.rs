@@ -1012,12 +1012,14 @@ pub fn specs() -> Vec<CommandSpec> {
                         },
                         Some(_) => return Err(bad("photo.setMeta", "gps is \"lat, lon\", [lat, lon] or null")),
                     };
-                    let country_code = match str_param(p, "countryCode") {
-                        Some(t) => Some(
+                    // absent: left alone; "" clears; anything but a string is refused before any photo changes
+                    let country_code = match p.get("countryCode") {
+                        None => None,
+                        Some(Value::String(t)) => Some(
                             lightcraft_catalog::Meta::country_code_of(t)
                                 .ok_or_else(|| bad("photo.setMeta", format!("countryCode `{t}`: two letters (ISO 3166-1, e.g. FR)")))?,
                         ),
-                        None => None,
+                        Some(_) => return Err(bad("photo.setMeta", "countryCode is two letters (ISO 3166-1, e.g. FR), or \"\" to clear")),
                     };
                     let status = match str_param(p, "copyrightStatus") {
                         Some(t) => Some(
