@@ -238,7 +238,7 @@ pub fn may_close(app: &mut LightcraftApp) -> bool {
 pub(crate) fn poll_trash_quit(app: &mut LightcraftApp) {
     const STALL_SECONDS: f64 = 5.0;
     let Some(since) = app.quit_waiting_for_trash else { return };
-    if app.trash_run.is_none() {
+    if app.trash_run.is_none() && !app.session.trash_busy() {
         app.quit_waiting_for_trash = None;
         if matches!(app.quit_prompt, Some(QuitPrompt::TrashStalled(_))) {
             app.quit_prompt = None;

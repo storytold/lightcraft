@@ -13,13 +13,13 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use lightcraft_catalog::{PhotoId, Source};
 use lightcraft_engine::EngineError;
 use lightcraft_engine::activity::{Cancel, TaskGuard};
-use lightcraft_engine::trash_job::{FileMarks, Survey, TrashPlan, TrashWork};
+use lightcraft_engine::trash_job::{FileMarks, HistoryDone, HistoryFiles, Survey, TrashPlan, TrashWork};
 use serde_json::Value;
 
 use crate::LightcraftApp;
@@ -389,12 +389,48 @@ fn received(app: &mut LightcraftApp, ctx: &egui::Context, msg: Msg) {
     }
 }
 
-/// Delay a normal quit until frame polling can settle the cancelled run.
+/// The file work of an Undo (`undo`) or Redo of a Move Files to Trash step, off the window's
+/// thread, under a row in the activity stack (the row has no ✕: the work can't stop half-way).
+/// The step's history entry waits for it; the library records what reverses it when it reports back.
+pub(crate) fn start_history(app: &mut LightcraftApp, files: HistoryFiles, undo: bool) {
+    let label = if undo { "Putting files back from the Trash" } else { "Moving files to the Trash" };
+    // (kept here until the worker takes it, so that a thread that can't start doesn't leave the entry waiting)
+    let slot = Arc::new(Mutex::new(Some(files)));
+    let worker = slot.clone();
+    let work = move || worker.lock().ok().and_then(|mut files| files.take()).map(HistoryFiles::run);
+    let spawned = crate::tasks::spawn(app, label, Some("trashHistory"), work, |app, _, done| {
+        if let Some(done) = done {
+            finish_history(app, done);
+        }
+    });
+    if spawned.is_err()
+        && let Some(files) = slot.lock().ok().and_then(|mut files| files.take())
+    {
+        finish_history(app, files.run());
+    }
+}
+
+/// Record what the file work of an Undo or Redo did, and say what could not be done.
+fn finish_history(app: &mut LightcraftApp, done: HistoryDone) {
+    if let Some(note) = done.finish(&mut app.session) {
+        let until = app.tick_now() + 12.0;
+        app.ui.toast = Some((tr(&note).to_string(), until, None));
+    }
+}
+
+/// Delay a normal quit until frame polling can settle the cancelled run (or the file work of an
+/// Undo or Redo, which is short and does not stop).
 pub(crate) fn defer_quit(app: &mut LightcraftApp) -> bool {
     if app.quit_force_trash {
         return false;
     }
-    let Some(run) = &app.trash_run else { return false };
+    let Some(run) = &app.trash_run else {
+        if !app.session.trash_busy() {
+            return false;
+        }
+        app.quit_waiting_for_trash = Some(app.tick_now());
+        return true;
+    };
     run.cancel.store(true, Ordering::Relaxed);
     app.quit_waiting_for_trash = Some(app.tick_now());
     true

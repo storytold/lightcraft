@@ -533,7 +533,16 @@ impl LightcraftApp {
             })?;
             return Ok(serde_json::json!({"checkingDng": true}));
         }
-        let r = self.session.execute(id, &params).map_err(CommandError::from);
+        // (the files of a Move Files to Trash step are put back, or moved again, off this thread)
+        let (r, files) = if matches!(id, "edit.undo" | "edit.redo") {
+            self.session.execute_trash_history_apart(id, &params)
+        } else {
+            (self.session.execute(id, &params), None)
+        };
+        let r = r.map_err(CommandError::from);
+        if let Some(files) = files {
+            crate::trash_run::start_history(self, files, id == "edit.undo");
+        }
         self.after_command(id, &params, &r);
         r
     }

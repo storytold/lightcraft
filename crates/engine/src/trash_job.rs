@@ -569,6 +569,15 @@ fn place_key(survey: &Survey, p: &Planned) -> String {
     survey.folders.get(&p.folder).and_then(|f| f.canonical.as_ref()).map_or_else(|| p.key.clone(), |c| folder_index_key(&c.to_string_lossy()))
 }
 
+/// Who in the library may use a sidecar in the folder `key`: the photos in that folder (any letter case).
+fn owners_in(s: &Session, key: &str) -> SidecarOwners {
+    let mut owners = SidecarOwners::default();
+    for path in s.catalog.photos_in_folder_any_case(key).into_iter().filter_map(|id| file_of(s, id)) {
+        owners.add(Path::new(path));
+    }
+    owners
+}
+
 /// Whether a photo that stays in the library may use `sidecar`: one in its folder (any letter
 /// case) whose file is named like the sidecar's stem or has it as its stem. Used at redo after
 /// the catalog step, with one owner index per folder.
@@ -576,16 +585,99 @@ pub(crate) fn library_holds(s: &Session) -> impl FnMut(&Path) -> bool + '_ {
     let mut folders = HashMap::<String, SidecarOwners>::new();
     move |sidecar| {
         let Some(key) = sidecar.to_str().and_then(photo_folder_index_key) else { return true };
-        folders
-            .entry(key)
-            .or_insert_with_key(|key| {
-                let mut owners = SidecarOwners::default();
-                for path in s.catalog.photos_in_folder_any_case(key).into_iter().filter_map(|id| file_of(s, id)) {
-                    owners.add(Path::new(path));
-                }
-                owners
-            })
-            .holds(sidecar)
+        folders.entry(key).or_insert_with_key(|key| owners_in(s, key)).holds(sidecar)
+    }
+}
+
+/// The file work of an undo or redo step of `photo.trashFiles`, taken off the session's thread:
+/// the catalog step is done and the step's history entry waits ([`TrashStep::Pending`]) while a
+/// worker puts the files back or moves them to the Trash again ([`HistoryFiles::run`]); the
+/// session then stores what reverses it ([`HistoryDone::finish`]). Holds the Trash lease meanwhile,
+/// so the commands that move files wait.
+#[must_use = "its files are put back or moved only when it is run"]
+pub struct HistoryFiles {
+    step: TrashStep,
+    /// Whether the entry waits on the undo stack (a redo) or on the redo stack (an undo).
+    on_undo: bool,
+    label: String,
+    bin: Arc<dyn Bin>,
+    availability: Availability,
+    /// Who in the library may use the sidecars of a redo, by folder (read after the catalog step).
+    owners: HashMap<String, SidecarOwners>,
+    library: Arc<()>,
+    lease: TrashLease,
+}
+
+impl HistoryFiles {
+    /// Take the lease for `step`, whose catalog step is done and whose entry waits on the undo stack
+    /// when `on_undo`. `None`: another job holds the lease.
+    pub(crate) fn begin(s: &Session, step: &TrashStep, on_undo: bool, label: &str) -> Option<Self> {
+        let lease = TrashLease::take(&s.trash_state)?;
+        let mut owners = HashMap::new();
+        for sidecar in step.sidecars_asked_about() {
+            if let Some(key) = sidecar.to_str().and_then(photo_folder_index_key) {
+                owners.entry(key).or_insert_with_key(|key| owners_in(s, key));
+            }
+        }
+        Some(Self {
+            step: step.clone(),
+            on_undo,
+            label: label.to_string(),
+            bin: s.trash.clone(),
+            availability: s.media.availability.clone(),
+            owners,
+            library: s.library_identity.clone(),
+            lease,
+        })
+    }
+
+    /// Do the file work (any thread, never the catalog). Always returns: a panic is the step's failure.
+    pub fn run(self) -> HistoryDone {
+        let Self { step, on_undo, label, bin, availability, owners, library, lease } = self;
+        let ran = crate::guard::catch(WHAT, || {
+            let uses = |sidecar: &Path| match sidecar.to_str().and_then(photo_folder_index_key) {
+                Some(key) => owners.get(&key).is_none_or(|folder| folder.holds(sidecar)),
+                None => true,
+            };
+            let ran = step.run(bin.as_ref(), uses);
+            // (a file that did not come back is left alone: it is checked again as any other)
+            availability.files_found(&ran.back);
+            ran
+        });
+        HistoryDone { step, ran, on_undo, label, library, _lease: lease }
+    }
+}
+
+/// What [`HistoryFiles::run`] did, for the session to record ([`HistoryDone::finish`]).
+#[must_use = "the history entry waits for it"]
+pub struct HistoryDone {
+    step: TrashStep,
+    ran: std::result::Result<Ran, String>,
+    on_undo: bool,
+    label: String,
+    library: Arc<()>,
+    _lease: TrashLease,
+}
+
+impl HistoryDone {
+    /// Store the step that reverses the file work on the history entry that waited for it, and say
+    /// what could not be done: the step's label with a note, when not everything was done. An entry
+    /// that is gone meanwhile (a new edit clears the redo history), or one of another library, keeps
+    /// nothing. The files stay where the work left them either way.
+    pub fn finish(self, s: &mut Session) -> Option<String> {
+        let Self { step, ran, on_undo, label, library, _lease } = self;
+        let (next, note) = match ran {
+            Ok(Ran { next, note, .. }) => (next, note),
+            // (the files may be anywhere: the step stays to be tried again)
+            Err(why) => (step, Some(format!("the files could not be moved: {why}"))),
+        };
+        if Arc::ptr_eq(&library, &s.library_identity) {
+            let stack = if on_undo { &mut s.undo } else { &mut s.redo };
+            if let Some(entry) = stack.iter_mut().rev().find(|e| matches!(e.trash, Some(TrashStep::Pending))) {
+                entry.trash = Some(next);
+            }
+        }
+        note.map(|note| crate::noted(label, Some(note)))
     }
 }
 

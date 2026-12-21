@@ -656,6 +656,10 @@ pub struct Session {
     /// Held by a Move Files to Trash at work ([`trash_job::TrashPlan`]): another one, and the
     /// commands that move files, wait for it ([`Session::refuse_while_trashing`]).
     pub(crate) trash_state: Arc<trash_job::TrashState>,
+    /// Set while [`Session::execute_trash_history_apart`] runs an Undo or Redo.
+    trash_history_apart: bool,
+    /// The file work of a Trash step that Undo or Redo left to the caller.
+    trash_history_files: Option<trash_job::HistoryFiles>,
     depth: u32,
     /// [`Session::start_waiting`] is starting tasks (the commands it runs don't start more themselves).
     starting_waiting: bool,
@@ -926,6 +930,8 @@ impl Session {
             library: None,
             library_identity: Arc::new(()),
             trash_state: Arc::default(),
+            trash_history_apart: false,
+            trash_history_files: None,
             xmp: sidecar::XmpPrefs::default(),
             last_export: None,
             last_merge: Default::default(),
@@ -1793,13 +1799,40 @@ impl Session {
     /// applied: files come back from the Trash, or go there again. Returns the step that
     /// reverses it and what could not be done (the catalog step stands either way: a photo
     /// whose file did not come back shows as missing).
-    fn trash_step(&self, step: Option<&trash::TrashStep>) -> (Option<trash::TrashStep>, Option<String>) {
+    ///
+    /// With [`Session::execute_trash_history_apart`] the work is not done here: the step's history
+    /// entry is marked [`trash::TrashStep::Pending`] and the work is kept for the caller to run
+    /// elsewhere ([`trash_job::HistoryFiles`]). `on_undo`: the entry goes on the undo stack (a redo).
+    fn trash_step(&mut self, step: Option<&trash::TrashStep>, on_undo: bool, label: &str) -> (Option<trash::TrashStep>, Option<String>) {
         let Some(step) = step else { return (None, None) };
+        if self.trash_history_apart
+            && let Some(files) = trash_job::HistoryFiles::begin(self, step, on_undo, label)
+        {
+            self.trash_history_files = Some(files);
+            return (Some(trash::TrashStep::Pending), None);
+        }
         let bin = self.trash.clone();
         let ran = step.run(bin.as_ref(), trash_job::library_holds(self));
         // (a file that did not come back is left alone: it is checked again as any other)
         self.media.availability.files_found(&ran.back);
         (Some(ran.next), ran.note)
+    }
+
+    /// Whether files are being moved to the Trash (or put back from it) at work elsewhere: a
+    /// Move Files to Trash, or the file work of an Undo or Redo of one.
+    pub fn trash_busy(&self) -> bool {
+        self.trash_state.busy()
+    }
+
+    /// Run `id` (Undo or Redo, with `params`) as [`Session::execute`] does, but leave the file work
+    /// of a `photo.trashFiles` step to the caller: the second answer is that work, to run off this
+    /// thread and then to finish here ([`trash_job::HistoryDone::finish`]). Until then the Trash
+    /// lease is held and the step's entry waits, and the commands that move files wait too.
+    pub fn execute_trash_history_apart(&mut self, id: &str, params: &Value) -> (Result<Value>, Option<trash_job::HistoryFiles>) {
+        self.trash_history_apart = true;
+        let r = self.execute(id, params);
+        self.trash_history_apart = false;
+        (r, self.trash_history_files.take())
     }
 
     pub fn undo_step(&mut self) -> Result<String> {
@@ -1822,7 +1855,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref());
+        let (trash, note) = self.trash_step(e.trash.as_ref(), false, &e.label);
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         self.show_undone(&e.op);
         self.reconcile_view();
@@ -1943,7 +1976,7 @@ impl Session {
                 return Err(err);
             }
         };
-        let (trash, note) = self.trash_step(e.trash.as_ref());
+        let (trash, note) = self.trash_step(e.trash.as_ref(), true, &e.label);
         let album_selection = self.follow_album_change(album_order, e.album_selection);
         // (a drag still open takes the redone edit as its start, as a committed one: its end must not put the
         // white balance from before the redo back)

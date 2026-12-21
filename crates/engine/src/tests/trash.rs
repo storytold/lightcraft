@@ -251,6 +251,61 @@ fn a_photo_s_file_and_sidecar_go_to_the_trash_and_undo_puts_them_back() {
 }
 
 #[test]
+fn undo_and_redo_can_leave_the_files_to_a_worker_that_reports_back() {
+    let dir = Scratch::new("apart");
+    let (a, b) = (dir.file("a.jpg", "A"), dir.file("b.jpg", "B"));
+    let sidecar = dir.file("a.xmp", "<xmp/>");
+    let mut s = session(&dir);
+    let (ia, ib) = (add(&mut s, &a), add(&mut s, &b));
+    trash(&mut s, &[ia]);
+    assert!(!exists(&a) && !exists(&sidecar));
+    // undo: the photo is back at once; its files are not, and the commands that move files wait
+    let (undone, files) = s.execute_trash_history_apart("edit.undo", &json!({}));
+    undone.unwrap();
+    let files = files.expect("the file work is handed over");
+    assert!(has(&s, ia) && !exists(&a) && !exists(&sidecar), "the files wait for the worker");
+    assert!(s.trash_busy());
+    let e = s.execute("edit.redo", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("being moved to the Trash"), "{e}");
+    select(&mut s, &[ib]);
+    let e = s.execute("photo.rename", &json!({"template": "x-{name}"})).unwrap_err().to_string();
+    assert!(e.contains("being moved to the Trash"), "{e}");
+    let done = std::thread::spawn(move || files.run()).join().unwrap();
+    assert!(exists(&a) && exists(&sidecar) && in_bin(&dir).is_empty());
+    assert!(s.trash_busy(), "the lease is held until the session has recorded the result");
+    assert_eq!(done.finish(&mut s), None, "nothing to say");
+    assert!(!s.trash_busy());
+    // redo: the same way, and the reversed step was stored, so an undo can follow
+    let (redone, files) = s.execute_trash_history_apart("edit.redo", &json!({}));
+    redone.unwrap();
+    let files = files.expect("the file work of a redo is handed over too");
+    assert!(!has(&s, ia) && exists(&a) && exists(&sidecar));
+    files.run().finish(&mut s);
+    assert!(!exists(&a) && !exists(&sidecar) && in_bin(&dir).len() == 2 && has(&s, ib));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(has(&s, ia) && exists(&a) && exists(&sidecar) && in_bin(&dir).is_empty());
+}
+
+#[test]
+fn an_edit_made_while_the_files_come_back_does_not_lose_the_step_it_follows() {
+    let dir = Scratch::new("apart-edit");
+    let a = dir.file("a.jpg", "A");
+    let mut s = session(&dir);
+    let ia = add(&mut s, &a);
+    trash(&mut s, &[ia]);
+    let (undone, files) = s.execute_trash_history_apart("edit.undo", &json!({}));
+    undone.unwrap();
+    let files = files.unwrap();
+    // a new edit clears the redo history, which holds the waiting entry
+    select(&mut s, &[ia]);
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    assert!(s.redo.is_empty());
+    files.run().finish(&mut s);
+    assert!(exists(&a) && !s.trash_busy());
+    assert!(s.redo.is_empty() && s.undo.last().is_some_and(|e| e.trash.is_none()));
+}
+
+#[test]
 fn several_photos_go_as_one_step() {
     let dir = Scratch::new("several");
     let paths: Vec<String> = (1..=3).map(|i| dir.file(&format!("p{i}.jpg"), "x")).collect();

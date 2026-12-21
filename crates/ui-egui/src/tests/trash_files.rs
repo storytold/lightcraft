@@ -86,6 +86,9 @@ impl Gate {
         self.state.lock().unwrap().0 = true;
         self.changed.notify_all();
     }
+    fn close(&self) {
+        self.state.lock().unwrap().0 = false;
+    }
     /// How many files arrived so far.
     fn arrived(&self) -> usize {
         self.state.lock().unwrap().1
@@ -490,6 +493,36 @@ fn the_question_closes_at_once_and_the_files_move_in_the_background() {
     assert!(paths.iter().all(|p| !exists(p)) && ids.iter().all(|id| !in_library(&h, *id)));
     assert!(toast(&h).contains("Files moved to the Trash"), "{:?}", toast(&h));
     assert!(rows(&mut h).is_empty(), "the row goes with the run");
+}
+
+#[test]
+fn redo_of_a_trash_step_moves_its_files_in_the_background() {
+    let dir = Scratch::new("redo-background");
+    let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "slow/b.jpg"]);
+    run(&mut h, "library.select", json!({"ids": ids}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| h.app.trash_run.is_none()));
+    run(&mut h, "edit.undo", json!({}));
+    assert!(ids.iter().all(|id| in_library(&h, *id)) && paths.iter().all(|p| exists(p)));
+    // the redo answers at once, with its files still on their way
+    gate.close();
+    let before = gate.arrived();
+    let r = h.request("engine.execute", json!({"command": "edit.redo", "params": {}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |_| gate.arrived() > before), "a worker is moving the first file");
+    assert!(ids.iter().all(|id| !in_library(&h, *id)), "the catalog step is done");
+    assert!(paths.iter().all(|p| exists(p)), "the files wait for the worker");
+    assert!(h.app.session.trash_busy());
+    let listed = rows(&mut h);
+    assert!(listed.iter().any(|r| r["kind"] == "trashHistory"), "{listed:?}");
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| !h.app.session.trash_busy() && h.app.tasks.is_empty()), "the work ends");
+    assert!(paths.iter().all(|p| !exists(p)));
+    // what reverses it was stored when the worker reported back
+    run(&mut h, "edit.undo", json!({}));
+    assert!(ids.iter().all(|id| in_library(&h, *id)) && paths.iter().all(|p| exists(p)));
 }
 
 #[test]

@@ -391,6 +391,9 @@ pub(crate) enum TrashStep {
     /// has taken the place of since: it stays, and so do its sidecars. A sidecar that another
     /// file or a photo of the library may use stays too.
     Again(Vec<Returned>),
+    /// The file work of this step is being done on a worker (a history step started by the app,
+    /// [`crate::trash_job::HistoryFiles`]); the worker's answer takes the place of this.
+    Pending,
 }
 
 /// What running a [`TrashStep`] did.
@@ -521,6 +524,21 @@ fn catalog_folder_still_matches(file: &Restored) -> bool {
 }
 
 impl TrashStep {
+    /// The sidecar paths a redo asks the library about ([`TrashStep::run`]'s `library_uses`): where
+    /// each is now and where the library knew it.
+    pub(crate) fn sidecars_asked_about(&self) -> Vec<&Path> {
+        let Self::Again(groups) = self else { return Vec::new() };
+        groups
+            .iter()
+            .flat_map(|g| &g.sidecars)
+            .filter_map(|place| match place {
+                Place::Back(r) => Some([r.origin.as_path(), r.from.as_path()]),
+                Place::Out(_) => None,
+            })
+            .flatten()
+            .collect()
+    }
+
     /// Do the step's file work with `bin`. At a redo, `library_uses` says whether a photo that
     /// stays in the library may use a sidecar. The answer has the step that reverses it and,
     /// when not everything could be done, a sentence saying what was not. It never fails as a
@@ -528,6 +546,8 @@ impl TrashStep {
     /// missing.
     pub(crate) fn run(&self, bin: &dyn Bin, mut library_uses: impl FnMut(&Path) -> bool) -> Ran {
         match self {
+            // (nothing to do: the worker that runs a step never gets this one)
+            TrashStep::Pending => Ran { next: TrashStep::Pending, note: None, back: Vec::new(), still_trashed: 0 },
             TrashStep::PutBack(list) => {
                 let (mut undone, mut back, mut returned) = (Undone::default(), Vec::new(), Vec::with_capacity(list.len()));
                 for taken in list {
