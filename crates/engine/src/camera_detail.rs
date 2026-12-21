@@ -1,6 +1,6 @@
 //! The detail a camera recorded in its own raw file (issue #6397): the `camera-raw-defaults` (`crd:`) XMP that Nikon Z
 //! bodies write into every NEF, their Picture Control's sharpening and clarity and their noise reduction expressed as
-//! Camera Raw slider values. With Settings → Import → "Start raws from the camera's sharpening and noise reduction" a
+//! Camera Raw slider values. With Settings → Import → "Use the sharpening and noise reduction the camera recorded" a
 //! raw's import look starts from them ([`crate::import::ImportDefaults::camera_detail`]).
 //!
 //! Only detail and local contrast are read, on the scale [`crate::crs`] reads the same `crs:` names. The file's tone and

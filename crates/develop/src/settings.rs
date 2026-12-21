@@ -1174,8 +1174,9 @@ impl Default for Optics {
 
 /// Detail and local-contrast settings the camera itself recorded in the raw file, on Camera Raw's slider scale: the
 /// `camera-raw-defaults` (`crd:`) XMP that Nikon Z bodies write from their Picture Control and noise reduction
-/// (issue #6397). Camera/file data like [`EmbeddedLens`], stored on the photo record when the Import setting asked for
-/// it; the photo's camera defaults start from it. `None` fields keep LightCraft's own raw default.
+/// (issue #6397). Camera/file data like [`EmbeddedLens`], read from the file at import and, when the Import setting
+/// asks for it, applied over the camera defaults to make the photo's import look. Nothing is stored on the photo
+/// record. `None` fields keep LightCraft's own raw default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CameraDetail {
