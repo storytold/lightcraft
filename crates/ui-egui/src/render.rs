@@ -1856,8 +1856,20 @@ impl Renderer {
             for slot in [Slot::Thumb(id), Slot::ThumbQuick(id)] {
                 self.failed.remove(&slot);
             }
+            self.forget_quick_note(id);
         }
         self.profiles_seen = Some(profiles.clone());
+    }
+
+    /// Drop the note that `id`'s stand-in was tried ([`Self::request_quick`] asks once for each job),
+    /// unless it is on its way. For where the thumbnail's failures go: the thumbnail's failure replaces
+    /// its stand-in's ([`Self::note_failure`]), so the note can be all that is left of that one, and
+    /// would keep the stand-in from being asked for again.
+    fn forget_quick_note(&mut self, id: PhotoId) {
+        let quick = Slot::ThumbQuick(id);
+        if !self.pending.contains_key(&quick) {
+            self.quick_tried.remove(&quick);
+        }
     }
 
     /// Drop the failures of photos whose files were known missing and are now found back.
@@ -1879,6 +1891,7 @@ impl Renderer {
         for slot in back {
             if let Slot::Thumb(id) | Slot::ThumbQuick(id) = slot {
                 self.thumb_failed_at.remove(&id);
+                self.forget_quick_note(id);
             }
             self.failed.remove(&slot);
             if !self.pending.contains_key(&slot) {
@@ -2483,6 +2496,9 @@ impl Renderer {
                     });
                     self.failed.remove(&slot);
                     self.quick_tried.remove(&slot);
+                    if let Slot::Thumb(id) = slot {
+                        self.forget_quick_note(id);
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -2780,8 +2796,8 @@ impl Renderer {
     /// thumbnail jobs for photos that scrolled out of `keep`. The pictures not in `keep` go once
     /// the thumbnails hold more than their share of the memory budget ([`Self::thumb_budget`]);
     /// the failures remembered for photos not in `keep` go once there are more than
-    /// [`MAX_FAILED_THUMBS`] of them, and a stand-in's failure forgotten takes with it the note
-    /// that it was tried ([`Self::request_quick`] asks once for each job), so the photo is asked
+    /// [`MAX_FAILED_THUMBS`] of them, and a failure forgotten takes with it the note that the
+    /// stand-in was tried ([`Self::request_quick`] asks once for each job), so the photo is asked
     /// for again when it comes back on screen. None of it takes a photo something asked a
     /// thumbnail of in this frame or the last ([`Self::thumb_asked`]), its queued job included:
     /// the Print dialog's cells draw after the grid, which trims, and a cell whose job went would
@@ -2847,13 +2863,20 @@ impl Renderer {
         // A failure is remembered so that the grid, which asks every frame, doesn't send the same
         // unreadable file back to the decoder: the cells on screen keep theirs. A stand-in is asked
         // for once for each job (`quick_tried`), so the note goes with its failure: left behind, it
-        // would keep the photo from being asked for again, with no failure left to say why.
+        // would keep the photo from being asked for again, with no failure left to say why. The
+        // thumbnail's failure takes the stand-in's note too ([`Self::forget_quick_note`] says why).
         if self.failed_thumbs() > MAX_FAILED_THUMBS {
-            let quick_tried = &mut self.quick_tried;
+            let (quick_tried, pending) = (&mut self.quick_tried, &self.pending);
             self.failed.retain(|s, f| {
                 let forget = matches!(s, Slot::Thumb(id) | Slot::ThumbQuick(id) if !shown(id));
                 if forget && quick_tried.get(s) == Some(&f.0) {
                     quick_tried.remove(s);
+                }
+                if let Slot::Thumb(id) = s
+                    && forget
+                    && !pending.contains_key(&Slot::ThumbQuick(*id))
+                {
+                    quick_tried.remove(&Slot::ThumbQuick(*id));
                 }
                 !forget
             });
