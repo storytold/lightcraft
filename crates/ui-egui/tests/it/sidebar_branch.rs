@@ -990,7 +990,8 @@ fn branch_commands_do_not_fall_back_to_selected_folder_while_sidebar_has_focus()
         frames(&mut h);
         assert!(focus::is_focused(&h.view.ctx, id), "{button} holds focus");
         let r = h.request("engine.execute", json!({"command": "folder.collapseAll"}), T);
-        assert_eq!(r["ok"], false, "{button} must refuse instead of using the selected folder: {r}");
+        let error = r["error"].as_str().unwrap_or_default();
+        assert!(error.contains("no subfolders"), "{button} must refuse instead of using the selected folder: {r}");
         frames(&mut h);
         assert!(has(&h, "source:libfolder:/2025/01/RAW"), "{button} must leave /2025 expanded");
     }
