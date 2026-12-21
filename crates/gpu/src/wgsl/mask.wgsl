@@ -78,15 +78,17 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
         v = 1.0 - sstep(tol * 0.5, tol, best);
     } else if (kind == 4u) {
         // stroke record: dab offset, dab count, r, hard, flow, density, erase, bbox x0 y0 x1 y1, auto,
-        // the edge feathered by stroke (process V16: build-up times the highest dab falloff)
+        // the edge feathered by stroke (process V16: build-up times the highest dab falloff), small
+        // (masks::small_dab_pixel, decided on the host in f64)
         let px = f32(g.x) + 0.5;
         let py = f32(g.y) + 0.5;
         let lp = log_l[i];
         let chp = chroma_at(i);
         for (var k = 0u; k < pu(10u); k++) {
-            let o = 13u * k;
+            let o = 14u * k;
             let auto_mask = aux[o + 11u] != 0.0;
             let by_stroke = aux[o + 12u] != 0.0;
+            let small = aux[o + 13u] != 0.0;
             if (px < aux[o + 7u] || py < aux[o + 8u] || px > aux[o + 9u] || py > aux[o + 10u]) {
                 continue;
             }
@@ -102,7 +104,7 @@ fn shape(@builtin(global_invocation_id) g: vec3<u32>) {
                 let dy = py - aux[off + 3u * j + 1u];
                 let flow = aux[off + 3u * j + 2u];
                 var dd = sqrt(dx * dx + dy * dy);
-                if (r < 0.70710678) {
+                if (small) {
                     // masks::small_dab_pixel: a dab narrower than half a pixel's diagonal paints the
                     // pixel it lands in alone, as if over that pixel's centre
                     if (floor(aux[off + 3u * j]) != f32(g.x) || floor(aux[off + 3u * j + 1u]) != f32(g.y)) {

@@ -881,10 +881,12 @@ pub const SMALL_DAB: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
 /// The pixel a dab of radius `r` centred on `d` paints alone, when it is narrower than
 /// [`SMALL_DAB`]: the one it lands in, which takes the paint of the dab's centre (`dab_alpha` at
-/// distance 0). `None` for a wider dab, which paints the pixels whose centres it covers.
+/// distance 0). `None` for a wider dab, which paints the pixels whose centres it covers. The pixel
+/// is found at f32 precision, like the GPU kernel's and [`dab_pixel`]'s (an Auto Mask dab samples
+/// its reference colour from the same pixel it paints).
 #[inline]
 pub fn small_dab_pixel(d: Point, r: f64) -> Option<(f64, f64)> {
-    (r < SMALL_DAB).then(|| (d.x.floor(), d.y.floor()))
+    (r < SMALL_DAB).then(|| (f64::from((d.x as f32).floor()), f64::from((d.y as f32).floor())))
 }
 
 /// A stroke's coverage `v` after another dab paints `a` there: flow accumulates up to density.
