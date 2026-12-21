@@ -311,6 +311,38 @@ pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
     write_new_unique(&mut std::iter::once(path.to_path_buf()), data).map(|_| ())
 }
 
+/// Publish complete files in order. The caller holds the export lock across publication
+/// and rollback. Keep each handle even when the rename fallback consumes the temp name.
+pub fn write_new_group(files: &[(&Path, &[u8])]) -> io::Result<()> {
+    let mut staged = Vec::new();
+    let result = (|| {
+        for &(path, data) in files {
+            let (tmp, _, file) = write_temp(path, false, false, &mut |w| w.write_all(data))?;
+            #[cfg(windows)]
+            require_new_output_id(&tmp, &file)?;
+            staged.push((tmp, path, file));
+        }
+        for (i, (tmp, path, _)) in staged.iter().enumerate() {
+            if let Err(error) = publish_new(tmp, path) {
+                for (_, path, file) in staged[..i].iter().rev() {
+                    if !names_handle(path, file) {
+                        return Err(io::Error::other(format!("{} changed during export", path.display())));
+                    }
+                    fs::remove_file(path)?;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    })();
+    for (tmp, _, file) in staged {
+        if names_handle(&tmp, &file) {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+    result
+}
+
 /// [`write_new`] under the first free name of `candidates` (all in the same folder, e.g.
 /// `IMG_1.dng`, `IMG_1-2.dng`, …): the file is written once and then given the first name that
 /// is not taken. Returns that name; `AlreadyExists` when every candidate is taken.

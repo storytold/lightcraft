@@ -2,8 +2,9 @@ use super::ExportOptions;
 use super::place::{Disk, Placer};
 use super::prepare::{Destination, Exported, PreparedExport};
 
-/// Run prepared exports in order: pick each one's path, and hand the bytes (and sidecars) to
-/// `write`. `disk` tells whether a path is taken, and whether two paths are one file. The conflict
+/// Run prepared exports in order. Unique and Skip use [`Disk::publish_new`] when supplied.
+/// Overwrite and disks without that operation use `write`. The disk also reports whether a
+/// path is taken and whether two paths are one file. The conflict
 /// policy applies to a file and its sidecars as one: with Unique both get the same free name, with
 /// Skip the photo is skipped when either is taken. Two photos of the batch with the same name both
 /// get written, the later one numbered, whatever the policy: Overwrite and Skip are for files that
@@ -50,7 +51,7 @@ pub(super) fn run_batch_with(
     progress: &mut dyn FnMut(usize, &str) -> bool,
     lanes: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
-    placer.single = items.len() == 1;
+    placer.to.validate_count(items.len())?;
     if lanes <= 1 || items.len() <= 1 {
         for (i, item) in items.into_iter().enumerate() {
             if !progress(i, &item.file_name) {

@@ -2256,7 +2256,7 @@ fn export_on_disk(blind: bool, before: &[(&str, &[u8])], batch: &[(&str, &[u8])]
     };
     let exists = |p: &str| disk.borrow().iter().any(|(q, _)| same(q, p));
     let same_file = |a: &str, b: &str| same(a, b) && exists(a);
-    let mut placer = Placer::new(&o, &to, &mut write, Disk { exists: &exists, same_file: &same_file }, false);
+    let mut placer = Placer::new(&o, &to, &mut write, Disk { publish_new: None, exists: &exists, same_file: &same_file }, false);
     for (i, (name, bytes)) in batch.iter().enumerate() {
         let e = Exported {
             file_name: name.to_string(),
@@ -2503,4 +2503,47 @@ fn film_camera_as_exif_keeps_the_scanner_in_a_format_without_xmp() {
     assert_eq!((avif.make.as_deref(), avif.model.as_deref()), (Some("Epson"), Some("V600")));
     let jpeg = exif_of(ExportFormat::Jpeg);
     assert_eq!((jpeg.make, jpeg.model.as_deref()), (None, Some("Pentax K1000")));
+}
+
+#[test]
+fn late_export_collisions_preserve_the_winner_and_keep_the_group_together() {
+    let dir = std::env::temp_dir().join(format!("lc-late-export-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let guard = crate::originals::OriginalGuard::default();
+    for (ext, fallback) in [("jpg", false), ("xmp", false), ("jpg", true)] {
+        let _no_links = fallback.then(lightcraft_catalog::safe_file::without_hard_links);
+        let main = dir.join(format!("race-{ext}-{fallback}.jpg"));
+        let winner = main.with_extension(ext);
+        let to = Destination { dir: String::new(), exact: Some(main.to_string_lossy().into_owned()) };
+        for conflict in [Conflict::Skip, Conflict::Unique] {
+            let o = ExportOptions { conflict, ..Default::default() };
+            // The competing file exists at publication but was missing at the probe.
+            std::fs::write(&winner, b"winner").unwrap();
+            let disk = Disk { exists: &|_| false, ..Disk::native() };
+            let mut write = crate::export::write_file;
+            let mut placer = Placer::new(&o, &to, &mut write, disk, true);
+            let e = Exported {
+                file_name: "image.jpg".into(),
+                bytes: b"image".to_vec(),
+                width: 1,
+                height: 1,
+                sidecars: vec![("xmp", b"edits".to_vec())],
+                gpu_fallback: None,
+                location_removed: None,
+                limit_quality: None,
+            };
+            placer.place(lightcraft_catalog::PhotoId(1), "image.jpg".into(), None, None, &guard, Ok(e)).unwrap();
+            assert_eq!(std::fs::read(&winner).unwrap(), b"winner");
+            assert!(!main.with_extension(if ext == "jpg" { "xmp" } else { "jpg" }).exists());
+            if conflict == Conflict::Skip {
+                assert_eq!(placer.out[0]["skipped"], main.to_string_lossy().as_ref());
+            } else {
+                let renamed = dir.join(format!("race-{ext}-{fallback}-2.jpg"));
+                assert_eq!(std::fs::read(&renamed).unwrap(), b"image");
+                assert_eq!(std::fs::read(renamed.with_extension("xmp")).unwrap(), b"edits");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

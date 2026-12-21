@@ -298,6 +298,20 @@ stay literal. Watermarks are visible pixels even with `"metadata": "none"`. With
 include only rights overrides for the creator or copyright tags drawn in the text.
 A graphic replaces the text.
 
+An explicit `path` requires exactly one photo. Use `dir` for multiple photos.
+The `conflict` policy applies to both `path` and `dir`, including when a preset supplies the policy.
+Earlier versions silently replaced an existing file at an explicit `path`. Scripts that depend on
+replacement now need `"conflict": "overwrite"`. By default, `unique` keeps the existing file and
+tries `name-2.ext`, `name-3.ext` and so on. Read `files[].path` for the actual destination.
+With `skip`, a collision returns a `{"skipped": path}` entry.
+
+An Original export keeps the image and XMP sidecar together. A collision on either name,
+including a dangling symlink, applies to both. With an explicit `path`, an absent sidecar reserved
+for a catalogued original also counts as a collision. Folder exports refuse to create that sidecar.
+Overwrite cannot write a protected file. Every policy rejects an explicit `path` naming a folder,
+a catalogued original or its sidecar, or an Original export name like `chosen.xmp` that gives the
+image and its sidecar the same path.
+
 `get_develop {id}` and `render_photo {id}` use that photo without changing the selection.
 `set_develop`, `crop` and `export` with a supplied photo `id` end the current edit interaction,
 replace the selection with that one photo and make it active. Without `id`,
