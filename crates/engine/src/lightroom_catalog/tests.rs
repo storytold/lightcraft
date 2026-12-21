@@ -4633,6 +4633,14 @@ fn catalog_develop_text_resets_omitted_crop_and_preserves_unusable_crop() {
         let p = s.catalog.photos().next().unwrap();
         assert_eq!(p.develop.crop.geometry, want, "{crop:?}: {report}");
         assert_eq!(p.develop.light.exposure, 0.5, "{crop:?}: {report}");
+        // an unusable crop field is no field LightCraft failed to map: the deferred note covers a
+        // sentinel and a nil or empty one was never reported
+        let unmapped: Vec<&str> = report["unmapped"]["2"].as_array().map_or_else(Vec::new, |a| a.iter().filter_map(|v| v.as_str()).collect());
+        let unusable = ["-999999", "{}", "nil"].iter().any(|v| crop.contains(v));
+        for field in ["CropLeft", "CropAngle"] {
+            assert!(!(unusable && crop.contains(&format!("{field} = ")) && unmapped.contains(&field)), "{crop:?}: {report}");
+        }
+        assert_eq!(unmapped.iter().any(|k| k.contains("Deferred")), crop.contains("-999999"), "{crop:?}: {report}");
     }
 }
 

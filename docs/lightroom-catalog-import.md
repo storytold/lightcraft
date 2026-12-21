@@ -158,8 +158,9 @@ For an edited photo whose develop settings the import applies, readable catalog 
 setting. Omitted settings, including masks and crop, revert to the camera defaults even if the file's sidecar,
 the catalog's cached XMP, the virtual copy's master, or the existing record supplied a value. An explicit invalid
 or deferred crop keeps the crop present before the text was applied. `HasCrop=false` clears it. The catalog's XMP
-still supplies metadata and settings outside the text mapping, such as heal and clone spots. The import also keeps
-the photo's LightCraft rotation and rendering process at the values they had after XMP was applied. With absent
+still supplies metadata and settings outside the text mapping, such as heal and clone spots,
+unless the packet is marked `AlreadyApplied`, which develops nothing. The import also keeps the photo's LightCraft
+rotation and rendering process at the values they had after XMP was applied. With absent
 or unreadable develop text, the record keeps its settings as supplied by the preceding import steps and catalog XMP.
 
 Supported sliders, curves and mask structures remain editable. The rendering is approximate, with gaps in camera

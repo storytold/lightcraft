@@ -1017,6 +1017,10 @@ fn mapped_settings(
     // already in the library and only stands in when the catalog has no file size.
     let mask_aspect = if stored_aspect.is_finite() && stored_aspect > 0.0 { stored_aspect } else { aspect };
     let (mut partial, mut unknown) = crate::crs::to_partial_report(&props, Some(&values), target, mask_aspect);
+    // The empty placeholders above only mark the crop invalid; they are not fields LightCraft failed to map.
+    let placeholders: Vec<&str> =
+        CROP_FIELDS.into_iter().zip(crop_fields).filter(|&(_, f)| f == Some(false)).map(|(k, _)| k.trim_start_matches("crs:")).collect();
+    unknown.retain(|k| !placeholders.contains(&k.as_str()));
     if invalid_switch && let Some(fields) = partial.as_object_mut() {
         fields.remove("crop");
     }
