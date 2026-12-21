@@ -1179,6 +1179,9 @@ impl<'a> NewOwners<'a> {
     ) -> (Vec<PhotoId>, usize) {
         let mut restored = Vec::new();
         let mut sidecars_left = 0;
+        // what came back, published once when every group is done: a link restored before its target
+        // is no file yet when its own group is done
+        let mut found: Vec<PathBuf> = Vec::new();
         for id in removed {
             let Some(mut group) = groups.remove(id) else { continue };
             let put_original = group.original.now != Whereabouts::Erased
@@ -1193,14 +1196,25 @@ impl<'a> NewOwners<'a> {
             }
             if put_original {
                 let path = group.original.from.clone();
+                let aliases = group.aliases.clone();
                 if let Some(why) = recovery.compensate(s, [group]) {
                     failed.push(json!({"id": id.0, "path": path, "why": why}));
                 } else {
                     restored.push(*id);
+                    // the new owners' own paths too (they are not among the selected aliases)
+                    let owners = real_entry(self.real_folders, &path)
+                        .into_iter()
+                        .flat_map(|entry| self.originals.of(&entry).map(|o| o.id).collect::<Vec<_>>());
+                    found.extend(owners.filter_map(|owner| file_of(s, owner).map(PathBuf::from)));
+                    found.extend(aliases);
+                    found.push(path);
                 }
             } else {
                 groups.insert(*id, group);
             }
+        }
+        if Arc::ptr_eq(&recovery.library, &s.library_identity) {
+            s.files_found(&found);
         }
         (restored, sidecars_left)
     }

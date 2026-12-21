@@ -2173,7 +2173,9 @@ fn photos_on_a_disk_without_a_trash_whose_files_would_not_be_erased_leave_withou
     let dir = Scratch::new("no-trash-no-erase");
     let (there, kept) = (dir.file("nas/there.jpg", "T"), dir.file("nas/kept.jpg", "K"));
     let gone = dir.at("nas/gone.jpg");
-    let mut s = session(&dir);
+    let nas_bin = bin(&dir);
+    let mut s = Session::new();
+    s.trash = nas_bin.clone();
     let (ithere, igone, ikept) = (add(&mut s, &there), add(&mut s, &gone), add(&mut s, &kept));
     // another photo that stays uses the file of `kept`
     let stays = add(&mut s, &kept);
@@ -2182,10 +2184,51 @@ fn photos_on_a_disk_without_a_trash_whose_files_would_not_be_erased_leave_withou
     let plan = TrashPlan::new(&s, &ids, C).unwrap();
     let survey = plan.survey(&AtomicBool::new(false), None);
     assert_eq!(survey.no_trash_ids().collect::<Vec<_>>(), [PhotoId(ithere)]);
-    // and so is the answer of the work, whether or not the survey was used
+    // and so is the answer of the work, which never offers a file without consent to the Trash
     let r = job(&mut s, &[ithere, igone, ikept], &[], &RealFs).unwrap();
     assert_eq!(r["noTrash"], json!([ithere]), "{r}");
     assert_eq!((r["missing"].as_u64(), r["shared"].as_u64(), r["removed"].as_u64()), (Some(1), Some(1), Some(2)), "{r}");
     assert!(has(&s, ithere) && !has(&s, igone) && !has(&s, ikept) && has(&s, stays));
     assert!(exists(&there) && exists(&kept));
+    assert!(nas_bin.calls.lock().unwrap().is_empty(), "{:?}", nas_bin.calls.lock().unwrap());
+}
+
+#[test]
+fn a_redo_says_to_the_availability_cache_that_the_file_is_gone_from_its_place() {
+    let dir = Scratch::new("avail-redo");
+    let a = dir.file("a.jpg", "A");
+    let mut s = session(&dir);
+    s.media.availability.run_in_background(Arc::new(|| {}));
+    let id = add(&mut s, &a);
+    trash(&mut s, &[id]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.media.availability.exists(&a), Some(true), "the undo put it back");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(!exists(&a));
+    assert_ne!(s.media.availability.exists(&a), Some(true), "what was cached before the file went is not believed");
+}
+
+#[test]
+fn a_new_owner_reaching_the_file_by_another_spelling_is_not_missing_once_the_file_is_put_back() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("avail-owner");
+    let real = dir.file("real/a.jpg", "A");
+    let mut s = session(&dir);
+    s.media.availability.run_in_background(Arc::new(|| {}));
+    let id = PhotoId(add(&mut s, &real));
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[id], C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap();
+    // a photo that reaches the moved file by another spelling of its folder comes while the file is away,
+    // and is found missing
+    let alias = dir.at("real/../real/a.jpg");
+    let owner = add(&mut s, &alias);
+    assert!(s.media.availability.sweep(vec![alias.clone()]));
+    wait_for("the sweep", || s.media.availability.is_gone(&alias));
+    let r = work.finish(&mut s, C).result.unwrap();
+    // the photo leaves, its file stays with the new owner
+    assert_eq!((r["removed"].as_u64(), r["shared"].as_u64()), (Some(1), Some(1)), "{r}");
+    assert!(exists(&real) && has(&s, owner) && !has(&s, id.0));
+    assert!(!s.media.availability.is_gone(&alias), "the file is back, and this photo reaches it");
 }

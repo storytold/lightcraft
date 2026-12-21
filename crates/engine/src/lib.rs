@@ -1828,6 +1828,11 @@ impl Session {
         let ran = step.run(bin.as_ref(), trash_job::library_holds(self));
         // (a file that did not come back is left alone: it is checked again as any other)
         self.files_found(&ran.back);
+        // what a redo took to the Trash is not there now, whatever was cached about it (an undo that
+        // finds the Trash item gone must not leave the photo showing as present)
+        for path in ran.left.iter().filter_map(|p| p.to_str()) {
+            self.media.availability.invalidate(path);
+        }
         (Some(ran.next), ran.note)
     }
 
