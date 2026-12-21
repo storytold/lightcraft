@@ -166,6 +166,132 @@ fn auto_write_and_naming_preference() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+#[test]
+fn auto_write_during_a_drag_defers_only_the_photo_being_previewed() {
+    let src = temp_dir("drag-other-photo");
+    let lib = temp_dir("drag-other-library");
+    write_png(&src.join("drag.png"), 3);
+    write_png(&src.join("other.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    let id = |name| s.catalog.photos().find(|p| p.file_name == name).unwrap().id.0;
+    let (drag, other) = (id("drag.png"), id("other.png"));
+    s.execute("library.select", &json!({"ids": [drag]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
+
+    // Both ratings commit together. Only the dragged photo has an uncommitted exposure.
+    s.execute("photo.rate", &json!({"ids": [drag, other], "rating": 4})).unwrap();
+    let rated = |file| std::fs::read_to_string(src.join(file)).is_ok_and(|text| text.contains("<xmp:Rating>4</xmp:Rating>"));
+    assert!(rated("other.xmp"), "the other photo's rating must reach its sidecar during the drag");
+    assert!(!src.join("drag.xmp").exists(), "the preview must not reach disk");
+    s.execute("develop.endInteraction", &json!({})).unwrap();
+    assert!(rated("drag.xmp"));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+#[test]
+fn auto_write_keeps_a_committed_rating_when_a_drag_is_cancelled_or_returns_to_its_start() {
+    for cancel in [true, false] {
+        let src = temp_dir("drag-rating");
+        let lib = temp_dir("drag-rating-library");
+        write_png(&src.join("drag.png"), 3);
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        s.execute("library.import", &json!({"paths": [src]})).unwrap();
+        let id = s.active().unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("develop.beginInteraction", &json!({"label": "Exposure"})).unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 1.5})).unwrap();
+        s.execute("photo.rate", &json!({"ids":[id], "rating":4})).unwrap();
+        let sidecar = src.join("drag.xmp");
+        assert!(!sidecar.exists(), "the live preview must stay out of XMP");
+        if cancel {
+            s.execute("develop.cancelInteraction", &json!({})).unwrap();
+        } else {
+            s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.0})).unwrap();
+            s.execute("develop.endInteraction", &json!({})).unwrap();
+        }
+        assert_eq!(s.catalog.photo(id).unwrap().rating, 4);
+        let text = std::fs::read_to_string(sidecar).expect("the committed rating still needs a sidecar");
+        assert!(text.contains("<xmp:Rating>4</xmp:Rating>"));
+        let written = crate::sidecar::parse_sidecar(&text, crate::crs::Target::Rendered).unwrap();
+        assert!(matches!(written.develop, Some(crate::sidecar::DevelopPatch::Full(d)) if d.light.exposure == 0.0));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&lib);
+    }
+}
+
+#[test]
+fn retry_waits_for_the_dragged_photo_but_writes_the_other_waiting_sidecars() {
+    let src = temp_dir("drag-retry");
+    write_png(&src.join("drag.png"), 3);
+    write_png(&src.join("other.png"), 4);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths":[src]})).unwrap();
+    let drag = s.catalog.photos().find(|p| p.file_name == "drag.png").unwrap().id;
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let (a, b) = (src.join("drag.xmp"), src.join("other.xmp"));
+    // Both destinations are temporarily unavailable, including for a privileged test process.
+    for path in [&a, &b] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let ids = s.visible_cloned();
+    s.execute("photo.rate", &json!({"ids":ids, "rating":4})).unwrap();
+    assert_eq!(s.unsaved_sidecars(), 2);
+    for path in [&a, &b] {
+        std::fs::remove_dir(path).unwrap();
+    }
+    s.execute("library.select", &json!({"ids":[drag]})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label":"Exposure"})).unwrap();
+    s.execute("develop.set", &json!({"control":"light.exposure", "value":1.5})).unwrap();
+    let retry = s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(retry, json!({"written":1,"waiting":1}));
+    assert!(!a.exists() && b.is_file());
+    s.execute("develop.cancelInteraction", &json!({})).unwrap();
+    s.execute("library.retrySidecars", &json!({})).unwrap();
+    assert_eq!(s.unsaved_sidecars(), 0);
+    assert!(std::fs::read_to_string(a).unwrap().contains("<xmp:Rating>4</xmp:Rating>"));
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn a_failed_write_during_a_drag_cannot_retry_against_another_librarys_photo() {
+    let root = temp_dir("drag-retry-switch");
+    let mut s = Session::new().with_fs();
+    let open_pair = |s: &mut Session, name: &str| {
+        let src = root.join(name);
+        std::fs::create_dir_all(&src).unwrap();
+        write_png(&src.join("drag.png"), 3);
+        write_png(&src.join("other.png"), 4);
+        s.open_library(root.join(format!("{name}-lib")), false).unwrap();
+        s.execute("library.import", &json!({"paths":[src]})).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite":true})).unwrap();
+        let id = |file| s.catalog.photos().find(|p| p.file_name == file).unwrap().id;
+        (id("drag.png"), id("other.png"), src.join("other.xmp"))
+    };
+    let (drag, other, old) = open_pair(&mut s, "before");
+    std::fs::create_dir(&old).unwrap();
+    s.execute("library.select", &json!({"ids":[drag]})).unwrap();
+    s.execute("develop.beginInteraction", &json!({"label":"Exposure"})).unwrap();
+    s.execute("photo.rate", &json!({"ids":[other],"rating":4})).unwrap();
+    assert_eq!(s.unsaved_sidecars(), 1);
+    s.execute("develop.cancelInteraction", &json!({})).unwrap();
+    let (_, replacement, new) = open_pair(&mut s, "after");
+    assert_eq!(other, replacement, "photo numbers are local to a library");
+    assert_eq!(s.retry_unsaved_sidecars(), 0, "no write was requested in this library");
+    assert!(!new.exists());
+    assert_eq!(s.unsaved_sidecars(), 0);
+    assert!(s.take_library_notices().iter().any(|w| w.kind == crate::library::LibraryWarningKind::Sidecars));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Hand-written sidecar in the style other raw developers use (attribute form, `crs:` fields).
 const FOREIGN: &str = r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
 <x:xmpmeta xmlns:x="adobe:ns:meta/">
@@ -583,6 +709,73 @@ fn foreign_profile_and_upright_import_diagnostics_are_actionable() {
     assert!(clean_report.get("warnings").is_none(), "{clean_report}");
     let repeat = s.execute("library.import", &json!({"paths": [photo.to_string_lossy()]})).unwrap();
     assert_eq!(repeat["warnings"].as_array().unwrap().len(), 2, "{repeat}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Unmapped XMP splits into adjustments that may make the photo differ and non-rendering
+/// bookkeeping that cannot: each kind is its own report warning with its own code (#3050).
+#[test]
+fn digests_report_as_skipped_metadata_next_to_real_adjustments() {
+    let src = temp_dir("xmp-metadata-split");
+    let both = src.join("both.png");
+    write_png(&both, 6);
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+        crs:Exposure2012="0.50" crs:ColorVariance="-50" crs:AutoToneDigest="0123456789ABCDEF0123456789ABCDEF"/>
+    </rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(src.join("both.xmp"), xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [both.to_string_lossy()]})).unwrap();
+    let warnings = r["warnings"].as_array().unwrap();
+    let adjustment = warnings.iter().find(|w| w["code"] == "unmappedXmp").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(adjustment["fields"], json!(["ColorVariance"]), "{r}");
+    let metadata = warnings.iter().find(|w| w["code"] == "skippedXmpMetadata").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(metadata["fields"], json!(["AutoToneDigest"]), "{r}");
+    assert_eq!(warnings.len(), 2, "each kind is one warning: {r}");
+
+    // A packet with only bookkeeping never claims an adjustment was dropped.
+    let quiet = src.join("quiet.png");
+    write_png(&quiet, 7);
+    std::fs::write(
+        src.join("quiet.xmp"),
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+        crs:Exposure2012="0.50" crs:AutoToneDigest="FEDCBA9876543210FEDCBA9876543210"
+        crs:AutoToneDigestNoSat="0123456789ABCDEF0123456789ABCDEF"/>
+    </rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let r2 = s.execute("library.import", &json!({"paths": [quiet.to_string_lossy()]})).unwrap();
+    let warnings2 = r2["warnings"].as_array().unwrap();
+    assert!(warnings2.iter().all(|w| w["code"] != "unmappedXmp"), "{r2}");
+    assert!(warnings2.iter().any(|w| w["code"] == "skippedXmpMetadata"), "{r2}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// A dropped spot stays an adjustment even when its component happens to be named like a
+/// digest: the rendered photo changes (#3050).
+#[test]
+fn a_dropped_spot_stays_an_adjustment_even_named_like_a_digest() {
+    let src = temp_dir("xmp-spot-digest");
+    let photo = src.join("spot.png");
+    write_png(&photo, 6);
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+      <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="0.50"
+        crs:AutoToneDigest="0123456789ABCDEF0123456789ABCDEF">
+       <crs:RetouchAreas><rdf:Seq>
+        <rdf:li><rdf:Description crs:SpotType="heal">
+         <crs:Masks><rdf:Seq><rdf:li crs:What="Mask/FutureDigest" crs:Top="0.48" crs:Left="0.49" crs:Bottom="0.52" crs:Right="0.51"/></rdf:Seq></crs:Masks>
+        </rdf:Description></rdf:li>
+       </rdf:Seq></crs:RetouchAreas>
+      </rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(src.join("spot.xmp"), xmp).unwrap();
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [photo.to_string_lossy()]})).unwrap();
+    let warnings = r["warnings"].as_array().unwrap();
+    let adjustment = warnings.iter().find(|w| w["code"] == "unmappedXmp").unwrap_or_else(|| panic!("{r}"));
+    assert!(adjustment["fields"].as_array().unwrap().iter().any(|f| f == "Spot: FutureDigest"), "{r}");
+    let metadata = warnings.iter().find(|w| w["code"] == "skippedXmpMetadata").unwrap_or_else(|| panic!("{r}"));
+    assert_eq!(metadata["fields"], json!(["AutoToneDigest"]), "{r}");
     let _ = std::fs::remove_dir_all(&src);
 }
 
@@ -1739,7 +1932,7 @@ fn all_metadata_lists_exif_and_xmp() {
 fn convert_raw_to_dng() {
     let corpus = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/nef-nikon-d5100-uncompressed.nef");
     let mut s = Session::new().with_fs();
     // a non-raw is skipped
@@ -1830,6 +2023,14 @@ fn convert_to_dng_is_verified_and_atomic() {
     }
     assert_eq!(names(), ["shot.dng"], "no partial DNG");
     assert_eq!(s.catalog.photo(id).unwrap().source, lightcraft_catalog::Source::File { path: path.clone() }, "not relinked");
+    #[cfg(not(target_arch = "wasm32"))]
+    let rect = {
+        let rect = lightcraft_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.2, y1: 0.2 };
+        s.faces.index.insert(id.0, &rect, vec![1.0]);
+        s.faces.scanned.insert(id.0);
+        rect
+    };
+    let raw_hash = s.catalog.photo(id).unwrap().content_hash.clone();
     // a good conversion: a new name (the existing file is not replaced), decodable, relinked
     let r = s.execute("photo.convertToDng", &json!({})).unwrap();
     let out = r["converted"][0]["path"].as_str().unwrap().to_string();
@@ -1843,6 +2044,38 @@ fn convert_to_dng_is_verified_and_atomic() {
     assert_eq!(s.catalog.photo(copy_id).unwrap().source, lightcraft_catalog::Source::File { path: out.clone() });
     assert_eq!(s.catalog.photo(id).unwrap().source, lightcraft_catalog::Source::File { path: out });
     assert_eq!(names(), ["shot-2.dng", "shot.dng"], "no temp file left");
+    let dng_hash = s.catalog.photo(id).unwrap().content_hash.clone();
+    assert_ne!(dng_hash, raw_hash, "the DNG has its own file identity");
+    let matches = crate::import::scan(&mut s, std::slice::from_ref(&path));
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].existing, Some(id.0), "the original raw still matches its conversion");
+    #[cfg(not(target_arch = "wasm32"))]
+    let retained = |s: &Session| s.faces.index.contains(id.0, &rect) && s.faces.scanned.contains(id.0);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(retained(&s), "lossless conversion retains face results");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, raw_hash);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(retained(&s), "undo retains face results");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, dng_hash);
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(retained(&s), "redo retains face results");
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::fs::write(&raw, b"replacement").unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(!retained(&s), "Undo must not keep the old faces for a replaced original");
+        s.faces.index.insert(id.0, &rect, vec![2.0]);
+        s.faces.scanned.insert(id.0);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(!s.faces.index.contains(id.0, &rect) && !s.faces.scanned.contains(id.0), "Redo must drop faces indexed on the replacement");
+        s.execute("edit.undo", &json!({})).unwrap();
+        let before = s.catalog.photo(id).unwrap().clone();
+        std::fs::write(dir.join("shot-2.dng"), b"different DNG").unwrap();
+        assert!(s.execute("edit.redo", &json!({})).is_err());
+        assert_eq!(s.catalog.photo(id).unwrap(), &before, "Redo must not attribute old facts to the replacement");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1884,8 +2117,13 @@ fn converting_again_reuses_the_dng_already_written() {
     // undo: back on the raw, the DNG stays on disk; converting again reuses it
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(on(&s, id), file(&raw));
+    let output = dir.join("shot.dng");
+    let bytes = std::fs::read(&output).unwrap();
+    let expected_hash = crate::files::probe_bytes("shot.dng", &bytes).unwrap().content_hash;
+    assert_ne!(s.catalog.photo(id).unwrap().content_hash, expected_hash, "the DNG has different bytes");
     let r = s.execute("photo.convertToDng", &json!({})).unwrap();
     assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().content_hash, expected_hash);
     assert_eq!(on(&s, id), file(&dir.join("shot.dng")), "{r}");
     assert_eq!(names(), ["shot.dng", "shot.nef"], "no second DNG");
 
@@ -1997,7 +2235,122 @@ fn shot_nef_session(dir: &Path) -> (Session, PhotoId) {
     (s, id)
 }
 
+#[test]
+fn redo_accepts_only_metadata_edits_and_tracks_the_current_dng_bytes() {
+    let dir = super::TestDir::new("redo-dng-metadata");
+    let (mut s, id) = shot_nef_session(&dir);
+    let result = s.execute("photo.convertToDng", &json!({})).unwrap();
+    let path = result["converted"][0]["path"].as_str().unwrap();
+    let original = std::fs::read(path).unwrap();
+    let mut raw = lightcraft_raw::decode(&original).unwrap();
+    let options = lightcraft_raw::DngWriteOptions { xmp: Some(r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"/>"#.into()), ..Default::default() };
+    let edited = lightcraft_raw::write_dng(&raw, &options).unwrap();
+    assert_ne!(original, edited);
+    s.execute("edit.undo", &json!({})).unwrap();
+    match &mut raw.data {
+        lightcraft_raw::RawData::U16(samples) => samples[0] ^= 1,
+        lightcraft_raw::RawData::F32(samples) => samples[0] = f32::from_bits(samples[0].to_bits() ^ 1),
+    }
+    std::fs::write(path, lightcraft_raw::write_dng(&raw, &options).unwrap()).unwrap();
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+
+    std::fs::write(path, &edited).unwrap();
+    s.execute("edit.redo", &json!({})).unwrap();
+    let photo = s.catalog.photo(id).unwrap();
+    let hash = lightcraft_preview::hash_bytes(&edited).to_string();
+    assert_eq!(photo.library_file(), Some(path));
+    assert_eq!(photo.file_size, edited.len() as u64);
+    assert_eq!(photo.content_hash.as_ref(), Some(&hash));
+    assert_eq!(photo.dng_origin.as_ref().unwrap().1, hash);
+}
+
+#[test]
+fn redo_accepts_the_returned_verified_dng_after_refusing_a_replacement() {
+    let dir = super::TestDir::new("returned-dng");
+    let (mut s, id) = shot_nef_session(&dir);
+    let result = s.execute("photo.convertToDng", &json!({"ids":[id.0]})).unwrap();
+    let dng = result["converted"][0]["path"].as_str().unwrap();
+    let bytes = std::fs::read(dng).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    std::fs::write(dng, vec![1; bytes.len()]).unwrap();
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+    std::fs::write(dng, bytes).unwrap();
+    let checked = std::thread::spawn(s.dng_redo_job().unwrap()).join().unwrap().unwrap();
+    checked.finish(&mut s).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().library_file(), Some(dng));
+}
+
+#[test]
+fn redo_checks_the_dng_even_when_the_raw_changed_before_conversion() {
+    let dir = super::TestDir::new("stale-conversion-history");
+    let (mut s, id) = shot_nef_session(&dir);
+    std::fs::write(dir.join("shot.nef"), synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+    let result = s.execute("photo.convertToDng", &json!({"ids":[id.0]})).unwrap();
+    let dng = result["converted"][0]["path"].as_str().unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let before = s.catalog.photo(id).unwrap().clone();
+    std::fs::write(dng, b"other pixels").unwrap();
+    assert!(s.execute("edit.redo", &json!({})).is_err());
+    assert_eq!(s.catalog.photo(id).unwrap(), &before);
+}
+
+#[test]
+fn converting_skips_a_new_or_reused_dng_replaced_before_commit() {
+    for reuse in [false, true] {
+        let dir = super::TestDir::new(&format!("todng-batch-replaced-{reuse}"));
+        let (mut s, first) = shot_nef_session(&dir);
+        if reuse {
+            s.execute("photo.convertToDng", &json!({"ids":[first.0]})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        let before = s.catalog.photo(first).unwrap().clone();
+        let other = dir.join("other.nef");
+        std::fs::write(&other, synthetic_dng_of(32, 24, "RGGB", vec![900; 32 * 24], None, Default::default())).unwrap();
+        let result = s.execute("library.import", &json!({"paths":[other]})).unwrap();
+        let second = PhotoId(result["imported"][0].as_u64().unwrap());
+        s.catalog
+            .apply(lightcraft_catalog::Op::Relink {
+                id: second,
+                file_name: "other.nef".into(),
+                source: lightcraft_catalog::Source::File { path: other.to_string_lossy().into() },
+                format: Some("NEF".into()),
+                kind: None,
+            })
+            .unwrap();
+        let destination = dir.join("shot.dng");
+        let displaced = dir.join("displaced.dng");
+        s.media.file_bytes = Some(std::sync::Arc::new(move |path| {
+            if Path::new(path) == other {
+                std::fs::rename(&destination, &displaced).unwrap();
+                std::fs::write(&destination, b"other pixels").unwrap();
+            }
+            std::fs::read(path).map_err(|e| e.to_string())
+        }));
+        let report = s.execute("photo.convertToDng", &json!({"ids":[first.0, second.0]})).unwrap();
+        assert_eq!(report["skipped"][0][0], first.0, "{report}");
+        assert_eq!(report["converted"][0]["id"], second.0, "{report}");
+        assert_eq!(s.catalog.photo(first).unwrap(), &before);
+        assert_eq!(std::fs::read(dir.join("shot.dng")).unwrap(), b"other pixels");
+    }
+}
+
 /// A matching DNG is found past a number nothing has.
+#[cfg(unix)]
+#[test]
+fn converting_skips_a_link_to_a_matching_dng() {
+    let dir = temp_dir("todng-link");
+    let (mut s, id) = shot_nef_session(&dir);
+    s.execute("photo.convertToDng", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    let next = dir.join("shot-2.dng");
+    std::fs::rename(dir.join("shot.dng"), &next).unwrap();
+    std::os::unix::fs::symlink(&next, dir.join("shot.dng")).unwrap();
+    let r = s.execute("photo.convertToDng", &json!({})).unwrap();
+    assert_eq!(r["converted"][0]["reused"], true, "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().source, lightcraft_catalog::Source::File { path: next.to_string_lossy().into() });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn converting_reuses_a_matching_dng_past_a_missing_number() {
     let dir = temp_dir("todng-gap");
@@ -2642,7 +2995,7 @@ fn foreign_sidecar_gps_stays_for_photos_never_geotagged_here() {
 fn dng_export_compression_choices() {
     let corpus = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw/nef-nikon-d5100-uncompressed.nef");
     if !corpus.exists() {
         lightcraft_testkit::skip!(Corpus, "{} absent", corpus.display());
@@ -2719,7 +3072,7 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
             crate::export::Disk::with_exists(&|_| false),
         )
         .unwrap();
-        let converted = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), String::new()).unwrap();
+        let (converted, _, _) = crate::cmd::convert::write_dng_with(None, &path.to_string_lossy(), None).unwrap();
         for (how, dng) in [("export", exported), ("convert", std::fs::read(&converted).unwrap())] {
             let back = lightcraft_raw::decode(&dng).unwrap();
             assert!(back.color.color_matrix[0].is_some() && back.color.illuminant[0] != 0, "{model} {how}: {:?}", back.color);
@@ -2734,7 +3087,7 @@ fn dngs_of_raws_without_colour_matrices_carry_the_colour_they_open_with() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn write_jpeg(path: &Path, capture: Option<&str>) {
+pub(crate) fn write_jpeg(path: &Path, capture: Option<&str>) {
     let (w, h) = (32usize, 24usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 7) as u8, (i / w * 9) as u8, 90, 255]).collect();
     let img = lightcraft_raster::Rgba8 { width: w, height: h, data };
@@ -3156,4 +3509,122 @@ fn file_commands_act_on_named_photos_without_a_selection() {
     let r = s.execute("photo.reload", &json!({"ids": ids})).unwrap();
     assert_eq!(r["reloaded"], json!([id.0]), "{r}");
     let _ = std::fs::remove_dir_all(&src);
+}
+
+#[test]
+fn copy_as_dng_rejects_a_different_raw_supplied_to_the_encoder() {
+    let dir = super::TestDir::new("copy-encoder-changed");
+    let card = dir.join("original.orf");
+    let dest = dir.join("copies");
+    std::fs::write(&card, crate::files::tests::sensor_orf()).unwrap();
+    let mut s = Session::new().with_fs();
+    let copy = dest.join("original.orf");
+    let displaced = dir.join("displaced.orf");
+    let replacement = synthetic_dng_with(None, Default::default());
+    let other = replacement.clone();
+    s.media.file_bytes = Some(std::sync::Arc::new(move |path| {
+        assert_eq!(Path::new(path), copy);
+        std::fs::rename(path, &displaced).unwrap();
+        std::fs::write(path, &other).unwrap();
+        Ok(other.clone())
+    }));
+    let p = json!({"paths":[card], "mode":"copy", "destination":dest, "organize":"flat", "dng":true});
+    let result = s.execute("library.import", &p).unwrap();
+    assert!(s.catalog.is_empty(), "{result}");
+    assert_eq!(result["failed"].as_array().unwrap().len(), 1, "{result}");
+    assert!(!dest.join("original.dng").exists());
+    assert_eq!(std::fs::read(dest.join("original.orf")).unwrap(), replacement);
+}
+
+/// A position put on the map is written to the sidecar, and a fresh import of the folder (another
+/// library, the same one after a restart) reads it back: before, the sidecar's GPS was written but
+/// never read, so the photo came back without a position.
+#[test]
+fn a_geotag_written_to_the_sidecar_comes_back_on_reimport() {
+    let src = temp_dir("geotag-reimport");
+    write_png(&src.join("g.png"), 8);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let id = only(&s);
+    s.execute("photo.setGps", &json!({"ids": [id.0], "lat": 60.2305, "lon": 24.8811})).unwrap();
+    assert!(src.join("g.xmp").is_file());
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let (lat, lon) = s.catalog.photo(only(&s)).unwrap().meta.gps.expect("the position comes back from the sidecar");
+    assert!((lat - 60.2305).abs() < 1e-4 && (lon - 24.8811).abs() < 1e-4, "{lat} {lon}");
+    let _ = std::fs::remove_dir_all(&src);
+}
+
+/// Film stock, film camera and film lens: set on several selected photos in one undo step, copied and pasted,
+/// and kept apart from the Exif camera and lens, which still name the device that made the file.
+#[test]
+fn film_fields_are_set_on_several_photos_and_copied() {
+    let src = temp_dir("film-cmds");
+    let lib = temp_dir("film-cmds-lib");
+    write_png(&src.join("a.png"), 1);
+    write_png(&src.join("b.png"), 2);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    let film = |s: &Session, id: PhotoId| {
+        let m = &s.catalog.photo(id).unwrap().meta;
+        (m.film_stock.clone(), m.film_camera.clone(), m.film_lens.clone())
+    };
+    let camera_before = s.catalog.photo(ids[0]).unwrap().meta.camera.clone();
+    s.execute("library.select", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    s.execute("photo.setMeta", &json!({"filmStock": "Portra 400", "filmCamera": "Pentax K1000", "filmLens": "SMC 50mm f/2"})).unwrap();
+    for id in &ids {
+        assert_eq!(film(&s, *id), ("Portra 400".into(), "Pentax K1000".into(), "SMC 50mm f/2".into()));
+    }
+    assert_eq!(s.catalog.photo(ids[0]).unwrap().meta.camera, camera_before, "the Exif camera is not the film camera");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(ids.iter().all(|id| film(&s, *id) == Default::default()), "one undo step for every photo");
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    s.execute("photo.setMeta", &json!({"ids": [ids[1].0], "filmStock": "", "filmLens": ""})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    let clip = s.execute("photo.copyMetadata", &json!({})).unwrap();
+    assert_eq!(clip["filmStock"], "Portra 400");
+    s.execute("photo.pasteMetadata", &json!({"ids": [ids[1].0], "fields": ["filmStock"]})).unwrap();
+    assert_eq!(film(&s, ids[1]), ("Portra 400".into(), "Pentax K1000".into(), String::new()), "only the field asked for is pasted");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
+/// The film fields go to the sidecar as `lc:` properties, come back on a fresh import, and clearing one removes it
+/// from the file while another application's properties stay.
+#[test]
+fn film_fields_round_trip_through_the_sidecar() {
+    let src = temp_dir("film-sidecar");
+    let lib = temp_dir("film-sidecar-lib");
+    write_png(&src.join("a.png"), 1);
+    std::fs::write(src.join("a.xmp"), OTHER_APP_SIDECAR).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "filmStock": "Portra 400", "filmCamera": "Pentax K1000", "filmLens": "SMC 50mm f/2"})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let text = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert!(text.contains("<lc:filmStock>Portra 400</lc:filmStock>") && text.contains("other:Secret"), "{text}");
+
+    drop(s);
+    std::fs::remove_dir_all(&lib).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let m = s.catalog.photo(id).unwrap().meta.clone();
+    assert_eq!((m.film_stock.as_str(), m.film_camera.as_str(), m.film_lens.as_str()), ("Portra 400", "Pentax K1000", "SMC 50mm f/2"));
+
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "filmStock": ""})).unwrap();
+    s.execute("photo.saveMetadataToFile", &json!({"ids": [id.0]})).unwrap();
+    let text = std::fs::read_to_string(src.join("a.xmp")).unwrap();
+    assert!(!text.contains("filmStock") && text.contains("lc:filmCamera") && text.contains("other:Secret"), "{text}");
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
 }
