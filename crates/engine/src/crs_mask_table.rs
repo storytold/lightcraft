@@ -53,7 +53,8 @@ const OFFSETS: u16 = 52541;
 const COUNTS: u16 = 52542;
 /// TIFF compression and predictor codes. `NONE` (1) serves for both: no compression, no predictor.
 /// Deflate (8) is a zlib stream; JPEG XL (52546) as in DNG 1.7; horizontal differencing (2)
-/// precedes every row by one byte and stores each sample as the difference from the one before.
+/// keeps a row to its own width: its first sample as it is, each later one as the difference from
+/// the one before it in the same row, wrapping mod 256.
 const NONE: u64 = 1;
 const DEFLATE: u64 = 8;
 const JPEG_XL: u64 = 52546;
@@ -226,8 +227,9 @@ fn place(out: &mut [f32], size: (usize, usize), at: (usize, usize), need: (usize
 }
 
 /// One tile's values 0..1 as `(width, height, values)`. `differenced` undoes horizontal
-/// differencing row by row; a table's last strip can hold fewer than `th` rows, and `place` needs
-/// exactly the rows it asks for, so the height returned is the one the bytes hold.
+/// differencing, which leaves a row its own `tw` bytes; a table's last strip can hold fewer than
+/// `th` rows, and `place` needs exactly the rows it asks for, so the height returned is the one the
+/// bytes hold.
 fn decode_tile(data: &[u8], compression: u64, tw: usize, th: usize, differenced: bool) -> Option<(usize, usize, Vec<f32>)> {
     if compression == JPEG_XL {
         let d = lightcraft_codecs::decode(data, lightcraft_codecs::DecodeOptions { max_size: None, max_pixels: MAX_PIXELS }).ok()?;
@@ -236,8 +238,8 @@ fn decode_tile(data: &[u8], compression: u64, tw: usize, th: usize, differenced:
         let v = d.image.data.iter().map(|p| p[0].clamp(0.0, 1.0)).collect();
         return (d.image.width > 0 && d.image.height > 0).then_some((d.image.width, d.image.height, v));
     }
-    // one row's bytes: the `tw` samples, plus the differencing initialiser where the rows carry one
-    let row = tw.checked_add(usize::from(differenced))?;
+    // a row is its `tw` samples, differenced or not: differencing keeps no extra byte per row
+    let row = tw;
     let raw: Cow<[u8]> = match compression {
         NONE => data.into(),
         // the stream is stopped at what the tile could hold, so a small one cannot unpack the memory
@@ -254,8 +256,10 @@ fn decode_tile(data: &[u8], compression: u64, tw: usize, th: usize, differenced:
     let mut v: Vec<f32> = Vec::with_capacity(rows * tw);
     for r in raw.chunks_exact(row) {
         if differenced {
-            let mut prev = r[0];
-            v.extend(r[1..].iter().map(|&d| {
+            // the row's first sample is stored as it is, so running the sum from 0 over the whole
+            // row gives every sample back
+            let mut prev = 0u8;
+            v.extend(r.iter().map(|&d| {
                 prev = prev.wrapping_add(d);
                 f32::from(prev) / 255.0
             }));
@@ -660,22 +664,20 @@ mod tests {
         }
     }
 
-    /// The same selection in strips of two rows, stored as it is and stored Deflate-compressed with
-    /// horizontal differencing (how a DNG keeps its own): the two must decode to the same values.
-    #[test]
-    fn a_deflate_selection_in_strips_decodes_as_the_same_image_stored_raw() {
-        let (w, h, band) = (6usize, 3usize, 2usize);
-        let value = |x: usize, y: usize| (x * 37 + y * 91) as u8;
-        let strip = |i: usize| -> Vec<u8> { (i * band..((i + 1) * band).min(h)).flat_map(|y| (0..w).map(move |x| value(x, y))).collect() };
-        let plain: Vec<Vec<u8>> = (0..h.div_ceil(band)).map(strip).collect();
-        // every row preceded by its differencing initialiser, every strip one zlib stream
-        let packed: Vec<Vec<u8>> = plain
+    /// A `w` × `h` selection in strips of `band` rows (the last one holding the rows the full ones
+    /// leave over), as stored and as Deflate-compressed horizontal differencing (how a DNG keeps its
+    /// own): a differenced row is its own width, its first sample stored as it is and each later one
+    /// as its difference from the sample before it in the row, wrapping mod 256.
+    fn strips(w: usize, h: usize, band: usize) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+        let plain: Vec<Vec<u8>> = (0..h.div_ceil(band))
+            .map(|i| (i * band..((i + 1) * band).min(h)).flat_map(|y| (0..w).map(move |x| (x * 37 + y * 91) as u8)).collect())
+            .collect();
+        let packed = plain
             .iter()
             .map(|b| {
-                let mut d = Vec::with_capacity(b.len() + b.len() / w);
+                let mut d = Vec::with_capacity(b.len());
                 for row in b.chunks(w) {
                     let mut prev = 0u8;
-                    d.push(prev);
                     for &v in row {
                         d.push(v.wrapping_sub(prev));
                         prev = v;
@@ -684,24 +686,36 @@ mod tests {
                 miniz_oxide::deflate::compress_to_vec_zlib(&d, 6)
             })
             .collect();
-        let table = |strips: &[Vec<u8>], compression: u32, predictor: Option<u32>| {
-            let mut tags = vec![
-                (0x100, 4, vec![w as u32]),
-                (0x101, 4, vec![h as u32]),
-                (0x102, 3, vec![8]),
-                (0x103, 3, vec![compression]),
-                (0x115, 3, vec![1]),
-                (0x116, 4, vec![band as u32]),
-                (0x111, 4, vec![]),
-                (0x117, 4, strips.iter().map(|b| b.len() as u32).collect()),
-            ];
-            if let Some(p) = predictor {
-                tags.push((0x13D, 3, vec![p]));
-            }
-            tiff_ifd(&tags, 0x111, strips)
-        };
-        let raw = decode_image(&table(&plain, 1, None)).expect("the uncompressed strips decode");
-        let zipped = decode_image(&table(&packed, 8, Some(2))).expect("the Deflate strips decode");
+        (plain, packed)
+    }
+
+    /// A table holding `strips` as the strips of a `w` × `h` image, `band` rows to a strip, under
+    /// `compression` and `predictor`.
+    fn strip_table(w: usize, h: usize, band: usize, strips: &[Vec<u8>], compression: u32, predictor: Option<u32>) -> Vec<u8> {
+        let mut tags = vec![
+            (0x100, 4, vec![w as u32]),
+            (0x101, 4, vec![h as u32]),
+            (0x102, 3, vec![8]),
+            (0x103, 3, vec![compression]),
+            (0x115, 3, vec![1]),
+            (0x116, 4, vec![band as u32]),
+            (0x111, 4, vec![]),
+            (0x117, 4, strips.iter().map(|b| b.len() as u32).collect()),
+        ];
+        if let Some(p) = predictor {
+            tags.push((0x13D, 3, vec![p]));
+        }
+        tiff_ifd(&tags, 0x111, strips)
+    }
+
+    /// The same selection in strips, stored as it is and stored Deflate-compressed with horizontal
+    /// differencing (how a DNG keeps its own): the two must decode to the same values.
+    #[test]
+    fn a_deflate_selection_in_strips_decodes_as_the_same_image_stored_raw() {
+        let (w, h, band) = (6usize, 3usize, 2usize);
+        let (plain, packed) = strips(w, h, band);
+        let raw = decode_image(&strip_table(w, h, band, &plain, 1, None)).expect("the uncompressed strips decode");
+        let zipped = decode_image(&strip_table(w, h, band, &packed, 8, Some(2))).expect("the Deflate strips decode");
         assert_eq!((zipped.0, zipped.1), (raw.0, raw.1), "the same size");
         assert_eq!(zipped.2, raw.2, "differencing undoes to the same selection");
         assert!(zipped.2.iter().any(|&v| v > 0.5) && zipped.2.iter().any(|&v| v < 0.5), "both levels are there");
@@ -710,11 +724,27 @@ mod tests {
         let last = cut.len() - 1;
         let half = cut[last].len() / 2;
         cut[last].truncate(half);
-        assert_eq!(decode_image(&table(&cut, 8, Some(2))), None, "a truncated Deflate stream");
+        assert_eq!(decode_image(&strip_table(w, h, band, &cut, 8, Some(2))), None, "a truncated Deflate stream");
         // and one that unpacks to more than the strip holds is stopped at the strip's own size
         let mut bomb = packed.clone();
         bomb[0] = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; 1 << 20], 6);
-        assert_eq!(decode_image(&table(&bomb, 8, Some(2))), None, "a Deflate bomb");
+        assert_eq!(decode_image(&strip_table(w, h, band, &bomb, 8, Some(2))), None, "a Deflate bomb");
+    }
+
+    /// A selection of the shape the files hold: wider than the grid by far, a width that is no
+    /// power of two (so a byte added to a row shears every row after it), and a height that leaves
+    /// a short last strip.
+    #[test]
+    fn a_deflate_selection_ends_with_a_short_strip() {
+        let (w, h, band) = (1023usize, 300usize, 128usize);
+        let (plain, packed) = strips(w, h, band);
+        assert_eq!(plain.len(), h.div_ceil(band), "one strip per band of rows");
+        assert_eq!(plain.last().unwrap().len(), w * (h % band), "the last strip holds the rows the others leave over");
+        let raw = decode_image(&strip_table(w, h, band, &plain, 1, None)).expect("the uncompressed strips decode");
+        let zipped = decode_image(&strip_table(w, h, band, &packed, 8, Some(2))).expect("the Deflate strips decode");
+        assert_eq!((zipped.0, zipped.1), (w, h), "the whole image");
+        assert_eq!(zipped.2, raw.2, "the short strip lands with the rest");
+        assert!(zipped.2[(h - 1) * w..].iter().any(|&v| v > 0.0), "its last row is there, not left blank");
     }
 
     #[test]
