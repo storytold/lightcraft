@@ -398,6 +398,25 @@ fn command_tools_accept_stringified_arguments() {
     assert_eq!(texts(&mut b), before);
 }
 
+/// Text keys outside the first lists (`text`, `date`, `to`) keep numeric-looking text too: a year
+/// search and a keyword named `2026` work as they did before the arguments were repaired.
+#[test]
+fn command_tools_keep_numeric_text_for_text_keys() {
+    let mut b = Headless::demo();
+    let r = call_tool(&mut b, "cmd_library_filter", &json!({"text": "2008"}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(b.session.filter.text, "2008", "the search text stays text");
+    let r = call_tool(&mut b, "cmd_library_filter", &json!({"date": "2024"}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(b.session.filter.date.as_deref(), Some("2024"));
+    let r = call_tool(&mut b, "cmd_keyword_create", &json!({"name": "Trip"}));
+    assert!(!r.is_error, "{r:?}");
+    let r = call_tool(&mut b, "cmd_keyword_rename", &json!({"from": "Trip", "to": "2026"}));
+    assert!(!r.is_error, "{r:?}");
+    assert!(b.session.catalog.has_keyword("2026"), "the new name stays text");
+    assert!(!b.session.catalog.has_keyword("Trip"));
+}
+
 /// Each generated tool lists the keys its params doc names, typed where the doc is certain.
 #[test]
 fn command_tool_schemas_list_documented_keys() {

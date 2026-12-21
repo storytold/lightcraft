@@ -796,8 +796,12 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         // clients stringify arguments a free-form schema doesn't type (`"11"` for 11): undo that,
         // reading the command's doc (listed by `tools/list`; asked for here when it wasn't)
         let doc = crate::command_params::doc_of(name).or_else(|| {
-            // only to fill the doc cache: a list that fails leaves no doc, and the args go as sent
-            let _ = command_tools(b);
+            // only to fill the doc cache: a list that fails leaves no doc, and the args are repaired
+            // by shape only (no doc is known). A list that lacks this command is remembered as a miss,
+            // so the next call doesn't list again.
+            if command_tools(b).is_ok() && crate::command_params::doc_of(name).is_none() {
+                crate::command_params::remember_doc(name, "");
+            }
             crate::command_params::doc_of(name)
         });
         let args = crate::command_params::repair_args(args, &doc.unwrap_or_default());

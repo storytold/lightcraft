@@ -27,27 +27,37 @@ const TEXT_KEYS: &[&str] = &[
     "copyrightUrl",
     "country",
     "creator",
+    "date",
     "destination",
     "dir",
     "extendedDescription",
+    "from",
     "group",
+    "into",
     "keyword",
+    "keywords",
+    "lens",
     "location",
     "name",
     "naming",
     "path",
+    "person",
     "prefix",
+    "preset",
     "previewPath",
     "rename",
+    "subfolder",
     "template",
+    "text",
     "time",
     "title",
+    "to",
     "usageTerms",
 ];
 
 /// Words a doc starts a key's description with when the value is text (`photosAlbum?: top-level album
 /// name`, `watermark?: text | {…}`): a stringified number or boolean stays text there.
-const TEXT_DESCRIPTIONS: &[&str] = &["text", "name", "string", "top-level album name"];
+const TEXT_DESCRIPTIONS: &[&str] = &["text", "name", "string", "top-level album name", "keyword"];
 
 /// Most keys one doc lists; a longer doc is cut off there (bounds the schema a hostile backend can make).
 const MAX_KEYS: usize = 64;
@@ -149,9 +159,35 @@ fn is_text_description(desc: &str) -> bool {
 
 /// Whether the key takes text and nothing else: [`schema`] types it `string`, and [`repair_args`]
 /// keeps its value as written even when it parses as JSON (an album named `[2026]`). A text key
-/// whose doc names a list, and a text description that offers a list or object, aren't.
+/// whose doc names a list or an object (`camera?: {camera, preset?}`), and a text description that
+/// offers a list or object, aren't.
 fn string_only(key: &str, desc: &str) -> bool {
-    (is_text_key(key) && !desc.starts_with('[')) || (is_text_description(desc) && !desc.contains(['|', '{', '[']))
+    (is_text_key(key) && !desc.starts_with(['[', '{'])) || (is_text_description(desc) && !desc.contains(['|', '{', '[']))
+}
+
+/// Whether the description offers a list at its top level: it starts with `[` or has a `| [`
+/// alternative. A `[` nested in an object (`text | {color? [r,g,b]}`) is not one.
+fn offers_list(desc: &str) -> bool {
+    let mut depth = 0usize;
+    let mut alt_start = true;
+    for ch in desc.chars() {
+        match ch {
+            '{' | '(' => depth = depth.saturating_add(1),
+            '}' | ')' => depth = depth.saturating_sub(1),
+            '[' if depth == 0 && alt_start => return true,
+            '[' => depth = depth.saturating_add(1),
+            ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 {
+            if ch == '|' {
+                alt_start = true;
+            } else if !ch.is_whitespace() {
+                alt_start = false;
+            }
+        }
+    }
+    false
 }
 
 /// The params docs of the generated tools, by tool name, as `tools/list` last reported them.
@@ -203,7 +239,7 @@ pub fn repair_args(args: &Value, doc: &str) -> Value {
             let text = is_text_key(k) || is_text_description(desc);
             let structured = !string_only(k, desc);
             let fixed = v.as_str().and_then(|s| serde_json::from_str::<Value>(s.trim()).ok()).filter(|parsed| match parsed {
-                Value::Array(_) => structured && (!text || desc.contains('[')),
+                Value::Array(_) => structured && (!text || offers_list(desc)),
                 Value::Object(_) => structured && (!text || desc.contains('{')),
                 Value::Number(_) | Value::Bool(_) => !text,
                 Value::Null => !text || (!is_text_key(k) && desc.contains("null")),
@@ -321,5 +357,28 @@ mod tests {
         assert_eq!(fixed["watermark"], "[1]", "text or an object: a list stays text (CodeRabbit on #4677)");
         assert_eq!(fixed["ids"], json!([1]));
         assert_eq!(repair_args(&json!({"name": "[\"a\"]"}), "{name: [name]}"), json!({"name": ["a"]}), "the doc names a list");
+    }
+
+    /// Text keys missing from the first lists keep their text (a year search, a keyword `2026`), and a
+    /// doc that offers an object or a nested list doesn't make a list of text.
+    #[test]
+    fn repair_args_keeps_more_text_keys_and_nested_lists() {
+        let args = json!({"text": "2008", "date": "2024", "to": "2026", "into": "2026", "parent": "2026", "keywords": "2026"});
+        let doc = "{text?, date?, from, to, into: keyword, parent?: keyword | null, keywords?: [..]}";
+        let fixed = repair_args(&args, doc);
+        assert_eq!(fixed, args, "text kept");
+        assert_eq!(repair_args(&json!({"parent": "null"}), doc), json!({"parent": null}), "null still clears parent");
+        assert_eq!(
+            repair_args(&json!({"keywords": "[\"a\"]", "from": "[1,2]"}), "{keywords?: [..], from: [x,y]}"),
+            json!({"keywords": ["a"], "from": [1, 2]})
+        );
+        // an object-typed text key is untyped, and its stringified object decodes
+        let prefs = "{camera?: {camera, preset?, remove?: bool}}";
+        assert!(schema(prefs)["properties"]["camera"].get("type").is_none());
+        assert_eq!(repair_args(&json!({"camera": "{\"camera\": \"X\"}"}), prefs), json!({"camera": {"camera": "X"}}));
+        // the real watermark doc nests a colour list inside the object: `[2026]` is text
+        let export = "{watermark?: text | {text?, color? [r,g,b] sRGB}}";
+        assert_eq!(repair_args(&json!({"watermark": "[2026]"}), export), json!({"watermark": "[2026]"}));
+        assert!(offers_list("text | [x]") && offers_list("[x]") && !offers_list("text | {a [b]}"));
     }
 }
