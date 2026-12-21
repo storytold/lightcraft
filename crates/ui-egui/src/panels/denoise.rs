@@ -1007,6 +1007,19 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     if info["ignoredManifest"] == true {
         hint(ui, t, "The adjacent denoise-model.json is invalid. The catalog model and its terms are shown here.");
     }
+    let catalog = &info["catalogIdentity"];
+    if let (Some(id), Some(version), Some(catalog_id), Some(catalog_version)) =
+        (m["id"].as_str(), m["version"].as_str(), catalog["id"].as_str(), catalog["version"].as_str())
+    {
+        let message = tr_format!(
+            "The adjacent manifest installs {id} ({version}). To restore {catalog_id} ({catalog_version}), import the ONNX from a folder without that manifest.",
+            id = id,
+            version = version,
+            catalog_id = catalog_id,
+            catalog_version = catalog_version
+        );
+        ui.add(egui::Label::new(RichText::new(message).color(t.text_label)).wrap());
+    }
     let download = info["download"].is_string();
     if download {
         let host = info["host"].as_str().unwrap_or("its own repository");
@@ -1067,6 +1080,32 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_shows_both_identities_when_a_sidecar_overrides_the_catalog() {
+        use crate::headless::Headless;
+        use crate::state::Dialog;
+
+        let custom_id = "my-custom-rawnind-bayer-with-a-separate-identity-for-old-edits";
+        let info = json!({
+            "kind": "model", "domain": "denoise", "fileName": "model.onnx",
+            "model": {"name": "RawNIND UtNet2 (Bayer)", "id": custom_id, "version": "custom-1", "licence": {"name": "CC-BY-4.0"}},
+            "catalogIdentity": {"id": "rawnind-bayer", "version": "1.0"},
+        });
+        let describes_restore = |text: &str| text.contains(custom_id) && text.contains("rawnind-bayer (1.0)") && text.contains("To restore");
+        for size in [[760.0, 520.0], [1040.0, 720.0]] {
+            let app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+            let mut h = Headless::new(app, size, 1.0);
+            h.view.ctx.enable_accesskit();
+            h.app.ui.dialog = Some(Dialog::DenoiseModel { info: info.clone(), accepted: false });
+            h.step();
+            h.step();
+            assert!(h.painted_text().iter().any(|text| describes_restore(text)));
+            let tree = h.view.accesskit.as_ref().expect("consent accessibility tree");
+            assert!(tree.nodes.iter().any(|(_, node)| [node.value(), node.label()].into_iter().flatten().any(describes_restore)));
+            assert!(h.app.widgets.iter().any(|(id, _)| id == "check:denoiseModel.accept"));
+        }
+    }
 
     #[test]
     fn a_download_failure_without_a_reason_is_said_in_the_ui_language() {

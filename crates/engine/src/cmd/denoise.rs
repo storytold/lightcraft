@@ -15,6 +15,7 @@ use lightcraft_denoise::archive;
 use lightcraft_denoise::hash::{sha256_file, sha256_reader};
 use lightcraft_denoise::known;
 use lightcraft_denoise::manifest::{self, DenoiserManifest, MAX_MANIFEST_BYTES, MAX_MODEL_BYTES};
+use lightcraft_develop::DenoiseModelPin;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
@@ -101,6 +102,8 @@ struct Source {
     file_name: String,
     size_bytes: u64,
     ignored_manifest: bool,
+    /// The catalog identity when an ONNX sidecar chooses a different one for the same file.
+    catalog_identity: Option<DenoiseModelPin>,
 }
 
 fn local_manifest(path: &Path, sibling: &Path, c: &str) -> Result<DenoiserManifest> {
@@ -142,6 +145,7 @@ fn identify(path: &Path, c: &str) -> Result<Source> {
         .then(|| std::fs::File::open(path).and_then(|file| sha256_reader(file.take(size_bytes + 1))))
         .transpose()
         .map_err(|e| fail(&format!("could not read {}", path.display()), e))?;
+    let catalog = hash.as_deref().and_then(known::by_sha256);
     // A matching local sidecar can restore an identity already pinned in a photo.
     let mut local_error = None;
     if onnx && sibling.is_file() {
@@ -149,17 +153,22 @@ fn identify(path: &Path, c: &str) -> Result<Source> {
             Ok(manifest) if manifest.sha256.as_ref().zip(hash.as_ref()).is_some_and(|(declared, actual)| declared != actual) => {
                 local_error = Some(bad(c, "denoise-model.json names a different file (its SHA-256 differs)"));
             }
-            Ok(manifest) => return Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest: false }),
+            Ok(manifest) => {
+                let catalog_identity = catalog
+                    .filter(|known| known.id != manifest.id || known.version != manifest.version)
+                    .map(|known| DenoiseModelPin { id: known.id, version: known.version, sha256: known.sha256 });
+                return Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest: false, catalog_identity });
+            }
             Err(error) => local_error = Some(error),
         }
     }
     if let Some(hash) = hash {
         let ignored_manifest = local_error.is_some();
         if let Some(k) = known::by_archive_sha256(&hash) {
-            return Ok(Source { manifest: k.manifest, entry: k.entry, file_name, size_bytes, ignored_manifest });
+            return Ok(Source { manifest: k.manifest, entry: k.entry, file_name, size_bytes, ignored_manifest, catalog_identity: None });
         }
-        if let Some(manifest) = known::by_sha256(&hash) {
-            return Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest });
+        if let Some(manifest) = catalog {
+            return Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest, catalog_identity: None });
         }
     }
     if let Some(error) = local_error {
@@ -172,7 +181,7 @@ fn identify(path: &Path, c: &str) -> Result<Source> {
         ));
     }
     let manifest = local_manifest(path, &sibling, c)?;
-    Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest: false })
+    Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest: false, catalog_identity: None })
 }
 
 enum InstallSource {
@@ -400,7 +409,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({
         "kind": "model", "domain": "denoise", "path": path, "fileName": source.file_name,
         "sizeBytes": source.size_bytes, "ignoredManifest": source.ignored_manifest, "alreadyInstalled": dir.join(&source.manifest.id).join("model.onnx").is_file(),
-        "model": source.manifest,
+        "model": source.manifest, "catalogIdentity": source.catalog_identity,
     }))
 }
 
