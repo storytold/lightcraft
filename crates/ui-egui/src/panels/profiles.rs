@@ -113,7 +113,8 @@ fn show_with_thumbnail(
     ui.painter().galley(pos2(cr.left() + 84.0, cr.center().y - g.size().y / 2.0), g, t.text_label);
     if shows_profile_amount(app, &d.profile.id) {
         super::edit::control(app, ui, &d, "profile.amount", true);
-        ui.add_space(6.0);
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+        ui.add_space(gap.stack);
     } else {
         super::edit::end_hidden_drag(app, "profile.amount");
     }
@@ -208,7 +209,7 @@ fn show_with_thumbnail(
         if after < nrows {
             ui.allocate_space(vec2(ui.available_width(), (nrows - after) as f32 * row_h));
         }
-        ui.add_space(6.0);
+        ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.stack);
     }
     // Keep the last focused cell built until another cell claims keyboard focus: Tab from tile
     // to star (or a scroll that leaves the band) must not drop the stop or its a11y node.
@@ -220,7 +221,7 @@ fn show_with_thumbnail(
     // A screenful of profile tiles must stay in the texture cache; without this the LRU past
     // VARIANT_TEXTURES evicts and re-requests the same cells every frame.
     app.renderer.want_variants(shown);
-    ui.add_space(30.0);
+    ui.add_space(craft::theme::Space::S32.px());
     let last_hover_id = egui::Id::unique("last-profile-hover");
     let pointer_in_profiles = ui.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|pos| ui.max_rect().contains(pos));
     if pointer_in_profiles {

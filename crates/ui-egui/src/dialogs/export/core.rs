@@ -174,6 +174,7 @@ fn naming_tags(ui: &mut egui::Ui) -> bool {
 
 /// The body of the Export dialog.
 pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     if craft::ui::runtime::measure::active(ui.ctx()) {
         ui.disable();
     }
@@ -181,7 +182,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
     let n = photos.as_ref().map_or_else(|| app.session.selection.ids.len().max(1), |(_, ids)| ids.len());
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
     export_preset_row(app, ui, opts, full_size, resize, limit_kb);
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     export_format_rows(ui, t, opts);
     export_color_rows(ui, t, opts);
     export_quality_rows(ui, t, opts, limit_kb);
@@ -198,7 +199,7 @@ pub(super) fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, dlg: 
         // when its file holds one): the setting stays in view, so it can be seen and turned off
         check(ui, "check:exportRemoveLocation", "Remove location info", &mut opts.remove_location);
     }
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     export_naming_rows(ui, opts);
     export_destination_rows(app, ui, t, opts, dir);
     export_save_preset_row(app, ui, opts, *full_size, resize, *limit_kb, preset_name);
@@ -634,7 +635,7 @@ fn export_naming_rows(ui: &mut egui::Ui, opts: &mut ExportOptions) {
     // editor is ported as one unit; replacing only its field would break insertion at the caret.
     let naming_id = egui::Id::unique("export-naming");
     let tags_open = field(ui, "File name", |ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
         // the room the SDK Tags button actually takes (the old reserve was for a smaller native button, which cut
         // the SDK one down to an ellipsis)
         let tags = Button::new(crate::i18n::tr("Tags")).measure_in(ui, Proposal::Ideal).x.ceil();
@@ -801,7 +802,7 @@ fn export_save_preset_row(
     limit_kb: u32,
     preset_name: &mut String,
 ) {
-    ui.add_space(4.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
     field(ui, "Save preset", |ui| {
         trailing_button_row(ui, |ui| {
             let named = !preset_name.trim().is_empty();
