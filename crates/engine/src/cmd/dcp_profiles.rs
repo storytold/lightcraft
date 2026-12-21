@@ -419,8 +419,7 @@ fn set_folders(s: &mut Session, p: &Value) -> Result<Value> {
             kept.push(f);
         }
     }
-    s.media.dcp_folders.settings.folders = kept;
-    s.media.dcp_folders.save_settings().map_err(|e| bad(C, e))?;
+    s.media.dcp_folders.update(|settings| settings.folders = kept).map_err(|e| bad(C, e))?;
     reload_all(s, p.get("wait").and_then(Value::as_bool).unwrap_or(false));
     folders_report(s, &json!({}))
 }
@@ -428,16 +427,14 @@ fn set_folders(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_automatic(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profiles.setAutomaticCameraProfile";
     let on = p.get("on").and_then(Value::as_bool).ok_or_else(|| bad(C, "missing on: bool"))?;
-    s.media.dcp_folders.settings.automatic = on;
-    s.media.dcp_folders.save_settings().map_err(|e| bad(C, e))?;
+    s.media.dcp_folders.update(|settings| settings.automatic = on).map_err(|e| bad(C, e))?;
     Ok(json!({"automatic": on}))
 }
 
 fn set_default_name(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profiles.setDefaultCameraProfile";
     let name = p.get("name").and_then(Value::as_str).ok_or_else(|| bad(C, "missing name: string (may be empty)"))?.trim().to_string();
-    s.media.dcp_folders.settings.default_name = name.clone();
-    s.media.dcp_folders.save_settings().map_err(|e| bad(C, e))?;
+    s.media.dcp_folders.update(|settings| settings.default_name.clone_from(&name)).map_err(|e| bad(C, e))?;
     Ok(json!({"defaultName": name}))
 }
 

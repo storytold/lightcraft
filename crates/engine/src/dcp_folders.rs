@@ -485,7 +485,7 @@ impl DcpFolders {
     pub fn new(base_roots: Vec<PathBuf>, config: Option<&Path>) -> DcpFolders {
         let settings_file = config.map(|d| d.join(SETTINGS_FILE));
         let index_file = config.map(|d| d.join(INDEX_FILE));
-        let settings = settings_file.as_deref().and_then(read_json::<Settings>).unwrap_or_default();
+        let settings = settings_file.as_deref().map(read_settings).unwrap_or_default();
         let index = index_file.as_deref().and_then(read_json::<Index>).filter(|i| i.version == INDEX_VERSION).unwrap_or_default();
         let snapshot = Arc::new(Snapshot::hiding(index, &settings.hidden));
         DcpFolders { base_roots, settings, settings_file, index_file, snapshot, ..DcpFolders::default() }
@@ -508,16 +508,12 @@ impl DcpFolders {
     /// changed since the last scan is not read.
     pub fn rescan(&mut self, activity: &Activity, fresh: bool) {
         let previous = if fresh { Index::default() } else { self.snapshot.index.clone() };
-        let (roots, index_file) = (self.roots(), self.index_file.clone());
+        let roots = self.roots();
         let (tx, rx) = std::sync::mpsc::channel();
         let activity = activity.clone();
         let job = move || {
             let _row = activity.start("profiles", SCAN_LABEL, Cancel::No);
-            let index = scan(&roots, &previous);
-            if let Some(f) = &index_file {
-                write_json(f, &index);
-            }
-            let _ = tx.send(index);
+            let _ = tx.send(scan(&roots, &previous));
         };
         match std::thread::Builder::new().name("dcp-folders-scan".into()).spawn(job) {
             Ok(_) => self.pending = Some(Mutex::new(rx)),
@@ -532,9 +528,6 @@ impl DcpFolders {
     pub fn rescan_now(&mut self, fresh: bool) {
         let previous = if fresh { Index::default() } else { self.snapshot.index.clone() };
         let index = scan(&self.roots(), &previous);
-        if let Some(f) = &self.index_file {
-            write_json(f, &index);
-        }
         self.pending = None;
         self.take(index);
     }
@@ -566,36 +559,50 @@ impl DcpFolders {
         }
     }
 
+    /// Make `index` the profiles found, and save it: only the scan this session still waits for gets here, so a
+    /// scan that was replaced by a newer one cannot overwrite the newer index.
     fn take(&mut self, index: Index) {
+        if let Some(f) = &self.index_file {
+            write_json(f, &index);
+        }
         self.snapshot = Arc::new(Snapshot::hiding(index, &self.settings.hidden));
         self.loaded.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// Hide (`hide`) or show again the profiles of `ids`, and save the choice. Their files are never touched.
     pub fn set_hidden(&mut self, ids: &[String], hide: bool) -> Result<(), String> {
-        let hidden = &mut self.settings.hidden;
-        if hide {
-            for id in ids {
-                if !hidden.contains(id) {
-                    hidden.push(id.clone());
+        self.update(|settings| {
+            let hidden = &mut settings.hidden;
+            if hide {
+                for id in ids {
+                    if !hidden.contains(id) {
+                        hidden.push(id.clone());
+                    }
                 }
+            } else {
+                hidden.retain(|h| !ids.contains(h));
             }
-        } else {
-            hidden.retain(|h| !ids.contains(h));
-        }
-        let snapshot = Arc::new(Snapshot::hiding(self.snapshot.index.clone(), &self.settings.hidden));
-        self.snapshot = snapshot;
-        self.save_settings()
+        })
     }
 
-    /// Save the choices (an error says why they could not be).
-    pub fn save_settings(&self) -> Result<(), String> {
-        let Some(f) = &self.settings_file else { return Ok(()) };
-        let json = serde_json::to_vec_pretty(&self.settings).map_err(|e| e.to_string())?;
-        if let Some(d) = f.parent() {
-            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    /// Change the choices with `change` and save them. They change in this session only when they were saved: an
+    /// error (it says why) leaves them as they were.
+    pub fn update(&mut self, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let mut next = self.settings.clone();
+        change(&mut next);
+        if let Some(f) = &self.settings_file {
+            let json = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
+            if let Some(d) = f.parent() {
+                std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+            }
+            lightcraft_catalog::safe_file::write_atomic(f, &json).map_err(|e| format!("{}: {e}", f.display()))?;
         }
-        std::fs::write(f, json).map_err(|e| format!("{}: {e}", f.display()))
+        let hidden_changed = next.hidden != self.settings.hidden;
+        self.settings = next;
+        if hidden_changed {
+            self.snapshot = Arc::new(Snapshot::hiding(self.snapshot.index.clone(), &self.settings.hidden));
+        }
+        Ok(())
     }
 
     /// The parsed profile of `entry` (read from its file the first time; `None` when it can no longer be read, or
@@ -628,12 +635,25 @@ fn read_json<T: serde::de::DeserializeOwned>(f: &Path) -> Option<T> {
     }
 }
 
+/// The choices saved in `f`. A file that is there but cannot be read is moved to `<file>.bad` first (with a
+/// warning), so the defaults the session starts with are not saved over what the user had.
+fn read_settings(f: &Path) -> Settings {
+    let Ok(bytes) = std::fs::read(f) else { return Settings::default() };
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        let mut bad = f.as_os_str().to_owned();
+        bad.push(".bad");
+        log::warn!("{}: {e}; kept as {}, starting with the defaults", f.display(), Path::new(&bad).display());
+        let _ = std::fs::rename(f, &bad);
+        Settings::default()
+    })
+}
+
 fn write_json<T: Serialize>(f: &Path, v: &T) {
     let written = serde_json::to_vec(v).map_err(|e| e.to_string()).and_then(|json| {
         if let Some(d) = f.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        std::fs::write(f, json).map_err(|e| e.to_string())
+        lightcraft_catalog::safe_file::write_atomic(f, &json).map_err(|e| e.to_string())
     });
     if let Err(e) = written {
         log::warn!("camera profile folders: could not save {}: {e}", f.display());

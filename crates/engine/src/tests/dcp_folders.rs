@@ -15,11 +15,27 @@ use crate::dcp_folders::{DcpFolders, Entry, Index, Snapshot, scan};
 /// The name the tests give the default profile (our own; any name works).
 const DEFAULT: &str = "Everyday";
 
-fn temp_dir(tag: &str) -> PathBuf {
+/// A temporary folder, removed when the test is over (also when it fails).
+struct TempDir(PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_dir(tag: &str) -> TempDir {
     let d = std::env::temp_dir().join(format!("lc-dcp-folders-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
+    TempDir(d)
 }
 
 /// A profile for `camera` named `name`, its matrix scaled by `k` (our own numbers, so profiles differ in their bytes).
@@ -288,7 +304,7 @@ fn a_cameras_only_profile_is_its_default_and_of_several_the_first_name_listed_it
     fill(&dir);
     std::fs::write(dir.join("soft.dcp"), profile("Sony ILCE-7M4", "Soft Muted", 1.3)).unwrap();
     std::fs::write(dir.join("plus.dcp"), profile("Sony ILCE-7M4", "Everyday Plus", 1.4)).unwrap();
-    let snap = Snapshot::new(scan(&[dir], &Index::default()));
+    let snap = Snapshot::new(scan(&[dir.to_path_buf()], &Index::default()));
     let pick = |camera: &str, names: &str| snap.default_for(camera, names).map(|e| e.name.clone());
     // one profile: that one, whatever the names
     assert_eq!(pick("NIKON CORPORATION NIKON Z 8", "").as_deref(), Some(DEFAULT));
@@ -361,4 +377,43 @@ fn choosing_camera_profiles_automatically_can_be_turned_off() {
     s.execute("profiles.setAutomaticCameraProfile", &json!({"on": false})).unwrap();
     assert!(s.media.auto_camera_profile(&raw).is_none());
     assert_eq!(s.execute("profiles.cameraFolders", &json!({})).unwrap()["automatic"], false);
+}
+
+#[test]
+fn a_settings_file_that_cannot_be_read_is_kept_and_not_saved_over() {
+    let config = temp_dir("bad-settings");
+    let file = config.join(crate::dcp_folders::SETTINGS_FILE);
+    std::fs::write(&file, b"{ not json").unwrap();
+    let mut f = DcpFolders::new(Vec::new(), Some(&config));
+    assert!(f.settings.automatic && f.settings.folders.is_empty(), "the session starts with the defaults");
+    f.update(|s| s.default_name = "Mine".into()).unwrap();
+    let kept = std::fs::read(config.join(format!("{}.bad", crate::dcp_folders::SETTINGS_FILE))).unwrap();
+    assert_eq!(kept, b"{ not json", "what the user had is still there");
+    assert_eq!(DcpFolders::new(Vec::new(), Some(&config)).settings.default_name, "Mine");
+}
+
+#[test]
+fn a_choice_that_cannot_be_saved_is_not_applied() {
+    let config = temp_dir("unsaved");
+    // a folder where the settings file should go: it can neither be read nor replaced
+    std::fs::create_dir(config.join(crate::dcp_folders::SETTINGS_FILE)).unwrap();
+    let mut f = DcpFolders::new(Vec::new(), Some(&config));
+    assert!(f.update(|s| s.automatic = false).is_err());
+    assert!(f.settings.automatic, "the choice stayed as it was");
+    assert!(f.set_hidden(&["dcp:dir-0000000000000001".into()], true).is_err());
+    assert!(f.settings.hidden.is_empty());
+}
+
+#[test]
+fn a_scan_that_was_replaced_does_not_overwrite_the_newer_index() {
+    let (dir, config) = (temp_dir("replaced"), temp_dir("replaced-config"));
+    fill(&dir);
+    let mut f = DcpFolders::new(vec![dir.to_path_buf()], Some(&config));
+    f.rescan(&crate::activity::Activity::default(), true);
+    // the folder changes and a newer scan replaces the one under way
+    std::fs::remove_file(dir.join("Sony ILCE-7M4 Everyday.dcp")).unwrap();
+    f.rescan_now(true);
+    let saved: Index = serde_json::from_slice(&std::fs::read(config.join(crate::dcp_folders::INDEX_FILE)).unwrap()).unwrap();
+    assert_eq!(saved.entries.len(), f.snapshot.index.entries.len(), "the saved index is the newer one");
+    assert_eq!(saved.entries.len(), 2);
 }
