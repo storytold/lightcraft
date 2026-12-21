@@ -25,7 +25,7 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
   after it takes them away. The files a later snapshot keeps (below) stay too, even if that snapshot then fails and
   the library is still in its old format.
 - A library whose files can't be kept, or whose upgrade can't be written (a full disk, a folder that can't be written
-  to), is not upgraded: it opens as it is, with no copy of this attempt left lying about, and the next open tries again. If what is on
+  to), is not upgraded: it opens as it is, and the next open tries again. If what is on
   disk after a failed write can't be read back to say whether the upgrade was written, the library is refused instead
   (its way back stays). A library left like that is upgraded by its next snapshot, during the session or when it is
   closed, and that snapshot keeps the files first too (and is not written when they can't be kept). When a snapshot
@@ -48,6 +48,11 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
 - If the desktop app can't safely keep recovery files on the current volume, close LightCraft and copy the entire
   library folder to storage with reliable file identities and support for hard links or exclusive rename. Keep the
   original files and retry by opening the copy.
+- When keeping a damaged log, the desktop app uses a hidden `.lightcraft-<pid>-<counter>.tmp` staging file. An exclusive
+  rename consumes it. Where the app uses a hard link, the staging name remains a second name for the kept log. A failed
+  or interrupted attempt can also leave a staging file, which may be incomplete. LightCraft leaves these names alone
+  because an entry at a staging name may have been replaced. With LightCraft closed and the original or reported
+  recovery files secured, move any leftover staging files aside without editing them.
 - Nothing removes the kept files. They are as large as the library was; LightCraft says so once when it has upgraded
   a library (and `library.info` lists it under `settingsWarnings`). Delete them once the older version is no longer
   wanted. The browser build keeps damaged logs but no rollback snapshots.

@@ -247,6 +247,9 @@ impl FsStore {
         if data != bytes {
             return Ok(Some(false));
         }
+        // A matching copy may have been written by another process without syncing it.
+        #[cfg(unix)]
+        crate::safe_file::sync_file(&file)?;
         after_match();
         self.folder.check()?;
         check_held_file(&path, &file, "the matching catalog file was replaced")?;
@@ -418,7 +421,7 @@ impl Store for FsStore {
     }
 
     fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
-        crate::safe_file::write_new_with(&self.folder, &self.path(name), fill, || {})
+        crate::safe_file::write_new_with(&self.folder, &self.path(name), fill, |_| {})
     }
 
     fn sync(&mut self) -> io::Result<()> {

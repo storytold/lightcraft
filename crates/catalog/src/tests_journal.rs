@@ -335,7 +335,9 @@ fn a_matching_retained_log_must_still_be_in_the_opened_folder() {
     fs::write(&copy, bad).unwrap();
     fs::write(dir.join(crate::lock::OWNER), note).unwrap();
 
+    let syncs = crate::safe_file::syncs_on_this_thread();
     let error = store.matches_file_with(name, bad, || {
+        assert!(crate::safe_file::syncs_on_this_thread() > syncs, "the matching file is synced before the final checks");
         fs::rename(&dir, &moved).unwrap();
         fs::create_dir(&dir).unwrap();
         fs::write(&copy, bad).unwrap();
