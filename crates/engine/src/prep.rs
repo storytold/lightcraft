@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::activity::TaskHandle;
 use crate::cmd::previews::PreviewBuild;
 
 /// Which photos a mode prepares.
@@ -217,7 +218,7 @@ pub struct PrepState {
     /// Shared with the running build so a change of pace reaches it between photos.
     pub(crate) light: Arc<AtomicBool>,
     /// The background build this preparation started.
-    build: Option<Arc<PreviewBuild>>,
+    build: Option<PrepBuild>,
     /// The view (its signature) whose build was started, with the [`Self::edge`] it builds at: a
     /// new size in the same view is built again (review on #4096). And the view the user stopped
     /// it in, which holds whatever the size.
@@ -286,6 +287,12 @@ struct Deferred {
     view: u64,
 }
 
+struct PrepBuild {
+    worker: Arc<PreviewBuild>,
+    /// The plan's row, adopted by the worker. The handle can read cancellation after the row goes away.
+    task: TaskHandle,
+}
+
 /// A background build whose photos are being planned ([`crate::cmd::previews::BuildPlan`]): the
 /// view it is for (its signature), the plan, and what the jobs planned so far were made against: the
 /// library's preview cache (as it was: its `generation`) and the catalog at `revision` (as of the last tick that found
@@ -332,7 +339,7 @@ impl std::fmt::Debug for PrepState {
 impl Drop for PrepState {
     fn drop(&mut self) {
         // A worker with a hold requested would wait for a tick that can no longer release it.
-        if let Some(b) = &self.build
+        if let Some(b) = self.build.as_ref().map(|b| &b.worker)
             && b.running()
             && b.scan_hold_requested()
         {
@@ -791,9 +798,15 @@ impl Session {
 
     /// Process the automatic build, returning whether its worker is still running.
     fn poll_prep_build(&mut self, wanted: bool, scope: Scope, at: Option<PhotoId>, backward: bool, hidden: bool) -> bool {
-        let Some(build) = self.prep.build.clone() else { return false };
+        let Some(prep_build) = &self.prep.build else { return false };
+        let build = prep_build.worker.clone();
         // Acquire pairs with the worker's publication of the final progress counts.
-        if build.finished.load(Ordering::Acquire) {
+        let finished = build.finished.load(Ordering::Acquire);
+        // An Activity cancel accepted while the worker was draining still counts on its finishing tick.
+        if self.prep.settings_stopped_for.is_some() && prep_build.task.cancel_accepted() {
+            self.decline_settings_stopped_prep();
+        }
+        if finished {
             self.finish_prep_build(&build, wanted);
             return false;
         }
@@ -981,7 +994,7 @@ impl Session {
             return;
         }
         self.prep.library_gen = Some(self.library_generation());
-        if let Some(b) = self.prep.build.as_ref().filter(|b| b.running()) {
+        if let Some(b) = self.prep.build.as_ref().map(|b| &b.worker).filter(|b| b.running()) {
             b.cancel.store(true, Ordering::Relaxed);
         }
         self.drop_plan();
@@ -1013,10 +1026,13 @@ impl Session {
     /// Stop the current build, including a settings-stopped build still draining.
     pub(crate) fn cancel_preview_build(&mut self, build: &Arc<PreviewBuild>) {
         build.cancel.store(true, Ordering::Relaxed);
-        if self.prep.library_gen == Some(self.library_generation())
-            && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(b, build))
-            && let Some(sig) = self.prep.settings_stopped_for.take()
-        {
+        if self.prep.library_gen == Some(self.library_generation()) && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(&b.worker, build)) {
+            self.decline_settings_stopped_prep();
+        }
+    }
+
+    fn decline_settings_stopped_prep(&mut self) {
+        if let Some(sig) = self.prep.settings_stopped_for.take() {
             self.prep.declined_for = Some(sig);
         }
     }
@@ -1025,7 +1041,7 @@ impl Session {
     /// keeps the interrupted view eligible to finish from the grid.
     pub(crate) fn yield_preview_build(&mut self, build: &Arc<PreviewBuild>) {
         let hold_requested = build.running() && build.scan_hold_requested();
-        if !build.cancel.swap(true, Ordering::Relaxed) && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(b, build)) {
+        if !build.cancel.swap(true, Ordering::Relaxed) && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(&b.worker, build)) {
             let started_for = self.prep.started_for.take();
             if hold_requested && !build.deferred_for_visibility() {
                 self.prep.deferred = started_for.zip(self.prep.started_view).map(|((sig, _), view)| Deferred { sig, view });
@@ -1082,14 +1098,15 @@ impl Session {
                 if fail {
                     Err(crate::EngineError::Disabled("library.buildPreviews".into(), "test: the build couldn't start".into()))
                 } else {
-                    self.execute_fn("library.buildPreviews", |s| crate::cmd::previews::start_planned(s, plan, launch))
+                    let task = plan.task_handle();
+                    self.execute_fn("library.buildPreviews", |s| crate::cmd::previews::start_planned(s, plan, launch)).map(|_| task)
                 }
             }
             Err(e) => Err(crate::EngineError::Other(e)),
         };
         match started {
-            Ok(_) => {
-                self.prep.build = self.preview_build.clone();
+            Ok(task) => {
+                self.prep.build = self.preview_build.clone().map(|worker| PrepBuild { worker, task });
                 self.prep.pending = marker.map(|m| (self.library_generation(), m));
                 self.prep.retry_at = None;
             }
@@ -1136,7 +1153,7 @@ impl Session {
             "library": self.prep.library,
             "settings": self.prep.settings(),
             "own": self.prep.library.is_some(),
-            "building": self.prep.build.as_ref().filter(|b| b.running()).map(|b| b.json()),
+            "building": self.prep.build.as_ref().map(|b| &b.worker).filter(|b| b.running()).map(|b| b.json()),
         })
     }
 }

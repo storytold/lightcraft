@@ -1289,6 +1289,66 @@ fn disabling_automatic_preparation_cancels_hidden_work_without_resuming_in_the_g
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn activity_cancel_preserves_a_user_stop_after_settings_stop_preparation() {
+    use crate::activity::Cancel;
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    enum Target {
+        Build,
+        All,
+        Unrelated,
+    }
+
+    let mode = crate::prep::Mode::Library;
+    for target in [Target::Build, Target::All, Target::Unrelated] {
+        let (mut s, root, ids) = library("prep-disabled-activity-cancel", 4);
+        let original = s.prep_settings();
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1), "an admitted photo keeps the build running");
+        let row = s.activity.list().into_iter().find(|row| row.kind == "previews").expect("the automatic build's row");
+        let other = s.activity.start("previews", "Building Previews", Cancel::Yes);
+
+        s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"previews": false}}})).unwrap();
+        s.prep_tick(mode, None, false);
+        assert!(build.cancel.load(Ordering::Relaxed) && build.running(), "settings stopped the build and it is still draining");
+
+        if matches!(target, Target::Build) {
+            s.execute("activity.cancel", &json!({"id": row.id})).unwrap();
+        }
+        s.set_prep_settings(original, false).unwrap();
+        s.prep_tick(mode, Some(ids[0]), false);
+        assert!(same_build(&s, &build) && build.running(), "preparation was re-enabled while the build was draining");
+        match target {
+            Target::Build => {}
+            Target::All => {
+                let result = s.execute("activity.cancel", &json!({"all": true})).unwrap();
+                assert_eq!(result["cancelled"], 2);
+            }
+            Target::Unrelated => {
+                s.execute("activity.cancel", &json!({"id": other.id()})).unwrap();
+            }
+        }
+        drop(other);
+        drop(gate);
+        assert!(wait_finished(&build));
+
+        step_through(&mut s, &ids, mode);
+        if matches!(target, Target::Unrelated) {
+            let next = s.preview_build.as_ref().filter(|next| !std::sync::Arc::ptr_eq(next, &build)).expect("preparation restarts in the loupe");
+            assert!(wait_finished(next));
+        } else {
+            assert!(same_build(&s, &build) && !s.prep_planning(), "the Activity stop still holds after re-enabling");
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn cancelling_an_explicit_build_leaves_settings_stopped_preparation_eligible() {
     use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
 

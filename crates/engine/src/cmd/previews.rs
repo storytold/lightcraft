@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, str_param};
-use crate::activity::{Cancel, Lane, Request, TaskGuard};
+use crate::activity::{Cancel, Lane, Request, TaskGuard, TaskHandle};
 use crate::media::{RenderJob, THUMB_SIZES};
 use crate::{Result, Session};
 
@@ -779,6 +779,10 @@ impl BuildPlan {
     /// The row's ✕ was pressed: the plan is to end.
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn task_handle(&self) -> TaskHandle {
+        self.task.handle()
     }
 
     pub(crate) fn edge(&self) -> Option<usize> {
