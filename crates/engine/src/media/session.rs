@@ -1,8 +1,18 @@
 use super::quick::{QuickJob, content_key, embedded_thumb_key, source_info};
 use super::render::{OriginalKeys, RenderJob, RenderResult};
 use super::settings_hash::with_process;
-use super::source::{PreviewLoader, RENDER_CACHE_VERSION, SourceLevel, SourceRef, THUMB_SIZES, face_edge, source_edge_needed, thumb_bucket};
+use super::source::{
+    DecodedSource, PreviewLoader, RENDER_CACHE_VERSION, RENDERED_MEM_BYTES, SourceLevel, SourceRef, THUMB_SIZES, face_edge, source_edge_needed,
+    thumb_bucket,
+};
 use super::{Arc, DevelopSettings, Hash128, Hasher128, MediaKind, Op, Photo, PhotoId, RenderRequest, Rendered, Rgb32f, Source, SourceInfo};
+
+#[derive(Clone, Copy)]
+enum JobKind {
+    View,
+    Thumb(usize),
+    Neighbour { native: bool },
+}
 
 /// Every render uses the same interpretation, including original-cache fallback
 /// and relative white balance. Keep the existing decoder-specific ORF identity.
@@ -77,7 +87,7 @@ impl crate::Session {
 
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.
     pub fn render_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, before: bool, apply_crop: bool) -> Option<RenderJob> {
-        self.build_job(id, max_w, max_h, before, apply_crop, None)
+        self.build_job(id, max_w, max_h, before, apply_crop, JobKind::View)
     }
 
     /// A grid/filmstrip thumbnail job: the long edge is rounded up to one of [`THUMB_SIZES`]
@@ -112,7 +122,7 @@ impl crate::Session {
             return None;
         }
         let b = thumb_bucket(long_edge);
-        let mut job = self.build_job(id, b, b, false, true, Some(b))?;
+        let mut job = self.build_job(id, b, b, false, true, JobKind::Thumb(b))?;
         // (a thumbnail may develop a smaller copy of the raw image that the file keeps)
         if let SourceRef::File { reduced, .. } = &mut job.source {
             reduced.clone_from(&self.media.reduced_loader);
@@ -145,22 +155,21 @@ impl crate::Session {
         }
     }
 
-    fn build_job(
-        &mut self,
-        id: PhotoId,
-        max_w: usize,
-        max_h: usize,
-        before: bool,
-        apply_crop: bool,
-        thumb_bucket: Option<usize>,
-    ) -> Option<RenderJob> {
+    fn build_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, before: bool, apply_crop: bool, kind: JobKind) -> Option<RenderJob> {
         let p = self.catalog.photo(id)?.clone();
         let settings = if before { Arc::new(self.before_settings(&p)) } else { p.develop.clone() };
-        let level = SourceLevel::for_size(if thumb_bucket.is_some() {
-            max_w.max(max_h) // (grid thumbnails of tight crops stay cheap)
-        } else {
-            source_edge_needed(&p, &settings, apply_crop, max_w.max(max_h))
-        });
+        // Choose the level before taking the source snapshot: cached proxy white balance and
+        // the key must describe the pixels the worker will actually read.
+        let edge = max_w.max(max_h);
+        let (level, thumb_bucket) = match kind {
+            JobKind::Thumb(b) => (SourceLevel::for_size(edge), Some(b)),
+            JobKind::Neighbour { native: true } => (SourceLevel::Full, None),
+            JobKind::Neighbour { native: false } => {
+                let need = source_edge_needed(&p, &settings, apply_crop, edge);
+                (SourceLevel::for_size(need.min(SourceLevel::Preview.max_edge())), None)
+            }
+            JobKind::View => (SourceLevel::for_size(source_edge_needed(&p, &settings, apply_crop, edge)), None),
+        };
         // the Before side develops with the Before settings' camera profile (or none), not the edit's
         let (source, denoise_salt) = if before {
             self.snapshot_source(&p, &settings, level, false)
@@ -518,13 +527,69 @@ impl crate::Session {
     }
 
     pub(crate) fn queued_loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
-        let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
-        let p = self.catalog.photo(id)?;
+        let job = self.render_job(id, max_w, max_h, false, apply_crop)?;
+        if job.level == SourceLevel::Full {
+            self.media.foreground_needs_full(id);
+        }
+        self.with_view_cache(job)
+    }
+
+    fn with_view_cache(&self, mut job: RenderJob) -> Option<RenderJob> {
+        let p = self.catalog.photo(job.photo)?;
         // The proxy can still be decoded in memory after a build invalidated its availability.
-        let (key, original) = self.view_keys_for(p, apply_crop, Some(&job.source));
+        let (key, original) = self.view_keys_for(p, job.request.apply_crop, Some(&job.source));
         job.view_cache = Some((self.media.rendered.clone(), key));
         job.original_keys.view = original;
         Some(job)
+    }
+
+    /// Prepare a preview-sized view without treating speculative lookups as user visits. Only
+    /// immediate neighbours of a sharp window may use native sources, and only if both fit.
+    pub fn prefetch_job(
+        &mut self,
+        id: PhotoId,
+        max_w: usize,
+        max_h: usize,
+        apply_crop: bool,
+        warm_full: bool,
+        beside: Option<PhotoId>,
+    ) -> Option<RenderJob> {
+        let cap = SourceLevel::Preview.max_edge();
+        let (w, h) = (max_w.min(cap), max_h.min(cap));
+        let native = warm_full && self.neighbour_bytes(id, beside).is_some_and(|bytes| bytes <= self.media.budget());
+        self.media.quiet = true;
+        let job = self.build_job(id, w, h, false, apply_crop, JobKind::Neighbour { native });
+        self.media.quiet = false;
+        let job = job?;
+        let p = self.catalog.photo(id)?;
+        // A tightly cropped stand-in made from too few pixels must not replace a sharp view.
+        if !native && source_edge_needed(p, &job.settings, apply_crop, w.max(h)) > cap {
+            return Some(job);
+        }
+        self.with_view_cache(job)
+    }
+
+    /// Reserve the whole local working set even though a foreground pin is exempt from LRU
+    /// eviction. The filesystem loader separately charges scratch space to the decode gate.
+    fn neighbour_bytes(&self, id: PhotoId, beside: Option<PhotoId>) -> Option<usize> {
+        let estimate = |id| {
+            let p = self.catalog.photo(id)?;
+            let estimate = DecodedSource::estimated_bytes(p.width, p.height, self.media.denoise.spec(id).is_some())?;
+            Some(self.media.full.iter().find(|e| e.0 == id).map_or(estimate, |e| estimate.max(e.1.bytes())))
+        };
+        let this = estimate(id)?;
+        let other = match beside {
+            Some(id) => estimate(id)?,
+            None => this,
+        };
+        let foreground = estimate(self.active()?)?;
+        let (thumbs, previews, _) = self.media.usage();
+        foreground
+            .checked_add(this)?
+            .checked_add(other)?
+            .checked_add(thumbs.bytes)?
+            .checked_add(previews.bytes)?
+            .checked_add(RENDERED_MEM_BYTES.max(self.media.rendered.mem_usage().1))
     }
 
     /// A render of one window of the loupe's frame, for a view zoomed past what one whole-frame
@@ -565,6 +630,9 @@ impl crate::Session {
         before: bool,
     ) -> Option<RenderJob> {
         let mut job = self.render_job(id, full_w, full_h, before, apply_crop)?;
+        if job.level == SourceLevel::Full {
+            self.media.foreground_needs_full(id);
+        }
         // what the window's spots and Auto Mask strokes read must fit in one render: else the
         // caller keeps the whole-frame render (a window alone would come out wrong)
         let p = self.catalog.photo(id)?;
@@ -759,6 +827,13 @@ impl crate::Session {
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
     /// has wrong is corrected too ([`Self::learn_as_shot_wb`]).
     pub fn accept(&mut self, r: &RenderResult) {
+        // Sessions without a view use their active photo as the foreground.
+        self.media.set_on_screen(self.active());
+        self.accept_shown(r);
+    }
+
+    /// The UI already marked the visible originals. A completion must not change the pins.
+    pub fn accept_shown(&mut self, r: &RenderResult) {
         if let Some(info) = self.cache_source(r) {
             self.learn_as_shot_wb(r.photo, info);
         }

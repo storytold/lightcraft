@@ -158,6 +158,9 @@ pub struct Twin {
     mix: std::sync::Mutex<Option<(u32, Arc<Rgb32f>)>>,
 }
 
+const SOURCE_PIXEL_BYTES: usize = std::mem::size_of::<[f32; 3]>();
+const TWIN_PIXEL_BYTES: usize = 2 * SOURCE_PIXEL_BYTES;
+
 impl Twin {
     pub fn new(image: Arc<Rgb32f>) -> Twin {
         Twin { image, product_key: String::new(), mix: std::sync::Mutex::new(None) }
@@ -165,7 +168,7 @@ impl Twin {
 
     /// Bytes reserved for the twin and its lazy mix, before either cache cost can grow.
     fn bytes(&self) -> usize {
-        self.image.data.len().saturating_mul(24)
+        self.image.data.len().saturating_mul(TWIN_PIXEL_BYTES)
     }
 }
 
@@ -259,12 +262,23 @@ impl DecodedSource {
         self.image
             .data
             .len()
-            .saturating_mul(12)
+            .saturating_mul(SOURCE_PIXEL_BYTES)
             .saturating_add(64 + std::mem::size_of::<SourceInfo>())
             .saturating_add(mattes)
             .saturating_add(local)
             .saturating_add(color)
             .saturating_add(self.denoised.as_ref().map_or(0, |t| t.bytes()))
+    }
+
+    /// Pixel storage before a decode, including any denoised twin and its mix. Decoder tables
+    /// and mattes are only known afterwards; eviction uses the actual [`Self::bytes`].
+    pub(super) fn estimated_bytes(width: u32, height: u32, denoised: bool) -> Option<usize> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let px = (width as usize).checked_mul(height as usize)?;
+        let per_px = SOURCE_PIXEL_BYTES + if denoised { TWIN_PIXEL_BYTES } else { 0 };
+        px.checked_mul(per_px)?.checked_add(64 + std::mem::size_of::<SourceInfo>())
     }
 
     /// What to render these pixels against: the decoder's facts, else `header` (the catalog's)

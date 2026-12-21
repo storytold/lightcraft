@@ -301,9 +301,6 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let hover_key = request_hover(app, &ask, [sw, sh]);
     // A screenshot can paint a hidden desktop viewport without needing its neighbours.
     let prepare_neighbours = !interacting && !app.defer_previews(ui.ctx());
-    if prepare_neighbours {
-        prefetch_neighbours(app, id, main_area, ppp, texture_side, !crop_tool);
-    }
     // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
     request_stand_in(app, id, want, !crop_tool);
     if prepare_neighbours {
@@ -340,6 +337,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         Vec::new()
     };
     let windows = request_windows(app, ui.ctx(), &window_ctx, window_views);
+    prepare_sources(app, &window_ctx, main_area, prepare_neighbours);
     for slot in [Slot::Main, Slot::Before, Slot::Region, Slot::RegionBefore, Slot::Hover] {
         app.renderer.set_texture_zoom(slot, app.ui.zoom);
     }
@@ -674,11 +672,29 @@ fn draw_wipe_before(app: &LightcraftApp, ui: &egui::Ui, p: &egui::Painter, id: P
     none_message(app, ui, p, side, id, Slot::Before, shown);
 }
 
-/// Once a photo is on screen, prepare its neighbours in filmstrip order (source decoded and kept,
-/// view render cached) so stepping to them is instant.
-fn prefetch_neighbours(app: &mut LightcraftApp, id: PhotoId, main_area: Rect, ppp: f32, texture_side: usize, with_crop: bool) {
-    // only once this photo is on screen
-    if app.renderer.is_pending(Slot::Main) || app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id) {
+/// A native neighbour must not race the foreground's first sharp render. The whole-frame
+/// stand-in can finish long before the zoom window, especially on a cold RAW selection.
+fn prepare_sources(app: &mut LightcraftApp, ctx: &WindowCtx, area: Rect, prepare: bool) {
+    let id = ctx.scope.id;
+    if ctx.frame_edge.is_none() {
+        app.session.media.foreground_fits(id);
+    }
+    if !prepare || ctx.holding || app.renderer.is_pending(Slot::Main) || app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id) {
+        return;
+    }
+    if ctx.frame_edge.is_some() {
+        let Some(view) = app.region_view.filter(|v| v.photo == id) else { return };
+        if app.renderer.textures.get(&Slot::Region).is_none_or(|t| t.photo != id || t.key != view.key) {
+            return;
+        }
+    }
+    prefetch_neighbours(app, ctx, area);
+}
+
+fn prefetch_neighbours(app: &mut LightcraftApp, ctx: &WindowCtx, main_area: Rect) {
+    let id = ctx.scope.id;
+    let mut room = PREFETCH_AT_ONCE.saturating_sub(app.renderer.prefetches_pending());
+    if room == 0 {
         return;
     }
     let mode = prep_mode(app);
@@ -697,13 +713,14 @@ fn prefetch_neighbours(app: &mut LightcraftApp, id: PhotoId, main_area: Rect, pp
         targets.retain(|(_, t)| lightcraft_engine::prep::marked(&app.session, *t));
     }
     // a few at a time, nearest first (the pool keeps workers free for the photo the user goes to)
-    let mut room = PREFETCH_AT_ONCE.saturating_sub(app.renderer.prefetches_pending());
     for (at, nid) in targets {
         if room == 0 {
             break;
         }
         let n = prefetch_slot(at);
-        let Some(mut job) = neighbour_job(app, nid, main_area, ppp, texture_side, with_crop) else { continue };
+        let warm = ctx.frame_edge.is_some() && at.abs_diff(i) == 1;
+        let beside = if at < i { ids.get(i + 1).copied() } else { i.checked_sub(1).map(|j| ids[j]) };
+        let Some(mut job) = neighbour_job(app, nid, main_area, ctx.ppp, ctx.texture_side, !ctx.scope.crop_tool, (warm, beside)) else { continue };
         if develop {
             job.view_cache = None;
         }
@@ -711,8 +728,17 @@ fn prefetch_neighbours(app: &mut LightcraftApp, id: PhotoId, main_area: Rect, pp
         if app.renderer.prefetch_asked(n, job.key) {
             continue;
         }
+        // Do not spend the same free bytes on two outstanding native decodes. Reconsider
+        // the second against actual cache occupancy after the first has been collected.
+        let native = job.level == lightcraft_engine::SourceLevel::Full;
+        if native && room < PREFETCH_AT_ONCE {
+            continue;
+        }
         room -= 1;
         app.renderer.prefetch(n, job, PREFETCH_PRIORITY);
+        if native {
+            break;
+        }
     }
 }
 
@@ -724,6 +750,7 @@ fn neighbour_job(
     ppp: f32,
     texture_side: usize,
     with_crop: bool,
+    (warm, beside): (bool, Option<PhotoId>),
 ) -> Option<lightcraft_engine::media::RenderJob> {
     let np = app.session.catalog.photo(nid)?;
     let nf = Frame::with_lens(np.width.max(1) as usize, np.height.max(1) as usize, &np.develop, with_crop, np.embedded_lens.as_deref());
@@ -731,7 +758,7 @@ fn neighbour_job(
     let nr = fit_rect(main_area, na, app.ui.zoom, output_px(&nf), ppp, app.ui.pan);
     let nw = app.ui.settings.prefetch_edge(nr.width().max(nr.height()) * ppp, output_px(&nf).into_iter().max().unwrap_or(1), texture_side);
     let (w, h) = if na >= 1.0 { (nw, (nw as f32 / na) as usize) } else { ((nw as f32 * na) as usize, nw) };
-    app.session.loupe_job(nid, w.max(8), h.max(8), with_crop)
+    app.session.prefetch_job(nid, w.max(8), h.max(8), with_crop, warm, beside)
 }
 
 /// What Settings ▸ Performance lets the mode the user is in prepare ahead.
@@ -2598,7 +2625,7 @@ mod tests {
         let drawn = super::fit_rect(area, aspect, app.ui.zoom, native, 1.0, app.ui.pan);
         let fit_px = [drawn.width().round() as usize, drawn.height().round() as usize];
         let texture_side = 16384;
-        let prepared = neighbour_job(&mut app, id, area, 1.0, texture_side, true).unwrap().run().rendered.unwrap().image;
+        let prepared = neighbour_job(&mut app, id, area, 1.0, texture_side, true, (false, None)).unwrap().run().rendered.unwrap().image;
         let prepared_long = prepared.width.max(prepared.height);
         for limit in [1600, 2560, 3840] {
             app.ui.settings.preview_limit = limit;

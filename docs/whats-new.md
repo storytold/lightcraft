@@ -35,6 +35,12 @@
   `library.memory` the photo records of the catalog, which the memory budget doesn't limit (`docs/control-protocol.md`,
   `docs/gpu-pipeline.md`).
 
+### Revisit large RAW photos without decoding them again
+- Detail keeps recent originals while they fit the memory budget. After a sharp zoom window appears,
+  it can prepare nearby originals if your preparation settings and available cache space allow it.
+- Compare and Reference keep both zoomed photos ready to pan, even when their originals together
+  exceed the cache budget. Returning to Fit releases that protection.
+
 ### Custom Order in albums
 - Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom
   bar), then drag photos in the grid; a line shows where they land. Dragging while another sort is on switches to

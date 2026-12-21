@@ -2,7 +2,7 @@
 //!
 //! Sources are decoded (or generated) once per level and cached in memory LRUs: `Thumb` (≤ 512 px
 //! long edge) for the grid and filmstrip, `Preview` (≤ 2560 px) for the loupe, `Full` (native
-//! resolution, the last one only) for exports larger than a preview. A [`RenderJob`] is
+//! resolution) for 1:1 views and exports larger than a preview. A [`RenderJob`] is
 //! self-contained and `Send`: frontends run it on a worker thread; if the source wasn't cached yet
 //! the job loads it and hands it back in the [`RenderResult`] so the cache can keep it.
 //!
@@ -78,13 +78,16 @@ pub struct MediaCache {
     /// Frames that failed automatic film measurement on a read that may not be cached (a batch, a
     /// paste), with the fingerprint of the scan read. Dropped when a preview of other pixels arrives.
     unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
-    /// The last full-resolution originals (exports, zoomed views; ~300 MB each at 24 MP), with
-    /// their last use. Normally one; see [`Self::set_full_capacity`].
+    /// Decoded originals with their last use, sharing the byte budget across levels.
     full: Vec<(PhotoId, DecodedSource, u64)>,
-    /// How many full-resolution originals to keep (LRU, at least one).
-    full_capacity: usize,
-    /// The photo the loupe shows ([`Self::set_on_screen`]): its original is not evicted for the budget.
+    /// The loupe's photo, or the first pane when comparing originals.
     on_screen: Option<PhotoId>,
+    /// Only a zoomed comparison pins a second original; neither pane needs a fallback.
+    companion: Option<PhotoId>,
+    /// Whether the loupe needs the original, unknown until it requests a window or draws at Fit.
+    on_screen_full: Option<bool>,
+    /// Building speculative jobs every frame must not refresh source recency.
+    quiet: bool,
     /// How many previews to keep (LRU).
     pub preview_capacity: usize,
     /// Bytes all decoded sources and rendered previews in memory may take together (the cache

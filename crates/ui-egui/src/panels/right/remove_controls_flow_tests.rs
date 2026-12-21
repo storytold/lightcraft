@@ -46,7 +46,7 @@ struct Fixture {
 impl Fixture {
     fn new(selected: Option<usize>, spots: bool, parent: bool) -> Self {
         let mut s = Session::new();
-        s.media.set_full_capacity(2);
+        s.media.set_budget(8 << 20);
         let ids = [s.catalog.alloc_photo_id(), s.catalog.alloc_photo_id()];
         for (n, id) in ids.into_iter().enumerate() {
             s.catalog

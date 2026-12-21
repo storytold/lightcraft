@@ -38,8 +38,9 @@ fn render_sizes_move_in_steps() {
     assert_ne!(s.loupe_edge(3008.0, 6000, BIG), s.loupe_edge(3009.0, 6000, BIG));
 }
 
-// Neighbour prefetch and hover / before stand-ins stay at the preview level: a full-size decode
-// would evict the open photo's single full-resolution source (review of #323)
+// Neighbour prefetch and hover / before stand-ins render at the preview level: a neighbour's
+// original is warmed only through the engine's budget check (`Session::prefetch_job`), never by
+// asking for a full-size render (review of #323)
 #[test]
 fn prefetch_and_stand_ins_never_ask_for_the_full_source_level() {
     use lightcraft_engine::SourceLevel;
@@ -1617,6 +1618,32 @@ mod in_the_loupe {
         }
     }
 
+    // Each original alone exceeds the cache share. A pan must make two new windows from
+    // the same allocations, not decode the files again or reuse stale textures.
+    #[test]
+    fn compare_pan_reuses_both_oversize_originals_until_fit() {
+        use std::sync::Arc;
+        let (_fx, mut h) = compare_at(crate::state::Zoom::Percent(100.0));
+        h.app.session.media.set_budget(16 << 20);
+        let before = h.app.compare_windows.map(|view| {
+            let v = view.unwrap();
+            let pixels = h.app.session.media.get(v.photo, SourceLevel::Full).expect("both panes pinned");
+            (v, Arc::downgrade(&pixels))
+        });
+        h.app.ui.pan = (0.2, 0.25);
+        assert!(h.settle(SETTLE));
+        for (i, (old, pixels)) in before.into_iter().enumerate() {
+            let current = h.app.compare_windows[i].unwrap();
+            assert_ne!(old.window, current.window);
+            assert_eq!(h.app.renderer.textures[&Slot::CompareRegion(i as u8)].key, current.key);
+            let reused = h.app.session.media.get(old.photo, SourceLevel::Full).unwrap();
+            assert!(pixels.ptr_eq(&Arc::downgrade(&reused)), "pane {i} decoded its original again");
+        }
+        h.app.ui.zoom = crate::state::Zoom::Fit;
+        assert!(h.settle(SETTLE));
+        assert_eq!(h.app.session.media.usage().2.count, 0, "Fit released both oversized sources");
+    }
+
     // Given Compare at fit, nothing more is rendered than before windows
     #[test]
     fn compare_at_fit_makes_no_window() {
@@ -1626,7 +1653,7 @@ mod in_the_loupe {
     }
 
     // Given Compare at 1:1, when I zoom back to fit or go back to Detail, then the windows' textures
-    // are freed, and back in Detail only one original is kept decoded
+    // are freed; decoded sources follow the shared budget, independently of those textures.
     #[test]
     fn leaving_a_zoomed_compare_frees_its_windows() {
         let (_fx, mut h) = compare_at(crate::state::Zoom::Percent(100.0));
@@ -1642,7 +1669,6 @@ mod in_the_loupe {
         h.settle(SETTLE);
         assert_eq!(h.app.compare_windows, [None, None]);
         assert!(!h.app.renderer.textures.contains_key(&Slot::CompareRegion(0)) && !h.app.renderer.textures.contains_key(&Slot::CompareRegion(1)));
-        assert!(h.app.session.media.usage().2.count <= 1, "one original in Detail");
     }
 
     // A pane's window is drawn where it belongs: its pixels agree with the pane's whole-frame render

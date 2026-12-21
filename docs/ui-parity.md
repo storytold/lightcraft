@@ -165,6 +165,17 @@ unnamed was in the way.
 Not done: brush strokes and red-eye ellipses still need a pointer. Nobody has tried the app with
 a real screen reader on any platform yet.
 
+## Budgeted native RAW browsing
+
+Recent originals share the cache with previews and thumbnails. The foreground original, or one
+fallback until the next original arrives, is protected outside the eviction budget. Compare and
+Reference protect both zoomed panes instead. Their originals count against the budget again at Fit.
+
+Detail waits for the current sharp window before preparing an adjacent original. The cache must
+have room for the foreground and both neighbours, including any denoised copies and blends, as
+well as thumbnail and preview storage. Fit and low-budget preparation keep to preview sizes. The
+first visit to an uncached RAW still needs a decode.
+
 ## Reference view lifecycle
 
 Escape leaves Reference for Detail, preserving the active photo and its edits; a second Escape
@@ -187,6 +198,7 @@ establish OS keyboard delivery or cross-platform acceptance.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-21 | minor | Reuse recent originals by byte budget, protect both zoomed panes and prepare adjacent sources after the sharp view appears |
 | 2026-11-29 | patch | Settings ▸ General: Language is a boxed dropdown (as Export ▸ Resize to is) and When importing a Lightroom catalog a dropdown, instead of rows of buttons |
 | 2026-11-25 | patch | Export dialog: Format, Amount and Metadata are a dropdown beside their label, and Color space and Sharpen a boxed dropdown as Resize to is, instead of rows of buttons; the dialog keeps its width |
 | 2026-11-09 | minor | Add to Album follows the sidebar folder order on both menus (#3525). Deep branches are bounded, user names stay literal, and the control menu tree documents its optional submenu ID. Ranked gaps and feature counts are unchanged. |
