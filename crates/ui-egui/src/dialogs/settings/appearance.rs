@@ -50,15 +50,15 @@ struct ThemeCard<'a, V> {
 /// selected theme and a radio button per theme.
 fn theme_card<V: PartialEq + Copy>(ui: &mut egui::Ui, t: &Tokens, card: ThemeCard<V>, value: &mut V, favorites: &mut Vec<String>) {
     let ThemeCard { title, active, options, width } = card;
-    let pad = craft::ui::runtime::env::Env::of(ui).tokens.space.pad;
+    let margin = egui::Margin::from(craft::ui::runtime::env::Env::of(ui).tokens.space.pad.regular);
     egui::Frame::new()
         .fill(t.inset)
         .stroke(egui::Stroke::new(1.0, if active { t.accent } else { t.field_border }))
         .corner_radius(6)
-        .inner_margin(pad.regular)
+        .inner_margin(margin)
         .show(ui, |ui| {
             ui.vertical(|ui| {
-                let inner = (width - 18.0).clamp(120.0, 240.0);
+                let inner = (width - margin.sum().x - 2.0).clamp(120.0, 240.0);
                 ui.set_width(inner);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(crate::i18n::tr(title)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
