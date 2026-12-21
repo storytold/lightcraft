@@ -286,6 +286,37 @@ fn the_same_damaged_log_twice_is_kept_once() {
     assert_eq!(m.get(&format!("{name1}-2")), None, "no second copy of the same bytes");
 }
 
+#[cfg(unix)]
+#[test]
+fn retained_logs_skip_dangling_links_and_links_with_matching_bytes() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let (m, _, _) = sample_catalog_with_log();
+    let bad = damaged_at_record_three(&m.get(LOG).unwrap(), "x");
+    let first = first_copy_name(&m, "x");
+    let dir = std::env::temp_dir().join(format!("lc-journal-retained-links-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join(SNAPSHOT), m.get(SNAPSHOT).unwrap()).unwrap();
+    let dangling = dir.join(&first);
+    let linked = dir.join(format!("{first}-2"));
+    symlink("missing", &dangling).unwrap();
+    symlink(LOG, &linked).unwrap();
+
+    let retained = format!("{first}-3");
+    for retry in [false, true] {
+        fs::write(dir.join(LOG), &bad).unwrap();
+        let _fault = retry.then(|| crate::safe_file::fail_writes_after(0));
+        let (_, _, report) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        assert_eq!(report.damaged.as_deref(), Some(retained.as_str()));
+        assert_eq!(fs::read(dir.join(&retained)).unwrap(), bad);
+    }
+    assert!(!dir.join(format!("{first}-4")).exists());
+    assert_eq!(fs::read_link(dangling).unwrap(), std::path::Path::new("missing"));
+    assert_eq!(fs::read_link(linked).unwrap(), std::path::Path::new(LOG));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A taken name `catalog.log.damaged-<seq>-<n>` (another log's copy) for each `n` in `2..=last`.
 fn take_damaged_names(m: &MemStore, first: &str, last: u32) -> Vec<(String, Vec<u8>)> {
     (2..=last)
@@ -667,6 +698,37 @@ fn failed_streamed_write_keeps_the_old_file() {
     assert_eq!(s.write_atomic_with(SNAPSHOT, &mut |w| w.write_all(b"new")).unwrap(), 3);
     assert_eq!(std::fs::read(dir.join(SNAPSHOT)).unwrap(), b"new");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn exclusive_write_checks_the_folder_after_filling() {
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("lc-journal-new-folder-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let dir = root.join("library");
+    let moved = root.join("moved");
+    let mut store = FsStore::open(&dir).unwrap();
+    let note = b"the original folder's owner note";
+    fs::write(dir.join(crate::lock::OWNER), note).unwrap();
+    store.folder().vouch(note);
+    let name = "catalog.log.damaged-2";
+
+    let result = store.write_new_with(name, &mut |w| {
+        w.write_all(b"damaged log")?;
+        fs::rename(&dir, &moved)?;
+        fs::create_dir(&dir)
+    });
+    assert!(result.unwrap_err().to_string().contains("was moved or replaced"));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    assert!(!moved.join(name).exists());
+
+    fs::copy(moved.join(crate::lock::OWNER), dir.join(crate::lock::OWNER)).unwrap();
+    store.write_new_with(name, &mut |w| w.write_all(b"damaged log")).unwrap();
+    assert_eq!(fs::read(dir.join(name)).unwrap(), b"damaged log");
+    assert!(!moved.join(name).exists());
+    fs::remove_dir_all(root).unwrap();
 }
 
 /// A damaged rendering process in a saved photo (snapshot or log) reads as V1 and costs nothing

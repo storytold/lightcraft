@@ -24,6 +24,15 @@ pub trait Store: Send {
     fn len(&mut self, name: &str) -> io::Result<Option<u64>> {
         Ok(self.read(name)?.map(|data| data.len() as u64))
     }
+    /// Whether `name` holds a regular file with these bytes. `None` means the name is free.
+    /// Stores with links or other non-file entries must report them as `Some(false)`.
+    fn matches_file(&mut self, name: &str, bytes: &[u8]) -> io::Result<Option<bool>> {
+        match self.len(name)? {
+            None => Ok(None),
+            Some(len) if len != bytes.len() as u64 => Ok(Some(false)),
+            Some(_) => Ok(Some(self.read(name)?.is_some_and(|data| data == bytes))),
+        }
+    }
     /// Write a file that doesn't exist yet, streamed like [`Store::write_atomic_with`]: its
     /// content is durable when this returns, but its place in the folder need not be before
     /// [`Store::sync`]. A name that is taken is an [`io::ErrorKind::AlreadyExists`] error and that
@@ -326,11 +335,50 @@ impl Store for FsStore {
         }
     }
 
+    fn matches_file(&mut self, name: &str, bytes: &[u8]) -> io::Result<Option<bool>> {
+        use std::io::Read;
+
+        let path = self.path(name);
+        let len = bytes.len() as u64;
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && m.len() == len => {}
+            Ok(_) => return Ok(Some(false)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+
+        // A link or pipe could have taken the name since the metadata check.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        {
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = match options.open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(false)),
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Some(false)),
+            Err(e) => return Err(e),
+        };
+        let m = file.metadata()?;
+        if !m.is_file() || m.len() != len {
+            return Ok(Some(false));
+        }
+        let mut data = Vec::new();
+        file.take(len.saturating_add(1)).read_to_end(&mut data)?;
+        Ok(Some(data == bytes))
+    }
+
     fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
         let mut data = Vec::new();
         fill(&mut data)?;
         // a hard link (or an exclusive create) publishes the complete, synced file under `name`
         // only if nothing is there; no step replaces it (and the folder is synced already)
+        self.folder.check()?;
         crate::safe_file::write_new(&self.path(name), &data)?;
         Ok(data.len() as u64)
     }

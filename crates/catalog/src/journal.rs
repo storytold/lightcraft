@@ -529,42 +529,30 @@ const MAX_DAMAGED_COPIES: u32 = 100;
 /// `catalog.log.damaged-<seq>`, and return that name. A library restored from an older backup can
 /// reach the same change number again with another damaged log: a file already there is never
 /// replaced, the copy goes to `catalog.log.damaged-<seq>-2` (then `-3`, …, up to
-/// [`MAX_DAMAGED_COPIES`] names, then an error). A file with these very bytes is the copy
-/// already (an open whose snapshot then failed is retried at the next open): its name is
-/// returned and nothing is written.
+/// [`MAX_DAMAGED_COPIES`] names, then an error). An identical regular file is reused when
+/// retrying an open whose snapshot failed. Links also take up names, including dangling links.
 ///
 /// A name is claimed with [`Store::write_new_with`], which fails when the name is taken, so a copy
 /// that appears between the read and the write (a second open of the same folder) is never
-/// replaced either: that name is read again and, if it holds other bytes, skipped. A copy of
-/// another length is skipped without reading it ([`Store::len`]).
+/// replaced either. The entry is checked again for an identical copy ([`Store::matches_file`]).
 fn keep_damaged_log(store: &mut dyn Store, seq: u64, log: &[u8]) -> std::io::Result<String> {
-    fn context(name: &str) -> impl FnOnce(std::io::Error) -> std::io::Error + '_ {
-        move |e| std::io::Error::new(e.kind(), format!("can't read {name}: {e}"))
-    }
-    // whether `name` holds a file with these very bytes, and whether it holds one at all
-    let holds_log = |store: &mut dyn Store, name: &str| -> std::io::Result<(bool, bool)> {
-        match store.len(name).map_err(context(name))? {
-            None => Ok((false, false)),
-            Some(n) if n != log.len() as u64 => Ok((false, true)),
-            Some(_) => Ok((store.read(name).map_err(context(name))?.is_some_and(|there| there == log), true)),
-        }
+    let holds_log = |store: &mut dyn Store, name: &str| {
+        store.matches_file(name, log).map_err(|e| std::io::Error::new(e.kind(), format!("can't read {name}: {e}")))
     };
     for copy in 1..=MAX_DAMAGED_COPIES {
         let name = damaged_log_name(seq, copy);
         match holds_log(store, &name)? {
-            (true, _) => return Ok(name),
-            (false, true) => continue,
-            (false, false) => {}
+            Some(true) => return Ok(name),
+            Some(false) => continue,
+            None => {}
         }
         match store.write_new_with(&name, &mut |w| w.write_all(log)) {
             Ok(_) => {
                 store.sync()?;
                 return Ok(name);
             }
-            // taken since the check above: the same log copied by another open is the copy already
-            // (a name that holds nothing readable, such as a dangling link, is taken too)
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if holds_log(store, &name)?.0 {
+                if holds_log(store, &name)? == Some(true) {
                     return Ok(name);
                 }
             }

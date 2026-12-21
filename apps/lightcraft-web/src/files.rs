@@ -368,7 +368,11 @@ pub fn note_segments_probe(files: &Files, probe: Result<bool, String>) -> Result
 /// ([`preload_library`]), then the `segments` probe ([`note_segments_probe`]). `Err`: start-up
 /// stops with the reason, and the web host doesn't open the library (`load_error`), so nothing
 /// in browser storage changes. The reads run at the same time; only their outcomes are ordered.
-pub fn preload_start_up<N: AsRef<str>>(files: &Files, reads: Vec<(N, Result<Option<Vec<u8>>, String>)>, segments: Result<bool, String>) -> Result<(), String> {
+pub fn preload_start_up<N: AsRef<str>>(
+    files: &Files,
+    reads: Vec<(N, Result<Option<Vec<u8>>, String>)>,
+    segments: Result<bool, String>,
+) -> Result<(), String> {
     preload_library(files, reads)?;
     note_segments_probe(files, segments)
 }
