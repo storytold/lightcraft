@@ -648,6 +648,74 @@ fn ordinary_lookups_only_apply_lens_data_to_family_members_sharing_the_probed_fi
     assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().meta.lens, "Relinked lens");
 }
 
+#[test]
+fn explicit_lookups_skip_deleted_originals_and_copies() {
+    use crate::cmd::lens_refresh::{apply, missing};
+    use crate::media::ProbeInfo;
+
+    let db = compacts();
+    for (deleted, live) in [(PhotoId(1), PhotoId(2)), (PhotoId(2), PhotoId(1))] {
+        let mut s = Session::new();
+        let mut original = compact(1);
+        let mut copy = compact(2);
+        copy.copy_of = Some(original.id);
+        copy.source = original.source.clone();
+        for p in [&mut original, &mut copy] {
+            p.deleted = p.id == deleted;
+            p.local = p.id == live;
+            p.lens_checked = "old check".into();
+        }
+        for p in [original, copy] {
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+
+        assert!(missing(&s.catalog, &db, Some(&[deleted]), false).is_empty());
+        let mut listed = missing(&s.catalog, &db, Some(&[live]), false);
+        assert_eq!(listed.len(), 1);
+        let item = listed.pop().unwrap();
+        assert_eq!(item.id, live);
+        let profile = lens(-0.01);
+        let mut info = ProbeInfo { embedded_lens: Some(profile), ..Default::default() };
+        info.meta.lens = "Read from file".into();
+        assert_eq!(apply(&mut s, vec![(item, Ok(info))]).unwrap(), [live]);
+
+        let photo = s.catalog.photo(live).unwrap();
+        assert_eq!(photo.meta.lens, "Read from file");
+        assert!(photo.lens_checked.is_empty());
+        assert_eq!(lens_of(&s, live), Some(profile));
+        let photo = s.catalog.photo(deleted).unwrap();
+        assert!(photo.meta.lens.is_empty());
+        assert_eq!(photo.lens_checked, "old check");
+        assert_eq!(lens_of(&s, deleted), None);
+    }
+}
+
+#[test]
+fn explicit_lookups_require_a_raw_file_before_mapping_to_the_original() {
+    use crate::cmd::lens_refresh::missing;
+
+    let db = compacts();
+    for (ineligible, eligible) in [(PhotoId(1), PhotoId(2)), (PhotoId(2), PhotoId(1))] {
+        for (source, kind) in [(compact(1).source, MediaKind::Image), (Source::Demo { scene: 0 }, MediaKind::Raw)] {
+            let mut s = Session::new();
+            let mut original = compact(1);
+            let mut copy = compact(2);
+            copy.copy_of = Some(original.id);
+            copy.source = original.source.clone();
+            let photo = if original.id == ineligible { &mut original } else { &mut copy };
+            photo.source = source;
+            photo.kind = kind;
+            for p in [original, copy] {
+                s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+            }
+
+            assert!(missing(&s.catalog, &db, Some(&[ineligible]), false).is_empty());
+            let listed = missing(&s.catalog, &db, Some(&[eligible]), false);
+            assert_eq!(listed.iter().map(|item| item.id).collect::<Vec<_>>(), [eligible]);
+        }
+    }
+}
+
 /// A metadata-only reload (content unchanged) also clears a virtual copy's stamp, since the copy shares the file the lookup keys on.
 #[test]
 fn a_metadata_only_reload_clears_a_virtual_copys_lens_miss_stamp_too() {

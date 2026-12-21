@@ -26,8 +26,6 @@ const START_RETRY_DELAY: Duration = Duration::from_secs(1);
 pub(crate) struct Lookup {
     key: (u64, u64, u64),
     explicit_ids: Vec<PhotoId>,
-    // The queue can already belong to a new library while this job's worker stops.
-    queued_library: u64,
     plan: lens_refresh::Plan,
     probe: FileProbe,
     guard: TaskGuard,
@@ -152,17 +150,13 @@ fn refresh(app: &mut LightcraftApp) {
 
 fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut LightcraftApp, &mut Lookup) -> Result<(), String>) {
     let key = lookup_key(app);
-    let queued_library = app.lens_lookup.as_ref().map(|job| job.queued_library).or_else(|| app.ui.lens_refreshed.map(|last| last.0));
-    if queued_library.is_some_and(|library| library != key.0) {
-        app.ui.lens_lookup_ids.clear();
-    }
+    let queued = app.ui.lens_lookup_queue(key.0);
     if let Some(job) = &mut app.lens_lookup {
-        job.queued_library = key.0;
         if job.key != key && !job.guard.is_cancelled() {
             job.guard.set_cancellable(false);
             // Only invalidation can put this request back. Freeze cancellation before checking the flag.
             if !job.cancel.swap(true, Relaxed) && job.key.0 == key.0 {
-                app.ui.lens_lookup_ids.append(&mut job.explicit_ids);
+                queued.append(&mut job.explicit_ids);
             }
         }
         if app.tasks.is_running(LABEL) {
@@ -185,10 +179,15 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
             return;
         }
         if job.failed {
-            app.toast_error_now(crate::i18n::tr_format!(
-                "Could not save the lens profile lookup ({found} found). Reopen the library to try again.",
-                found = job.found
-            ));
+            let message = if job.explicit_ids.is_empty() {
+                crate::i18n::tr_format!("Could not save the lens profile lookup ({found} found). Reopen the library to try again.", found = job.found)
+            } else {
+                crate::i18n::tr_format!(
+                    "Could not save the lens profile lookup ({found} found). For photos still missing a profile, turn Enable Lens Corrections off and back on to try again.",
+                    found = job.found
+                )
+            };
+            app.toast_error_now(message);
         } else if let Some(ctx) = app.tasks.repaint.clone() {
             match job.found {
                 0 => {}
@@ -225,20 +224,8 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
     let cancel = Arc::new(AtomicBool::new(false));
     let guard = app.session.activity.start("lensLookup", LABEL, Cancel::Flag(cancel.clone()));
     guard.progress(0, total);
-    let job = Lookup {
-        key,
-        explicit_ids,
-        queued_library: key.0,
-        plan,
-        probe,
-        guard,
-        cancel,
-        done: Arc::new(AtomicUsize::new(0)),
-        total,
-        found: 0,
-        failed: false,
-        retry_at: None,
-    };
+    let job =
+        Lookup { key, explicit_ids, plan, probe, guard, cancel, done: Arc::new(AtomicUsize::new(0)), total, found: 0, failed: false, retry_at: None };
     launch_batch(app, job, now, start);
 }
 
@@ -248,10 +235,18 @@ fn launch_batch(app: &mut LightcraftApp, mut job: Lookup, now: Instant, start: i
         Err(e) => {
             log::warn!("{e}");
             if job.retry_at.is_some() {
-                app.toast_error_now(crate::i18n::tr_format!(
-                    "Could not finish looking up lens profiles ({found} found). Reopen the library to try again.",
-                    found = job.found
-                ));
+                let message = if job.explicit_ids.is_empty() {
+                    crate::i18n::tr_format!(
+                        "Could not finish looking up lens profiles ({found} found). Reopen the library to try again.",
+                        found = job.found
+                    )
+                } else {
+                    crate::i18n::tr_format!(
+                        "Could not finish looking up lens profiles ({found} found). For photos still missing a profile, turn Enable Lens Corrections off and back on to try again.",
+                        found = job.found
+                    )
+                };
+                app.toast_error_now(message);
                 return;
             }
             job.retry_at = Some(now + START_RETRY_DELAY);

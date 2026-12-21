@@ -122,7 +122,7 @@ fn optics_checkboxes(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d:
         // Only a successfully enabled target may enter the existing deferred lookup path.
         if ok && lp {
             let without = crate::lens_db::to_look_up(&app.session, id);
-            app.ui.lens_lookup_ids.extend(without);
+            app.ui.lens_lookup_queue(app.session.library_generation()).extend(without);
         }
     }
     lp

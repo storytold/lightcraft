@@ -886,6 +886,9 @@ pub struct UiState {
     /// Photos to look up for a lens profile on the next frame (Enable Lens Corrections ticked without one).
     #[serde(skip)]
     pub lens_lookup_ids: Vec<lightcraft_catalog::PhotoId>,
+    /// Library generation that owns the queued photo IDs.
+    #[serde(skip)]
+    pub lens_lookup_library: Option<u64>,
     #[serde(skip)]
     pub status: String,
     #[serde(skip)]
@@ -908,6 +911,14 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    pub(crate) fn lens_lookup_queue(&mut self, library: u64) -> &mut Vec<lightcraft_catalog::PhotoId> {
+        if self.lens_lookup_library != Some(library) {
+            self.lens_lookup_ids.clear();
+            self.lens_lookup_library = Some(library);
+        }
+        &mut self.lens_lookup_ids
+    }
+
     /// Notes the panel on show: a tool panel opened from another panel (or from none) remembers
     /// that one, to put it back when the tool closes; any other panel forgets it.
     pub fn note_right(&mut self) {
@@ -1223,6 +1234,7 @@ impl Default for UiState {
             lens_download_checked: false,
             lens_refreshed: None,
             lens_lookup_ids: Vec::new(),
+            lens_lookup_library: None,
             status: String::new(),
             dialog: None,
             print: Default::default(),

@@ -93,7 +93,7 @@ fn source_file(p: &Photo) -> Option<&str> {
 
 /// Explicit lookups can also read and stamp photos browsed under Local (#6010).
 fn lookup_file(p: &Photo, automatic: bool) -> Option<&str> {
-    if automatic { p.library_file() } else { source_file(p).filter(|_| !p.deleted) }
+    if automatic { p.library_file() } else { source_file(p).filter(|_| !p.deleted && p.develops_raw()) }
 }
 
 /// A replacement depends only on eligible photos that share the file. An explicit lookup depends on its file's family.
@@ -103,8 +103,7 @@ fn lookup_key(cat: &Catalog, p: &Photo, copies: &HashMap<PhotoId, Vec<PhotoId>>,
     let path = lookup_file(p, automatic);
     let mut distinct: Vec<_> = other_family_ids(p, copies)
         .filter_map(|id| cat.photo(id))
-        .filter(|copy| !replacement || lookup_file(copy, automatic) == path)
-        .filter(|copy| automatic || source_file(copy) == path)
+        .filter(|copy| (automatic && !replacement) || lookup_file(copy, automatic) == path)
         .map(|copy| lookup_inputs(copy, automatic))
         .filter(|copy| *copy != inputs)
         .collect();
@@ -160,9 +159,9 @@ pub(crate) fn coverage(db: &lightcraft_lensdb::LensDb, camera: &str, lens_make: 
 }
 
 /// Library raws with a file, no lens profile and a lens the database `db` knows by name, or no lens name and a camera
-/// whose built-in lens it knows. Explicit `ids` also allow Local photos. A requested virtual copy follows its original
-/// when they use the same file. With `again` (the database's files were replaced, or an agent asked for every photo),
-/// also list raws with database profiles and raws whose file named no lens at import.
+/// whose built-in lens it knows. Explicit `ids` also allow Local photos. An eligible requested virtual copy follows
+/// its original when they use the same file and the original is also eligible. With `again` (the database's files
+/// were replaced, or an agent asked for every photo), also list raws with database profiles and raws whose file named no lens at import.
 ///
 /// A library-wide listing (`ids` `None`, not `again`) leaves out the photos whose file was already read against
 /// this database and gave no profile ([`Photo::lens_checked`], issue #3767): knowing a lens by name here doesn't
@@ -208,10 +207,11 @@ fn list_missing(
     let sweep = automatic && !again;
     cat.photos()
         .filter(|p| ids.is_none_or(|ids| ids.contains(&p.id)))
+        .filter(|p| automatic || lookup_file(p, false).is_some())
         .map(|p| {
             p.copy_of
                 .and_then(|id| cat.photo(id))
-                .filter(|orig| automatic || super::convert::shares_reload_source(p, orig))
+                .filter(|orig| automatic || (lookup_file(orig, false).is_some() && super::convert::shares_reload_source(p, orig)))
                 .map_or(&**p, |orig| &**orig)
         })
         .filter(|p| p.develops_raw())
@@ -379,12 +379,12 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<Pho
             if source_file(p) != path || (item.automatic && p.local) {
                 continue;
             }
-            // An ordinary lookup can update a same-file copy in Recently Deleted. Stamps and retries require eligibility.
+            // An ordinary sweep can update a same-file copy in Recently Deleted. Explicit reads, stamps and retries require eligibility.
             let in_scope = lookup_file(p, item.automatic) == path;
-            let from_database = database_profile(p);
-            if item.replacement && !in_scope {
+            if (item.replacement || !item.automatic) && !in_scope {
                 continue;
             }
+            let from_database = database_profile(p);
             if p.embedded_lens.is_some() && !(from_database && (item.complete_only || item.replacement)) {
                 family_complete &= !(in_scope && from_database);
                 if id == item.id && item.replacement {

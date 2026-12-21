@@ -112,6 +112,7 @@ fn explicit_local_lookups_survive_only_same_library_database_changes() {
         assert!(crate::tasks::wait_for(app, &ctx, LABEL, Duration::from_secs(10)));
     };
     let checked = |app: &crate::LightcraftApp, n| !app.session.catalog.photo(PhotoId(n)).unwrap().lens_checked.is_empty();
+    let queue = |app: &mut crate::LightcraftApp, n| app.ui.lens_lookup_queue(app.session.library_generation()).push(PhotoId(n));
 
     tick(&mut app);
     finish_batch(&mut app);
@@ -120,9 +121,9 @@ fn explicit_local_lookups_survive_only_same_library_database_changes() {
     assert!(!checked(&app, 1));
     assert!(!checked(&app, 2));
 
-    app.ui.lens_lookup_ids.push(PhotoId(1));
+    queue(&mut app, 1);
     tick(&mut app);
-    app.ui.lens_lookup_ids.push(PhotoId(2));
+    queue(&mut app, 2);
     lens_profiles::replaced();
     tick(&mut app);
     finish_batch(&mut app);
@@ -136,7 +137,7 @@ fn explicit_local_lookups_survive_only_same_library_database_changes() {
     assert!(checked(&app, 1));
     assert!(checked(&app, 2));
 
-    app.ui.lens_lookup_ids.push(PhotoId(3));
+    queue(&mut app, 3);
     tick(&mut app);
     let row = app.session.activity.list().into_iter().find(|row| row.kind == "lensLookup").unwrap();
     app.session.activity.cancel(row.id).unwrap();
@@ -146,13 +147,12 @@ fn explicit_local_lookups_survive_only_same_library_database_changes() {
     assert!(app.tasks.is_empty(), "a cancelled explicit lookup must not restart");
     assert!(!checked(&app, 3));
 
-    app.ui.lens_lookup_ids.push(PhotoId(3));
+    queue(&mut app, 3);
     tick(&mut app);
-    app.ui.lens_lookup_ids.push(PhotoId(1));
+    queue(&mut app, 1);
     app.session = library();
+    queue(&mut app, 2); // the new library queues a photo before the first tick after the switch
     tick(&mut app);
-    app.ui.lens_lookup_ids.push(PhotoId(2));
-    tick(&mut app); // the old worker is still draining when a photo in the new library is queued
     finish_batch(&mut app);
     tick(&mut app);
     finish_batch(&mut app);
