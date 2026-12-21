@@ -629,7 +629,7 @@ mod tests {
     #[test]
     fn stale_preset_boundaries_never_invert_future_additions() {
         let component = json!({"shape":{"kind":"linear","start":{"x":0.0,"y":0.0},"end":{"x":1.0,"y":0.0}}});
-        let p = preset(json!({"masks":[{"components":[component], "inverted_prefixes":[0,1,2]}]}));
+        let p = preset(json!({"masks":[{"components":[component], "inverted_prefixes":[1,2]}]}));
         let imported = DevelopSettings::from_untrusted_json(&p.settings).unwrap();
         assert!(imported.masks[0].inverted_prefixes.is_empty());
         let mut settings = p.apply(&DevelopSettings::default(), 1.0);

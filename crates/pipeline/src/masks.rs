@@ -198,7 +198,10 @@ pub fn evaluate_one(m: &Mask, frame: &Frame, w: usize, h: usize, img: &Rgb32f, l
     let mut first = true;
     for (index, comp) in m.components.iter().enumerate() {
         if m.inverted_prefixes.contains(&index) {
+            // complement the selection built so far; at 0 that is the empty one, so the mask
+            // starts from the whole frame and its first shape combines with it by its operation
             alpha.data.iter_mut().for_each(|v| *v = 1.0 - *v);
+            first = false;
         }
         let mut c = shape_alpha(&comp.shape, frame, w, h, img, log_l, ev, mattes);
         if comp.invert {

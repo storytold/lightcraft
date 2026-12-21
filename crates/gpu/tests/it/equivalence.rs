@@ -451,6 +451,29 @@ fn an_inverted_mask_with_no_components_applies_everywhere() {
     assert!(mean > 10.0, "the mask's +1 EV shows everywhere on the GPU: mean {mean:.2} LSB");
 }
 
+/// Review of #5582 (round 12): the first shape appended to an inverted mask with no components combines with the
+/// whole frame by its operation on the GPU as on the CPU (a boundary at 0: Add keeps everything, Intersect gives the
+/// gradient, Subtract its complement), refine and amount still applied once at the end.
+#[test]
+fn a_first_shape_on_an_inverted_empty_mask_matches_cpu() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(0, 160, 96);
+    let req = RenderRequest::fit(160, 96);
+    for op in [MaskOp::Add, MaskOp::Subtract, MaskOp::Intersect] {
+        for refine in [0.0, 32.0] {
+            let mut m = Mask { id: 1, invert: true, refine, ..Default::default() };
+            m.adjust.exposure = 1.5;
+            m.adjust.amount = 72.0;
+            let shape = MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) };
+            m.append_component(MaskComponent { from_stroke: false, name: None, op, invert: false, shape });
+            let s = DevelopSettings { masks: vec![m], ..Default::default() };
+            check(&format!("first shape on an inverted empty mask {op:?} refine {refine}"), &src, &SourceInfo::default(), &s, &req);
+        }
+    }
+}
+
 /// Review of #5582 (round 10): Clarity on an inverted mask with no components renders on the GPU as on a mask covering
 /// the whole photo, and as on the CPU. Before, the GPU evaluated the mask but sized its planes without it: the Clarity
 /// plane was never built and the slider changed nothing.

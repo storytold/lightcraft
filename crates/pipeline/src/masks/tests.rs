@@ -472,6 +472,37 @@ fn visible_selection_algebra_at_fractional_coverage() {
     }
 }
 
+/// Review of #5582 (round 12): an inverted mask with no shapes selects the whole frame, and the first shape appended
+/// to it combines with that full selection by its operation: Add keeps it full, Intersect gives the shape's coverage
+/// and Subtract its complement, at fractional coverage (gradient samples at 0.25 and 0.75 among them). Before, the
+/// shape was used as is under the whole-mask inversion, so every operation gave 1 - c.
+#[test]
+fn the_first_shape_on_an_inverted_empty_mask_combines_with_the_whole_frame() {
+    let f = frame(8, 8);
+    let img = Rgb32f::new(8, 8);
+    let l = Plane::new(8, 8);
+    let gradient = |op| MaskComponent {
+        from_stroke: false,
+        name: None,
+        op,
+        invert: false,
+        shape: MaskShape::Linear { start: Point::new(0.0, 0.0), end: Point::new(1.0, 0.0) },
+    };
+    let coverage = evaluate_one(&Mask { components: vec![gradient(MaskOp::Add)], ..Default::default() }, &f, 8, 8, &img, &l, 0.0, None).data;
+    for c in [0.25, 0.75] {
+        assert!(coverage.iter().any(|v| (v - c).abs() < 0.1), "the gradient has a sample near {c}: {coverage:?}");
+    }
+    for (op, expected) in [(MaskOp::Add, (|_| 1.0) as fn(f32) -> f32), (MaskOp::Intersect, |c| c), (MaskOp::Subtract, |c| 1.0 - c)] {
+        let mut m = Mask { invert: true, ..Default::default() };
+        m.append_component(gradient(op));
+        assert!(!m.invert && m.inverted_prefixes.iter().eq([&0]), "{op:?}: the inversion is before the first shape: {m:?}");
+        let got = evaluate_one(&m, &f, 8, 8, &img, &l, 0.0, None).data;
+        for (g, c) in got.iter().zip(&coverage) {
+            assert!((g - expected(*c)).abs() < 1e-6, "{op:?} at coverage {c}: {g} vs {}", expected(*c));
+        }
+    }
+}
+
 /// #518: holding the brush still adds no coverage. A press plus any number of stationary
 /// pointer samples paints exactly the single dab of the press, whatever the frame rate.
 #[test]

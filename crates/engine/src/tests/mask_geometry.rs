@@ -1161,7 +1161,7 @@ fn painting_an_inverted_mask_with_no_shapes_unselects_nothing() {
     assert_eq!(lost, 0, "the stroke sent again unselected {lost} pixels: {:?}", active_dev(&s).masks[0]);
     let mask = active_dev(&s).masks.remove(0);
     assert_eq!(mask.components.len(), 1, "one brush for the stroke: {mask:?}");
-    assert!(mask.invert && mask.inverted_prefixes.is_empty(), "the inversion stays on the whole mask: {mask:?}");
+    assert!(!mask.invert && mask.inverted_prefixes.iter().eq([&0]), "the inversion is before the brush: {mask:?}");
     stroke_keeps_the_invariant(&mut s, json!([[0.5, 0.5]]), true, json!({}), "erase after it");
 }
 
@@ -1239,4 +1239,52 @@ fn clarity_on_an_inverted_empty_mask_renders_the_same_before_and_after_paint() {
     s.set_develop(id, d, "No mask").unwrap();
     let none = s.render_now(id, 160, 160).unwrap().image;
     assert!(mean(&before, &none) > 0.5, "Clarity applies on the inverted empty mask: mean {:.2} LSB", mean(&before, &none));
+}
+
+/// Review of #5582 (round 12): `mask.addComponent` on an inverted mask with no components (which selects the whole
+/// frame) combines the new shape with that full selection by its operation, at fractional coverage: a linear gradient
+/// added keeps everything selected, intersected gives the gradient, subtracted its complement. The saved settings read
+/// back the same. Before, the shape was used as is under the whole-mask inversion: every operation gave 1 - c.
+#[test]
+fn a_first_shape_added_to_an_inverted_empty_mask_combines_with_the_whole_frame() {
+    let gradient = json!({"kind": "linear", "start": [0.0, 0.5], "end": [1.0, 0.5]});
+    let inverted_empty = || {
+        let mut s = Session::with_demo();
+        s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.15, "feather": 0})).unwrap();
+        let id = s.active().unwrap();
+        let mut d = active_dev(&s);
+        d.masks[0].components.clear();
+        s.set_develop(id, d, "Empty").unwrap();
+        s.execute("mask.invert", &json!({})).unwrap();
+        s
+    };
+    // the gradient alone (as a mask's only shape) and its complement
+    let mut s = inverted_empty();
+    s.execute("mask.invert", &json!({})).unwrap();
+    s.execute("mask.addComponent", &gradient).unwrap();
+    let alone = rendered(&s, 0);
+    s.execute("mask.invert", &json!({})).unwrap();
+    let complement = rendered(&s, 0);
+    for c in [0.25, 0.75] {
+        assert!(alone.iter().any(|v| (v - c).abs() < 0.1), "the gradient has a sample near {c}: {alone:?}");
+    }
+    let all = vec![1.0; alone.len()];
+    for (op, expected) in [("add", &all), ("intersect", &alone), ("subtract", &complement)] {
+        let mut s = inverted_empty();
+        let mut p = gradient.clone();
+        p["op"] = json!(op);
+        s.execute("mask.addComponent", &p).unwrap();
+        let close = |s: &Session, what: &str| {
+            let got = rendered(s, 0);
+            let off = got.iter().zip(expected).filter(|(g, e)| (**g - **e).abs() > 0.02).count();
+            assert_eq!(off, 0, "{op} ({what}): {off} pixels off: {got:?} vs {expected:?}: {:?}", active_dev(s).masks[0]);
+        };
+        close(&s, "added");
+        // through a save: the settings as written and read back
+        let id = s.active().unwrap();
+        let saved = DevelopSettings::from_untrusted_json(&active_dev(&s).to_json()).unwrap();
+        assert_eq!(saved.masks, active_dev(&s).masks, "{op}: the mask reads back as saved");
+        s.set_develop(id, saved, "Reload").unwrap();
+        close(&s, "read back");
+    }
 }

@@ -1788,10 +1788,14 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
         let warped = frame.mask_warp().is_some();
         let mut first = true;
         for (index, comp) in m.components.iter().enumerate() {
-            if index > 0 && m.inverted_prefixes.contains(&index) {
+            if m.inverted_prefixes.contains(&index) {
                 // Complement the accumulated coverage only. Refine and amount
                 // still apply once, after every component has been combined.
+                // At 0 the plane is still zero: the mask starts from the whole
+                // frame and the first shape combines with it by its operation
+                // (`masks::evaluate_one`).
                 cx.run("finalize", &[n as u32, 0, mi as u32, 1, 1f32.to_bits()], &[None, None, None, Some(&comp_plane), Some(&alpha)], groups1(n));
+                first = false;
             }
             let op = match comp.op {
                 _ if first => 0u32,
