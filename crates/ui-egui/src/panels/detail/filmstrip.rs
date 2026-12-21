@@ -1,4 +1,5 @@
 use super::{Align2, Color32, LightcraftApp, PhotoId, Pos2, Rect, Sense, Stroke, StrokeKind, Tokens, host, json, pos2, register, vec2};
+use craft::theme::TypeRole;
 
 /// Size of the Navigator mini map (points).
 const NAV_W: f32 = 180.0;
@@ -113,15 +114,17 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
         // a label, not painted text, so a screen reader reads the reason; the region keeps the strip navigable
         let mut empty = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)));
         crate::widgets::announce_region(&empty, egui::accesskit::Role::Region, crate::i18n::tr("Filmstrip"));
-        empty.add(egui::Label::new(egui::RichText::new(why).font(t.font(12.5)).color(t.text_dim)).selectable(false));
+        empty.add(egui::Label::new(egui::RichText::new(why).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim)).selectable(false));
         return;
     }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(vec2(0.0, 4.0))));
     crate::widgets::announce_region(&child, egui::accesskit::Role::Region, crate::i18n::tr("Filmstrip"));
     // a vertical mouse wheel scrolls the strip sideways (horizontal trackpad scrolls still work)
     child.style_mut().always_scroll_the_only_direction = true;
-    // only a new active photo (or the strip appearing) scrolls it; see `grid::follow_active`
-    let follow = crate::panels::grid::follow_active(child.ctx(), egui::Id::unique("film-follow-active"), active, app.session.source);
+    // a new active photo, the strip appearing or another order (sort, reshuffle) scrolls it; see
+    // `grid::follow_active`
+    let follow = crate::panels::grid::follow_active(child.ctx(), egui::Id::unique("film-follow-active"), crate::panels::grid::Seen::strip(app))
+        != crate::panels::grid::Follow::Stay;
     // a wheel notch scrolls a third of its width; see `grid::wheel_step`
     register(ui, "filmstrip", child.max_rect());
     let wheel = crate::panels::grid::wheel_step(&child, egui::Id::unique("film-wheel"), child.max_rect(), child.max_rect().width(), true);
@@ -196,8 +199,15 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             let names = app.ui.settings.film_names || resp.contains_pointer() || resp.has_focus();
             if let Some(ph) = app.session.catalog.photo(*id).filter(|_| names) {
                 let name = ph.file_name.rsplit_once('.').map(|(n, _)| n).unwrap_or(&ph.file_name);
-                p.text(pos2(cr.left() + 8.0, cr.top() + 10.0), Align2::LEFT_CENTER, film_label(name), t.font(10.0), t.text_dim);
-                p.text(pos2(cr.right() - 8.0, cr.top() + 10.0), Align2::RIGHT_CENTER, &ph.format, t.semibold(8.5), t.text_dim);
+                let font = Tokens::role(ui, TypeRole::Caption);
+                // the format is laid out first, right-aligned; the name is cut to the width that remains, so the two
+                // never overlap in a cell of the usual width
+                let format = p.layout_no_wrap(ph.format.clone(), font.clone(), t.text_dim);
+                p.galley(pos2(cr.right() - 8.0 - format.size().x, cr.top() + 10.0 - format.size().y / 2.0), format.clone(), t.text_dim);
+                let room = (cr.width() - 16.0 - format.size().x - 6.0).max(0.0);
+                let shown =
+                    crate::widgets::elide_head(&film_label(name), room, |s| p.layout_no_wrap(s.to_string(), font.clone(), t.text_dim).size().x);
+                p.text(pos2(cr.left() + 8.0, cr.top() + 10.0), Align2::LEFT_CENTER, shown, font, t.text_dim);
             }
             let img_area = Rect::from_min_max(cr.min + vec2(10.0, 22.0), cr.max - vec2(10.0, 8.0));
             // at least the usual size; a taller strip draws its thumbnails bigger, so it asks for a picture that big

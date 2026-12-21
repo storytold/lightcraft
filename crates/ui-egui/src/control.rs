@@ -186,11 +186,12 @@ fn agents_json(_: &LightcraftApp) -> Value {
     Value::Null
 }
 
-/// Bytes held by the engine's caches and the renderer's (`ui.inspect` → `memory`).
+/// Bytes held by the engine's and renderer's caches, including the thumbnail eviction threshold.
 pub fn memory(app: &LightcraftApp) -> Value {
     let mut v = serde_json::to_value(app.session.memory_report()).unwrap_or_default();
     if let (Some(o), Value::Object(r)) = (v.as_object_mut(), app.renderer.memory()) {
         o.extend(r);
+        o.insert("thumbnails".into(), app.renderer.thumbnail_memory());
     }
     v
 }
@@ -557,6 +558,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                         ctx.request_repaint();
                         return err(e);
                     }
+                    if app.ui.crop_manual_open
+                        && !u.crop_manual_open
+                        && let Err(e) = app.finish_crop_manual_drag()
+                    {
+                        ctx.request_repaint();
+                        return err(e);
+                    }
                     u.toast = app.ui.toast.clone();
                     u.kept_wb_toast = app.ui.kept_wb_toast.clone();
                     u.keep_second_compare(&app.ui);
@@ -583,6 +591,8 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     u.crop_pan_photo = app.ui.crop_pan_photo;
                     // the crop a Straighten drag began with: the drag's next step does not begin it again
                     u.crop_angle_from = app.ui.crop_angle_from;
+                    u.dragging_control = app.ui.dragging_control.take();
+                    u.dragging_interaction = app.ui.dragging_interaction.take();
                     u.keep_picked_aspect(&app.ui);
                     u.scope_region = app.ui.scope_region;
                     // the Map view's state that isn't saved (a copied position, Show Map approvals)

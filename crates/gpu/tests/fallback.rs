@@ -48,7 +48,8 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     let mut s = DevelopSettings::default();
     s.light.exposure = 0.3;
     s.effects.clarity = 20.0;
-    masked(&mut s, 4);
+    masked(&mut s, 2);
+    s.masks[0].adjust.moire = 40.0;
     let req = RenderRequest::fit(w, h);
     let cpu = render(&src, &info, &s, &req).image;
     let ok = |what: &str| {
@@ -70,19 +71,31 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
         }
     };
 
-    // the output itself is over the limit: refused up front, the GPU stays in use
-    lightcraft_gpu::inject_fault(Fault::Limit(1 << 20));
-    let why = failed("output over the limit");
+    // A binding too small for even one row is still a recoverable limit error.
+    lightcraft_gpu::inject_fault(Fault::Limit(1024));
+    let why = failed("one row over the limit");
     assert!(why.contains("limit"), "{why}");
     assert!(lightcraft_gpu::available(), "a limit is no device failure");
 
-    // the output fits but the mask planes (4 masks: 4 planes in one buffer) don't: caught when the
-    // buffer is created, without a device error, and the GPU stays in use
-    lightcraft_gpu::inject_fault(Fault::Limit((w * h * 3 * 4 + 1024) as u64));
-    let why = failed("mask planes over the limit");
-    assert!(why.contains("exceeds"), "{why}");
-    assert!(lightcraft_gpu::available(), "{:?}", lightcraft_gpu::unavailable_reason());
+    // The RGB image exceeds the first limit. Only the packed alpha and chroma planes exceed the second.
+    for limit in [1 << 20, (w * h * 3 * 4 + 1024) as u64] {
+        lightcraft_gpu::inject_fault(Fault::Limit(limit));
+        ok("banded output");
+    }
     ok("after the limit faults");
+
+    // A view's render (with a stage cache) over the limit is not banded: it falls back to the CPU, which reuses the
+    // view's cached stages instead of redoing the whole CPU preparation on every slider frame.
+    let cache = lightcraft_pipeline::StageCache::default();
+    for limit in [1 << 20, (w * h * 3 * 4 + 1024) as u64] {
+        lightcraft_gpu::inject_fault(Fault::Limit(limit));
+        match lightcraft_gpu::try_render(&src, &info, &s, &req, Some(&cache)) {
+            Err(Fallback::Failed(why)) => assert!(why.contains("limit"), "{why}"),
+            other => panic!("a cached view over the limit falls back to the CPU: {:?}", other.map(|_| ())),
+        }
+        assert!(lightcraft_gpu::available(), "a limit is no device failure");
+    }
+    ok("after the cached-view limit faults");
 
     // a device (validation) error: captured by the render's error scope; the GPU is not used again
     // on this thread — other threads keep it (a simulated failure, not a real one)

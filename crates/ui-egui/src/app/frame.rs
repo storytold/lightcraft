@@ -116,7 +116,7 @@ impl LightcraftApp {
         lightroom_import::tick(self, ctx);
         recheck::tick(self);
         tasks::poll(self, ctx);
-        // after the poll: a lookup that just finished is cleared, so photos queued meanwhile are looked up now
+        // Apply the previous lens lookup batch before scheduling the next one.
         crate::lens_db::tick(self);
         updates_ui::tick(self, ctx);
         self.tick_preview_builds(ctx);
@@ -445,6 +445,8 @@ impl LightcraftApp {
         self.image_rect = body.image;
         // a frame without the loupe (grid, Compare, Survey, slideshow…) ends the loupe's step timing
         self.loupe_timing.end_frame(body.ui_time);
+        // Age thumbnail requests once the host accepts a drawn frame. Hidden logic ticks do not age them.
+        self.renderer.frame_drawn();
         panels::notices::apply_completion(self, body.notice);
         panels::library_problem::apply_completion(self, body.library);
         self.client_pastes_asked = self.client_pastes_asked.saturating_add(body.client_pastes);
@@ -523,7 +525,6 @@ impl LightcraftApp {
         // (a tool panel opened some other way still remembers the panel it took the place of)
         self.ui.note_right();
         self.ui.second_hover = None;
-        self.renderer.thumbs_in_use.clear();
         // panels set it again this frame while the pointer rests on a preset or profile
         self.hover_preview = None;
         // (and the mask pin or component row under the pointer: the overlay shows that mask)

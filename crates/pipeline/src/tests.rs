@@ -1395,3 +1395,151 @@ fn overlay_alphas_all_caps_masks_and_reuses_or_evaluates_planes() {
     assert_eq!(img.data[15], [255; 4]);
     assert_eq!(img.data[5], [0, 0, 0, 255]);
 }
+
+/// A camera look with identity luminance knots and the chroma scales `k`.
+fn chroma_look(k: [f32; 8]) -> SourceInfo {
+    let knots = std::array::from_fn(|i| [(i + 1) as f32 / 33.0; 2]);
+    let curve = crate::tone::CameraTone::new(knots).unwrap().with_chroma(k).unwrap();
+    SourceInfo { raw: true, camera_tone: Some(curve), ..Default::default() }
+}
+
+/// Chroma that drops and recovers in the highlights.
+const CHROMA_DIP: [f32; 8] = [1.15, 1.1, 1.05, 1.0, 0.9, 0.55, 0.45, 0.8];
+
+fn chroma_settings(process: Process) -> DevelopSettings {
+    let mut s = DevelopSettings { process: process.version(), ..Default::default() };
+    s.detail.sharpen_amount = 0.0;
+    s.detail.nr_color = 0.0;
+    s
+}
+
+fn linear_samples(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) -> Vec<f32> {
+    let deep = render(src, info, s, req).deep.unwrap();
+    let crate::DeepSamples::F32(v) = deep.samples else { panic!("linear samples") };
+    v
+}
+
+/// A channel below luminance can fall where the camera chroma rebounds. Above
+/// luminance the opposite happens on a steep fall, even with a decreasing tail.
+/// V28 keeps every channel in order after the gamut map: in every output space,
+/// colours outside sRGB included, on a display and in HDR.
+#[test]
+fn camera_chroma_keeps_channels_in_order() {
+    let fit = RenderRequest::fit(512, 16);
+    for (ray, k, falls) in [
+        ([1.0, 1.0, 0.1], [1.0, 1.0, 1.0, 1.0, 1.0, 0.8, 0.6, 1.0], Some(2)),
+        ([1.0, 0.7, 0.4], [1.0, 1.0, 1.0, 1.0, 1.0, 0.9, 0.2, 0.1], Some(0)),
+        ([1.0, 1.0, 0.1], CHROMA_DIP, Some(2)),
+        // far outside sRGB
+        ([0.05, 1.0, 0.05], CHROMA_DIP, None),
+    ] {
+        let info = chroma_look(k);
+        let src = Rgb32f::from_fn(512, 16, |x, _| ray.map(|v| v * (0.3 + x as f32 / 512.0)));
+        if let Some(channel) = falls {
+            let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..fit };
+            // (V18 and V26, the process V28 builds on, keep the original interpolation)
+            for process in [Process::V18, Process::V26] {
+                let old = linear_samples(&src, &info, &chroma_settings(process), &req);
+                let fell = old[..512 * 3].iter().zip(&old[3..512 * 3]).skip(channel).step_by(3).any(|(a, b)| a - b > 1e-4);
+                assert!(fell, "{process:?} {ray:?}");
+            }
+        }
+        for hdr in [false, true] {
+            let mut s = chroma_settings(Process::V28);
+            s.hdr.enabled = hdr;
+            let depth = if hdr { crate::OutputDepth::F32Hdr } else { crate::OutputDepth::F32Linear };
+            for space in crate::OutputSpace::ALL {
+                let new = linear_samples(&src, &info, &s, &RenderRequest { space, depth, ..fit });
+                for (a, b) in new[..512 * 3].iter().zip(&new[3..512 * 3]) {
+                    assert!(a - b < 4e-6, "{ray:?} {space:?} HDR {hdr}: {a} to {b}");
+                }
+            }
+        }
+        let display = crate::DisplaySpace::of(crate::OutputSpace::DisplayP3, 1);
+        let shown = render(&src, &info, &chroma_settings(Process::V28), &RenderRequest { display, ..fit }).image;
+        // (8-bit and dithered: a level of noise)
+        for (a, b) in shown.data[..512].iter().zip(&shown.data[1..512]) {
+            assert!((0..3).all(|c| b[c] >= a[c].saturating_sub(1)), "{ray:?} on the display: {a:?} to {b:?}");
+        }
+    }
+}
+
+/// V28's bound is taken against sRGB whatever the destination: a colour inside
+/// sRGB exports the same through a wider space, after Saturation and a point curve
+/// too, and the curve input sample does not depend on the display.
+#[test]
+fn camera_chroma_does_not_depend_on_the_destination() {
+    use lightcraft_color::{PROPHOTO, SRGB};
+    let info = chroma_look(CHROMA_DIP);
+    let colours = [[1.0, 0.8, 0.5], [0.6, 0.8, 1.0], [1.0, 0.7, 0.8], [0.7, 1.0, 0.7], [1.0, 0.9, 0.4], [1.0, 0.6, 0.5]];
+    let src = std::sync::Arc::new(Rgb32f::from_fn(256, 6, |x, y| colours[y].map(|v: f32| v * (0.1 + x as f32 / 320.0))));
+    let mut s = chroma_settings(Process::V28);
+    s.color.saturation = 40.0;
+    s.curve.master = vec![lightcraft_geom::Point::new(0.0, 0.0), lightcraft_geom::Point::new(0.5, 0.6), lightcraft_geom::Point::new(1.0, 1.0)];
+    let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..RenderRequest::fit(256, 6) };
+    let srgb = linear_samples(&src, &info, &s, &req);
+    let wide = linear_samples(&src, &info, &s, &RenderRequest { space: crate::OutputSpace::ProPhoto, ..req });
+    let m = PROPHOTO.to_space(&SRGB).to_f32();
+    let mut inside = 0;
+    for (a, w) in srgb.as_chunks::<3>().0.iter().zip(wide.as_chunks::<3>().0) {
+        if a.iter().all(|v| (0.01..0.99).contains(v)) {
+            inside += 1;
+            for (a, row) in a.iter().zip(&m) {
+                let b = row[0] * w[0] + row[1] * w[1] + row[2] * w[2];
+                assert!((a - b).abs() < 1e-4, "sRGB {a}, through ProPhoto {b}");
+            }
+        }
+    }
+    assert!(inside > 256, "{inside} pixels inside sRGB");
+
+    let input = |display| {
+        let req = RenderRequest { display, ..RenderRequest::fit(256, 6) };
+        crate::curve_input::render(&src, &info, &s, &req, None, crate::curve_input::CurveInput::Master).unwrap()
+    };
+    let (plain, p3) = (input(None), input(crate::DisplaySpace::of(crate::OutputSpace::DisplayP3, 1)));
+    assert_eq!(plain.histogram, p3.histogram);
+    assert_eq!(plain.image, p3.image);
+}
+
+/// V28 does not clip to the destination itself, so the soft-proof warnings still
+/// see the colours it cannot hold.
+#[test]
+fn camera_chroma_leaves_colours_for_the_proof_warnings() {
+    use crate::{DisplaySpace, OutputSpace, Proof};
+    let info = chroma_look([1.15, 1.1, 1.05, 1.0, 0.9, 0.7, 0.5, 0.4]);
+    let src = Rgb32f::from_fn(128, 8, |x, _| [0.05, 1.0, 0.05].map(|v| v * (0.1 + x as f32 / 320.0)));
+    let s = chroma_settings(Process::V28);
+    let fit = RenderRequest::fit(128, 8);
+    let destination = RenderRequest { proof: Some(Proof { space: OutputSpace::Srgb, dest_warning: true, ..Default::default() }), ..fit };
+    let red = render(&src, &info, &s, &destination).image.data.iter().filter(|p| p[0] == 255 && p[1] == 0 && p[2] == 0).count();
+    assert!(red > 512, "{red} destination warnings");
+    let display = RenderRequest {
+        display: DisplaySpace::of(OutputSpace::DisplayP3, 1),
+        proof: Some(Proof { space: OutputSpace::Rec2020, display_warning: true, ..Default::default() }),
+        ..fit
+    };
+    // (the warning blue, its middle channel dithered)
+    let blue = render(&src, &info, &s, &display).image.data.iter().filter(|p| p[0] == 0 && (63..=65).contains(&p[1]) && p[2] == 255).count();
+    assert!(blue > 512, "{blue} display warnings");
+}
+
+/// The bound is process V28's: a photo saved with V26 (or with 20 or 27, which name no process in this
+/// build and render as V19 and V26) keeps the original interpolation; V28 changes it.
+#[test]
+fn camera_chroma_bound_starts_at_v28() {
+    use lightcraft_develop::ProcessVersion;
+    let info = chroma_look(CHROMA_DIP);
+    let src = Rgb32f::from_fn(256, 4, |x, _| [1.0, 1.0, 0.1].map(|v| v * (0.3 + x as f32 / 256.0)));
+    let req = RenderRequest { depth: crate::OutputDepth::F32Linear, ..RenderRequest::fit(256, 4) };
+    let at = |process: ProcessVersion| {
+        let s = DevelopSettings { process, ..chroma_settings(Process::V28) };
+        linear_samples(&src, &info, &s, &req)
+    };
+    assert_eq!(ProcessVersion(20).process(), Process::V19);
+    assert_eq!(ProcessVersion(27).process(), Process::V26);
+    let v26 = at(Process::V26.version());
+    assert_eq!(at(ProcessVersion(27)), v26, "a saved 27 renders as V26");
+    assert_eq!(at(ProcessVersion(20)), at(Process::V19.version()), "a saved 20 renders as V19");
+    let v28 = at(Process::V28.version());
+    assert!(v26.iter().zip(&v28).any(|(a, b)| (a - b).abs() > 1e-4), "V28 bounds the camera chroma, V26 does not");
+}

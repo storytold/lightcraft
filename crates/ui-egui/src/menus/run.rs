@@ -618,8 +618,8 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                 return Some(Err(e));
             }
             app.ui.keyword_painter = keyword;
-            if app.ui.keyword_painter.is_some() && !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
-                app.ui.view = ViewMode::PhotoGrid;
+            if app.ui.keyword_painter.is_some() && !app.ui.view.is_grid() {
+                app.ui.view = app.ui.grid();
             }
             if let Some(k) = app.ui.keyword_painter.clone() {
                 app.ui.keyword_painter_text = k.clone();
@@ -719,7 +719,12 @@ fn ui_commands_1(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
             app.run("library.select", json!({"ids": [active.0], "active": active.0}))
         }
         "view.gridToggle" => {
-            app.ui.view = if app.ui.view == ViewMode::PhotoGrid { ViewMode::SquareGrid } else { ViewMode::PhotoGrid };
+            // between the grids; from any other view, back to the grid last on show
+            app.ui.view = match app.ui.view {
+                ViewMode::PhotoGrid => ViewMode::SquareGrid,
+                ViewMode::SquareGrid => ViewMode::PhotoGrid,
+                _ => app.ui.grid(),
+            };
             Ok(Value::Null)
         }
         _ => return None,
@@ -1573,8 +1578,8 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     }
                     app.ui.filter_bar = true;
                     app.ui.timeline = Some(by.or(app.ui.timeline).unwrap_or(GroupBy::Auto));
-                    if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
-                        app.ui.view = ViewMode::PhotoGrid;
+                    if !app.ui.view.is_grid() {
+                        app.ui.view = app.ui.grid();
                     }
                 } else {
                     app.ui.timeline = None;
@@ -1586,8 +1591,8 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.syncMode" => crate::sync::set_mode(app, p),
         "view.filterBar" => {
             app.ui.filter_bar = !app.ui.filter_bar;
-            if app.ui.filter_bar && !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
-                app.ui.view = ViewMode::PhotoGrid;
+            if app.ui.filter_bar && !app.ui.view.is_grid() {
+                app.ui.view = app.ui.grid();
             }
             Ok(json!({"filterBar": app.ui.filter_bar}))
         }
@@ -2521,13 +2526,13 @@ fn view_back_command(app: &mut LightcraftApp, ctx: &egui::Context) -> Result<Val
         app.ui.view = ViewMode::Detail;
     } else if app.ui.view == ViewMode::Detail {
         // a photo opened from a person's page (or the unnamed faces) goes back there, also after stepping to
-        // other photos in the loupe; any other to the grid
+        // other photos in the loupe. Otherwise return to the last grid.
         match app.ui.person_from.take() {
             Some((name, _)) => {
                 app.ui.view = ViewMode::People;
                 app.ui.person_page = name;
             }
-            _ => app.ui.view = ViewMode::PhotoGrid,
+            _ => app.ui.view = app.ui.grid(),
         }
     }
     Ok(Value::Null)
@@ -3047,10 +3052,18 @@ struct ImportNews {
 /// Merge the preset half's profile rows (`later`) into those of the import so far (`rows`): one row per profile id. A
 /// profile already said is said again only when the later file changed it (`updated`): that version is the one said
 /// (its camera, its colour table), as imported when the import so far imported it new. An unchanged duplicate (a zip
-/// handed to both halves) is said once.
+/// handed to both halves) is said once. Each id's row is found through a map, not a search of the rows per later row,
+/// so a pack of many thousand profiles merges without a pause (#6074).
 fn merge_profile_rows(rows: &mut Vec<Value>, later: &[Value]) {
+    // each id's first row, as a search from the front would find it
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (i, x) in rows.iter().enumerate() {
+        if let Some(id) = x["id"].as_str() {
+            index.entry(id.to_string()).or_insert(i);
+        }
+    }
     for r in later {
-        let at = r["id"].as_str().and_then(|id| rows.iter().position(|x| x["id"].as_str() == Some(id)));
+        let at = r["id"].as_str().and_then(|id| index.get(id).copied());
         match at.and_then(|i| rows.get_mut(i)) {
             Some(slot) if r["updated"] == true => {
                 let mut merged = r.clone();
@@ -3063,7 +3076,13 @@ fn merge_profile_rows(rows: &mut Vec<Value>, later: &[Value]) {
                 *slot = merged;
             }
             Some(_) => {}
-            None => rows.push(r.clone()),
+            None => {
+                // (a later row with the same id finds this one, as it did when the rows were searched)
+                if let Some(id) = r["id"].as_str() {
+                    index.entry(id.to_string()).or_insert(rows.len());
+                }
+                rows.push(r.clone());
+            }
         }
     }
 }

@@ -15,6 +15,7 @@ use crate::i18n::{tr, tr_format};
 use crate::progress::BACKGROUND_REFRESH;
 use crate::theme::Tokens;
 use crate::widgets::register;
+use craft::theme::TypeRole;
 
 /// A task shows once it has run this long, so quick ones don't flash.
 pub const SHOW_AFTER_MS: u64 = 500;
@@ -177,7 +178,7 @@ fn row_with_hover(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) ->
             ui.allocate_ui_with_layout(vec2(label_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
                 // the whole width, so the cross lands at the right edge however short the name
                 ui.set_width(label_w);
-                ui.add(egui::Label::new(RichText::new(tr(&task.label)).font(t.font(12.5)).color(t.text)).truncate());
+                ui.add(egui::Label::new(RichText::new(tr(&task.label)).font(Tokens::role(ui, TypeRole::Body)).color(t.text)).truncate());
             });
             if cross {
                 (clicked, cross_hovered) = cancel_control(ui, task.id);
@@ -186,7 +187,7 @@ fn row_with_hover(ui: &mut egui::Ui, t: &Tokens, task: &TaskInfo, width: f32) ->
         bar(ui, task, width);
         let line = detail_line(task);
         if !line.is_empty() {
-            ui.add(egui::Label::new(RichText::new(line).font(t.font(11.0)).color(t.text_dim)).truncate());
+            ui.add(egui::Label::new(RichText::new(line).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim)).truncate());
         }
     });
     if !measuring(ui) {
@@ -217,7 +218,7 @@ fn more_control_with_hover(ui: &mut egui::Ui, t: &Tokens, text: &str) -> (bool, 
     let measuring = measuring(ui);
     // show_at does not allocate: reserve the same text-sized row as the native label,
     // rather than importing a push button's larger padded minimum into the activity stack.
-    let size = ui.painter().layout_no_wrap(text.to_owned(), t.font(11.0), t.accent).size();
+    let size = ui.painter().layout_no_wrap(text.to_owned(), Tokens::role(ui, TypeRole::Caption), t.accent).size();
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let shown = Link::new(text.to_owned())
         .role(craft::theme::TypeRole::Caption)

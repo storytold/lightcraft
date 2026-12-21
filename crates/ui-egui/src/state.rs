@@ -402,6 +402,9 @@ pub struct UiState {
     #[serde(skip)]
     pub crop_pan_photo: Option<(u64, u64)>,
     pub view: ViewMode,
+    /// The grid last on show (Photo Grid or Square Grid): where Esc and G from a photo, and the
+    /// paths that bring up the grid, go back to (see [`UiState::grid`]).
+    pub last_grid: ViewMode,
     pub left_panel: bool,
     pub right: RightPanel,
     /// The right panel F8 (`view.rightPanel`) hid, which the next F8 shows again.
@@ -798,6 +801,9 @@ pub struct UiState {
     /// `keywordList`); the others are open.
     #[serde(deserialize_with = "lenient_ids")]
     pub folded_sections: Vec<String>,
+    /// The Crop panel's Manual Adjustments (the seven Geometry sliders) are open. Saved with the other panel state
+    /// (`cropManualOpen`); closed when a preferences file from before it has no such field.
+    pub crop_manual_open: bool,
     /// The photo the Masking panel's New Mask tiles were opened for (the New Mask button): they show although the
     /// photo has masks, and only for that photo. Choosing a tile closes them. Not kept between sessions.
     #[serde(skip)]
@@ -905,6 +911,18 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    /// The grid to go to: the one on show, or else the one last on show.
+    pub fn grid(&self) -> ViewMode {
+        if self.view.is_grid() { self.view } else { self.last_grid }
+    }
+
+    /// Notes the grid on show, for [`UiState::grid`].
+    pub fn note_grid(&mut self) {
+        if self.view.is_grid() {
+            self.last_grid = self.view;
+        }
+    }
+
     /// Notes the panel on show: a tool panel opened from another panel (or from none) remembers
     /// that one, to put it back when the tool closes; any other panel forgets it.
     pub fn note_right(&mut self) {
@@ -1041,6 +1059,7 @@ impl Default for UiState {
             crop_pan_photo: None,
             luminance_map_restore: None,
             view: ViewMode::Detail,
+            last_grid: ViewMode::PhotoGrid,
             left_panel: false,
             left_width: LEFT_WIDTH.default,
             right_width: RIGHT_WIDTH.default,
@@ -1186,6 +1205,7 @@ impl Default for UiState {
             keywording_view: KeywordingView::default(),
             keyword_chips_all: None,
             folded_sections: Vec::new(),
+            crop_manual_open: false,
             mask_create_open: None,
             mask_open_groups: vec!["maskLight".into()],
             keyword_list_open: Vec::new(),
@@ -1418,9 +1438,13 @@ impl UiState {
         if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {
             self.settings.preview_limit = AppSettings::default().preview_limit;
         }
+        if !self.last_grid.is_grid() {
+            self.last_grid = ViewMode::PhotoGrid;
+        }
+        self.note_grid();
         match self.settings.startup_view {
             StartupView::Last => {}
-            StartupView::Grid => self.view = ViewMode::PhotoGrid,
+            StartupView::Grid => self.view = self.last_grid,
             StartupView::Detail => self.view = ViewMode::Detail,
         }
         self
@@ -1462,22 +1486,20 @@ fn lenient_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D:
 /// the control's id alone would then restore the client's settings instead of the drag's, and close its edit.
 #[derive(Clone, Debug)]
 pub struct InteractionOwner {
-    photo: lightcraft_catalog::PhotoId,
-    label: String,
-    /// The settings the interaction began from. The interaction never replaces them, and holding a clone keeps
-    /// their address from being reused, so two interactions are told apart by where they hold them.
+    serial: u64,
+    /// Serials are session-local. Keep the original settings to distinguish sessions too.
     original: std::sync::Arc<lightcraft_develop::DevelopSettings>,
 }
 
 impl InteractionOwner {
     /// The owner of `interaction`, for the gesture that began it.
     pub fn of(interaction: &lightcraft_engine::Interaction) -> Self {
-        Self { photo: interaction.photo, label: interaction.label.clone(), original: interaction.original.clone() }
+        Self { serial: interaction.serial, original: interaction.original.clone() }
     }
 
     /// Whether `interaction` is the one this owner began.
     pub fn owns(&self, interaction: &lightcraft_engine::Interaction) -> bool {
-        interaction.photo == self.photo && interaction.label == self.label && std::sync::Arc::ptr_eq(&interaction.original, &self.original)
+        interaction.serial == self.serial && std::sync::Arc::ptr_eq(&interaction.original, &self.original)
     }
 
     /// Whether the session's live interaction is this one. `false` once another client replaced it, so the

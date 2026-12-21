@@ -14,6 +14,7 @@
 //! "Checking…" (it can still be opened: opening says why if it can't), and File ▸ Open Recent
 //! Library keeps it enabled; the same answers grey out the menu's entries.
 
+use craft::theme::TypeRole;
 use std::path::{Path, PathBuf};
 
 use craft::behavior::Proposal;
@@ -1175,7 +1176,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context, blocked: bool) {
                 ui.label(RichText::new(crate::i18n::tr("LightCraft couldn't find where to keep your library.")).color(t.text));
             } else {
                 ui.label(RichText::new(crate::i18n::tr("LightCraft couldn't open the library at")).color(t.text_label));
-                ui.add(egui::Label::new(RichText::new(&problem.path).font(t.semibold(12.5)).color(t.text)).selectable(true));
+                ui.add(egui::Label::new(RichText::new(&problem.path).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text)).selectable(true));
             }
             ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap().selectable(true));
             ui.label(RichText::new(EXPLANATION).color(t.text_dim));
@@ -1293,7 +1294,11 @@ fn show_chooser(app: &mut LightcraftApp, ctx: &egui::Context, problem: &LibraryP
             }
             ui.horizontal(|ui| {
                 remove |= action_button(ui, CHOOSER_WINDOW_ID, "libraryForget", "Remove from List", selected.is_some());
-                ui.label(RichText::new(crate::i18n::tr("The library itself stays where it is.")).size(11.0).color(t.text_dim));
+                ui.label(
+                    RichText::new(crate::i18n::tr("The library itself stays where it is."))
+                        .font(Tokens::role(ui, TypeRole::Caption))
+                        .color(t.text_dim),
+                );
             });
         },
         |ui| {
@@ -1341,7 +1346,9 @@ fn recent_row(ui: &mut egui::Ui, t: &Tokens, i: usize, library: &RecentLibrary, 
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(name.as_str()).font(t.semibold(12.5)).color(main)).truncate().selectable(false));
+            ui.add(
+                egui::Label::new(RichText::new(name.as_str()).font(Tokens::role(ui, TypeRole::BodyStrong)).color(main)).truncate().selectable(false),
+            );
             let when = if open {
                 Some(crate::i18n::tr("Open now").to_string())
             } else {
@@ -1353,17 +1360,17 @@ fn recent_row(ui: &mut egui::Ui, t: &Tokens, i: usize, library: &RecentLibrary, 
             };
             if let Some(when) = when {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(when).size(11.0).color(dim)).selectable(false));
+                    ui.add(egui::Label::new(RichText::new(when).font(Tokens::role(ui, TypeRole::Caption)).color(dim)).selectable(false));
                 });
             }
         });
-        ui.add(egui::Label::new(RichText::new(parent).size(11.0).color(dim)).truncate().selectable(false));
+        ui.add(egui::Label::new(RichText::new(parent).font(Tokens::role(ui, TypeRole::Caption)).color(dim)).truncate().selectable(false));
         if let Some(why) = &library.unavailable {
-            ui.add(egui::Label::new(RichText::new(why).size(11.0).color(t.caution)).wrap().selectable(false));
+            ui.add(egui::Label::new(RichText::new(why).font(Tokens::role(ui, TypeRole::Caption)).color(t.caution)).wrap().selectable(false));
         } else if library.checking {
             let text =
                 if library.slow { crate::i18n::tr("Not answering yet: the drive may be asleep or offline") } else { crate::i18n::tr("Checking…") };
-            ui.add(egui::Label::new(RichText::new(text).size(11.0).color(dim)).wrap().selectable(false));
+            ui.add(egui::Label::new(RichText::new(text).font(Tokens::role(ui, TypeRole::Caption)).color(dim)).wrap().selectable(false));
         }
     });
     let rect = inner.response.rect;
@@ -1409,7 +1416,7 @@ pub fn banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             ui.horizontal_centered(|ui| {
                 let r = ui.label(
                     RichText::new(crate::i18n::tr("Temporary session — your library isn't open, and nothing you do here is saved."))
-                        .font(t.semibold(12.5))
+                        .font(Tokens::role(ui, TypeRole::BodyStrong))
                         .color(t.canvas),
                 );
                 register(ui, "indicator:temporarySession", r.rect);

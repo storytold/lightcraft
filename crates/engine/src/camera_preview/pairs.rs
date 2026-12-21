@@ -24,7 +24,9 @@ pub(super) fn luma(p: [f64; 3]) -> f64 {
     p[0] * 0.2627 + p[1] * 0.6780 + p[2] * 0.0593
 }
 
-/// The finish stage's tone map and chroma curve (`lightcraft_pipeline::finish`).
+/// The finish stage's tone map and chroma curve (`lightcraft_pipeline::finish`) as processes before V28
+/// apply them. The fit deliberately models that operator, not V28's bound along the colour ray: changing
+/// it would change how older renders look on a refit.
 pub(super) fn displayed(scene: [f64; 3], tone: &ToneMap) -> [f64; 3] {
     let scene = scene.map(|v| v.max(0.0));
     let y = luma(scene);

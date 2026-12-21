@@ -6,6 +6,8 @@
 //! tick over the graph marks each frame in which a render arrived, so spikes can be put next to
 //! renders. While it shows, the window repaints continuously, so the rate is the one a drag gets.
 
+use crate::theme::Tokens;
+use craft::theme::TypeRole;
 use std::collections::VecDeque;
 
 use crate::LightcraftApp;
@@ -156,13 +158,13 @@ pub fn show(ctx: &egui::Context, app: &LightcraftApp) {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = 1.0;
                 for l in &lines {
-                    ui.label(egui::RichText::new(l).monospace().size(11.0).color(egui::Color32::from_gray(230)));
+                    ui.label(egui::RichText::new(l).font(Tokens::role(ui, TypeRole::Mono)).color(egui::Color32::from_gray(230)));
                 }
                 ui.add_space(4.0);
                 graph(ui, &frames, width);
                 ui.label(
                     egui::RichText::new("bars: blue = UI CPU, orange/red = waiting · ticks = a render arrived · line = 60 fps")
-                        .size(9.0)
+                        .font(Tokens::role(ui, TypeRole::Caption))
                         .color(egui::Color32::from_gray(160)),
                 );
             });
