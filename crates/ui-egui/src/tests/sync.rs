@@ -542,6 +542,29 @@ fn a_local_folders_menu_finds_the_missing_photos_moved_into_it() {
     assert!(files.iter().all(|f| std::path::Path::new(f).starts_with(&moved)), "every photo is relinked there: {files:?}");
 }
 
+/// The folder is looked for on the search's thread, not at the click: on a
+/// share that doesn't answer, that look would freeze the window.
+#[test]
+fn find_missing_photos_here_looks_for_a_folder_that_is_gone_off_the_ui_thread() {
+    let dir = Scratch::new("find-here-gone");
+    let mut h = changed_folder(&dir);
+    let gone = dir.0.join("gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    let path = gone.to_string_lossy().to_string();
+    let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": path}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    local_menu_offers_synchronize(&mut h, &path);
+    std::fs::remove_dir(&gone).unwrap();
+    let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.ui.last_find_missing_result.is_some()), "the click started no search");
+    let r = h.app.ui.last_find_missing_result.clone();
+    assert_eq!(r, Some(Err("This folder is not on disk".to_string())));
+    let toast = h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone());
+    assert_eq!(toast.as_deref(), Some("This folder is not on disk"));
+}
+
 #[test]
 fn while_the_folder_is_listed_its_row_says_what_was_listed_and_its_bar_moves_on_its_own() {
     use std::sync::atomic::Ordering::Relaxed;
