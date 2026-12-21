@@ -2427,6 +2427,8 @@ fn smart_previews_stand_in_for_offline_originals() {
 /// of the header-facts fallback.
 #[test]
 fn smart_previews_keep_the_decoder_facts_offline_edits_need() {
+    // (the smart preview's key holds the remembered lens choices: none may change while it is made)
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use lightcraft_develop::{DevelopSettings, LocalAdjustments, Mask, MaskComponent, MaskOp, MaskShape, WbMode};
     use lightcraft_pipeline::SourceInfo;
     use lightcraft_pipeline::masks::{MatteKind, Mattes};

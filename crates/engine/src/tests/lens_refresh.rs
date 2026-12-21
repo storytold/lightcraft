@@ -290,6 +290,7 @@ fn a_library_sweep_drops_the_result_when_the_photo_returns_to_local() {
 
 #[test]
 fn cancelling_during_a_batch_keeps_reads_that_started_and_leaves_the_rest_eligible() {
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
     use crate::cmd::lens_refresh::{Plan, missing, probe_batch};
@@ -598,6 +599,7 @@ fn relinking_to_a_changed_file_drops_the_miss_stamp_of_its_copies() {
 
 #[test]
 fn relinking_keeps_a_pending_replacement_and_rejects_the_old_path_result() {
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::Plan;
     use crate::media::ProbeInfo;
 
@@ -1423,6 +1425,7 @@ fn a_replaced_database_looks_up_database_profiles_and_unnamed_photos_again() {
 
 #[test]
 fn a_replacement_lookup_resumes_failed_and_unstarted_files_after_reopen() {
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::{Plan, missing};
     use crate::library::LibraryStores;
     use crate::media::ProbeInfo;
@@ -1539,6 +1542,7 @@ fn an_explicit_plan_replaces_local_database_profiles_without_queuing_them() {
 
 #[test]
 fn another_database_can_retry_ordinary_misses_without_consuming_pending_replacements() {
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::Plan;
     use crate::media::ProbeInfo;
 
@@ -1582,6 +1586,7 @@ fn another_database_can_retry_ordinary_misses_without_consuming_pending_replacem
 
 #[test]
 fn a_full_ordinary_lookup_can_finish_a_matching_replacement() {
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::Plan;
     use crate::media::ProbeInfo;
 
@@ -1624,6 +1629,7 @@ fn a_full_ordinary_lookup_can_finish_a_matching_replacement() {
 
 #[test]
 fn an_ordinary_read_keeps_replacements_queued_for_same_file_database_copies_it_skipped() {
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::{Plan, apply, missing};
     use crate::media::ProbeInfo;
 
@@ -1664,6 +1670,7 @@ fn an_ordinary_read_keeps_replacements_queued_for_same_file_database_copies_it_s
 
 #[test]
 fn an_ordinary_partial_miss_keeps_a_matching_replacement_queued() {
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::{Plan, apply, missing};
     use crate::media::ProbeInfo;
 
@@ -1689,6 +1696,7 @@ fn an_ordinary_partial_miss_keeps_a_matching_replacement_queued() {
 
 #[test]
 fn a_replacement_reaches_copies_duplicating_existing_lookup_inputs_during_the_read() {
+    let _memory = crate::lens_memory::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use crate::cmd::lens_refresh::Plan;
     use crate::media::ProbeInfo;
 
