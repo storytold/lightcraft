@@ -90,13 +90,13 @@ jobs:
           fi
 
       - name: Install xwin
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: xwin@${{ env.XWIN_VERSION }}
 
       - name: Cache xwin Windows SDK
         id: xwin-cache
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/xwin
           key: xwin-${{ env.XWIN_VERSION }}-sdk-${{ env.XWIN_SDK_VERSION }}-crt-${{ env.XWIN_CRT_VERSION }}-x86_64-msvc
@@ -189,13 +189,13 @@ jobs:
           fi
 
       - name: Install xwin
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: xwin@${{ env.XWIN_VERSION }}
 
       - name: Cache xwin Windows SDK
         id: xwin-cache
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /tmp/xwin
           key: xwin-${{ env.XWIN_VERSION }}-sdk-${{ env.XWIN_SDK_VERSION }}-crt-${{ env.XWIN_CRT_VERSION }}-x86_64-msvc
