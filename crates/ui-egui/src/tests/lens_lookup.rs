@@ -48,3 +48,95 @@ fn photos_with_a_profile_are_read_again_only_when_the_database_was_replaced() {
     assert!(look_up_again(Some((1, 1, 0)), (1, 2, 1)), "a download replaced it");
     assert!(look_up_again(None, (1, 2, 1)), "replaced before the first lookup");
 }
+
+#[test]
+fn cancelling_a_lookup_keeps_the_saved_batch_and_retries_only_unfinished_reads_on_reopen() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use lightcraft_catalog::{Journal, MediaKind, MemStore, Op, Photo, PhotoId, Source};
+    use lightcraft_engine::library::LibraryStores;
+    use lightcraft_engine::media::ProbeInfo;
+    use lightcraft_engine::{cmd::lens_refresh, lens_profiles};
+
+    // The lens database is process-wide. Give the test its own database without changing
+    // which database the other UI tests use.
+    const CHILD: &str = "LIGHTCRAFT_TEST_LENS_LOOKUP_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("lenses.xml"),
+            r#"<lensdatabase>
+                <camera><maker>Testcam</maker><model>TC-1</model><mount>T</mount><cropfactor>1</cropfactor></camera>
+                <lens><maker>Testcam</maker><model>Testcam 50mm f/1.8</model><mount>T</mount><cropfactor>1</cropfactor>
+                    <calibration><distortion model="poly3" focal="50" k1="-0.01" /></calibration></lens>
+            </lensdatabase>"#,
+        )
+        .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::lens_lookup::cancelling_a_lookup_keeps_the_saved_batch_and_retries_only_unfinished_reads_on_reopen"])
+            .env(CHILD, "1")
+            .env(lens_profiles::ENV, dir.path())
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && out.contains("1 passed"), "{out}\n{}", String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+
+    let store = MemStore::new();
+    let (mut journal, mut catalog, _) = Journal::open(Box::new(store.clone())).unwrap();
+    for n in 1..=40 {
+        let name = format!("{n}.cr3");
+        let mut photo = Photo::new(PhotoId(n), Source::File { path: format!("/photos/{name}") }, &name, "CR3", 600, 400, "");
+        photo.kind = MediaKind::Raw;
+        photo.meta.camera = "Testcam TC-1".into();
+        photo.meta.lens = "50mm F1.8".into();
+        catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    journal.snapshot(&catalog).unwrap();
+    let open = || {
+        let mut session = Session::new();
+        let stores = LibraryStores { dir: "lens-lookup".into(), catalog: Box::new(store.clone()), files: Box::new(MemStore::new()), on_disk: false };
+        session.open_library_in(stores, false).unwrap();
+        session
+    };
+    let mut app = crate::LightcraftApp::new(open(), Default::default());
+    app.session.media.file_probe = Some(Arc::new(|path| match path {
+        "/photos/1.cr3" => Err("offline".into()),
+        "/photos/2.cr3" => Ok(ProbeInfo { embedded_lens: Some(Default::default()), ..Default::default() }),
+        _ => Ok(ProbeInfo::default()),
+    }));
+
+    let ctx = egui::Context::default();
+    crate::lens_db::tick(&mut app);
+    let row = app.session.activity.list().into_iter().find(|row| row.kind == "lensLookup").unwrap();
+    assert!(row.cancellable);
+    assert_eq!(row.total as usize, catalog.len());
+    assert!(crate::tasks::wait_for(&mut app, &ctx, crate::lens_db::LABEL, Duration::from_secs(10)));
+    app.session.persist_if_dirty();
+    app.session.flush_log().unwrap();
+
+    let saved = open();
+    let db = lens_profiles::database().unwrap();
+    let remaining = lens_refresh::missing(&saved.catalog, &db, None, false);
+    assert!(remaining.len() < catalog.len(), "a batch reached the journal while the lookup was still active");
+    assert!(remaining.len() > 1, "some photos haven't been read yet");
+    assert!(remaining.iter().any(|item| item.id == PhotoId(1)), "a failed read stays eligible");
+    assert!(saved.catalog.photo(PhotoId(40)).unwrap().lens_checked.is_empty(), "an unread file stays eligible");
+    let progress = app.session.activity.list().into_iter().find(|t| t.id == row.id).unwrap();
+    assert_eq!(progress.done as usize, catalog.len() - remaining.len() + 1, "count the failed attempt too");
+    assert!(app.session.undo.is_empty());
+
+    crate::lens_db::tests::retry_a_failed_spawn(&mut app);
+    assert!(crate::tasks::wait_for(&mut app, &ctx, crate::lens_db::LABEL, Duration::from_secs(10)));
+    let after_retry = lens_refresh::missing(&app.session.catalog, &db, None, false);
+    assert!(after_retry.len() < remaining.len(), "the batch that failed to start was read on retry");
+
+    assert_eq!(app.run("activity.cancel", json!({"id": row.id})).unwrap()["cancelled"], 1);
+    crate::lens_db::tick(&mut app);
+    crate::lens_db::tick(&mut app);
+    assert!(app.session.activity.list().is_empty(), "the cancellation ends the lookup without restarting it");
+    assert!(app.tasks.is_empty());
+    assert_eq!(lens_refresh::missing(&app.session.catalog, &db, None, false), after_retry);
+}

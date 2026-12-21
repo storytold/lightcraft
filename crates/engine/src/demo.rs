@@ -31,7 +31,7 @@ pub fn load(s: &mut Session) {
             ..Default::default()
         };
         // one demo photo carries a camera focus point (as a Sony raw would), on the bloom's centre, so
-        // View ▸ Focus Point and Zoom to Focus Point can be tried without a camera file
+        // View ▸ Loupe Overlay ▸ Focus Point and Zoom to Focus Point can be tried without a camera file
         if sc.name == "Cosmos bloom" {
             p.meta.focus = Some(lightcraft_meta::FocusPoint {
                 rect: lightcraft_geom::Rect { x0: 0.42, y0: 0.433, x1: 0.50, y1: 0.487 },
@@ -82,6 +82,7 @@ pub fn load(s: &mut Session) {
             smart: None,
             quick: false,
             order: None,
+            photo_order: vec![],
         },
     });
     let by_kw = |kw: &str| -> Vec<_> { scenes.iter().zip(&ids).filter(|(sc, _)| sc.meta.keywords.contains(&kw)).map(|(_, id)| *id).collect() };
@@ -96,7 +97,7 @@ pub fn load(s: &mut Session) {
         let id = s.catalog.alloc_album_id();
         let cover = photos.first().copied();
         ops.push(Op::AddAlbum {
-            album: Album { id, name: name.into(), parent, folder: false, photos, cover, smart: None, quick: false, order: None },
+            album: Album { id, name: name.into(), parent, folder: false, photos, cover, smart: None, quick: false, order: None, photo_order: vec![] },
         });
     }
     for op in ops {
