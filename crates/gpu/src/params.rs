@@ -128,6 +128,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("PROOF_DISP_WARN", 1),
     // first row of a band dispatch (the kernel runs over rows Y0.., see `render`)
     ("Y0", 1),
+    // Frame row corresponding to row zero of the bound storage.
+    ("BAND_Y", 1),
     ("GRID_GROUPS", 1),
     ("GRID_DONE", 1),
     // process V4's calibrated Contrast, Blacks (`FinishParams::light`): the number of active
