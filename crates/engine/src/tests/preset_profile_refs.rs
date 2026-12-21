@@ -139,6 +139,11 @@ fn a_profile_that_is_not_loaded_does_not_keep_a_presets_fingerprint() {
     let again = id_of(&s, "Portra", "Pack B");
     assert_ne!(again, gone, "imported again under a new id");
     assert_eq!(applied(&s), Some(json!(again)), "the loaded profile of the same file");
+    // nor does a copy that is read but holds no LUT
+    let copy = s.lut_profiles.iter().find(|p| p.id == again).map(|p| p.file.clone()).unwrap();
+    std::fs::write(&copy, "not a LUT").unwrap();
+    let s = reopen(s, &lib);
+    assert_eq!(digest_of(&s, &again), None, "no LUT, no fingerprint");
 }
 
 /// The digest of profile `id`'s file (`None`: not known).

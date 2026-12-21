@@ -512,9 +512,10 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
         // a file that can't be read leaves the profile unloaded (nothing under its id)
         let text = read_cube(Path::new(&p.file)).ok();
         // (the text is the file's bytes, read as UTF-8 unchanged, and the digest is made again at each open. Only the
-        // library's own copy gets one; a profile not loaded has none, so a preset's fingerprint finds a loaded one)
-        p.digest = text.as_deref().filter(|_| in_library).map(|t| file_digest(t.as_bytes()));
-        let lut = text.and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
+        // library's own copy gets one; a profile not loaded (its file unread or no LUT) has none, so a preset's
+        // fingerprint finds a loaded one)
+        let lut = text.as_deref().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(t).ok());
+        p.digest = text.as_deref().filter(|_| in_library && lut.is_some()).map(|t| file_digest(t.as_bytes()));
         p.publish(&mut catalogue, lut, None);
     }
     s.media.imported_profiles = catalogue;

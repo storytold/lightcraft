@@ -146,6 +146,14 @@ pub fn resolve(look: &Value, luts: &[LutProfile]) -> Resolved {
     if other_app_builtin(&name) { Resolved::OtherAppBuiltIn } else { Resolved::NotImported }
 }
 
+/// Whether `look`'s UUID names a profile among `luts` that none of the profiles whose file has the fingerprint `fp` is:
+/// that profile, replaced by a new version, stays the reference's profile, and another copy of the old file without
+/// that UUID doesn't take its place.
+fn uuid_elsewhere(look: &Value, luts: &[LutProfile], fp: u128) -> bool {
+    let has = |p: &LutProfile, u: &str| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && l.uuid.eq_ignore_ascii_case(u));
+    ref_uuid(look).is_some_and(|u| luts.iter().any(|p| has(p, u)) && !luts.iter().any(|p| p.digest == Some(fp) && has(p, u)))
+}
+
 /// [`resolve`] for a preset's reference, which may keep the fingerprint of the profile's file it resolved to before
 /// ([`apply`]): the profiles whose file has that fingerprint ([`LutProfile::digest`]) come first.
 /// Among several of them the one the preset applies now (`current`) stays, else UUID, name and group decide, else the
@@ -154,10 +162,7 @@ pub fn resolve(look: &Value, luts: &[LutProfile]) -> Resolved {
 fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resolved {
     if let Some(fp) = kept_fingerprint(look) {
         let mut same = luts.iter().filter(|p| p.digest == Some(fp));
-        // a profile its UUID names whose file is no longer that one (replaced by a new version) stays its profile:
-        // another copy of the old file, without that UUID, doesn't take its place
-        let has = |p: &LutProfile, u: &str| p.look.as_ref().is_some_and(|l| !l.uuid.is_empty() && l.uuid.eq_ignore_ascii_case(u));
-        if ref_uuid(look).is_some_and(|u| luts.iter().any(|p| has(p, u)) && !same.clone().any(|p| has(p, u))) {
+        if uuid_elsewhere(look, luts, fp) {
             return resolve(look, luts);
         }
         let pick = same.clone().find(|p| Some(p.id.as_str()) == current).or_else(|| named(look, same.clone())).or_else(|| same.next());
@@ -240,8 +245,10 @@ pub fn refresh(s: &mut Session) {
     // fast. (This must stay a case in which `apply` changes nothing.)
     let current = |settings: &Value| {
         let id = settings.pointer("/profile/id").and_then(Value::as_str);
-        let kept = settings.pointer("/profile/look").and_then(kept_fingerprint);
-        id.zip(kept).is_some_and(|(id, fp)| luts.iter().any(|p| p.id == id && p.digest == Some(fp)))
+        let Some(look) = settings.pointer("/profile/look") else { return false };
+        kept_fingerprint(look)
+            .zip(id)
+            .is_some_and(|(fp, id)| luts.iter().any(|p| p.id == id && p.digest == Some(fp)) && !uuid_elsewhere(look, luts, fp))
     };
     let stale: Vec<usize> = s
         .presets
@@ -376,6 +383,31 @@ mod tests {
         let replaced = [with(look_profile("lut:a", "Portra", "Pack A", "aaaa"), 99), with(look_profile("lut:y", "Portra", "Pack Y", ""), 20)];
         assert_eq!(apply(&mut s, &replaced).map(|r| r.0), Some(Resolved::Imported("lut:a".into())), "the profile its UUID names");
         assert_eq!(s["profile"]["look"][FINGERPRINT], json!(Hash128(99).to_string()), "and its new version");
+    }
+
+    /// A preset that applies a copy of its profile's file without the profile's UUID follows the profile its UUID names
+    /// once that one is imported, also when its file is another version.
+    #[test]
+    fn refresh_follows_the_uuid_past_a_copy_of_the_old_file() {
+        let with = |p: LutProfile, digest: u128| LutProfile { digest: Some(digest), ..p };
+        let mut s = crate::Session::new();
+        s.lut_profiles = vec![with(look_profile("lut:y", "Portra", "Pack Y", ""), 20)];
+        let look = json!({"name": "Portra", "group": "Pack A", "uuid": "AAAA", FINGERPRINT: Hash128(20).to_string()});
+        let settings = json!({"profile": {"id": "lut:y", "amount": 100.0, "look": look}});
+        s.presets.push(lightcraft_develop::Preset {
+            id: "p".into(),
+            name: "P".into(),
+            group: String::new(),
+            settings,
+            favorite: false,
+            builtin: false,
+        });
+        let applied = |s: &crate::Session| s.presets.iter().find(|p| p.id == "p").and_then(|p| p.settings.pointer("/profile/id").cloned());
+        refresh(&mut s);
+        assert_eq!(applied(&s), Some(json!("lut:y")), "the copy, while no profile has its UUID");
+        s.lut_profiles.push(with(look_profile("lut:a", "Portra", "Pack A", "aaaa"), 99));
+        refresh(&mut s);
+        assert_eq!(applied(&s), Some(json!("lut:a")), "the profile its UUID names");
     }
 
     #[test]
