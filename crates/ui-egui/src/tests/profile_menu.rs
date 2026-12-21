@@ -166,7 +166,8 @@ fn import_profiles_takes_only_profiles_and_skips_presets() {
 }
 
 /// A look profile saved as an `.xmp` file and chosen on its own is imported by Import Profiles…, as it is from a folder
-/// or zip, instead of being turned away as a preset (#6270).
+/// or zip, instead of being turned away as a preset (#6270). The toast says it was imported and that its colour table
+/// can't be used, so a look that applies only in part isn't imported in silence.
 #[test]
 fn import_profiles_takes_a_look_profile_chosen_as_a_file() {
     let dir = std::env::temp_dir().join(format!("lc-import-profiles-xmp-{}", std::process::id()));
@@ -176,7 +177,8 @@ fn import_profiles_takes_a_look_profile_chosen_as_a_file() {
         &look,
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
  <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
-   crs:PresetType="Look" crs:UUID="6270A1B2C3D4E5F60718293A4B5C6D7E" crs:SupportsAmount="True" crs:Contrast2012="+30">
+   crs:PresetType="Look" crs:UUID="6270A1B2C3D4E5F60718293A4B5C6D7E" crs:SupportsAmount="True" crs:Contrast2012="+30"
+   crs:RGBTable="6270AAAABBBBCCCCDDDDEEEEFFFF0000" crs:Table_6270AAAABBBBCCCCDDDDEEEEFFFF0000="QmFzZTY0IGlzIG5vdCB0aGUgcmVhbCBlbmNvZGluZw">
   <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Chosen Look</rdf:li></rdf:Alt></crs:Name>
   <crs:Group><rdf:Alt><rdf:li xml:lang="x-default">Chosen Looks 6270</rdf:li></rdf:Alt></crs:Group>
  </rdf:Description></rdf:RDF></x:xmpmeta>"#,
@@ -191,6 +193,8 @@ fn import_profiles_takes_a_look_profile_chosen_as_a_file() {
     assert!(h.app.session.lut_profiles.len() > profiles_before, "the look profile was imported: {r}");
     assert_eq!(h.app.session.presets.len(), presets_before, "and not as a preset");
     let said = h.app.ui.toast.clone().map(|t| t.0).unwrap_or_default();
+    assert!(said.contains("Imported 1 profile"), "{said}");
+    assert!(said.contains("its colour table can't be used"), "{said}");
     assert!(!said.contains("not a profile"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }

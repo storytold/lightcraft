@@ -3362,6 +3362,8 @@ fn file_import_profiles_command(app: &mut LightcraftApp, ctx: &egui::Context, id
         news.problems.push(format!("{name}: {why}"));
     }
     let profiles = if profile_paths.is_empty() { Value::Null } else { import_luts(app, &profile_paths, &mut news) };
+    // (no preset half here to say them after)
+    say_profiles(&mut news);
     // a zip or folder is taken as it comes: one without a single profile in it is most likely presets
     let found_nothing = profiles["imported"].as_array().is_some_and(Vec::is_empty) && profiles["failed"].as_array().is_none_or(Vec::is_empty);
     if found_nothing {
