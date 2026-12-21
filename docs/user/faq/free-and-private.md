@@ -9,7 +9,7 @@ Yes, it is free. LightCraft is open source under the MIT or Apache-2.0 licence, 
 
 ## Where are my photos and edits kept?
 
-On your computer. Your library lives in a folder you choose, by default `LightCraft Library` in your Pictures folder (`~/Pictures/LightCraft Library` on an English desktop). Edits are non-destructive, so your original files are never touched. The catalog is a log of human-readable operations that you can back up. Use **File** > **Back Up Library…** to make a backup.
+On your computer. Your library lives in a folder you choose, by default `~/Pictures/LightCraft Library`. Edits are non-destructive, so your original files are never touched. The catalog is a log of human-readable operations that you can back up. Use **File** > **Back Up Library…** to make a backup.
 
 ## Which systems does it run on?
 
