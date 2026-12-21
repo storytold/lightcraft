@@ -26,8 +26,10 @@
 //! the capture time: a time embedded in the file wins, and the sidecar's (`exif:DateTimeOriginal`,
 //! else `photoshop:DateCreated`, else `xmp:CreateDate`) fills in only when the file has none; develop
 //! settings are restored from `lc:settings` when present, else mapped from interoperable `crs:`
-//! fields ([`crate::crs`]). For raw/DNG files without a sidecar the file's embedded XMP is used.
-//! Manual reads also accept the first complete standard XMP APP1 in a bounded JPEG header (see `read_jpeg_xmp`).
+//! fields ([`crate::crs`]). Without a sidecar, a raw or a non-JPEG image gives the packet import takes
+//! (`files::embedded_packet`, which includes one written from an Exif rating), and a JPEG gives the first complete
+//! standard XMP APP1 in a bounded header (see `read_jpeg_xmp`). Only a raw's embedded packet gives develop settings:
+//! a rendered file's are already in its pixels and are dropped.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
@@ -1071,6 +1073,8 @@ pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> st
             }
             // HEIF, PSD, JPEG XL, PNG, TIFF and WebP can keep the packet anywhere in the file: read it whole, as import
             // does, and take the packet import takes (#5700)
+            let len = file.metadata().map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX))?;
+            let _permit = crate::memory::work_gate().acquire_urgent(len);
             let bytes = crate::read_file::read_open(file, crate::read_file::MAX_MEDIA_BYTES)?;
             Ok(crate::files::embedded_packet(&bytes))
         };
