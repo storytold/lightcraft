@@ -1607,6 +1607,9 @@ impl Session {
             self.step_kept(before);
             return Err(err);
         }
+        // (a `photo.trashFiles` step brings its files back too, as an undo does; what could not come back is
+        // not an error here: those photos show as missing)
+        let _ = self.trash_step(e.trash.as_ref());
         // Dropping the queued step, rather than logging its reversal after it, keeps a write cut short (a crash, a full
         // disk) from saving the step without its reversal: each op is its own record in the log.
         match step.pending.filter(|at| at.saturating_add(1) == self.pending_log.len()) {
@@ -1634,7 +1637,8 @@ impl Session {
     fn trash_step(&self, step: Option<&trash::TrashStep>) -> (Option<trash::TrashStep>, Option<String>) {
         let Some(step) = step else { return (None, None) };
         let bin = self.trash.clone();
-        let ran = step.run(bin.as_ref(), &|sidecar| trash_job::library_holds(self, sidecar));
+        let library = trash_job::LibraryHolds::new(self);
+        let ran = step.run(bin.as_ref(), &|sidecar| library.holds(sidecar));
         // (a file that did not come back is left alone: it is checked again as any other)
         self.files_found(&ran.back);
         (Some(ran.next), ran.note)

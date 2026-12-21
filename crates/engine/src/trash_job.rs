@@ -21,6 +21,7 @@
 // until then only the tests use them)
 #![cfg_attr(not(test), allow(dead_code))]
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -38,7 +39,7 @@ use crate::trash::{Bin, BinError, Place, Taken, TrashHere, TrashStep, Trashed, U
 use crate::{EngineError, Result, Session};
 
 /// From this many originals gone from one folder, the folder is listed once instead of probed per
-/// photo: a cold SMB listing took a median 98 ms, one photo's 4 sidecar probes 12 ms (2026-10-20).
+/// photo (below it, the folder is listed only when a probe finds a sidecar): a cold SMB listing took a median 98 ms, one photo's 4 sidecar probes 12 ms (2026-10-20).
 const LIST_FOLDER_AT: usize = 8;
 
 /// What a panic in the work is reported as.
@@ -380,17 +381,33 @@ fn place_key(real_folders: &HashMap<PathBuf, Option<PathBuf>>, p: &Planned) -> S
 /// Whether a photo that stays in the library may use `sidecar`: one in its folder (any letter
 /// case) whose file is named like the sidecar's stem or has it as its stem. Asked at a redo, once
 /// the catalog step is done.
-pub(crate) fn library_holds(s: &Session, sidecar: &Path) -> bool {
-    // (a name that is not text is not one a photo's path has: nothing can be told, so it stays)
-    let (Some(text), Some(of)) = (sidecar.to_str(), sidecar.file_stem().map(|n| n.to_string_lossy().to_lowercase())) else { return true };
-    let Some(key) = photo_folder_index_key(text) else { return true };
-    let mut kept = Kept::default();
-    for id in s.catalog.photos_in_folder_any_case(&key) {
-        if let Some(path) = file_of(s, id) {
-            kept.add_under(&key, Path::new(path));
-        }
+/// Each folder's photos are indexed once, on the first question about that folder.
+pub(crate) struct LibraryHolds<'a> {
+    s: &'a Session,
+    kept: RefCell<HashMap<String, Kept>>,
+}
+
+impl<'a> LibraryHolds<'a> {
+    pub(crate) fn new(s: &'a Session) -> Self {
+        Self { s, kept: RefCell::new(HashMap::new()) }
     }
-    kept.holds(&key, &of)
+
+    pub(crate) fn holds(&self, sidecar: &Path) -> bool {
+        // (a name that is not text is not one a photo's path has: nothing can be told, so it stays)
+        let (Some(text), Some(of)) = (sidecar.to_str(), sidecar.file_stem().map(|n| n.to_string_lossy().to_lowercase())) else { return true };
+        let Some(key) = photo_folder_index_key(text) else { return true };
+        let mut cache = self.kept.borrow_mut();
+        let kept = cache.entry(key.clone()).or_insert_with(|| {
+            let mut kept = Kept::default();
+            for id in self.s.catalog.photos_in_folder_any_case(&key) {
+                if let Some(path) = file_of(self.s, id) {
+                    kept.add_under(&key, Path::new(path));
+                }
+            }
+            kept
+        });
+        kept.holds(&key, &of)
+    }
 }
 
 /// An original that went, to the Trash or erased.
@@ -867,8 +884,21 @@ impl Sidecars<'_> {
         let listed: Option<Vec<PathBuf>> = if many { self.listing(&g.folder).map(|entries| entries.sidecars(fs, &g.folder, &g.path)) } else { None };
         let found = match listed {
             Some(found) => found,
-            // few photos went from this folder, or it can't be listed: the 4 names
-            None => self.probe(&g.path),
+            None => {
+                // few photos went from this folder, or it can't be listed: the 4 names are probed
+                let probed = self.probe(&g.path);
+                if probed.is_empty() {
+                    probed
+                } else {
+                    // a sidecar was found, so the folder is listed anyway (`is_free` needs it): the
+                    // entry's own name is used, not the probed spelling (a disk that ignores case
+                    // accepts `.xmp` for `.XMP`)
+                    match self.listing(&g.folder) {
+                        Some(entries) => entries.sidecars(fs, &g.folder, &g.path),
+                        None => probed,
+                    }
+                }
+            }
         };
         for sidecar in found {
             if self.taken.contains(&sidecar) {
@@ -1058,8 +1088,9 @@ impl TrashWork {
         let erased = erased_now + lost;
         if removed.is_empty() {
             // Report stops, files awaiting erase consent and completed erases in the result.
-            // When only failures remain, report them as an error and keep any pending recovery.
-            if failed.is_empty() || !no_trash.is_empty() || lost > 0 {
+            // When only failures remain (and the run was not stopped), report them as an error and keep any
+            // pending recovery.
+            if failed.is_empty() || !no_trash.is_empty() || lost > 0 || stopped > 0 {
                 return Ok(json!({
                     "removed": 0, "trashed": 0, "erased": lost, "missing": 0, "shared": 0, "sidecarsLeft": sidecars_left,
                     "noTrash": no_trash, "failed": failed, "skipped": browsed, "stopped": stopped,
