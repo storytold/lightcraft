@@ -24,6 +24,7 @@ use lightcraft_develop::DevelopSettings;
 use lightcraft_pipeline::{Quality, RenderRequest, Rendered, SourceInfo, StageCache};
 use lightcraft_preview::{Hash128, Hasher128, Lru, PreviewCache};
 use lightcraft_raster::{Histogram, Rgb32f, Rgba8};
+pub use lightcraft_raw::dcp::DcpProfile;
 use serde::{Deserialize, Serialize};
 
 mod cache;
@@ -32,34 +33,60 @@ mod render;
 mod session;
 mod settings_hash;
 mod source;
+mod tone_match;
 
 pub use cache::DenoiseIndex;
-pub use quick::{QuickJob, QuickSource, content_key, source_info};
-pub use render::{RenderJob, RenderResult, develop, develop_reporting, fit_for_display};
+pub(crate) use cache::chosen_lens;
+#[cfg(test)]
+pub(crate) use cache::rendered_budget;
+pub(crate) use cache::{FailedScan, FlatScan, scan_fingerprint};
+pub(crate) use quick::decoder_key;
+pub use quick::{QuickJob, QuickSource, content_key, lens_key, source_info};
+pub use render::{ONLINE_ONLY, OriginalKeys, RenderJob, RenderResult, ScreenFrame, develop, develop_reporting, fit_cached, fit_for_display};
+pub(crate) use session::FrameRead;
 #[cfg(test)]
 use settings_hash::SETTINGS_HASH_ENTRIES;
 use settings_hash::SettingsHashes;
 pub use source::{
-    DISK_CACHE_BYTES, DecodedSource, DenoiseSpec, FACE_EDGE_STEP, FileLoader, FileProbe, MakeProduct, PairLoader, PreviewLoader, ProbeInfo,
-    RENDER_CACHE_VERSION, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin, face_edge, thumb_bucket,
+    DISK_CACHE_BYTES, DISK_CACHE_PER_PHOTO, DecodedSource, DenoiseSpec, FACE_EDGE_STEP, FileLoader, FileProbe, MakeProduct, PairLoader,
+    PreviewLoader, ProbeInfo, RENDER_CACHE_VERSION, RawDecode, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin, default_disk_cache_bytes,
+    face_edge, thumb_bucket,
 };
+
+/// Inputs to the automatic film measurement besides the preview pixels.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct NegativeFrame {
+    crop: lightcraft_develop::Crop,
+    orientation: lightcraft_geom::Orientation,
+    neutral: bool,
+    border: f64,
+}
+
+impl From<&DevelopSettings> for NegativeFrame {
+    fn from(d: &DevelopSettings) -> Self {
+        Self { crop: d.crop, orientation: d.orientation, neutral: d.negative.measure_neutral, border: d.negative.measure_border }
+    }
+}
 
 pub struct MediaCache {
     settings_hashes: SettingsHashes,
     /// Decoded thumbnail-level sources (LRU by bytes).
     thumbs: Lru<PhotoId, DecodedSource>,
-    /// Decoded preview-level sources with their last use ([`lightcraft_preview::next_tick`]).
-    previews: Vec<(PhotoId, DecodedSource, u64)>,
-    /// Decoded full-resolution originals with their last use, sharing the cache's byte budget.
+    /// Decoded previews, last use ([`lightcraft_preview::next_tick`]) and any frame that failed
+    /// automatic film measurement. The failure expires with the pixels.
+    previews: Vec<(PhotoId, DecodedSource, u64, Option<NegativeFrame>)>,
+    /// Frames that failed automatic film measurement on a read that may not be cached (a batch, a
+    /// paste), with the fingerprint of the scan read. Dropped when a preview of other pixels arrives.
+    unmeasurable_scans: HashMap<PhotoId, (NegativeFrame, Hash128)>,
+    /// Decoded originals with their last use, sharing the byte budget across levels.
     full: Vec<(PhotoId, DecodedSource, u64)>,
-    /// The photo the loupe shows ([`Self::set_on_screen`]): its original is not evicted for the budget.
+    /// The loupe's photo, or the first pane when comparing originals.
     on_screen: Option<PhotoId>,
-    /// Whether the foreground's renders read its original: `None` until a render asks for it or
-    /// the view draws it at Fit ([`Self::foreground_needs_full`], [`Self::foreground_fits`]).
-    /// Another original is kept as its fallback unless it is known to need none (`Some(false)`).
+    /// Only a zoomed comparison pins a second original; neither pane needs a fallback.
+    companion: Option<PhotoId>,
+    /// Whether the loupe needs the original, unknown until it requests a window or draws at Fit.
     on_screen_full: Option<bool>,
-    /// Lookups don't refresh recency: a prefetch job rebuilt every idle frame must not keep its
-    /// neighbours' sources looking newest.
+    /// Building speculative jobs every frame must not refresh source recency.
     quiet: bool,
     /// How many previews to keep (LRU).
     pub preview_capacity: usize,
@@ -71,6 +98,9 @@ pub struct MediaCache {
     pub reduced_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
     pub preview_loader: Option<PreviewLoader>,
+    /// Whether a file is online only in a cloud folder ([`crate::cloud_files::path_is_placeholder`]; tests swap it):
+    /// grid thumbnails then come only from the thumbnail cache ([`RenderJob::cache_only`]).
+    pub online_only: fn(&std::path::Path) -> bool,
     /// Reads a photo file's bytes (Photo Merge); `None` = the local file system.
     pub file_bytes: Option<crate::merge::ByteReader>,
     /// The library's smart previews folder (originals offline: render from the proxy).
@@ -78,11 +108,37 @@ pub struct MediaCache {
     /// Whether originals (and smart previews) are on disk: cached and checked off the UI thread
     /// in the app (see [`crate::availability`]).
     pub availability: crate::availability::Availability,
+    /// Compatible, decodable smart previews: background-checked for UI status in the app.
+    pub smart_availability: crate::smart::Availability,
     scenes: Vec<lightcraft_scenes::Scene>,
     /// Rendered thumbnails (memory, plus disk once a library is attached).
     pub rendered: Arc<PreviewCache>,
     /// Which photos have a cached denoised picture, and how to read it.
     pub denoise: DenoiseIndex,
+    /// Imported camera profiles by id ([`crate::cmd::dcp_profiles`]), handed to the decoder of photos using them.
+    pub camera_profiles: std::collections::HashMap<String, LoadedCameraProfile>,
+    /// The imported creative profiles (`.cube` LUTs, profiles read from XMP) a render can resolve a profile id to
+    /// ([`crate::cmd::lut_profiles`]): this session's own catalogue. Each render job takes a snapshot of it
+    /// ([`MediaCache::with_profiles`]) for its pixels and its cache keys alike.
+    pub imported_profiles: lightcraft_pipeline::imported::ImportedProfiles,
+}
+
+/// An imported camera profile ready for the decoder, with a fingerprint of its file: decoded sources and cached renders
+/// made with it carry the fingerprint, so a profile deleted, or replaced by another under the same id, never has
+/// its old pictures stand in.
+#[derive(Clone, Debug)]
+pub struct LoadedCameraProfile {
+    pub profile: Arc<DcpProfile>,
+    /// Never 0 (0 is "no camera profile" in a render key).
+    pub fingerprint: u64,
+}
+
+impl LoadedCameraProfile {
+    /// Parse a `.dcp` file's bytes.
+    pub fn parse(bytes: &[u8]) -> Result<Self, lightcraft_raw::dcp::DcpError> {
+        let profile = lightcraft_raw::dcp::parse_dcp(bytes)?;
+        Ok(LoadedCameraProfile { profile: Arc::new(profile), fingerprint: Hasher128::new().update(bytes).finish().0 as u64 | 1 })
+    }
 }
 
 #[cfg(test)]
@@ -90,3 +146,6 @@ mod thumbnail_hash_tests;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod curve_input_tests;
