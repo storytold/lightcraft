@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::io;
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -14,6 +16,10 @@ use crate::opened_folder::OpenedFolder;
 
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// A flat namespace of named files with the few operations the journal needs.
 pub trait Store: Send {
@@ -230,7 +236,7 @@ impl FsStore {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
         #[cfg(windows)]
-        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, FILE_FLAG_OPEN_REPARSE_POINT);
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let file = match options.open(&path) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(false)),
@@ -242,17 +248,30 @@ impl FsStore {
         if !m.is_file() || m.len() != len {
             return Ok(Some(false));
         }
+        #[cfg(windows)]
+        if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(Some(false));
+        }
         let mut data = Vec::new();
         (&file).take(len.saturating_add(1)).read_to_end(&mut data)?;
         if data != bytes {
             return Ok(Some(false));
         }
+        let replaced = "the matching catalog file was replaced";
         // A matching copy may have been written by another process without syncing it.
         #[cfg(unix)]
         crate::safe_file::sync_file(&file)?;
+        #[cfg(windows)]
+        {
+            // FlushFileBuffers requires write access. Keep the read handle to verify that
+            // this open reached the same file we compared.
+            let writable = std::fs::OpenOptions::new().write(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+            check_same_windows_file(&file, &writable, replaced)?;
+            crate::safe_file::sync_file(&writable)?;
+        }
         after_match();
         self.folder.check()?;
-        check_held_file(&path, &file, "the matching catalog file was replaced")?;
+        check_held_file(&path, &file, replaced)?;
         Ok(Some(true))
     }
 
@@ -332,23 +351,32 @@ pub(crate) fn check_held_file(path: &Path, file: &std::fs::File, replaced: &'sta
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        use winapi_util::file::information;
-
         let named = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-        let (held, named) = (information(file)?, information(&named)?);
-        if held.file_index() == 0 || named.file_index() == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "This storage does not provide the file identity needed for catalog recovery. Copy the whole library to a local NTFS drive, keep the original, and open the copy.",
-            ));
-        }
-        if (held.volume_serial_number(), held.file_index()) != (named.volume_serial_number(), named.file_index()) {
-            return Err(io::Error::other(replaced));
-        }
+        check_same_windows_file(file, &named, replaced)?;
     }
     #[cfg(not(any(unix, windows)))]
     let _ = file;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn check_same_windows_file(held: &std::fs::File, other: &std::fs::File, replaced: &'static str) -> io::Result<()> {
+    use winapi_util::file::information;
+
+    let (held, other) = (information(held)?, information(other)?);
+    let nonregular = u64::from(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+    if (held.file_attributes() | other.file_attributes()) & nonregular != 0 {
+        return Err(io::Error::other(replaced));
+    }
+    if held.file_index() == 0 || other.file_index() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This storage does not provide the file identity needed for catalog recovery. Copy the whole library to a local NTFS drive, keep the original, and open the copy.",
+        ));
+    }
+    if (held.volume_serial_number(), held.file_index()) != (other.volume_serial_number(), other.file_index()) {
+        return Err(io::Error::other(replaced));
+    }
     Ok(())
 }
 

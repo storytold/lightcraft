@@ -355,6 +355,49 @@ fn a_matching_retained_log_must_still_be_in_the_opened_folder() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn a_matching_retained_log_requires_write_access_to_sync_on_windows() {
+    use std::fs::{self, OpenOptions};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_SHARE_READ: u32 = 1;
+
+    let (m, _, _) = sample_catalog_with_log();
+    let clean = m.get(LOG).unwrap();
+    let bad = damaged_at_record_three(&clean, "x");
+    let different = damaged_at_record_three(&clean, "y");
+    assert_eq!(different.len(), bad.len());
+    let name = first_copy_name(&m, "x");
+    let dir = std::env::temp_dir().join(format!("lc-journal-retained-sync-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let mut store = FsStore::open(&dir).unwrap();
+    let copy = dir.join(&name);
+    let snapshot = m.get(SNAPSHOT).unwrap();
+    fs::write(dir.join(SNAPSHOT), &snapshot).unwrap();
+    fs::write(dir.join(LOG), &bad).unwrap();
+    fs::write(&copy, &bad).unwrap();
+
+    let syncs = crate::safe_file::syncs_on_this_thread();
+    let matched = store.matches_file_with(&name, &bad, || {
+        assert!(crate::safe_file::syncs_on_this_thread() > syncs, "the matching file is synced before the final checks");
+    });
+    assert_eq!(matched.unwrap(), Some(true));
+
+    let blocked = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&copy).unwrap();
+    assert_eq!(store.matches_file(&name, &different).unwrap(), Some(false));
+    let Err(CatalogError::Io(message)) = Journal::open(Box::new(store)) else {
+        panic!("recovery opened without syncing the matching log");
+    };
+    assert!(message.contains(&name), "{message}");
+    assert_eq!(fs::read(&copy).unwrap(), bad);
+    assert_eq!(fs::read(dir.join(LOG)).unwrap(), bad);
+    assert_eq!(fs::read(dir.join(SNAPSHOT)).unwrap(), snapshot);
+    assert!(!dir.join(format!("{name}-2")).exists());
+    drop(blocked);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A taken name `catalog.log.damaged-<seq>-<n>` (another log's copy) for each `n` in `2..=last`.
 fn take_damaged_names(m: &MemStore, first: &str, last: u32) -> Vec<(String, Vec<u8>)> {
     (2..=last)

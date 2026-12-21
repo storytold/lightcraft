@@ -45,9 +45,13 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
   back after a failed write to determine whether the upgrade was written. In both cases the error names the kept
   damaged log and its matching snapshot if one was kept. Appending to the damaged log would put new changes after
   the damage, where the next open would miss them.
+- Windows needs reliable file identities and hard-link support to create recovery files. When retrying with a matching
+  damaged log already kept, LightCraft needs write access to flush that copy. It leaves the bytes unchanged. Before
+  retrying, check the file's permissions if access is denied, and close any program blocking access to it.
 - If the desktop app can't safely keep recovery files on the current volume, close LightCraft and copy the entire
-  library folder to storage with reliable file identities and support for hard links or exclusive rename. Keep the
-  original files and retry by opening the copy.
+  library folder to a local NTFS drive on Windows. On Linux, Android and Apple platforms, use storage with reliable
+  file identities and support for hard links or exclusive rename. All other desktop platforms require reliable file
+  identities and hard-link support. Keep the original library and retry by opening the copy.
 - When keeping a damaged log, the desktop app uses a hidden `.lightcraft-<pid>-<counter>.tmp` staging file. An exclusive
   rename consumes it. Where the app uses a hard link, the staging name remains a second name for the kept log. A failed
   or interrupted attempt can also leave a staging file, which may be incomplete. LightCraft leaves these names alone

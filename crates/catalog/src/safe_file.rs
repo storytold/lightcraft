@@ -182,7 +182,7 @@ fn publish_catalog_recovery(folder: &crate::OpenedFolder, tmp: &Path, file: &Fil
         Err(e) if e.kind() == io::ErrorKind::Unsupported => {
             check_recovery_stage(folder, tmp, file)?;
             match fs::hard_link(tmp, path) {
-                Err(link_error) if link_error.kind() == io::ErrorKind::Unsupported => Err(e),
+                Err(link_error) if recovery_hard_link_unsupported(&link_error) => Err(e),
                 result => result,
             }
         }
@@ -207,8 +207,28 @@ fn rename_recovery_no_replace(_: &Path, _: &Path) -> io::Result<()> {
     Err(unsupported_recovery_storage())
 }
 
+fn recovery_hard_link_unsupported(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        const ERROR_CALL_NOT_IMPLEMENTED: i32 = 120;
+        matches!(error.raw_os_error(), Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_CALL_NOT_IMPLEMENTED))
+    }
+    #[cfg(not(windows))]
+    {
+        error.kind() == io::ErrorKind::Unsupported
+    }
+}
+
 fn unsupported_recovery_storage() -> io::Error {
-    let storage = if cfg!(windows) { "local NTFS drive" } else { "local drive that supports hard links" };
+    let storage = if cfg!(windows) {
+        "local NTFS drive"
+    } else if cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple")) {
+        "local drive with reliable file identities and support for hard links or exclusive rename"
+    } else {
+        "local drive with reliable file identities and support for hard links"
+    };
     io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
