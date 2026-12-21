@@ -236,7 +236,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         }
         selection.confirmed = page.confirmed.clone();
     }
-    ui.add_space(8.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.item);
     ui.horizontal(|ui| {
         ui.add_space(PAD - 4.0);
         let back = Button::new(crate::i18n::tr("People"))
@@ -283,7 +284,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             }
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(gap.item);
     ui.horizontal_wrapped(|ui| {
         ui.add_space(PAD);
         let real = super::detail::host::live(ui);
@@ -334,6 +335,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
     if app.ui.person_selection.active {
         ui.label(crate::i18n::tr("Click faces to select or deselect. Shift-click extends that action to a range. Double-click opens a photo."));
     }
+    ui.add_space(gap.stack);
     if page.total == 0 {
         super::empty_message(
             ui,

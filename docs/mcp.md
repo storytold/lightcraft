@@ -249,8 +249,16 @@ when a path is optional. The image-only `render_preview` and `ui_screenshot` rem
 and non-destructive. These annotations are client hints, not a file-access sandbox.
 `export` is not idempotent because the default conflict policy chooses a new filename on repeated calls.
 Unknown helper argument keys return JSON-RPC `-32602` naming the key and accepted arguments.
-Generated `cmd_*` tools and nested command params remain free-form: the registry has prose
-parameter docs, not machine-readable schemas. Existing command validation (including strict
+Generated `cmd_*` tools accept any keys: the registry has prose parameter docs, not
+machine-readable schemas. Each tool's input schema lists the top-level keys its doc names (with the
+doc's words as their description), typed only where that is certain: `boolean` for `bool` params and
+`string` for text keys such as `name`, `title` and `path`. Clients send untyped arguments as strings
+(`{"id": "11"}`), so the server turns a string that is a JSON number, boolean, null, list or object
+back into that value before the command runs, reading that command's doc to tell text from
+numbers: a key holds text when it is a known text key or its doc says text or name (`photosAlbum?:
+top-level album name`, `watermark?: text | {…}`). Text keeps its text, so an album can be named
+`2008`; it is only decoded when the string is a JSON list or object, or `null` where the doc offers
+it. Nested params stay free-form. Existing command validation (including strict
 export options) is preserved. Escaped tool panics return `isError: true`, and the session keeps
 serving; backend panics during resource reads or tool listing return an internal error.
 `prefs.setBackgroundPrep` rejects unknown setting names and rejects `settings` when `reset` is true.
@@ -279,7 +287,7 @@ per-request `_meta` receive `resultType: complete` and list/read cache hints; re
 | `query_photos {filter?, sort?, offset?, limit?}` | Photos in the current view (or matching a catalog `Filter`, e.g. `{"rating":3}`). Unknown filter fields return an error with the valid names. Use `{"filter":{"text":"-keyword:Occasion"}}` to find photos without the keyword Occasion or any of its descendants. The same text works in the rules of `album.createSmart`. |
 | `select_photos {ids, active?, mode?}` | Set the selection / active photo. Every id (and `active`) must be in the library: an unknown id is a tool error (`no such photo 9999`) and the selection and active photo are left as they were |
 | `list_controls {section?}` | Every develop slider: id (`light.exposure`…), range, default, current value |
-| `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)) |
+| `get_develop {id?}` | Full develop-settings JSON, with `process`: the rendering process the photo is on ([process-versions.md](process-versions.md)), and `profile.missing: true` when the profile it names can't be rendered with (deleted, or its file missing or damaged): the photo keeps the id and renders without the profile (also in `lightcraft://photo/…` under `develop.profile`) |
 | `set_develop {id?, values?, settings?, label?}` | `values`: `{controlId: number}`; `settings`: partial develop JSON deep-merged. Undoable. A `crop.angle` value turns the crop as `crop.straighten` does: kept if it still fits, else shrunk to the largest crop of its aspect inside the photo (`settings` is merged as given, unfitted). White balance: `values` with `wb.temp` / `wb.tint` is Kelvin on raws with colour matrices (DNG, and cameras LightCraft has matrices for) and relative (6500 = as shot) elsewhere; a `settings.wb` with `temp` / `tint` and no `"scale": "kelvin"` is read on the relative scale on every raw, and one that names only `temp` or only `tint` resolves the field it leaves out against the photo, so that field keeps its look; on a photo still on As Shot (or on a named white balance preset, on a raw with matrices) the white it really renders is written out as Custom values first, so the number named takes effect instead of being stored unread (#2910, and its review); `apply_preset` resolves a preset that names one number the same way (see [control-protocol.md](control-protocol.md)) |
 | `apply_preset {preset, amount?, ids?}` | Apply a preset (ids from the `presets.list` command) |
 | `crop {id?, rect?, angle?, reset?}` | Normalized crop rect `[x0,y0,x1,y1]` and straighten angle; at least one of `rect`, `angle`, `reset: true`. The crop always ends inside the photo: an `angle` alone keeps the crop if it still fits, else shrinks it to the largest of its aspect that does |

@@ -518,6 +518,10 @@ pub struct TaskHandle {
 }
 
 impl TaskHandle {
+    pub(crate) fn id(&self) -> u64 {
+        self.entry.id
+    }
+
     pub fn progress(&self, done: u64, total: u64) {
         self.entry.progress(done, total);
     }

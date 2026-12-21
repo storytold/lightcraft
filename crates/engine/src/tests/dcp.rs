@@ -595,7 +595,9 @@ fn deleting_a_profile_never_follows_dot_dot_out_of_the_profiles_folder() {
 #[test]
 fn a_damaged_camera_profile_is_not_offered_until_its_file_is_back() {
     let dir = temp_dir("damaged");
-    let (mut s, _id, dcp_id) = library_with_profile(&dir);
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    // whether automation reports the photo's profile as missing (it keeps the id and renders without it)
+    let missing = |s: &mut Session| s.execute("develop.get", &json!({"id": id.0})).unwrap()["profile"].get("missing").is_some();
     let file = std::path::PathBuf::from(&s.dcp_profiles[0].file);
     s.persist().unwrap();
     s.close_library().unwrap();
@@ -609,12 +611,14 @@ fn a_damaged_camera_profile_is_not_offered_until_its_file_is_back() {
     let menu = s.profile_menu().to_string();
     assert!(!menu.contains(&dcp_id), "not in the profile menu: {menu}");
     assert!(s.execute("develop.profile", &json!({"id": dcp_id})).is_err(), "not accepted");
+    assert!(missing(&mut s), "the photo that uses it reports it missing");
     s.close_library().unwrap();
     drop(s);
     std::fs::write(&file, good).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(dir.join("lib"), false).unwrap();
     assert!(s.imported_profiles().iter().any(|p| p.0 == dcp_id), "offered again");
+    assert!(!missing(&mut s), "and no longer missing");
     s.execute("develop.profile", &json!({"id": dcp_id})).unwrap();
     s.close_library().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

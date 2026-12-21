@@ -193,6 +193,14 @@ pub fn evaluate_one(m: &Mask, frame: &Frame, w: usize, h: usize, img: &Rgb32f, l
     evaluate_one_with(m, frame, w, h, Some((img, log_l)), ev, mattes).unwrap_or_else(|| Plane::new(w, h))
 }
 
+/// Evaluate a mask without an image guide, or return `None` if one is needed.
+pub fn evaluate_one_without_guide(m: &Mask, frame: &Frame, w: usize, h: usize, ev: f32, mattes: Option<&Mattes>) -> Option<Plane> {
+    if mask_needs_image(m, frame, w, mattes) {
+        return None;
+    }
+    evaluate_one_with(m, frame, w, h, None, ev, mattes)
+}
+
 /// Evaluate the mask with an optional image guide. Returns `None` if the mask needs the guide.
 pub(crate) fn evaluate_one_with(
     m: &Mask,
@@ -294,6 +302,14 @@ fn for_each_pos(frame: &Frame, w: usize, h: usize, out: &mut Plane, f: impl Fn(P
 #[allow(clippy::too_many_arguments)]
 pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &Rgb32f, log_l: &Plane, ev: f32, mattes: Option<&Mattes>) -> Plane {
     shape_alpha_with(shape, frame, w, h, Some((img, log_l)), ev, mattes).unwrap_or_else(|| Plane::new(w, h))
+}
+
+/// Evaluate a component without an image guide, or return `None` if one is needed.
+pub fn shape_alpha_without_guide(shape: &MaskShape, frame: &Frame, w: usize, h: usize, ev: f32, mattes: Option<&Mattes>) -> Option<Plane> {
+    if shape_needs_image(shape, frame, w, mattes) {
+        return None;
+    }
+    shape_alpha_with(shape, frame, w, h, None, ev, mattes)
 }
 
 /// Evaluate a component with an optional image guide. Stored mattes take precedence over heuristics.
