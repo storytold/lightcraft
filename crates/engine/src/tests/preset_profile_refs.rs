@@ -152,6 +152,30 @@ fn a_profile_that_is_not_loaded_does_not_keep_a_presets_fingerprint() {
     assert_eq!(digest_of(&s, &again), None, "no LUT, no fingerprint");
 }
 
+/// A rename that can't be saved leaves the presets as they were: a preset that found the profile under its new name
+/// (and kept its fingerprint) no longer applies it once the old name is back.
+#[test]
+fn a_rename_that_cannot_be_saved_does_not_bind_a_preset() {
+    let src = TestDir::new("refs-unsaved-src");
+    let lib = TestDir::new("refs-unsaved-lib");
+    let other = write(&src, "Pack B", "Other.cube", &cube(0.7));
+    let preset = write(&src, "Presets", "portra.xmp", PRESET);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    let folder = Path::new(&other).parent().unwrap().to_string_lossy().to_string();
+    s.execute("profile.import", &json!({"paths": [folder]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
+    assert_eq!(applied(&s), None, "no profile has its name");
+    // (prefs.json as a folder with something in it: it can't be replaced)
+    let prefs = lib.join("prefs.json");
+    std::fs::remove_file(&prefs).unwrap();
+    std::fs::create_dir_all(prefs.join("in the way")).unwrap();
+    let id = id_of(&s, "Other", "Pack B");
+    let r = s.execute("profile.renameImported", &json!({"id": id, "name": "Portra"}));
+    assert!(r.is_err(), "the save failed: {r:?}");
+    assert_eq!(applied(&s), None, "the preset as it was");
+}
+
 /// The digest of profile `id`'s file (`None`: not known).
 fn digest_of(s: &Session, id: &str) -> Option<u128> {
     s.lut_profiles.iter().find(|p| p.id == id).and_then(|p| p.digest)

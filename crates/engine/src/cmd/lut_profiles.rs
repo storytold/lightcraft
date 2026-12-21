@@ -764,13 +764,14 @@ fn lists(s: &Session) -> Lists {
     (s.lut_profiles.clone(), s.dcp_profiles.clone())
 }
 
-/// Save the prefs after a change to the profile lists. When that fails the lists go back to `before` and the presets
-/// resolve against them again, so an error means nothing changed (and a retry does the same thing).
+/// Save the prefs after a change to the profile lists, then resolve the presets against them. When the save fails the
+/// lists go back to `before` and the presets are not touched, so an error means nothing changed (and a retry does the
+/// same thing). (Resolving them first would not do: a preset that found a profile under its new name keeps that
+/// profile's fingerprint, and would keep the profile under its old name.)
 fn save_lists_or_undo(s: &mut Session, before: Lists) -> Result<()> {
-    s.save_prefs_or_undo(|s| {
-        (s.lut_profiles, s.dcp_profiles) = before;
-        crate::profile_refs::refresh(s);
-    })
+    s.save_prefs_or_undo(|s| (s.lut_profiles, s.dcp_profiles) = before)?;
+    crate::profile_refs::refresh(s);
+    Ok(())
 }
 
 /// The library's copy of `p`'s file: the saved path inside the library's `Profiles/` folder. A path with `..` in it is
@@ -851,9 +852,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 } else {
                     return Err(bad(C, format!("no imported profile `{id}`")));
                 }
-                // presets name profiles by name: they resolve against the new one (before saving, so a failed save
-                // cannot leave them behind the profiles in memory)
-                crate::profile_refs::refresh(s);
+                // presets name profiles by name: they resolve against the new one
                 save_lists_or_undo(s, before)?;
                 Ok(json!({"renamed": id}))
             }
@@ -900,7 +899,6 @@ pub fn specs() -> Vec<CommandSpec> {
                     x.group = group;
                 }
                 // presets prefer the profile of their own group
-                crate::profile_refs::refresh(s);
                 save_lists_or_undo(s, before)?;
                 Ok(json!({"moved": id}))
             }
@@ -926,7 +924,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 if renamed == 0 {
                     return Err(bad(C, format!("no imported profile group `{group}`")));
                 }
-                crate::profile_refs::refresh(s);
                 save_lists_or_undo(s, before)?;
                 Ok(json!({"renamed": renamed, "group": name}))
             }
