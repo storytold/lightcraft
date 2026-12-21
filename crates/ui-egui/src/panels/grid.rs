@@ -1892,8 +1892,11 @@ pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r
 
 fn context_menu_delete(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if crate::menubar::selection_deleted(app) {
-        if Row::new(crate::i18n::tr("Restore")).show(ui) {
-            let _ = app.run("photo.restore", json!({}));
+        if Row::new(crate::i18n::tr("Restore")).show(ui)
+            && let Err(e) = app.run("photo.restore", json!({}))
+        {
+            // while files are being moved to the Trash the engine refuses this: say why
+            app.toast(ui.ctx(), e);
         }
         if Row::new(crate::i18n::tr("Delete Permanently")).show(ui) {
             let _ = app.run("photo.deletePermanently", json!({}));

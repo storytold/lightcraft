@@ -569,6 +569,21 @@ fn an_import_started_during_a_run_waits_and_goes_in_when_it_ends() {
 }
 
 #[test]
+fn restore_during_a_run_says_why_it_waits() {
+    let dir = Scratch::new("restore-waits");
+    let (mut h, ids, _paths, gate) = app_gated(&dir, &["slow/a.jpg", "b.jpg"]);
+    run(&mut h, "photo.delete", json!({"ids": [ids[1]]}));
+    run(&mut h, "library.select", json!({"ids": [ids[0]]}));
+    run(&mut h, "dialog.trashFiles", json!({}));
+    confirm_and_go(&mut h);
+    assert!(wait_arrived(&mut h, &gate, 1), "the file is on its way");
+    crate::menubar::run_native_command(&mut h.app, "photo.restore", json!({"ids": [ids[1]]}));
+    assert!(toast(&h).contains("being moved to the Trash"), "{:?}", toast(&h));
+    gate.open();
+    assert!(h.step_until(SETTLE, |h| h.app.trash_run.is_none()));
+}
+
+#[test]
 fn a_second_move_to_trash_waits_for_the_first() {
     let dir = Scratch::new("second");
     let (mut h, ids, paths, gate) = app_gated(&dir, &["slow/a.jpg", "b.jpg"]);
