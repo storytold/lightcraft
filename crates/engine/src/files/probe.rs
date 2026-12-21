@@ -148,6 +148,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
                     as_shot_wb: None,
                     content_hash,
                     xmp: lightcraft_meta::embedded(bytes).xmp,
+                    mask_tables: crate::crs_mask_table::Dng::of(bytes),
                     orientation: m.orientation,
                     preview_only: Some(why),
                     ..Default::default()
@@ -183,6 +184,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             as_shot_wb,
             content_hash,
             xmp: lightcraft_meta::embedded(bytes).xmp,
+            mask_tables: crate::crs_mask_table::Dng::of(bytes),
             orientation: Some(raw.orientation),
             preview_only: None,
         });
@@ -229,6 +231,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         content_hash,
         embedded_lens: None,
         xmp: None,
+        mask_tables: crate::crs_mask_table::Dng::EMPTY,
         orientation: m.orientation,
         preview_only: None,
     })

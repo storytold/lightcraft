@@ -344,13 +344,18 @@ impl ImportJob {
             // the XMP sidecar (or a raw's embedded XMP), read before copying: its capture time files
             // and names the copy when the file itself has none (a duplicate needs only that time)
             let raw = info.kind == MediaKind::Raw;
-            let packet = if duplicate_of.is_some() && info.captured.is_some() {
-                None
-            } else {
-                found_sidecar.and_then(|f| std::fs::read_to_string(f).ok()).or_else(|| info.xmp.clone().filter(|_| raw))
+            // (a duplicate whose capture time is known reads no packet at all)
+            let want = !(duplicate_of.is_some() && info.captured.is_some());
+            let written = if want { found_sidecar.and_then(|f| std::fs::read_to_string(f).ok()) } else { None };
+            // with a packet read out of the file itself its own selection tables come along: a
+            // sidecar says everything it means on its own, and never reaches into the file beside it
+            let (packet, dng) = match written {
+                Some(x) => (Some(x), crate::crs_mask_table::Dng::EMPTY),
+                None if want && raw => (info.xmp.clone(), std::mem::take(&mut info.mask_tables)),
+                _ => (None, crate::crs_mask_table::Dng::EMPTY),
             };
             let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
-            let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
+            let sidecar = packet.and_then(|x| match crate::sidecar::parse_sidecar_with(&x, target, &dng) {
                 Ok(sc) => Some(sc),
                 Err(e) => {
                     log::warn!("import {path}: XMP: {e}");

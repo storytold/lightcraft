@@ -1,16 +1,18 @@
 //! Lightroom's AI selections (`Mask/Image`: Subject, Sky, Object, People…) as it stored them.
 //!
-//! Lightroom keeps the selection a model computed in the packet itself: the component names it
-//! by `crs:MaskDigest`, and the top-level property `crs:Table_<digest>` holds it. Read here from
-//! black-box observation of Lightroom's own sidecars (no Adobe code or documentation):
+//! Lightroom keeps the selection a model computed under the name the component gives it
+//! (`crs:MaskDigest`), in one of two places: a sidecar's packet holds it as the top-level property
+//! `crs:Table_<digest>`, and a DNG holds it in the file itself, named by IFD0 tags 52540–52542
+//! ([`Dng`]). Read here from black-box observation of Lightroom's own files (no Adobe code or
+//! documentation):
 //!
-//! - The text is a base-85 encoding: groups of five characters, each a 32-bit little-endian word
-//!   whose base-85 digits are written least significant first, with Z85's alphabet except that
+//! - A packet's text is a base-85 encoding: groups of five characters, each a 32-bit little-endian
+//!   word whose base-85 digits are written least significant first, with Z85's alphabet except that
 //!   `&`, `<` and `>` (which XML would escape) are `` ` ``, `'` and `|`.
-//! - The bytes are a 16-byte header (four little-endian `u32`, `2, 1, 0, 0` in every packet seen)
-//!   followed by a TIFF: one 8-bit grey image, tiled and compressed with JPEG XL (52546, as in DNG
-//!   1.7), lossy, its transfer declared linear, or stored in Deflate strips (a zlib stream,
-//!   compression 8) with horizontal differencing (predictor 2). 255 is fully selected.
+//! - The bytes, from either place, are a 16-byte header (four little-endian `u32`, `2, 1, 0, 0` in
+//!   every table seen) followed by a TIFF: one 8-bit grey image, tiled and compressed with JPEG XL
+//!   (52546, as in DNG 1.7) in a packet, or in Deflate strips with horizontal differencing in a
+//!   DNG. 255 is fully selected.
 //! - The image is the selection's bounding box. The component places it: `crs:Origin` (`x,y`, its
 //!   top-left corner) within `crs:WholeImageArea` (`top,left,bottom,right` as rationals) of a
 //!   `crs:FullMaskSize` (`width,height`) mask over the photo as stored, before its orientation.
@@ -20,6 +22,7 @@
 //! other mask positions it is on the stored image; [`turn_seg`] puts it in the photo's frame.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use lightcraft_develop::SegMask;
 use lightcraft_geom::Orientation;
@@ -41,6 +44,13 @@ const MAX_EDGE: u64 = 1 << 15;
 /// Most tiles a selection image may claim. Strips are counted the same way (as tiles the image's
 /// width wide), so this bounds them too.
 const MAX_TILES: u64 = 4096;
+/// Most tables one DNG's IFD0 may name (one per stored selection; the files seen so far name one).
+const MAX_TABLES: usize = 16;
+/// IFD0 tags of a DNG's own selections: the digests (16 bytes each), then each table's byte offset
+/// and byte count in the file, the three lists in step.
+const DIGESTS: u16 = 52540;
+const OFFSETS: u16 = 52541;
+const COUNTS: u16 = 52542;
 /// TIFF compression and predictor codes. `NONE` (1) serves for both: no compression, no predictor.
 /// Deflate (8) is a zlib stream; JPEG XL (52546) as in DNG 1.7; horizontal differencing (2)
 /// precedes every row by one byte and stores each sample as the difference from the one before.
@@ -74,6 +84,69 @@ pub fn decode_text(s: &str) -> Option<Vec<u8>> {
         out.extend_from_slice(&u32::try_from(v).ok()?.to_le_bytes());
     }
     Some(out)
+}
+
+/// A DNG's own selections, keyed by the digest a component names (`crs:MaskDigest`, lower-case
+/// hex). Lightroom writes them in the file rather than in the packet: IFD0 lists the digests, the
+/// byte offset of each table and its byte count, in step (tags 52540, 52541, 52542). A table that
+/// is there is held as the file holds it, the same 16-byte header and TIFF a packet table's text
+/// encodes; one the file names but can't show (out of bounds, over the cap) is held as `None`, so a
+/// component naming it is reported rather than quietly guessed.
+#[derive(Clone, Debug, Default)]
+pub struct Dng {
+    tables: BTreeMap<String, Option<Vec<u8>>>,
+}
+
+impl Dng {
+    /// No tables: a sidecar, a preset, a file that names none.
+    pub const EMPTY: Dng = Dng { tables: BTreeMap::new() };
+
+    /// The selections `file` (a whole file's bytes) stores in its IFD0. Nothing is decoded here; a
+    /// file that isn't a TIFF, or names nothing, costs the one IFD the tags live in.
+    pub fn of(file: &[u8]) -> Dng {
+        // IFD0 only: the selections are never in a sub-IFD, and a DNG's other IFDs are previews
+        let opts = lightcraft_tiff::ParseOptions { max_ifds: 1, follow_children: false, ..Default::default() };
+        let Ok(tiff) = lightcraft_tiff::Tiff::parse_with(file, &opts) else { return Dng::EMPTY };
+        let Some(ifd0) = tiff.ifds.first() else { return Dng::EMPTY };
+        let (Some(digests), Some(offsets), Some(counts)) = (ifd0.bytes(DIGESTS), ifd0.get(OFFSETS), ifd0.get(COUNTS)) else {
+            return Dng::EMPTY;
+        };
+        // the three lists are about the same tables, in the same order: a file that can't say the
+        // same count three times says nothing we can trust
+        let n = offsets.count();
+        if n > MAX_TABLES || counts.count() != n || digests.len() != 16 * n {
+            return Dng::EMPTY;
+        }
+        let mut tables = BTreeMap::new();
+        for i in 0..n {
+            let (Some(d), Some(at), Some(len)) = (digests.get(i * 16..i * 16 + 16), offsets.value.get_u64(i), counts.value.get_u64(i)) else {
+                continue;
+            };
+            let key: String = d.iter().map(|b| format!("{b:02x}")).collect();
+            tables.insert(key, table_bytes(file, at, len));
+        }
+        Dng { tables }
+    }
+
+    /// The table `digest` names, as the file holds it.
+    pub fn get(&self, digest: &str) -> Option<&[u8]> {
+        self.tables.get(&digest.to_ascii_lowercase()).and_then(Option::as_deref)
+    }
+
+    /// Whether the file names a table for `digest`, readable or not: its selection is in the file.
+    pub fn names(&self, digest: &str) -> bool {
+        self.tables.contains_key(&digest.to_ascii_lowercase())
+    }
+}
+
+/// The file's bytes `at .. at + len`, when they are there and small enough to read: `None` for a
+/// table the file names but can't show.
+fn table_bytes(file: &[u8], at: u64, len: u64) -> Option<Vec<u8>> {
+    let (at, len) = (usize::try_from(at).ok()?, usize::try_from(len).ok()?);
+    if len > MAX_TEXT {
+        return None;
+    }
+    file.get(at..at.checked_add(len)?).map(<[u8]>::to_vec)
 }
 
 /// The grey selection image in a table's bytes: `(width, height, values 0..1)`.
@@ -215,12 +288,17 @@ fn area(m: &XmpValue) -> Option<[f64; 4]> {
     (b > t && r > l).then_some([t, l, b, r])
 }
 
-/// The `Mask/Image` component `m` as one of our shapes, from the selection `values` stores for it
-/// (`None`: the packet holds no readable selection for it).
-pub fn image_mask(values: &Values, m: &XmpValue) -> Option<Value> {
+/// The `Mask/Image` component `m` as one of our shapes, from the selection stored for it (in
+/// `values`, the packet, or in `dng`, the file itself; `None`: no readable selection for it).
+pub fn image_mask(values: &Values, dng: &Dng, m: &XmpValue) -> Option<Value> {
     let digest = m.field("crs:MaskDigest").and_then(XmpValue::text).filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))?;
-    let text = values.get(&format!("crs:Table_{digest}")).and_then(XmpValue::text)?;
-    let (w, h, px) = decode_image(&decode_text(text)?)?;
+    // the packet's own table wins where a DNG carries a copy too; a packet table that can't be read
+    // is not replaced by that copy
+    let bytes: Cow<[u8]> = match values.get(&format!("crs:Table_{digest}")).and_then(XmpValue::text) {
+        Some(text) => decode_text(text)?.into(),
+        None => dng.get(digest)?.into(),
+    };
+    let (w, h, px) = decode_image(&bytes)?;
     // where the selection sits: without its corner, or with a box outside the image, it would land in the wrong place
     let (ox, oy) = pair(m, "crs:Origin")?;
     let [t, l, b, r] = area(m).or_else(|| pair(m, "crs:FullMaskSize").map(|(fw, fh)| [0.0, 0.0, fh, fw])).filter(|a| a[2] > a[0] && a[3] > a[1])?;
@@ -240,9 +318,10 @@ pub fn image_mask(values: &Values, m: &XmpValue) -> Option<Value> {
     })
 }
 
-/// Whether `m` names a selection the packet stores (`crs:Table_<MaskDigest>`), readable or not.
-pub fn stored(values: &Values, m: &XmpValue) -> bool {
-    m.field("crs:MaskDigest").and_then(XmpValue::text).is_some_and(|d| values.get(&format!("crs:Table_{d}")).is_some())
+/// Whether `m` names a selection that is stored, in the packet (`crs:Table_<MaskDigest>`) or in the
+/// file (`dng`), readable or not.
+pub fn stored(values: &Values, dng: &Dng, m: &XmpValue) -> bool {
+    m.field("crs:MaskDigest").and_then(XmpValue::text).is_some_and(|d| values.contains_key(&format!("crs:Table_{d}")) || dng.names(d))
 }
 
 /// `side × side` logits from a `w × h` image of values 0..1, one axis at a time ([`taps`]); the longer axis goes
@@ -410,17 +489,21 @@ mod tests {
     }
 
     fn component_with(mask_attrs: &str, xmp_attrs: &str) -> (Values, XmpValue) {
-        let x = format!(
+        let d = lightcraft_meta::parse_xmp(&packet(mask_attrs, xmp_attrs)).unwrap();
+        let c = d.values.get("crs:MaskGroupBasedCorrections").unwrap().items()[0].clone();
+        let m = c.field("crs:CorrectionMasks").unwrap().items()[0].clone();
+        (d.values, m)
+    }
+
+    /// A packet that holds one `Mask/Image` component and nothing else.
+    fn packet(mask_attrs: &str, xmp_attrs: &str) -> String {
+        format!(
             r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
             <rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {xmp_attrs}>
             <crs:MaskGroupBasedCorrections><rdf:Seq><rdf:li><rdf:Description crs:What="Correction">
             <crs:CorrectionMasks><rdf:Seq><rdf:li crs:What="Mask/Image" {mask_attrs}/></rdf:Seq></crs:CorrectionMasks>
             </rdf:Description></rdf:li></rdf:Seq></crs:MaskGroupBasedCorrections></rdf:Description></rdf:RDF></x:xmpmeta>"#
-        );
-        let d = lightcraft_meta::parse_xmp(&x).unwrap();
-        let c = d.values.get("crs:MaskGroupBasedCorrections").unwrap().items()[0].clone();
-        let m = c.field("crs:CorrectionMasks").unwrap().items()[0].clone();
-        (d.values, m)
+        )
     }
 
     #[test]
@@ -428,7 +511,7 @@ mod tests {
         // a 4 × 2 selection, its left half selected, placed at (2, 1) in an 8 × 4 mask
         let text = encode(&tiff(4, 2, &[255, 255, 0, 0, 255, 255, 0, 0]));
         let (values, m) = component(&format!("crs:Table_ABCD=\"{text}\""));
-        let shape = image_mask(&values, &m).expect("decoded");
+        let shape = image_mask(&values, &Dng::EMPTY, &m).expect("decoded");
         assert_eq!((shape["kind"].as_str(), shape["text"].as_str()), (Some("prompt"), Some("subject")), "a Subject keeps its name");
         let seg: SegMask = serde_json::from_value(shape["seg"].clone()).unwrap();
         assert_eq!(seg.bounds(), Some([0.25, 0.25, 0.75, 0.75]));
@@ -441,22 +524,22 @@ mod tests {
     fn a_correction_takes_the_stored_selection_with_its_blend_mode() {
         let text = encode(&tiff(4, 2, &[255, 255, 0, 0, 255, 255, 0, 0]));
         let (values, _) = component(&format!("crs:Table_ABCD=\"{text}\""));
-        let (masks, skipped) = crate::crs_masks::masks(&values, crate::crs_masks::DEFAULT_ASPECT);
+        let (masks, skipped) = crate::crs_masks::masks(&values, &Dng::EMPTY, crate::crs_masks::DEFAULT_ASPECT);
         assert!(skipped.is_empty(), "{skipped:?}");
         let c = &masks[0]["components"][0];
         assert_eq!((c["op"].as_str(), c["shape"]["kind"].as_str()), (Some("subtract"), Some("prompt")));
         // without the table: Subject our way, as before
         let (values, _) = component("");
-        let (masks, _) = crate::crs_masks::masks(&values, crate::crs_masks::DEFAULT_ASPECT);
+        let (masks, _) = crate::crs_masks::masks(&values, &Dng::EMPTY, crate::crs_masks::DEFAULT_ASPECT);
         assert_eq!(masks[0]["components"][0]["shape"]["kind"], "subject");
     }
 
     #[test]
     fn a_missing_or_damaged_selection_is_none() {
         let (values, m) = component("");
-        assert_eq!(image_mask(&values, &m), None);
+        assert_eq!(image_mask(&values, &Dng::EMPTY, &m), None);
         let (values, m) = component("crs:Table_ABCD=\"0000\"");
-        assert_eq!(image_mask(&values, &m), None);
+        assert_eq!(image_mask(&values, &Dng::EMPTY, &m), None);
     }
 
     #[test]
@@ -686,6 +769,138 @@ mod tests {
         assert_eq!(decode_image(&tiff_ifd(&tags, 0, &[])), None);
     }
 
+    /// A `crs:MaskDigest` as the packet writes it, and the 16 bytes the DNG's tag holds for it.
+    const DIGEST_HEX: &str = "ABCDEF0123456789ABCDEF0123456789";
+    const DIGEST_BYTES: [u8; 16] = [0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89];
+    /// A digest the test's DNG never names.
+    const OTHER_HEX: &str = "11111111111111111111111111111111";
+
+    /// The test's Subject component, naming `digest`.
+    fn subject_naming(digest: &str) -> String {
+        SUBJECT_AT_2_1.replace(r#"crs:MaskDigest="ABCD""#, &format!(r#"crs:MaskDigest="{digest}""#))
+    }
+
+    /// One IFD0 entry, values of one type, several of them only as longs.
+    fn ifd_entry(out: &mut Vec<u8>, tag: u16, typ: u16, count: u32, value: u32) {
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&typ.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    /// A minimal DNG: IFD0 carrying `DNGVersion` and the three tags that name the selection `tables`
+    /// (`(16-byte digest, the table's bytes)`), the tables themselves end to end after the lists, the
+    /// last ending where the file does. `spoil` rewrites the offsets and the counts before they are
+    /// written, for the files that lie about where their tables are.
+    fn dng_table(tables: &[([u8; 16], Vec<u8>)], spoil: impl FnOnce(&mut Vec<u32>, &mut Vec<u32>)) -> Vec<u8> {
+        let n = tables.len();
+        // a list of one value sits inside its entry; a longer one follows the digests, and the
+        // tables follow everything the IFD points at
+        let (lists_at, mut at) = (62 + 16 * n, 62 + 16 * n + if n == 1 { 0 } else { 8 * n });
+        let (mut offsets, mut counts) = (Vec::new(), Vec::new());
+        for (_, t) in tables {
+            offsets.push(at as u32);
+            counts.push(t.len() as u32);
+            at += t.len();
+        }
+        spoil(&mut offsets, &mut counts);
+        let (one, two) = (offsets.first().copied().unwrap_or(0), counts.first().copied().unwrap_or(0));
+        let mut out = b"II*\x00\x08\x00\x00\x00".to_vec();
+        out.extend_from_slice(&4u16.to_le_bytes());
+        ifd_entry(&mut out, 50706, 1, 4, u32::from_le_bytes([1, 7, 0, 0]));
+        ifd_entry(&mut out, 52540, 1, (16 * n) as u32, 62);
+        ifd_entry(&mut out, 52541, 4, offsets.len() as u32, if n == 1 { one } else { lists_at as u32 });
+        ifd_entry(&mut out, 52542, 4, counts.len() as u32, if n == 1 { two } else { (lists_at + 4 * n) as u32 });
+        out.extend_from_slice(&0u32.to_le_bytes());
+        for (d, _) in tables {
+            out.extend_from_slice(d);
+        }
+        if n > 1 {
+            for o in &offsets {
+                out.extend_from_slice(&o.to_le_bytes());
+            }
+            for c in &counts {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for (_, t) in tables {
+            out.extend_from_slice(t);
+        }
+        out
+    }
+
+    #[test]
+    fn a_dng_that_names_its_selection_gives_the_stored_one() {
+        // a Subject whose selection the file keeps in itself, named by the digest the component gives
+        let half = tiff(4, 2, &[255, 255, 0, 0, 255, 255, 0, 0]);
+        let dng = Dng::of(&dng_table(&[(DIGEST_BYTES, half)], |_, _| {}));
+        assert!(dng.names(DIGEST_HEX) && dng.get(DIGEST_HEX).is_some(), "the file names the digest");
+        // through the path a file's own packet comes in on: the stored selection, not our guess
+        let sc = crate::sidecar::parse_sidecar_with(&packet(&subject_naming(DIGEST_HEX), ""), crate::crs::Target::Any, &dng)
+            .expect("a packet holding one mask");
+        let Some(crate::sidecar::DevelopPatch::Partial(settings)) = sc.develop else {
+            panic!("a crs: packet reads as mapped settings, not {:?}", sc.develop)
+        };
+        let shape = &settings["masks"][0]["components"][0]["shape"];
+        assert_eq!((shape["kind"].as_str(), shape["text"].as_str()), (Some("prompt"), Some("subject")), "the stored selection, still a Subject");
+        assert!(shape["seg"].is_object(), "and holding what the file stored");
+        // a digest the file doesn't name: our Subject as before, and nothing reported
+        let (values, _) = component_with(&subject_naming(OTHER_HEX), "");
+        let (masks, skipped) = crate::crs_masks::masks(&values, &dng, crate::crs_masks::DEFAULT_ASPECT);
+        assert_eq!(masks[0]["components"][0]["shape"]["kind"], "subject", "our Subject stands in");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        // where both hold the table, the packet's own wins: this one is selected everywhere, the
+        // file's copy only on its left
+        let all = encode(&tiff(4, 2, &[255; 8]));
+        let (values, m) = component_with(&subject_naming(DIGEST_HEX), &format!("crs:Table_{DIGEST_HEX}=\"{all}\""));
+        let seg: SegMask = serde_json::from_value(image_mask(&values, &dng, &m).expect("decoded")["seg"].clone()).unwrap();
+        assert!(seg.logits().unwrap().iter().all(|&v| v > 5.0), "the packet's table, not the file's copy");
+    }
+
+    #[test]
+    fn a_dng_that_names_an_unreadable_selection_is_reported() {
+        // a table the file names but keeps past its own end
+        let file = dng_table(&[(DIGEST_BYTES, tiff(4, 2, &[255; 8]))], |o, _| o[0] = 1 << 20);
+        let dng = Dng::of(&file);
+        assert!(dng.names(DIGEST_HEX), "the selection is in the file");
+        assert_eq!(dng.get(DIGEST_HEX), None, "and can't be read");
+        let (values, m) = component_with(&subject_naming(DIGEST_HEX), "");
+        assert_eq!(image_mask(&values, &dng, &m), None);
+        let (masks, skipped) = crate::crs_masks::masks(&values, &dng, crate::crs_masks::DEFAULT_ASPECT);
+        assert_eq!(masks[0]["components"][0]["shape"]["kind"], "subject", "our Subject stands in");
+        assert_eq!(skipped, vec!["AI mask (stored selection unreadable)".to_string()], "and the import says so");
+    }
+
+    #[test]
+    fn a_hostile_dng_table_directory_is_refused() {
+        let good = || dng_table(&[(DIGEST_BYTES, tiff(4, 2, &[255; 8]))], |_, _| {});
+        assert!(Dng::of(&good()).get(DIGEST_HEX).is_some(), "the honest file reads");
+        for (what, spoil) in [
+            ("an offset past the end", (|o: &mut Vec<u32>, _| o[0] = 1 << 20) as fn(&mut _, &mut _)),
+            ("a count that runs off the end of arithmetic", |o: &mut Vec<u32>, c: &mut Vec<u32>| {
+                o[0] = u32::MAX - 4;
+                c[0] = u32::MAX;
+            }),
+            ("a count over the cap on a table", |_: &mut Vec<u32>, c: &mut Vec<u32>| c[0] = MAX_TEXT as u32 + 1),
+        ] {
+            let dng = Dng::of(&dng_table(&[(DIGEST_BYTES, tiff(4, 2, &[255; 8]))], spoil));
+            assert!(dng.names(DIGEST_HEX), "{what}: the digest is still named");
+            assert_eq!(dng.get(DIGEST_HEX), None, "{what}");
+        }
+        // lists that don't say the same count agree on nothing, so nothing is named
+        for (what, spoil) in [
+            ("an offset list too long", (|o: &mut Vec<u32>, _| o.push(0)) as fn(&mut _, &mut _)),
+            ("a count list too short", |_: &mut Vec<u32>, c: &mut Vec<u32>| c.clear()),
+        ] {
+            let dng = Dng::of(&dng_table(&[(DIGEST_BYTES, tiff(4, 2, &[255; 8]))], spoil));
+            assert!(!dng.names(DIGEST_HEX), "{what}");
+            assert!(!dng.names(OTHER_HEX), "{what}");
+        }
+        // a DNG that names no selection, and a file that isn't a TIFF, name nothing
+        assert!(!Dng::of(&dng_table(&[], |_, _| {})).names(DIGEST_HEX), "no tables");
+        assert!(!Dng::of(&[0u8; 64]).names(DIGEST_HEX), "not a TIFF");
+    }
+
     #[test]
     fn a_selection_that_cannot_be_placed_is_refused_and_reported() {
         let text = encode(&tiff(4, 2, &[255, 255, 0, 0, 255, 255, 0, 0]));
@@ -694,15 +909,15 @@ mod tests {
         let outside = SUBJECT_AT_2_1.replace(r#"crs:Origin="2,1""#, r#"crs:Origin="6,3""#);
         for (what, attrs) in [("no origin", without_origin.as_str()), ("a box past the image", outside.as_str())] {
             let (values, m) = component_with(attrs, &table);
-            assert_eq!(image_mask(&values, &m), None, "{what}");
+            assert_eq!(image_mask(&values, &Dng::EMPTY, &m), None, "{what}");
             // our Subject stands in, and the import says the stored one wasn't used
-            let (masks, skipped) = crate::crs_masks::masks(&values, crate::crs_masks::DEFAULT_ASPECT);
+            let (masks, skipped) = crate::crs_masks::masks(&values, &Dng::EMPTY, crate::crs_masks::DEFAULT_ASPECT);
             assert_eq!(masks[0]["components"][0]["shape"]["kind"], "subject", "{what}");
             assert_eq!(skipped, vec!["AI mask (stored selection unreadable)".to_string()], "{what}");
         }
         // a readable one is not reported
         let (values, _) = component(&table);
-        assert!(crate::crs_masks::masks(&values, crate::crs_masks::DEFAULT_ASPECT).1.is_empty());
+        assert!(crate::crs_masks::masks(&values, &Dng::EMPTY, crate::crs_masks::DEFAULT_ASPECT).1.is_empty());
     }
 
     #[test]
@@ -712,7 +927,7 @@ mod tests {
         for (subtype, kind, label) in [("1", "prompt", Some("subject")), ("2", "prompt", Some("sky")), ("3", "object", None)] {
             let attrs = SUBJECT_AT_2_1.replace(r#"crs:MaskSubType="1""#, &format!(r#"crs:MaskSubType="{subtype}""#));
             let (values, m) = component_with(&attrs, &table);
-            let shape = image_mask(&values, &m).expect("decoded");
+            let shape = image_mask(&values, &Dng::EMPTY, &m).expect("decoded");
             assert_eq!((shape["kind"].as_str(), shape["text"].as_str()), (Some(kind), label), "subtype {subtype}");
             assert!(shape["seg"].is_object(), "subtype {subtype}");
         }

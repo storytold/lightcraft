@@ -16,6 +16,9 @@
   did. On a portrait whose softening radial subtracts the subject, LightCraft's own stand-in left part of the couple
   in the radial, and its Clarity −36 smoothed the knit of a sweater that Lightroom keeps crisp. Read Metadata from File
   brings it to photos imported before. No model is needed.
+- A DNG edited in Lightroom keeps its selections inside the photo itself, not in a sidecar, and LightCraft reads them
+  there now too: import and Read Metadata from File both take the selection the file holds, so a `.dng` lands with the
+  mask Lightroom drew instead of our guess at it.
 
 ### Colour noise reduction (process V6)
 - Colour noise reduction removes colour noise at the raw default 25, where it used to leave most of it, and keeps

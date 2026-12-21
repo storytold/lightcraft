@@ -163,8 +163,8 @@ fn radial_feather(m: &XmpValue, container: &str) -> f64 {
 }
 
 /// One mask component of a correction in `container` → our component JSON; `Err(kind)` names an
-/// unsupported one.
-fn component(m: &XmpValue, container: &str, aspect: f64, tables: &Values) -> Result<Value, String> {
+/// unsupported one. `dng` holds the selections the file the packet came from stores in itself.
+fn component(m: &XmpValue, container: &str, aspect: f64, tables: &Values, dng: &crate::crs_mask_table::Dng) -> Result<Value, String> {
     let what = text(m, "crs:What").unwrap_or("");
     let op = match num(m, "crs:MaskBlendMode").unwrap_or(0.0) as i64 {
         1 => "subtract",
@@ -175,7 +175,7 @@ fn component(m: &XmpValue, container: &str, aspect: f64, tables: &Values) -> Res
     // an AI selection Lightroom stored with the packet, whatever its kind (`crate::crs_mask_table`); without one,
     // Subject and Sky are made our way below
     if what == "Mask/Image"
-        && let Some(shape) = crate::crs_mask_table::image_mask(tables, m)
+        && let Some(shape) = crate::crs_mask_table::image_mask(tables, dng, m)
     {
         return Ok(json!({"op": op, "invert": invert, "shape": shape}));
     }
@@ -257,8 +257,11 @@ fn component(m: &XmpValue, container: &str, aspect: f64, tables: &Values) -> Res
 }
 
 /// Masks in `values` (JSON for `DevelopSettings::masks`), plus the kinds of component that
-/// couldn't be carried over. `aspect` = width / height of the target (presets: assume 3:2).
-pub fn masks(values: &Values, aspect: f64) -> (Vec<Value>, Vec<String>) {
+/// couldn't be carried over. `aspect` = width / height of the target (presets: assume 3:2);
+/// `dng` the selections the photo's own file stores, for a packet read out of it ([`Dng`]).
+///
+/// [`Dng`]: crate::crs_mask_table::Dng
+pub fn masks(values: &Values, dng: &crate::crs_mask_table::Dng, aspect: f64) -> (Vec<Value>, Vec<String>) {
     let mut out = Vec::new();
     let mut skipped = Vec::new();
     for container in CONTAINERS {
@@ -270,9 +273,9 @@ pub fn masks(values: &Values, aspect: f64) -> (Vec<Value>, Vec<String>) {
             let comps = c.field("crs:CorrectionMasks").map(XmpValue::items).unwrap_or_default();
             let mut parts = Vec::new();
             for m in comps {
-                let part = component(m, container, aspect, values);
+                let part = component(m, container, aspect, values, dng);
                 // a selection Lightroom stored that couldn't be read or placed: our own stand-in, if any, isn't it
-                if crate::crs_mask_table::stored(values, m) && !matches!(&part, Ok(v) if v["shape"].get("seg").is_some()) {
+                if crate::crs_mask_table::stored(values, dng, m) && !matches!(&part, Ok(v) if v["shape"].get("seg").is_some()) {
                     skipped.push("AI mask (stored selection unreadable)".into());
                 }
                 match part {

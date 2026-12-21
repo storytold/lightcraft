@@ -390,6 +390,9 @@ pub struct ProbeInfo {
     pub embedded_lens: Option<lightcraft_develop::EmbeddedLens>,
     /// The file's embedded XMP packet (raw/DNG files), for develop settings stored inside the file.
     pub xmp: Option<String>,
+    /// The AI selections a DNG stores inside itself, named by the digests that packet's components
+    /// give ([`crate::crs_mask_table::Dng`]): they belong to the embedded packet above, not to a sidecar.
+    pub mask_tables: crate::crs_mask_table::Dng,
     /// The file's Exif orientation, when it states one: how its stored pixels turn upright (`width` and `height` are
     /// the upright size).
     pub orientation: Option<lightcraft_geom::Orientation>,

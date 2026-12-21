@@ -186,6 +186,14 @@ pub enum DevelopPatch {
 /// ([`crate::crs::Target`]: absolute Kelvin for raws with a measured illuminant, a shift from the
 /// as-shot white for everything developed relative to it).
 pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Result<SidecarData, String> {
+    parse_sidecar_with(xmp, target, &crate::crs_mask_table::Dng::EMPTY)
+}
+
+/// [`parse_sidecar`] for a packet read out of a file that keeps its AI selections in the file
+/// itself (a DNG: [`Dng`]).
+///
+/// [`Dng`]: crate::crs_mask_table::Dng
+pub fn parse_sidecar_with(xmp: &str, target: crate::crs::Target, dng: &crate::crs_mask_table::Dng) -> std::result::Result<SidecarData, String> {
     let d = lightcraft_meta::parse_xmp(xmp).map_err(|e| e.to_string())?;
     let m = &d.metadata;
     let lc = |k: &str| d.properties.get(&format!("lc:{k}")).and_then(|v| v.first()).cloned();
@@ -237,7 +245,8 @@ pub fn parse_sidecar(xmp: &str, target: crate::crs::Target) -> std::result::Resu
     out.develop = match full {
         Some(s) => Some(DevelopPatch::Full(Box::new(s))),
         None if crate::crs::has_adjustments(&d.properties) => {
-            let (partial, unmapped) = crate::crs::to_partial_report(&d.properties, Some(&d.values), target, crate::crs_masks::DEFAULT_ASPECT);
+            let (partial, unmapped) =
+                crate::crs::to_partial_report_with(&d.properties, Some(&d.values), dng, target, crate::crs_masks::DEFAULT_ASPECT);
             // Lightroom's default profiles are named by nearly every sidecar; our own starting look stands
             // in for them, so only another profile is worth a warning
             let profile = crate::crs::camera_profile_name(&d.properties)
@@ -836,21 +845,23 @@ fn file_path(p: &Photo) -> Option<&str> {
     }
 }
 
-/// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP.
-pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> Option<(String, PathBuf)> {
+/// The XMP packet that describes a photo on disk: its sidecar, else embedded raw/DNG or JPEG XMP,
+/// with the packet's text, where it was read from, and the AI selections the file keeps beside a
+/// packet read out of it (a DNG's own tables; empty for a sidecar, which keeps its text alone).
+pub fn read_packet(original: &str, kind: MediaKind, lookup: SidecarLookup) -> Option<(String, PathBuf, crate::crs_mask_table::Dng)> {
     if let Some(sc) = lookup.find(original) {
         // A discovered sidecar keeps precedence even when reading it fails.
-        return std::fs::read_to_string(&sc).ok().map(|s| (s, sc));
+        return std::fs::read_to_string(&sc).ok().map(|s| (s, sc, crate::crs_mask_table::Dng::EMPTY));
     }
     if kind == MediaKind::Raw {
         let bytes = std::fs::read(original).ok()?;
         let x = lightcraft_meta::embedded(&bytes).xmp?;
-        return Some((x, PathBuf::from(original)));
+        return Some((x, PathBuf::from(original), crate::crs_mask_table::Dng::of(&bytes)));
     }
     if kind == MediaKind::Image {
         let mut file = std::fs::File::open(original).ok()?;
         let x = read_jpeg_xmp(&mut file, JPEG_XMP_HEADER_SPAN, JPEG_XMP_HEADER_STEPS)?;
-        return Some((x, PathBuf::from(original)));
+        return Some((x, PathBuf::from(original), crate::crs_mask_table::Dng::EMPTY));
     }
     None
 }
@@ -1169,8 +1180,9 @@ impl Session {
     pub fn read_sidecar_op_with_warnings(&self, id: PhotoId) -> Result<Option<(Op, PathBuf, Vec<crate::import::ImportWarning>)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
         let Some(orig) = file_path(p) else { return Ok(None) };
-        let Some((packet, from)) = read_packet(orig, p.kind, self.sidecar_lookup(id)) else { return Ok(None) };
-        let sc = parse_sidecar(&packet, crate::crs::Target::for_photo(p)).map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
+        let Some((packet, from, dng)) = read_packet(orig, p.kind, self.sidecar_lookup(id)) else { return Ok(None) };
+        let sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), &dng)
+            .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
         let sc = sc.with_file_orientation(orig);
         let mut warnings = sc.warnings.clone();
         for warning in &mut warnings {

@@ -470,13 +470,25 @@ pub fn to_partial(props: &Props, target: Target) -> Value {
 /// ([`crate::crs_masks`]; radial masks fitted to `aspect` = width / height); components that
 /// can't be carried over are reported as `Mask: <kind>`.
 pub fn to_partial_report(props: &Props, values: Option<&crate::crs_masks::Values>, target: Target, aspect: f64) -> (Value, Vec<String>) {
+    to_partial_report_with(props, values, &crate::crs_mask_table::Dng::EMPTY, target, aspect)
+}
+
+/// [`to_partial_report`] for a packet read out of the photo's own file, which can hold selections
+/// the packet only names ([`crate::crs_mask_table::Dng`]).
+pub fn to_partial_report_with(
+    props: &Props,
+    values: Option<&crate::crs_masks::Values>,
+    dng: &crate::crs_mask_table::Dng,
+    target: Target,
+    aspect: f64,
+) -> (Value, Vec<String>) {
     READ.with(|r| *r.borrow_mut() = Some(Default::default()));
     SKIPPED.with(|r| *r.borrow_mut() = Some(Vec::new()));
     let mut out = to_partial(props, target);
     let mut read = READ.with(|r| r.borrow_mut().take()).unwrap_or_default();
     let mut mask_skips = SKIPPED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     if let Some(values) = values {
-        let (masks, skipped) = crate::crs_masks::masks(values, aspect);
+        let (masks, skipped) = crate::crs_masks::masks(values, dng, aspect);
         if !masks.is_empty() {
             put(&mut out, "masks", Value::Array(masks));
         }

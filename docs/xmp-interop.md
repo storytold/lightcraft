@@ -241,28 +241,35 @@ mask: `CorrectionName` → name, `CorrectionAmount` → Amount, inactive correct
 | `Mask/Gradient` (`FullX/Y`, `ZeroX/Y`) | linear gradient | full effect at the Full point |
 | `Mask/CircularGradient` (`Top/Left/Bottom/Right`, `Angle`, `Feather`, `Flipped`) | radial gradient | box fractions → long-edge radii (presets assume 3:2; sidecars use the photo's shape). `Flipped="true"` means effect inside: in `MaskGroupBasedCorrections` with `Version` 2 (what Lightroom writes for an ordinary radial) and in the legacy `CircularGradientBasedCorrections` Radial Filter, whose default (no `Flipped`) is outside. A `MaskGroupBasedCorrections` radial without `Version` is inside whatever `Flipped` says, and its `Feather` is halved (Lightroom rescales it that way when it upgrades one). Inverting is `MaskInverted` |
 | `Mask/Paint` (`Dabs` "d x y", `Radius`, `Flow`, `CenterWeight`, `MaskValue`) | brush | one brush component per correction; `MaskValue` ≤ 0 erases |
-| `Mask/Image` with its stored selection (`MaskDigest`, `Origin`, `WholeImageArea`, `FullMaskSize`; the packet's `Table_<MaskDigest>`) | a selection holding Lightroom's own: Subject and Sky as a described selection (“subject”, “sky”), other kinds as an Object selection | any kind (Subject, Sky, Object, People…); see *AI selections Lightroom stored* below |
+| `Mask/Image` with its stored selection (`MaskDigest`, `Origin`, `WholeImageArea`, `FullMaskSize`; the packet's `Table_<MaskDigest>`, or the table a DNG keeps in the file) | a selection holding Lightroom's own: Subject and Sky as a described selection (“subject”, “sky”), other kinds as an Object selection | any kind (Subject, Sky, Object, People…); see *AI selections Lightroom stored* below |
 | `Mask/Image` `MaskSubType` 1 / 2 without a readable stored selection | Subject / Sky | ours; other AI selections are reported, not guessed |
 | `Mask/RangeMask` `Type` 2 / 3 (`LumRange`, `DepthRange`) | luminance / depth range | lightness converted to our range scale; a range at full strength at white (third `LumRange` value 1) stays open above our scene white; colour ranges are reported |
 | `MaskBlendMode` 0 / 1 / 2, `MaskInverted` | add / subtract / intersect, invert | |
 
-**AI selections Lightroom stored.** Lightroom keeps the selection its model made in the packet itself, so it renders
-the same without the model: the component names it by `crs:MaskDigest` and the top-level `crs:Table_<MaskDigest>`
-holds it (`crates/engine/src/crs_mask_table.rs`; read from Lightroom's own sidecars by observation, no Adobe code or
-documentation). The text is base 85: groups of five characters, each a 32-bit little-endian word whose digits are
+**AI selections Lightroom stored.** Lightroom keeps the selection its model made beside the edit that uses it, so it
+renders the same without the model: the component names it by `crs:MaskDigest`, and where the edit is decides where
+the selection is (`crates/engine/src/crs_mask_table.rs`; read from Lightroom's own files by observation, no Adobe code
+or documentation). A sidecar's packet holds it as the top-level `crs:Table_<MaskDigest>`; a DNG keeps it **in the file
+itself**, whose IFD0 lists the digest of every table it holds (tag 52540, 16 bytes each, compared with the component's
+digest whatever its case) and gives each one's byte offset and byte count in the two lists after it (52541, 52542).
+A packet's text is base 85: groups of five characters, each a 32-bit little-endian word whose digits are
 written least significant first, with Z85's alphabet except that `&`, `<` and `>` (which XML would escape) are `` ` ``,
-`'` and `|`. The bytes are a 16-byte header (four little-endian 32-bit values, `2, 1, 0, 0` in every packet seen) and
-a TIFF: one tiled 8-bit grey image, compressed with JPEG XL (52546, as in DNG 1.7; lossy, linear), 255 fully
-selected. It covers the selection's bounding box, placed by `Origin` (`x,y`) inside `WholeImageArea`
+`'` and `|`. The bytes behind either — what that text decodes to, and what a DNG's table holds as it stands — are a
+16-byte header (four little-endian 32-bit values, `2, 1, 0, 0` in every table seen) and a TIFF: one 8-bit grey image,
+255 fully selected, in a packet tiled and compressed with JPEG XL (52546, as in DNG 1.7; lossy, linear), in a DNG in
+Deflate strips (compression 8, a zlib stream, with horizontal differencing, predictor 2) of 128 rows. The file's own
+tables come along only with a packet read out of that file; where a packet holds a table for the same digest it wins.
+It covers the selection's bounding box, placed by `Origin` (`x,y`) inside `WholeImageArea`
 (`top,left,bottom,right`, rationals) of a `FullMaskSize` (`width,height`) mask over the photo as stored, before its
 orientation. LightCraft keeps it as a selection's grid (logits, at most 1024², over that box; along an axis longer than the grid
 each cell averages what it covers), turned into the photo's frame with the component's other positions: a Subject or
 Sky (`MaskSubType` 1, 2) as a selection by description named “subject” or “sky”, any other kind as an Object
 selection. Refine Edges and the photo-guided edge apply as to selections made here. The decoder hands back linear
-light, which for Lightroom's tiles (linear transfer) is the stored selection. Without a table (Lightroom writes none
-when its model failed, `crs:ErrorReason`) a Subject or Sky is made our way and other kinds are reported. A table that
-can't be read, or placed (no `Origin`, or a box outside the image), is reported as `AI mask (stored selection
-unreadable)`, and the component is made our way if it is a Subject or Sky.
+light, which for Lightroom's tiles (linear transfer) is the stored selection; a Deflate stream is unpacked only as far
+as its own strip holds. Without a table (Lightroom writes none when its model failed, `crs:ErrorReason`) a Subject or
+Sky is made our way and other kinds are reported. A table that can't be read, or placed (no `Origin`, or a box outside
+the image), is reported as `AI mask (stored selection unreadable)`, and the component is made our way if it is a
+Subject or Sky.
 
 Applying a preset adds its masks to the photo's own (masks the photo already has are not added twice), and the Amount
 slider scales them. A sidecar's masks replace the photo's, because a sidecar holds the whole edit. Components we can't
