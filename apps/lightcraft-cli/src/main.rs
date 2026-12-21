@@ -417,6 +417,8 @@ fn mcp(args: &[String]) -> Result<(), String> {
     if when_closed.is_some() && !live {
         return Err("--when-closed decides what happens while LightCraft is closed; this session works without a window (--headless, FILES, --demo, --library, --connect, no AI-MCP flag or no settings folder)".into());
     }
+    // what went wrong reading the startup folders, for the client as well as stderr
+    let mut startup_warnings = Vec::new();
     let backend: Box<dyn Backend> = match (connect, live_dir) {
         (Some(addr), _) => {
             if !files.is_empty() || demo || library.is_some() {
@@ -458,9 +460,10 @@ fn mcp(args: &[String]) -> Result<(), String> {
                 None if demo => Headless::demo(),
                 None => Headless::default(),
             };
-            for warning in warnings {
+            for warning in &warnings {
                 eprintln!("lightcraft-cli mcp: warning: {warning}");
             }
+            startup_warnings = warnings;
             if !files.is_empty() {
                 // A folder with no photos yet still serves (photos come later through `import`);
                 // `library.import` refuses an empty list, which would end the server before it starts.
@@ -475,7 +478,7 @@ fn mcp(args: &[String]) -> Result<(), String> {
         }
     };
     eprintln!("lightcraft-cli mcp: serving MCP on stdio ({})", backend.describe());
-    let mut server = Server::new(backend).with_command_tools(command_tools).with_trash_files(allow_trash);
+    let mut server = Server::new(backend).with_command_tools(command_tools).with_trash_files(allow_trash).with_startup_warnings(startup_warnings);
     server.serve_stdio(std::io::stdout()).map_err(|e| e.to_string())
 }
 
