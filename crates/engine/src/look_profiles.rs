@@ -226,13 +226,13 @@ pub fn files(paths: &[String]) -> (Vec<LookFile>, Vec<Value>) {
                 }
             }
         } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")) {
-            // a zip that can't be read, or holds an entry that can't be unpacked, is reported (`profile.import`
-            // reads it for its `.cube` files too, and reports the same failure once)
+            // a zip that can't be read is reported (`profile.import` reads it for its `.cube` files too, and reports
+            // the same failure once); so is an entry that can't be unpacked, by that same read, so it is left out here
             let entries = lightcraft_catalog::safe_file::read_regular(path, crate::preset_import::MAX_ZIP_TOTAL as u64)
                 .map_err(|e| e.to_string())
-                .and_then(|b| crate::preset_import::read_zip(&b));
+                .and_then(|b| crate::preset_import::read_zip_files(&b));
             let entries = match entries {
-                Ok(e) => e,
+                Ok(e) => e.files,
                 Err(e) => {
                     failed.push(json!([stem(path), e]));
                     continue;

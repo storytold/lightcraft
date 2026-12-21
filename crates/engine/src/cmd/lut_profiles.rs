@@ -500,8 +500,8 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
-            // an entry that can't be unpacked fails the zip: reported, never passed over as empty
-            let entries = match crate::preset_import::read_zip(&b) {
+            // a zip whose directory can't be read fails whole: reported, never passed over as empty
+            let entries = match crate::preset_import::read_zip_files(&b) {
                 Ok(e) => e,
                 Err(e) => {
                     failed.push(json!([stem(path), e]));
@@ -509,6 +509,10 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
+            // an entry that can't be unpacked is reported here, once (`look_profiles::files` reads the zip again
+            // for its profiles and leaves these out), and the entries that could be are still read
+            failed.extend(entries.failed.iter().map(|(inner, e)| json!([stem(Path::new(inner)), e])));
+            let entries = entries.files;
             for (inner, data) in entries {
                 if inner.to_ascii_lowercase().ends_with(".dcp") {
                     // camera profiles are read from files and folders only (`dcp_profiles::dcp_files`)

@@ -1442,8 +1442,9 @@ fn made_for(name: &str, group: &str, camera: &str) -> String {
         .replace(r#"crs:CameraModelRestriction="""#, &format!(r#"crs:CameraModelRestriction="{camera}""#))
 }
 
-/// A zip entry that can't be unpacked (a damaged compressed stream) fails the zip: both readers of a profile import
-/// (`.cube` files and profile XMP files) report it, once, instead of passing the zip over as if it were empty.
+/// A zip entry that can't be unpacked (a damaged compressed stream) is reported on its own, once, though both readers
+/// of a profile import (`.cube` files and profile XMP files) open the zip, and the zip's good profile is still
+/// imported (#6073): it isn't passed over as if it were empty, nor does it take the rest of the zip with it.
 #[test]
 fn a_zip_entry_that_cant_be_unpacked_is_reported() {
     let src = temp_dir("zipinflate");
@@ -1458,8 +1459,9 @@ fn a_zip_entry_that_cant_be_unpacked_is_reported() {
     let r = s.execute("profile.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
     let failed = r["failed"].as_array().unwrap();
     assert_eq!(failed.len(), 1, "reported once: {r}");
-    assert_eq!(failed[0][0], "inflate", "{r}");
-    assert!(failed[0][1].as_str().is_some_and(|e| e.contains("damaged.xmp")), "the entry is named: {r}");
+    assert_eq!(failed[0][0], "damaged", "the entry is named: {r}");
+    assert!(failed[0][1].as_str().is_some_and(|e| !e.is_empty()), "a reason is given: {r}");
+    assert!(s.lut_profiles.iter().any(|p| p.name == "Inflate Good"), "the good entry is imported: {r}");
     let _ = std::fs::remove_dir_all(&src);
 }
 

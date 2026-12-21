@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::crs::Props;
-use crate::preset_import::{Imported, MAX_ZIP_ENTRY, MAX_ZIP_TOTAL, build, group_from_dir, read_zip_spending};
+use crate::preset_import::{Imported, MAX_ZIP_ENTRY, MAX_ZIP_TOTAL, ZipFiles, build, group_from_dir, read_zip_files_spending};
 
 // ----------------------------------------------------------------------------- property lists
 
@@ -330,9 +330,9 @@ pub fn read_mplumpack(path: &str, bytes: &[u8]) -> Result<Vec<Imported>, String>
 pub(crate) fn read_mplumpack_within(path: &str, bytes: &[u8], budget: &mut usize) -> Result<Vec<Imported>, String> {
     // spent as each entry unpacks: a pack that fails part way still used its budget
     let mut spent = 0;
-    let entries = read_zip_spending(bytes, MAX_ZIP_ENTRY, *budget, &mut spent);
+    let entries = read_zip_files_spending(bytes, MAX_ZIP_ENTRY, *budget, &mut spent);
     *budget = budget.saturating_sub(spent);
-    let entries = entries?;
+    let ZipFiles { files: entries, failed } = entries?;
     let info = entries
         .iter()
         .find(|(n, _)| n.rsplit('/').next().is_some_and(|b| b.eq_ignore_ascii_case("PresetsInfo.plist")))
@@ -341,7 +341,8 @@ pub(crate) fn read_mplumpack_within(path: &str, bytes: &[u8], budget: &mut usize
     let stem = Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string());
     let pack = info.or_else(|| stem.as_deref().and_then(group_from_dir)).unwrap_or_else(|| "Luminar Looks".into());
     let mut out = Vec::new();
-    let mut errors = Vec::new();
+    // (an entry that can't be unpacked is reported as one that can't be read)
+    let mut errors: Vec<String> = failed.iter().map(|(inner, e)| format!("{inner}: {e}")).collect();
     for (inner, data) in &entries {
         if !Path::new(inner).extension().is_some_and(|e| e.eq_ignore_ascii_case("lmp")) {
             continue;

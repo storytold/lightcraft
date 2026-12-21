@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use super::mask_effects::MaskEffect;
 use super::{bad, str_param};
-use crate::preset_import::{Lua, group_from_dir, parse_lua, read_zip};
+use crate::preset_import::{Lua, group_from_dir, parse_lua, read_zip_files};
 use crate::{Result, Session};
 
 /// File extension of exported effect presets (JSON).
@@ -304,10 +304,12 @@ pub(super) fn zip_effects(
 pub fn found_in(file: &str, bytes: &[u8], dir_group: Option<String>, out: &mut Vec<Found>, failed: &mut Vec<(String, String)>) -> bool {
     let dir = std::path::Path::new(file).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
     if ext_of(file) == "zip" {
-        let Ok(entries) = read_zip(bytes) else { return false };
+        let Ok(entries) = read_zip_files(bytes) else { return false };
+        // an entry that can't be unpacked is reported; the others are still read
+        failed.extend(entries.failed.into_iter().map(|(inner, e)| (format!("{file}/{inner}"), e)));
         let mut take_effect = zip_effects(file, dir_group, out, failed);
         let mut any = false;
-        for (inner, data) in entries {
+        for (inner, data) in entries.files {
             any |= take_effect(&inner, &data);
         }
         return any;

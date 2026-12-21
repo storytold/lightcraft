@@ -37,7 +37,8 @@ pub const MAX_ZIP_TOTAL: usize = 1 << 30;
 /// The files of a zip archive: (path inside the archive, bytes). Stored and deflated entries;
 /// directories, macOS resource forks and hidden files are skipped. An entry that unpacks past
 /// [`MAX_ZIP_ENTRY`], or an archive past [`MAX_ZIP_TOTAL`], is an error (a zip bomb would make
-/// the allocation fail, which ends the app).
+/// the allocation fail, which ends the app). Any entry that can't be unpacked fails the whole
+/// archive; [`read_zip_files`] keeps the entries that could be.
 pub fn read_zip(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     read_zip_limited(bytes, MAX_ZIP_ENTRY, MAX_ZIP_TOTAL)
 }
@@ -49,6 +50,33 @@ pub(crate) fn read_zip_limited(bytes: &[u8], max_entry: usize, max_total: usize)
 /// [`read_zip_limited`] that adds to `spent` the bytes of each entry as it is unpacked, so they
 /// are counted when a later entry fails; an entry that fails for size spends its whole limit.
 pub(crate) fn read_zip_spending(bytes: &[u8], max_entry: usize, max_total: usize, spent: &mut usize) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let read = read_zip_files_spending(bytes, max_entry, max_total, spent)?;
+    match read.failed.into_iter().next() {
+        Some((name, e)) => Err(format!("{name}: {e}")),
+        None => Ok(read.files),
+    }
+}
+
+/// What a zip archive gave: the entries that unpacked, and each one that didn't with its reason.
+#[derive(Debug, Default)]
+pub struct ZipFiles {
+    /// (path inside the archive, bytes), as [`read_zip`] gives them.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// (path inside the archive, why it couldn't be unpacked).
+    pub failed: Vec<(String, String)>,
+}
+
+/// [`read_zip`], keeping every entry that unpacks when another can't (a bad local header, a cut
+/// or corrupt stream, past its stated size or the size limits, an unknown compression method):
+/// those are listed in [`ZipFiles::failed`]. An archive whose directory can't be read is still
+/// an error. All entries share one unpack budget, as in [`read_zip`].
+pub fn read_zip_files(bytes: &[u8]) -> Result<ZipFiles, String> {
+    read_zip_files_spending(bytes, MAX_ZIP_ENTRY, MAX_ZIP_TOTAL, &mut 0)
+}
+
+/// [`read_zip_files`] with its limits, adding to `spent` what each entry unpacked (as
+/// [`read_zip_spending`] does).
+pub(crate) fn read_zip_files_spending(bytes: &[u8], max_entry: usize, max_total: usize, spent: &mut usize) -> Result<ZipFiles, String> {
     let u16_at = |o: usize| bytes.get(o..o.checked_add(2)?).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
     let u32_at = |o: usize| bytes.get(o..o.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     // offsets from the file, added up without overflowing (a 32-bit build reads them too)
@@ -58,7 +86,7 @@ pub(crate) fn read_zip_spending(bytes: &[u8], max_entry: usize, max_total: usize
     let eocd = (tail..bytes.len().saturating_sub(21)).rev().find(|&i| bytes[i..].starts_with(b"PK\x05\x06")).ok_or("not a zip file")?;
     let count = u16_at(eocd + 10).ok_or("bad zip")?;
     let mut at = u32_at(eocd + 16).ok_or("bad zip")?;
-    let mut out = Vec::new();
+    let mut out = ZipFiles::default();
     let total = spent;
     for _ in 0..count {
         if !bytes.get(at..).is_some_and(|b| b.starts_with(b"PK\x01\x02")) {
@@ -77,48 +105,74 @@ pub(crate) fn read_zip_spending(bytes: &[u8], max_entry: usize, max_total: usize
         if skip {
             continue;
         }
-        if !bytes.get(local..).is_some_and(|b| b.starts_with(b"PK\x03\x04")) {
-            return Err(format!("{name}: bad local header"));
+        // (the directory read: from here on, a failure is this entry's alone)
+        match unpack_entry(bytes, Entry { local, method, csize, stated: usize_ }, max_entry, max_total, total) {
+            Ok(content) => {
+                *total = total.saturating_add(content.len());
+                out.files.push((name, content));
+            }
+            Err(e) => out.failed.push((name, e)),
         }
-        let data_at = add(add(add(local, 30)?, u16_at(add(local, 26)?).ok_or("bad zip")?)?, u16_at(add(local, 28)?).ok_or("bad zip")?)?;
-        let data = bytes.get(data_at..add(data_at, csize)?).ok_or_else(|| format!("{name}: truncated"))?;
-        let left = max_total.saturating_sub(*total);
-        let limit = max_entry.min(left);
-        let too_big = || format!("{name}: unpacks to more than {} MB, too much for a preset", limit >> 20);
-        let content = match method {
-            0 if data.len() > limit => {
-                *total = total.saturating_add(limit);
-                return Err(too_big());
-            }
-            0 => data.to_vec(),
-            8 => {
-                // the entry's own stated size, with slack, caps the inflate below `limit`
-                let cap = usize_.max(1).saturating_mul(2).saturating_add(1024);
-                match miniz_oxide::inflate::decompress_to_vec_with_limit(data, cap.min(limit)) {
-                    Ok(v) => v,
-                    Err(e) if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) && cap < limit => {
-                        // not over the budget: only what was unpacked is spent
-                        *total = total.saturating_add(e.output.len());
-                        return Err(format!("{name}: unpacks to more than its stated size"));
-                    }
-                    Err(e) if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) => {
-                        // past the budget (or the entry limit): its whole limit is spent
-                        *total = total.saturating_add(limit);
-                        return Err(too_big());
-                    }
-                    Err(e) => {
-                        // what a corrupt stream unpacked before failing was still unpacked: charge it
-                        *total = total.saturating_add(e.output.len());
-                        return Err(format!("{name}: {:?}", e.status));
-                    }
-                }
-            }
-            m => return Err(format!("{name}: unsupported compression method {m}")),
-        };
-        *total = total.saturating_add(content.len());
-        out.push((name, content));
     }
     Ok(out)
+}
+
+/// A zip entry as its central directory record gives it.
+struct Entry {
+    /// Where its local header is.
+    local: usize,
+    /// Compression method (0 stored, 8 deflated).
+    method: usize,
+    /// Its packed size.
+    csize: usize,
+    /// The unpacked size it states.
+    stated: usize,
+}
+
+/// The bytes of `entry`. A failure adds to `total` what the entry unpacked before it (its whole
+/// limit when it failed for size); success adds nothing.
+fn unpack_entry(bytes: &[u8], entry: Entry, max_entry: usize, max_total: usize, total: &mut usize) -> Result<Vec<u8>, String> {
+    let Entry { local, method, csize, stated } = entry;
+    let u16_at = |o: usize| bytes.get(o..o.checked_add(2)?).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let add = |a: usize, b: usize| a.checked_add(b).ok_or("bad zip");
+    if !bytes.get(local..).is_some_and(|b| b.starts_with(b"PK\x03\x04")) {
+        return Err("bad local header".into());
+    }
+    let data_at = add(add(add(local, 30)?, u16_at(add(local, 26)?).ok_or("bad zip")?)?, u16_at(add(local, 28)?).ok_or("bad zip")?)?;
+    let data = bytes.get(data_at..add(data_at, csize)?).ok_or("truncated")?;
+    let left = max_total.saturating_sub(*total);
+    let limit = max_entry.min(left);
+    let too_big = || format!("unpacks to more than {} MB, too much for a preset", limit >> 20);
+    match method {
+        0 if data.len() > limit => {
+            *total = total.saturating_add(limit);
+            Err(too_big())
+        }
+        0 => Ok(data.to_vec()),
+        8 => {
+            // the entry's own stated size, with slack, caps the inflate below `limit`
+            let cap = stated.max(1).saturating_mul(2).saturating_add(1024);
+            match miniz_oxide::inflate::decompress_to_vec_with_limit(data, cap.min(limit)) {
+                Ok(v) => Ok(v),
+                Err(e) if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) && cap < limit => {
+                    // not over the budget: only what was unpacked is spent
+                    *total = total.saturating_add(e.output.len());
+                    Err("unpacks to more than its stated size".into())
+                }
+                Err(e) if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) => {
+                    // past the budget (or the entry limit): its whole limit is spent
+                    *total = total.saturating_add(limit);
+                    Err(too_big())
+                }
+                Err(e) => {
+                    // what a corrupt stream unpacked before failing was still unpacked: charge it
+                    *total = total.saturating_add(e.output.len());
+                    Err(format!("{:?}", e.status))
+                }
+            }
+        }
+        m => Err(format!("unsupported compression method {m}")),
+    }
 }
 
 // ------------------------------------------------------------------------------- Lua tables
@@ -658,10 +712,13 @@ fn read(
             let mut errors = Vec::new();
             let profiles_before = profiles.len();
             let mut local = false;
-            let entries = read_zip(bytes)?;
+            let mut spent = 0;
+            let ZipFiles { files: entries, failed } = read_zip_files_spending(bytes, MAX_ZIP_ENTRY, MAX_ZIP_TOTAL, &mut spent)?;
+            // an entry that can't be unpacked is a failure of its own, as one that can't be read
+            errors.extend(failed);
             // what the archive's entries left of the unpack budget: the Luminar packs inside it
             // (archives themselves) unpack within it, not each with a budget of its own
-            let mut budget = MAX_ZIP_TOTAL.saturating_sub(entries.iter().map(|(_, d)| d.len()).sum());
+            let mut budget = MAX_ZIP_TOTAL.saturating_sub(spent);
             for (inner, data) in entries {
                 if take_effect(&inner, &data) {
                     local = true;
@@ -1035,6 +1092,20 @@ text]], z = ZSTR "loc" }"#,
         assert_eq!(read_presets_and_profiles("pack.zip", &z, None).entry_errors.len(), 1);
         let only_broken = zip(&[("Pack/Broken.lrtemplate", b"not a template")], true);
         assert!(read_presets("broken.zip", &only_broken, None).unwrap_err().contains("Broken.lrtemplate"));
+    }
+
+    /// Given a zip of two good presets and a third entry cut short (an interrupted download), the two presets are read
+    /// and the third is reported on its own, with its reason, instead of the archive failing whole (#6073).
+    #[test]
+    fn a_zips_good_presets_are_read_past_an_entry_that_cant_be_unpacked() {
+        let mut z =
+            zip(&[("Pack/Warm Fade.lrtemplate", TEMPLATE.as_bytes()), ("Pack/Bright.xmp", XMP.as_bytes()), ("Pack/Cut.xmp", XMP.as_bytes())], true);
+        // the third central record's packed size: far past the end of the file
+        let cut = z.windows(4).enumerate().filter(|(_, w)| *w == b"PK\x01\x02").map(|(i, _)| i).nth(2).unwrap();
+        z[cut + 20..cut + 24].copy_from_slice(&(1u32 << 30).to_le_bytes());
+        let read = read_presets_and_profiles("pack.zip", &z, None);
+        assert_eq!(read.presets.map(|v| v.len()), Ok(2));
+        assert!(matches!(read.entry_errors.as_slice(), [(entry, e)] if entry == "Pack/Cut.xmp" && !e.is_empty()), "{:?}", read.entry_errors);
     }
 
     #[test]
