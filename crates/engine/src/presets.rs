@@ -884,7 +884,9 @@ impl Session {
             v
         };
         let folder_item = |id: &str| {
-            self.media.dcp_folders.snapshot.by_id(id).map(|e| {
+            // (a hidden profile leaves the menu, favourites and recent included; photos developed with it keep it)
+            let snapshot = &self.media.dcp_folders.snapshot;
+            snapshot.by_id(id).filter(|e| !snapshot.is_hidden(e)).map(|e| {
                 json!({"id": id, "name": e.name, "group": crate::dcp_folders::GROUP, "favorite": self.profile_favorites.iter().any(|f| f == id), "imported": true, "folder": true, "cameraModel": e.camera_model})
             })
         };

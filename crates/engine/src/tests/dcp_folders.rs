@@ -450,3 +450,19 @@ fn a_profile_file_replaced_after_the_scan_leaves_the_render_keys_at_once() {
     assert!(f.load(&e).is_none());
     assert_eq!(f.usable_fingerprint(&e), 0, "and stays so until a scan reads the file again");
 }
+
+#[test]
+fn a_hidden_folder_profile_leaves_the_favourites_and_recent_lists() {
+    let root = temp_dir("hidden-menu");
+    fill(&root);
+    let mut s = Session::new();
+    s.media.dcp_folders = folders(&root);
+    let id = s.media.dcp_folders.snapshot.for_camera("SONY ILCE-7M4", DEFAULT)[0].id();
+    s.profile_favorites.push(id.clone());
+    s.profile_recent.push(id.clone());
+    let listed = |s: &Session, list: &str| s.profile_menu()[list].as_array().is_some_and(|l| l.iter().any(|p| p["id"] == id.as_str()));
+    assert!(listed(&s, "favorites") && listed(&s, "recent"));
+    s.execute("profile.deleteCamera", &json!({"id": id})).unwrap();
+    assert!(!listed(&s, "favorites") && !listed(&s, "recent"));
+    assert!(s.media.dcp_folders.snapshot.by_id(&id).is_some(), "a photo developed with it keeps it");
+}
