@@ -27,9 +27,26 @@ fn set_meta_says_a_country_code_stays_in_the_library() {
     let mut s = Session::with_demo();
     let id = s.visible_cloned()[0].0;
     let coded = s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "fr"})).unwrap();
-    assert!(coded["note"].as_str().is_some_and(|n| n.contains("countryCode")), "{coded}");
+    assert!(coded["note"].as_str().is_some_and(|n| n.contains("countryCode") && n.contains("not saved in files")), "{coded}");
     let plain = s.execute("photo.setMeta", &json!({"ids": [id], "city": "Paris"})).unwrap();
     assert!(plain.get("note").is_none(), "{plain}");
+}
+
+/// A country code that is not a string is refused before any photo changes, and one that is set shows in All Metadata.
+#[test]
+fn set_meta_refuses_a_country_code_that_is_not_text_and_all_metadata_lists_the_code() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|p| p.0).collect();
+    let title = |s: &Session, id: u64| s.catalog.photo(lightcraft_catalog::PhotoId(id)).unwrap().meta.title.clone();
+    let before = (title(&s, ids[0]), title(&s, ids[1]));
+    assert!(s.execute("photo.setMeta", &json!({"ids": ids, "countryCode": 12, "title": "Changed"})).is_err());
+    assert!(s.execute("photo.setMeta", &json!({"ids": ids, "countryCode": null, "title": "Changed"})).is_err());
+    assert_eq!((title(&s, ids[0]), title(&s, ids[1])), before, "a refusal changes nothing");
+    s.execute("photo.setMeta", &json!({"ids": [ids[0]], "countryCode": "fr"})).unwrap();
+    let all = s.execute("photo.allMetadata", &json!({"id": ids[0]})).unwrap();
+    assert!(all["catalog"].as_array().unwrap().iter().any(|r| r["name"] == "Country Code" && r["value"] == "FR"), "{all}");
+    let other = s.execute("photo.allMetadata", &json!({"id": ids[1]})).unwrap();
+    assert!(other["catalog"].as_array().unwrap().iter().all(|r| r["name"] != "Country Code"), "no row for an empty code: {other}");
 }
 
 /// Date headers follow the grid order and the sort's grouping.
