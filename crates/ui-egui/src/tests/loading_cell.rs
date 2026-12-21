@@ -25,11 +25,28 @@ fn app_with_held_thumbnails(view: ViewMode) -> (Headless, Rc<Cell<bool>>) {
 
 /// [`app_with_held_thumbnails`] for files of another kind (`extension` and catalog `format`).
 fn app_with_held_files(view: ViewMode, extension: &str, format: &str) -> (Headless, Rc<Cell<bool>>) {
+    held_app(view, extension, format, false)
+}
+
+/// Twelve unedited raws whose camera previews can't be read: an unedited raw asks for its embedded preview
+/// alone (`Slot::ThumbQuick`) and never for `Slot::Thumb`, and that request fails on its own (it is not held).
+fn app_with_held_raws(view: ViewMode) -> (Headless, Rc<Cell<bool>>) {
+    held_app(view, "raf", "RAW", true)
+}
+
+fn held_app(view: ViewMode, extension: &str, format: &str, raw: bool) -> (Headless, Rc<Cell<bool>>) {
     let mut s = Session::new();
+    if raw {
+        s.media.preview_loader = Some(std::sync::Arc::new(|_, _| None));
+    }
     for i in 0..12u64 {
         let name = format!("IMG_{i:03}.{extension}");
         let path = format!("/lightcraft-loading-cell-test/{name}");
-        let p = Photo::new(PhotoId(i + 1), Source::File { path }, &name, format, 6000, 4000, "2026-01-01T00:00:00");
+        let mut p = Photo::new(PhotoId(i + 1), Source::File { path }, &name, format, 6000, 4000, "2026-01-01T00:00:00");
+        if raw {
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+            p.develop = std::sync::Arc::new(p.camera_defaults());
+        }
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }
     let mut h = Headless::new(LightcraftApp::new(s, Services { png: None, ..Default::default() }), [1000.0, 700.0], 1.0);
@@ -48,6 +65,19 @@ fn ids(h: &Headless, prefix: &str) -> Vec<String> {
 fn spoken_loading(h: &Headless) -> usize {
     let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
     tree.nodes.iter().filter(|(_, n)| n.label().is_some_and(|l| l.ends_with(", Thumbnail loading"))).count()
+}
+
+/// How many of the last frame's accessibility nodes have a name that says the photo can't be opened (a filmstrip tile).
+fn spoken_unopenable(h: &Headless) -> usize {
+    let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+    tree.nodes.iter().filter(|(_, n)| n.label().is_some_and(|l| l.contains("This photo can't be opened"))).count()
+}
+
+/// How many of the last frame's accessibility nodes are a failure mark's text, which ends in the error the held render
+/// failed with (the files are missing, so the headline says the original is offline rather than "can't be opened").
+fn spoken_failure_marks(h: &Headless) -> usize {
+    let tree = h.view.accesskit.as_ref().expect("AccessKit is on");
+    tree.nodes.iter().filter(|(_, n)| n.value().is_some_and(|v| v.ends_with("no decoder for this raw"))).count()
 }
 
 /// Frames until the grid has its cells.
@@ -79,8 +109,11 @@ fn a_cell_still_loading_differs_from_one_that_failed() {
         assert!(h.settle(SETTLE));
         h.step();
         assert!(ids(&h, "badge:loading:").is_empty(), "{view:?}: the cue goes once the failure is known: {:?}", ids(&h, "badge:loading:"));
-        assert!(!ids(&h, "badge:failed:").is_empty(), "{view:?}: an unreadable cell says so");
+        let failed = ids(&h, "badge:failed:");
+        assert!(!failed.is_empty(), "{view:?}: an unreadable cell says so");
         assert_eq!(spoken_loading(&h), 0, "{view:?}: no cell says it is loading once the failure is known");
+        // the failure mark is painted too: its accessible name gives the reason once the loading text is gone
+        assert!(spoken_failure_marks(&h) >= failed.len(), "{view:?}: {} failure marks explain themselves", spoken_failure_marks(&h));
     }
 }
 
@@ -117,6 +150,35 @@ fn the_filmstrip_tells_loading_from_unreadable_too() {
     assert!(ids(&h, "film:badge:loading:").is_empty(), "gone once the failure is known");
     assert!(!ids(&h, "film:failed:").is_empty(), "an unreadable tile says so");
     assert_eq!(spoken_loading(&h), 0, "no tile says it is loading once the failure is known");
+}
+
+/// An unedited raw asks only for its embedded preview, so a preview that can't be read is the tile's whole
+/// failure: the loading dots go, the failure mark is drawn and the tile is announced as unopenable, though
+/// the full thumbnail was never asked for.
+#[test]
+fn a_raw_whose_embedded_preview_fails_is_unreadable_in_the_filmstrip() {
+    let (mut h, _open) = app_with_held_raws(ViewMode::PhotoGrid);
+    let r = h.request("ui.set", serde_json::json!({"view": "detail"}), SETTLE);
+    assert_eq!(r["ok"], true, "{r}");
+    h.view.ctx.enable_accesskit();
+    assert!(h.settle(SETTLE));
+    h.step();
+    let failed = ids(&h, "film:failed:");
+    assert!(!failed.is_empty(), "an unreadable raw's tile wears the failure mark");
+    assert!(ids(&h, "film:badge:loading:").is_empty(), "the dots are gone: {:?}", ids(&h, "film:badge:loading:"));
+    for i in 1..=12u64 {
+        let id = PhotoId(i);
+        assert!(
+            h.app.renderer.failure(Slot::Thumb(id)).is_none() && !h.app.renderer.is_pending(Slot::Thumb(id)),
+            "{id:?}: the full thumbnail was never asked for"
+        );
+    }
+    for w in &failed {
+        let id = PhotoId(w.trim_start_matches("film:failed:").parse().unwrap());
+        assert!(h.app.renderer.failure(Slot::ThumbQuick(id)).is_some(), "{id:?}: the embedded preview failed");
+    }
+    assert_eq!(spoken_loading(&h), 0, "no tile says it is loading");
+    assert!(spoken_unopenable(&h) >= failed.len(), "{} tiles are announced as unopenable", spoken_unopenable(&h));
 }
 
 /// A failure left by an earlier request is not this tile's verdict: the filmstrip asks for its
