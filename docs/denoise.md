@@ -183,11 +183,13 @@ To restore the catalog model `rawnind-bayer` for existing edits, go to Settings 
 the exact darktable ONNX from a folder without `denoise-model.json`. The archive always uses
 the catalog identity and ignores any adjacent manifest.
 
-A local ONNX with a valid `denoise-model.json` uses the identity and terms from that manifest.
-This also restores custom model identities used by existing edits. If the manifest selects a
-different ID or version for a recognized ONNX, the dialog names both identities before you
-confirm. For a recognized ONNX with an invalid adjacent manifest, the dialog shows the catalog
-identity and terms and flags the ignored manifest.
+A local ONNX with a valid `denoise-model.json` can restore a custom model identity and its
+terms. LightCraft checks the ONNX against any SHA-256 declared in the manifest before asking
+for consent. If the manifest selects a different ID or version for a recognized ONNX, the
+dialog names both identities before you confirm. When the manifest reuses the catalog ID and
+version, its rendering parameters must match the catalog. For a recognized ONNX with an invalid
+manifest or conflicting rendering parameters under that identity, the dialog flags the ignored
+manifest and shows the catalog model and its terms.
 
 [rawnind-card]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/MODEL_CARD.md
 [rawnind-notice]: https://huggingface.co/pch/rawmakase-models/blob/ce76dbfa066e6eafb1162048613534ae204346b3/rawnind-utnet2-bayer/NOTICE

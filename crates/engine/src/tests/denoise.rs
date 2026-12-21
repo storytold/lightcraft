@@ -527,6 +527,7 @@ fn the_accepted_file_description_must_match_the_inspected_model() {
     let displayed = inspect(&mut x.s);
     let mut changed = manifest("different");
     changed.licence.name = "Different terms".into();
+    changed.sha256 = Some(lightcraft_denoise::hash::sha256_file(&path).unwrap());
     std::fs::write(path.with_file_name("denoise-model.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
 
     let accepted =
@@ -561,6 +562,8 @@ fn a_manifest_that_does_not_validate_or_name_the_file_is_refused() {
     let mut m = manifest("stand-in");
     m.sha256 = Some("0".repeat(64));
     std::fs::write(&json_path, serde_json::to_vec(&m).unwrap()).unwrap();
+    let e = x.s.execute("denoise.models.inspect", &json!({"path": onnx})).unwrap_err().to_string();
+    assert!(e.contains("SHA-256"), "the mismatch must be caught before consent: {e}");
     let e = x.s.execute("denoise.models.install", &json!({"path": onnx.to_string_lossy(), "acknowledged": true})).unwrap_err().to_string();
     assert!(e.contains("SHA-256"), "{e}");
     assert!(!x.dir.join("denoise-models").join("stand-in").join("model.onnx").exists(), "nothing half-installed is left");

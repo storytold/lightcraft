@@ -106,23 +106,27 @@ struct Source {
     catalog_identity: Option<DenoiseModelPin>,
 }
 
-fn local_manifest(path: &Path, sibling: &Path, c: &str) -> Result<DenoiserManifest> {
-    let Some(bytes) = read_capped(sibling, MAX_MANIFEST_BYTES) else {
-        let why = if sibling.is_file() {
-            "denoise-model.json could not be read or is too large"
-        } else if path.with_file_name("model.json").is_file() {
-            "No denoise-model.json beside this .onnx file. The model.json there is another app's description, which LightCraft \
-             does not read: it needs its own denoise-model.json (see docs/denoise.md)"
-        } else {
-            "No denoise-model.json beside this .onnx file: LightCraft needs one that says how to use the model (see docs/denoise.md)"
-        };
-        return Err(bad(c, why));
-    };
+fn local_manifest(sibling: &Path, c: &str) -> Result<DenoiserManifest> {
+    let bytes = read_capped(sibling, MAX_MANIFEST_BYTES).ok_or_else(|| bad(c, "denoise-model.json could not be read or is too large"))?;
     let manifest = manifest::parse(&bytes).map_err(|e| bad(c, format!("denoise-model.json: {e} (see docs/denoise.md)")))?;
     if manifest.id == lightcraft_denoise::builtin::ID {
         return Err(bad(c, "the id `builtin` is LightCraft's own denoiser: give the model another id in its denoise-model.json"));
     }
     Ok(manifest)
+}
+
+fn local_catalog_identity(local: &DenoiserManifest, catalog: Option<&DenoiserManifest>, c: &str) -> Result<Option<DenoiseModelPin>> {
+    let Some(known) = catalog else {
+        return Ok(None);
+    };
+    if local.id != known.id || local.version != known.version {
+        return Ok(Some(DenoiseModelPin { id: known.id.clone(), version: known.version.clone(), sha256: known.sha256.clone() }));
+    }
+    // The catalog ID, version and verified weight hash resolve saved edits. Keep their rendering contract.
+    if (local.domain, local.tile, local.overlap, local.gain) != (known.domain, known.tile, known.overlap, known.gain) {
+        return Err(bad(c, "denoise-model.json cannot change the rendering parameters of the same catalog model ID and version"));
+    }
+    Ok(None)
 }
 
 fn file_name(path: &Path) -> String {
@@ -141,22 +145,27 @@ fn identify(path: &Path, c: &str) -> Result<Source> {
     let file_name = file_name(path);
     let onnx = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
     let sibling = path.with_file_name("denoise-model.json");
-    let hash = known::matches_known_file_size(size_bytes)
+    let local = (onnx && sibling.is_file()).then(|| local_manifest(&sibling, c));
+    let declares_hash = matches!(&local, Some(Ok(manifest)) if manifest.sha256.is_some());
+    let hash = (declares_hash || known::matches_known_file_size(size_bytes))
         .then(|| std::fs::File::open(path).and_then(|file| sha256_reader(file.take(size_bytes + 1))))
         .transpose()
         .map_err(|e| fail(&format!("could not read {}", path.display()), e))?;
     let catalog = hash.as_deref().and_then(known::by_sha256);
     // A matching local sidecar can restore an identity already pinned in a photo.
     let mut local_error = None;
-    if onnx && sibling.is_file() {
-        match local_manifest(path, &sibling, c) {
-            Ok(manifest) if manifest.sha256.as_ref().zip(hash.as_ref()).is_some_and(|(declared, actual)| declared != actual) => {
-                local_error = Some(bad(c, "denoise-model.json names a different file (its SHA-256 differs)"));
+    if let Some(local) = local {
+        let checked = local.and_then(|manifest| {
+            if let Some(declared) = manifest.sha256.as_deref()
+                && Some(declared) != hash.as_deref()
+            {
+                return Err(bad(c, "denoise-model.json names a different file (its SHA-256 differs)"));
             }
-            Ok(manifest) => {
-                let catalog_identity = catalog
-                    .filter(|known| known.id != manifest.id || known.version != manifest.version)
-                    .map(|known| DenoiseModelPin { id: known.id, version: known.version, sha256: known.sha256 });
+            let catalog_identity = local_catalog_identity(&manifest, catalog.as_ref(), c)?;
+            Ok((manifest, catalog_identity))
+        });
+        match checked {
+            Ok((manifest, catalog_identity)) => {
                 return Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest: false, catalog_identity });
             }
             Err(error) => local_error = Some(error),
@@ -174,14 +183,15 @@ fn identify(path: &Path, c: &str) -> Result<Source> {
     if let Some(error) = local_error {
         return Err(error);
     }
-    if !onnx {
-        return Err(bad(
-            c,
-            "LightCraft does not know this file. Choose an ONNX file with a denoise-model.json beside it or a recognized model archive (see docs/denoise.md).",
-        ));
-    }
-    let manifest = local_manifest(path, &sibling, c)?;
-    Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest: false, catalog_identity: None })
+    let why = if !onnx {
+        "LightCraft does not know this file. Choose an ONNX file with a denoise-model.json beside it or a recognized model archive (see docs/denoise.md)."
+    } else if path.with_file_name("model.json").is_file() {
+        "No denoise-model.json beside this .onnx file. The model.json there is another app's description, which LightCraft \
+         does not read: it needs its own denoise-model.json (see docs/denoise.md)"
+    } else {
+        "No denoise-model.json beside this .onnx file: LightCraft needs one that says how to use the model (see docs/denoise.md)"
+    };
+    Err(bad(c, why))
 }
 
 enum InstallSource {
@@ -810,4 +820,20 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "denoise.pump", "Denoise Pump", [], None, "{pace?: pause | light | normal | full} → {active, running, queued, ready, generation, downloading} — called every frame by the app: takes in finished work and keeps one photo going", always, pump),
         cmd!(query "denoise.clear", "Clear Denoise Cache", [], None, "{} → {deleted, bytes} — delete every cached denoised picture of this library (they are made again when wanted)", always, clear),
     ]
+}
+
+#[cfg(all(test, feature = "rawnind-model"))]
+#[test]
+fn a_catalog_identity_keeps_the_original_rendering_parameters() {
+    let catalog = known::find("rawnind-bayer").unwrap().manifest;
+    let mut local = catalog.clone();
+    local.name = "My model label".into();
+    assert!(local_catalog_identity(&local, Some(&catalog), "inspect").unwrap().is_none());
+
+    local.overlap += 16;
+    assert!(local_catalog_identity(&local, Some(&catalog), "inspect").is_err());
+
+    local.id = "custom-overlap".into();
+    let restore = local_catalog_identity(&local, Some(&catalog), "inspect").unwrap().unwrap();
+    assert_eq!((restore.id, restore.version, restore.sha256), (catalog.id, catalog.version, catalog.sha256));
 }
