@@ -249,6 +249,16 @@ fn full_screen_preview_without_active_photo_and_rapid_same_frame_toggles() {
     assert!(!empty.app.window_is_fullscreen && !empty.window_fullscreen);
     assert!(empty.window_commands.is_empty(), "F without active photo queues no fullscreen request");
 
+    // Reassigning preview must also leave its former key free of the framework's screen-mode cycle.
+    let (_lib, mut remapped) = demo_app("fullscreen-window-remapped-key");
+    run(&mut remapped, "app.setShortcut", json!({"id": "view.fullScreenPreview", "shortcut": "Space"}));
+    remapped.step();
+    remapped.window_commands.clear();
+    key(&mut remapped, Key::F);
+    assert!(!remapped.app.ui.fullscreen, "F no longer opens full-screen preview");
+    assert!(!remapped.app.window_is_fullscreen && !remapped.window_fullscreen, "unassigned F leaves the window state alone");
+    assert!(remapped.window_commands.is_empty(), "unassigned F queues no window-state change");
+
     let (_lib, mut h) = demo_app("fullscreen-window-rapid");
     h.window_commands.clear();
 
