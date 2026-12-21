@@ -70,7 +70,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lightcraft_catalog::{CatalogError, Op, Photo, PhotoId, Source};
+use lightcraft_catalog::{CatalogError, Op, Photo, PhotoId, Source, Stack};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -764,6 +764,76 @@ fn a_commit_keeps_failed_undo_restores_for_a_file_only_retry() {
         assert_eq!(s.undo.len(), history);
         assert!(s.redo.is_empty());
     }
+}
+
+#[test]
+fn partial_trash_undo_and_redo_keep_known_locations_for_file_recovery() {
+    for redo in [false, true] {
+        let dir = Scratch::new("partial-trash-history");
+        let (photo, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "XMP"));
+        let mut s = session(&dir);
+        let id = add(&mut s, &photo);
+        let members = ["b.jpg", "c.jpg"].map(|name| PhotoId(add(&mut s, &dir.file(name, name))));
+        let stack = s.catalog.alloc_stack_id();
+        s.commit("Stack", Op::AddStack { stack: Stack { id: stack, photos: members.to_vec(), collapsed: false } }).unwrap();
+        trash(&mut s, &[id]);
+        std::fs::write(&photo, "IN THE WAY").unwrap();
+        if redo {
+            s.undo_step().unwrap();
+            assert!(exists(&sidecar));
+        }
+        let in_trash = in_bin(&dir);
+
+        // The catalog rollback tries to restore the stack before bringing its member back.
+        let history = if redo { &mut s.redo } else { &mut s.undo };
+        let entry = history.last_mut().unwrap();
+        entry.op = Op::Batch {
+            ops: vec![entry.op.clone(), Op::RemovePhoto { id: members[0] }, Op::RemoveStack { id: stack }, Op::RemovePhoto { id: PhotoId(9_999) }],
+        };
+        let err = if redo { s.redo_step() } else { s.undo_step() }.unwrap_err();
+        assert!(matches!(err, crate::EngineError::Catalog(CatalogError::PartlyApplied { .. })), "{err}");
+        assert!(s.catalog.stack(stack).is_none());
+        assert_eq!(s.pending_trash_restores(), in_trash.len());
+
+        // Reversing the partial catalog change leaves the files and their recovery alone.
+        if redo { s.undo_step() } else { s.redo_step() }.unwrap();
+        assert!(s.catalog.stack(stack).is_some());
+        assert_eq!(has(&s, id), redo);
+        assert_eq!(in_bin(&dir), in_trash);
+        assert_eq!(exists(&sidecar), redo);
+
+        assert!(s.retry_trash_restores().is_some());
+        assert_eq!(s.pending_trash_restores(), 1);
+        assert_eq!(std::fs::read_to_string(&photo).unwrap(), "IN THE WAY");
+        std::fs::remove_file(&photo).unwrap();
+        assert!(s.retry_trash_restores().is_none());
+        assert_eq!(s.pending_trash_restores(), 0);
+        assert_eq!(std::fs::read_to_string(&photo).unwrap(), "A");
+        assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "XMP");
+        assert_eq!(has(&s, id), redo);
+        assert!(in_bin(&dir).is_empty());
+    }
+}
+
+#[test]
+fn take_back_leaves_trash_steps_available_for_undo() {
+    let dir = Scratch::new("take-back-trash");
+    let photo = dir.file("a.jpg", "A");
+    let mut s = session(&dir);
+    let id = add(&mut s, &photo);
+    let before = s.before_step();
+    trash(&mut s, &[id]);
+    let step = s.committed_step(&before).unwrap();
+    let log = s.pending_log.len();
+
+    let err = s.take_back(step, before).unwrap_err();
+    assert!(err.to_string().contains("Use Undo"), "{err}");
+    assert_eq!(s.pending_log.len(), log);
+    assert!(!has(&s, id) && !exists(&photo));
+
+    s.undo_step().unwrap();
+    assert!(has(&s, id) && in_bin(&dir).is_empty());
+    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "A");
 }
 
 #[test]

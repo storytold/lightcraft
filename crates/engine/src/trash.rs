@@ -486,6 +486,21 @@ fn used_beside(folders: &mut HashMap<PathBuf, Option<HashSet<String>>>, sidecar:
 }
 
 impl TrashStep {
+    /// Hand off files for recovery when the catalog history can no longer restore them.
+    pub(crate) fn into_recovery_groups(self) -> Vec<Returned> {
+        match self {
+            TrashStep::PutBack(groups) => groups
+                .into_iter()
+                .map(|group| Returned {
+                    original: Place::Out(group.original),
+                    sidecars: group.sidecars.into_iter().map(Place::Out).collect(),
+                    aliases: group.aliases,
+                })
+                .collect(),
+            TrashStep::Again(groups) => groups,
+        }
+    }
+
     /// Do the step's file work with `bin`. At a redo, `library_uses` says whether a photo that
     /// stays in the library may use a sidecar. The answer has the step that reverses it and,
     /// when not everything could be done, a sentence saying what was not. It never fails as a

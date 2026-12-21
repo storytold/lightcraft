@@ -568,7 +568,7 @@ pub struct Session {
     pub redo: Vec<UndoEntry>,
     /// Exact filesystem repairs from discarded history; catalog inverses stay discarded.
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
-    /// File restores left over when a new edit discarded the redo history.
+    /// File restores that no longer have a matching undo or redo step.
     pending_trash_restores: Vec<trash_job::TrashRecovery>,
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
@@ -1727,10 +1727,14 @@ impl Session {
         let mut groups = Vec::new();
         for mut dropped in redo {
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
-            if let Some(trash::TrashStep::Again(mut returned)) = dropped.trash {
-                groups.append(&mut returned);
+            if let Some(step) = dropped.trash {
+                groups.extend(step.into_recovery_groups());
             }
         }
+        self.retain_trash_restores(groups);
+    }
+
+    fn retain_trash_restores(&mut self, groups: Vec<trash::Returned>) {
         if groups.is_empty() {
             return;
         }
@@ -1740,7 +1744,7 @@ impl Session {
         }
     }
 
-    /// Files that still have a known Trash location after their redo history was discarded.
+    /// Files with a known Trash location whose history can no longer restore them.
     pub fn pending_trash_restores(&self) -> usize {
         self.pending_trash_restores.iter().map(trash_job::TrashRecovery::pending).sum()
     }
@@ -1768,6 +1772,7 @@ impl Session {
     /// library's log yet, it leaves the queue, so neither it nor its reversal reaches the disk; otherwise the reversal
     /// is logged like an undo. A step that can't be taken back stays on the undo stack, and the error says why; when
     /// its reversal fails part-way, what is left of it goes to the redo stack, as an undo's does.
+    /// Steps with Trash file work require normal undo.
     pub(crate) fn take_back(&mut self, step: CommittedStep, before: BeforeStep) -> Result<()> {
         // A later commit changes the count; an undo, a redo or a merge changes the stack's length (at the cap a commit
         // leaves the length as it was, but changes the count). Undos and redos that bring the length back, with no commit
@@ -1776,6 +1781,10 @@ impl Session {
         if self.commits != step.commits || self.undo.len() != step.undo_len {
             self.step_kept(before);
             return Err(EngineError::Other("the step to take back is no longer the last one".into()));
+        }
+        if self.undo.last().is_some_and(|e| e.trash.is_some()) {
+            self.step_kept(before);
+            return Err(EngineError::Other("Use Undo to take back a step that moved files to the Trash.".into()));
         }
         let Some(mut e) = self.undo.pop() else {
             self.step_kept(before);
@@ -1872,10 +1881,13 @@ impl Session {
 
     /// The step that takes back what an undo or redo step (`e`) left in the catalog when it failed part-way
     /// ([`CatalogError::PartlyApplied`]); `None` when it failed without changing anything. The step itself cannot be
-    /// tried again from where the catalog now is, so its sidecars to repair are handed on.
+    /// tried again from where the catalog now is, so any pending file repairs are handed on.
     fn rest_of_partial_step(&mut self, e: &mut UndoEntry, err: &EngineError) -> Option<UndoEntry> {
         let EngineError::Catalog(CatalogError::PartlyApplied { remaining, .. }) = err else { return None };
         self.pending_sidecar_repairs.append(&mut e.retry_sidecars);
+        if let Some(step) = e.trash.take() {
+            self.retain_trash_restores(step.into_recovery_groups());
+        }
         // (the inverses of path corrections it kept come after what is left, as when a step succeeds)
         let op = match (**remaining).clone() {
             op if e.retry_inverse.is_empty() => op,
@@ -1893,7 +1905,7 @@ impl Session {
             retry_sidecars: Vec::new(),
             stem_shares: e.stem_shares.clone(),
             album_selection: None,
-            // (the files stay where they are, as a folder does)
+            // The catalog reversal leaves the Trash files where they are.
             trash: None,
             preserve_faces: e.preserve_faces.clone(),
         })
