@@ -394,22 +394,31 @@ impl Session {
         // Every number is keyed as an f64 with -0.0 folded into 0.0: `0` and `0.0` are unequal
         // `Value`s with equal hashes, so a crafted file of them would collide in one bucket.
         // shortcut: integers past 2^53 lose precision in the key, so two such presets are one
-        // (the fingerprint of the profile file a preset resolved to isn't part of it: a preset whose profile was deleted
-        // keeps it, and the same preset imported again has none)
-        let key_of = |p: &Preset| {
+        // (the fingerprint of the profile file a preset resolved to is kept beside the key: a preset whose profile was
+        // deleted keeps it and the same preset imported again has none, so a missing one matches any; two presets
+        // that apply no profile and keep different ones follow different files and are both kept. Two that apply the
+        // same profile are one, whichever file each found it by: the key has the profile's id)
+        type Key = (String, String, serde_json::Value);
+        let key_of = |p: &Preset| -> (Key, Option<u128>) {
             let mut settings = canonical_numbers(&p.settings);
-            if let Some(look) = settings.pointer_mut("/profile/look").and_then(serde_json::Value::as_object_mut) {
+            let look = settings.pointer_mut("/profile/look");
+            let fingerprint = look.as_deref().and_then(crate::profile_refs::kept_fingerprint).filter(|_| p.settings.pointer("/profile/id").is_none());
+            if let Some(look) = look.and_then(serde_json::Value::as_object_mut) {
                 look.remove(crate::profile_refs::FINGERPRINT);
             }
-            (p.name.clone(), p.group.clone(), settings)
+            ((p.name.clone(), p.group.clone(), settings), fingerprint)
         };
-        let mut present: HashSet<(String, String, serde_json::Value)> = self.presets.iter().map(key_of).collect();
+        let mut present: HashMap<Key, Vec<Option<u128>>> = HashMap::new();
+        for (key, fingerprint) in self.presets.iter().map(key_of) {
+            present.entry(key).or_default().push(fingerprint);
+        }
         // the next suffix to try per generated id, so a batch of clashes doesn't probe from 2 each time
         let mut next_suffix: HashMap<String, u32> = HashMap::new();
         let mut added = Vec::with_capacity(presets.len());
         for mut p in presets {
-            let key = key_of(&p);
-            if present.contains(&key) {
+            let (key, fingerprint) = key_of(&p);
+            let same = |kept: &Option<u128>| fingerprint.is_none() || kept.is_none() || *kept == fingerprint;
+            if present.get(&key).is_some_and(|kept| kept.iter().any(same)) {
                 added.push(None);
                 continue;
             }
@@ -425,7 +434,7 @@ impl Session {
             }
             p.builtin = false;
             ids.insert(p.id.clone());
-            present.insert(key);
+            present.entry(key).or_default().push(fingerprint);
             added.push(Some(p.id.clone()));
             self.presets.push(p);
         }
@@ -1421,5 +1430,33 @@ mod tests {
         s.execute("preset.apply", &json!({"id": added[0], "amount": 0})).unwrap();
         let dv = s.develop_of(id).unwrap();
         assert_eq!(dv.crop.aspect, None, "amount 0 gives the import look's free aspect back");
+    }
+
+    /// Two presets that differ only in the fingerprint their profile reference keeps follow different profile files:
+    /// both are imported. The same preset without one (a reimport before its profile is there) is still the one
+    /// imported before, as is the same preset with the fingerprint it keeps. Before, the fingerprint was left out of
+    /// the comparison, and the second of two presets naming different files was skipped.
+    #[test]
+    fn presets_that_keep_different_fingerprints_are_both_imported() {
+        let mut s = Session::new();
+        let preset = |fingerprint: Option<&str>| {
+            let mut look = json!({"name": "Portra", "group": "Pack B", "amount": 80.0});
+            if let Some(f) = fingerprint {
+                look["fingerprint"] = json!(f);
+            }
+            lightcraft_develop::Preset {
+                id: String::new(),
+                name: "Portra preset".into(),
+                group: "Film".into(),
+                settings: json!({"profile": {"look": look}}),
+                favorite: false,
+                builtin: false,
+            }
+        };
+        let a = Some("0000000000000000000000000000000a");
+        let b = Some("0000000000000000000000000000000b");
+        let added = s.add_presets_each(vec![preset(a), preset(b), preset(None), preset(a)]);
+        let kept: Vec<bool> = added.iter().map(Option::is_some).collect();
+        assert_eq!(kept, [true, true, false, false], "{added:?}");
     }
 }

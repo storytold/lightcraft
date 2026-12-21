@@ -35,8 +35,26 @@ fn ref_uuid(look: &Value) -> Option<&str> {
 }
 
 /// The fingerprint a reference keeps (`None`: none, or not one).
-fn kept_fingerprint(look: &Value) -> Option<u128> {
+pub(crate) fn kept_fingerprint(look: &Value) -> Option<u128> {
     look.get(FINGERPRINT).and_then(Value::as_str).and_then(Hash128::parse).map(|h| h.0).filter(|f| *f != 0)
+}
+
+/// Presets that apply the imported profile `id` and keep the fingerprint `old` of its file keep `new` instead: the
+/// profile was replaced by a new version of its file and kept its id. (Resolving them again would not do: the name
+/// still finds the profile, but a name never replaces a kept fingerprint, and after a rename neither would find it.)
+pub(crate) fn follow_new_version(s: &mut Session, id: &str, old: u128, new: u128) {
+    let bound = |p: &lightcraft_develop::Preset| {
+        p.settings.pointer("/profile/id").and_then(Value::as_str) == Some(id)
+            && p.settings.pointer("/profile/look").and_then(kept_fingerprint) == Some(old)
+    };
+    if old == new || !s.presets.iter().any(bound) {
+        return;
+    }
+    for p in s.presets.iter_mut().filter(|p| bound(p)) {
+        if let Some(look) = p.settings.pointer_mut("/profile/look").and_then(Value::as_object_mut) {
+            look.insert(FINGERPRINT.into(), json!(Hash128(new).to_string()));
+        }
+    }
 }
 
 /// The profile named by a preset's `crs:Look`, as kept in its settings (`profile.look`):

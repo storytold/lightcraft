@@ -176,6 +176,54 @@ fn a_rename_that_cannot_be_saved_does_not_bind_a_preset() {
     assert_eq!(applied(&s), None, "the preset as it was");
 }
 
+/// A profile read from XMP without a UUID, imported again in a new version (the same name and group), keeps its id;
+/// a preset that applied it follows the new file, so it still finds it after a rename and a restart. Before, it kept
+/// the old file's fingerprint, which no profile has, and once renamed neither that nor the name found it.
+#[test]
+fn a_preset_follows_a_new_version_of_its_profile_past_a_rename() {
+    let src = TestDir::new("refs-version-src");
+    let lib = TestDir::new("refs-version-lib");
+    let version =
+        |contrast: &str| crate::tests::look_profiles::look_xmp("Portra", Some("Pack B"), "", &format!(r#"crs:Contrast2012="{contrast}""#), None);
+    let v1 = write(&src, "v1", "Portra.xmp", &version("+10"));
+    let v2 = write(&src, "v2", "Portra.xmp", &version("+40"));
+    let preset = write(&src, "Presets", "portra.xmp", PRESET);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [v1]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
+    let id = id_of(&s, "Portra", "Pack B");
+    assert_eq!(applied(&s), Some(json!(id)), "resolved by name and group");
+    s.execute("profile.import", &json!({"paths": [v2]})).unwrap();
+    assert_eq!(id_of(&s, "Portra", "Pack B"), id, "the new version keeps the id");
+    s.execute("profile.renameImported", &json!({"id": id, "name": "Portra Warm"})).unwrap();
+    assert_eq!(applied(&s), Some(json!(id)), "renamed after the new version");
+    let s = reopen(s, &lib);
+    assert_eq!(applied(&s), Some(json!(id)), "and after a restart");
+}
+
+/// The same XMP preset imported again after its profile was deleted and imported anew in a changed version (the same
+/// name and group) is still one preset: both copies apply the same profile, though the stored one keeps the old
+/// file's fingerprint and the new one the new file's.
+#[test]
+fn a_preset_imported_again_after_its_profile_changed_is_not_added_twice() {
+    let src = TestDir::new("refs-again-src");
+    let lib = TestDir::new("refs-again-lib");
+    let v1 = write(&src, "Pack B", "Portra.cube", &cube(0.5));
+    let preset = write(&src, "Presets", "portra.xmp", PRESET);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    let folder = |f: &str| Path::new(f).parent().unwrap().to_string_lossy().to_string();
+    s.execute("profile.import", &json!({"paths": [folder(&v1)]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [&preset]})).unwrap();
+    s.execute("profile.deleteImported", &json!({"id": id_of(&s, "Portra", "Pack B")})).unwrap();
+    std::fs::write(&v1, cube(0.9)).unwrap();
+    s.execute("profile.import", &json!({"paths": [folder(&v1)]})).unwrap();
+    assert_eq!(applied(&s), Some(json!(id_of(&s, "Portra", "Pack B"))), "the stored preset finds the new version by name");
+    s.execute("preset.import", &json!({"paths": [&preset]})).unwrap();
+    assert_eq!(s.presets.iter().filter(|p| p.name == "Portra preset").count(), 1, "imported once");
+}
+
 /// The digest of profile `id`'s file (`None`: not known).
 fn digest_of(s: &Session, id: &str) -> Option<u128> {
     s.lut_profiles.iter().find(|p| p.id == id).and_then(|p| p.digest)
