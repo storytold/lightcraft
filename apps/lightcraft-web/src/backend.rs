@@ -25,7 +25,7 @@ pub enum Backend {
 #[derive(Clone)]
 pub struct PendingCreate {
     handle: FileSystemFileHandle,
-    empty_modified: f64,
+    empty_modified: Option<f64>,
 }
 
 fn err(e: JsValue) -> String {
@@ -249,7 +249,7 @@ impl Backend {
 
         // The page lock covers the absence check and create, which OPFS can't do in one step.
         let collision = || format!("{path} already exists");
-        let handle = if let Some(current) = Self::opfs_file(root, path, false).await? {
+        let mut attempt = if let Some(current) = Self::opfs_file(root, path, false).await? {
             let attempt = pending.borrow().get(path).cloned().ok_or_else(collision)?;
             let same = JsFuture::from(attempt.handle.is_same_entry(&current)).await.map_err(err)?;
             if same.as_bool() != Some(true) {
@@ -257,35 +257,37 @@ impl Backend {
                 return Err(collision());
             }
 
-            // isSameEntry can compare locators. Also check that the empty entry hasn't changed.
-            let file: web_sys::File = JsFuture::from(attempt.handle.get_file()).await.map_err(err)?.unchecked_into();
-            match opfs_create_retry(attempt.empty_modified, file.last_modified(), file.size(), data, async || {
-                let buf = JsFuture::from(file.array_buffer()).await.map_err(err)?;
-                Ok(Uint8Array::new(&buf).to_vec())
-            })
-            .await?
-            {
-                OpfsCreateRetry::Write => attempt.handle,
-                OpfsCreateRetry::Committed => {
-                    pending.borrow_mut().remove(path);
-                    return Ok(());
-                }
-                OpfsCreateRetry::Collision => {
-                    pending.borrow_mut().remove(path);
-                    return Err(collision());
-                }
-            }
+            attempt
         } else {
             pending.borrow_mut().remove(path);
             let handle = Self::opfs_file(root, path, true).await?.ok_or("can't create file")?;
-            let file: web_sys::File = JsFuture::from(handle.get_file()).await.map_err(err)?.unchecked_into();
-            if file.size() != 0.0 {
+            // Keep the handle even if the first metadata read fails.
+            let attempt = PendingCreate { handle, empty_modified: None };
+            pending.borrow_mut().insert(path.to_string(), attempt.clone());
+            attempt
+        };
+
+        // isSameEntry can compare locators. Also check that the empty entry hasn't changed.
+        let file: web_sys::File = JsFuture::from(attempt.handle.get_file()).await.map_err(err)?.unchecked_into();
+        match opfs_create_retry(&mut attempt.empty_modified, file.last_modified(), file.size(), data, async || {
+            let buf = JsFuture::from(file.array_buffer()).await.map_err(err)?;
+            Ok(Uint8Array::new(&buf).to_vec())
+        })
+        .await?
+        {
+            OpfsCreateRetry::Write => {}
+            OpfsCreateRetry::Committed => {
+                pending.borrow_mut().remove(path);
+                return Ok(());
+            }
+            OpfsCreateRetry::Collision => {
+                pending.borrow_mut().remove(path);
                 return Err(collision());
             }
-            // Opening or writing the stream can fail after create left an empty destination.
-            pending.borrow_mut().insert(path.to_string(), PendingCreate { handle: handle.clone(), empty_modified: file.last_modified() });
-            handle
-        };
+        }
+        // Retain the original empty timestamp if the stream write needs another retry.
+        let handle = attempt.handle.clone();
+        pending.borrow_mut().insert(path.to_string(), attempt);
         Self::opfs_write(&handle, None, data).await?;
         pending.borrow_mut().remove(path);
         Ok(())

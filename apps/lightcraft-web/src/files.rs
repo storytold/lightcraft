@@ -31,17 +31,17 @@ pub(crate) enum OpfsCreateRetry {
 /// Decide what to do after OPFS confirms the destination matches the held handle.
 #[cfg(any(test, target_arch = "wasm32"))]
 pub(crate) async fn opfs_create_retry(
-    empty_modified: f64,
+    empty_modified: &mut Option<f64>,
     modified: f64,
     size: f64,
     data: &[u8],
     read: impl AsyncFnOnce() -> Result<Vec<u8>, String>,
 ) -> Result<OpfsCreateRetry, String> {
-    if size == 0.0 && modified == empty_modified {
+    if size == 0.0 && modified == *empty_modified.get_or_insert(modified) {
         return Ok(OpfsCreateRetry::Write);
     }
     // A close may have committed the copy. Read only a plausible match, and compare every byte.
-    if !data.is_empty() && size == data.len() as f64 && read().await?.as_slice() == data {
+    if empty_modified.is_some() && !data.is_empty() && size == data.len() as f64 && read().await?.as_slice() == data {
         return Ok(OpfsCreateRetry::Committed);
     }
     Ok(OpfsCreateRetry::Collision)
@@ -1016,14 +1016,32 @@ mod tests {
     fn opfs_retries_an_unchanged_empty_destination_and_recognizes_a_committed_copy() {
         let data = b"damaged journal";
         let original = 1.0;
+        let mut empty_modified = Some(original);
         let changed = 2.0;
         let size = data.len() as f64;
         let skip_read = async || Err("unexpected read".to_string());
-        assert_eq!(block_on(opfs_create_retry(original, original, 0.0, data, skip_read)).unwrap(), OpfsCreateRetry::Write);
-        assert_eq!(block_on(opfs_create_retry(original, changed, 0.0, data, skip_read)).unwrap(), OpfsCreateRetry::Collision);
-        assert_eq!(block_on(opfs_create_retry(original, changed, size + 1.0, data, skip_read)).unwrap(), OpfsCreateRetry::Collision);
-        assert_eq!(block_on(opfs_create_retry(original, changed, size, data, async || Ok(data.to_vec()))).unwrap(), OpfsCreateRetry::Committed);
-        assert_eq!(block_on(opfs_create_retry(original, changed, size, data, async || Ok(vec![0; data.len()]))).unwrap(), OpfsCreateRetry::Collision);
+        assert_eq!(block_on(opfs_create_retry(&mut empty_modified, original, 0.0, data, skip_read)).unwrap(), OpfsCreateRetry::Write);
+        assert_eq!(block_on(opfs_create_retry(&mut empty_modified, changed, 0.0, data, skip_read)).unwrap(), OpfsCreateRetry::Collision);
+        assert_eq!(block_on(opfs_create_retry(&mut empty_modified, changed, size + 1.0, data, skip_read)).unwrap(), OpfsCreateRetry::Collision);
+        assert_eq!(
+            block_on(opfs_create_retry(&mut empty_modified, changed, size, data, async || Ok(data.to_vec()))).unwrap(),
+            OpfsCreateRetry::Committed
+        );
+        assert_eq!(
+            block_on(opfs_create_retry(&mut empty_modified, changed, size, data, async || Ok(vec![0; data.len()]))).unwrap(),
+            OpfsCreateRetry::Collision
+        );
+    }
+
+    #[test]
+    fn opfs_retry_after_missing_metadata_records_the_empty_timestamp() {
+        let data = b"damaged journal";
+        let mut empty_modified = None;
+        let skip_read = async || Err("unexpected read".to_string());
+
+        assert_eq!(block_on(opfs_create_retry(&mut empty_modified, 2.0, 0.0, data, skip_read)).unwrap(), OpfsCreateRetry::Write);
+        assert_eq!(block_on(opfs_create_retry(&mut empty_modified, 3.0, 0.0, data, skip_read)).unwrap(), OpfsCreateRetry::Collision);
+        assert_eq!(block_on(opfs_create_retry(&mut None, 1.0, data.len() as f64, data, skip_read)).unwrap(), OpfsCreateRetry::Collision);
     }
 
     #[test]
