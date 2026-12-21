@@ -138,6 +138,7 @@ impl LightcraftApp {
             screen_profile: None,
             screen_profile_read: None,
             awake_told: None,
+            awake_failed: None,
             library_problem: None,
             library_window_input: Default::default(),
             alt_asks_for_library: false,

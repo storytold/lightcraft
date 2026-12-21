@@ -596,14 +596,84 @@ fn immediate_library_commands_and_auto_sync_show_completion() {
 type Told = std::rc::Rc<std::cell::RefCell<Vec<Option<String>>>>;
 
 fn demo_keeping_awake() -> (Headless, Told) {
+    let (h, told, _) = demo_with_a_host_that_can_fail();
+    (h, told)
+}
+
+/// [`demo_keeping_awake`] with a switch: while it is set, the host answers that it could not take a hold.
+fn demo_with_a_host_that_can_fail() -> (Headless, Told, std::rc::Rc<std::cell::Cell<bool>>) {
     let told = Told::default();
     let sink = told.clone();
-    let keep_awake: crate::KeepAwakeFn = Box::new(move |reason| sink.borrow_mut().push(reason.map(str::to_owned)));
+    let fails = std::rc::Rc::new(std::cell::Cell::new(false));
+    let failing = fails.clone();
+    let keep_awake: crate::KeepAwakeFn = Box::new(move |reason| {
+        sink.borrow_mut().push(reason.map(str::to_owned));
+        reason.is_none() || !failing.get()
+    });
     let app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, keep_awake: Some(keep_awake), ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     h.settle(T);
     told.borrow_mut().clear();
-    (h, told)
+    (h, told, fails)
+}
+
+#[test]
+fn a_hold_the_host_could_not_take_is_asked_for_again_until_it_is() {
+    let (mut h, told, fails) = demo_with_a_host_that_can_fail();
+    let asked = Some("Exporting".to_string());
+    fails.set(true);
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    h.step();
+    assert_eq!(*told.borrow(), std::slice::from_ref(&asked), "not asked again on the very next frame");
+
+    // a second of frames later: asked again, but far less often than once a frame
+    for _ in 0..90 {
+        h.step();
+    }
+    let tries = told.borrow().len();
+    assert!((2..10).contains(&tries), "{tries} tries");
+
+    fails.set(false);
+    for _ in 0..90 {
+        h.step();
+    }
+    let taken = told.borrow().len();
+    assert_eq!(taken, tries + 1, "asked until it is taken, then no more");
+
+    drop(g);
+    h.step();
+    assert_eq!(told.borrow().len(), taken + 1);
+    assert_eq!(told.borrow().last(), Some(&None));
+}
+
+#[test]
+fn a_job_that_ends_before_its_hold_is_taken_leaves_nothing_to_release() {
+    let (mut h, told, fails) = demo_with_a_host_that_can_fail();
+    fails.set(true);
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    drop(g);
+    for _ in 0..90 {
+        h.step();
+    }
+    assert_eq!(*told.borrow(), [Some("Exporting".to_string())]);
+}
+
+#[test]
+fn a_new_reason_the_host_could_not_take_still_releases_the_old_hold() {
+    let (mut h, told, fails) = demo_with_a_host_that_can_fail();
+    let a = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    h.step();
+    fails.set(true);
+    let b = h.app.session.activity.start("import", "Importing", Cancel::Yes);
+    h.step();
+    drop(a);
+    drop(b);
+    h.step();
+    let expected = ["Exporting", "Exporting + 1 more"].map(|r| Some(r.to_string()));
+    assert_eq!(told.borrow()[..2], expected);
+    assert_eq!(told.borrow()[2..], [None], "the hold the host still has is let go");
 }
 
 #[test]

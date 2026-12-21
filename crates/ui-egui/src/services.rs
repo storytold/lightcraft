@@ -36,8 +36,9 @@ pub type OpenModelFolderFn = std::sync::Arc<dyn Fn(&str) -> Result<(), String> +
 pub type ScreenProfileFn = Box<dyn FnMut() -> Option<Vec<u8>>>;
 
 /// Told when the work that should keep the machine awake changes: `Some(reason)` while a job the person started runs
-/// (the reason names it), `None` once nothing needs it. Called only on a change, always from the UI thread.
-pub type KeepAwakeFn = Box<dyn FnMut(Option<&str>)>;
+/// (the reason names it), `None` once nothing needs it. Answers whether the host now does what was asked. Called on a
+/// change, and again (not on every frame) while the answer is `false`, always from the UI thread.
+pub type KeepAwakeFn = Box<dyn FnMut(Option<&str>) -> bool>;
 
 /// Whether an external editor can be started (its name as in [`Services::open_with`]); the
 /// error says why not and what to do (e.g. PhotoCraft isn't installed).

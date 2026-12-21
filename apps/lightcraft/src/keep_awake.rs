@@ -22,14 +22,15 @@ pub struct Hold {
     _release: mpsc::Sender<()>,
 }
 
-/// Begin an activity named `reason`. `previous` ends only once this one has begun, so the Mac is never left
-/// unprotected when the job named in the reason changes. If the helper thread can't start, `previous` is returned
-/// still held (the Mac stays protected, under the old reason), or `None` when there was none.
-pub fn begin(reason: &str, previous: Option<Hold>) -> Option<Hold> {
+/// Begin an activity named `reason` and put it in `hold`. The one there before ends only once this one has begun, so
+/// the Mac is never left unprotected when the job named in the reason changes. If the helper thread can't start,
+/// `hold` keeps what it had (the Mac stays protected under the old reason, if there was one) and the answer is
+/// `false`.
+pub fn begin(reason: &str, hold: &mut Option<Hold>) -> bool {
     let (release, wait) = mpsc::channel::<()>();
     let reason = reason.to_owned();
     // shared with the thread so that a thread that never starts leaves it here
-    let previous = Arc::new(Mutex::new(previous));
+    let previous = Arc::new(Mutex::new(hold.take()));
     let handed = previous.clone();
     let spawned = std::thread::Builder::new().name("keep-awake".into()).spawn(move || {
         // (an `NSString` is not `Send`: made here)
@@ -47,10 +48,14 @@ pub fn begin(reason: &str, previous: Option<Hold>) -> Option<Hold> {
         );
     });
     match spawned {
-        Ok(_) => Some(Hold { _release: release }),
+        Ok(_) => {
+            *hold = Some(Hold { _release: release });
+            true
+        }
         Err(e) => {
             log::warn!("could not keep the Mac awake for a running job: {e}");
-            previous.lock().unwrap_or_else(PoisonError::into_inner).take()
+            *hold = previous.lock().unwrap_or_else(PoisonError::into_inner).take();
+            false
         }
     }
 }
@@ -58,11 +63,12 @@ pub fn begin(reason: &str, previous: Option<Hold>) -> Option<Hold> {
 /// The host service: holds one activity while the UI says a job needs it.
 pub fn service() -> lightcraft_ui_egui::KeepAwakeFn {
     let mut hold: Option<Hold> = None;
-    Box::new(move |reason| {
-        hold = match reason {
-            Some(reason) => begin(reason, hold.take()),
-            None => None,
-        };
+    Box::new(move |reason| match reason {
+        Some(reason) => begin(reason, &mut hold),
+        None => {
+            hold = None;
+            true
+        }
     })
 }
 
@@ -90,7 +96,8 @@ mod tests {
     #[test]
     fn a_hold_shows_in_the_power_assertions_until_it_is_dropped() {
         let reason = format!("LightCraft test hold {}", std::process::id());
-        let hold = begin(&reason, None).expect("the helper thread starts");
+        let mut hold = None;
+        assert!(begin(&reason, &mut hold), "the helper thread starts");
         assert!(wait_for(&reason, true), "pmset lists the activity while the hold lives");
         drop(hold);
         assert!(wait_for(&reason, false), "pmset stops listing it once the hold is dropped");
@@ -100,12 +107,13 @@ mod tests {
     fn a_new_reason_replaces_the_old_one() {
         let first = format!("LightCraft first hold {}", std::process::id());
         let second = format!("LightCraft second hold {}", std::process::id());
-        let a = begin(&first, None);
+        let mut hold = None;
+        assert!(begin(&first, &mut hold));
         assert!(wait_for(&first, true));
-        let b = begin(&second, a);
+        assert!(begin(&second, &mut hold));
         assert!(wait_for(&second, true));
         assert!(wait_for(&first, false), "the earlier one ends once the later one has begun");
-        drop(b);
+        drop(hold);
         assert!(wait_for(&second, false));
     }
 }

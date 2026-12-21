@@ -13,7 +13,10 @@ fn shutdown_leaves_no_render_worker_running() {
     // what the host was told about jobs holding the machine awake
     let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::<Option<String>>::new()));
     let sink = told.clone();
-    let keep_awake: lightcraft_ui_egui::KeepAwakeFn = Box::new(move |reason| sink.borrow_mut().push(reason.map(str::to_owned)));
+    let keep_awake: lightcraft_ui_egui::KeepAwakeFn = Box::new(move |reason| {
+        sink.borrow_mut().push(reason.map(str::to_owned));
+        true
+    });
     let services = Services { png: None, keep_awake: Some(keep_awake), ..Default::default() };
     let mut h = Headless::new(LightcraftApp::new(lightcraft_engine::Session::with_demo(), services), [1200.0, 760.0], 1.0);
     // frames until the grid's thumbnails are being rendered on the workers

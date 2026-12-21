@@ -13,6 +13,8 @@ the background preparation of photos or the lens database fetched at start, whic
 row automatic; neither does a job that was asked to stop), the UI tells
 the host when that changes (`Services::keep_awake`), and the app holds an `NSProcessInfo` activity (user initiated,
 idle system sleep disabled) with that reason until the last job ends, is cancelled or the app quits.
+If the host can't take the hold (its helper thread doesn't start), the UI asks again while the job runs, no more than
+twice a second; an earlier hold stays meanwhile.
 `pmset -g assertions` lists it. A new `kind` that is background housekeeping rather than something the person asked for
 goes in `holds_awake` in `activity.rs`; work of a `kind` the person also starts calls `TaskGuard::set_automatic` on the
 row when it starts by itself.

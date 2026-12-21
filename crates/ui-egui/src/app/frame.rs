@@ -4,6 +4,10 @@ use super::{
 };
 use crate::startup;
 
+/// How long after the host could not take a hold before it is asked again for the same reason, in seconds: under the
+/// one-second repaint a holding job asks for, and not on every frame of a busy window.
+const AWAKE_RETRY: f64 = 0.5;
+
 impl LightcraftApp {
     /// Install/refresh fonts once and watch the device and availability caches. Setup, not input.
     pub(super) fn ensure_fonts(&mut self, ctx: &egui::Context) {
@@ -61,19 +65,34 @@ impl LightcraftApp {
 
     /// Tell the host what should keep the machine awake (`services.keep_awake`), when that changes. While a job
     /// holds, a repaint is asked for every second so its end is noticed (and the hold released) even when nothing
-    /// else is drawn. Once the app is shutting down the hold is gone for good ([`LightcraftApp::release_keep_awake`]).
+    /// else is drawn. A reason the host could not take is not counted as told: it is asked again on a later pass, no
+    /// sooner than [`AWAKE_RETRY`] after the failure (a new reason is asked for at once). Once the app is shutting
+    /// down the hold is gone for good ([`LightcraftApp::release_keep_awake`]).
     pub(super) fn sync_keep_awake(&mut self, ctx: &egui::Context) {
         if lightcraft_engine::gpu::shutting_down() {
             return;
         }
+        let now = self.tick_now();
         let Some(keep_awake) = self.services.keep_awake.as_mut() else { return };
         let reason = self.session.activity.wake_reason();
         if reason.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
-        if reason != self.awake_told {
-            keep_awake(reason.as_deref());
+        if reason == self.awake_told {
+            self.awake_failed = None;
+            return;
+        }
+        if let Some((at, failed)) = &self.awake_failed
+            && reason.as_ref() == Some(failed)
+            && (0.0..AWAKE_RETRY).contains(&(now - at))
+        {
+            return;
+        }
+        if keep_awake(reason.as_deref()) {
             self.awake_told = reason;
+            self.awake_failed = None;
+        } else {
+            self.awake_failed = reason.map(|r| (now, r));
         }
     }
 
@@ -569,7 +588,7 @@ mod keep_awake_tests {
     }
 
     fn app_with_keep_awake() -> LightcraftApp {
-        let keep_awake: crate::KeepAwakeFn = Box::new(|_| {});
+        let keep_awake: crate::KeepAwakeFn = Box::new(|_| true);
         LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, keep_awake: Some(keep_awake), ..Default::default() })
     }
 

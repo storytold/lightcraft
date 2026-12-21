@@ -385,8 +385,10 @@ pub struct LightcraftApp {
     /// and when it was last read (egui time, s).
     pub(crate) screen_profile: Option<Vec<u8>>,
     pub(crate) screen_profile_read: Option<f64>,
-    /// What the host was last told keeps the machine awake (`services.keep_awake`): the reason, or `None` for idle.
+    /// What the host last took as keeping the machine awake (`services.keep_awake`): the reason, or `None` for idle.
     pub(crate) awake_told: Option<String>,
+    /// The reason the host could not take and when it was asked (app clock, s), until it takes one.
+    pub(crate) awake_failed: Option<(f64, String)>,
     /// The library failed to open at launch: the blocking window, then the temporary-session
     /// banner (issue #100). Cleared once a library opens.
     pub library_problem: Option<panels::library_problem::LibraryProblem>,
