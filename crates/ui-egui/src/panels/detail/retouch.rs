@@ -120,7 +120,7 @@ pub(super) fn remove_overlay(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         } else if brush.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
-            brush_circles(&p, h, spot_band(band));
+            brush_cursor(&p, h, spot_band(band));
         }
     }
     let press = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
@@ -220,11 +220,29 @@ pub(super) fn spot_band(band: (f32, f32)) -> (f32, f32) {
     (band.0, band.1 + OUTLINE_GAP)
 }
 
-/// The brush cursor: a solid circle at the outer edge of `band`, a faint one at its inner edge (where the blend is full).
-pub(super) fn brush_circles(p: &egui::Painter, at: Pos2, band: (f32, f32)) {
-    for (rr, col) in [(band.1, Color32::WHITE), (band.0.max(1.0), Color32::from_white_alpha(140))] {
-        p.circle_stroke(at, rr, Stroke::new(2.0, Color32::from_black_alpha(90)));
+/// How far the brush cursor's cross reaches from its centre (screen px): its arms start past a gap
+/// that leaves the pixel under the brush in view.
+const CROSS: (f32, f32) = (2.0, 6.0);
+
+/// The brush cursor: a solid circle at the outer edge of `band`, a faint one at its inner edge (where
+/// the blend is full), and a cross at the centre, so the brush's place shows however small it is
+/// (#5400). All white over a dark halo, to show on bright and dark photos alike.
+pub(super) fn brush_cursor(p: &egui::Painter, at: Pos2, band: (f32, f32)) {
+    let rings = [(band.1, Color32::WHITE), (band.0.max(1.0).min(band.1), Color32::from_white_alpha(140))];
+    let arms = [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)].map(|d| [at + d * CROSS.0, at + d * CROSS.1]);
+    // every halo first, so none darkens a white line drawn before it
+    let halo = Stroke::new(2.0, Color32::from_black_alpha(90));
+    for (rr, _) in rings {
+        p.circle_stroke(at, rr, halo);
+    }
+    for arm in arms {
+        p.line_segment(arm, halo);
+    }
+    for (rr, col) in rings {
         p.circle_stroke(at, rr, Stroke::new(1.0, col));
+    }
+    for arm in arms {
+        p.line_segment(arm, Stroke::new(1.0, Color32::WHITE));
     }
 }
 
