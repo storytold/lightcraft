@@ -327,7 +327,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Detect Faces",
             ["Photo", "Metadata"],
             None,
-            "{ids?, apply?: bool (default true), score?: 0.6, nmsIou?: 0.3, maxFaces?} → {photos: [{id, faces: [{rect, score, landmarks}]}]}. Finds faces with the YuNet detector (download it first: `faces.models.download {id: \"yunet-2023mar\"}`) and, unless `apply` is false, adds them as unnamed face regions (one undo step), replacing earlier detections but never regions from XMP or ones you named; the sidecar is not touched",
+            "{ids?, apply?: bool (default true), score?: 0.6, nmsIou?: 0.3, maxFaces?} → {photos: [{id, faces: [{rect, score, landmarks}]}]}. Finds faces with the YuNet detector (download it first: `faces.models.download {id: \"yunet-2023mar\"}`). The detector sees each photo with the user's Rotate Left/Right but without crops or other edits; `rect` and `landmarks` are fractions of the EXIF-oriented photo, the frame XMP regions use, not of the turned view. Unless `apply` is false, it adds the faces as unnamed face regions (one undo step), replacing earlier detections but never regions from XMP or ones you named; the sidecar is not touched",
             has_selection,
             detect
         ),
