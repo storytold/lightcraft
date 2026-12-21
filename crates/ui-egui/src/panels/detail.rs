@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::LightcraftApp;
 use crate::render::Slot;
-use crate::state::{BeforeAfter, RightPanel, ToolOverlay, Zoom};
+use crate::state::{BeforeAfter, RightPanel, ToolOverlay, Zoom, ZoomScrub};
 use crate::theme::Tokens;
 use crate::widgets::{register, register_geometry};
 
@@ -141,6 +141,8 @@ pub enum Gesture {
         start: (f32, f32),
         at: Pos2,
     },
+    /// Horizontal scrub zoom: hold the image point at the press position.
+    ScrubZoom(ZoomScrub),
     /// Dragging component `comp` of `mask`: its pin (`handle` 0), a linear gradient's start (1)
     /// or end (2), a radial one's edges (1..4) or rotation (5), or a radial (6) or linear (7) one
     /// being drawn.
@@ -439,7 +441,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         tool_interaction(app, ui, &resp, &tv, &Views { img_rect, target_rect, before_img, before_target, areas: &areas, main_area, canvas });
     }
     // Space held over a tool: the view's hand takes the pointer from it (#1895)
-    crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)));
+    crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)), native);
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
     let nav = navigator(app, ui, canvas, img_rect, id);
     // what is on screen isn't the render on its way (a stand-in, the last render after an edit,
@@ -1894,6 +1896,16 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
     let cursor = match app.ui.tool.as_str() {
         "wbPicker" | "mixerPicker" | "colorRange" | "pointColor" | "negBase" | "negGray" => egui::CursorIcon::Crosshair,
         tool if tool.starts_with("tat:") => egui::CursorIcon::ResizeVertical,
+        "zoom" if !ui.input(|i| i.key_down(egui::Key::Space)) => {
+            if matches!(app.gesture, Some(Gesture::ScrubZoom(_))) {
+                egui::CursorIcon::ResizeHorizontal
+            } else if matches!(app.ui.zoom, Zoom::Fit) {
+                egui::CursorIcon::ZoomIn
+            } else {
+                egui::CursorIcon::ZoomOut
+            }
+        }
+        "" if ui.input(|i| app.ui.zoom_scrub_allowed(i.modifiers.shift, i.key_down(egui::Key::Space))) => egui::CursorIcon::ResizeHorizontal,
         _ if img.width() > canvas.width() + 1.0 || img.height() > canvas.height() + 1.0 => {
             if resp.dragged() {
                 egui::CursorIcon::Grabbing
@@ -1901,20 +1913,21 @@ fn general_cursor(app: &LightcraftApp, ui: &egui::Ui, resp: &egui::Response, img
                 egui::CursorIcon::Grab
             }
         }
+        "" => egui::CursorIcon::ZoomIn,
         _ => return,
     };
     ui.ctx().set_cursor_icon(cursor);
 }
 
 /// Where the photo is on the canvas.
-struct PhotoPlacement {
+pub(crate) struct PhotoPlacement {
     /// the photo's rectangle
-    img: Rect,
+    pub(crate) img: Rect,
     /// the canvas it is shown on
-    canvas: Rect,
+    pub(crate) canvas: Rect,
     /// the photo's size in pixels
-    native: [usize; 2],
-    aspect: f32,
+    pub(crate) native: [usize; 2],
+    pub(crate) aspect: f32,
 }
 
 fn general_interaction(
@@ -1925,7 +1938,6 @@ fn general_interaction(
     placement: &PhotoPlacement,
     keys_view: &(CanvasMap, Rect),
 ) {
-    let PhotoPlacement { img, canvas, native, aspect } = *placement;
     // (the Film Base and Gray Point selectors belong to the Convert Negative panel's Advanced rows:
     // anywhere else a click would switch the shown photo's conversion on)
     if matches!(app.ui.tool.as_str(), "negBase" | "negGray") && (app.ui.right != RightPanel::Negative || !super::negative::selectors_available(app)) {
@@ -1955,8 +1967,20 @@ fn general_interaction(
         color_range_pick(app, ui, resp, map);
         return;
     }
-    click_zoom_and_pan(app, resp, img, canvas);
-    let _ = (native, aspect);
+    click_zoom_and_pan(app, ui, resp, placement);
+}
+
+/// Toggle the clicked image point at the pane's displayed scale, not the keyboard focus point.
+/// Detail, Compare and Reference share this mapping and the registered viewport command.
+pub(crate) fn magnifier_click(app: &mut LightcraftApp, ppp: f32, placement: &PhotoPlacement, at: Pos2) -> Rect {
+    let PhotoPlacement { img, canvas, native, aspect } = *placement;
+    let zoom = if app.ui.zoom == Zoom::Fit { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
+    let point = (at - img.min) / img.size();
+    let size = fit_rect(canvas, aspect, zoom, native, ppp, (0.5, 0.5)).size();
+    let offset = canvas.center() - at;
+    let pan = geometry::bounded_pan(canvas, size, (point.x + offset.x / size.x.max(1.0), point.y + offset.y / size.y.max(1.0)));
+    let _ = app.run("view.navigate", json!({"zoom": zoom, "pan": pan}));
+    fit_rect(canvas, aspect, app.ui.zoom, native, ppp, app.ui.pan)
 }
 
 /// The photo `img` reaches past its pane `canvas`: a drag pans it.
@@ -1966,18 +1990,23 @@ pub(crate) fn zoomed(img: Rect, canvas: Rect) -> bool {
 
 /// The loupe's own click and drag (also Space's hand over a tool, `space_hand`): a click toggles
 /// Fit ↔ the chosen click-zoom ratio at the clicked point, a drag pans when zoomed.
-pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, resp: &egui::Response, img: Rect, canvas: Rect) {
+pub(crate) fn click_zoom_and_pan(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, placement: &PhotoPlacement) {
+    let PhotoPlacement { img, canvas, .. } = *placement;
     let zoomed = zoomed(img, canvas);
-    if resp.double_clicked() || (resp.clicked() && !zoomed) {
-        if let Some(q) = resp.interact_pointer_pos() {
-            let u = ((q.x - img.left()) / img.width()).clamp(0.0, 1.0);
-            let v = ((q.y - img.top()) / img.height()).clamp(0.0, 1.0);
-            app.ui.pan = (u, v);
+    if resp.clicked() && app.ui.tool == "zoom" {
+        if let Some(at) = resp.interact_pointer_pos() {
+            magnifier_click(app, ui.ctx().pixels_per_point(), placement, at);
+            app.ui.zoom_anim = true;
         }
-        app.ui.zoom = if matches!(app.ui.zoom, Zoom::Fit) { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
+    } else if resp.double_clicked() || (resp.clicked() && !zoomed) {
+        let zoom = if matches!(app.ui.zoom, Zoom::Fit) { Zoom::Percent(app.ui.click_zoom as f32) } else { Zoom::Fit };
+        let pan = resp
+            .interact_pointer_pos()
+            .map_or(app.ui.pan, |q| (((q.x - img.left()) / img.width()).clamp(0.0, 1.0), ((q.y - img.top()) / img.height()).clamp(0.0, 1.0)));
+        let _ = app.run("view.navigate", json!({"zoom": zoom, "pan": pan}));
         app.ui.zoom_anim = true;
     } else if resp.clicked() && zoomed {
-        app.ui.zoom = Zoom::Fit;
+        let _ = app.run("view.navigate", json!({"zoom": Zoom::Fit}));
         app.ui.zoom_anim = true;
     }
     if zoomed && resp.dragged() {

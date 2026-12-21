@@ -237,6 +237,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("tool.linear", "Linear Gradient", Some("L"), "Window>Tools"),
     ("tool.radial", "Radial Gradient", Some("R"), "Window>Tools"),
     ("tool.wbPicker", "White Balance Selector", Some("W"), "Window>Tools"),
+    ("tool.zoom", "Zoom Tool", None, "Window>Tools"),
     // the Channel Mixer's eyedropper (its button is in the section itself)
     ("tool.mixerPicker", "Channel Mixer Neutral", None, "Window>Tools"),
     ("tool.negBase", "Film Base Selector", None, ""),

@@ -23,6 +23,18 @@ pub use view::{
     RightPanel, SecondView, THUMB_SIZE_MAX, THUMB_SIZE_MIN, THUMB_SIZE_STEP, ToolOverlay, ViewMode, Zoom, film_height,
 };
 
+/// An in-progress horizontal scrub: keep the pressed image point at its screen position.
+#[derive(Clone, Copy, Debug)]
+pub struct ZoomScrub {
+    pub response: egui::Id,
+    pub anchor: egui::Pos2,
+    pub point: egui::Vec2,
+    pub percent: f32,
+    pub zoom: Zoom,
+    pub area: egui::Rect,
+    pub native: [usize; 2],
+}
+
 /// Distribution shown in the Edit panel's histogram.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -361,7 +373,6 @@ pub enum PickedAspect {
     Saved(String),
     Builtin(String),
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UiState {
@@ -720,7 +731,7 @@ pub struct UiState {
     /// the photo that applies to: not an edit, and forgotten on moving to another photo or quitting.
     #[serde(skip)]
     pub grading_hidden: Option<(lightcraft_catalog::PhotoId, [bool; 3])>,
-    /// Active on-canvas tool: "", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
+    /// Active on-canvas tool: "", "zoom", "brush", "linear", "radial", "wbPicker", "mixerPicker", "negBase", "negGray", "straighten", "remove",
     /// "lensBlurFocus" / "lensBlurBlur" (Lens Blur Brush Refinement, in the Edit panel).
     /// "draw:linear" / "draw:radial": picked, the next drag on the photo draws one ("draw:linear:subtract",
     /// …: as a component of the selected mask).
@@ -1281,6 +1292,14 @@ pub struct HiddenPanels {
 }
 
 impl UiState {
+    /// Scrub only with navigation tools; Space reserves the drag for panning.
+    pub fn zoom_scrub_allowed(&self, shift: bool, space: bool) -> bool {
+        (self.tool.is_empty() || self.tool == "zoom")
+            && !matches!(self.right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye)
+            && !space
+            && (self.tool == "zoom" || shift)
+    }
+
     /// The side panels, the Presets column and the filmstrip are all hidden.
     pub fn no_panel_shown(&self) -> bool {
         !self.left_panel && self.right == RightPanel::None && !self.presets && !self.filmstrip
@@ -1313,7 +1332,6 @@ impl UiState {
     pub fn drag_active(&self) -> bool {
         self.dragging_photos.is_some() || self.dragging_album.is_some() || self.dragging_section.is_some() || self.dragging_keyword.is_some()
     }
-
     /// Which colour grading wheels (shadows, midtones, highlights) are hidden for viewing `photo`.
     pub fn grading_hidden_for(&self, photo: lightcraft_catalog::PhotoId) -> [bool; 3] {
         match self.grading_hidden {

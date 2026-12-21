@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::info::label_badge_rect;
-use super::{Affine, Frame, LightcraftApp, PhotoId, Point, Pos2, Rect, Zoom, json, pos2, vec2};
+use super::{Affine, Frame, Gesture, LightcraftApp, PhotoId, Point, Pos2, Rect, Zoom, ZoomScrub, json, pos2, vec2};
 
 /// Screen ↔ normalized-image mapping for the displayed frame.
 #[derive(Clone)]
@@ -148,7 +148,7 @@ pub(crate) fn snap_fit_rect(rect: Rect, size: [usize; 2], ppp: f32) -> Rect {
 }
 
 /// Keep the viewport inside the photo; axes smaller than the viewport stay centred.
-fn bounded_pan(area: Rect, size: egui::Vec2, pan: (f32, f32)) -> (f32, f32) {
+pub(crate) fn bounded_pan(area: Rect, size: egui::Vec2, pan: (f32, f32)) -> (f32, f32) {
     let bound = |visible: f32, image: f32, centre: f32| {
         let centre = if centre.is_finite() { centre } else { 0.5 };
         if image > visible.max(0.0) {
@@ -165,6 +165,58 @@ pub(crate) fn pan_image(app: &mut LightcraftApp, area: Rect, img: Rect, delta: e
     let centre = area.center() - img.min - delta;
     let pan = bounded_pan(area, img.size(), (centre.x / img.width().max(1.0), centre.y / img.height().max(1.0)));
     let _ = app.run("view.navigate", json!({"pan": pan}));
+}
+
+fn scrub_zoom(app: &mut LightcraftApp, ui: &egui::Ui, resp: &egui::Response, area: Rect, img: Rect, native: [usize; 2]) -> bool {
+    let active = matches!(&app.gesture, Some(Gesture::ScrubZoom(scrub)) if scrub.response == resp.id);
+    if active && !ui.input(|i| i.pointer.primary_down()) {
+        app.gesture = None;
+        return true;
+    }
+    let (shift, space) = ui.input(|i| (i.modifiers.shift, i.key_down(egui::Key::Space)));
+    if active && !app.ui.zoom_scrub_allowed(shift, space) {
+        app.gesture = None;
+        return false;
+    }
+    if !active
+        && app.ui.zoom_scrub_allowed(shift, space)
+        && resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(anchor) = ui.input(|i| i.pointer.press_origin()).filter(|p| area.contains(*p))
+    {
+        app.gesture = Some(Gesture::ScrubZoom(ZoomScrub {
+            response: resp.id,
+            anchor,
+            point: (anchor - img.min) / img.size(),
+            percent: img.width() * ui.ctx().pixels_per_point() * 100.0 / native[0].max(1) as f32,
+            zoom: app.ui.zoom,
+            area,
+            native,
+        }));
+    }
+    let Some(Gesture::ScrubZoom(scrub)) = app.gesture.as_ref() else { return false };
+    if scrub.response != resp.id || scrub.area != area || scrub.native != native {
+        return false;
+    }
+    if let Some(pointer) = resp.interact_pointer_pos() {
+        let ppp = ui.ctx().pixels_per_point();
+        let aspect = img.width() / img.height().max(1.0);
+        // Scrub the displayed scale, not Fit: a percent below Fit must still shrink on a left
+        // drag, and small photos whose Fit exceeds 800% must be able to leave Fit in either direction.
+        let factor = ((pointer.x - scrub.anchor.x) / 200.0).clamp(-16.0, 16.0).exp2();
+        // Fit/Fill can already exceed the percent ceiling. Hitting that ceiling on a right
+        // drag must not make the image smaller; retain the starting mode until scrubbing out.
+        let zoom = if scrub.percent > crate::state::MAX_ZOOM && factor >= 1.0 {
+            scrub.zoom
+        } else {
+            Zoom::Percent((scrub.percent * factor).min(crate::state::MAX_ZOOM))
+        };
+        let size = fit_rect(area, aspect, zoom, native, ppp, (0.5, 0.5)).size();
+        let offset = area.center() - scrub.anchor;
+        let pan = bounded_pan(area, size, (scrub.point.x + offset.x / size.x.max(1.0), scrub.point.y + offset.y / size.y.max(1.0)));
+        let _ = app.run("view.navigate", json!({"zoom": zoom, "pan": pan}));
+        ui.ctx().request_repaint();
+    }
+    true
 }
 
 /// A drag with the middle button (the mouse wheel pressed) pans the zoomed photo whatever tool is
@@ -198,6 +250,9 @@ fn wheel_notches(events: &[egui::Event]) -> f32 {
 
 /// Native pinch (also modifier-wheel zoom) and two-finger scroll, scoped to this image view.
 pub(crate) fn navigate_gesture(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, area: Rect, img: Rect, native: [usize; 2]) -> bool {
+    if scrub_zoom(app, ui, resp, area, img, native) {
+        return true;
+    }
     if !crate::panels::wheel_hovered(ui.ctx(), resp) {
         return false;
     }
@@ -404,6 +459,65 @@ mod preview_geometry_tests {
         assert!((image.width() / image.height() - 0.5).abs() < 1e-6);
         assert_eq!(image.size(), vec2(100.0, 200.0));
         assert_eq!(image.center(), area.center());
+    }
+}
+
+#[cfg(test)]
+mod scrub_zoom_tests {
+    use super::*;
+
+    /// Below-Fit percentages and a small photo's >800% Fit both scrub in the direction dragged,
+    /// reverse without drift, and release without becoming a click. No image decoding is needed.
+    #[test]
+    fn below_fit_and_large_fit_scrubs_keep_the_displayed_scale() {
+        for (native, start) in [([400, 300], Zoom::Percent(100.0)), ([64, 48], Zoom::Percent(100.0)), ([64, 48], Zoom::Fit), ([30, 22], Zoom::Fit)] {
+            let ctx = egui::Context::default();
+            let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+            app.ui.view = crate::state::ViewMode::Detail;
+            app.ui.right = crate::state::RightPanel::None;
+            app.ui.tool = "zoom".into();
+            app.ui.zoom = start;
+            let area = Rect::from_min_size(pos2(100.0, 100.0), vec2(600.0, 450.0));
+            let at = area.center();
+            let initial = fit_rect(area, 4.0 / 3.0, start, native, 1.0, app.ui.pan);
+            let mut time = 0.0;
+            let mut frame = |app: &mut LightcraftApp, events| {
+                time += 0.02;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let resp = ui.interact(area, egui::Id::unique("scrub-regression"), egui::Sense::click_and_drag());
+                    let img = fit_rect(area, 4.0 / 3.0, app.ui.zoom, native, ctx.pixels_per_point(), app.ui.pan);
+                    navigate_gesture(app, ui, &resp, area, img, native);
+                });
+                output.textures_delta.clear();
+                fit_rect(area, 4.0 / 3.0, app.ui.zoom, native, ctx.pixels_per_point(), app.ui.pan)
+            };
+            let button =
+                |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+            frame(&mut app, vec![button(at, true)]);
+            let smaller = frame(&mut app, vec![egui::Event::PointerMoved(at - vec2(40.0, 0.0))]);
+            assert!(matches!(app.ui.zoom, Zoom::Percent(_)), "a left scrub must not snap to Fit: {native:?} {start:?}");
+            assert!(smaller.width() < initial.width(), "left must shrink below Fit too");
+            let larger = frame(&mut app, vec![egui::Event::PointerMoved(at + vec2(40.0, 0.0))]);
+            let initial_percent = initial.width() * 100.0 / native[0] as f32;
+            if initial_percent > crate::state::MAX_ZOOM {
+                assert!((larger.width() - initial.width()).abs() < 0.01, "right at the ceiling must not shrink a larger Fit");
+            } else {
+                assert!(larger.width() > initial.width(), "right must enlarge even when Fit exceeds 800%");
+            }
+            let restored = frame(&mut app, vec![egui::Event::PointerMoved(at)]);
+            assert!((restored.width() - initial.width()).abs() < 0.01, "reversal uses the original scale, not the last frame");
+            assert!(restored.center().distance(at) < 0.01, "the central press stays anchored below Fit");
+            let released = frame(&mut app, vec![button(at, false)]);
+            assert!(app.gesture.is_none());
+            assert_eq!(released, restored, "release must not toggle the scrubbed percent");
+        }
     }
 }
 

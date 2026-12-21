@@ -288,6 +288,28 @@ fn frame_of(photo: &lightcraft_catalog::Photo) -> lightcraft_pipeline::geometry:
     )
 }
 
+/// Both panes share the resulting zoom and pan. A gesture on the second pane also needs
+/// the first pane redrawn, even if it was already painted in this pass.
+fn navigate_pane(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, placement: &super::detail::PhotoPlacement) -> Rect {
+    let super::detail::PhotoPlacement { img, canvas, aspect, native } = *placement;
+    let ppp = ui.ctx().pixels_per_point();
+    if super::detail::navigate_gesture(app, ui, resp, canvas, img, native) {
+        app.compare_hold_until = ui.input(|i| i.time) + crate::region::HOLD_SECS;
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(crate::region::HOLD_SECS));
+    } else if resp.dragged() {
+        super::detail::pan_image(app, canvas, img, resp.drag_delta());
+    } else if app.ui.tool == "zoom"
+        && resp.clicked()
+        && let Some(at) = resp.interact_pointer_pos().filter(|p| canvas.contains(*p))
+    {
+        ui.ctx().request_repaint();
+        return super::detail::magnifier_click(app, ppp, placement, at);
+    } else {
+        return img;
+    }
+    super::detail::fit_rect(canvas, aspect, app.ui.zoom, native, ppp, app.ui.pan)
+}
+
 /// Draw one photo fitted into `area` (rendered at its display size into `slot`), with its caption
 /// strip below. Returns the image rect and the click/drag response.
 fn photo_tile(
@@ -318,14 +340,8 @@ fn photo_tile(
     let native = super::detail::output_px(&frame);
     let mut img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, app.ui.pan);
     if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) {
-        if super::detail::navigate_gesture(app, ui, &resp, img_area, img, native) {
-            img = super::detail::fit_rect(img_area, aspect, app.ui.zoom, native, ppp, app.ui.pan);
-            // a pinch changes the zoom every frame: no new windows until it is quiet
-            app.compare_hold_until = ui.input(|i| i.time) + crate::region::HOLD_SECS;
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(crate::region::HOLD_SECS));
-        } else if resp.dragged() {
-            super::detail::pan_image(app, img_area, img, resp.drag_delta());
-        }
+        let placement = super::detail::PhotoPlacement { img, canvas: img_area, native, aspect };
+        img = navigate_pane(app, ui, &resp, &placement);
     }
     let zoom = tile_texture_zoom(app, slot, zoom);
     let texture_side = super::detail::texture_side(ui.ctx());
@@ -670,9 +686,9 @@ fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         )
     };
     let panes = [(sel, first, "Select", 0u8), (cand, second, "Candidate", 1u8)];
-    let zoom = app.ui.zoom;
     for (id, r, label, i) in panes {
-        let (img, _, resp) = photo_tile(app, ui, id, Slot::Compare(i), r, label, zoom);
+        // The preceding pane may have changed the linked viewport in this frame.
+        let (img, _, resp) = photo_tile(app, ui, id, Slot::Compare(i), r, label, app.ui.zoom);
         if i == 1 {
             app.image_rect = Some(img);
         }
@@ -681,7 +697,7 @@ fn show_compare(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         {
             app.toast(ui.ctx(), error);
         }
-        if resp.double_clicked() {
+        if resp.double_clicked() && app.ui.tool != "zoom" {
             app.ui.zoom = if app.ui.zoom == Zoom::Fit { Zoom::Percent(100.0) } else { Zoom::Fit };
         }
         super::detail::host::context_menu(ui, &resp, crate::i18n::tr("Compare"), |ui| {
@@ -780,11 +796,10 @@ fn show_reference(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     let area = canvas.shrink(18.0);
     let half = (area.width() - 16.0) / 2.0;
-    let zoom = app.ui.zoom;
     let left = Rect::from_min_size(area.min, vec2(half, area.height()));
     let right = Rect::from_min_size(pos2(area.right() - half, area.top()), vec2(half, area.height()));
-    let (_, _, lresp) = photo_tile(app, ui, r, Slot::Compare(0), left, "Reference", zoom);
-    let (img, _, _) = photo_tile(app, ui, active, Slot::Compare(1), right, "Active", zoom);
+    let (_, _, lresp) = photo_tile(app, ui, r, Slot::Compare(0), left, "Reference", app.ui.zoom);
+    let (img, _, _) = photo_tile(app, ui, active, Slot::Compare(1), right, "Active", app.ui.zoom);
     app.image_rect = Some(img);
     super::detail::host::context_menu(ui, &lresp, crate::i18n::tr("Reference"), |ui| {
         if compare_action(ui, "compare:clearReference", "Clear Reference") {

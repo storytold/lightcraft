@@ -47,7 +47,9 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             crate::widgets::announce_region(ui, egui::accesskit::Role::Toolbar, crate::i18n::tr("Bottom bar"));
             let full = ui.max_rect();
-            let compact_zoom = full.width() < 360.0;
+            // The magnifier takes another 30 points and a 6-point gap. Move the zoom
+            // group into View together: the side rail can leave too little room even for Fit.
+            let compact_zoom = full.width() < 360.0 + 30.0 + 6.0;
             let right_start = right_side(app, ui, full, compact_zoom);
             let left_rect = Rect::from_min_max(full.min, pos2((right_start - 12.0).max(full.left()), full.bottom()));
             let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
@@ -329,28 +331,10 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
         if icon_button(&mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, true, "Filmstrip (/)").clicked() {
             let _ = app.run("view.filmstrip", json!({}));
         }
-        child.add_space(10.0);
-        let zoom_label = match app.ui.zoom {
-            Zoom::Fit => "Fit".to_string(),
-            Zoom::Fill => "Fill".to_string(),
-            Zoom::Percent(p) => format!("{p:.0}%"),
-        };
-        let zr = dropdown_face(&mut child, "zoom", crate::i18n::tr(&zoom_label));
-        let mut zoom_pick = None;
-        if !measuring(&child) {
-            Menu::new(crate::i18n::tr("Zoom")).id_salt("zoom-menu").values().opened_by(&zr, Trigger::Click).show(&mut child, |ui, _| {
-                for &(label, z) in ZOOM_MENU {
-                    if value_row(ui, ("zoom", label), crate::i18n::tr(label), app.ui.zoom == z) {
-                        zoom_pick = Some(z);
-                    }
-                }
-            });
-        }
-        if let Some(z) = zoom_pick {
-            app.ui.zoom = z;
-            app.ui.pan = (0.5, 0.5);
-        }
         if !compact_zoom {
+            child.add_space(10.0);
+            zoom_tool_button(app, &mut child);
+            zoom_selector(app, &mut child);
             child.add_space(6.0);
             let cz = dropdown_face(&mut child, "clickZoom", &crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100));
             let mut ratio = None;
@@ -383,6 +367,49 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
         }
     }
     if child.min_rect().width() > 0.0 { child.min_rect().left() } else { full.right() }
+}
+
+fn zoom_selector(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let label = match app.ui.zoom {
+        Zoom::Fit => "Fit".to_string(),
+        Zoom::Fill => "Fill".to_string(),
+        Zoom::Percent(p) => format!("{p:.0}%"),
+    };
+    let opener = dropdown_face(ui, "zoom", crate::i18n::tr(&label));
+    let mut pick = None;
+    if !measuring(ui) {
+        Menu::new(crate::i18n::tr("Zoom")).id_salt("zoom-menu").values().opened_by(&opener, Trigger::Click).show(ui, |ui, _| {
+            pick = zoom_rows(app.ui.zoom, ui);
+        });
+    }
+    if let Some(params) = pick {
+        let _ = app.run("view.navigate", params);
+    }
+}
+
+fn zoom_rows(current: Zoom, ui: &mut egui::Ui) -> Option<serde_json::Value> {
+    let mut pick = None;
+    for &(label, zoom) in ZOOM_MENU {
+        if value_row(ui, ("zoom", label), crate::i18n::tr(label), current == zoom) {
+            pick = Some(json!({"zoom": zoom, "pan": [0.5, 0.5]}));
+        }
+    }
+    pick
+}
+
+fn zoom_tool_command(app: &LightcraftApp) -> &'static str {
+    if app.ui.tool == "zoom" { "tool.none" } else { "tool.zoom" }
+}
+
+fn zoom_tool_button(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    if icon_button(ui, "zoomTool", Icon::Search, vec2(30.0, 30.0), app.ui.tool == "zoom", app.session.active().is_some(), "Zoom Tool")
+        .on_hover_text(crate::i18n::tr(
+            "Click to toggle zoom; drag right to zoom in, left to zoom out. Shift-drag also zooms without this tool. Hold Space and drag to pan.",
+        ))
+        .clicked()
+    {
+        let _ = app.run(zoom_tool_command(app), json!({}));
+    }
 }
 
 /// Whether this pass draws nothing the user can reach: a sizing or measuring run publishes no
@@ -527,7 +554,7 @@ fn sort_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
 }
 
 /// The compact bar's View menu hanging from the view button `opener`: the view modes, then Sort and
-/// (when it is not on the bar) Click zoom as submenus.
+/// (when they do not fit on the bar) the magnifier and click zoom ratio.
 fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response, compact_zoom: bool, enabled: bool) {
     if measuring(ui) {
         return;
@@ -545,6 +572,18 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
         Divider::horizontal().show(ui);
         Menu::submenu_row_enabled(ui, crate::i18n::tr("Sort"), enabled, |ui, _| sort_rows(app, ui, enabled, &mut pick));
         if compact_zoom && matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
+            let tool = MenuItem::new(crate::i18n::tr("Zoom Tool"))
+                .id_salt("zoom-tool")
+                .check(app.ui.tool == "zoom")
+                .enabled(enabled && app.session.active().is_some());
+            if tool.show(ui).ran && !measuring(ui) {
+                pick = Some((zoom_tool_command(app), json!({})));
+            }
+            Menu::submenu_row_enabled(ui, crate::i18n::tr("Zoom"), enabled, |ui, _| {
+                if let Some(params) = zoom_rows(app.ui.zoom, ui) {
+                    pick = Some(("view.navigate", params));
+                }
+            });
             let label = crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom / 100);
             Menu::submenu_row_enabled(ui, label, enabled, |ui, _| {
                 if let Some(params) = click_zoom_rows(app.ui.click_zoom, ui) {
@@ -632,7 +671,8 @@ mod visual_regressions {
     fn bottom_bar_controls_do_not_overlap_in_narrow_canvas() {
         // Grid widths 450–470 leave 270–290 points after the Second Window button,
         // where the full view/sort row used to run into the thumbnail slider.
-        for width in [280.0, 400.0, 450.0, 460.0, 470.0, 471.0, 480.0, 600.0, 1000.0] {
+        // A 280-point window with the side rail showing leaves a 232-point bar.
+        for width in [232.0, 280.0, 400.0, 420.0, 450.0, 460.0, 470.0, 471.0, 480.0, 600.0, 1000.0] {
             for view in [
                 ViewMode::PhotoGrid,
                 ViewMode::SquareGrid,

@@ -165,6 +165,32 @@ unnamed was in the way.
 Not done: brush strokes and red-eye ellipses still need a pointer. Nobody has tried the app with
 a real screen reader on any platform yet.
 
+## Zoom Tool and scrub navigation
+
+The magnifying-glass button beside the zoom selector is a standard named, focusable toggle
+button ("Zoom Tool"); Tab reaches it and Enter selects or puts down the tool. The name and
+help text use the translation system, with English fallback. The existing zoom menu and zoom
+commands provide a keyboard alternative to dragging.
+
+In Detail, Compare and Reference, primary-drag right enlarges the displayed photo and left
+shrinks it. Shift-drag temporarily uses the same scrub without selecting the tool. Scale is
+measured from the original press, so reversing does not accumulate drift. Percent zoom below
+Fit stays a percent, including when a small photo's Fit exceeds 800%; the normal maximum zoom
+still applies. The pressed image point stays at the press position where pan bounds permit;
+axes smaller than the viewport remain centred.
+
+A click toggles Fit and the chosen click-zoom ratio around the clicked point, independently
+of keyboard Zoom to Focus Point. Compare keeps its pane selection behavior and linked viewport;
+Reference keeps the active edit target. Clicks, scrub and pan use `view.navigate`; `tool.zoom`
+selects the tool through the registered command interface. This changes viewport coordinates,
+not original-image retention, decode budgets or Compare source policy (#1156).
+
+Space uses the existing temporary hand and quick-tap timing, not a separate shortcut state
+machine. Middle-button pan in Detail, tool-owned editing gestures, wheel and pinch retain
+their existing behavior. Regression coverage includes below-Fit direction and reversal,
+small-photo Fit above 800%, off-centre click anchors, Space/middle-button pan and a keyboard
+AccessKit focus/pressed-state test. These tests do not establish platform screen-reader delivery.
+
 ## Reference view lifecycle
 
 Escape leaves Reference for Detail, preserving the active photo and its edits; a second Escape
@@ -187,6 +213,7 @@ establish OS keyboard delivery or cross-platform acceptance.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-21 | patch | Zoom Tool: below-Fit scrub coordinates, anchored command-based navigation in Detail/Compare/Reference, and keyboard focus/pressed-state coverage; original-image policy and existing shortcuts unchanged |
 | 2026-11-29 | patch | Settings ▸ General: Language is a boxed dropdown (as Export ▸ Resize to is) and When importing a Lightroom catalog a dropdown, instead of rows of buttons |
 | 2026-11-25 | patch | Export dialog: Format, Amount and Metadata are a dropdown beside their label, and Color space and Sharpen a boxed dropdown as Resize to is, instead of rows of buttons; the dialog keeps its width |
 | 2026-11-09 | minor | Add to Album follows the sidebar folder order on both menus (#3525). Deep branches are bounded, user names stay literal, and the control menu tree documents its optional submenu ID. Ranked gaps and feature counts are unchanged. |

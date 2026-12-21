@@ -676,6 +676,7 @@ fn pick_actual_frozen_native_focus_order_with_only_pick_insertion() {
                 "icon:autoAdvance",
                 "icon:beforeAfter",
                 "icon:filmstrip",
+                "icon:zoomTool",
                 "dropdown:zoom",
                 "dropdown:clickZoom",
                 "icon:secondWindow",

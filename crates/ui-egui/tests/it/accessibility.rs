@@ -47,6 +47,51 @@ fn harness(view: ViewMode, right: RightPanel) -> Harness<'static, LightcraftApp>
     h
 }
 
+/// Tab reaches the magnifier's real focus stop; Enter toggles it without losing focus or changing view.
+#[test]
+fn zoom_tool_keyboard_activation_keeps_real_focus_and_pressed_state() {
+    use egui::accesskit::Toggled;
+
+    let mut h = harness(ViewMode::Detail, RightPanel::None);
+    h.state_mut().ui.left_panel = false;
+    h.state_mut().ui.filmstrip = false;
+    h.state_mut().ui.language = lightcraft_ui_egui::i18n::Locale::Fr;
+    h.run_steps(3);
+    let name = lightcraft_ui_egui::i18n::tr("Zoom Tool").to_owned();
+    let focused = |h: &Harness<'_, LightcraftApp>| {
+        h.root()
+            .children_recursive()
+            .map(|node| node.accesskit_node())
+            .any(|node| node.role() == Role::Button && node.label().as_deref() == Some(name.as_str()) && node.is_focused())
+    };
+    for _ in 0..128 {
+        if focused(&h) {
+            break;
+        }
+        h.key_press(egui::Key::Tab);
+        h.run_steps(1);
+    }
+    assert!(focused(&h), "Tab must reach the named Zoom Tool button, not only a painted highlight");
+    for key in [egui::Key::Enter, egui::Key::Space] {
+        for selected in [true, false] {
+            let zoom = h.state().ui.zoom;
+            h.key_press(key);
+            h.run_steps(2);
+            assert_eq!(h.state().ui.tool == "zoom", selected);
+            assert_eq!(h.state().ui.view, ViewMode::Detail);
+            assert_eq!(h.state().ui.zoom, zoom, "the focused button owns Space, not the view's zoom shortcut");
+            assert!(focused(&h), "selecting and putting down the tool keeps keyboard focus on its button");
+            let pressed = h
+                .root()
+                .children_recursive()
+                .map(|node| node.accesskit_node())
+                .find(|node| node.role() == Role::Button && node.label().as_deref() == Some(name.as_str()))
+                .and_then(|node| node.toggled());
+            assert_eq!(pressed, Some(if selected { Toggled::True } else { Toggled::False }));
+        }
+    }
+}
+
 fn interactive(role: Role) -> bool {
     matches!(
         role,

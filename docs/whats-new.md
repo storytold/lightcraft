@@ -53,6 +53,17 @@
   compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### Zoom Tool and scrub zoom
+- Select the magnifying-glass button beside the zoom selector, or Window → Tools → Zoom Tool.
+  Drag right to zoom in, left to zoom out, around the point where you pressed. Shift-drag uses the
+  same gesture without selecting the tool. A percent below Fit stays a percent instead of snapping
+  to Fit, including for small photos whose Fit magnification exceeds 800%.
+- Click to toggle Fit and the chosen click-zoom ratio in Detail, Compare or Reference. Linked
+  panes keep their existing selection and original-image handling. Hold Space and drag to pan;
+  the existing temporary hand and middle-button Detail pan are unchanged.
+- Tab reaches the named Zoom Tool button; Enter selects it or puts it away. The zoom menu and
+  existing zoom commands remain available without dragging.
+
 ### A key for Constrain Crop
 - In Help ▸ Keyboard Shortcuts, enable **Show commands without a shortcut** to assign a key to Constrain Crop.
   The key toggles the setting and announces its new state even with the Geometry panel closed. Scripts can run
