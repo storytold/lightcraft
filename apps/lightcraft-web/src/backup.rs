@@ -149,7 +149,7 @@ pub fn valid_hash(h: &str) -> bool {
 pub fn unsaved_refusal(unsaved: Option<(usize, &str)>) -> Option<String> {
     let (ops, why) = unsaved?;
     let source = if ops == 1 {
-        "Backup not started: one change could not be saved to browser storage yet ({error}), so the backup may miss recent changes. Free up storage space and retry once saving succeeds."
+        "Backup not started: {count} change could not be saved to browser storage yet ({error}), so the backup may miss recent changes. Free up storage space and retry once saving succeeds."
     } else {
         "Backup not started: {count} changes could not be saved to browser storage yet ({error}), so the backup may miss recent changes. Free up storage space and retry once saving succeeds."
     };
