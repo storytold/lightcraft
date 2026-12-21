@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use crate::opened_folder::OpenedFolder;
 
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
 /// A flat namespace of named files with the few operations the journal needs.
 pub trait Store: Send {
     /// The whole file, or `None` if it doesn't exist.
@@ -207,6 +210,49 @@ impl FsStore {
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
     }
+
+    pub(crate) fn matches_file_with(&self, name: &str, bytes: &[u8], after_match: impl FnOnce()) -> io::Result<Option<bool>> {
+        use std::io::Read;
+
+        self.folder.check()?;
+        let path = self.path(name);
+        let len = bytes.len() as u64;
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() && m.len() == len => {}
+            Ok(_) => return Ok(Some(false)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+
+        // A link or pipe could have taken the name since the metadata check.
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = match options.open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(false)),
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Some(false)),
+            Err(e) => return Err(e),
+        };
+        let m = file.metadata()?;
+        if !m.is_file() || m.len() != len {
+            return Ok(Some(false));
+        }
+        let mut data = Vec::new();
+        (&file).take(len.saturating_add(1)).read_to_end(&mut data)?;
+        if data != bytes {
+            return Ok(Some(false));
+        }
+        after_match();
+        self.folder.check()?;
+        check_held_file(&path, &file, "the matching catalog file was replaced")?;
+        Ok(Some(true))
+    }
+
     /// The log thread, when it writes `name`.
     #[cfg(not(target_arch = "wasm32"))]
     fn log_for(&self, name: &str) -> Option<&crate::log_writer::LogWriter> {
@@ -254,20 +300,46 @@ pub(crate) fn create_staging(tmp: &std::path::Path) -> io::Result<std::fs::File>
 /// belong to another save. Holding `file` also prevents Unix inode reuse while comparing it.
 pub(crate) fn check_staging(folder: &OpenedFolder, path: &Path, file: &std::fs::File) -> io::Result<()> {
     folder.check()?;
+    // Ordinary snapshots and log writes also support Windows shares without file IDs.
+    #[cfg(windows)]
+    {
+        let _ = file;
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(io::Error::other("the snapshot staging file was replaced"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    check_held_file(path, file, "the snapshot staging file was replaced")
+}
+
+/// Check that `path` still names the regular file held open by the caller.
+pub(crate) fn check_held_file(path: &Path, file: &std::fs::File, replaced: &'static str) -> io::Result<()> {
     let named = std::fs::symlink_metadata(path)?;
     if !named.is_file() {
-        return Err(io::Error::other("the snapshot staging file was replaced"));
+        return Err(io::Error::other(replaced));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let held = file.metadata()?;
         if (held.dev(), held.ino()) != (named.dev(), named.ino()) {
-            return Err(io::Error::other("the snapshot staging file was replaced"));
+            return Err(io::Error::other(replaced));
         }
     }
-    #[cfg(not(unix))]
-    let _ = file; // Folder/file identity on Windows remains outside this Unix mitigation.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use winapi_util::file::information;
+
+        let named = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+        let (held, named) = (information(file)?, information(&named)?);
+        if held.file_index() == 0 || (held.volume_serial_number(), held.file_index()) != (named.volume_serial_number(), named.file_index()) {
+            return Err(io::Error::other(replaced));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = file;
     Ok(())
 }
 
@@ -336,41 +408,7 @@ impl Store for FsStore {
     }
 
     fn matches_file(&mut self, name: &str, bytes: &[u8]) -> io::Result<Option<bool>> {
-        use std::io::Read;
-
-        let path = self.path(name);
-        let len = bytes.len() as u64;
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.is_file() && m.len() == len => {}
-            Ok(_) => return Ok(Some(false)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        }
-
-        // A link or pipe could have taken the name since the metadata check.
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        #[cfg(windows)]
-        {
-            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-            std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, FILE_FLAG_OPEN_REPARSE_POINT);
-        }
-        let file = match options.open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(false)),
-            #[cfg(unix)]
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(Some(false)),
-            Err(e) => return Err(e),
-        };
-        let m = file.metadata()?;
-        if !m.is_file() || m.len() != len {
-            return Ok(Some(false));
-        }
-        let mut data = Vec::new();
-        file.take(len.saturating_add(1)).read_to_end(&mut data)?;
-        Ok(Some(data == bytes))
+        self.matches_file_with(name, bytes, || {})
     }
 
     fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {

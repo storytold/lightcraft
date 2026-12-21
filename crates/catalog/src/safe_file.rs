@@ -139,8 +139,6 @@ pub fn sync_dir(dir: &Path) {
 pub(crate) fn write_new_with(folder: &crate::OpenedFolder, path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
     use std::io::{Read, Seek};
 
-    use crate::store::check_staging;
-
     folder.check()?;
     let (tmp, mut file) = create_temp(path, false)?;
     let published = (|| {
@@ -158,15 +156,36 @@ pub(crate) fn write_new_with(folder: &crate::OpenedFolder, path: &Path, fill: &m
         if read != n || read_back.checksum.finalize() != checksum {
             return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
         }
-        check_staging(folder, &tmp, &file)?;
-        publish_new(&tmp, path)?;
+        check_recovery_stage(folder, &tmp, &file)?;
+        match fs::hard_link(&tmp, path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) => publish_catalog_by_rename(folder, &tmp, &file, path, || {})?,
+        }
         Ok(n)
     })();
     // A hard link leaves the staging name in place. Remove it only while it still names our file.
-    if check_staging(folder, &tmp, &file).is_ok() {
+    if check_recovery_stage(folder, &tmp, &file).is_ok() {
         let _ = fs::remove_file(&tmp);
     }
     published
+}
+
+fn check_recovery_stage(folder: &crate::OpenedFolder, tmp: &Path, file: &File) -> io::Result<()> {
+    folder.check()?;
+    crate::store::check_held_file(tmp, file, "the recovery staging file was replaced")
+}
+
+fn publish_catalog_by_rename(folder: &crate::OpenedFolder, tmp: &Path, file: &File, path: &Path, after_claim: impl FnOnce()) -> io::Result<()> {
+    use crate::store::check_held_file;
+
+    folder.check()?;
+    let reservation = OpenOptions::new().write(true).create_new(true).open(path)?;
+    after_claim();
+    check_recovery_stage(folder, tmp, file)?;
+    check_held_file(path, &reservation, "the catalog file reservation was replaced")?;
+    // A failed rename may leave the reservation behind. Unlinking by name could remove a replacement.
+    fs::rename(tmp, path)
 }
 
 struct ChecksumWriter<W> {
@@ -498,6 +517,29 @@ mod tests {
         assert_eq!(fs::read(staging).unwrap(), b"replacement");
         assert!(!dest.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_fallback_leaves_a_replacement_reservation_alone() {
+        let dir = temp("catalog-reservation-replaced");
+        let folder = crate::OpenedFolder::at(&dir).unwrap();
+        let dest = dir.join("catalog.log.damaged");
+        let (tmp, mut file) = create_temp(&dest, false).unwrap();
+        file.write_all(b"damaged log").unwrap();
+
+        let error = publish_catalog_by_rename(&folder, &tmp, &file, &dest, || {
+            fs::remove_file(&dest).unwrap();
+            fs::write(&dest, b"replacement").unwrap();
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("reservation was replaced"));
+        assert_eq!(fs::read(&dest).unwrap(), b"replacement");
+
+        fs::remove_file(&dest).unwrap();
+        publish_catalog_by_rename(&folder, &tmp, &file, &dest, || {}).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"damaged log");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

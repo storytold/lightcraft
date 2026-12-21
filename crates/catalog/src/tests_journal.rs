@@ -317,6 +317,42 @@ fn retained_logs_skip_dangling_links_and_links_with_matching_bytes() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_matching_retained_log_must_still_be_in_the_opened_folder() {
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("lc-journal-retained-folder-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let dir = root.join("library");
+    let moved = root.join("moved");
+    let mut store = FsStore::open(&dir).unwrap();
+    let note = b"the original folder's owner note";
+    store.folder().vouch(note);
+    let name = "catalog.log.damaged-2";
+    let copy = dir.join(name);
+    let bad = b"damaged log";
+    fs::write(&copy, bad).unwrap();
+    fs::write(dir.join(crate::lock::OWNER), note).unwrap();
+
+    let error = store.matches_file_with(name, bad, || {
+        fs::rename(&dir, &moved).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(&copy, bad).unwrap();
+    });
+    assert!(error.unwrap_err().to_string().contains("was moved or replaced"));
+    assert!(store.matches_file(name, bad).is_err());
+
+    fs::copy(moved.join(crate::lock::OWNER), dir.join(crate::lock::OWNER)).unwrap();
+    assert_eq!(store.matches_file(name, bad).unwrap(), Some(true));
+    let error = store.matches_file_with(name, bad, || {
+        fs::remove_file(&copy).unwrap();
+        fs::write(&copy, bad).unwrap();
+    });
+    assert!(error.unwrap_err().to_string().contains("the matching catalog file was replaced"));
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// A taken name `catalog.log.damaged-<seq>-<n>` (another log's copy) for each `n` in `2..=last`.
 fn take_damaged_names(m: &MemStore, first: &str, last: u32) -> Vec<(String, Vec<u8>)> {
     (2..=last)
