@@ -129,7 +129,7 @@ fn a_profile_that_is_not_loaded_does_not_keep_a_presets_fingerprint() {
     s.open_library(&*lib, true).unwrap();
     let pack = Path::new(&b).parent().unwrap().to_string_lossy().to_string();
     s.execute("profile.import", &json!({"paths": [&pack]})).unwrap();
-    s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [&preset]})).unwrap();
     let gone = id_of(&s, "Portra", "Pack B");
     s.execute("profile.renameImported", &json!({"id": gone, "name": "Portra Warm"})).unwrap();
     let copy = s.lut_profiles.iter().find(|p| p.id == gone).map(|p| p.file.clone()).unwrap();
@@ -139,6 +139,12 @@ fn a_profile_that_is_not_loaded_does_not_keep_a_presets_fingerprint() {
     let again = id_of(&s, "Portra", "Pack B");
     assert_ne!(again, gone, "imported again under a new id");
     assert_eq!(applied(&s), Some(json!(again)), "the loaded profile of the same file");
+    // the profile deleted, the same preset imported again is the one already there (which keeps its fingerprint)
+    s.execute("profile.deleteImported", &json!({"id": again})).unwrap();
+    s.execute("preset.import", &json!({"paths": [&preset]})).unwrap();
+    assert_eq!(s.presets.iter().filter(|p| p.name == "Portra preset").count(), 1, "not added twice");
+    s.execute("profile.import", &json!({"paths": [&pack]})).unwrap();
+    let again = id_of(&s, "Portra", "Pack B");
     // nor does a copy that is read but holds no LUT
     let copy = s.lut_profiles.iter().find(|p| p.id == again).map(|p| p.file.clone()).unwrap();
     std::fs::write(&copy, "not a LUT").unwrap();

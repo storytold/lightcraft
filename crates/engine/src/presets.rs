@@ -394,7 +394,15 @@ impl Session {
         // Every number is keyed as an f64 with -0.0 folded into 0.0: `0` and `0.0` are unequal
         // `Value`s with equal hashes, so a crafted file of them would collide in one bucket.
         // shortcut: integers past 2^53 lose precision in the key, so two such presets are one
-        let key_of = |p: &Preset| (p.name.clone(), p.group.clone(), canonical_numbers(&p.settings));
+        // (the fingerprint of the profile file a preset resolved to isn't part of it: a preset whose profile was deleted
+        // keeps it, and the same preset imported again has none)
+        let key_of = |p: &Preset| {
+            let mut settings = canonical_numbers(&p.settings);
+            if let Some(look) = settings.pointer_mut("/profile/look").and_then(serde_json::Value::as_object_mut) {
+                look.remove(crate::profile_refs::FINGERPRINT);
+            }
+            (p.name.clone(), p.group.clone(), settings)
+        };
         let mut present: HashSet<(String, String, serde_json::Value)> = self.presets.iter().map(key_of).collect();
         // the next suffix to try per generated id, so a batch of clashes doesn't probe from 2 each time
         let mut next_suffix: HashMap<String, u32> = HashMap::new();
