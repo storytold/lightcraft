@@ -88,5 +88,14 @@ pub(crate) fn menu_field(ui: &mut Ui, rect: Rect, salt: impl std::hash::Hash + s
 
 /// [`menu_field`] under a given id (one that must stay what an older face used).
 pub(crate) fn menu_field_with_id(ui: &mut Ui, rect: Rect, id: egui::Id, name: &str, shown: &str) -> Response {
-    MenuFieldFace { common: Common::new(), shown: shown.to_owned() }.id(id).label(name.to_owned()).enabled(ui.is_enabled()).show_at(ui, rect)
+    menu_field_enabled(ui, rect, id, name, shown, true)
+}
+
+/// [`menu_field_with_id`] that is also off while `enabled` is false (a host whose menu is for another photo).
+pub(crate) fn menu_field_enabled(ui: &mut Ui, rect: Rect, id: egui::Id, name: &str, shown: &str, enabled: bool) -> Response {
+    MenuFieldFace { common: Common::new(), shown: shown.to_owned() }
+        .id(id)
+        .label(name.to_owned())
+        .enabled(enabled && ui.is_enabled())
+        .show_at(ui, rect)
 }

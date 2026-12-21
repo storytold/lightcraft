@@ -16,13 +16,7 @@ pub const TITLEBAR_REGION: &str = "region:titlebar";
 /// double-click acts as the system setting says. Made before the bar's widgets so they win the click.
 fn window_handle(ui: &mut egui::Ui, bar: Rect) {
     register(ui, TITLEBAR_REGION, bar);
-    let resp = craft_window::title_bar::empty_area(ui, bar);
-    // A floating dock panel lying over the bar takes the press there, so the window may not move from under it (the
-    // empty area asks egui's layers, which do not hold the framework's floating windows).
-    if ui.ctx().pointer_hover_pos().is_some_and(|p| bar.contains(p) && crate::docking::floating_window_at(ui.ctx(), p)) {
-        let pass = ui.ctx().cumulative_pass_nr();
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("title_bar_window_movable"), (pass, false)));
-    }
+    let resp = crate::title_bar::empty_area(ui, bar);
     crate::widgets::announce(&resp, crate::i18n::tr("Title bar"));
 }
 
@@ -158,6 +152,7 @@ fn filter_button(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, sr: Rec
     if live && active > 0 {
         let c = fr.right_top() + vec2(-3.0, 8.0);
         ui.painter().circle_filled(c, 7.0, t.accent);
+        // drawn inside a 14 pt badge: an exact size, not a type role
         ui.painter().text(c, Align2::CENTER_CENTER, active.to_string(), t.semibold(9.5), t.canvas);
     }
     if fresp.is_some_and(|r| craft::ui::contract::clicked(&r)) {
@@ -246,6 +241,7 @@ fn right_icons(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, full: Rec
         if live && warn {
             let c = r.right_top() + vec2(-5.0, 6.0);
             ui.painter().circle_filled(c, 6.0, t.reject);
+            // drawn inside a 12 pt badge: an exact size, not a type role
             ui.painter().text(c, Align2::CENTER_CENTER, "!", t.semibold(9.5), t.canvas);
             register(ui, "indicator:unsaved", r);
         }

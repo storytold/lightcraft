@@ -1036,6 +1036,8 @@ impl Session {
         static LOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         catalog.revision = LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_add(1) << 32;
         self.catalog = catalog;
+        // nor does a folder's metadata job (dropped here, after the steps that can fail: a library that stays open keeps its job)
+        self.folder_metadata = None;
         // nor do tasks waiting in line carry over: they name the old library's photos and folders
         let dropped = self.activity.library_changed();
         if dropped > 0 {
@@ -1044,6 +1046,8 @@ impl Session {
         // (nothing of the list the last library showed is this one's)
         self.refresh_view();
         self.library_generation = crate::LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.auto_import_seen.clear();
+        self.watched_copies.change_library();
         self.reload_tickets = Default::default();
         for entry in self.undo.iter_mut().chain(self.redo.iter_mut()) {
             self.pending_sidecar_repairs.append(&mut entry.retry_sidecars);
@@ -1062,9 +1066,19 @@ impl Session {
         self.folder_changes = None;
         self.interaction = None;
         self.pending_log.clear();
+        self.place_names.fill_job = None;
         self.selection = Selection::default();
         self.source = LibrarySource::All;
         self.library_folder = None;
+        // what names albums and photos by number means others in another library: no filter
+        // (as after a restart; the view file keeps none), no target album, no photo come from
+        self.filter = Default::default();
+        self.shelved_filter = None;
+        self.target_album = None;
+        self.previous_active = None;
+        self.active_mask = None;
+        self.active_spot = None;
+        self.before.clear();
         if report.created && seed_demo {
             crate::demo::load(self);
             journal.snapshot(&self.catalog)?;
@@ -1089,8 +1103,11 @@ impl Session {
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
         let profiles = on_disk.then(|| dir.join("Profiles"));
-        self.lut_profiles = prefs.lut_profiles;
-        crate::cmd::lut_profiles::register_all(self, profiles.as_deref());
+        // (an id is trusted from here on: one that can't name its copy in Profiles/ is refused, not kept to be written through)
+        let (luts, refused) = crate::cmd::lut_profiles::trusted(prefs.lut_profiles);
+        self.lut_profiles = luts;
+        settings.warnings.extend(refused);
+        settings.warnings.extend(crate::cmd::lut_profiles::register_all(self, profiles.as_deref()));
         self.dcp_profiles = prefs.dcp_profiles;
         crate::cmd::dcp_profiles::register_all(self, profiles.as_deref());
         self.keyword_sets = prefs.keyword_sets;
@@ -1170,6 +1187,8 @@ impl Session {
             self.selection.ids.retain(|id| self.catalog.photo(*id).is_some());
             self.selection.active = self.selection.active.filter(|id| self.catalog.photo(*id).is_some());
         }
+        // the saved view may name an album the library no longer has
+        self.reconcile_view();
         // not on Missing Photos: working that view out checks every original (minutes on a
         // sleeping NAS), and the app checks them in the background once it runs
         if self.selection.active.is_none()
@@ -1481,9 +1500,11 @@ impl Session {
         ops.or(held.map(|(_, why)| why)).or(presets).or(prefs).or(locations).map(|why| (n, why))
     }
 
-    /// Flush everything and write a snapshot (on quit). Ends an open interaction first.
+    /// Flush everything and compact the log into a snapshot (on quit). Ends an open interaction
+    /// first. A large catalog with only a short log keeps the log instead (see
+    /// [`Journal::wants_snapshot_on_close`]): everything is saved, and the next open replays it.
     ///
-    /// The snapshot is written even when appending the queued ops fails: it is a fresh file
+    /// The snapshot is always written when appending the queued ops fails: it is a fresh file
     /// holding everything in memory, so it saves those ops too (the log handle may be the only
     /// thing that's broken). Fails if nothing could be saved (the ops then stay queued), or if
     /// prefs.json still can't be written.
@@ -1505,7 +1526,29 @@ impl Session {
         }
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         let before = lib.journal.seq();
-        let snapshot = lib.journal.snapshot_with_unlogged(&self.catalog, unlogged);
+        let saved = unlogged == 0 && persisted.is_ok();
+        let mut flushed = true;
+        if saved {
+            // a compaction that is under way (the save above may have started it) finishes first:
+            // it empties the log, and the catalog isn't written a second time below
+            if let Err(e) = lib.journal.wait() {
+                log::error!("library: compaction: {e}");
+            }
+            // and what the log's thread was handed is written first: a write it can't make leaves
+            // the records held, which only a snapshot saves (it decides below). A flush that fails
+            // without naming a held record (it timed out, or the thread is gone) leaves the same
+            // doubt: the snapshot is written then too.
+            if let Err(e) = lib.journal.flush() {
+                log::error!("library: the log's records aren't all written: {e}");
+                flushed = false;
+            }
+        }
+        let snapshot = if !saved || !flushed || lib.journal.wants_snapshot_on_close() {
+            lib.journal.snapshot_with_unlogged(&self.catalog, unlogged)
+        } else {
+            // everything is in the log, which is short: the next open replays it
+            Ok(())
+        };
         // (a snapshot that landed holds what the log's thread held)
         lib.log_held = lib.journal.unwritten();
         if unlogged > 0 && lib.journal.seq() == before + unlogged {
@@ -1523,8 +1566,8 @@ impl Session {
             (Err(EngineError::NotSaved(e)), Err(s)) if lib.journal.seq() == before => Err(EngineError::NotSaved(format!("{e}; snapshot: {s}"))),
             (_, Err(s)) => Err(s.into()),
         };
-        // ownership not confirmed yet: the closing snapshot holds its changes now, so it is written
-        // (or the close fails below with what's left unsaved)
+        // ownership not confirmed yet: its changes are on disk now, in the flushed log or in the
+        // closing snapshot (or the close fails below with what's left unsaved)
         if result.is_ok() && !(self.gps_unconfirmed.is_empty() && self.captured_unconfirmed.is_empty()) {
             self.gps_unconfirmed.clear();
             self.captured_unconfirmed.clear();
@@ -1809,6 +1852,33 @@ impl Session {
         note_upgrade_kept(lib);
     }
 
+    /// Protect presets in preferences as well as smart albums in the log. On a
+    /// library that could not upgrade at open, try before changing either one.
+    /// A failed upgrade then leaves the log available for older-format edits.
+    pub(crate) fn prepare_filter_save(&mut self, filter: &lightcraft_catalog::Filter) -> Result<()> {
+        self.prepare_upgrade(|journal| journal.needs_snapshot_for_filter(filter))
+    }
+
+    /// Check before writing DNGs. An unavailable upgrade must not strand later edits in memory.
+    pub(crate) fn prepare_dng_save(&mut self) -> Result<()> {
+        self.prepare_upgrade(Journal::needs_snapshot_for_dng_origin)
+    }
+
+    fn prepare_upgrade(&mut self, needed: impl Fn(&Journal) -> bool) -> Result<()> {
+        if !self.library.as_ref().is_some_and(|lib| needed(&lib.journal)) {
+            return Ok(());
+        }
+        self.persist()?;
+        if let Some(lib) = self.library.as_mut()
+            && needed(&lib.journal)
+        {
+            let saved = snapshot_for_upgrade(&mut lib.journal, &self.catalog, 0, self.interaction.as_ref());
+            note_upgrade_kept(lib);
+            saved?;
+        }
+        Ok(())
+    }
+
     /// Compact the log into a snapshot now.
     pub fn compact_library(&mut self) -> Result<()> {
         self.persist()?;
@@ -1825,10 +1895,18 @@ impl Session {
 }
 
 /// The warning for a library opened without its one-program-at-a-time lock (issue #171): its
-/// file system can't lock `catalog.lock` (some network shares). It opens anyway, as documented —
-/// refusing would lock the user out — but the user must learn that a second program could open it.
+/// file system can't lock `catalog.lock` (some network shares), or a link or a folder is at that
+/// name (issue #2552). It opens anyway, as documented — refusing would lock the user out — but the
+/// user must learn that a second program could open it, and in the second case what to remove.
 fn unlocked_warning(lock: Option<&LibraryLock>) -> Option<String> {
-    lock.filter(|l| !l.held()).map(|_| {
+    lock.filter(|l| !l.held()).map(|l| {
+        if l.refused_entry() {
+            return "This library is open without protection against a second program: its catalog.lock is a link, a folder \
+                    or something else that isn't a regular file, so LightCraft won't lock it. Remove it and open the library \
+                    again. Until then, use it in one LightCraft app or command at a time, or changes made in one of them can \
+                    be lost."
+                .to_string();
+        }
         "This library could not be locked (its catalog.lock file can't be locked where it is stored, e.g. on some network \
          shares), so it is open without protection against a second program: use it in one LightCraft app or command at \
          a time, or changes made in one of them can be lost."

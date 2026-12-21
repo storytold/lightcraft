@@ -16,8 +16,10 @@ use serde_json::{Value, json};
 
 use crate::LightcraftApp;
 use crate::panels::settings::{check, heading, hint};
+use crate::progress::BACKGROUND_REFRESH;
 use crate::theme::Tokens;
 use crate::widgets::register;
+use craft::theme::TypeRole;
 
 fn measuring(ui: &egui::Ui) -> bool {
     ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
@@ -206,7 +208,7 @@ pub fn setup_banner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(crate::i18n::tr(message)).font(t.font(12.5)).color(t.text_dim));
+            ui.label(RichText::new(crate::i18n::tr(message)).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
             let r = quiet_face_button(ui, "faces:setup", button);
             if r.clicked() {
                 take_step(app, ui.ctx(), step);
@@ -357,7 +359,7 @@ pub fn settings_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     // what is wrong with the user's own catalog (catalog.json in the models folder), if anything
     for e in list["catalog"]["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).take(3) {
-        ui.add(egui::Label::new(RichText::new(format!("catalog.json: {e}")).font(t.font(11.5)).color(t.caution)).wrap());
+        ui.add(egui::Label::new(RichText::new(format!("catalog.json: {e}")).font(Tokens::role(ui, TypeRole::Label)).color(t.caution)).wrap());
     }
     if let Some(d) = all.iter().find(|m| m["role"] == "detector") {
         ui.add_space(4.0);
@@ -398,7 +400,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                         ui.label(RichText::new(crate::i18n::tr("installed")).color(t.text_dim));
                     }
                 });
-                ui.label(RichText::new(licence_line(m)).font(t.font(11.5)).color(if m["licence"]["commercial"] == "yes" {
+                ui.label(RichText::new(licence_line(m)).font(Tokens::role(ui, TypeRole::Label)).color(if m["licence"]["commercial"] == "yes" {
                     t.text_dim
                 } else {
                     t.caution
@@ -414,7 +416,7 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                     None => (speed.map(str::to_string), true),
                 };
                 if let Some(line) = line {
-                    ui.label(RichText::new(line).font(t.font(11.5)).color(if ok { t.text_dim } else { t.caution }));
+                    ui.label(RichText::new(line).font(Tokens::role(ui, TypeRole::Label)).color(if ok { t.text_dim } else { t.caution }));
                 }
                 match (dl_state, dl) {
                     (Some("running"), Some(d)) => {
@@ -428,17 +430,21 @@ fn model_row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, 
                             .label(text)
                             .width(crate::progress::ROW_WIDTH.min(ui.available_width()))
                             .widget(format!("faces:progress:{id}"))
-                            .show(ui);
+                            .show_with_refresh(ui, BACKGROUND_REFRESH);
                     }
                     (Some("done"), _) => {
                         ui.horizontal(|ui| {
                             crate::progress::spinner(ui, 12.0);
-                            ui.label(RichText::new(crate::i18n::tr("Downloaded and checked. Installing…")).font(t.font(11.5)).color(t.text_dim));
+                            ui.label(
+                                RichText::new(crate::i18n::tr("Downloaded and checked. Installing…"))
+                                    .font(Tokens::role(ui, TypeRole::Label))
+                                    .color(t.text_dim),
+                            );
                         });
                     }
                     (Some("failed"), Some(d)) => {
                         let why = crate::panels::denoise::download_failure(d);
-                        ui.add(egui::Label::new(RichText::new(why).font(t.font(11.5)).color(t.caution)).wrap());
+                        ui.add(egui::Label::new(RichText::new(why).font(Tokens::role(ui, TypeRole::Label)).color(t.caution)).wrap());
                     }
                     _ => {}
                 }
@@ -503,7 +509,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     let kind = info["kind"].as_str().unwrap_or("unsupported");
     let file = info["fileName"].as_str().unwrap_or("");
     if kind == "unsupported" {
-        ui.label(RichText::new(crate::i18n::tr("This file cannot be used yet")).font(t.semibold(13.5)).color(t.caution));
+        ui.label(RichText::new(crate::i18n::tr("This file cannot be used yet")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.caution));
         ui.add(
             egui::Label::new(
                 RichText::new(sentence(info["reason"].as_str().unwrap_or("It is not a face recognition model LightCraft understands")))
@@ -516,7 +522,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     }
     let m = &info["model"];
     ui.horizontal(|ui| {
-        ui.label(RichText::new(m["name"].as_str().unwrap_or(file)).font(t.semibold(14.0)).color(t.text));
+        ui.label(RichText::new(m["name"].as_str().unwrap_or(file)).font(Tokens::role(ui, TypeRole::Title)).color(t.text));
         ui.label(RichText::new(mb(info["sizeBytes"].as_u64())).color(t.text_dim));
     });
     if info["alreadyInstalled"] == true {
@@ -538,7 +544,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         );
     }
     let commercial = m["licence"]["commercial"].as_str().unwrap_or("unknown");
-    ui.label(RichText::new(licence_line(m)).font(t.semibold(12.5)).color(if commercial == "yes" { t.text } else { t.caution }));
+    ui.label(RichText::new(licence_line(m)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(if commercial == "yes" { t.text } else { t.caution }));
     let notice = m["licence"]["notice"].as_str().unwrap_or("");
     if !notice.is_empty() {
         ui.add(egui::Label::new(RichText::new(notice).color(t.text_label)).wrap());
@@ -553,7 +559,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
         ui.add_space(2.0);
         ui.label(RichText::new(crate::i18n::tr("LightCraft does not know this model, so it assumed:")).color(t.text_label));
         for a in info["assumptions"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(t.font(12.0)).color(t.text_dim)).wrap());
+            ui.add(egui::Label::new(RichText::new(format!("•  {a}")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim)).wrap());
         }
     }
     if let Some(url) = m["source"].as_str().or(m["licence"]["url"].as_str())
@@ -568,7 +574,7 @@ pub fn model_dialog(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, info
     } else {
         "The model is kept on this computer only. LightCraft never uploads or shares it."
     };
-    ui.label(RichText::new(closing).font(t.font(11.5)).color(t.text_dim));
+    ui.label(RichText::new(closing).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim));
 }
 
 /// Pressing Download: the model's terms first, in the same dialog as a model file. Accepting them starts the download;
@@ -756,7 +762,7 @@ pub fn name_editor(
                     outcome = Editor::Setup;
                 }
             }
-            ui.label(RichText::new(crate::i18n::tr("Enter to confirm, Esc to cancel")).font(t.font(11.0)).color(t.text_dim));
+            ui.label(RichText::new(crate::i18n::tr("Enter to confirm, Esc to cancel")).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim));
         });
     });
     // A press on the box's own buttons (the offer to set recognition up, a suggestion) takes the keyboard from the field
@@ -816,16 +822,26 @@ pub fn pump_ui_input(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
 /// Worker results and pacing on monotonic deadlines; safe while hidden.
 pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     watch_downloads(app, ctx);
-    if now < app.caches.faces_next_pump {
+    let (pace, in_front) = scan_pace(app, ctx, now);
+    // Let input change the worker limit and collect the last result straight away.
+    if now < app.caches.faces_next_pump && pace == app.caches.faces_pace && !app.session.face_scan_drained() {
+        schedule_scan(app, ctx);
         return;
     }
-    let (pace, in_front) = scan_pace(app, ctx, now);
     app.caches.faces_pace = pace;
     app.caches.faces_in_front = in_front;
-    let Ok(v) = app.session.execute("faces.pump", &json!({"pace": pace})) else { return };
+    let Ok(v) = app.session.execute("faces.pump", &json!({"pace": pace, "refillMs": BACKGROUND_REFRESH.as_millis()})) else { return };
+    let was_active = app.caches.faces_active;
+    let was_pending = app.caches.faces_pending > 0;
     app.caches.faces_active = v["active"] == true;
     app.caches.faces_indexed = v["indexedFaces"].as_u64().unwrap_or(0);
     app.caches.faces_pending = v["pendingPhotos"].as_u64().unwrap_or(0);
+    app.caches.faces_orders_done = v["ordersDone"].as_u64().unwrap_or(0);
+    app.caches.faces_ordering = v["ordering"] == true;
+    // the inactive answer has no count; the engine's stays where it was, so keep ours (0 would read as an edit)
+    if let Some(n) = v["scanRevisions"].as_u64() {
+        app.caches.faces_scan_revisions = n;
+    }
     let save_error = v["saveError"].as_str().map(str::to_string);
     if save_error != app.caches.faces_save_error {
         if let Some(msg) = &save_error {
@@ -836,26 +852,27 @@ pub fn pump_background(app: &mut LightcraftApp, ctx: &egui::Context, now: f64) {
     // the progress bar's whole: the most photos that were left at once since the scan last finished (the engine keeps
     // it, so Settings and the activity stack agree)
     app.caches.faces_peak = v["peak"].as_u64().unwrap_or(0);
-    // Frames are drawn only when something asks for one, so nothing here wakes the window needlessly: while there is work it
-    // asks to be called again in 50 ms (the progress in Settings, the next photos for the workers); with recognition on and
-    // nothing to do it looks again every few seconds (a few wake-ups a minute); with recognition off it asks for nothing
-    // (and is called on every frame, which is cheap: whatever makes a frame, such as switching recognition on, is seen at once).
-    let busy = app.caches.faces_active && (app.caches.faces_pending > 0 || v["inFlight"].as_u64().unwrap_or(0) > 0);
-    let wait = match (busy, app.caches.faces_active) {
-        (true, _) => Some(0.05),
-        (false, true) => Some(5.0),
-        (false, false) => None,
-    };
+    // Repaint when the scan ends or fails so background preparation can plan its deferred view.
+    if (was_pending && app.caches.faces_pending == 0) || (was_active && !app.caches.faces_active) {
+        ctx.request_repaint();
+    }
+    // Take results sooner when something else is already drawing frames, including
+    // while the last batch is still running.
     app.caches.faces_next_pump = now
-        + if busy {
+        + if app.caches.faces_pending > 0 || app.caches.faces_ordering {
             0.05
         } else if app.caches.faces_active {
             1.0
         } else {
             0.0
         };
-    if let Some(secs) = wait {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(secs));
+    schedule_scan(app, ctx);
+}
+
+fn schedule_scan(app: &LightcraftApp, ctx: &egui::Context) {
+    if app.caches.faces_active {
+        let delay = if app.caches.faces_pending > 0 || app.caches.faces_ordering { BACKGROUND_REFRESH } else { std::time::Duration::from_secs(5) };
+        ctx.request_repaint_after(delay);
     }
 }
 
@@ -911,7 +928,7 @@ fn watch_downloads(app: &mut LightcraftApp, ctx: &egui::Context) {
         app.ui.status = text;
         app.toast(ctx, toast);
     }
-    ctx.request_repaint_after(std::time::Duration::from_millis(120));
+    ctx.request_repaint_after(BACKGROUND_REFRESH);
 }
 
 #[cfg(test)]

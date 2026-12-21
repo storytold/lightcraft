@@ -5,6 +5,7 @@ use super::{
 };
 use super::{Histogram, Slot};
 use crate::panels::detail::host;
+use craft::theme::TypeRole;
 
 // ------------------------------------------------------------------------------ tone curve
 
@@ -172,7 +173,7 @@ fn param_drag(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, resp: &egui::
         && let Some(v) = set.and_then(|(s_id, v)| (s_id == id).then_some(v)).or_else(|| controls::get(d, id))
     {
         let name = controls::find(id).map_or("", |s| s.label);
-        ui.painter().text(r.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, format!("{name} {v:.0}"), t.font(11.0), t.text_dim);
+        ui.painter().text(r.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, format!("{name} {v:.0}"), Tokens::role(ui, TypeRole::Caption), t.text_dim);
     }
 }
 
@@ -210,7 +211,7 @@ fn show_curve_input_histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Ph
     let label = ui
         .horizontal(|ui| {
             ui.add_space(crate::widgets::PANEL_LEFT);
-            ui.label(RichText::new(crate::i18n::tr(status)).small().color(t.text_label))
+            ui.label(RichText::new(crate::i18n::tr(status)).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_label))
         })
         .inner;
     if live {
@@ -300,6 +301,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         crate::widgets::register_response("curve", r, &out.response);
         host::context_menu(ui, &out.response, crate::i18n::tr("Tone Curve"), |ui| curve_reset_menu(app, ui, &ch));
     }
+    let caption = Tokens::role(ui, TypeRole::Caption);
     let p = ui.painter();
     p.rect_filled(r, 2.0, t.canvas);
     if let Some(hist) = input_histogram {
@@ -386,7 +388,7 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
             r.left_top() + vec2(6.0, 4.0),
             egui::Align2::LEFT_TOP,
             format!("{} / {}", (q.x * 255.0).round(), (q.y * 255.0).round()),
-            t.font(11.0),
+            caption,
             t.text_dim,
         );
     }
@@ -436,7 +438,10 @@ pub(super) fn curve_editor(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Photo
         && let Some(q) = resp.interact_pointer_pos()
         && nearest(q).is_none_or(|(_, dist)| dist >= 10.0)
     {
-        let (x, y) = from_screen(q);
+        // the new point goes on the curve at the clicked x, as in Lightroom Classic: adding a
+        // point doesn't change the curve until it is dragged
+        let (x, _) = from_screen(q);
+        let y = curve.eval(x).clamp(0.0, 1.0);
         new_pts = with_point(&pts, x, y).map(|(_, v)| v);
     }
     if let Some(v) = new_pts {
@@ -461,7 +466,7 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
     let t = Tokens::get(ui.ctx());
     egui::Frame::NONE.inner_margin(crate::widgets::panel_row(ui)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(crate::i18n::tr("Point Curve")).font(t.font(12.0)).color(t.text_label));
+            ui.label(RichText::new(crate::i18n::tr("Point Curve")).font(Tokens::role(ui, TypeRole::Label)).color(t.text_label));
             let current = matching_preset(&app.session, &d.curve);
             let builtin = current.as_ref().is_none_or(|name| all_presets(&app.session).iter().any(|p| p.builtin && &p.name == name));
             let label = crate::i18n::builtin_label(current.as_deref().unwrap_or("Custom"), builtin);
@@ -549,7 +554,11 @@ fn curve_footer(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings)
                             let _ = app.run("file.exportCurvePresets", json!({}));
                         }
                         if presets.iter().any(|p| !p.builtin) {
-                            ui.label(RichText::new(crate::i18n::tr("Right-click a preset to delete it")).font(t.font(11.0)).color(t.text_dim));
+                            ui.label(
+                                RichText::new(crate::i18n::tr("Right-click a preset to delete it"))
+                                    .font(Tokens::role(ui, TypeRole::Caption))
+                                    .color(t.text_dim),
+                            );
                         }
                     });
                 ui.data_mut(|d| {

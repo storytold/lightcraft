@@ -51,6 +51,12 @@ fn click(h: &mut Headless, at: Pos2, button: egui::PointerButton) {
 }
 
 fn drag(h: &mut Headless, a: Pos2, b: Pos2) {
+    press_and_move(h, a, b);
+    release(h, b);
+}
+
+/// The first half of [`drag`]: pressed at `a` and carried to `b`, not released.
+fn press_and_move(h: &mut Headless, a: Pos2, b: Pos2) {
     h.app.synthetic.push(egui::Event::PointerMoved(a));
     h.step();
     h.app.synthetic.push(egui::Event::PointerButton {
@@ -64,6 +70,9 @@ fn drag(h: &mut Headless, a: Pos2, b: Pos2) {
         h.app.synthetic.push(egui::Event::PointerMoved(a + (b - a) * (i as f32 / 10.0)));
         h.step();
     }
+}
+
+fn release(h: &mut Headless, b: Pos2) {
     h.app.synthetic.push(egui::Event::PointerButton {
         pos: b,
         button: egui::PointerButton::Primary,
@@ -269,11 +278,43 @@ fn opening_another_library_forgets_the_saved_location_state() {
     m.renaming = Some((id, "Home".into()));
     m.active_pin_photo = Some(lightcraft_catalog::PhotoId(1));
     m.private_view_shown.push((id, 1, 2));
+    // photos carried from the filmstrip when the library changes (their ids are this library's)
+    h.app.ui.dragging_photos = Some(vec![1]);
     let r = h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()}));
     assert!(r.is_ok(), "{r:?}");
+    assert!(h.app.ui.dragging_photos.is_none(), "the carried photos are let go: no saved location of the new library takes them");
     let m = &h.app.ui.map;
     assert!(m.active_location.is_none() && m.confirm_delete.is_none() && m.renaming.is_none() && m.active_pin_photo.is_none());
     assert!(m.private_view_shown.is_empty(), "the Map view's Show Map approvals are for the library they were given in");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Given a location row carried in library A, When library B (with the same ids) is opened and the
+/// row is let go over B's folder, Then B's location stays where it was.
+#[test]
+fn a_row_carried_into_another_library_moves_nothing_there() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-map-row-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let add = |h: &mut Headless| {
+        let folder = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+        let home = h.app.run("map.location.add", json!({"name": "Home", "lat": 48.86, "lon": 2.33})).unwrap()["id"].as_u64().unwrap();
+        frames(h, 3);
+        (folder, home)
+    };
+    let (_, home) = add(&mut h);
+    let at = widget(&h, &format!("map:location:{home}")).expect("Home listed").center();
+    press_and_move(&mut h, at, at + egui::vec2(30.0, 0.0));
+    let r = h.app.run("app.openLibrary", json!({"path": dir.join("second").to_string_lossy()}));
+    assert!(r.is_ok(), "{r:?}");
+    let (folder, same) = add(&mut h);
+    assert_eq!(same, home, "the other library's location has the same id");
+    let onto = widget(&h, &format!("map:folder:{folder}")).expect("Trips listed").center();
+    h.app.synthetic.push(egui::Event::PointerMoved(onto));
+    h.step();
+    release(&mut h, onto);
+    assert_eq!(folder_of(&h, same), None, "the row carried from the other library moved nothing");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -343,10 +384,20 @@ fn rows_move_into_folders_by_drag_and_drop_or_move_to() {
     let at = row(&h, &format!("map:move:{trips}"));
     click(&mut h, at, egui::PointerButton::Primary);
     assert_eq!(folder_of(&h, home), Some(trips), "moved from the menu");
-    // a folder dropped on itself: refused, nothing changes
+    // a folder dropped on itself: the drag starts, and letting go does nothing (no write, no toast)
+    let before = (h.app.session.map.locations.folders().to_vec(), h.app.session.map.locations.list().to_vec());
+    let revision = h.app.session.map.locations.revision();
+    h.app.ui.toast = None;
     let at = row(&h, &format!("map:folder:{trips}"));
-    drag(&mut h, at, at + egui::vec2(30.0, 0.0));
-    assert_eq!(h.app.session.map.locations.folder(trips).and_then(|f| f.parent), None);
+    let onto = at + egui::vec2(30.0, 0.0);
+    press_and_move(&mut h, at, onto);
+    let carried = egui::DragAndDrop::payload::<(u64, crate::panels::map::locations::Moving)>(&h.view.ctx);
+    assert_eq!(carried.map(|p| p.1), Some(crate::panels::map::locations::Moving::Folder(trips)), "the folder is being dragged");
+    release(&mut h, onto);
+    assert!(h.app.ui.toast.is_none(), "no error: {:?}", h.app.ui.toast);
+    assert_eq!(h.app.session.map.locations.revision(), revision, "nothing was written");
+    let after = (h.app.session.map.locations.folders().to_vec(), h.app.session.map.locations.list().to_vec());
+    assert_eq!(after, before, "the tree is unchanged");
 }
 
 /// Given a folder picked inside a closed folder, both closed, When `+` makes a location, Then it
@@ -533,6 +584,47 @@ fn an_album_picked_in_the_map_view_becomes_the_pins() {
     assert_eq!(h.app.run("map.showAlbums", json!({"on": false})).unwrap()["on"], false);
 }
 
+/// Given the Library sidebar shown left of the Map view and photo counts on, When the Map view's
+/// Albums section lists an album whose name fits, Then the name is drawn whole there.
+#[test]
+fn the_map_views_album_rows_keep_a_fitting_name_beside_the_sidebar() {
+    let (mut h, _) = demo([1200.0, 1400.0]);
+    let name = "Summer Trip";
+    h.app.run("album.create", json!({"name": name})).unwrap();
+    h.app.ui.show_counts = true;
+    h.app.ui.left_panel = true;
+    h.app.run("map.showAlbums", json!({"on": true})).unwrap();
+    frames(&mut h, 4);
+    let sidebar = widget(&h, "panel:left_panel").expect("the sidebar is shown");
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    let whole = h.view.painted_shapes().into_iter().any(|shape| match shape {
+        egui::epaint::Shape::Text(t) if t.pos.x > sidebar.right() && t.pos.x < canvas.left() => {
+            let drawn: String = t.galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect();
+            drawn == name
+        }
+        _ => false,
+    });
+    assert!(whole, "the album's name is drawn whole in the Map view's list");
+}
+
+/// Given the Library sidebar hidden, When an album is dragged onto a folder in the Map view's
+/// Albums section, Then it moves into the folder (the drag is adopted without the sidebar).
+#[test]
+fn an_album_dragged_in_the_map_view_moves_without_the_sidebar() {
+    let (mut h, _) = demo([1200.0, 1400.0]);
+    let folder = h.app.run("album.create", json!({"name": "Trips", "folder": true})).unwrap()["id"].as_u64().unwrap();
+    let album = h.app.run("album.create", json!({"name": "Loose"})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.left_panel = false;
+    h.app.run("map.showAlbums", json!({"on": true})).unwrap();
+    frames(&mut h, 3);
+    assert!(widget(&h, "panel:left_panel").is_none(), "the sidebar is hidden");
+    let from = widget(&h, &format!("source:album:{album}")).expect("the album row").center();
+    let to = widget(&h, &format!("source:folder:{folder}")).expect("the folder row").center();
+    drag(&mut h, from, to);
+    let parent = h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).and_then(|a| a.parent);
+    assert_eq!(parent, Some(lightcraft_catalog::AlbumId(folder)), "the album went into the folder");
+}
+
 /// Given Europe holding France holding Paris, both closed, When the Europe row has the focus,
 /// Then Right opens it and then goes into it, down to Paris, Enter goes to Paris, Left goes back
 /// to France and closes it, Up reaches Europe, and F2 renames it: keys only.
@@ -572,6 +664,53 @@ fn the_saved_locations_tree_works_by_keys() {
     key(&mut h, "Up");
     key(&mut h, "F2");
     assert_eq!(h.app.ui.map.renaming_folder.as_ref().map(|(f, _)| *f), Some(europe), "F2 renames the row with the focus");
+}
+
+/// Given a rename left open in a folder closed since (its field hidden), When F2 is pressed on
+/// another folder, Then that folder's rename starts (the hidden draft does not swallow it).
+#[test]
+fn renaming_another_folder_starts_although_a_hidden_rename_was_open() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let europe = id(h.app.run("map.folder.add", json!({"name": "Europe"})).unwrap());
+    let france = id(h.app.run("map.folder.add", json!({"name": "France", "parent": europe})).unwrap());
+    let asia = id(h.app.run("map.folder.add", json!({"name": "Asia"})).unwrap());
+    h.app.ui.map.renaming_folder = Some((france, "France".into()));
+    h.app.run("map.folder.update", json!({"id": europe, "open": false})).unwrap();
+    frames(&mut h, 3);
+    let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows' focus ids");
+    let focus = rows.iter().find(|(name, _)| *name == format!("map:folder:{asia}")).expect("Asia listed").1;
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    frames(&mut h, 2);
+    let r = h.request("ui.key", json!({"key": "F2"}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 3);
+    assert_eq!(h.app.ui.map.renaming_folder.as_ref().map(|(f, _)| *f), Some(asia), "F2 renames the focused folder");
+}
+
+/// Given the focus on a top-level location under a closed folder, When the folder opens (rows are
+/// drawn above the location), Then Return still goes to that location, not to a row drawn in its place.
+#[test]
+fn opening_a_folder_above_the_focused_row_keeps_the_focus_on_it() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let europe = id(h.app.run("map.folder.add", json!({"name": "Europe"})).unwrap());
+    for i in 0..3 {
+        h.app.run("map.location.add", json!({"name": format!("Inside {i}"), "lat": 48.0, "lon": 2.0, "folder": europe})).unwrap();
+    }
+    let home = id(h.app.run("map.location.add", json!({"name": "Home", "lat": 40.0, "lon": -3.0})).unwrap());
+    h.app.run("map.folder.update", json!({"id": europe, "open": false})).unwrap();
+    frames(&mut h, 3);
+    let rows: Vec<(String, egui::Id)> = h.view.ctx.data(|d| d.get_temp(crate::panels::map::locations::rows_focus_id())).expect("the rows' focus ids");
+    let focus = rows.iter().find(|(name, _)| *name == format!("map:location:{home}")).expect("Home listed").1;
+    h.view.ctx.memory_mut(|m| m.request_focus(focus));
+    frames(&mut h, 2);
+    h.app.run("map.folder.update", json!({"id": europe, "open": true})).unwrap();
+    frames(&mut h, 3);
+    let r = h.request("ui.key", json!({"key": "Enter"}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 3);
+    assert_eq!(h.app.ui.map.active_location, Some(home), "Return acts on the row that had the focus");
 }
 
 /// Given a 1.5 km location in Edit Radius…, When the unit is switched to miles and Apply pressed
@@ -654,6 +793,156 @@ fn photos_let_go_over_a_scrolled_out_location_row_are_not_placed() {
     assert!(hidden.center().y < canvas.bottom(), "the hidden row lies over the Albums section: {hidden:?}");
     drag(&mut h, from, hidden.center());
     assert_eq!(gps(&h), Some((10.0, 5.0)), "a hidden row takes nothing");
+}
+
+/// A long location or folder name is cut short inside the navigator panel (never over the map),
+/// with the full name on hover; dragging the panel's edge widens it and the map gives way, and the
+/// arrows do the same with the edge focused.
+#[test]
+fn long_names_stay_in_the_navigator_panel_and_its_edge_resizes_it() {
+    let (mut h, _) = demo([1300.0, 1000.0]);
+    let long = "A very long saved location name that would run far past the navigator panel onto the map";
+    let id = h.app.run("map.location.new", json!({"name": long})).unwrap()["id"].as_u64().unwrap();
+    let folder = h.app.session.execute("map.folder.add", &json!({"name": long})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    for row in [format!("map:location:{id}"), format!("map:folder:{folder}")] {
+        let r = widget(&h, &row).unwrap_or_else(|| panic!("{row} drawn"));
+        assert!(r.right() <= canvas.left(), "{row} stays left of the map: {r:?} {canvas:?}");
+    }
+    // cut short in the row, in full on hover
+    // (the glyphs drawn starting in the panel: an elided galley keeps the whole text in its job, and
+    // the map labels the location's circle with its name)
+    let whole = |h: &Headless| {
+        h.view.painted_shapes().into_iter().any(|shape| match shape {
+            egui::epaint::Shape::Text(t) if t.pos.x < canvas.left() => {
+                let drawn: String = t.galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).filter(|c| !c.is_whitespace()).collect();
+                drawn.contains(&long.replace(' ', ""))
+            }
+            _ => false,
+        })
+    };
+    assert!(!whole(&h), "the rows show the name cut short");
+    let t = std::time::Duration::from_secs(20);
+    assert_eq!(h.request("ui.hoverWidget", json!({"id": format!("map:location:{id}")}), t)["ok"], true);
+    assert!(h.step_until(t, whole), "the hover shows the whole name");
+
+    // the edge: a drag to the right widens the panel, the map narrows
+    let edge = widget(&h, "map:navigator:resize").expect("the panel's edge").center();
+    let before = state(&mut h)["navigatorWidth"].as_f64().unwrap();
+    drag(&mut h, edge, edge + egui::vec2(80.0, 0.0));
+    let wider = state(&mut h)["navigatorWidth"].as_f64().unwrap();
+    assert!(wider > before, "{before} → {wider}");
+    assert!(widget(&h, "map:canvas").unwrap().left() > canvas.left(), "the map gives way");
+    // focused, Left narrows it again
+    let handle = egui::Id::unique("map:navigator:resize");
+    h.view.ctx.memory_mut(|m| m.request_focus(handle));
+    frames(&mut h, 1);
+    h.request("ui.key", json!({"key": "ArrowLeft"}), std::time::Duration::from_secs(20));
+    frames(&mut h, 2);
+    assert!(state(&mut h)["navigatorWidth"].as_f64().unwrap() < wider, "Left narrows it");
+}
+
+/// Given a location inside the deepest nesting of folders, When the navigator is at its narrowest,
+/// Then the location's checkbox and name still start inside the panel, left of the map.
+#[test]
+fn a_deeply_nested_location_stays_in_sight_at_the_narrowest_navigator() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    h.app.run("map.navigatorWidth", json!({"width": 0})).unwrap();
+    let mut parent: Option<u64> = None;
+    for i in 0..lightcraft_engine::locations::MAX_DEPTH {
+        parent = h.app.run("map.folder.add", json!({"name": format!("L{i}"), "parent": parent})).unwrap()["id"].as_u64();
+    }
+    let deep = h.app.run("map.location.add", json!({"name": "Deep", "lat": 48.86, "lon": 2.33, "folder": parent})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 4);
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    for id in [format!("map:location:check:{deep}"), format!("map:location:{deep}")] {
+        let r = widget(&h, &id).unwrap_or_else(|| panic!("{id} drawn"));
+        assert!(r.left() < canvas.left(), "{id} starts in the panel: {r:?} {canvas:?}");
+    }
+    let check = widget(&h, &format!("map:location:check:{deep}")).unwrap();
+    assert!(check.right() <= canvas.left(), "the checkbox is whole in the panel: {check:?} {canvas:?}");
+}
+
+/// Given the deepest folder renamed at the narrowest navigator, Then its name field ends in the
+/// panel, left of the map.
+#[test]
+fn a_deeply_nested_folders_name_field_stays_in_the_narrowest_navigator() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    h.app.run("map.navigatorWidth", json!({"width": 0})).unwrap();
+    let mut parent: Option<u64> = None;
+    for i in 0..lightcraft_engine::locations::MAX_DEPTH {
+        parent = h.app.run("map.folder.add", json!({"name": format!("L{i}"), "parent": parent})).unwrap()["id"].as_u64();
+    }
+    let deep = parent.expect("the deepest folder");
+    h.app.ui.map.renaming_folder = Some((deep, "A long new name".into()));
+    frames(&mut h, 4);
+    let canvas = widget(&h, "map:canvas").expect("the map");
+    // (one rename field is open at a time: its id is the kind's, not the row's)
+    let field = widget(&h, "field:folderName").expect("the name field");
+    assert!(field.right() <= canvas.left(), "the field ends in the panel: {field:?} {canvas:?}");
+}
+
+/// Given Edit Radius… open on a 1.5 km location, When the radius is changed elsewhere and Apply is
+/// pressed without an edit, Then the newer radius stays.
+#[test]
+fn edit_radius_applied_unedited_keeps_a_radius_changed_meanwhile() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{spot}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    h.app.run("map.location.update", json!({"id": spot, "radius": 2000})).unwrap();
+    frames(&mut h, 2);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    assert_eq!(location(&mut h, spot)["radius"].as_f64(), Some(2000.0), "the newer radius is kept");
+}
+
+/// Given a 1.5 km location shown in miles ("0.932"), When that same text is typed over it, Then Apply
+/// saves 0.932 miles: an edit counts even when it leaves the text as shown.
+#[test]
+fn edit_radius_typed_as_shown_is_an_edit() {
+    let (mut h, _) = demo([1200.0, 1000.0]);
+    let spot = h.app.run("map.location.add", json!({"name": "Spot", "lat": 48.86, "lon": 2.33, "radius": 1500})).unwrap()["id"].as_u64().unwrap();
+    h.app.ui.map.radius_unit = "mi".into();
+    frames(&mut h, 3);
+    let at = |h: &Headless, id: &str| widget(h, id).unwrap_or_else(|| panic!("{id} drawn")).center();
+    let row = at(&h, &format!("map:location:{spot}"));
+    click(&mut h, row, egui::PointerButton::Secondary);
+    let item = at(&h, "map:location:menu:radius");
+    click(&mut h, item, egui::PointerButton::Primary);
+    assert_eq!(h.app.ui.map.editing_radius.as_ref().map(|(_, t)| t.as_str()), Some("0.932"));
+    // the field has the focus with its text selected: typing replaces it
+    h.app.synthetic.push(egui::Event::Text("0.932".into()));
+    frames(&mut h, 2);
+    let apply = at(&h, "map:location:radiusApply");
+    click(&mut h, apply, egui::PointerButton::Primary);
+    let r = location(&mut h, spot)["radius"].as_f64().unwrap();
+    assert!(r != 1500.0 && (r - 0.932 * 1609.344).abs() < 0.01, "0.932 mi saved: {r}");
+}
+
+/// Given the Untagged location filter (no placed photo is in view), When a folder's checkbox is
+/// clicked, Then no photo the filter hides is selected; with no filter it selects them.
+#[test]
+fn a_folders_checkbox_selects_only_what_the_location_filter_leaves() {
+    let (mut h, ids) = demo([1200.0, 1000.0]);
+    let trips = h.app.run("map.folder.add", json!({"name": "Trips"})).unwrap()["id"].as_u64().unwrap();
+    h.app.run("map.location.add", json!({"name": "Paris", "lat": 48.857, "lon": 2.33, "radius": 3000, "folder": trips})).unwrap();
+    h.app.run("library.select", json!({"ids": []})).unwrap();
+    h.app.run("map.locationFilter", json!({"mode": "untagged"})).unwrap();
+    frames(&mut h, 3);
+    let cb = widget(&h, &format!("map:folder:check:{trips}")).expect("the folder's checkbox").center();
+    click(&mut h, cb, egui::PointerButton::Primary);
+    let selected = |h: &Headless| h.app.session.selection.ids.iter().map(|p| p.0).collect::<Vec<_>>();
+    assert!(ids[..3].iter().all(|id| !selected(&h).contains(id)), "hidden photos are not selected: {:?}", selected(&h));
+    h.app.run("map.locationFilter", json!({"mode": "none"})).unwrap();
+    frames(&mut h, 3);
+    click(&mut h, cb, egui::PointerButton::Primary);
+    assert!(ids[..3].iter().all(|id| selected(&h).contains(id)), "in view, they are: {:?}", selected(&h));
 }
 
 /// Given location A being renamed (text typed), When Rename… is chosen on location B, Then B's

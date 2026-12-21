@@ -252,7 +252,7 @@ pub fn apply_partial(s: &DevelopSettings, partial: &Value, amount: f64) -> Devel
         Cow::Borrowed(partial)
     } else {
         let base = blend_base(s);
-        Cow::Owned(Value::Object(partial.as_object().map(|p| interpolate_object(base.as_object(), p, amount)).unwrap_or_default()))
+        Cow::Owned(Value::Object(partial.as_object().map(|p| interpolate_object(base.as_object(), p, amount, "")).unwrap_or_default()))
     };
     // (a white balance without a scale keeps its old meaning: `DevelopSettings::merged`)
     s.merged(&patch).unwrap_or_else(|_| s.clone())
@@ -308,7 +308,7 @@ fn compose_named(current: &DevelopSettings, original: &DevelopSettings, settings
         }
     }
     let composed = match settings.as_object() {
-        Some(patch) => Value::Object(interpolate_object(base.as_object(), patch, amount)),
+        Some(patch) => Value::Object(interpolate_object(base.as_object(), patch, amount, "")),
         None => Value::Object(Map::new()),
     };
     // `merged` deep-merges: the named settings replace, everything else stays as `current` has it
@@ -355,7 +355,7 @@ pub(crate) fn with_measurement_border(settings: &Value) -> std::borrow::Cow<'_, 
 ///   relative one, as [`DevelopSettings::merged`] reads it) are in other units and are never
 ///   blended: below half amount the base's numbers and scale apply, from half amount up the
 ///   preset's, as for any other choice.
-fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Value>, t: f64) -> Map<String, Value> {
+fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Value>, t: f64, path: &str) -> Map<String, Value> {
     let get = |k: &str| base.and_then(|b| b.get(k));
     let choice_changed = patch.iter().any(|(k, pv)| (pv.is_string() || (k == "enabled" && pv.is_boolean())) && get(k) != Some(pv));
     let scale_of = |o: Option<&Map<String, Value>>| o.and_then(|o| o.get("scale")).and_then(Value::as_str).unwrap_or("legacy").to_string();
@@ -381,7 +381,16 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
             // A model's id, version and digest are one discrete choice, and so is a negative's
             // measurement (a half-blended one would be a measurement nobody made).
             Value::Object(_) if k == "denoise_model" || k == "measured" => interpolate_leaf(bv, pv, t),
-            Value::Object(p) => Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t))),
+            Value::Object(p) => {
+                let child = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                Some(Value::Object(interpolate_object(bv.and_then(Value::as_object), p, t, &child)))
+            }
+            Value::Number(p) if hue_weight_key(path, k).is_some() => {
+                let w = hue_weight_key(path, k).unwrap_or_default();
+                let num = |m: Option<&Map<String, Value>>, k: &str| m.and_then(|m| m.get(k)).and_then(Value::as_f64);
+                let b = bv.and_then(Value::as_f64);
+                blend_hue(b, p.as_f64().unwrap_or(0.0), t, num(base, &w), num(Some(patch), &w))
+            }
             _ => interpolate_leaf(bv, pv, t),
         };
         if let Some(v) = v {
@@ -414,6 +423,37 @@ fn interpolate_object(base: Option<&Map<String, Value>>, patch: &Map<String, Val
         out.insert("scale".to_string(), Value::from(scale_of(side)));
     }
     out
+}
+
+/// The sibling field that says whether the hue `key` in the object at `path` shows at all: the
+/// tint amount of the negative's three tints, the saturation of a colour grading wheel. `None`
+/// for any other field. These are the circular (degrees, 0..360) hue settings; the mixer's `hue`
+/// and the local adjustments' `hue` are linear shifts.
+fn hue_weight_key(path: &str, key: &str) -> Option<String> {
+    match (path, key) {
+        ("negative", "highlight_hue") => Some("highlight_amount".into()),
+        ("negative", "shadow_hue") => Some("shadow_amount".into()),
+        ("negative", "mid_hue") => Some("mid_amount".into()),
+        ("grading.shadows" | "grading.midtones" | "grading.highlights" | "grading.global", "hue") => Some("sat".into()),
+        _ => None,
+    }
+}
+
+/// A hue (degrees) at `t` from `base` to `patch` along the shorter arc, wrapped into 0..360. A hue
+/// whose weight (amount or saturation) is 0 shows nothing, so the other side's hue is taken whole:
+/// a photo without a tint blends toward the preset's hue, not through the hues in between.
+fn blend_hue(base: Option<f64>, patch: f64, t: f64, base_weight: Option<f64>, patch_weight: Option<f64>) -> Option<Value> {
+    let base_shows = base.is_some() && base_weight.is_some_and(|w| w != 0.0);
+    let patch_shows = patch_weight.is_none_or(|w| w != 0.0);
+    let hue = match base {
+        Some(b) if base_shows && patch_shows => {
+            let d = (patch - b + 540.0).rem_euclid(360.0) - 180.0;
+            b + d * t
+        }
+        Some(b) if !patch_shows => b,
+        _ => patch,
+    };
+    serde_json::Number::from_f64(hue.rem_euclid(360.0)).map(Value::Number)
 }
 
 /// One leaf at `t`. Numbers move from `base` towards `patch`. Point curves (lists of `{x, y}`
@@ -643,6 +683,37 @@ mod tests {
         // clamped through specs
         let lots = apply_partial(&base, &json!({"light": {"exposure": 4.0}}), 2.0);
         assert_eq!(lots.light.exposure, 5.0);
+    }
+
+    /// Hues blend along the shorter arc, and a hue that shows nothing (amount or saturation 0) gives
+    /// way to the other side's: a blue shadow tint at half strength is blue at half the amount.
+    #[test]
+    fn amount_blends_a_hue_to_the_preset_hue_when_the_photo_has_no_tint() {
+        let base = DevelopSettings::default();
+        let out = apply_partial(&base, &json!({"negative": {"shadow_hue": 240.0, "shadow_amount": 40.0}}), 0.5);
+        assert!((out.negative.shadow_hue - 240.0).abs() < 1e-9, "{}", out.negative.shadow_hue);
+        assert!((out.negative.shadow_amount - 20.0).abs() < 1e-9);
+        let out = apply_partial(&base, &json!({"grading": {"shadows": {"hue": 240.0, "sat": 40.0}}}), 0.5);
+        assert!((out.grading.shadows.hue - 240.0).abs() < 1e-9, "{}", out.grading.shadows.hue);
+    }
+
+    #[test]
+    fn amount_blends_a_hue_across_zero_degrees() {
+        let mut base = DevelopSettings::default();
+        base.negative.mid_hue = 350.0;
+        base.negative.mid_amount = 30.0;
+        base.grading.highlights.hue = 350.0;
+        base.grading.highlights.sat = 30.0;
+        let partial = json!({"negative": {"mid_hue": 10.0, "mid_amount": 30.0}, "grading": {"highlights": {"hue": 10.0, "sat": 30.0}}});
+        let out = apply_partial(&base, &partial, 0.5);
+        for h in [out.negative.mid_hue, out.grading.highlights.hue] {
+            assert!(h < 1e-9 || (360.0 - h) < 1e-9, "{h}");
+        }
+        let quarter = apply_partial(&base, &partial, 0.25);
+        assert!((quarter.negative.mid_hue - 355.0).abs() < 1e-9, "{}", quarter.negative.mid_hue);
+        // a 100 % blend is still in range, and a mixer hue (a linear shift) is not wrapped
+        let mixer = apply_partial(&base, &json!({"mixer": {"red": {"hue": -40.0}}}), 0.5);
+        assert!((mixer.mixer.red.hue + 20.0).abs() < 1e-9);
     }
 
     /// A preset with the Grain group (its seed is an integer) used to do nothing at any amount
