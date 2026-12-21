@@ -41,9 +41,13 @@ one-way step, the upgrade first keeps the files the library was, byte for byte, 
 - A library whose log was damaged is upgraded like any other. The upgrade notice names its kept snapshot and its kept
   log, `catalog.log.damaged-<seq>` with a suffix such as `-2` if needed. The snapshot alone omits the changes held in
   that log. If the snapshot can't be kept, the library is refused and left as it was. If the damaged log can't be
-  replaced after the upgrade was written, the library is refused. The error names the kept damaged log and its
-  matching snapshot if one was kept. Appending to the damaged log would put new changes after the damage, where the
-  next open would miss them.
+  replaced after the upgrade was written, the library is refused. It is also refused if the snapshot can't be read
+  back after a failed write to determine whether the upgrade was written. In both cases the error names the kept
+  damaged log and its matching snapshot if one was kept. Appending to the damaged log would put new changes after
+  the damage, where the next open would miss them.
+- If the desktop app can't safely keep recovery files on the current volume, close LightCraft and copy the entire
+  library folder to storage with reliable file identities and support for hard links or exclusive rename. Keep the
+  original files and retry by opening the copy.
 - Nothing removes the kept files. They are as large as the library was; LightCraft says so once when it has upgraded
   a library (and `library.info` lists it under `settingsWarnings`). Delete them once the older version is no longer
   wanted. The browser build keeps damaged logs but no rollback snapshots.

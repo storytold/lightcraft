@@ -915,6 +915,12 @@ impl Journal {
             Err(e) => return Err(refused("its files can't be kept before it is upgraded", e.to_string())),
         };
         if let Err(e) = self.snapshot(catalog) {
+            let recovery_files = |damaged_log: &str| match kept.names.first() {
+                Some(snapshot) => format!(
+                    "The kept snapshot \"{snapshot}\" and damaged log \"{damaged_log}\" belong together. Record both filenames before retrying."
+                ),
+                None => format!("The damaged log was kept as \"{damaged_log}\"."),
+            };
             match self.on_disk_version() {
                 // Committed all the same (the log could not be emptied): the library is upgraded,
                 // and its way back stays. Its log's records are in the snapshot and are passed
@@ -923,19 +929,22 @@ impl Journal {
                 Some(Some(VERSION)) => match how {
                     Upgrade::May => log::warn!("catalog: upgraded to format v{VERSION}, but: {e}"),
                     Upgrade::Repair { damaged_log } => {
-                        let copies = match kept.names.first() {
-                            Some(snapshot) => format!(
-                                "The kept snapshot \"{snapshot}\" and damaged log \"{damaged_log}\" belong together. Record both filenames before retrying."
-                            ),
-                            None => format!("The damaged log was kept as \"{damaged_log}\"."),
-                        };
                         return Err(CatalogError::Io(format!(
-                            "the library was upgraded from format v{from}, but its damaged log is still in place: {e}. {copies}"
+                            "the library was upgraded from format v{from}, but its damaged log is still in place: {e}. {}",
+                            recovery_files(damaged_log)
                         )));
                     }
                 },
                 // what is on disk can't be read to say: the way back stays
-                None => return Err(refused("it can't be told whether its upgrade was written", e.to_string())),
+                None => {
+                    return Err(match how {
+                        Upgrade::May => refused("it can't be told whether its upgrade was written", e.to_string()),
+                        Upgrade::Repair { damaged_log } => CatalogError::Io(format!(
+                            "LightCraft could not verify whether the upgrade from format v{from} was written: {e}. {}",
+                            recovery_files(damaged_log)
+                        )),
+                    });
+                }
                 // Nothing lost: the old files are intact and still load. No copy of them from this
                 // attempt stays: there is nothing to go back from.
                 Some(_) => {

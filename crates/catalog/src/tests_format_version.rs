@@ -930,20 +930,27 @@ fn a_damaged_older_library_keeps_its_snapshot() {
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
 }
 
+const EARLIER_COPIES: [&str; 3] = ["catalog.snap.v6-4", "catalog.log.damaged-4", "catalog.log.damaged-4-2"];
+
+fn damaged_v6_with_earlier_copies() -> (MemStore, Vec<u8>, Vec<u8>) {
+    let (m, snap, log) = v6_library();
+    let mut lines: Vec<String> = String::from_utf8(log).unwrap().lines().map(str::to_string).collect();
+    lines[1] = lines[1].replacen("\"crc\":", "\"crc\":1", 1);
+    let damaged = format!("{}\n", lines.join("\n")).into_bytes();
+    m.set(LOG, damaged.clone());
+    for name in EARLIER_COPIES {
+        m.set(name, b"earlier copy".to_vec());
+    }
+    (m, snap, damaged)
+}
+
 /// Given an older library whose log is damaged, when the upgrade is written but the damaged log
 /// can't be replaced, then the library is refused (working in it would add changes after the
 /// damage, where the next open would not read them). The refusal names the two files kept for
 /// this upgrade even when their suffixes differ. It opens, repaired, once the log can be written.
 #[test]
 fn a_damaged_older_library_is_not_worked_in_with_its_damaged_log_in_place() {
-    let (m, snap, log) = v6_library();
-    let mut lines: Vec<String> = String::from_utf8(log).unwrap().lines().map(str::to_string).collect();
-    lines[1] = lines[1].replacen("\"crc\":", "\"crc\":1", 1);
-    let damaged = format!("{}\n", lines.join("\n")).into_bytes();
-    m.set(LOG, damaged.clone());
-    for occupied in ["catalog.snap.v6-4", "catalog.log.damaged-4", "catalog.log.damaged-4-2"] {
-        m.set(occupied, b"earlier copy".to_vec());
-    }
+    let (m, snap, damaged) = damaged_v6_with_earlier_copies();
     let kept_snap = "catalog.snap.v6-4-2";
     let kept_log = "catalog.log.damaged-4-3";
     let store = Refusing { files: m.clone(), refuse: |name| name == LOG };
@@ -959,7 +966,8 @@ fn a_damaged_older_library_is_not_worked_in_with_its_damaged_log_in_place() {
 
 /// Given an older library whose upgrade fails in a way that leaves it unknown whether it was
 /// written (the snapshot can't be read afterwards), then the files it was are kept: the way
-/// back is given up only when the library is known to be as it was.
+/// back is given up only when the library is known to be as it was. When recovering a damaged
+/// log, the refusal names the kept files even when their suffixes differ.
 #[test]
 fn an_upgrade_that_cannot_be_checked_keeps_its_copies() {
     /// Fails the write of the snapshot, and every read of it after that.
@@ -981,6 +989,9 @@ fn an_upgrade_that_cannot_be_checked_keeps_its_copies() {
             }
             self.files.write_atomic(name, data)
         }
+        fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>) -> std::io::Result<u64> {
+            self.files.write_new_with(name, fill)
+        }
         fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
             self.files.append(name, data)
         }
@@ -998,6 +1009,18 @@ fn an_upgrade_that_cannot_be_checked_keeps_its_copies() {
     let e = Journal::open(Box::new(Blind { files: m.clone(), failed: false })).err().expect("refused");
     assert!(matches!(&e, CatalogError::Io(why) if why.contains("can't be told")), "{e}");
     assert_eq!((m.get("catalog.snap.v6-8"), m.get("catalog.log.v6-8")), (Some(snap), Some(log)));
+
+    let (m, snap, damaged) = damaged_v6_with_earlier_copies();
+    let kept_snap = "catalog.snap.v6-4-2";
+    let kept_log = "catalog.log.damaged-4-3";
+    let e = Journal::open(Box::new(Blind { files: m.clone(), failed: false })).err().expect("refused");
+    let CatalogError::Io(why) = e else { panic!("{e}") };
+    assert!(why.contains("could not verify whether the upgrade"), "{why}");
+    assert!(why.contains(&format!("\"{kept_snap}\"")) && why.contains(&format!("\"{kept_log}\"")), "{why}");
+    assert_eq!((m.get(kept_snap), m.get(kept_log)), (Some(snap), Some(damaged)));
+    for name in EARLIER_COPIES {
+        assert_eq!(m.get(name).as_deref(), Some(b"earlier copy".as_slice()), "{name}");
+    }
 }
 
 /// Given an older library that was not upgraded at open (its files can't be kept), when a later
