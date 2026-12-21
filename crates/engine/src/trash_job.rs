@@ -372,10 +372,10 @@ impl TrashPlan {
             failed: w.failed,
             stopped: w.stopped,
             browsed,
-            bin,
             library,
             revision: s.catalog.revision,
             moved_links: w.moved_links,
+            bin,
             real_folders,
         })
     }
