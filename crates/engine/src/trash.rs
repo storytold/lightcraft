@@ -469,20 +469,15 @@ fn take_again(r: &Restored, bin: &dyn Bin) -> (Trashed, bool) {
     }
 }
 
-/// Index names and stems once per folder after redo has moved all originals.
-/// If the folder cannot be listed, leave its sidecars alone.
-fn used_beside(folders: &mut HashMap<PathBuf, Option<HashSet<String>>>, sidecar: &Path) -> bool {
-    let (Some(folder), Some(stem)) = (sidecar.parent(), sidecar.file_stem()) else { return true };
-    let owners = folders.entry(folder.to_path_buf()).or_insert_with(|| {
-        let mut names = HashSet::new();
-        for (name, file) in list(folder)? {
-            if file {
-                names.extend(sidecar_owner_names(Path::new(&name)));
-            }
-        }
-        Some(names)
-    });
-    owners.as_ref().is_none_or(|names| names.contains(&stem.to_string_lossy().to_lowercase()))
+/// Whether another file may use `sidecar`, or its folder can't be listed (one listing per folder).
+fn used_beside(owners: &mut HashMap<PathBuf, Option<HashSet<String>>>, sidecar: &Path) -> bool {
+    let Some(folder) = sidecar.parent() else { return true };
+    let Some(of) = sidecar.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else { return true };
+    // (the names a file in the folder may own sidecars under: built once per folder)
+    match owners.entry(folder.to_path_buf()).or_insert_with(|| list(folder).map(|entries| owner_names(&entries))) {
+        Some(names) => names.contains(&of),
+        None => true,
+    }
 }
 
 impl TrashStep {
@@ -605,6 +600,15 @@ pub(crate) fn list(folder: &Path) -> Listing {
         out.push((entry.file_name(), file));
     }
     Some(out)
+}
+
+/// The names `S` of the sidecars (`S.xmp`) a file in `entries` (a folder's listing) may own. A
+/// sidecar is `S`'s when a file is named `S` (`IMG_1.jpg.xmp` for `IMG_1.jpg`) and the sidecar of
+/// everything whose name without its extension is `S` (`IMG_1.xmp` for `IMG_1.dng`, `IMG_1.mov`…:
+/// other apps write those for files LightCraft does not import). So another file may use a sidecar
+/// when one in the folder, other than a sidecar, is named `S` or has the stem `S`.
+fn owner_names(entries: &[(OsString, bool)]) -> HashSet<String> {
+    entries.iter().filter(|(_, file)| *file).flat_map(|(entry, _)| sidecar_owner_names(Path::new(entry))).collect()
 }
 
 /// The names of the sidecars a file may own, without the sidecar extension.
@@ -2049,6 +2053,16 @@ mod tests {
         let one = FakeBin { refuse: vec![c.clone()], ..Default::default() };
         let ran = TrashStep::Again(vec![Returned { original: Place::Back(restored(&c)), sidecars: vec![], aliases: vec![] }]).run(&one, |_| false);
         assert_eq!(ran.note.as_deref(), Some("1 file could not be moved to the Trash and stays where it was"));
+    }
+
+    /// A sidecar is nobody's owner, in any letter case, so a folder holding only sidecars (the one
+    /// asked about included) keeps none of them from going again.
+    #[test]
+    fn a_sidecar_entry_owns_no_sidecar_but_a_file_beside_it_does() {
+        let entries = |names: &[&str]| names.iter().map(|n| (OsString::from(n), true)).collect::<Vec<_>>();
+        assert!(owner_names(&entries(&["IMG_1.xmp", "IMG_1.XMP", "IMG_1.jpg.XmP"])).is_empty());
+        let owners = owner_names(&entries(&["IMG_1.XMP", "IMG_2.JPG"]));
+        assert!(!owners.contains("img_1") && owners.contains("img_2") && owners.contains("img_2.jpg"));
     }
 
     /// A sidecar that another file in its folder, or a photo that stays in the library, may use

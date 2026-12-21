@@ -2077,3 +2077,92 @@ fn a_sidecar_a_raw_and_a_jpeg_shared_goes_again_when_both_go_again() {
     assert!(!exists(&raw) && !exists(&jpg) && !exists(&shared));
     assert_eq!(in_bin(&dir).len(), 3);
 }
+
+/// A disk that ignores letter case in its checks, over the real one: `X.xmp` is a file when
+/// `X.XMP` is the entry's name.
+struct FoldingFs;
+
+impl FoldingFs {
+    /// The entry of `p`'s folder that `p` names, in any letter case.
+    fn entry(p: &Path) -> Option<PathBuf> {
+        let (folder, name) = (p.parent()?, p.file_name()?.to_string_lossy().to_lowercase());
+        std::fs::read_dir(folder).ok()?.flatten().find(|e| e.file_name().to_string_lossy().to_lowercase() == name).map(|e| e.path())
+    }
+}
+
+impl MoveFs for FoldingFs {
+    fn exists(&self, p: &Path) -> bool {
+        Self::entry(p).is_some()
+    }
+    fn is_file(&self, p: &Path) -> bool {
+        Self::entry(p).is_some_and(|e| e.is_file())
+    }
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        match (Self::entry(a), Self::entry(b)) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
+    fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        RealFs.rename_no_replace(a, b)
+    }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        RealFs.respell(a, b)
+    }
+    fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        RealFs.copy_no_replace(a, b)
+    }
+    fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+        RealFs.remove_file(p)
+    }
+    fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+        RealFs.stem_sibling(sidecar)
+    }
+}
+
+#[test]
+fn a_sidecar_of_a_few_photos_goes_and_comes_back_under_its_exact_name_on_a_disk_that_ignores_case() {
+    let dir = Scratch::new("few-case");
+    let photo = dir.file("IMG_1.jpg", "J");
+    let sidecar = dir.file("IMG_1.XMP", "<xmp/>");
+    let mut s = session(&dir);
+    let id = add(&mut s, &photo);
+    let r = job(&mut s, &[id], &[], &FoldingFs).unwrap();
+    assert_eq!((r["trashed"].as_u64(), r["sidecarsLeft"].as_u64()), (Some(2), Some(0)), "{r}");
+    assert!(!exists(&photo) && !exists(&sidecar));
+    assert!(in_bin(&dir).iter().any(|n| n.ends_with("-IMG_1.XMP")), "{:?}", in_bin(&dir));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(std::fs::read_dir(dir.at("")).unwrap().any(|e| e.unwrap().file_name() == "IMG_1.XMP"));
+}
+
+/// A Trash that stops the work when a file can't be moved to it.
+struct CancelOnFailure {
+    inner: FolderBin,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Bin for CancelOnFailure {
+    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+        let moved = self.inner.trash(path);
+        if moved.is_err() {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+        moved
+    }
+}
+
+#[test]
+fn a_stop_after_a_photo_failed_with_nothing_removed_reports_the_failed_and_the_stopped() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("stop-failed");
+    let (locked, other) = (dir.file("locked.jpg", "L"), dir.file("b.jpg", "B"));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut s = Session::new();
+    s.trash = Arc::new(CancelOnFailure { inner: FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }, cancel: cancel.clone() });
+    let (il, io) = (add(&mut s, &locked), add(&mut s, &other));
+    let plan = TrashPlan::new(&s, &[PhotoId(il), PhotoId(io)], C).unwrap();
+    let survey = plan.survey(&AtomicBool::new(false), None);
+    let r = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap().finish(&mut s, C).result.unwrap();
+    assert_eq!((r["removed"].as_u64(), r["stopped"].as_u64(), r["failed"].as_array().map(Vec::len)), (Some(0), Some(1), Some(1)), "{r}");
+    assert!(has(&s, il) && has(&s, io) && exists(&locked) && exists(&other));
+}
