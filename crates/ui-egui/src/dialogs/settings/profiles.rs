@@ -544,7 +544,9 @@ fn folders_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             .and_then(|id| app.session.profile_info(id))
             .map(|(name, _)| name);
         let text = match app.session.media.auto_camera_profile(&p).filter(|_| chosen.is_none()) {
-            _ if chosen.is_some() => crate::i18n::tr_format!("{camera}: {name} (chosen for this photo)", camera = camera, name = chosen.unwrap_or_default()),
+            _ if chosen.is_some() => {
+                crate::i18n::tr_format!("{camera}: {name} (chosen for this photo)", camera = camera, name = chosen.unwrap_or_default())
+            }
             Some(e) => crate::i18n::tr_format!("{camera}: {name} (automatic)", camera = camera, name = e.name),
             None if !automatic => crate::i18n::tr_format!("{camera}: the camera's own colour (automatic choice off)", camera = camera),
             None if p.format.eq_ignore_ascii_case("DNG") => crate::i18n::tr_format!("{camera}: the DNG's own colour profile", camera = camera),
