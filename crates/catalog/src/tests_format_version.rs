@@ -571,6 +571,44 @@ fn pinned_ops_protect_a_library_until_its_current_snapshot_is_durable() {
     }
 }
 
+#[test]
+fn an_album_with_a_custom_order_is_protected_while_the_library_is_in_its_old_format() {
+    let files = MemStore::new();
+    let (base, old_log, _) = legacy_parts();
+    let old_snap = format!("{{\"format\":\"lightcraft-catalog\",\"version\":25,\"seq\":2,\"catalog\":{}}}\n", base.to_snapshot());
+    files.set(SNAPSHOT, old_snap.into_bytes());
+    files.set(LOG, old_log.into_bytes());
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, mut catalog, _) = Journal::open(Box::new(store)).unwrap();
+    let seq = journal.seq();
+    let ids: Vec<PhotoId> = catalog.photos().map(|p| p.id).collect();
+    let (plain_id, ordered_id) = (catalog.alloc_album_id(), catalog.alloc_album_id());
+    let plain = Op::AddAlbum { album: Album { photos: ids.clone(), ..Album::new(plain_id, "Plain") } };
+    let ordered = Op::AddAlbum { album: Album { photos: ids.clone(), photo_order: vec![ids[1], ids[0]], ..Album::new(ordered_id, "Ordered") } };
+    let batch = Op::Batch { ops: vec![ordered.clone()] };
+    catalog.apply(plain.clone()).unwrap();
+    catalog.apply(ordered.clone()).unwrap();
+    journal.append(&[plain.clone(), ordered.clone(), batch.clone()]).unwrap();
+    let log = String::from_utf8(files.get(LOG).unwrap()).unwrap();
+    let mut tail = log.lines().rev();
+    let (protected_batch, protected_album) = (tail.next().unwrap(), tail.next().unwrap());
+    assert_eq!(tail.next().unwrap(), encode_record(seq + 1, &plain), "an album without an order stays readable");
+    for (line, op) in [(protected_album, &ordered), (protected_batch, &batch)] {
+        assert_eq!(journal::decode_record(line).map(|(_, op)| op), Some(op.clone()));
+        let body = line.split_once(",\"op\":").unwrap().1.strip_suffix('}').unwrap();
+        assert!(serde_json::from_str::<Op>(body).is_err(), "an older build refuses it");
+        // what a format-25 build knows: a plain op, or the denoiser or Import-step tag around one
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "op", rename_all = "camelCase")]
+        enum Format25 {
+            PinnedDenoise { change: Op },
+            StartStep { change: Op },
+        }
+        let format25 = serde_json::from_str(body).map(|(Format25::PinnedDenoise { change } | Format25::StartStep { change })| change);
+        assert!(format25.is_err(), "a format-25 build refuses it too");
+    }
+}
+
 /// Both automatic and hand-picked profiles used five gain coefficients before v20. A library whose upgrade
 /// is deferred must not journal measured attenuation, which an older reader would refuse the whole library for;
 /// it is journaled once a snapshot has upgraded the library.
@@ -733,18 +771,19 @@ fn op_variants_are_versioned() {
             Op::SetHistoryCursor { .. } => 8,
             Op::SetLensChecked { .. } => 16,
             Op::SetSourceWb { .. } => 18,
-            Op::SetDngOrigin { .. } => 26,
+            Op::SetDngOrigin { .. } => 27,
             Op::SetSidecarReadProfile { .. } => 23,
+            Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
-    /// v26: `Photo.dng_origin`.
-    /// v25: `Meta.film_stock`, `film_camera` and `film_lens`.
+    /// v27: `Photo.dng_origin`.
+    /// v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
     /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
     /// v21 adds `Filter.missing` to saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
     /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 26;
+    const NEWEST_FIELDS: u32 = 27;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }

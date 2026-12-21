@@ -2,10 +2,20 @@
 
 ## Unreleased
 
-### Catalog format 26 remembers which raw a DNG came from
+### Custom Order in albums
+- Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom
+  bar), then drag photos in the grid; a line shows where they land. Dragging while another sort is on switches to
+  Custom Order, as in Lightroom Classic. Without dragging, View → Sort → Move Earlier in Album (⌘⇧←, Ctrl+Shift+← on Windows and Linux) and Move Later in
+  Album (⌘⇧→) move the selected photos one place. A stack moves as one, wherever its photos are. The order is saved with the album; photos added later go at
+  the end. Rename `{seq}` and export number a selection in this order. Agents: `album.orderPhotos`,
+  `album.setPhotoOrder`, `album.moveEarlier`, `album.moveLater`, `library.sort {"key": "custom"}`. Duplicate Album
+  (`album.duplicate`) keeps the order, so the copy can be arranged independently. Libraries saved with it can't
+  be opened by older versions (catalog format 26).
+
+### Catalog format 27 remembers which raw a DNG came from
 - LightCraft now saves a content hash for both the original raw and the converted DNG. This lets Import recognise
   the raw after you reopen the library and lets Restore check that the DNG still matches.
-- **Older versions cannot open a library upgraded to format 26**, even if you never convert a photo. On desktop,
+- **Older versions cannot open a library upgraded to format 27**, even if you never convert a photo. On desktop,
   LightCraft backs up the old catalog files in the library folder before upgrading. If it has to defer the upgrade,
   compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
   See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).

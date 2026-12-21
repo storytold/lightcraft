@@ -31,6 +31,22 @@ run time, never bundled and never committed. Adobe LCP profiles are never used.
    distribution's `/usr/share/lensfun/version_1/`); then the app doesn't offer the download, and that folder is read
    even after `lens.downloadDatabase` fetches the app's own copy.
 
+**Looking up lens profiles** shows how many files LightCraft has checked and how many it plans to check.
+To stop the lookup, use the × on its activity row. Reads already in progress can finish. LightCraft saves
+results in batches, so the next time you open the library it can skip files already checked against the same
+database. If you stop the lookup after a database update or an original is offline, LightCraft keeps the
+existing correction. The desktop app retries unfinished replacements when you reopen the library with the
+same database contents and lookup rules, even after you relocate a folder or relink an original. This
+includes photos with a complete profile from the previous database and photos that named no lens.
+If enabling lens corrections finishes the lookup for a photo and its same-file virtual copies, reopening
+skips that work. A copy that still needs its database correction replaced keeps the lookup queued.
+For a copy linked to a different file, use **Reload from Disk** on that copy.
+Database replacements can change or remove automatic corrections without adding an undo step.
+Stopping the lookup leaves saved changes in place.
+
+The startup preference controls the offer to download the database. Turning it off still lets LightCraft
+use an installed database.
+
 When the database arrives (or changes), every library raw without a profile whose lens it knows is read again in the
 background and gets its profile; a photo still as imported gets the correction switched on, as import would, and an
 edited one keeps its settings. When a download replaced the database's files, the raws whose profile came from the
@@ -52,8 +68,10 @@ result until the database or lookup rules change. This check leaves file correct
 Strong shading that these library-wide checks find is not saved while the library's format upgrade is deferred; it is
 tried again after the upgrade.
 
-`library.refreshLensProfiles` (`all: true` for the wider pass), `lens.downloadDatabase` (which also selects the
-downloaded folder) and `lens.databaseStatus` do the same for agents.
+For automation, `library.refreshLensProfiles` requires `all: true` to replace or remove an existing database
+correction, even when the desktop app has an unfinished replacement for that photo. A successful replacement
+supersedes the older queued lookup, including when the command uses a different database.
+Use `lens.downloadDatabase` to download and select the database and `lens.databaseStatus` to check its status.
 
 A database profile is pinned to the photo: every render (fresh decode, cached preview, thumbnail, export) uses the
 profile the catalog holds, never one a decode looked up in a newer database, and the profile is part of the render

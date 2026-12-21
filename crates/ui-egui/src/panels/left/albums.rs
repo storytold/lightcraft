@@ -249,6 +249,20 @@ fn folder_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, a: &Album) {
     if !a.folder && !a.is_smart() {
         add_selected_item(app, ui, a);
         import_menu(app, ui, a);
+        if !a.quick
+            && entry("album", crate::i18n::tr("Duplicate Album"))
+                .tip(crate::i18n::tr("Another album with the same photos, to arrange in its own order"))
+                .show(ui)
+        {
+            match app.run("album.duplicate", json!({"id": a.id.0})) {
+                Ok(r) => {
+                    if let Some(n) = r["id"].as_u64() {
+                        let _ = app.run("library.source", json!({"kind": "album", "id": n}));
+                    }
+                }
+                Err(e) => app.toast(ui.ctx(), e),
+            }
+        }
         // looked up, as the row's "+" is: a target that is gone means the Quick Collection
         let target = app.session.target_album.filter(|t| app.session.catalog.album(*t).is_some());
         let is_target = target == Some(a.id) || (target.is_none() && a.quick);
