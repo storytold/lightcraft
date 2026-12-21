@@ -303,8 +303,11 @@ fn the_second_window_notes_the_photo_whose_thumbnail_it_falls_back_on() {
     app.ui.second_window = true;
     app.session.execute("library.select", &serde_json::json!({"ids": [2]})).unwrap();
     assert_eq!(app.session.active(), Some(PhotoId(2)));
-    let mut pass = ctx.run_ui(egui::RawInput::default(), |ui| crate::panels::second::show(&mut app, ui.ctx()));
-    pass.textures_delta.clear();
+    // (the window's first pass is an invisible sizing pass that draws and asks for nothing: the second one draws)
+    for _ in 0..2 {
+        let mut pass = ctx.run_ui(egui::RawInput::default(), |ui| crate::panels::second::show(&mut app, ui.ctx()));
+        pass.textures_delta.clear();
+    }
     assert!(app.renderer.thumbs_asked.contains(&PhotoId(2)));
 }
 
