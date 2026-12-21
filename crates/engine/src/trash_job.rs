@@ -949,7 +949,7 @@ impl EraseDependencies {
         });
         match folder {
             Ok(folder) => Ok(Some(folder)),
-            Err(e) if missing_folder(e.kind()) => Ok(None),
+            Err(e) if unreachable_folder(e) => Ok(None),
             Err(e) => Err(e.kind().into()),
         }
     }
@@ -959,7 +959,7 @@ impl EraseDependencies {
             !cancel.load(Ordering::Relaxed)
                 && match (folder, DependencyFolderVersion::read(path)) {
                     (Ok(was), Ok(now)) => was.version == now,
-                    (Err(was), Err(now)) => missing_folder(was.kind()) && was.kind() == now.kind(),
+                    (Err(was), Err(now)) => unreachable_folder(was) && was.kind() == now.kind(),
                     _ => false,
                 }
         });
@@ -998,8 +998,14 @@ impl EraseDependencies {
     }
 }
 
-fn missing_folder(kind: ErrorKind) -> bool {
-    matches!(kind, ErrorKind::NotFound | ErrorKind::NotADirectory)
+/// Whether nothing can be reached through a folder that failed to read like this: it isn't
+/// there, or its links go round in a loop.
+fn unreachable_folder(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+        return true;
+    }
+    matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 struct Worker<'a> {

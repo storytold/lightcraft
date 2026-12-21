@@ -1850,10 +1850,18 @@ fn a_link_cycle_allows_an_unrelated_erase_and_can_later_protect_an_original() {
     s.trash = Arc::new(Retargeting { inner: FolderBin::default(), link: PathBuf::from(hop), to: PathBuf::from(&original) });
     let ids = [add(&mut s, &first), add(&mut s, &original)];
     let survivor = add(&mut s, &alias);
+    // a folder that loops back on itself: one photo recorded in it, one linked into it
+    let looped = dir.at("looped");
+    std::os::unix::fs::symlink("looped", &looped).unwrap();
+    let inside = add(&mut s, &format!("{looped}/inside.jpg"));
+    let link = dir.at("cycle/into-loop.jpg");
+    std::os::unix::fs::symlink(format!("{looped}/target.jpg"), &link).unwrap();
+    let linked = add(&mut s, &link);
 
     let r = try_erasing(&mut s, &ids).unwrap();
     assert_eq!((r["erased"].as_u64(), r["shared"].as_u64()), (Some(1), Some(1)), "{r}");
     assert!(!exists(&first) && exists(&original) && has(&s, survivor));
+    assert!(has(&s, inside) && has(&s, linked));
     assert_eq!(std::fs::read_to_string(&alias).unwrap(), "A");
 }
 
