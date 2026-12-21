@@ -651,18 +651,58 @@ fn a_photo_edited_after_its_view_was_prepared_is_prepared_again_on_reopen() {
 /// library closes, where a preference the user changed would hold it open.
 #[test]
 fn a_prepared_view_that_cant_be_saved_leaves_nothing_unsaved() {
-    let (mut s, root, ids) = library("prep-marker-unsaved", 4);
-    // prefs.json can't be written: a folder stands in its place
-    let prefs = root.join("lib").join("prefs.json");
-    let _ = std::fs::remove_file(&prefs);
+    for recover in [false, true] {
+        let (mut s, root, ids) = library("prep-marker-unsaved", 4);
+        let mode = crate::prep::Mode::Library;
+        step_through(&mut s, &ids, mode);
+        let b = s.preview_build.clone().expect("preparation started");
+        assert!(wait_finished(&b) && b.failed.load(Ordering::Relaxed) == 0, "the build ran to the end");
+        assert!(saved_unfinished(&root));
+        let prefs = root.join("lib/prefs.json");
+        let backup = prefs.with_extension("bak");
+        std::fs::rename(&prefs, &backup).unwrap();
+        std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+        s.prep_tick(mode, None, false);
+        assert!(s.prep.prepared.is_empty(), "the prepared view was discarded after the failed save");
+        assert_eq!(s.unsaved(), None);
+        if recover {
+            std::fs::remove_dir_all(&prefs).unwrap();
+            std::fs::rename(&backup, &prefs).unwrap();
+        }
+        s.close_library().unwrap();
+        assert!(!s.prep.unfinished_save_pending);
+        if recover {
+            assert!(!saved_unfinished(&root), "close retried the completed build's resume flag");
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn an_automatic_resume_save_retries_at_persist() {
+    let (mut s, root, ids) = library("prep-launch-save-retry", 4);
+    s.save_prefs().unwrap();
+    let prefs = root.join("lib/prefs.json");
+    let backup = prefs.with_extension("bak");
+    std::fs::rename(&prefs, &backup).unwrap();
     std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
-    let b = prepare_view(&mut s, &ids);
-    assert!(b.finished.load(Ordering::Relaxed) && b.failed.load(Ordering::Relaxed) == 0, "the build ran to the end");
-    assert!(s.prep.prepared.is_empty(), "not saved, so not remembered");
-    assert_eq!(s.unsaved(), None, "nothing the user changed is waiting to be saved");
-    assert!(s.close_library().is_ok(), "the library closes");
+    let mode = crate::prep::Mode::Library;
+    step_through(&mut s, &ids, mode);
+    let b = s.preview_build.clone().expect("preparation started");
+    assert!(s.prep.unfinished);
+    assert_eq!(s.unsaved(), None);
+
+    std::fs::remove_dir_all(&prefs).unwrap();
+    std::fs::rename(backup, prefs).unwrap();
+    s.persist_if_dirty();
+    assert!(!saved_unfinished(&root), "an idle frame leaves the retry alone");
+    s.persist().unwrap();
+    assert!(saved_unfinished(&root), "persist retries the launch write");
+    assert!(!s.prep.unfinished_save_pending);
+    assert!(wait_finished(&b));
     drop(s);
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// While editing, the whole view's build follows the Library row (its switch and "which photos");
@@ -1722,8 +1762,8 @@ fn a_library_opened_while_its_build_runs_stops_it_and_prepares_the_new_one() {
     std::fs::remove_dir_all(&other).unwrap();
 }
 
-/// A row stop writes to the open library while the worker drains. Another library with the
-/// same photo ids can still prepare its view.
+/// A row stop accepted before a switch is saved to the old library while its worker drains.
+/// The next library can still prepare its view even when its photo IDs match.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_library_opened_after_a_stopped_build_is_prepared() {
@@ -1752,6 +1792,60 @@ fn a_library_opened_after_a_stopped_build_is_prepared() {
     drop(s);
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&other).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_stop_save_still_allows_close_and_switch() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    for (switch, recover) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut s, root, ids) = library("prep-stop-save-retry", 4);
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, crate::prep::Mode::Library);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1));
+        let row = prep_rows(&s).pop().expect("the automatic worker's row");
+        assert!(saved_unfinished(&root));
+
+        let prefs = root.join("lib/prefs.json");
+        let backup = prefs.with_extension("bak");
+        std::fs::rename(&prefs, &backup).unwrap();
+        std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+        let prefs_error = !switch && recover;
+        if prefs_error {
+            s.save_prefs().unwrap_err();
+        }
+        s.execute("activity.cancel", &json!({"id": row.id})).unwrap();
+        assert!(!s.prep.unfinished);
+        if prefs_error {
+            assert!(s.unsaved().is_some(), "stopping the worker preserves an earlier preferences error");
+            assert!(matches!(s.close_library(), Err(crate::EngineError::NotSaved(_))));
+        } else {
+            assert_eq!(s.unsaved(), None);
+        }
+        if recover {
+            std::fs::remove_dir_all(&prefs).unwrap();
+            std::fs::rename(backup, prefs).unwrap();
+        }
+
+        if switch {
+            s.open_library(root.join("other"), false).unwrap();
+        } else {
+            s.close_library().unwrap();
+        }
+        assert!(!s.prep.unfinished_save_pending);
+        if recover {
+            assert!(!saved_unfinished(&root), "handoff retried saving the stop");
+        }
+        assert!(build.running());
+        assert!(s.activity.cancel(row.id).is_err(), "the draining row can no longer accept stops");
+        drop(gate);
+        assert!(wait_finished(&build));
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// CodeRabbit on #3936: `library.cancelPreviews` while the photos are still being planned (no build runs yet) ends

@@ -975,7 +975,7 @@ impl Session {
         self.record_prep_cancellation();
         // Changes the log couldn't take yet are cleared with the library: save first or keep it open.
         if !self.pending_log.is_empty()
-            && let Err(e) = self.persist()
+            && let Err(e) = self.persist_changes()
         {
             return Err(EngineError::NotSaved(format!("the open library's changes aren't on disk yet, so it stays open: {e}")));
         }
@@ -1026,6 +1026,7 @@ impl Session {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
         let sidecar_notice = self.finish_sidecar_retries()?;
+        self.finish_prep_handoff();
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
@@ -1338,9 +1339,16 @@ impl Session {
     }
 
     /// Write pending ops to the log (fsynced, or handed to the log's own thread natively), compact when due, and save changed presets.
-    /// Called after every top-level command; cheap when nothing changed. Fails (with
+    /// Also retries the automatic preview resume flag. Called after every top-level command;
+    /// cheap when nothing changed. Fails (with
     /// [`EngineError::NotSaved`]) only when the queued ops couldn't be written; they stay queued.
     pub fn persist(&mut self) -> Result<()> {
+        let result = self.persist_changes();
+        self.retry_automatic_prep_save();
+        result
+    }
+
+    fn persist_changes(&mut self) -> Result<()> {
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
             let upgrade = lib.journal.needs_snapshot_for(&self.pending_log);
@@ -1457,7 +1465,7 @@ impl Session {
         // records the log's thread can't write: a snapshot (a fresh file holding everything) is due
         let log_held = self.library.as_ref().is_some_and(|l| l.log_held.is_some());
         if self.library.is_some() && (!self.pending_log.is_empty() || presets_unsaved || log_held) && !backing_off {
-            let _ = self.persist();
+            let _ = self.persist_changes();
         } else if let Some(lib) = self.library.as_mut() {
             poll_compaction(lib);
         }
@@ -1520,7 +1528,7 @@ impl Session {
         }
         self.record_prep_cancellation();
         let _ = self.end_interaction();
-        let persisted = self.persist();
+        let persisted = self.persist_changes();
         self.save_view();
         let unlogged = if persisted.is_err() { self.pending_log.len() as u64 } else { 0 };
         // a prefs.json write still failing is tried once more (persist stops before it when the
@@ -1591,7 +1599,10 @@ impl Session {
         let prefs_pending = lib.prefs_error.clone().filter(|_| !lib.blocked.contains(&"prefs.json"));
         let result = result.and_then(|()| prefs_pending.or(lib.locations_error.clone()).map_or(Ok(()), |e| Err(EngineError::NotSaved(e))));
         if result.is_ok() {
+            self.finish_prep_handoff();
             self.library_identity = std::sync::Arc::new(());
+        } else {
+            self.retry_automatic_prep_save();
         }
         result
     }
@@ -1707,6 +1718,18 @@ impl Session {
         Ok(())
     }
 
+    fn finish_prep_handoff(&mut self) {
+        self.stop_prep_for_handoff();
+        self.retry_automatic_prep_save();
+        self.prep.unfinished_save_pending = false;
+    }
+
+    fn retry_automatic_prep_save(&mut self) {
+        if self.prep.unfinished_save_pending && self.library.as_ref().is_some_and(|l| l.prefs_error.is_none() && !l.blocked.contains(&"prefs.json")) {
+            self.save_automatic_prep(None);
+        }
+    }
+
     /// Save the library preferences after a change that `undo` takes back if the write fails. The
     /// change then never happened, so the failed write isn't left pending as unsaved
     /// ([`Session::unsaved`]) unless an earlier one already was.
@@ -1791,6 +1814,9 @@ impl Session {
         // a failed write stays pending (retried by persist) until one lands
         let written = lib.files.write_atomic("prefs.json", &v).map_err(|e| format!("prefs: {e}"));
         lib.prefs_error = written.as_ref().err().cloned();
+        if written.is_ok() {
+            self.prep.unfinished_save_pending = false;
+        }
         written.map_err(EngineError::Other)
     }
 

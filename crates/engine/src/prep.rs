@@ -222,6 +222,8 @@ pub struct PrepState {
     /// A build started and still owes previews to this library. Kept in `prefs.json` until
     /// the build runs to completion or the user stops it.
     pub unfinished: bool,
+    /// The current resume flag still needs a best-effort preferences write.
+    pub(crate) unfinished_save_pending: bool,
     /// Override the settle delay for tests and hosts with their own timing.
     pub settle: Option<std::time::Duration>,
     settled_view: Option<(u64, u64)>,
@@ -912,12 +914,13 @@ impl Session {
     }
 
     /// Speculative writes should not leave the library unsaved if its preferences cannot be written.
-    fn save_automatic_prep(&mut self, previous: Option<Vec<Prepared>>) {
+    pub(crate) fn save_automatic_prep(&mut self, previous: Option<Vec<Prepared>>) {
         if let Err(e) = self.save_prefs_or_undo(|s| {
             if let Some(previous) = previous {
                 s.prep.prepared = previous;
             }
         }) {
+            self.prep.unfinished_save_pending = true;
             log::warn!("background preparation: {e}");
         }
     }
@@ -1030,23 +1033,32 @@ impl Session {
         }
     }
 
-    /// Another library than the one the preparation state is of is open: what it holds is of the library before and
-    /// its view may look the same as this one's (the same photo ids and as many photos), so it must not stand for it.
-    /// The build that runs is stopped (it renders for a preview cache that is gone), the plan is dropped, and the
-    /// views that were started, stopped by the user or that failed to start are tried afresh, with the steps counted
-    /// again.
-    pub(crate) fn follow_library(&mut self) {
-        if self.prep.library_gen == Some(self.library_generation()) {
-            return;
+    /// Seal the old activities before reading the last stops accepted for this library.
+    pub(crate) fn stop_prep_for_handoff(&mut self) {
+        if let Some(p) = &self.prep.plan {
+            p.plan.task_handle().set_cancellable(false);
         }
-        self.prep.library_gen = Some(self.library_generation());
+        if let Some(build) = &self.prep.build {
+            build.task.set_cancellable(false);
+        }
+        self.record_prep_cancellation();
+        self.drop_plan();
+        self.prep.started_for = None;
+        self.prep.pending = None;
         if let Some(build) = &mut self.prep.build {
             build.stopped_for = None;
             if build.worker.running() {
                 build.worker.cancel.store(true, Ordering::Relaxed);
             }
         }
-        self.drop_plan();
+    }
+
+    /// Count steps and track tried views afresh in each library, even if its photo IDs match the prior one.
+    pub(crate) fn follow_library(&mut self) {
+        if self.prep.library_gen == Some(self.library_generation()) {
+            return;
+        }
+        self.prep.library_gen = Some(self.library_generation());
         let p = &mut self.prep;
         (p.started_for, p.started_view, p.declined_for, p.retry_at, p.checked_for) = (None, None, None, None, None);
         p.deferred = None;
@@ -1106,10 +1118,8 @@ impl Session {
         self.prep.deferred = None;
         self.prep.declined_for = Some(sig);
         self.prep.reset_settle();
-        if std::mem::take(&mut self.prep.unfinished)
-            && let Err(e) = self.save_prefs()
-        {
-            log::warn!("stopping background preparation: {e}");
+        if std::mem::take(&mut self.prep.unfinished) {
+            self.save_automatic_prep(None);
         }
     }
 
