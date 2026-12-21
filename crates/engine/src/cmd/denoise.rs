@@ -115,10 +115,14 @@ fn local_manifest(sibling: &Path, c: &str) -> Result<DenoiserManifest> {
     Ok(manifest)
 }
 
-fn local_catalog_identity(local: &DenoiserManifest, catalog: Option<&DenoiserManifest>, c: &str) -> Result<Option<DenoiseModelPin>> {
+fn bind_local_manifest(local: &mut DenoiserManifest, catalog: Option<&DenoiserManifest>, c: &str) -> Result<Option<DenoiseModelPin>> {
     let Some(known) = catalog else {
         return Ok(None);
     };
+    // Keep the verified digest through consent and the staged copy, even for a custom identity.
+    if local.sha256.is_none() {
+        local.sha256 = known.sha256.clone();
+    }
     if local.id != known.id || local.version != known.version {
         return Ok(Some(DenoiseModelPin { id: known.id.clone(), version: known.version.clone(), sha256: known.sha256.clone() }));
     }
@@ -155,13 +159,13 @@ fn identify(path: &Path, c: &str) -> Result<Source> {
     // A matching local sidecar can restore an identity already pinned in a photo.
     let mut local_error = None;
     if let Some(local) = local {
-        let checked = local.and_then(|manifest| {
+        let checked = local.and_then(|mut manifest| {
             if let Some(declared) = manifest.sha256.as_deref()
                 && Some(declared) != hash.as_deref()
             {
                 return Err(bad(c, "denoise-model.json names a different file (its SHA-256 differs)"));
             }
-            let catalog_identity = local_catalog_identity(&manifest, catalog.as_ref(), c)?;
+            let catalog_identity = bind_local_manifest(&mut manifest, catalog.as_ref(), c)?;
             Ok((manifest, catalog_identity))
         });
         match checked {
@@ -828,12 +832,24 @@ fn a_catalog_identity_keeps_the_original_rendering_parameters() {
     let catalog = known::find("rawnind-bayer").unwrap().manifest;
     let mut local = catalog.clone();
     local.name = "My model label".into();
-    assert!(local_catalog_identity(&local, Some(&catalog), "inspect").unwrap().is_none());
+    assert!(bind_local_manifest(&mut local, Some(&catalog), "inspect").unwrap().is_none());
 
     local.overlap += 16;
-    assert!(local_catalog_identity(&local, Some(&catalog), "inspect").is_err());
+    assert!(bind_local_manifest(&mut local, Some(&catalog), "inspect").is_err());
 
     local.id = "custom-overlap".into();
-    let restore = local_catalog_identity(&local, Some(&catalog), "inspect").unwrap().unwrap();
+    let restore = bind_local_manifest(&mut local, Some(&catalog), "inspect").unwrap().unwrap();
     assert_eq!((restore.id, restore.version, restore.sha256), (catalog.id, catalog.version, catalog.sha256));
+}
+
+#[cfg(all(test, feature = "rawnind-model"))]
+#[test]
+fn a_sidecar_without_a_checksum_keeps_the_recognized_onnx_digest() {
+    let catalog = known::find("rawnind-bayer").unwrap().manifest;
+    for id in [catalog.id.as_str(), "custom-id"] {
+        let mut local = DenoiserManifest { id: id.into(), sha256: None, ..catalog.clone() };
+        bind_local_manifest(&mut local, Some(&catalog), "inspect").unwrap();
+        assert_eq!(local.id, id);
+        assert_eq!(local.sha256, catalog.sha256);
+    }
 }
