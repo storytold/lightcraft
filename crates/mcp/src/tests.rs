@@ -409,6 +409,9 @@ fn command_tools_keep_numeric_text_for_text_keys() {
     let r = call_tool(&mut b, "cmd_library_filter", &json!({"date": "2024"}));
     assert!(!r.is_error, "{r:?}");
     assert_eq!(b.session.filter.date.as_deref(), Some("2024"));
+    let r = call_tool(&mut b, "cmd_library_filter", &json!({"dateTo": "2026"}));
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(b.session.filter.date_to.as_deref(), Some("2026"), "a year prefix stays text");
     let r = call_tool(&mut b, "cmd_keyword_create", &json!({"name": "Trip"}));
     assert!(!r.is_error, "{r:?}");
     let r = call_tool(&mut b, "cmd_keyword_rename", &json!({"from": "Trip", "to": "2026"}));
