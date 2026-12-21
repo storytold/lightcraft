@@ -244,9 +244,13 @@ pub struct Meta {
 }
 
 impl Meta {
-    /// What the Info panel and `photo.setMeta` tell the user about [`Meta::country_code`].
-    /// shortcut: files can't carry the code yet, drop this in the craft-libs rev bump for storytold/craft-libs#10190
-    pub const COUNTRY_CODE_LIBRARY_ONLY: &'static str = "Kept in the library only, not saved in files yet";
+    /// Whether the pinned craft-libs reads and writes the code in files (storytold/craft-libs#10190).
+    /// shortcut: flip to `true` in the craft-libs rev bump, once `probe.rs` reads it and `to_craft` maps it
+    pub const COUNTRY_CODE_IN_FILES: bool = false;
+
+    /// What the Info panel and `photo.setMeta` tell the user about [`Meta::country_code`], only while
+    /// files cannot carry it.
+    pub const COUNTRY_CODE_LIBRARY_ONLY: Option<&'static str> = if Self::COUNTRY_CODE_IN_FILES { None } else { Some("(library only)") };
 
     /// `text` as a country code: blank is none (`Some("")`), two ASCII letters are the code in upper
     /// case, anything else isn't one (`None`).

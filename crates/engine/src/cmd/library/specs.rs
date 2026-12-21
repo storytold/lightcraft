@@ -1113,8 +1113,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         crate::cmd::keywords::note_recent(s, &added);
                     }
                     let mut out = json!({"changed": n});
-                    if country_code.is_some() {
-                        out["note"] = json!(format!("countryCode: {}", lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY));
+                    if let (Some(_), Some(note)) = (country_code, lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY) {
+                        out["note"] = json!(format!("countryCode {note}: kept in the library, not saved in files yet"));
                     }
                     Ok(out)
                 }

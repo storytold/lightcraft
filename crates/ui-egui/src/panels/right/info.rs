@@ -716,7 +716,7 @@ fn meta_field(app: &mut LightcraftApp, ui: &mut egui::Ui, label: &str, key: &str
     let id = egui::Id::unique(("info-field", key));
     let value = if mixed { "" } else { value };
     let widget = format!("field:{key}");
-    let library_only = (key == "countryCode").then(|| crate::i18n::tr(lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY));
+    let library_only = lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY.filter(|_| key == "countryCode").map(crate::i18n::tr);
     let (_, edit) = edit_field(ui, id, value, mixed, targets, |ui, text| {
         let field = if lines > 1 {
             crate::text_field::TextField::multiline(&widget, text).rows(lines)
