@@ -1343,9 +1343,10 @@ mod tests {
         let offers = Offers { keywords, create: Some("Harbour".to_owned()) };
         let mut popup = egui::Rect::NOTHING;
         for _ in 0..2 {
-            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(window), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(window), ..Default::default() }, |ui| {
                 popup = offers_below(ui, field, &offers, None).1;
             });
+            out.textures_delta.clear();
         }
         assert!(popup.is_positive() && window.contains_rect(popup), "{popup:?}");
         assert!(popup.bottom() <= field.top(), "{popup:?} overlaps or is below {field:?}");
