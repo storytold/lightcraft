@@ -58,7 +58,8 @@ fn extra_forbidden_roots_with(env: &impl Fn(&str) -> Option<OsString>, pictures:
                 roots.push(base.join("ArtCraft").join("LightCraft"));
             }
         }
-        if let Some(home) = non_empty_abs(env, "USERPROFILE") {
+        // (from HOME when USERPROFILE isn't set, as Stable finds it: `library::default_dir`)
+        if let Some(home) = non_empty_abs(env, "USERPROFILE").or_else(|| non_empty_abs(env, "HOME")) {
             roots.push(home.join("Pictures").join(DEFAULT_NAME));
         }
     }

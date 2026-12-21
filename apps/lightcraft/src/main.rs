@@ -800,10 +800,17 @@ fn main() -> eframe::Result {
                 }
                 // so is one opened from the default location, which follows the desktop's Pictures
                 // folder and can name another one next time (issue #6044). Not on Nightly, whose
-                // library is the one in its profile, wherever the profile is.
+                // library is the one in its profile, wherever the profile is; only once its catalog
+                // is on disk (else the next launch reports a library that never was there); and not
+                // a path the settings file can't hold as it is (not UTF-8)
                 if problem.is_none()
                     && lightcraft_engine::config::profile_root().is_none()
-                    && let Some(dir) = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy().into_owned())
+                    && let Some(dir) = app
+                        .session
+                        .library
+                        .as_ref()
+                        .filter(|l| l.on_disk && lightcraft_engine::library::is_library(&l.dir))
+                        .and_then(|l| l.dir.to_str().map(str::to_owned))
                 {
                     lightcraft_ui_egui::panels::library_problem::remember_default_library(&mut app.ui.settings, &launch, &dir);
                 }
