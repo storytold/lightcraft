@@ -290,7 +290,9 @@ pub struct UndoEntry {
 }
 
 /// A sort an undo or redo step puts back: `to`, while the session is still in the `from` the step left it in
-/// (a sort chosen since is the person's, and stays).
+/// (a sort chosen since is the person's, and stays). It goes by the sort's value: a sort chosen since that is
+/// that same `from` again (Custom Order chosen again after a move switched to it) is put back too, so undoing
+/// the move shows the album as before it rather than in a Custom Order with no saved order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SortSwap {
     pub(crate) from: lightcraft_catalog::Sort,
