@@ -1578,8 +1578,8 @@ fn ui_commands_7(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
                     }
                     app.ui.filter_bar = true;
                     app.ui.timeline = Some(by.or(app.ui.timeline).unwrap_or(GroupBy::Auto));
-                    if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
-                        app.ui.view = ViewMode::PhotoGrid;
+                    if !app.ui.view.is_grid() {
+                        app.ui.view = app.ui.grid();
                     }
                 } else {
                     app.ui.timeline = None;
