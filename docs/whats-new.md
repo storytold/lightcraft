@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Leaving a text field saves your edit
+- Edits to Info, Copyright, Creator, the Auto Import album, slideshow text and template names, and effect preset
+  names now save even when you hide the field, switch libraries, close the window or quit. Press Esc to cancel.
+- If an edit can't be saved, LightCraft stops the close, quit or library switch and shows the error. Correct the
+  text to save it, or repeat the action without changing the text to discard it.
+
 ### Develop compressed Olympus and OM System ORFs
 - Supported lossless ORFs now open with their sensor data. To update a photo previously marked **Preview only**,
   connect the original and open its library or revisit its folder in Local. LightCraft keeps your edits and history

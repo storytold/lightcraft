@@ -109,6 +109,9 @@ impl LightcraftApp {
             notice_input: Default::default(),
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
+            egui_ctx: None,
+            edit_saves_refused: (0, Vec::new()),
+            text_save_escape: false,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: Default::default(),
@@ -1174,6 +1177,9 @@ impl LightcraftApp {
         self.ui.note_grid();
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);
+        if self.egui_ctx.is_none() {
+            self.egui_ctx = Some(ctx.clone());
+        }
         // The fork's AccessKit root language and bidi runs follow the locale; presentation only.
         // Compare against the cached string: `Context::language()` allocates on every call, and
         // this runs on every UI pass and every hidden logic tick.
@@ -1297,6 +1303,7 @@ impl LightcraftApp {
             ctx.request_repaint();
             return;
         }
+        let escape = std::mem::take(&mut self.text_save_escape) || ctx.input(|i| i.key_pressed(egui::Key::Escape));
         self.sync_theme(&ctx);
         crate::shortcuts::hold_alt_digits(self, &ctx);
         self.ui_pass(&ctx);
@@ -1304,6 +1311,10 @@ impl LightcraftApp {
         crate::shortcuts::finish_deferred(self, &ctx);
         // Capture for the next input pass using the sidebar visibility and focus just drawn.
         crate::shortcuts::hold_folder_branch_shortcuts(self, &ctx);
+        if escape {
+            // Keep edits still drawn, such as a field whose own menu used Escape.
+            drop(crate::text_field::take_left_behind(&ctx, ctx.viewport_id(), ctx.cumulative_pass_nr()));
+        }
         self.capture_ui_completion(&ctx);
     }
 }
