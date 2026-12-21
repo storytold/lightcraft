@@ -73,7 +73,7 @@ impl Unit {
 pub struct TaskInfo {
     pub id: u64,
     /// A stable id: `import`, `export`, `scan`, `previews`, `smartPreviews`, `lightroom`, `merge`, `download`,
-    /// `faces`, `denoise`, `findMissing`, `applePhotos`, `cache`, `focus`, `prep`, `lensLookup`.
+    /// `faces`, `denoise`, `findMissing`, `applePhotos`, `cache`, `focus`, `lensLookup`.
     pub kind: &'static str,
     /// English; the frontend translates it.
     pub label: String,
@@ -100,6 +100,9 @@ struct Entry {
     detail: Mutex<String>,
     cancel: Option<Arc<AtomicBool>>,
     cancellable: AtomicBool,
+    /// The task started by itself, not at the person's request ([`TaskGuard::set_automatic`]): it never keeps the
+    /// machine awake ([`Activity::wake_reason`]), whatever its `kind`.
+    automatic: AtomicBool,
     /// Held while a cancel is decided ([`Activity::cancel`], [`Activity::cancel_all`]) and while
     /// cancelling is switched ([`TaskGuard::set_cancellable`], [`TaskHandle::set_cancellable`]): a
     /// step that turns it off and then reads the cancel flag either sees a cancel that was
@@ -140,6 +143,11 @@ impl Entry {
 
     fn is_cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    /// Whether this task keeps the machine awake: work the person started, not asked to stop.
+    fn holds_awake(&self) -> bool {
+        holds_awake(self.kind) && !self.automatic.load(Ordering::Relaxed) && !self.is_cancelled()
     }
 
     fn progress(&self, done: u64, total: u64) {
@@ -187,6 +195,7 @@ impl Activity {
             unit: AtomicU8::new(Unit::Count.to_u8()),
             detail: Mutex::new(String::new()),
             cancellable: AtomicBool::new(cancel.is_some()),
+            automatic: AtomicBool::new(false),
             cancel,
             gate: Mutex::new(()),
         });
@@ -219,26 +228,28 @@ impl Activity {
     }
 
     /// Why the machine should stay awake for the work in flight, or `None` when nothing needs it: the label of the
-    /// oldest job the person started, with `+ N more` when others run too. A job asked to stop no longer counts, and
-    /// neither does housekeeping the person did not ask for ([`holds_awake`]). The label is English: it is for the
-    /// system's logs and tools (`pmset -g assertions`), not for the window.
+    /// oldest (by start time) job the person started, with `+ N more` when others run too. A job asked to stop no
+    /// longer counts, and neither does work that starts by itself ([`holds_awake`], [`TaskGuard::set_automatic`]).
+    /// The label is English: it is for the system's logs and tools (`pmset -g assertions`), not for the window.
     pub fn wake_reason(&self) -> Option<String> {
         let tasks = lock(&self.inner.tasks);
-        let mut holding = tasks.iter().filter(|e| holds_awake(e.kind) && !e.is_cancelled());
-        let first = holding.next()?;
-        Some(match holding.count() {
-            0 => first.label.clone(),
-            more => format!("{} + {more} more", first.label),
+        // (not the first in the list: a task that began earlier can have been added later, by another thread)
+        let holding: Vec<&Arc<Entry>> = tasks.iter().filter(|e| e.holds_awake()).collect();
+        let oldest = holding.iter().min_by_key(|e| e.started)?;
+        Some(match holding.len().saturating_sub(1) {
+            0 => oldest.label.clone(),
+            more => format!("{} + {more} more", oldest.label),
         })
     }
 }
 
 /// Whether a task of `kind` is work the person started and would not want cut short by the machine sleeping. The
 /// thumbnail cache tidy, the GPU check, the focus-point reading, the face scan, the checks of recent libraries and
-/// of raw files, the background preparation of photos and the lens-profile lookup start by themselves (and the first
-/// can hang on an offline share).
+/// of raw files and the lens-profile lookup start by themselves (and the first can hang on an offline share). A
+/// task of a kind the person also starts that began by itself (Auto Import, the background preparation of photos,
+/// the lens database fetch at start) marks itself instead ([`TaskGuard::set_automatic`]).
 fn holds_awake(kind: &str) -> bool {
-    !matches!(kind, "cache" | "facesGpu" | "focus" | "faces" | "library" | "recheck" | "prep" | "lensLookup")
+    !matches!(kind, "cache" | "facesGpu" | "focus" | "faces" | "library" | "recheck" | "lensLookup")
 }
 
 /// A task's place in the list, held by whoever owns the job; dropping it removes the row.
@@ -269,6 +280,12 @@ impl TaskGuard {
     /// A step that must not be cut short (the Lightroom import's commit) turns cancelling off for its duration.
     pub fn set_cancellable(&self, yes: bool) {
         self.entry.set_cancellable(yes);
+    }
+
+    /// Mark the task as one that started by itself (Auto Import, the background preparation of photos), not at the
+    /// person's request: it does not keep the machine awake ([`Activity::wake_reason`]).
+    pub fn set_automatic(&self) {
+        self.entry.automatic.store(true, Ordering::Relaxed);
     }
 
     pub fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
@@ -317,6 +334,11 @@ impl TaskHandle {
         self.entry.is_cancelled()
     }
 
+    /// [`TaskGuard::set_automatic`] from the code that holds only the handle.
+    pub fn set_automatic(&self) {
+        self.entry.automatic.store(true, Ordering::Relaxed);
+    }
+
     /// [`TaskGuard::set_cancellable`] from the worker, at the moment its step starts (an export
     /// handing its files to Apple Photos, which can't be stopped once asked). Read the cancel flag
     /// after turning it off: a cancel accepted before is seen then, any later one is refused.
@@ -350,11 +372,38 @@ mod wake_tests {
         let _p = a.start("focus", "Reading focus points", Cancel::Yes);
         let _l = a.start("library", "Checking recent libraries", Cancel::No);
         let _r = a.start("recheck", "Checking raw files", Cancel::Yes);
-        let _b = a.start("prep", "Preparing photos in the background", Cancel::Yes);
         let _k = a.start("lensLookup", "Looking up lens profiles", Cancel::No);
         assert_eq!(a.wake_reason(), None);
         let _e = a.start("import", "Importing", Cancel::Yes);
         assert_eq!(a.wake_reason().as_deref(), Some("Importing"));
+    }
+
+    #[test]
+    fn work_that_started_by_itself_does_not_count_whatever_its_kind() {
+        let a = Activity::default();
+        // an Auto Import, the background preparation of photos, the lens database fetched at start
+        let auto = a.start("import", "Importing", Cancel::Yes);
+        let prep = a.start("previews", "Preparing photos in the background", Cancel::Yes);
+        let lens = a.start("download", "Downloading the lens database", Cancel::Yes);
+        auto.set_automatic();
+        prep.set_automatic();
+        lens.handle().set_automatic();
+        assert_eq!(a.wake_reason(), None);
+        // a job of the same kinds the person started still counts, and so does the later one
+        let _own = a.start("import", "Importing", Cancel::Yes);
+        let _dl = a.start("download", "Downloading model", Cancel::Yes);
+        assert_eq!(a.wake_reason().as_deref(), Some("Importing + 1 more"));
+    }
+
+    #[test]
+    fn the_oldest_job_is_named_even_when_it_was_listed_after_a_newer_one() {
+        let a = Activity::default();
+        let _x = a.start("export", "Exporting", Cancel::Yes);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _i = a.start("import", "Importing", Cancel::Yes);
+        // (another thread paused between taking its start time and being listed)
+        lock(&a.inner.tasks).reverse();
+        assert_eq!(a.wake_reason().as_deref(), Some("Exporting + 1 more"));
     }
 
     #[test]

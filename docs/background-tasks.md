@@ -8,12 +8,14 @@ a task that can stop is running. Agents see the same list through `activity.list
 
 On macOS a running job the person started also keeps the Mac awake: `Activity::wake_reason` names the oldest such job
 (housekeeping that starts by itself doesn't count: the thumbnail-cache tidy, the GPU check, the focus-point reading,
-the face scan, the checks of recent libraries and of raw files, the background preparation of photos and the
-lens-profile lookup; neither does a job that was asked to stop), the UI tells
+the face scan, the checks of recent libraries and of raw files and the lens-profile lookup; nor does an Auto Import,
+the background preparation of photos or the lens database fetched at start, which keep their `kind` and mark their
+row automatic; neither does a job that was asked to stop), the UI tells
 the host when that changes (`Services::keep_awake`), and the app holds an `NSProcessInfo` activity (user initiated,
 idle system sleep disabled) with that reason until the last job ends, is cancelled or the app quits.
 `pmset -g assertions` lists it. A new `kind` that is background housekeeping rather than something the person asked for
-goes in `holds_awake` in `activity.rs`.
+goes in `holds_awake` in `activity.rs`; work of a `kind` the person also starts calls `TaskGuard::set_automatic` on the
+row when it starts by itself.
 
 The registry is `lightcraft_engine::activity` (`crates/engine/src/activity.rs`, `Session::activity`). The stack is
 `crates/ui-egui/src/panels/activity.rs`. Every job that can last more than a moment uses it; **don't add a progress

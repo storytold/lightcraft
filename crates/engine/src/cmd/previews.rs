@@ -197,12 +197,16 @@ impl Drop for Building {
 /// The build's row in the activity stack (`what` as in [`PreviewBuild::what`]).
 fn task_for(s: &Session, state: &PreviewBuild) -> TaskGuard {
     let (kind, label) = match state.what {
-        "" if state.background => ("prep", "Preparing photos in the background"),
+        "" if state.background => ("previews", "Preparing photos in the background"),
         "" => ("previews", "Building previews"),
         "smart previews" => ("smartPreviews", "Building smart previews"),
         _ => ("smartPreviews", "Discarding smart previews"),
     };
     let task = s.activity.start(kind, label, Cancel::Flag(state.cancel.clone()));
+    if state.background {
+        // starts by itself: it never keeps the machine awake
+        task.set_automatic();
+    }
     task.progress(0, state.total as u64);
     task
 }
