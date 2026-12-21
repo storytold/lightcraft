@@ -1,4 +1,5 @@
 use super::{HOLD, LightcraftApp, PhotoId, Rect, Tokens, fold_header, json, padded, text_button, vec2};
+use craft::theme::TypeRole;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Props as _, Show as _};
 
@@ -362,7 +363,7 @@ fn keyword_set(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let current = sets["current"].as_str().unwrap_or_default().to_string();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(egui::RichText::new(crate::i18n::tr("Keyword Set")).size(12.5).color(t.text_dim));
+        ui.label(egui::RichText::new(crate::i18n::tr("Keyword Set")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_dim));
         let recent = lightcraft_engine::cmd::keywords::RECENT;
         let face = crate::i18n::builtin_label(&current, current == recent).to_owned();
         // (the dropdown takes the rest of the line, so a long set name is not cut and the chevron stays)
@@ -432,7 +433,10 @@ fn keyword_set(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     });
     let kws: Vec<String> = sets["keywords"].as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect();
     if kws.is_empty() {
-        ui.label(egui::RichText::new(crate::i18n::tr("Keywords you add appear here; ⌥1–⌥9 apply them.")).color(t.text_dim));
+        let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+        let (first, last) = (crate::shortcuts::keyword_set_key(1, mac), crate::shortcuts::keyword_set_key(9, mac));
+        let hint = crate::i18n::tr_format!("Keywords you add appear here; {first}–{last} apply them.", first = first, last = last);
+        ui.label(egui::RichText::new(hint).color(t.text_dim));
         return;
     }
     let bw = ((ui.available_width() - 8.0) / 3.0).floor().max(40.0);
@@ -460,7 +464,8 @@ fn keyword_set(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             let some = chip.is_some() && !on;
             let short = format!("{}{}", k.rsplit('|').next().unwrap_or(k), if some { " *" } else { "" });
             let (rect, _) = ui.allocate_exact_size(vec2(bw, 22.0), egui::Sense::hover());
-            let name = format!("{} — ⌥{}", k.replace('|', " › "), i + 1);
+            let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
+            let name = format!("{} — {}", k.replace('|', " › "), crate::shortcuts::keyword_set_key(i + 1, mac));
             let shown = Button::new(name.clone())
                 .painted(short)
                 .id_salt(("kw-set-slot", i))

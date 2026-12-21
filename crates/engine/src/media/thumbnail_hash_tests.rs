@@ -30,16 +30,20 @@ fn camera_previews_are_kept_for_a_revisit_and_full_size_ones_are_not() {
         assert_eq!(r.quick, Some(QuickSource::Embedded));
     }
     assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1, "read once, then from memory");
-    let full = s.embedded_full_job(PhotoId(1), 8192).unwrap();
+    let full = s.embedded_full_job(PhotoId(1), 8192, None).unwrap();
     assert!(full.embedded_cache.is_none() && full.cached.is_empty() && full.small.is_none());
     assert_eq!(full.embedded.as_ref().map(|e| e.2), Some(8192));
     assert_ne!(full.key, s.quick_view_job(PhotoId(1), 48, true).unwrap().key);
     assert_eq!(full.run().quick, Some(QuickSource::Embedded));
-    assert!(s.embedded_full_job(PhotoId(2), 8192).is_none(), "not a raw");
+    // issue #5629: asked to match LightCraft's render, with none kept, the camera's own look stays off screen
+    let matched = s.embedded_full_job(PhotoId(1), 8192, Some(true)).unwrap();
+    assert_ne!(matched.key, s.embedded_full_job(PhotoId(1), 8192, None).unwrap().key, "a matched JPEG replaces the camera's");
+    assert!(matched.run().rendered.is_err(), "nothing to match it to");
+    assert!(s.embedded_full_job(PhotoId(2), 8192, None).is_none(), "not a raw");
     let mut edited = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
     edited.light.exposure = 1.0;
     s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edited), label: "edit".into(), edited: None }).unwrap();
-    assert!(s.embedded_full_job(PhotoId(1), 8192).is_none(), "an edit is shown rendered");
+    assert!(s.embedded_full_job(PhotoId(1), 8192, None).is_none(), "an edit is shown rendered");
 }
 
 #[test]
@@ -56,7 +60,7 @@ fn an_inactive_denoiser_choice_keeps_the_embedded_raw_preview() {
     let id = raw.id;
     s.catalog.apply(Op::AddPhoto { photo: Box::new(raw.clone()) }).unwrap();
     assert!(s.embedded_thumb_is_final(&raw));
-    assert_eq!(s.embedded_full_job(id, 8192).unwrap().run().quick, Some(QuickSource::Embedded));
+    assert_eq!(s.embedded_full_job(id, 8192, None).unwrap().run().quick, Some(QuickSource::Embedded));
 
     let mut preset = picked.clone();
     preset.light.exposure = 0.5;
@@ -67,7 +71,7 @@ fn an_inactive_denoiser_choice_keeps_the_embedded_raw_preview() {
 
     picked.enhance.denoise = 60.0;
     s.catalog.apply(Op::SetDevelop { id, settings: Arc::new(picked), label: "AI Denoise".into(), edited: None }).unwrap();
-    assert!(s.embedded_full_job(id, 8192).is_none(), "active denoising requires a render");
+    assert!(s.embedded_full_job(id, 8192, None).is_none(), "active denoising requires a render");
 }
 
 /// Issue #4255: a raw imported before Remove Hot Pixels existed has the box off, and one imported since
@@ -90,7 +94,7 @@ fn remove_hot_pixels_on_or_off_keeps_the_camera_thumbnail() {
         let p = s.catalog.photo(PhotoId(1)).unwrap();
         assert!(crate::import::has_import_look(p), "{what}");
         assert!(s.embedded_thumb_is_final(p), "{what}");
-        assert!(s.embedded_full_job(PhotoId(1), 8192).is_some(), "{what}: the loupe's camera JPEG");
+        assert!(s.embedded_full_job(PhotoId(1), 8192, None).is_some(), "{what}: the loupe's camera JPEG");
         let mut edited = settings;
         edited.light.exposure = 1.0;
         s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edited), label: "edit".into(), edited: None }).unwrap();
@@ -112,7 +116,7 @@ fn a_virtual_copy_has_its_own_stand_in_keys() {
     }
     let quick = |s: &mut crate::Session, id: u64| s.quick_view_job(PhotoId(id), 48, true).unwrap().key;
     assert_ne!(quick(&mut s, 1), quick(&mut s, 2));
-    let full = |s: &mut crate::Session, id: u64| s.embedded_full_job(PhotoId(id), 8192).unwrap().key;
+    let full = |s: &mut crate::Session, id: u64| s.embedded_full_job(PhotoId(id), 8192, None).unwrap().key;
     assert_ne!(full(&mut s, 1), full(&mut s, 2));
 }
 
@@ -302,7 +306,9 @@ fn a_hover_preview_key_follows_the_lens_profile() {
     assert_ne!(before, after);
     // one database profile looked up again as another (a newer database): the key follows the profile's contents,
     // not only whether there is one
-    let vignette = lightcraft_develop::EmbeddedVignette { k: [-0.3, 0.0, 0.0, 0.0, 0.0], radius: 1.0, ..Default::default() };
+    let gain = [-0.3, 0.0, 0.0, 0.0, 0.0];
+    let vignette = lightcraft_develop::EmbeddedVignette { k: gain.into(), radius: 1.0, ..Default::default() };
+    assert_eq!(format!("{:?}", vignette.k), format!("{gain:?}"), "unchanged gain profiles keep their pre-upgrade lens key");
     let other = lightcraft_develop::EmbeddedLens { source: lightcraft_develop::LensSource::Database, vignette: Some(vignette), ..Default::default() };
     s.catalog.apply(Op::SetEmbeddedLens { id: PhotoId(1), lens: Some(Box::new(other)) }).unwrap();
     let again = s.preview_job(PhotoId(1), 640, 480, true, &settings).unwrap().key;
@@ -332,6 +338,7 @@ fn a_render_that_panics_fails_instead_of_never_answering() {
         minimum_embedded_edge: None,
         small: None,
         cache_only: None,
+        tone_reference: None,
     };
     let r = quick.run();
     assert_eq!((r.request_id, r.key), (7, 9));
@@ -435,6 +442,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             minimum_embedded_edge: None,
             small: None,
             cache_only: None,
+            tone_reference: None,
         };
         // the user discards the cache while the job is on its way
         cache.clear();
@@ -452,6 +460,7 @@ fn a_camera_jpeg_decoded_across_a_cache_clear_is_not_kept() {
             minimum_embedded_edge: None,
             small: None,
             cache_only: None,
+            tone_reference: None,
         };
         assert!(quick.run().rendered.is_ok());
         assert!(cache.get_memory(key).is_some(), "on disk {on_disk}: kept when made after the clear");

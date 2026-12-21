@@ -4,6 +4,7 @@ use super::widgets::{label_width, path_label};
 use super::{
     CACHE_SIZES, HOT_PIXEL_LIMIT_DEFAULT, HOT_PIXEL_LIMITS, LABEL_W, LightcraftApp, PREVIEW_LIMITS, RichText, Tokens, Value, json, register,
 };
+use craft::theme::TypeRole;
 
 // --------------------------------------------------------------------------------- Performance
 
@@ -32,7 +33,8 @@ pub(super) fn performance_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &To
     // One line, the whole text on hover: the reason can be a long driver message (no adapter
     // among the backends …), and the GPU state is process-wide, so it may change between frames;
     // a hint that wrapped would move every control below it under the pointer.
-    ui.add(egui::Label::new(RichText::new(crate::i18n::tr(&status)).size(11.0).color(t.text_dim)).truncate()).on_hover_text(&status);
+    ui.add(egui::Label::new(RichText::new(crate::i18n::tr(&status)).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim)).truncate())
+        .on_hover_text(&status);
     row(ui, t, crate::i18n::tr("Preview size"), |ui| {
         let opts: Vec<(u32, String)> =
             PREVIEW_LIMITS.iter().map(|e| (*e, if *e == 0 { crate::i18n::tr("Automatic").to_string() } else { format!("{e} px") })).collect();
@@ -149,9 +151,10 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui,
         t,
         crate::i18n::tr(
-            "While you go through photos in the loupe, the next ones are made ready before you reach them, and when the computer is otherwise idle the previews of every photo in view are built. The photo on screen always comes first; the work shows in the activity list, where it can be stopped.",
+            "The loupe prepares the next photos as you browse. When the computer is idle, LightCraft builds previews for the selected scope. Interrupted builds can resume once the view settles, even in the grid after reopening the library. Stop a build in the activity list to prevent it from resuming.",
         ),
     );
+    hint(ui, t, crate::i18n::tr("While faces are being found, the previews of every photo in view wait, and are built once that is done."));
     let own = app.session.prep.library.is_some();
     let lib_open = app.session.library.is_some();
     if lib_open {
@@ -175,7 +178,7 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     for (mode, key, title) in [(Mode::Culling, "culling", "Culling (a folder before import)"), (Mode::Library, "library", "Library")] {
         let m = cur.mode(mode);
         ui.add_space(4.0);
-        ui.label(RichText::new(crate::i18n::tr(title)).font(t.semibold(12.0)).color(t.text));
+        ui.label(RichText::new(crate::i18n::tr(title)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
         let mut previews = m.previews;
         row(ui, t, crate::i18n::tr("Previews"), |ui| {
             if check(ui, &format!("settings.prep.{key}.previews"), &mut previews, "Build previews for every photo in view") {
@@ -198,7 +201,7 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         });
     }
     ui.add_space(4.0);
-    ui.label(RichText::new(crate::i18n::tr("Editing")).font(t.semibold(12.0)).color(t.text));
+    ui.label(RichText::new(crate::i18n::tr("Editing")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
     let mut ahead = cur.develop.ahead;
     row(ui, t, crate::i18n::tr("Photos ahead"), |ui| {
         let opts = [(0u8, "Off"), (1, "1"), (2, "2"), (3, "3"), (5, "5")];
@@ -312,18 +315,23 @@ fn smart_previews(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         match r {
             Ok(v) => {
                 let failed = v["failed"].as_array().map_or(0, Vec::len);
-                let msg = match (existing, v["handled"].as_u64().unwrap_or(0)) {
-                    (_, 0) => "Smart previews folder changed".to_string(),
-                    ("move", n) => format!("Smart previews folder changed; moved {n}"),
-                    ("discard", n) => format!("Smart previews folder changed; deleted {n}"),
-                    _ => "Smart previews folder changed".to_string(),
-                };
+                let msg = smart_previews_moved(existing, v["handled"].as_u64().unwrap_or(0));
                 app.toast(ui.ctx(), if failed > 0 { crate::i18n::tr_format!("{msg} ({failed} failed)", failed = failed, msg = msg) } else { msg });
             }
             Err(e) => app.toast(ui.ctx(), e),
         }
     }
     hint(ui, t, crate::i18n::tr("Keep it on a drive with room: smart previews are about 1 MB per photo. The thumbnail cache stays in the library."));
+}
+
+/// The toast after the smart previews folder changed, in the UI language: how many previews were
+/// moved or deleted (`existing` is the choice Existing previews made).
+fn smart_previews_moved(existing: &str, handled: u64) -> String {
+    match (existing, handled) {
+        ("move", n) if n > 0 => crate::i18n::tr_format!("Smart previews folder changed; moved {n}", n = n),
+        ("discard", n) if n > 0 => crate::i18n::tr_format!("Smart previews folder changed; deleted {n}", n = n),
+        _ => crate::i18n::tr("Smart previews folder changed").to_string(),
+    }
 }
 
 /// The cache size limit saved in the settings, as an option of its own when the list doesn't offer

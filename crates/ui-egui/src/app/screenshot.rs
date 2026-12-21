@@ -258,7 +258,10 @@ impl LightcraftApp {
         let zoom = main.zoom_factor();
         let size = size * zoom;
         let ppp = main.pixels_per_point() / zoom;
-        let time = main.input(|i| i.time);
+        let (time, minimized, occluded) = main.input(|i| {
+            let viewport = i.viewport();
+            (i.time, viewport.minimized, viewport.occluded)
+        });
         if view.frames() == 0 {
             // warm-up pass: activates our fonts (pending font definitions live in `Memory`, which
             // is replaced below)
@@ -292,8 +295,13 @@ impl LightcraftApp {
         // shadow the window's own input for its pass. It goes after the pass numbers agree, because the fork also
         // brought the window's pass count and `set_input` expects the hooks to have run for this context's last pass.
         super::shell::prepare(self, &view.ctx);
+        let mut raw = headless::HeadlessView::raw_input(size, ppp, time, vec![]);
+        // The shadow can paint a hidden window while still deferring speculative previews.
+        let viewport = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.minimized = minimized;
+        viewport.occluded = occluded;
         self.drawing_offscreen = true;
-        view.run(headless::HeadlessView::raw_input(size, ppp, time, vec![]), |ui| self.draw_window(ui));
+        view.run(raw, |ui| self.draw_window(ui));
         self.drawing_offscreen = false;
         let img = capture.then(|| {
             let mut tex = self.renderer.cpu_textures();
