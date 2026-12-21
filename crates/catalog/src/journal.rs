@@ -65,7 +65,7 @@
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
-//! filters before v21, film fields (film notes, film rules and film search tokens) before v25.)
+//! filters before v21, film fields (film notes, film rules and film search tokens) before v25 and DNG origins before v27.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -96,6 +96,7 @@
 //! | 24 | film toning controls kept per photo | `Negative.separation`, `highlight_hue`, `highlight_amount`, `highlight_reach`, `shadow_hue`, `shadow_amount`, `shadow_reach`, `mid_hue`, `mid_amount`, `highlight_rolloff`, `shadow_rolloff` (develop settings) |
 //! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
+//! | 27 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -165,9 +166,11 @@ const FILM_FORMAT_VERSION: u32 = 25;
 /// The format that records and replays an album's Custom Order (`Album.photo_order`); an older reader keeps the
 /// album and silently drops its order.
 const ALBUM_ORDER_FORMAT_VERSION: u32 = 26;
+/// The format that journals the original raw hash with its converted DNG.
+const DNG_ORIGIN_FORMAT_VERSION: u32 = 27;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 26;
+pub const VERSION: u32 = 27;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -989,7 +992,7 @@ impl Journal {
         } else if let (Some(from), None) = (older, &report.damaged) {
             // The library may go on as it is when it can't be upgraded now (the next open tries
             // again). Only ops older readers cannot replay (source facts before v18, lens shading
-            // before v20, missing-metadata filters before v21, film fields before v25) must wait for an upgrade
+            // before v20, missing-metadata filters before v21, film fields before v25 and DNG origins before v27) must wait for an upgrade
             // ([`Journal::needs_snapshot_for`]): refusing every append would
             // leave a library whose files can't be copied (little room left) unable to save anything.
             // What is appended is this build's ops; the files kept when a later snapshot upgrades it are
@@ -1194,19 +1197,28 @@ impl Journal {
         })
     }
 
+    /// DNG origins need format 27 before a conversion can be journaled.
+    pub fn needs_snapshot_for_dng_origin(&self) -> bool {
+        self.behind.is_some_and(|version| version < DNG_ORIGIN_FORMAT_VERSION)
+    }
+
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
-    /// filters on missing metadata before v21, film notes and film rules before v25. Always false when
+    /// filters on missing metadata before v21, film notes and film rules before v25 and DNG origins before v27. Always false when
     /// the library is in this build's format. Other format changes need not block writes when an
     /// upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
         let shading = behind < ATTENUATION_FORMAT_VERSION;
+        let origin = self.needs_snapshot_for_dng_origin();
+
         let film = behind < FILM_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
         while let Some(op) = pending.pop() {
             match op {
+                Op::SetDngOrigin { .. } if origin => return true,
+                Op::AddPhoto { photo } if origin && photo.dng_origin.is_some() => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
                 Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
@@ -1232,7 +1244,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters or film fields"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters, film fields or DNG origins"
             )));
         }
         let t0 = web_time::Instant::now();

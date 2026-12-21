@@ -202,6 +202,34 @@ fn a_missing_preset_cannot_be_read_without_its_condition_by_an_older_build() {
 }
 
 #[test]
+fn deferred_dng_upgrade_does_not_block_a_rating() {
+    use lightcraft_catalog::{Catalog, MediaKind, Op, Photo, Source};
+
+    let dir = super::TestDir::new("deferred-dng");
+    let file = dir.join("source.orf");
+    std::fs::write(&file, crate::files::tests::sensor_orf()).unwrap();
+    let mut catalog = Catalog::new();
+    let id = catalog.alloc_photo_id();
+    let mut photo = Photo::new(id, Source::File { path: file.to_string_lossy().into() }, "source.orf", "ORF", 8, 8, "");
+    photo.kind = MediaKind::Raw;
+    catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    let jpeg = catalog.alloc_photo_id();
+    let rendered = Photo::new(jpeg, Source::File { path: "other.jpg".into() }, "other.jpg", "JPEG", 8, 8, "");
+    catalog.apply(Op::AddPhoto { photo: Box::new(rendered) }).unwrap();
+    let store = Flaky { snapshots_only: true, ..Default::default() };
+    let snapshot = format!(r#"{{"format":"lightcraft-catalog","version":22,"seq":0,"catalog":{}}}"#, catalog.to_snapshot());
+    store.files.set("catalog.snap", snapshot.into_bytes());
+    store.set_failing(true);
+    let mut s = open(&store, false).with_fs();
+    let result = s.execute("photo.convertToDng", &json!({"ids":[jpeg]})).unwrap();
+    assert_eq!(result["skipped"][0][0], jpeg.0);
+    assert!(s.execute("photo.convertToDng", &json!({"ids":[id]})).is_err());
+    assert!(!file.with_extension("dng").exists() && s.unsaved().is_none());
+    s.execute("photo.rate", &json!({"ids":[id],"rating":4})).unwrap();
+    assert_eq!(open(&store.crash_copy(), false).catalog.photo(id).unwrap().rating, 4);
+}
+
+#[test]
 fn source_fact_upgrade_saves_the_committed_catalog_during_an_interaction() {
     use lightcraft_catalog::{Catalog, MediaKind, Op, Photo, Source};
 
@@ -877,6 +905,7 @@ fn an_undo_step_that_cannot_be_rolled_back_whole_is_journaled_and_can_be_taken_b
         retry_sidecars: Vec::new(),
         stem_shares: Default::default(),
         album_selection: None,
+        preserve_faces: None,
     });
     let (undo_len, redo_len) = (s.undo.len(), s.redo.len());
 
@@ -944,6 +973,7 @@ fn a_partly_applied_undo_step_keeps_its_retry_inverses() {
         retry_sidecars: Vec::new(),
         stem_shares: Default::default(),
         album_selection: None,
+        preserve_faces: None,
     });
     assert!(s.execute("edit.undo", &json!({})).is_err());
     let Some(Op::Batch { ops }) = s.redo.last().map(|r| r.op.clone()) else { panic!("the step that takes it back is a batch") };

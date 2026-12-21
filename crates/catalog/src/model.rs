@@ -403,6 +403,9 @@ pub struct Photo {
     /// Hash of the file's bytes (hex), for duplicate detection and preview-cache keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// Raw input and verified DNG output. A later replacement must not claim the old raw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dng_origin: Option<Box<(String, String)>>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -523,6 +526,12 @@ pub fn preview_stamp_for(format: &str, preview_only: &Option<String>) -> String 
 }
 
 impl Photo {
+    /// An alias for finding the converted photo. Restore must still verify the DNG itself.
+    pub fn imported_raw_hash(&self) -> Option<&str> {
+        let (raw, output) = self.dng_origin.as_deref()?;
+        (self.copy_of.is_none() && self.content_hash.as_ref() == Some(output)).then_some(raw)
+    }
+
     /// Keep the newest [`HISTORY_LIMIT`](crate::HISTORY_LIMIT) History steps, plus an Import step
     /// ([`HistoryStep::start`]) at the bottom; the cursor moves with its step, or to the oldest step
     /// kept after the Import step when its own is dropped. Returns how many were dropped.
@@ -571,6 +580,7 @@ impl Photo {
             as_shot_wb: None,
             source_relative_wb: None,
             content_hash: None,
+            dng_origin: None,
             embedded_lens: None,
             lens_checked: String::new(),
             proraw_local_tone: false,

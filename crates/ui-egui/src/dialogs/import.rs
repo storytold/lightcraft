@@ -176,7 +176,7 @@ fn file_type(c: &ImportCandidate) -> String {
 
 impl ImportDialog {
     pub fn new(candidates: Vec<ImportCandidate>) -> Self {
-        let checked = candidates.iter().map(|c| c.duplicate.is_none() && c.error.is_none()).collect();
+        let checked = candidates.iter().map(|c| c.duplicate.is_none() && c.error.is_none() && c.restore_refused.is_none()).collect();
         ImportDialog { candidates, checked, on_deleted: "restore".into(), ..Default::default() }
     }
 
@@ -211,8 +211,14 @@ impl ImportDialog {
     /// (and brings in its first twin instead, [`ImportDialog::is_copy_twin`]).
     pub fn importable(&self, i: usize) -> bool {
         self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
+            && self.restore_refused(i).is_none()
             && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
             || self.is_copy_twin(i)
+    }
+    /// Why candidate `i` cannot be restored, when the choice for the deleted photos restores them (anything
+    /// but "Import as new", which does not need the file verified as the deleted photo's own).
+    pub fn restore_refused(&self, i: usize) -> Option<&str> {
+        self.candidates.get(i).and_then(|c| c.restore_refused.as_deref()).filter(|_| self.is_trashed(i) && self.on_deleted != "fresh")
     }
     /// Copying leaves a browsed photo out, so a file with the same bytes that no library photo has
     /// is what brings that content in: candidate `i` is that file (the scan names the browsed photo
@@ -283,6 +289,15 @@ impl ImportDialog {
                 && let Some(c) = self.checked.get_mut(i)
             {
                 *c = !choice.is_empty();
+            }
+        }
+        // a file a restore would refuse is importable only as new: its check follows the choice
+        for i in 0..self.candidates.len() {
+            if self.is_trashed(i) && self.candidates[i].restore_refused.is_some() {
+                let on = self.checked_by_default(i);
+                if let Some(c) = self.checked.get_mut(i) {
+                    *c = on;
+                }
             }
         }
     }
@@ -510,6 +525,27 @@ mod tests {
     /// A browsed photo whose content is in Recently Deleted is promoted only by "Import as new" (the
     /// engine's `Fresh`, which purges the trashed twin); "Restore them" brings the trashed photo back
     /// and "Leave them" skips the file, so neither imports the browsed record and the notice stays off.
+    /// A deleted DNG photo's changed file can't be restored, but "Import as new" does not need it verified.
+    #[test]
+    fn a_file_a_restore_would_refuse_is_importable_only_as_new() {
+        let c = ImportCandidate {
+            path: "a.dng".into(),
+            existing: Some(7),
+            restore_refused: Some("this DNG could not be verified as the deleted photo's original".into()),
+            ..Default::default()
+        };
+        let mut d = ImportDialog::new(vec![c]);
+        d.set_trashed(vec![true]);
+        assert!(!d.importable(0) && !d.checked[0] && d.restore_refused(0).is_some(), "Restore refuses it");
+        d.click(0, false);
+        assert!(!d.checked[0] && d.selected_paths().is_empty(), "it can't be picked");
+        d.set_on_deleted("fresh");
+        assert!(d.importable(0) && d.checked[0] && d.restore_refused(0).is_none(), "as new it is checked");
+        assert_eq!(d.selected_paths(), ["a.dng"]);
+        d.set_on_deleted("restore");
+        assert!(!d.importable(0) && !d.checked[0] && d.selected_paths().is_empty());
+    }
+
     #[test]
     fn the_notice_follows_the_engines_promotion_of_a_browsed_photo_with_a_trashed_twin() {
         let c = ImportCandidate { path: "a.png".into(), local: true, duplicate: Some("content".into()), existing: Some(7), ..Default::default() };

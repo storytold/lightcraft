@@ -1,6 +1,6 @@
 use super::defaults::apply_import_defaults;
 use super::files::copy_into;
-use super::job::{Prepared, PreparedItem, ReadyFile};
+use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
 use super::{HashMap, Op, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
@@ -146,8 +146,11 @@ pub(super) fn run_transfers(
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
     let Transfer { path, mut info, sidecar, root, dir, how, dng, backup } = t;
+    let mut input_hash = None;
     let mut placed = None;
-    let mut converted = false;
+    let mut copy = None;
+    let mut generated_dng = false;
+    let mut raw_left = None;
     let copied = matches!(how, How::Copy { .. });
     let mut stored = match how {
         How::Place { name, owns_stem } => match crate::import_move::place(Path::new(&path), &dir, &name, owns_stem) {
@@ -163,7 +166,19 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             Err(e) => return PreparedItem::TransferFailed(path, e),
         },
         How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
-            Ok(p) => p,
+            Ok((p, file)) => {
+                // Copy as DNG may remove this raw after conversion. Ordinary transfers
+                // only need to establish that the copy holds the source bytes.
+                #[cfg(windows)]
+                if dng && let Err(e) = lightcraft_catalog::safe_file::require_new_output_id(Path::new(&p), &file) {
+                    return PreparedItem::TransferFailed(path, e.to_string());
+                }
+                // copy_into already verified the bytes. Bind a second readback to a
+                // stamp only for conversion. Other copies are rechecked on demand.
+                let expected = if dng { info.content_hash.as_deref() } else { None };
+                copy = Some(CopyOutput::new(file, expected, &p));
+                p
+            }
             Err(e) => return PreparedItem::TransferFailed(path, e),
         },
     };
@@ -171,27 +186,61 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         // decoding the raw twice and encoding it takes several times the file's size in memory
         let weight = usize::try_from(info.file_size).unwrap_or(usize::MAX).saturating_mul(6);
         let _permit = crate::memory::work_gate().acquire(weight);
-        match crate::cmd::convert::write_dng_with(file_bytes, &stored, String::new()) {
-            Ok(dng) => {
-                let _ = std::fs::remove_file(&stored);
+        use crate::cmd::convert::CopyDngError;
+        match crate::cmd::convert::write_dng_with(file_bytes, &stored, info.content_hash.as_deref()) {
+            Ok((dng, output, file)) => {
+                // The DNG is published and verified: the photo is imported with it. The raw copy goes
+                // only while it is still the file we wrote; one that stays is reported, not failed.
+                let left = copy
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("missing copy identity"))
+                    .and_then(|copy| copy.remove(&stored, info.content_hash.as_deref(), || true))
+                    .err()
+                    .map(|e| format!("could not remove the copied raw: {e}. The photo uses the DNG at {dng}"));
+                raw_left = left.map(|reason| Kept { path: stored.clone(), reason });
                 stored = dng;
-                converted = true;
-                info.format = "DNG".into();
-                // the photo records the DNG's length, not the raw's: a folder scan compares the file on disk with it
-                if let Ok(m) = std::fs::metadata(&stored) {
-                    info.file_size = m.len();
-                }
+                copy = Some(CopyOutput::new(file, output.content_hash.as_deref(), &stored));
+                generated_dng = true;
+                // Keep input metadata and XMP, but describe the bytes actually stored. The alias
+                // lets later imports recognise the raw without changing the DNG hash.
+                input_hash = info.content_hash.clone().filter(|h| Some(h) != output.content_hash.as_ref());
+                info = ProbeInfo {
+                    width: output.width,
+                    height: output.height,
+                    format: output.format,
+                    kind: output.kind,
+                    file_size: output.file_size,
+                    content_hash: output.content_hash,
+                    preview_only: output.preview_only,
+                    ..info
+                };
             }
-            Err(e) => log::warn!("import {path}: copy as DNG: {e}"),
+            Err(CopyDngError::Conversion(e)) if copy.as_ref().is_some_and(|c| c.is_current(&stored, info.content_hash.as_deref())) => {
+                log::warn!("import {path}: copy as DNG: {e}");
+            }
+            Err(_) => return PreparedItem::Failed(path, format!("the copied raw at {stored} changed before conversion; it was left untouched")),
         }
     }
     let mut written = Vec::new();
     if copied {
         written.extend(crate::import_move::Written::of(Path::new(&stored)));
     }
-    let backup = backup
-        .map(|to| back_up(&path, &stored, placed.as_ref(), &root, &to, if converted { None } else { info.content_hash.as_deref() }, &mut written));
-    PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read: None, scan: None }))
+    let backup = backup.map(|to| back_up(&path, &stored, placed.as_ref(), &root, &to, info.content_hash.as_deref(), &mut written));
+    PreparedItem::Ready(Box::new(ReadyFile {
+        path,
+        stored,
+        info,
+        input_hash,
+        copy,
+        generated_dng,
+        raw_left,
+        sidecar,
+        placed,
+        backup,
+        written,
+        auto_read: None,
+        scan: None,
+    }))
 }
 
 /// The backup copy of a file an import put at `stored` inside `root` — with a Move's sidecars beside
@@ -236,14 +285,22 @@ fn back_up(
     Ok(copy.to_string_lossy().to_string())
 }
 
-/// A trashed photo's file is not where the library had it (never on the web, where paths are
-/// storage keys, not files).
-fn trashed_file_is_gone(cat: &lightcraft_catalog::Catalog, id: PhotoId) -> bool {
-    !cfg!(target_arch = "wasm32")
-        && match cat.photo(id).map(|p| &p.source) {
-            Some(Source::File { path }) => !Path::new(path).exists(),
-            _ => false,
-        }
+fn has_verified_content(path: &str, hash: Option<&str>, check: Option<&RestoreCheck>) -> bool {
+    let (Some(hash), Some(stamp)) = (hash, restore_stamp(path)) else { return false };
+    if let Some(matches) = check.and_then(|check| check.content_matches(path, hash, stamp)) {
+        return matches;
+    }
+    crate::cmd::missing::file_hash(path).as_deref() == Some(hash) && restore_stamp(path) == Some(stamp)
+}
+
+/// Restore follows the matching content when the old name is missing or has been reused.
+fn trashed_file_differs(photo: &Photo, hash: Option<&str>, check: Option<&RestoreCheck>) -> bool {
+    let Source::File { path } = &photo.source else { return false };
+    if cfg!(target_arch = "wasm32") || hash.is_none() || crate::cmd::missing::stored_hash(photo) != hash {
+        return false;
+    }
+    // A changed stamp can still name the same bytes, and the catalog may have changed since preparation.
+    !has_verified_content(path, hash, check)
 }
 
 /// What a new record takes from its file, as a file import gives it: the file's metadata and
@@ -286,101 +343,671 @@ impl Session {
     }
 }
 
+// A transfer can reuse its input file; aliases must not turn that original into a disposable copy.
+fn same_import_file(a: &str, b: &str) -> bool {
+    normalize_import_path(a) == normalize_import_path(b)
+        || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(a, b)| a == b)
+}
+
+#[derive(Debug)]
+struct RedundantCopy {
+    path: String,
+    output: Option<CopyOutput>,
+    hash: Option<String>,
+    owner: PhotoId,
+    owner_hash: Option<String>,
+}
+
+/// Redundant files from committed batches. The desktop collects these until
+/// the last batch, then runs the readback and removal on a worker.
+#[derive(Debug, Default)]
+pub struct ImportCleanup {
+    copies: Vec<RedundantCopy>,
+    checks: HashMap<PhotoId, RestoreCheck>,
+}
+
+impl ImportCleanup {
+    /// Snapshot the catalog decision without touching the file system.
+    pub fn job(self, s: &mut Session) -> Option<impl FnOnce() -> Vec<(String, String)> + Send + use<>> {
+        if self.copies.is_empty() {
+            return None;
+        }
+        let current = std::sync::Arc::downgrade(&s.cleanup_identity);
+        let (send, changes) = std::sync::mpsc::channel();
+        s.cleanup_changes.push(send);
+        // Local, deleted and virtual photos can all reference the output.
+        let mut candidates: std::collections::HashSet<_> = self.copies.iter().map(|copy| normalize_import_path(&copy.path)).collect();
+        let mut references = Vec::new();
+        for photo in s.catalog.photos() {
+            if let Source::File { path } = &photo.source {
+                candidates.remove(&normalize_import_path(path));
+                references.push(path.clone());
+            }
+        }
+        let pending: Vec<_> = self
+            .copies
+            .into_iter()
+            .filter(|copy| candidates.contains(&normalize_import_path(&copy.path)))
+            .map(|copy| {
+                let owner = s
+                    .catalog
+                    .photo(copy.owner)
+                    .filter(|p| !p.deleted && crate::cmd::missing::stored_hash(p) == copy.owner_hash.as_deref())
+                    .and_then(|photo| Some((photo.library_file()?.to_owned(), crate::cmd::missing::stored_hash(photo)?.to_owned())));
+                (copy, owner)
+            })
+            .collect();
+        Some(move || {
+            let mut failed = Vec::new();
+            // Resolve once on the worker. A Local record can refer to this
+            // output through an alias of its containing directory.
+            let mut paths: std::collections::HashSet<_> = pending.iter().filter_map(|(copy, _)| std::fs::canonicalize(&copy.path).ok()).collect();
+            for name in references {
+                if paths.is_empty() {
+                    break;
+                }
+                if let Ok(path) = std::fs::canonicalize(name) {
+                    paths.remove(&path);
+                }
+            }
+            let mut changed = std::collections::HashSet::new();
+            for (mut copy, owner) in pending {
+                let Ok(resolved) = std::fs::canonicalize(&copy.path) else {
+                    failed.push((copy.path, "the duplicate output could not be located".into()));
+                    continue;
+                };
+                if !paths.contains(&resolved) {
+                    continue;
+                }
+                let check = self.checks.get(&copy.owner);
+                let result = copy.remove(owner, check, &current, |id| {
+                    // Drain while holding the final removal guard. Changes to other photos
+                    // matter only when they introduced a path to one of these outputs.
+                    for (photo, path) in changes.try_iter() {
+                        changed.insert(photo);
+                        if let Some(path) = path.and_then(|name| std::fs::canonicalize(name).ok()) {
+                            paths.remove(&path);
+                        }
+                    }
+                    if changed.contains(&id) {
+                        return Err("the retained photo changed; the duplicate output was kept".into());
+                    }
+                    Ok(paths.contains(&resolved))
+                });
+                if let Err(error) = result {
+                    failed.push((copy.path, error));
+                }
+            }
+            failed
+        })
+    }
+}
+
+impl RedundantCopy {
+    fn remove(
+        &mut self,
+        owner: Option<(String, String)>,
+        check: Option<&RestoreCheck>,
+        current: &std::sync::Weak<std::sync::Mutex<()>>,
+        still_unused: impl FnOnce(PhotoId) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let Some((path, hash)) = owner else {
+            return Err("the owner is unavailable; the redundant output was kept".into());
+        };
+        if same_import_file(&path, &self.path) {
+            return Ok(());
+        }
+        let retained = restore_stamp(&path);
+        if retained.is_none() || !has_verified_content(&path, Some(&hash), check) {
+            return Err("the retained source changed; the redundant output was kept".into());
+        }
+        let token = current.upgrade().ok_or("the library closed; the duplicate output was kept")?;
+        let _claim = token.lock().map_err(|_| "the catalog could not be checked; the duplicate output was kept")?;
+        if !still_unused(self.owner)? {
+            return Ok(());
+        }
+        self.output
+            .take()
+            .ok_or_else(|| std::io::Error::other("unknown copy identity"))
+            .and_then(|output| output.remove(&self.path, self.hash.as_deref(), || restore_stamp(&path) == retained))
+            .map_err(|e| format!("could not remove the duplicate output: {e}"))
+    }
+}
+
+// Reconcile hashes learned after conversion, including ordinary files later in the batch.
+// Only the catalog owner decides whether a redundant output is disposable or restores a missing file.
+fn ready_duplicate(
+    s: &Session,
+    opts: &ImportOptions,
+    added: &mut HashMap<String, PhotoId>,
+    restored: &std::collections::HashSet<PhotoId>,
+    checks: &HashMap<PhotoId, RestoreCheck>,
+    cleanup: &mut Vec<RedundantCopy>,
+    ready: ReadyFile,
+) -> PreparedItem {
+    let existing = ready.info.content_hash.as_ref().and_then(|h| added.get(h).copied());
+    let Some(id) = existing else { return PreparedItem::Ready(Box::new(ready)) };
+    let photo = s.catalog.photo(id);
+    // A preceding item may already have planned this photo's replacement in the pending batch.
+    let pending = restored.contains(&id);
+    let same_path = photo.is_some_and(|p| match &p.source {
+        Source::File { path } => same_import_file(path, &ready.stored),
+        _ => false,
+    });
+    let restoring = opts.on_deleted == OnDeleted::Restore && photo.is_some_and(|p| p.deleted);
+    let relocate = !pending && restoring && photo.is_some_and(|p| trashed_file_differs(p, ready.info.content_hash.as_deref(), checks.get(&id)));
+    if relocate && same_path {
+        return PreparedItem::Failed(ready.path, format!("the verified output at {} changed before Restore", ready.stored));
+    }
+    if !relocate
+        && !same_path
+        && let Some(placed) = &ready.placed
+    {
+        crate::import_move::rollback(placed);
+    }
+    added.extend(ready.input_hash.iter().map(|h| (h.clone(), id)));
+    let restore = if relocate {
+        RestoreTarget::Relink(ready.copy)
+    } else {
+        // Add entries retain their original path, including aliases.
+        if ready.placed.is_none() && !same_path && !same_import_file(&ready.path, &ready.stored) {
+            cleanup.push(RedundantCopy {
+                path: ready.stored.clone(),
+                output: ready.copy,
+                hash: ready.info.content_hash.clone(),
+                owner: id,
+                owner_hash: ready.info.content_hash.clone(),
+            });
+        }
+        RestoreTarget::Keep
+    };
+    PreparedItem::Duplicate {
+        path: if relocate { ready.stored } else { ready.path },
+        existing: Some(id),
+        reason: "content",
+        hash: ready.info.content_hash,
+        restore,
+        file: Some(Box::new(FileFacts {
+            meta: ready.info.meta,
+            captured: ready.info.captured,
+            orientation: ready.info.orientation,
+            stated_orientation: ready.info.stated_orientation,
+            sidecar: ready.sidecar,
+            proraw_local_tone: ready.info.proraw_local_tone,
+        })),
+    }
+}
+
+fn invalid_generated_output(ready: &ReadyFile) -> bool {
+    ready.generated_dng
+        && !ready.info.content_hash.as_deref().is_some_and(|hash| ready.copy.as_ref().is_some_and(|copy| copy.is_current(&ready.stored, Some(hash))))
+}
+
+fn report_unverified_dng_paths(s: &Session, report: &mut ImportReport, paths: Vec<(PhotoId, String, Option<String>)>) {
+    report.failed.extend(paths.into_iter().filter_map(|(id, path, hash)| {
+        let restored_here = s.catalog.photo(id).is_some_and(|photo| {
+            photo.content_hash.is_some() && photo.content_hash == hash && photo.library_file().is_some_and(|source| same_import_file(source, &path))
+        });
+        (!restored_here).then_some((path, "this DNG could not be verified as the deleted photo's original; it was left untouched".into()))
+    }));
+}
+
+fn replacement_is_current(path: &str, hash: Option<&str>, output: Option<&CopyOutput>, replacement: Option<&RestoreCheck>) -> bool {
+    match output {
+        Some(copy) => copy.is_current(path, hash),
+        None => match replacement {
+            Some(check) => hash.zip(restore_stamp(path)).is_some_and(|(hash, stamp)| check.content_matches(path, hash, stamp) == Some(true)),
+            None => has_verified_content(path, hash, None),
+        },
+    }
+}
+
+fn restore_legacy_dng(s: &Session, photo: &Photo, check: Option<&RestoreCheck>, ops: &mut Vec<Op>) -> Option<()> {
+    let Source::File { path } = &photo.source else { return None };
+    let check = check.filter(|check| check.path == *path && photo.content_hash.as_deref() == Some(check.hash.as_str()))?;
+    let info = check.legacy_dng.as_ref()?;
+    if check.stamp != restore_stamp(path) && !has_verified_content(path, info.content_hash.as_deref(), None) {
+        return None;
+    }
+    for sibling in s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, photo)) {
+        repair_dng_facts(sibling, info, &check.hash, ops);
+    }
+    Some(())
+}
+
+fn repair_dng_facts(photo: &Photo, info: &ProbeInfo, raw_hash: &str, ops: &mut Vec<Op>) {
+    ops.extend(crate::cmd::convert::content_facts_op(photo.id, photo, &info.format, info));
+    if photo.copy_of.is_none()
+        && let Some(output) = &info.content_hash
+    {
+        ops.push(Op::SetDngOrigin { id: photo.id, origin: Some(Box::new((raw_hash.to_owned(), output.clone()))) });
+    }
+    let camera = if info.meta.camera.is_empty() { &photo.meta.camera } else { &info.meta.camera };
+    ops.extend(crate::cmd::convert::reload_wb_op(photo, info, camera, true));
+    let lens = crate::cmd::convert::converted_lens(photo, info);
+    if lens.as_ref() != photo.embedded_lens.as_deref() {
+        ops.push(Op::SetEmbeddedLens { id: photo.id, lens: lens.map(Box::new) });
+    }
+}
+
+struct DuplicateSource<'a> {
+    path: &'a str,
+    reason: &'a str,
+    replacement: Option<&'a RestoreCheck>,
+    hash: Option<&'a str>,
+}
+
+/// Append a duplicate's Restore only after verifying the file it will reference.
+fn restore_duplicate(
+    s: &Session,
+    photo: &Photo,
+    source: DuplicateSource<'_>,
+    target: &RestoreTarget,
+    check: Option<&RestoreCheck>,
+    held_paths: &mut Option<Box<RestorePaths>>,
+    ops: &mut Vec<Op>,
+) -> Result<(), &'static str> {
+    let DuplicateSource { path, reason, hash, replacement } = source;
+    if reason == "path" {
+        if !cfg!(target_arch = "wasm32")
+            && let Some(expected) = crate::cmd::missing::stored_hash(photo)
+            && !has_verified_content(path, Some(expected), check)
+        {
+            return Err("the file at this deleted photo's path has changed");
+        }
+    } else if hash.is_some() && hash == photo.imported_raw_hash() {
+        let Source::File { path: stored } = &photo.source else { return Err("the converted photo has no DNG file") };
+        if !has_verified_content(stored, photo.content_hash.as_deref(), check) {
+            return Err("the original DNG is missing or changed; the photo stays deleted");
+        }
+    } else if reason == "content" {
+        let differs = || trashed_file_differs(photo, hash, check);
+        let relink = match target {
+            RestoreTarget::Decide { format: Some(format) }
+                if !cfg!(target_arch = "wasm32")
+                    && photo.format.eq_ignore_ascii_case("DNG")
+                    && !format.is_empty()
+                    && !format.eq_ignore_ascii_case("DNG")
+                    && differs()
+                    && !replacement.is_some_and(|c| c.is_dng) =>
+            {
+                restore_legacy_dng(s, photo, check, ops).ok_or("the existing DNG could not be verified against this raw; the photo stays deleted")?;
+                false
+            }
+            RestoreTarget::Decide { .. } => differs(),
+            RestoreTarget::Keep if differs() => return Err("the original changed before Restore; the duplicate output was kept"),
+            RestoreTarget::Keep => false,
+            RestoreTarget::Relink(_) => true,
+        };
+        if relink {
+            let copy = match target {
+                RestoreTarget::Relink(copy) => copy.as_ref(),
+                _ => None,
+            };
+            if matches!(&photo.source, Source::File { path: existing } if same_import_file(existing, path))
+                || !replacement_is_current(path, hash, copy, replacement)
+            {
+                return Err("the replacement file changed before Restore");
+            }
+            let paths = held_paths.get_or_insert_with(|| {
+                // A matching original may disappear *after* preparation. Even then,
+                // look its replacements up against one index shared by the batch.
+                let mut paths = Box::<RestorePaths>::default();
+                paths.include_changes(s);
+                paths
+            });
+            if paths.contains(path) {
+                // A matching browsed twin can restore a catalog record whose original is offline,
+                // but the twin must keep its own path. Keep changed originals and unavailable
+                // generated replacements in the trash instead of pointing at different bytes.
+                let missing = matches!(&photo.source, Source::File { path: original }
+                    if std::fs::metadata(original).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+                if !missing || !matches!(target, RestoreTarget::Decide { .. }) {
+                    return Err("the matching file already belongs to another photo; the photo stays deleted");
+                }
+            } else {
+                ops.push(crate::cmd::missing::relink_op(photo.id, path));
+                if photo.imported_raw_hash().is_some() {
+                    // The replacement is byte-identical to this family's recorded DNG.
+                    let siblings = s.catalog.photos().filter(|p| {
+                        p.copy_of == Some(photo.id) && p.content_hash == photo.content_hash && crate::cmd::convert::shares_reload_source(p, photo)
+                    });
+                    ops.extend(siblings.map(|p| crate::cmd::missing::relink_op(p.id, path)));
+                }
+            }
+        }
+    }
+    ops.push(Op::SetDeleted { id: photo.id, deleted: false });
+    Ok(())
+}
+
+fn promotion_hash<'a>(s: &'a Session, id: PhotoId, fresh: Option<&'a ProbeInfo>) -> Option<&'a str> {
+    let photo = s.catalog.photo(id).filter(|p| !p.deleted)?;
+    match fresh {
+        Some(info) if photo.local => info.content_hash.as_deref(),
+        _ => photo.content_hash.as_deref(),
+    }
+}
+
+fn promote_photo(s: &Session, id: PhotoId, fresh: Option<&ProbeInfo>, ops: &mut Vec<Op>) {
+    if !s.catalog.photo(id).is_some_and(|p| p.local && !p.deleted) {
+        return;
+    }
+    if let Some(info) = fresh {
+        let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
+        crate::cmd::convert::reload_ops(&s.catalog, id, info, ops, &mut Vec::new(), targets, |target| target == id);
+    }
+    ops.push(Op::SetLocal { id, local: false });
+}
+
+/// Record hashes a transfer can match, using the new content for browsed files that will be promoted.
+fn prepared_hashes(s: &Session, opts: &ImportOptions, items: &[PreparedItem]) -> HashMap<String, PhotoId> {
+    let converted = items.iter().filter_map(|it| match it {
+        PreparedItem::Ready(r) if r.generated_dng && !opts.local => r.info.content_hash.as_deref(),
+        _ => None,
+    });
+    let mut hashes =
+        super::scan::library_hashes(s.catalog.photos().filter(|p| !(p.local || p.deleted && opts.on_deleted == OnDeleted::Fresh)), converted);
+    // A same-source virtual copy also has the DNG hash. Match the deleted master,
+    // just as preparation did when it found the incoming raw's alias.
+    if opts.on_deleted == OnDeleted::Restore {
+        for (hash, owner) in &mut hashes {
+            if let Some(copy) = s.catalog.photo(*owner)
+                && let Some(master) = copy.copy_of.and_then(|id| s.catalog.photo(id))
+                && master.deleted
+                && master.imported_raw_hash().is_some()
+                && master.content_hash.as_ref() == Some(hash)
+                && crate::cmd::convert::shares_reload_source(copy, master)
+            {
+                *owner = master.id;
+            }
+        }
+    }
+    for item in items {
+        if let PreparedItem::Promote(id, fresh) = item
+            && let Some(hash) = promotion_hash(s, *id, fresh.as_deref())
+        {
+            hashes.entry(hash.to_owned()).or_insert(*id);
+        }
+    }
+    hashes
+}
+
+/// Deleted records that Fresh can replace, indexed by their last known hash and path.
+fn fresh_replacement_targets(s: &Session, on_deleted: OnDeleted) -> (HashMap<String, PhotoId>, HashMap<String, PhotoId>) {
+    let (mut hashes, mut paths) = (HashMap::new(), HashMap::new());
+    if on_deleted == OnDeleted::Fresh {
+        for photo in s.catalog.photos().filter(|p| p.deleted) {
+            if let Some(hash) = &photo.content_hash {
+                hashes.insert(hash.clone(), photo.id);
+            }
+            if let Source::File { path } = &photo.source {
+                paths.insert(path.clone(), photo.id);
+            }
+        }
+    }
+    (hashes, paths)
+}
+
+/// A missing legacy DNG can be replaced only by the verified conversion of its known raw.
+fn restore_regenerated(
+    s: &Session,
+    ready: &ReadyFile,
+    regenerate: &HashMap<String, PhotoId>,
+    owners: &HashMap<String, PhotoId>,
+    restored: &std::collections::HashSet<PhotoId>,
+    ops: &mut Vec<Op>,
+) -> Option<PhotoId> {
+    let input = ready.input_hash.as_ref()?;
+    let id = *regenerate.get(input)?;
+    if !ready.generated_dng || restored.contains(&id) || owners.contains_key(ready.info.content_hash.as_ref()?) {
+        return None;
+    }
+    let photo = s.catalog.photo(id)?;
+    let Source::File { path: old } = &photo.source else { return None };
+    if !photo.deleted || !photo.format.eq_ignore_ascii_case("DNG") || crate::cmd::missing::stored_hash(photo) != Some(input) {
+        return None;
+    }
+    if !same_import_file(old, &ready.stored) && !std::fs::metadata(old).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    ops.extend(crate::cmd::convert::clear_lens_stamps(&s.catalog, [id]));
+    for sibling in s.catalog.photos().filter(|p| crate::cmd::convert::shares_reload_source(p, photo)) {
+        ops.push(crate::cmd::missing::relink_op(sibling.id, &ready.stored));
+        repair_dng_facts(sibling, &ready.info, input, ops);
+    }
+    ops.push(Op::SetDeleted { id, deleted: false });
+    Some(id)
+}
+
+/// Convert to DNG can embed edits that Copy as DNG omits. If the outputs differ,
+/// the verified raw alias may still restore the original DNG, never replace it.
+fn restore_by_origin(s: &Session, ready: ReadyFile, id: PhotoId, cleanup: &mut Vec<RedundantCopy>, check: Option<&RestoreCheck>) -> PreparedItem {
+    let Some(raw) = ready.input_hash.or_else(|| ready.info.content_hash.clone()).filter(|hash| {
+        s.catalog.photo(id).is_some_and(|photo| {
+            photo.deleted
+                && photo.imported_raw_hash() == Some(hash.as_str())
+                && !trashed_file_differs(photo, crate::cmd::missing::stored_hash(photo), check)
+        })
+    }) else {
+        return PreparedItem::Failed(ready.path, format!("the DNG could not be restored; the copy at {} was kept", ready.stored));
+    };
+    cleanup.push(RedundantCopy {
+        path: ready.stored,
+        output: ready.copy,
+        hash: ready.info.content_hash,
+        owner: id,
+        owner_hash: s.catalog.photo(id).and_then(|photo| crate::cmd::missing::stored_hash(photo)).map(str::to_owned),
+    });
+    PreparedItem::Duplicate { path: ready.path, existing: Some(id), reason: "content", hash: Some(raw), restore: RestoreTarget::Keep, file: None }
+}
+
+fn existing_hashes(s: &Session) -> HashMap<String, PhotoId> {
+    let mut index = HashMap::new();
+    for photo in s.catalog.photos().filter(|p| !p.local) {
+        if let Some(hash) = &photo.content_hash {
+            index.entry(hash.clone()).or_insert(photo.id);
+        }
+    }
+    index
+}
+
+fn apply_import_metadata(s: &Session, opts: &ImportOptions, p: &mut Photo) {
+    if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
+        crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
+    }
+    for k in &opts.keywords {
+        let k = lightcraft_catalog::keywords::clean(k);
+        if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
+            p.meta.keywords.push(k);
+        }
+    }
+}
+
+struct TransferBatch<'a> {
+    owners: HashMap<String, PhotoId>,
+    restored: std::collections::HashSet<PhotoId>,
+    cleanup: Vec<RedundantCopy>,
+    checks: &'a HashMap<PhotoId, RestoreCheck>,
+    regenerate: &'a HashMap<String, PhotoId>,
+}
+
+impl TransferBatch<'_> {
+    /// Check the output of each conversion before it can become a new photo, a
+    /// duplicate, or a replacement for a deleted DNG. A complete legacy repair
+    /// contributes operations directly and needs no further reconciliation.
+    fn reconcile(
+        &mut self,
+        s: &Session,
+        opts: &ImportOptions,
+        mut it: PreparedItem,
+        ops: &mut Vec<Op>,
+        report: &mut ImportReport,
+    ) -> Option<PreparedItem> {
+        // a raw copy that stays beside its DNG is reported whatever becomes of the photo
+        if let PreparedItem::Ready(r) = &mut it {
+            report.kept.extend(r.raw_left.take());
+        }
+        Some(match it {
+            PreparedItem::Ready(r) if invalid_generated_output(&r) => {
+                PreparedItem::Failed(r.path, format!("the converted output at {} changed before import", r.stored))
+            }
+            PreparedItem::Ready(r) if !opts.local => {
+                let (path, stored, backup) = (r.path.clone(), r.stored.clone(), r.backup.clone());
+                if let Some(id) = restore_regenerated(s, &r, self.regenerate, &self.owners, &self.restored, ops) {
+                    self.restored.insert(id);
+                    report.restored.push(id.0);
+                    self.owners.extend(r.info.content_hash.into_iter().chain(r.input_hash).map(|h| (h, id)));
+                    note_backup(report, &path, &stored, backup);
+                    return None;
+                }
+                let origin = r.input_hash.as_ref().or(r.info.content_hash.as_ref()).and_then(|h| self.regenerate.get(h));
+                let item = if let Some(id) = origin
+                    && (!r.generated_dng || r.info.content_hash.as_ref().and_then(|h| self.owners.get(h)) != Some(id))
+                {
+                    restore_by_origin(s, *r, *id, &mut self.cleanup, self.checks.get(id))
+                } else {
+                    ready_duplicate(s, opts, &mut self.owners, &self.restored, self.checks, &mut self.cleanup, *r)
+                };
+                // a file that is no new photo keeps the backup copy made of it: the report says so
+                if !matches!(item, PreparedItem::Ready(_)) {
+                    note_backup(report, &path, &stored, backup);
+                }
+                item
+            }
+            it => it,
+        })
+    }
+}
+
+fn check_promotions(s: &Session, prepared: &mut Prepared) {
+    let mut skipped = std::collections::HashSet::new();
+    for item in &mut prepared.items {
+        let PreparedItem::Promote(id, fresh) = item else { continue };
+        let Some(check) = prepared.restore_checks.get(id) else { continue };
+        let same_path = s.catalog.photo(*id).is_some_and(|photo| matches!(&photo.source, Source::File { path } if *path == check.path));
+        if !same_path || !has_verified_content(&check.path, promotion_hash(s, *id, fresh.as_deref()), Some(check)) {
+            skipped.insert(*id);
+            *item = PreparedItem::Failed(check.path.clone(), "the Local file changed before import; recheck it and try again".into());
+        }
+    }
+    reassign_twins(prepared, &skipped);
+}
+
+pub(super) fn reassign_twins(prepared: &mut Prepared, skipped: &std::collections::HashSet<PhotoId>) {
+    if skipped.is_empty() {
+        return;
+    }
+    // A twin may precede the conversion that now owns its content. Resolve
+    // affected duplicates only after the remaining owners have been committed.
+    let mut twins = Vec::new();
+    let mut items = Vec::with_capacity(prepared.items.len());
+    for mut item in std::mem::take(&mut prepared.items) {
+        if let PreparedItem::Duplicate { existing, reason: "content", .. } = &mut item
+            && existing.is_some_and(|id| skipped.contains(&id))
+        {
+            *existing = None;
+            twins.push(item);
+        } else {
+            items.push(item);
+        }
+    }
+    items.extend(twins);
+    prepared.items = items;
+}
+
 /// The catalog half of an import: add the photos [`ImportJob::prepare`] readied (one undoable op;
 /// a Move's sources are removed once it is saved). On a failed commit a Move's placed files are
 /// taken back.
 pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepared: Prepared) -> crate::Result<ImportReport> {
+    let mut cleanup = ImportCleanup::default();
+    let mut report = commit_batch(s, opts, now, prepared, &mut cleanup)?;
+    if let Some(job) = cleanup.job(s) {
+        report.failed.extend(job());
+    }
+    Ok(report)
+}
+
+/// Like [`commit_prepared`], leaving duplicate verification and removal to
+/// [`ImportCleanup::job`] after the last batch.
+pub fn commit_batch(
+    s: &mut Session,
+    opts: &ImportOptions,
+    now: &str,
+    mut prepared: Prepared,
+    cleanup: &mut ImportCleanup,
+) -> crate::Result<ImportReport> {
+    check_promotions(s, &mut prepared);
     let now = now.to_string();
     let mut report = ImportReport { scanned: prepared.scanned, skipped: prepared.skipped, ..Default::default() };
     let mut default_denoiser = None;
     let mut ops = Vec::new();
+    let mut unverified_dng_paths = Vec::new();
     // Move: placed at the destination, sources untouched until the records are committed
     // (with its backup: where it was made, or why it wasn't, so the source stays)
     let mut placed: Vec<(crate::import_move::Placed, Option<Result<PathBuf, String>>)> = Vec::new();
-    // photos added by this batch, by content (a duplicate of a file earlier in the import names it)
-    let mut new_hash: HashMap<String, PhotoId> = HashMap::new();
+    // Current converted outputs, then this batch's additions and input aliases. Keep only the
+    // hashes this batch asks about, even for a library of millions of photos.
+    let mut batch = TransferBatch {
+        owners: prepared_hashes(s, opts, &prepared.items),
+        restored: Default::default(),
+        cleanup: Vec::new(),
+        checks: &prepared.restore_checks,
+        regenerate: &prepared.regenerate,
+    };
     // Fresh: trashed photos a new import replaces (by content or by file), each removed once
-    let (mut trash_hash, mut trash_path): (HashMap<String, PhotoId>, HashMap<String, PhotoId>) = Default::default();
-    if opts.on_deleted == OnDeleted::Fresh {
-        for p in s.catalog.photos().filter(|p| p.deleted) {
-            if let Some(h) = &p.content_hash {
-                trash_hash.insert(h.clone(), p.id);
-            }
-            if let Source::File { path } = &p.source {
-                trash_path.insert(path.clone(), p.id);
-            }
-        }
-    }
+    let (trash_hash, trash_path) = fresh_replacement_targets(s, opts.on_deleted);
     let mut purge: Vec<PhotoId> = Vec::new();
     let mut purged: std::collections::HashSet<PhotoId> = Default::default();
-    let mut restored = std::collections::HashSet::new();
     let mut existing_by_hash = None;
-    let mut held_paths = None;
     let finished = opts.watch.as_ref().map(|batch| batch.stage(s, &prepared.items)).unwrap_or_default();
-    for it in prepared.items {
+    let mut held_paths = prepared.held_paths;
+    if let Some(paths) = &mut held_paths {
+        paths.include_changes(s);
+    }
+    for item in prepared.items {
+        let Some(it) = batch.reconcile(s, opts, item, &mut ops, &mut report) else { continue };
         match it {
             PreparedItem::Promote(id, fresh) => {
-                // the file was replaced since it was browsed: the record takes what it is now before it joins the library
-                if let Some(info) = &fresh {
-                    let targets = s.catalog.photos().filter(|p| p.id == id || p.copy_of == Some(id)).map(|p| p.id);
-                    crate::cmd::convert::reload_ops(&s.catalog, id, info, &mut ops, &mut Vec::new(), targets, |target| target == id);
-                }
-                if s.catalog.photo(id).is_some_and(|p| p.local) {
-                    ops.push(Op::SetLocal { id, local: false });
-                }
+                promote_photo(s, id, fresh.as_deref(), &mut ops);
                 note_no_backup_in_place(s, opts, id, &mut report);
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
-                let content =
-                    fresh.as_ref().and_then(|i| i.content_hash.clone()).or_else(|| s.catalog.photo(id).and_then(|p| p.content_hash.clone()));
-                if let Some(old) = content.as_ref().and_then(|h| trash_hash.get(h))
+                let content = promotion_hash(s, id, fresh.as_deref());
+                if let Some(old) = content.and_then(|h| trash_hash.get(h))
                     && purged.insert(*old)
                 {
                     purge.push(*old);
                 }
                 report.imported.push(id.0);
             }
-            PreparedItem::Duplicate { path, existing, reason, hash, file } => {
+            PreparedItem::UnverifiedDngPath { id, path, hash } => unverified_dng_paths.push((id, path, hash)),
+            PreparedItem::Duplicate { path, existing, reason, hash, restore, file } => {
                 let existing = existing.or_else(|| {
-                    let h = hash?;
-                    new_hash.get(&h).copied().or_else(|| {
-                        let index = existing_by_hash.get_or_insert_with(|| {
-                            let mut index = HashMap::new();
-                            for photo in s.catalog.photos().filter(|p| !p.local) {
-                                if let Some(hash) = &photo.content_hash {
-                                    index.entry(hash.clone()).or_insert(photo.id);
-                                }
-                            }
-                            index
-                        });
-                        index.get(&h).copied()
+                    let h = hash.as_ref()?;
+                    batch.owners.get(h).copied().or_else(|| {
+                        let index = existing_by_hash.get_or_insert_with(|| existing_hashes(s));
+                        index.get(h).copied()
                     })
                 });
+                if existing.is_none() && reason == "content" && opts.convert_dng {
+                    report.failed.push((path, "the matching conversion was not imported".into()));
+                    continue;
+                }
                 let trashed = existing.filter(|id| s.catalog.photo(*id).is_some_and(|p| p.deleted));
                 match trashed {
                     // (browsing a folder in Local only looks: it never restores)
                     Some(id) if opts.on_deleted == OnDeleted::Restore && !opts.local => {
-                        if restored.insert(id) {
-                            ops.push(Op::SetDeleted { id, deleted: false });
-                            // matched by content from another path, and the file the record
-                            // points at is gone (moved, renamed): the photo follows the file
-                            // (not onto a path another record holds, a file only browsed in Local)
-                            if reason == "content"
-                                && trashed_file_is_gone(&s.catalog, id)
-                                && !held_paths
-                                    .get_or_insert_with(|| {
-                                        s.catalog
-                                            .photos()
-                                            .filter_map(|p| match &p.source {
-                                                Source::File { path } => Some(path.clone()),
-                                                _ => None,
-                                            })
-                                            .collect::<std::collections::HashSet<_>>()
-                                    })
-                                    .contains(&path)
-                            {
-                                ops.push(crate::cmd::missing::relink_op(id, &path));
+                        if !batch.restored.contains(&id) {
+                            let Some(photo) = s.catalog.photo(id) else { continue };
+                            let source =
+                                DuplicateSource { path: &path, reason, hash: hash.as_deref(), replacement: prepared.replacements.get(&path) };
+                            match restore_duplicate(s, photo, source, &restore, prepared.restore_checks.get(&id), &mut held_paths, &mut ops) {
+                                Ok(()) => {
+                                    batch.restored.insert(id);
+                                    report.restored.push(id.0);
+                                }
+                                Err(reason) => report.failed.push((path, reason.into())),
                             }
-                            report.restored.push(id.0);
                         }
                     }
                     _ => {
@@ -392,17 +1019,17 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
             PreparedItem::Cancelled => {}
             PreparedItem::Kept(k) => report.kept.push(k),
             PreparedItem::Ready(r) => {
-                let ReadyFile { path, stored, info, sidecar, placed: pl, backup, written: _, auto_read, scan } = *r;
+                let ReadyFile { path, stored, info, input_hash, sidecar, placed: pl, backup, auto_read, scan, .. } = *r;
                 // (whether the file's own sidecar states a white balance, asked before `start_from_file` takes it)
                 let sidecar_wb = sidecar.as_ref().is_some_and(|sc| sc.names_wb());
                 let sidecar_auto = sidecar.as_ref().is_some_and(|sc| sc.selects_auto_alone());
                 let backed_up = note_backup(&mut report, &path, &stored, backup);
                 placed.extend(pl.map(|p| (p, backed_up)));
                 let id = s.catalog.alloc_photo_id();
-                if let Some(h) = &info.content_hash {
-                    new_hash.insert(h.clone(), id);
+                for h in info.content_hash.iter().chain(&input_hash) {
+                    batch.owners.insert(h.clone(), id);
                 }
-                for old in info.content_hash.as_ref().and_then(|h| trash_hash.get(h)).into_iter().chain(trash_path.get(&stored)) {
+                for old in info.content_hash.iter().chain(&input_hash).filter_map(|h| trash_hash.get(h)).chain(trash_path.get(&stored)) {
                     if purged.insert(*old) {
                         purge.push(*old);
                     }
@@ -413,6 +1040,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                 p.kind = info.kind;
                 p.file_size = info.file_size;
                 p.as_shot_wb = info.as_shot_wb;
+                p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);
                 p.content_hash = info.content_hash;
                 p.embedded_lens = info.embedded_lens.map(Box::new);
                 p.proraw_local_tone = info.proraw_local_tone;
@@ -439,15 +1067,7 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                         warning
                     }));
                 }
-                if let Some(mp) = opts.metadata_preset.as_ref().and_then(|n| s.metadata_presets.iter().find(|m| m.name.eq_ignore_ascii_case(n))) {
-                    crate::cmd::metadata::apply_to(&mut p.meta, &mp.fields);
-                }
-                for k in &opts.keywords {
-                    let k = lightcraft_catalog::keywords::clean(k);
-                    if !k.is_empty() && !p.meta.keywords.iter().any(|x| x.eq_ignore_ascii_case(&k)) {
-                        p.meta.keywords.push(k);
-                    }
-                }
+                apply_import_metadata(s, opts, &mut p);
                 // Where the white balance came from: an Auto a preset brought carries the numbers of the photo the preset
                 // was saved from, and is this photo's Auto only once worked out on its pixels (below). A sidecar's
                 // (read after the default preset) and the recipe's are the photo's own.
@@ -517,6 +1137,16 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
         placed.iter().for_each(|(p, _)| crate::import_move::rollback(p));
         return Err(e);
     }
+    // A failed Restore must leave any verified duplicate available. Remove unused copies only
+    // after the catalog publishes its choice, and only when their original identity still matches.
+    for copy in batch.cleanup {
+        if let Some(check) = prepared.restore_checks.get(&copy.owner) {
+            cleanup.checks.insert(copy.owner, check.clone());
+        }
+        cleanup.copies.push(copy);
+    }
+    report_unverified_dng_paths(s, &mut report, unverified_dng_paths);
+
     // A failed catalog commit must not mark the source as complete.
     s.complete_watched_copies(finished);
     if !placed.is_empty() {
@@ -845,5 +1475,233 @@ mod clock_tests {
         assert_eq!(shift % 60, 0, "{local}");
         assert!(shift.abs() <= 18 * 3600, "{local}");
         assert_eq!(lightcraft_catalog::dates::normalize_iso(&local).as_deref(), Some(local.as_str()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn restore_preparation_keeps_the_verdict_for_a_reused_original_path() {
+        let dir = crate::tests::TestDir::new("restore-worker-verdict");
+        let original = dir.join("original.dng").to_string_lossy().into_owned();
+        let incoming = dir.join("incoming.dng").to_string_lossy().into_owned();
+        let dng = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+        std::fs::write(&original, &dng).unwrap();
+        std::fs::write(&incoming, &dng).unwrap();
+        let mut s = Session::new().with_fs();
+        let opts = ImportOptions::default();
+        let report = crate::import::import_with(&mut s, std::slice::from_ref(&original), &opts).unwrap();
+        let id = PhotoId(report.imported[0]);
+        s.catalog.apply(Op::SetDeleted { id, deleted: true }).unwrap();
+        let hash = s.catalog.photo(id).unwrap().content_hash.clone().unwrap();
+        std::fs::write(&original, b"a different file now occupies this path").unwrap();
+
+        let mut job = crate::import::ImportJob::new(&mut s, opts.clone()).unwrap();
+        let batch = job.prepare(std::slice::from_ref(&incoming), &std::sync::atomic::AtomicBool::new(false));
+        let check = &batch.restore_checks[&id];
+        let observed = restore_stamp(&original).unwrap();
+        assert_eq!(check.content_matches(&original, &hash, observed), Some(false));
+        assert_eq!(check.content_matches(&original, &hash, restore_stamp(&incoming).unwrap()), None);
+
+        let report = commit_prepared(&mut s, &opts, job.now(), batch).unwrap();
+        assert_eq!(report.restored, [id.0]);
+        assert_eq!(s.catalog.photo(id).unwrap().library_file(), Some(incoming.as_str()));
+        assert_eq!(std::fs::read(original).unwrap(), b"a different file now occupies this path");
+    }
+
+    #[test]
+    fn an_in_place_edit_before_capturing_the_dng_stamp_does_not_become_verified() {
+        let dir = crate::tests::TestDir::new("changed-before-dng-stamp");
+        let path = dir.join("output.dng");
+        let bytes = b"verified contents";
+        let hash = lightcraft_preview::hash_bytes(bytes).to_string();
+        let (_, file) = lightcraft_catalog::safe_file::write_new_unique_open(&mut std::iter::once(path.clone()), bytes).unwrap();
+        std::fs::write(&path, b"modified contents").unwrap();
+        let output = CopyOutput::new(file, Some(&hash), &path.to_string_lossy());
+        assert!(!output.is_current(&path.to_string_lossy(), Some(&hash)));
+        assert_eq!(std::fs::read(&path).unwrap(), b"modified contents");
+    }
+
+    #[test]
+    fn review_ordinary_dng_deduplicates_after_a_converted_output() {
+        mixed_dng_outputs(true);
+    }
+
+    #[test]
+    fn review_converted_output_deduplicates_after_an_ordinary_dng() {
+        mixed_dng_outputs(false);
+    }
+
+    #[test]
+    fn redundant_dng_is_kept_if_the_restored_source_changes() {
+        let dir = crate::tests::TestDir::new("redundant-dng-after-restore");
+        let path = dir.join("retained.dng").to_string_lossy().into_owned();
+        let copy = dir.join("redundant.dng").to_string_lossy().into_owned();
+        let content = b"verified DNG";
+        let hash = lightcraft_preview::hash_bytes(content).to_string();
+        std::fs::write(&path, content).unwrap();
+        std::fs::write(&copy, content).unwrap();
+        let output = CopyOutput::new(std::fs::File::open(&copy).unwrap(), Some(&hash), &copy);
+        let mut s = Session::new();
+        let id = s.catalog.alloc_photo_id();
+        let mut photo = Photo::new(id, Source::File { path: path.clone() }, "retained.dng", "DNG", 1, 1, "");
+        photo.content_hash = Some(hash.clone());
+        photo.deleted = true;
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let cleanup = RedundantCopy { path: copy.clone(), output: Some(output), hash: Some(hash.clone()), owner: id, owner_hash: Some(hash) };
+        s.commit("Restore", Op::SetDeleted { id, deleted: false }).unwrap();
+        let job = ImportCleanup { copies: vec![cleanup], ..Default::default() }.job(&mut s).unwrap();
+        std::fs::write(path, b"replaced since restore").unwrap();
+        let failures = std::thread::spawn(job).join().unwrap();
+        assert_eq!(std::fs::read(copy).unwrap(), content);
+        assert_eq!(failures.len(), 1);
+    }
+
+    #[test]
+    fn a_local_photo_can_acquire_the_redundant_output_before_cleanup() {
+        let dir = crate::tests::TestDir::new("local-before-cleanup");
+        let mut s = Session::new();
+        let bytes = b"same pixels";
+        let hash = lightcraft_preview::hash_bytes(bytes).to_string();
+        let mut add = |name: &str, local| {
+            let path = dir.join(name).to_string_lossy().into_owned();
+            std::fs::write(&path, bytes).unwrap();
+            let id = s.catalog.alloc_photo_id();
+            let mut photo = Photo::new(id, Source::File { path: path.clone() }, name, "DNG", 1, 1, "");
+            photo.content_hash = Some(hash.clone());
+            photo.local = local;
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            (id, path)
+        };
+        let (owner, _) = add("library.dng", false);
+        let (_, path) = add("local.dng", true);
+        let mut verify = |path: &str| {
+            let output = CopyOutput::new(std::fs::File::open(path).unwrap(), Some(&hash), path);
+            let copy = RedundantCopy { path: path.to_owned(), output: Some(output), hash: Some(hash.clone()), owner, owner_hash: Some(hash.clone()) };
+            let job = ImportCleanup { copies: vec![copy], ..Default::default() }.job(&mut s).unwrap();
+            assert!(job().is_empty());
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        };
+        verify(&path);
+        #[cfg(unix)]
+        {
+            let alias = dir.join("alias");
+            std::os::unix::fs::symlink(&*dir, &alias).unwrap();
+            verify(&alias.join("local.dng").to_string_lossy());
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_new_reference_during_cleanup_protects_only_its_output() {
+        let dir = crate::tests::TestDir::new("cleanup-new-reference");
+        let mut s = Session::new();
+        let bytes = b"same pixels";
+        let hash = lightcraft_preview::hash_bytes(bytes).to_string();
+        let retained = dir.join("retained.dng");
+        std::fs::write(&retained, bytes).unwrap();
+        let owner = s.catalog.alloc_photo_id();
+        let mut p = Photo::new(owner, Source::File { path: retained.to_string_lossy().into() }, "retained.dng", "DNG", 1, 1, "");
+        p.content_hash = Some(hash.clone());
+        s.commit("Import", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let copy = |name| {
+            let path = dir.join(name).to_string_lossy().into_owned();
+            std::fs::write(&path, bytes).unwrap();
+            let output = CopyOutput::new(std::fs::File::open(&path).unwrap(), None, &path);
+            RedundantCopy { path, output: Some(output), hash: Some(hash.clone()), owner, owner_hash: Some(hash.clone()) }
+        };
+        let copies = vec![copy("referenced.dng"), copy("unused.dng")];
+        let work = ImportCleanup { copies, ..Default::default() }.job(&mut s).unwrap();
+        let source = Source::File { path: dir.join("referenced.dng").to_string_lossy().into() };
+        let p = Photo::new(s.catalog.alloc_photo_id(), source, "referenced.dng", "DNG", 1, 1, "");
+        s.commit("Import another photo", Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        assert!(work().is_empty());
+        assert_eq!(std::fs::read(dir.join("referenced.dng")).unwrap(), bytes);
+        assert!(!dir.join("unused.dng").exists());
+    }
+
+    #[test]
+    fn cleanup_requires_the_owners_hash_at_reconciliation() {
+        let dir = crate::tests::TestDir::new("relinked-owner");
+        let retained = dir.join("current.dng");
+        let copy = dir.join("original.dng").to_string_lossy().into_owned();
+        std::fs::write(&retained, b"current").unwrap();
+        std::fs::write(&copy, b"original").unwrap();
+        let mut s = Session::new();
+        let owner = s.catalog.alloc_photo_id();
+        let mut photo = Photo::new(owner, Source::File { path: retained.to_string_lossy().into() }, "current.dng", "DNG", 1, 1, "");
+        photo.content_hash = Some(lightcraft_preview::hash_bytes(b"current").to_string());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        let hash = lightcraft_preview::hash_bytes(b"original").to_string();
+        let output = CopyOutput::new(std::fs::File::open(&copy).unwrap(), Some(&hash), &copy);
+        let item = RedundantCopy { path: copy.clone(), output: Some(output), hash: Some(hash.clone()), owner, owner_hash: Some(hash) };
+        let work = ImportCleanup { copies: vec![item], ..Default::default() }.job(&mut s).unwrap();
+        assert!(!work().is_empty());
+        assert_eq!(std::fs::read(copy).unwrap(), b"original");
+    }
+
+    fn mixed_dng_outputs(converted_first: bool) {
+        for copied in [false, true] {
+            let dir = std::env::temp_dir().join(format!("lc-ready-dng-{converted_first}-{copied}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let raw = dir.join("input.orf");
+            let original = dir.join("ordinary.dng");
+            let converted = dir.join("converted.dng");
+            let stored = if copied { dir.join("copied.dng") } else { original.clone() };
+            std::fs::write(&raw, b"input raw").unwrap();
+            for file in [&original, &converted, &stored] {
+                std::fs::write(file, b"same DNG output").unwrap();
+            }
+            let info = ProbeInfo {
+                kind: lightcraft_catalog::MediaKind::Raw,
+                format: "DNG".into(),
+                width: 2,
+                height: 2,
+                file_size: 15,
+                content_hash: Some(lightcraft_preview::hash_bytes(b"same DNG output").to_string()),
+                ..Default::default()
+            };
+            let ready = |path: PathBuf, stored: PathBuf, input_hash: Option<String>| {
+                let generated_dng = input_hash.is_some();
+                PreparedItem::Ready(Box::new(ReadyFile {
+                    path: path.to_string_lossy().into(),
+                    stored: stored.to_string_lossy().into(),
+                    info: info.clone(),
+                    input_hash,
+                    generated_dng,
+                    raw_left: None,
+                    copy: (!same_import_file(&path.to_string_lossy(), &stored.to_string_lossy()))
+                        .then(|| CopyOutput::new(std::fs::File::open(&stored).unwrap(), info.content_hash.as_deref(), &stored.to_string_lossy())),
+                    sidecar: None,
+                    placed: None,
+                    backup: None,
+                    written: Vec::new(),
+                    auto_read: None,
+                    scan: None,
+                }))
+            };
+            let mut items =
+                vec![ready(raw.clone(), converted.clone(), Some("input raw hash".into())), ready(dir.join("./ordinary.dng"), stored.clone(), None)];
+            if !converted_first {
+                items.reverse();
+            }
+            let mut s = Session::new();
+            let opts = ImportOptions { mode: crate::import::ImportMode::Copy, ..Default::default() };
+            let r = commit_prepared(&mut s, &opts, "", Prepared { scanned: 2, items, ..Default::default() }).unwrap();
+            assert!(r.failed.is_empty(), "{r:?}");
+            assert_eq!((r.imported.len(), r.duplicates.len()), (1, 1), "{r:?}");
+            assert_eq!(r.duplicates[0].existing, Some(r.imported[0]));
+            assert_eq!(std::fs::read(&original).unwrap(), b"same DNG output", "an in-place original or alias is never removed");
+            assert_eq!(std::fs::read(&raw).unwrap(), b"input raw");
+            if !converted_first {
+                assert!(!converted.exists(), "remove the redundant converted output");
+            } else if copied {
+                assert!(!stored.exists(), "remove the redundant copied output");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }
