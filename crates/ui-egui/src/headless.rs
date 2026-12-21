@@ -394,15 +394,19 @@ impl Headless {
     }
 
     /// Whether the background checks of the library's files (Missing Photos) are done: the list
-    /// of the files, the sweep, what was asked meanwhile and the count of what was found gone. Not part of [`Headless::busy`]: on a
-    /// large library on a share they take minutes, and a snapshot doesn't wait for them. A test
-    /// that needs the Missing Photos row where it will be waits for them.
+    /// of the files, the sweep and what was asked meanwhile, the check under way included. When
+    /// the last frame drew the sidebar, its count must also be of the open library and have taken
+    /// in what was found. Not part of [`Headless::busy`]: on a large library on a share the checks
+    /// take minutes, and a snapshot doesn't wait for them. A test that needs the Missing Photos
+    /// row where it will be waits for them.
     pub fn file_checks_done(&self) -> bool {
-        let files = &self.app.session.media.availability;
-        files.sweeping() == 0
-            && files.pending() == 0
-            && !self.app.caches.files_listing.load(std::sync::atomic::Ordering::Acquire)
-            && !self.app.caches.missing.walking()
+        let (session, caches) = (&self.app.session, &self.app.caches);
+        let files = &session.media.availability;
+        let sidebar = self.app.widgets.iter().any(|(w, _)| w == "sidebarTitle");
+        // (the list first: its thread starts the sweep before it says it is done)
+        !caches.files_listing.load(std::sync::atomic::Ordering::Acquire)
+            && files.idle()
+            && (!sidebar || (!caches.files_unchecked && caches.missing.follows(&session.catalog, session.library_generation(), files)))
     }
 
     /// Is anything still in progress (renders, file-system checks the sidebar waits for, queued

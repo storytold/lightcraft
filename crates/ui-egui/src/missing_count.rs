@@ -81,6 +81,13 @@ impl MissingCount {
         matches!(self.walk, Walk::Under(_))
     }
 
+    /// Whether the count is of `cat` as it is now and has taken in every file found gone or back.
+    pub(crate) fn follows(&self, cat: &Catalog, library: u64, files: &Availability) -> bool {
+        self.at == Some((library, cat.revision))
+            && self.gone == files.gone_generation()
+            && (self.walk == Walk::Done || (self.walk == Walk::Idle && files.gone_len() == 0))
+    }
+
     /// The count as of `cat`; and whether changes to the library couldn't be followed photo by
     /// photo (the files of the photos that changed then need a check of every file).
     pub fn update(&mut self, cat: &Catalog, library: u64, files: &Availability) -> (usize, bool) {

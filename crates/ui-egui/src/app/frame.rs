@@ -152,6 +152,8 @@ impl LightcraftApp {
         } else {
             self.ui.known_cards = None;
         }
+        // the sidebar starts the checks of the library's files; another library opened drops them, sidebar or not
+        self.caches.drop_other_library_check(self.session.library_generation(), &self.session.media.availability);
         self.session.persist_if_dirty();
         self.expire_gestures();
         self.collect_screenshots(ctx);

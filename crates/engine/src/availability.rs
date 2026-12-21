@@ -251,6 +251,14 @@ impl Availability {
         lock(&self.state).sweep.len()
     }
 
+    /// Whether every check asked for or swept is done and its answer recorded: none waiting and,
+    /// unlike [`Availability::pending`] and [`Availability::sweeping`] at 0, none under way either.
+    pub fn idle(&self) -> bool {
+        let st = lock(&self.state);
+        // (the worker records its last answer before it finds nothing left and stops)
+        !st.worker && st.queue.is_empty() && st.sweep.is_empty()
+    }
+
     /// Start the worker, unless it runs.
     fn start(&self, mut st: MutexGuard<'_, State>, wake: &Waker) {
         if !st.worker {
@@ -450,6 +458,27 @@ mod tests {
         a.sweep(vec!["gone".into()]);
         wait_until("the gone file", || a.gone_generation() != before);
         wait_until("the wake", || woke.load(Ordering::SeqCst) == 1);
+    }
+
+    #[test]
+    fn the_checks_are_not_idle_while_the_last_one_is_under_way() {
+        let mut a = Availability::default();
+        let hold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let h = hold.clone();
+        a.set_probe(Arc::new(move |_: &str| {
+            while h.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            false
+        }));
+        a.run_in_background(Arc::new(|| {}));
+        assert!(a.idle(), "nothing asked yet");
+        assert!(a.sweep(vec!["gone".into()]));
+        wait_until("the worker takes the file", || a.sweeping() == 0);
+        assert!(a.pending() == 0 && !a.idle(), "its answer is still to come");
+        hold.store(false, Ordering::SeqCst);
+        wait_until("the check", || a.idle());
+        assert!(a.is_gone("gone"), "recorded by the time the checks are idle");
     }
 
     #[test]

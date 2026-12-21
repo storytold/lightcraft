@@ -218,8 +218,8 @@ impl Caches {
     }
     /// Missing Photos' count: the library photos whose file the background checks found gone
     /// (see [`missing_count::MissingCount`]). The files of photos that came in or moved are asked
-    /// about at once; every file is handed to the checks when the library opens and every
-    /// [`SWEEP_SECONDS`] (see [`Caches::check_files`]), and again when changes to the library
+    /// about at once; every file is handed to the checks when the sidebar first shows the library and
+    /// every [`SWEEP_SECONDS`] (see [`Caches::check_files`]), and again when changes to the library
     /// couldn't be followed photo by photo; never once per edit.
     pub fn missing_count(&mut self, cat: &lightcraft_catalog::Catalog, library: u64, files: &lightcraft_engine::availability::Availability) -> usize {
         let (n, lost) = self.missing.update(cat, library, files);
@@ -232,9 +232,21 @@ impl Caches {
     pub fn missing_walking(&self) -> bool {
         self.missing.walking()
     }
+    /// Drop the check of a library that is no longer the open one: what is left of its sweep is not
+    /// what to check now, and a list of its files being made must not start a sweep (the new
+    /// library's check is due at once). The app calls this on every frame, so it happens with the
+    /// sidebar hidden too.
+    pub(crate) fn drop_other_library_check(&mut self, library: u64, files: &lightcraft_engine::availability::Availability) {
+        if self.files_swept.is_some_and(|(of, _, _)| of != library) {
+            files.restart_sweeps();
+            self.files_listing = std::sync::Arc::default();
+            self.files_swept = None;
+        }
+    }
     /// Hand every library photo's file to the background checks (one at a time, after what is
     /// asked) when the library is new here, files came in that no check was asked for, or
-    /// [`SWEEP_SECONDS`] passed since the last check ended; `now` is egui's time. The list is made
+    /// [`SWEEP_SECONDS`] passed since the last check ended; `now` is egui's time. The sidebar calls
+    /// this, so checks start only while it is drawn. The list is made
     /// from a copy of the catalog on a worker thread. Returns whether a check is going on: the
     /// caller keeps asking for frames then, because the time the last one ended is the time of the
     /// last frame that saw it going on.
@@ -246,13 +258,7 @@ impl Caches {
         now: f64,
     ) -> bool {
         use std::sync::atomic::Ordering;
-        if self.files_swept.is_some_and(|(of, _, _)| of != library) {
-            // another library: what is left of the one that was open is not what to check now, and a list
-            // of its files being made must not start a sweep (the new library's list is due at once)
-            files.restart_sweeps();
-            self.files_listing = std::sync::Arc::default();
-            self.files_swept = None;
-        }
+        self.drop_other_library_check(library, files);
         let checking = files.sweeping() > 0 || self.files_listing.load(Ordering::Acquire);
         if checking {
             // (the next one is due a while after this one ends, however long it takes)

@@ -246,6 +246,43 @@ fn opening_another_library_checks_its_files_before_the_rest_of_the_first_ones() 
     assert!(firsts < 200, "not after the old library's whole list: {firsts} of its 400 were checked");
 }
 
+#[test]
+fn another_library_opened_with_the_sidebar_hidden_drops_the_check_of_the_first() {
+    let mut s = lightcraft_engine::Session::new();
+    let ops: Vec<Op> =
+        (0..600).map(|i| Op::AddPhoto { photo: Box::new(photo(s.catalog.alloc_photo_id(), "Z", &format!("IMG_{i:04}.jpg"))) }).collect();
+    s.catalog.apply(Op::Batch { ops }).unwrap();
+    s.media.availability.set_probe(Arc::new(there));
+    // (held part way, so there is something left to drop)
+    let _scan = s.activity.start("scan", "Reading photos", lightcraft_engine::activity::Cancel::No);
+    let app = LightcraftApp::new(s, Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.session.media.availability.sweeping() > 0), "a check of the first library is under way");
+    let r = h.request("ui.set", json!({"leftPanel": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    let dir = std::env::temp_dir().join(format!("lc-missing-hidden-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    h.app.session.open_library(&dir, false).unwrap();
+    h.step();
+    assert_eq!(h.app.session.media.availability.sweeping(), 0, "nothing of the first library is left to check");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_file_checks_are_not_done_until_the_sidebar_has_taken_in_what_they_found() {
+    let mut h = app(40, 1, Arc::new(there));
+    assert_eq!(reach(&mut h, 1), 1);
+    assert!(h.step_until(T, |h| h.file_checks_done()));
+    // the checks are replaced, which changes what is found gone, and no frame has run since
+    h.app.session.media.availability.set_probe(Arc::new(|_: &str| true));
+    assert!(!h.file_checks_done(), "the count is still the old one");
+    assert!(h.step_until(T, |h| h.file_checks_done()));
+    assert_eq!(missing(&mut h), 0);
+}
+
 /// Given the thread that lists the library's files panics,
 /// When it ends,
 /// Then the "listing" flag is clear again, so the next check starts a sweep instead of seeing one forever.

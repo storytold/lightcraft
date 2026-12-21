@@ -7,7 +7,8 @@
   change, which kept a library on a network share busy. Each file is now checked once when the library opens and
   again five minutes after the last round of checks ended, one at a time and after what the window asks about; the
   files of photos that come in or move are checked as they do. Edits that change no file (a rating, an album, a
-  keyword) check nothing. Opening another library drops the check of the one that was open.
+  keyword) check nothing. These checks start while the My Photos panel is shown. Opening another library drops the
+  check of the one that was open.
   While an import, an import review scan, a Synchronize Folder or a Local folder listing is reading the same
   files, the check waits and then goes on where it stopped, so it no longer slows them down.
   The count follows each file found gone or back by itself instead of going through every photo again, so the
