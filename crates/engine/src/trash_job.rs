@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use lightcraft_catalog::{Catalog, PhotoId, Source, file_name_index_key, folder_index_key, photo_folder_index_key};
+use lightcraft_catalog::{Catalog, CatalogError, Op, PhotoId, Source, file_name_index_key, folder_index_key, photo_folder_index_key};
 use serde_json::{Value, json};
 
 use crate::activity::TaskHandle;
@@ -772,9 +772,9 @@ impl SidecarListing {
 
     /// Find the same names a probe would find. An exact non-file blocks an alternate spelling.
     /// If no exact entry is listed, use a spelling only when it resolves to the same file.
-    fn sidecars(&self, fs: &dyn MoveFs, folder: &Path, original: &str) -> Vec<PathBuf> {
+    fn sidecars(&self, fs: &dyn MoveFs, folder: &Path, candidates: Vec<PathBuf>) -> Vec<PathBuf> {
         let mut found = Vec::new();
-        for path in sidecar_names(original) {
+        for path in candidates {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
             let Some(bucket) = self.names.get(&name.to_lowercase()) else { continue };
             let exact = bucket.iter().any(|(entry, _)| entry == name);
@@ -783,9 +783,7 @@ impl SidecarListing {
                     continue;
                 }
                 let candidate = folder.join(entry);
-                if (entry == name || fs.same_file(&folder.join(name), &candidate))
-                    && !found.iter().any(|other: &PathBuf| *other == candidate || fs.same_file(other, &candidate))
-                {
+                if !found.contains(&candidate) && (entry == name || fs.same_file(&path, &candidate)) {
                     found.push(candidate);
                 }
             }
@@ -828,7 +826,10 @@ impl Sidecars<'_> {
     fn leave_behind(&mut self, sidecar: PathBuf) {
         let fs = self.fs;
         let list = self.left.entry(sidecar.to_string_lossy().to_lowercase()).or_default();
-        if !list.iter().any(|o| *o == sidecar || fs.same_file(o, &sidecar)) {
+        if !list
+            .iter()
+            .any(|o| *o == sidecar || fs.same_file(o, &sidecar) && (o.file_name() == sidecar.file_name() || !(fs.listed(o) && fs.listed(&sidecar))))
+        {
             list.push(sidecar);
         }
     }
@@ -846,29 +847,22 @@ impl Sidecars<'_> {
         }
     }
 
-    /// The sidecars beside `original` that are there now (`.xmp` and `.XMP` are one file on a
-    /// disk that ignores case), by their 4 possible names.
-    fn probe(&self, original: &str) -> Vec<PathBuf> {
-        let mut seen: Vec<PathBuf> = Vec::new();
-        for path in sidecar_names(original) {
-            if !self.fs.is_file(&path) || seen.iter().any(|o| self.fs.same_file(o, &path)) {
-                continue;
-            }
-            seen.push(path);
-        }
-        seen
-    }
-
     /// The sidecars of original `g`: those of a file that went to the Trash and are its alone go
     /// there too (into `moved`); the rest are counted as left.
     fn of(&mut self, g: &Gone, moved: &mut Vec<Trashed>) {
         let fs = self.fs;
         let many = self.per_folder.get(&g.folder).is_some_and(|n| *n >= LIST_FOLDER_AT);
-        let listed: Option<Vec<PathBuf>> = if many { self.listing(&g.folder).map(|entries| entries.sidecars(fs, &g.folder, &g.path)) } else { None };
-        let found = match listed {
-            Some(found) => found,
-            // few photos went from this folder, or it can't be listed: the 4 names
-            None => self.probe(&g.path),
+        let mut candidates = sidecar_names(&g.path);
+        if !many || self.listing(&g.folder).is_none() {
+            candidates.retain(|path| fs.is_file(path));
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let found = match self.listing(&g.folder) {
+            Some(entries) => entries.sidecars(fs, &g.folder, candidates),
+            // The names are still reported as left behind when ownership cannot be checked.
+            None => candidates,
         };
         for sidecar in found {
             if self.taken.contains(&sidecar) {
@@ -962,6 +956,26 @@ impl TrashRecovery {
         )
     }
 
+    /// Undo owns these files after a partial catalog commit. Keep each file's location in
+    /// history as the put-backs succeed or fail, so only one path can retry a failed restore.
+    fn compensate_for_history(&self, s: &mut Session, mut groups: Vec<Taken>) -> Option<String> {
+        let mut undone = Undone::default();
+        let mut back = Vec::new();
+        for group in &mut groups {
+            undone.put_for_history(&mut group.original, self.bin.as_ref(), &group.aliases, &mut back);
+            for sidecar in &mut group.sidecars {
+                undone.put_for_history(sidecar, self.bin.as_ref(), &[], &mut back);
+            }
+        }
+        s.files_found(&back);
+        if !groups.is_empty()
+            && let Some(entry) = s.undo.last_mut()
+        {
+            entry.trash = Some(TrashStep::PutBack(groups));
+        }
+        undone.note()
+    }
+
     fn restore(&mut self, s: &Session, files: impl IntoIterator<Item = (Trashed, Vec<PathBuf>)>) -> Option<String> {
         let mut undone = Undone::default();
         let mut back = Vec::new();
@@ -983,12 +997,22 @@ impl TrashWork {
     /// Take the photos whose files went out of the library as one undo step. Keep the
     /// returned recovery handle if any files still need putting back, even if the result is an error.
     pub fn finish(self, s: &mut Session, c: &str) -> TrashFinish {
+        self.finish_with_commit(s, c, Session::commit)
+    }
+
+    pub(crate) fn finish_with_commit(self, s: &mut Session, c: &str, commit: impl FnOnce(&mut Session, &str, Op) -> Result<()>) -> TrashFinish {
         let mut recovery = TrashRecovery { bin: Arc::clone(&self.bin), library: Arc::clone(&self.library), pending: Vec::new() };
-        let result = self.finish_with_recovery(s, c, &mut recovery);
+        let result = self.finish_with_recovery(s, c, &mut recovery, commit);
         TrashFinish { result, recovery }
     }
 
-    fn finish_with_recovery(self, s: &mut Session, c: &str, recovery: &mut TrashRecovery) -> Result<Value> {
+    fn finish_with_recovery(
+        self,
+        s: &mut Session,
+        c: &str,
+        recovery: &mut TrashRecovery,
+        commit: impl FnOnce(&mut Session, &str, Op) -> Result<()>,
+    ) -> Result<Value> {
         let TrashWork {
             mut removed,
             planned,
@@ -1052,9 +1076,10 @@ impl TrashWork {
             }
             failed.push(json!({"id": id.0, "path": planned.get(id).cloned().flatten(), "why": why}));
         }
-        let taken: Vec<Taken> = removed.iter().filter_map(|id| groups.remove(id)).collect();
-        let erased_now = taken.iter().flat_map(Taken::files).filter(|t| t.now == Whereabouts::Erased).count();
-        let trashed = taken.iter().flat_map(Taken::files).count() - erased_now;
+        let taken: Vec<_> = removed.iter().filter_map(|id| groups.remove(id).map(|taken| (*id, taken))).collect();
+        let files = || taken.iter().flat_map(|(_, group)| group.files());
+        let erased_now = files().filter(|t| t.now == Whereabouts::Erased).count();
+        let trashed = files().count() - erased_now;
         let erased = erased_now + lost;
         if removed.is_empty() {
             // Report stops, files awaiting erase consent and completed erases in the result.
@@ -1082,23 +1107,44 @@ impl TrashWork {
         // Delete Permanently: undo then brings the photo back with its edit (a drag on a photo
         // that stays goes on: this runs after the files moved, which may have taken a while)
         let drag_leaves = s.interaction.as_ref().is_some_and(|i| removed.contains(&i.photo));
+        let mut partial = false;
         let committed = (if drag_leaves { s.end_interaction() } else { Ok(()) }).and_then(|()| {
             let op = s.catalog.delete_photos_permanently_ops(&removed);
-            s.commit(&label, op)
+            let result = commit(s, &label, op);
+            partial = matches!(&result, Err(EngineError::Catalog(CatalogError::PartlyApplied { .. })));
+            result
         });
         if let Err(e) = committed {
-            // the library did not take the change: the files go back where they were
-            let mut why = e.to_string();
-            for note in
-                [first_unresolved.and_then(|i| failed[i]["why"].as_str()).map(str::to_string), recovery.compensate(s, taken)].into_iter().flatten()
-            {
-                why.push_str("; ");
-                why.push_str(&note);
+            // A photo restored by the catalog rollback keeps its file, even if another
+            // photo of the same entry is still removed and will leave again at redo.
+            let still_used: HashSet<_> = removed
+                .iter()
+                .filter(|id| partial && s.catalog.photo(**id).is_some())
+                .filter_map(|id| owner.get(id))
+                .map(|of| if changed_ids.contains(of) { heirs.get(of).copied().unwrap_or(*of) } else { *of })
+                .collect();
+            let (for_history, for_recovery): (Vec<_>, Vec<_>) =
+                taken.into_iter().partition(|(id, _)| partial && s.catalog.photo(*id).is_none() && !still_used.contains(id));
+            let pending_history = recovery.compensate_for_history(s, for_history.into_iter().map(|(_, group)| group).collect());
+            let pending_recovery = recovery.compensate(s, for_recovery.into_iter().map(|(_, group)| group));
+            if partial {
+                crate::cmd::library::select_after_deletion(s, &before);
             }
-            return Err(EngineError::Other(why));
+            let notes = [first_unresolved.and_then(|i| failed[i]["why"].as_str()).map(str::to_string), pending_history, pending_recovery];
+            let notes = notes.into_iter().flatten().collect::<Vec<_>>().join("; ");
+            if notes.is_empty() {
+                return Err(if partial { e } else { EngineError::Other(e.to_string()) });
+            }
+            return Err(match e {
+                EngineError::Catalog(CatalogError::PartlyApplied { cause, remaining }) => EngineError::Catalog(CatalogError::PartlyApplied {
+                    cause: Box::new(CatalogError::Invalid(format!("{cause}; {notes}"))),
+                    remaining,
+                }),
+                e => EngineError::Other(format!("{e}; {notes}")),
+            });
         }
         if let Some(entry) = s.undo.last_mut() {
-            entry.trash = Some(TrashStep::PutBack(taken));
+            entry.trash = Some(TrashStep::PutBack(taken.into_iter().map(|(_, taken)| taken).collect()));
         }
         crate::cmd::library::select_after_deletion(s, &before);
         Ok(json!({

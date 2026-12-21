@@ -199,9 +199,9 @@ pub enum Whereabouts {
     InTrash,
     /// Erased (a disk without a Trash): it is not coming back.
     Erased,
-    /// At its place: a redo could not move it to the Trash again. The next redo tries again,
-    /// unless another file is there by then. `mark` is what the file looked like when undo put
-    /// it back (`None`: not checked).
+    /// At its place after compensation or a failed redo. The next redo tries again unless
+    /// another file is there by then. `mark` is what the file looked like when it was put back
+    /// (`None`: not checked).
     InPlace { mark: Option<FileMark> },
 }
 
@@ -366,6 +366,14 @@ impl Undone {
             Whereabouts::InPlace { mark } => return Place::Back(Restored { from: t.from.clone(), mark: mark.clone() }),
         }
         Place::Out(t.clone())
+    }
+
+    /// Compensate a move that belongs to a surviving catalog undo entry. Undo retries any
+    /// put-back that failed; redo can take the compensated file using its restored mark.
+    pub(crate) fn put_for_history(&mut self, t: &mut Trashed, bin: &dyn Bin, aliases: &[PathBuf], back: &mut Vec<PathBuf>) {
+        if let Place::Back(restored) = self.put(t, bin, aliases, back) {
+            t.now = Whereabouts::InPlace { mark: restored.mark };
+        }
     }
 
     pub(crate) fn note(&self) -> Option<String> {

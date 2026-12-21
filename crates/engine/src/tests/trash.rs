@@ -40,7 +40,7 @@
 //!   and when all are allowed, or the work is stopped after the file went, all of them leave.
 //! - Redo after the photo's file was replaced by another: the other file is left alone, now and
 //!   at the next redo; when only its sidecar was rewritten, redo takes both.
-//! - Two spellings of one sidecar that is left behind are counted once.
+//! - Sidecars are moved and counted by directory entry, including hard links with case-variant names.
 //! - Given a photo whose file the availability cache has as gone, when an undo puts the file back,
 //!   then it is there at once; an undo that could not put it back leaves the answer alone.
 //! - Given two photos that are one file, one reached through a linked folder, when the work is
@@ -69,7 +69,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use lightcraft_catalog::{Op, Photo, PhotoId, Source};
+use lightcraft_catalog::{CatalogError, Op, Photo, PhotoId, Source};
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -1045,20 +1045,21 @@ fn redo_takes_a_file_whose_sidecar_was_rewritten_since_undo() {
 
 #[cfg(unix)]
 #[test]
-fn a_sidecar_left_behind_under_two_spellings_is_counted_once() {
+fn sidecars_left_behind_are_counted_by_directory_entry() {
     let dir = Scratch::new("left-spellings");
     let (raw, jpg) = (dir.file("IMG_1.dng", "R"), dir.file("img_1.jpg", "J"));
     let (_mov, shared) = (dir.file("IMG_1.mov", "V"), dir.file("IMG_1.xmp", "<xmp/>"));
-    // the same file under another spelling (a disk that ignores case has it already)
-    if let Err(e) = std::fs::hard_link(&shared, dir.at("img_1.xmp")) {
-        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists, "{e}");
-    }
+    let another_entry = match std::fs::hard_link(&shared, dir.at("img_1.xmp")) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(e) => panic!("{e}"),
+    };
     let mut s = session(&dir);
     let ids = [add(&mut s, &raw), add(&mut s, &jpg)];
     let r = trash(&mut s, &ids);
     assert_eq!(r["removed"], 2, "{r}");
     assert!(exists(&shared), "the video may use it");
-    assert_eq!(r["sidecarsLeft"], 1, "{r}");
+    assert_eq!(r["sidecarsLeft"], 1 + u64::from(another_entry), "{r}");
 }
 
 /// Waits (up to a deadline, no fixed sleeps) until `cond` holds.
@@ -1125,6 +1126,32 @@ fn undo_refreshes_only_selected_aliases_that_still_lead_to_the_restored_entry() 
     assert!(s.media.availability.is_gone(&paths[2]));
 }
 
+#[cfg(unix)]
+#[test]
+fn undo_restores_a_dangling_symlink_without_saying_its_original_or_alias_is_present() {
+    let dir = Scratch::new("dangling-undo");
+    let target = dir.file("target.jpg", "A");
+    std::fs::create_dir(dir.at("real")).unwrap();
+    let paths = [dir.at("real/a.jpg"), dir.at("alias/a.jpg")];
+    std::os::unix::fs::symlink(&target, &paths[0]).unwrap();
+    std::os::unix::fs::symlink(dir.at("real"), dir.at("alias")).unwrap();
+    let mut s = session(&dir);
+    s.media.availability.run_in_background(Arc::new(|| {}));
+    let ids = paths.each_ref().map(|p| add(&mut s, p));
+    assert_eq!(trash(&mut s, &ids)["trashed"], 1);
+    std::fs::remove_file(&target).unwrap();
+    assert!(s.media.availability.sweep(paths.to_vec()));
+    wait_for("both paths to be found gone", || paths.iter().all(|p| s.media.availability.is_gone(p)));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(ids.iter().all(|id| has(&s, *id)));
+    assert_eq!(std::fs::read_link(&paths[0]).unwrap(), Path::new(&target));
+    assert!(paths.iter().all(|p| s.media.availability.is_gone(p)));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(std::fs::symlink_metadata(&paths[0]).is_err());
+    assert_eq!(in_bin(&dir).len(), 1);
+}
+
 /// A Trash that stops the work when a file went to it.
 #[cfg(unix)]
 struct CancelOnTrash {
@@ -1172,6 +1199,37 @@ fn two_names_of_one_file_that_differ_in_letter_case_are_both_moved() {
     assert_eq!((r["removed"].as_u64(), r["trashed"].as_u64(), r["shared"].as_u64()), (Some(2), Some(2), Some(0)), "{r}");
     assert!(!exists(&upper) && !exists(&lower) && !has(&s, one) && !has(&s, two));
     assert_eq!(in_bin(&dir).len(), 2, "each entry went to the Trash");
+}
+
+#[cfg(unix)]
+#[test]
+fn probing_and_listing_take_each_sidecar_entry_under_its_exact_name() {
+    for num_photos in [1, 9] {
+        let dir = Scratch::new("sidecar-entries");
+        let upper = dir.file("p0.XMP", "XMP");
+        let lower = dir.at("p0.xmp");
+        let names = match std::fs::hard_link(&upper, &lower) {
+            Ok(()) => vec!["p0.XMP", "p0.xmp"],
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => vec!["p0.XMP"],
+            Err(e) => panic!("{e}"),
+        };
+        let mut s = session(&dir);
+        let ids: Vec<_> = (0..num_photos).map(|i| add(&mut s, &dir.file(&format!("p{i}.jpg"), "J"))).collect();
+        let r = trash(&mut s, &ids);
+        assert_eq!(r["sidecarsLeft"], 0, "{r}");
+        assert_eq!(in_bin(&dir).len(), ids.len() + names.len());
+        assert!(!exists(&upper) && !exists(&lower));
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(in_bin(&dir).is_empty());
+        let mut restored: Vec<_> = std::fs::read_dir(dir.0.join("photos"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.to_ascii_lowercase().ends_with(".xmp"))
+            .collect();
+        restored.sort();
+        assert_eq!(restored, names);
+    }
 }
 
 /// A Trash that can't take a file the first time it is asked.
@@ -1471,6 +1529,93 @@ fn compensation_retries_only_files_it_could_not_put_back() {
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "A");
         assert!(exists(&sidecar) && in_bin(&dir).is_empty());
     }
+}
+
+#[test]
+fn partial_trash_commit_replays_only_the_files_of_photos_that_left() {
+    const C: &str = "photo.trashFiles";
+    for blocked in [false, true] {
+        let dir = Scratch::new("partial-trash");
+        let (a, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "XMP"));
+        let (b, shared) = (dir.file("b.jpg", "B"), dir.file("shared.jpg", "S"));
+        let mut s = session(&dir);
+        let [ia, ib, first, second] = [&a, &b, &shared, &shared].map(|p| PhotoId(add(&mut s, p)));
+        let cancel = AtomicBool::new(false);
+        let plan = TrashPlan::new(&s, &[ia, ib, first, second], C).unwrap();
+        let survey = plan.survey(&cancel, None);
+        let work = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+        assert_eq!(in_bin(&dir).len(), 4);
+        if blocked {
+            std::fs::write(&a, "IN THE WAY").unwrap();
+        }
+
+        let finished = work.finish_with_commit(&mut s, C, |s, label, op| {
+            // Inject a batch failure whose rollback restored b and the second shared photo.
+            // AddPhoto can only fail for a duplicate today, so inject the remaining photo
+            // removals at the commit boundary with the same catalog and undo state.
+            let Op::Batch { ops } = op else { panic!("expected a deletion batch") };
+            let ops = ops.into_iter().filter(|op| matches!(op, Op::RemovePhoto { id } if [ia, first].contains(id))).collect();
+            s.commit(label, Op::Batch { ops })?;
+            Err(CatalogError::PartlyApplied {
+                cause: Box::new(CatalogError::Invalid("injected batch failure".into())),
+                remaining: Box::new(s.undo.last().unwrap().op.clone()),
+            }
+            .into())
+        });
+        let error = finished.result.unwrap_err();
+        assert!(matches!(&error, crate::EngineError::Catalog(CatalogError::PartlyApplied { .. })), "{error}");
+        assert_eq!(error.to_string().contains("could not be put back"), blocked, "{error}");
+        assert_eq!(finished.recovery.pending(), 0, "the undo entry owns the outstanding put-back");
+        assert!(!has(&s, ia.0) && !has(&s, first.0));
+        assert!(has(&s, ib.0) && has(&s, second.0));
+        assert!(exists(&b) && exists(&shared) && exists(&sidecar));
+        if blocked {
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "IN THE WAY");
+            std::fs::remove_file(&a).unwrap();
+        }
+
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(has(&s, ia.0) && has(&s, first.0));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "A");
+        assert!(in_bin(&dir).is_empty());
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(!has(&s, ia.0) && !has(&s, first.0));
+        assert!(has(&s, ib.0) && has(&s, second.0));
+        assert!(!exists(&a) && !exists(&sidecar));
+        assert!(exists(&b) && exists(&shared));
+        assert_eq!(in_bin(&dir).len(), 2);
+    }
+}
+
+#[test]
+fn a_failed_album_rollback_does_not_give_history_files_of_restored_photos() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("partial-album-rollback");
+    let path = dir.file("a.jpg", "A");
+    let mut s = session(&dir);
+    let id = PhotoId(add(&mut s, &path));
+    let mut folder = lightcraft_catalog::Album::new(s.catalog.alloc_album_id(), "Folder");
+    folder.folder = true;
+    folder.photos = vec![id];
+    s.commit("Add malformed folder", Op::AddAlbum { album: folder }).unwrap();
+    let history = s.undo.len();
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[id], C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None, &RealFs).unwrap();
+    let finished = work.finish_with_commit(&mut s, C, |s, label, op| {
+        let Op::Batch { mut ops } = op else { panic!("expected a deletion batch") };
+        // The missing photo rejects the batch after the deletion. Rollback restores the
+        // deleted photo, then refuses to restore the malformed folder's membership.
+        ops.push(Op::RemovePhoto { id: PhotoId(id.0 + 1) });
+        s.commit(label, Op::Batch { ops })
+    });
+
+    assert!(matches!(finished.result, Err(crate::EngineError::Catalog(CatalogError::PartlyApplied { .. }))));
+    assert_eq!(s.undo.len(), history + 1);
+    assert!(s.undo.last().unwrap().trash.is_none());
+    assert_eq!(finished.recovery.pending(), 0);
+    assert!(has(&s, id.0) && exists(&path) && in_bin(&dir).is_empty());
 }
 
 #[test]

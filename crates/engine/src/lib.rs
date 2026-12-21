@@ -1793,7 +1793,8 @@ impl Session {
     /// Files put back where they were: they are there now, whatever was cached about them (a
     /// photo whose file the sweep found gone is not missing any more).
     pub(crate) fn files_found(&self, paths: &[std::path::PathBuf]) {
-        for path in paths.iter().filter_map(|p| p.to_str()) {
+        // Restoring a symlink succeeds even if its target disappeared while it was in the Trash.
+        for path in paths.iter().filter(|p| p.is_file()).filter_map(|p| p.to_str()) {
             self.media.availability.found(path);
         }
     }
