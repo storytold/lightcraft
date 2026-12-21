@@ -181,7 +181,8 @@ struct Entry {
     /// step that turns it off and then reads the cancel flag either sees a cancel that was
     /// accepted, or makes the cancel fail. Without it a cancel could pass the check, the step
     /// start, and the flag be set after the step's last look at it: accepted but ignored.
-    gate: Mutex<()>,
+    /// The value records whether Activity accepted a cancel for this row.
+    gate: Mutex<bool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -200,9 +201,10 @@ impl Entry {
 
     /// Set the cancel flag if the task can be cancelled now (see [`Entry::gate`]).
     fn try_cancel(&self) -> bool {
-        let _gate = lock(&self.gate);
+        let mut accepted = lock(&self.gate);
         match &self.cancel {
             Some(flag) if self.is_cancellable() => {
+                *accepted = true;
                 flag.store(true, Ordering::Relaxed);
                 true
             }
@@ -283,7 +285,7 @@ impl Activity {
             detail: Mutex::new(String::new()),
             cancellable: AtomicBool::new(cancel.is_some()),
             cancel,
-            gate: Mutex::new(()),
+            gate: Mutex::new(false),
         });
         lock(&self.inner.tasks).push(entry.clone());
         self.wake();
@@ -514,6 +516,11 @@ impl TaskHandle {
 
     pub fn is_cancelled(&self) -> bool {
         self.entry.is_cancelled()
+    }
+
+    /// Activity accepted a cancel for this row, even if its worker was already stopping.
+    pub(crate) fn cancel_accepted(&self) -> bool {
+        *lock(&self.entry.gate)
     }
 
     /// [`TaskGuard::set_cancellable`] from the worker, at the moment its step starts (an export
