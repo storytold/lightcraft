@@ -66,24 +66,54 @@ impl Plan {
         self.items.len() + self.refused.len()
     }
 
-    /// Render each photo and hand its DNG to `write` (path, bytes). Doesn't touch the session.
+    /// Render each photo and hand its DNG to `write` (path, bytes), which answers with the path it
+    /// wrote ([`write_new`]). Doesn't touch the session.
     /// `progress(done, next file)` is called before each photo; once `cancel` is set no further
     /// photo is started. A photo that fails is reported and the others still render.
     pub fn render(
         self,
-        write: &mut dyn FnMut(&str, &[u8]) -> std::result::Result<(), String>,
+        write: &mut dyn FnMut(&str, &[u8]) -> std::result::Result<String, String>,
         cancel: &AtomicBool,
         progress: &mut dyn FnMut(usize, &str),
     ) -> Rendered {
         let Plan { items, opts, photos, names, refused } = self;
         let exists = |path: &str| std::path::Path::new(path).exists();
-        let files = crate::export::run_batch(items, &opts, &Destination::default(), write, &exists, false, &mut |done, name| {
+        // the DNGs written under another name than the free one the batch picked: that was taken since
+        let mut renamed = std::collections::HashMap::new();
+        let mut place = |path: &str, bytes: &[u8]| {
+            let at = write(path, bytes)?;
+            if at != path {
+                renamed.insert(path.to_string(), at);
+            }
+            Ok(())
+        };
+        let files = crate::export::run_batch(items, &opts, &Destination::default(), &mut place, &exists, false, &mut |done, name| {
             progress(done, name);
             !cancel.load(Ordering::Relaxed)
         });
-        let files = files.unwrap_or_else(|e| photos.iter().zip(&names).map(|(id, file)| json!({"photo": id.0, "file": file, "error": e})).collect());
+        let mut files =
+            files.unwrap_or_else(|e| photos.iter().zip(&names).map(|(id, file)| json!({"photo": id.0, "file": file, "error": e})).collect());
+        for file in &mut files {
+            if let Some(at) = file["path"].as_str().and_then(|p| renamed.remove(p)) {
+                file["path"] = json!(at);
+            }
+        }
         Rendered { cancelled: cancel.load(Ordering::Relaxed) && files.len() < photos.len(), photos, refused, files }
     }
+}
+
+/// Write a rendered DNG as the new file `path`, synced to disk, and return the path it got. A file is
+/// never replaced: when the name was taken after it was picked (by another render, or by anything
+/// else), the DNG gets the next free one (`a-Rendered.dng`, `a-Rendered-2.dng`, …).
+pub fn write_new(path: &str, bytes: &[u8]) -> std::result::Result<String, String> {
+    let p = std::path::Path::new(path);
+    let stem = p.file_stem().unwrap_or_default().to_string_lossy();
+    // a name that has a number already goes on from it
+    let numbered = stem.rsplit_once('-').filter(|(base, _)| base.ends_with(SUFFIX)).and_then(|(base, n)| Some((base, n.parse::<u32>().ok()?)));
+    let (base, n) = numbered.unwrap_or((&stem, 1));
+    let later = (n.saturating_add(1)..).map(|n| p.with_file_name(format!("{base}-{n}.dng")));
+    let at = lightcraft_catalog::safe_file::write_new_unique(&mut std::iter::once(p.to_path_buf()).chain(later), bytes);
+    at.map(|at| at.to_string_lossy().into_owned()).map_err(|e| format!("{path}: {e}"))
 }
 
 /// What [`Plan::render`] wrote, for [`apply`].
@@ -139,7 +169,9 @@ pub fn plan(s: &mut Session, p: &Value) -> Result<Plan> {
 /// Add what [`Plan::render`] wrote to the library: each DNG is imported, stacked on top of its
 /// original (expanded) and selected. → `{rendered: [{id, path, original}], failed: [{photo, file,
 /// error}], cancelled}`. A DNG identical to a photo already in the library (the same edit rendered
-/// again) isn't kept twice: the new file is removed and the photo already there is reported.
+/// again) isn't kept twice: the new file is removed and the photo already there is reported. The new
+/// file is removed only when that photo's file still holds the same bytes, else it is kept and
+/// reported in `failed` with where it is.
 pub fn apply(s: &mut Session, r: Rendered) -> Result<Value> {
     let Rendered { photos, refused, files, cancelled } = r;
     let mut failed = refused;
@@ -172,15 +204,21 @@ fn add(s: &mut Session, orig: PhotoId, path: &str) -> std::result::Result<Value,
         // render, so it is kept and stacked like a new one
         (existing, path.to_string(), false)
     } else if let Some(existing) = report.duplicates.first().and_then(|d| d.existing) {
-        // the same bytes in another file: this one was written moments ago by this render, so it is ours to remove;
-        // one that stays is said
-        if let Err(e) = std::fs::remove_file(path) {
-            warnings.push(format!("{path} is the same render as the photo already in the library and could not be removed: {e}"));
-        }
+        // the library has these bytes in another file, going by the hash it keeps: that file may have been replaced,
+        // moved or taken offline since, and this one is then the only copy of the render
         let at = match s.catalog.photo(PhotoId(existing)).map(|p| &p.source) {
             Some(Source::File { path }) => path.clone(),
             _ => String::new(),
         };
+        if !another_copy(std::path::Path::new(&at), std::path::Path::new(path)) {
+            return Err(format!(
+                "the DNG was written to {path} but not added to the library: the same render was added before as {at}, and that file is missing or has changed"
+            ));
+        }
+        // this one was written moments ago by this render, so it is ours to remove; one that stays is said
+        if let Err(e) = std::fs::remove_file(path) {
+            warnings.push(format!("{path} is the same render as the photo already in the library and could not be removed: {e}"));
+        }
         (existing, at, true)
     } else {
         let why = report.failed.first().map(|(_, e)| e.clone()).unwrap_or_else(|| "it could not be added to the library".into());
@@ -206,10 +244,38 @@ fn add(s: &mut Session, orig: PhotoId, path: &str) -> std::result::Result<Value,
     Ok(v)
 }
 
+/// Is `kept` a file of its own, not `new` under another name, that holds the same bytes as `new`? False
+/// also when either can't be read.
+fn another_copy(kept: &std::path::Path, new: &std::path::Path) -> bool {
+    use std::io::{BufRead, BufReader};
+    let same = || -> std::io::Result<bool> {
+        if lightcraft_catalog::safe_file::same_file_strict(kept, new)? {
+            return Ok(false);
+        }
+        let (a, b) = (std::fs::File::open(kept)?, std::fs::File::open(new)?);
+        if a.metadata()?.len() != b.metadata()?.len() {
+            return Ok(false);
+        }
+        let (mut a, mut b) = (BufReader::with_capacity(1 << 20, a), BufReader::with_capacity(1 << 20, b));
+        loop {
+            let (x, y) = (a.fill_buf()?, b.fill_buf()?);
+            let n = x.len().min(y.len());
+            if n == 0 {
+                return Ok(x.len() == y.len());
+            }
+            if x.get(..n) != y.get(..n) {
+                return Ok(false);
+            }
+            a.consume(n);
+            b.consume(n);
+        }
+    };
+    same().unwrap_or(false)
+}
+
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let plan = plan(s, p)?;
-    let mut write = |path: &str, bytes: &[u8]| crate::export::write_file_durable(path, bytes);
-    let rendered = plan.render(&mut write, &AtomicBool::new(false), &mut |_, _| {});
+    let rendered = plan.render(&mut write_new, &AtomicBool::new(false), &mut |_, _| {});
     apply(s, rendered)
 }
 

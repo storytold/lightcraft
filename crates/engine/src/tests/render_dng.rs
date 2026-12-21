@@ -129,7 +129,7 @@ fn a_cancelled_render_writes_and_adds_nothing() {
     let mut written = Vec::new();
     let mut write = |path: &str, _: &[u8]| {
         written.push(path.to_string());
-        Ok(())
+        Ok(path.to_string())
     };
     let rendered = plan.render(&mut write, &AtomicBool::new(true), &mut |_, _| {});
     assert!(rendered.cancelled && written.is_empty(), "{written:?}");
@@ -146,8 +146,7 @@ fn a_dng_imported_while_it_rendered_is_kept_and_stacked() {
     let dir = temp_dir("imported");
     let (mut s, originals) = library_with(&dir.0, &["dune.png"]);
     let plan = render_dng::plan(&mut s, &json!({"ids": [originals[0].0]})).unwrap();
-    let mut write = |path: &str, bytes: &[u8]| crate::export::write_file_durable(path, bytes);
-    let rendered = plan.render(&mut write, &AtomicBool::new(false), &mut |_, _| {});
+    let rendered = plan.render(&mut render_dng::write_new, &AtomicBool::new(false), &mut |_, _| {});
     let path = dir.0.join("dune-Rendered.dng").to_string_lossy().into_owned();
     let early = s.execute("library.import", &json!({"paths": [path]})).unwrap();
     let early = early["imported"][0].as_u64().unwrap();
@@ -214,11 +213,53 @@ fn a_dng_whose_original_went_while_it_rendered_says_it_is_not_stacked() {
     let dir = temp_dir("orphan");
     let (mut s, originals) = library_with(&dir.0, &["shoal.png"]);
     let plan = render_dng::plan(&mut s, &json!({"ids": [originals[0].0]})).unwrap();
-    let mut write = |path: &str, bytes: &[u8]| crate::export::write_file_durable(path, bytes);
-    let rendered = plan.render(&mut write, &AtomicBool::new(false), &mut |_, _| {});
+    let rendered = plan.render(&mut render_dng::write_new, &AtomicBool::new(false), &mut |_, _| {});
     s.execute("photo.deletePermanently", &json!({"ids": [originals[0].0]})).unwrap();
     let r = render_dng::apply(&mut s, rendered).unwrap();
     let new = PhotoId(r["rendered"][0]["id"].as_u64().unwrap_or_else(|| panic!("{r}")));
     assert!(s.catalog.stack_of(new).is_none());
     assert!(r["rendered"][0]["warning"].as_str().is_some_and(|w| w.contains("not stacked")), "{r}");
+}
+
+/// Given a first render whose file was replaced by another since, rendering the same edit again keeps the new DNG and
+/// says where it is. The library still knows the old bytes, so the import takes the new DNG for a duplicate, and
+/// removing it would leave no copy of the render (wanikhawar on #4896).
+#[test]
+fn a_render_is_kept_when_the_librarys_copy_was_replaced() {
+    let dir = temp_dir("replaced");
+    let (mut s, originals) = library_with(&dir.0, &["mesa.png"]);
+    let first = s.execute("photo.renderDng", &json!({"ids": [originals[0].0]})).unwrap();
+    let first_path = first["rendered"][0]["path"].as_str().unwrap_or_else(|| panic!("{first}")).to_string();
+    let render = std::fs::read(&first_path).unwrap();
+    // the same length, so only the bytes tell them apart
+    let other: Vec<u8> = render.iter().map(|b| !b).collect();
+    std::fs::write(&first_path, &other).unwrap();
+    let again = s.execute("photo.renderDng", &json!({"ids": [originals[0].0]})).unwrap();
+    assert!(again["rendered"].as_array().unwrap().is_empty(), "the replaced file isn't given as the render: {again}");
+    let kept = again["failed"][0]["file"].as_str().unwrap_or_else(|| panic!("{again}"));
+    assert!(again["failed"][0]["error"].as_str().unwrap().contains(kept), "{again}");
+    assert!(std::fs::read(kept).unwrap() == render, "the new DNG is on disk where the result says");
+    assert!(std::fs::read(&first_path).unwrap() == other, "the other file is untouched");
+}
+
+/// A file that takes the picked name before the DNG is written (as a second render running at the same time would) keeps
+/// its bytes: the DNG gets the next free name, and is added from there (wanikhawar on #4896).
+#[test]
+fn a_file_that_takes_the_name_first_is_not_replaced() {
+    let dir = temp_dir("collision");
+    let (mut s, originals) = library_with(&dir.0, &["fjord.png"]);
+    let plan = render_dng::plan(&mut s, &json!({"ids": [originals[0].0]})).unwrap();
+    let mut picked = String::new();
+    let mut write = |path: &str, bytes: &[u8]| {
+        picked = path.to_string();
+        std::fs::write(path, b"another job's render").unwrap();
+        render_dng::write_new(path, bytes)
+    };
+    let rendered = plan.render(&mut write, &AtomicBool::new(false), &mut |_, _| {});
+    let r = render_dng::apply(&mut s, rendered).unwrap();
+    assert_eq!(std::fs::read(&picked).unwrap(), b"another job's render");
+    let path = r["rendered"][0]["path"].as_str().unwrap_or_else(|| panic!("{r}"));
+    assert_ne!(path, picked);
+    assert!(brightness(path) > 0.0, "the DNG is whole under its own name");
+    assert_eq!(files(&dir.0).len(), 3, "the original, the other file and the DNG: {:?}", files(&dir.0));
 }

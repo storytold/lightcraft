@@ -36,8 +36,7 @@ pub fn command(app: &mut LightcraftApp, p: &Value) -> Option<Result<Value, Strin
     let work = move |task: lightcraft_engine::activity::TaskHandle| {
         let total = count as u64;
         task.progress(0, total);
-        let mut write = |path: &str, bytes: &[u8]| lightcraft_engine::export::write_file_durable(path, bytes);
-        plan.render(&mut write, &flag, &mut |done, name| {
+        plan.render(&mut render_dng::write_new, &flag, &mut |done, name| {
             task.progress(done as u64, total);
             task.detail(name);
         })
