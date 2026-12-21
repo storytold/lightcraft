@@ -11,7 +11,7 @@ use lightcraft_geom::Orientation;
 use lightcraft_pipeline::finish::{FinishParams, FinishParamsInput, MASK_TERMS, mask_terms};
 use lightcraft_pipeline::geometry::SampleMode;
 use lightcraft_pipeline::local::plane_at;
-use lightcraft_pipeline::masks::BrushDabs;
+use lightcraft_pipeline::masks::{self as cpu_masks, BrushDabs};
 use lightcraft_pipeline::nrc_joint::JointNoise;
 use lightcraft_pipeline::{Plan, RenderRequest, Rendered, SourceInfo, local};
 use lightcraft_raster::resample::Filter;
@@ -777,6 +777,14 @@ struct Host {
     log_l: Option<Arc<Plane>>,
 }
 
+impl Host {
+    fn mask_guide(&mut self, cx: &mut Cx<'_>, lin: &Buf, log_l: &Buf, w: usize, h: usize) -> (&Rgb32f, &Plane) {
+        let img = self.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(lin, w, h)));
+        let l = self.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(log_l, w, h)));
+        (img, l)
+    }
+}
+
 pub(crate) fn profiling() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LIGHTCRAFT_PROFILE").is_some())
@@ -1017,12 +1025,7 @@ pub fn render(
     let mut image = image;
     let overlay_mask = overlay_mask.map(|r| match r {
         Ok(b) => cx.read_plane(&b, w, h),
-        // a hidden mask: evaluate it on the CPU
-        Err(m) => {
-            let img = host.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(&lin, w, h))).clone();
-            let l = host.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(&prep.log_l, w, h))).clone();
-            lightcraft_pipeline::masks::evaluate_one(m, &plan.frame, w, h, &img, &l, s.light.exposure as f32, plan.mattes.as_deref())
-        }
+        Err(m) => cpu_overlay_mask(&mut cx, &lin, &prep, &plan, &mut host, m),
     });
     // a sharpening view: the detail planes this render sharpened with
     let overlay_mask = overlay_mask.or_else(|| {
@@ -2149,9 +2152,11 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
                 }
                 None => {
                     // no kernel: evaluate on the CPU
-                    let img = host.lin.get_or_insert_with(|| Arc::new(cx.read_rgb(lin, w, h))).clone();
-                    let l = host.log_l.get_or_insert_with(|| Arc::new(cx.read_plane(&prep.log_l, w, h))).clone();
-                    let mut v = lightcraft_pipeline::masks::shape_alpha(&comp.shape, frame, w, h, &img, &l, ev, plan.mattes.as_deref());
+                    let mattes = plan.mattes.as_deref();
+                    let mut v = cpu_masks::shape_alpha_without_guide(&comp.shape, frame, w, h, ev, mattes).unwrap_or_else(|| {
+                        let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h);
+                        cpu_masks::shape_alpha(&comp.shape, frame, w, h, img, l, ev, mattes)
+                    });
                     if comp.invert {
                         v.data.iter_mut().for_each(|x| *x = 1.0 - *x);
                     }
@@ -2181,6 +2186,17 @@ fn masks(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Ho
     }
     let terms = list.iter().map(|m| mask_terms(&m.adjust)).collect();
     (Some(alpha), terms)
+}
+
+/// Evaluate an overlay whose mask has no alpha in the visible mask buffer.
+fn cpu_overlay_mask(cx: &mut Cx<'_>, lin: &Buf, prep: &Prep, plan: &Plan<'_>, host: &mut Host, m: &lightcraft_develop::Mask) -> Plane {
+    let (w, h) = (plan.w, plan.h);
+    let ev = plan.settings.light.exposure as f32;
+    let mattes = plan.mattes.as_deref();
+    cpu_masks::evaluate_one_without_guide(m, &plan.frame, w, h, ev, mattes).unwrap_or_else(|| {
+        let (img, l) = host.mask_guide(cx, lin, &prep.log_l, w, h);
+        cpu_masks::evaluate_one(m, &plan.frame, w, h, img, l, ev, mattes)
+    })
 }
 
 #[cfg(test)]
@@ -2259,6 +2275,77 @@ mod tests {
                 }
             }
             assert!(got[..w * h].iter().zip(&got[w * h..2 * w * h]).any(|(&painted, &erased)| painted - erased > 0.01));
+        }
+    }
+
+    #[test]
+    fn source_matte_masks_match_cpu_without_a_host_guide() {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+        use lightcraft_geom::Rect;
+        use lightcraft_pipeline::masks::{MatteKind, Mattes};
+        use lightcraft_pipeline::visualize::{MaskView, Overlay};
+        use lightcraft_raster::Image;
+
+        let _serial = crate::DEVICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gpu) = crate::device() else {
+            let why = crate::unavailable_reason().unwrap_or_default();
+            assert!(!why.contains("kernels failed to build"), "{why}");
+            return lightcraft_testkit::skip!(Gpu, "no GPU adapter");
+        };
+        let _scope = crate::ctx::RenderScope::new(gpu);
+        let src = Rgb32f::from_fn(64, 48, |x, _| if x < 28 { [0.10, 0.12, 0.18] } else { [0.36, 0.31, 0.22] });
+        let mut mattes = Mattes::default();
+        mattes.push(MatteKind::Sky, Image::from_fn(16, 12, |x, y| if 2 * y < x { 240 } else { 0 }));
+        mattes.push(MatteKind::Skin, Image::from_fn(16, 12, |x, y| if x < 8 && y > 3 { 210 } else { 0 }));
+        mattes.push(MatteKind::Hair, Image::from_fn(16, 12, |x, y| if x > 6 && y < 8 { 170 } else { 0 }));
+        let info = SourceInfo { mattes: Some(Arc::new(mattes)), ..Default::default() };
+        let people = |parts: &[&str]| MaskShape::People { person: 0, parts: parts.iter().map(ToString::to_string).collect() };
+        let cases = [
+            ("sky", MaskShape::Sky, false, false, false),
+            ("subject", MaskShape::Subject, false, false, false),
+            ("background", MaskShape::Background, true, false, false),
+            ("person parts", people(&["Face Skin", "Hair"]), false, true, false),
+            ("missing part", people(&["Teeth"]), false, false, true),
+        ];
+        for (label, shape, invert_component, invert_mask, needs_guide) in cases {
+            let refine = if matches!(shape, MaskShape::Sky) { 35.0 } else { 0.0 };
+            let visible = Mask {
+                id: 1,
+                invert: invert_mask,
+                components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: invert_component, shape }],
+                ..Default::default()
+            };
+            let hidden = Mask { id: 2, visible: false, refine, ..visible.clone() };
+            let mut s = DevelopSettings { orientation: Orientation::Rotate90, masks: vec![visible, hidden], ..Default::default() };
+            s.crop.geometry.rect = Rect::new(0.08, 0.13, 0.86, 0.9);
+            s.crop.geometry.angle = 4.0;
+            s.geometry.horizontal = 12.0;
+            let mut req = RenderRequest::fit(48, 64);
+            req.overlay = Overlay::Mask { id: 2, view: MaskView::WhiteOnBlack, color: [0; 3], opacity: 100 };
+            let plan = lightcraft_pipeline::plan(&src, &info, &s, &req);
+            assert!(plan.frame.for_mask(true).mask_warp().is_some());
+            let (w, h) = (plan.w, plan.h);
+            let img = plan.frame.sample(&src, w, h);
+            let log_l = img.map(local::log_lum);
+            let lin = gpu.upload(rgb_words(&img));
+            let mut cx = Cx::new(gpu);
+            let prep = prepare(&mut cx, &lin, &plan, &req, &mut Planes::default());
+
+            let mut host = Host::default();
+            let (alpha, _) = masks(&mut cx, &lin, &prep, &plan, &mut host);
+            assert_eq!((host.lin.is_some(), host.log_l.is_some()), (needs_guide, needs_guide), "{label}, visible");
+            let visible_alpha: Vec<f32> = cx.read(&alpha.expect("visible alpha buffer"), w * h);
+            let mut host = Host::default();
+            let hidden = req.overlay.mask(&plan.settings).expect("hidden overlay mask");
+            let hidden_alpha = cpu_overlay_mask(&mut cx, &lin, &prep, &plan, &mut host, hidden);
+            let needs_guide = needs_guide || refine > 0.0;
+            assert_eq!((host.lin.is_some(), host.log_l.is_some()), (needs_guide, needs_guide), "{label}, overlay");
+            for (m, got) in [(&plan.settings.masks[0], &visible_alpha), (hidden, &hidden_alpha.data)] {
+                let want = cpu_masks::evaluate_one(m, &plan.frame, w, h, &img, &log_l, 0.0, info.mattes.as_deref());
+                for (i, (&g, &c)) in got.iter().zip(&want.data).enumerate() {
+                    assert!((g - c).abs() < 2e-4, "{label}, mask {}, pixel {i}: GPU {g}, CPU {c}", m.id);
+                }
+            }
         }
     }
 
