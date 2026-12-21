@@ -150,18 +150,24 @@ fn undoing_the_move_keeps_a_sort_chosen_since() {
 #[test]
 fn undoing_the_move_leaves_the_sort_when_another_source_is_shown() {
     let mut s = Session::with_demo();
-    album(&mut s);
+    let (a, _) = album(&mut s);
+    // (made first: `album.create` is an undo step of its own, and the move must be the one undone below)
+    let b = s.execute("album.create", &json!({"name": "Other"})).unwrap()["id"].as_u64().unwrap();
     s.execute("library.sort", &json!({"key": "fileName", "ascending": false})).unwrap();
     let o = shown(&mut s);
+    let saved_before = s.catalog.album_photo_order(AlbumId(a));
     s.execute("album.orderPhotos", &json!({"ids": [o[0]]})).unwrap();
+    let saved_after = s.catalog.album_photo_order(AlbumId(a));
+    assert_ne!(saved_after, saved_before);
     let custom = s.sort;
     assert_eq!(custom.key, SortKey::Custom);
-    let b = s.execute("album.create", &json!({"name": "Other"})).unwrap()["id"].as_u64().unwrap();
     for source in [json!({"kind": "all"}), json!({"kind": "album", "id": b})] {
         s.execute("library.source", &source).unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.album_photo_order(AlbumId(a)), saved_before, "the undo took back the move");
         assert_eq!(s.sort, custom, "undo in another source leaves the sort");
         s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.catalog.album_photo_order(AlbumId(a)), saved_after, "the redo brought the move back");
         assert_eq!(s.sort, custom, "redo in another source leaves the sort");
     }
 }
