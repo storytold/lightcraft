@@ -224,8 +224,6 @@ pub struct PrepState {
     /// it in, which holds whatever the size.
     started_for: Option<(u64, usize)>,
     declined_for: Option<u64>,
-    /// The view's signature while a build stopped by settings drains.
-    settings_stopped_for: Option<u64>,
     /// A build that couldn't start: the view (its signature) and when it may try again.
     pub retry_at: Option<(u64, web_time::Instant)>,
     /// The long edge (px) the frontend builds standard previews at (its Build Standard-Sized
@@ -291,6 +289,8 @@ struct PrepBuild {
     worker: Arc<PreviewBuild>,
     /// The plan's row, adopted by the worker. The handle can read cancellation after the row goes away.
     task: TaskHandle,
+    /// The view's signature while a build stopped by prep drains.
+    stopped_for: Option<u64>,
 }
 
 /// A background build whose photos are being planned ([`crate::cmd::previews::BuildPlan`]): the
@@ -802,19 +802,21 @@ impl Session {
         let build = prep_build.worker.clone();
         // Acquire pairs with the worker's publication of the final progress counts.
         let finished = build.finished.load(Ordering::Acquire);
-        // An Activity cancel accepted while the worker was draining still counts on its finishing tick.
-        if self.prep.settings_stopped_for.is_some() && prep_build.task.cancel_accepted() {
-            self.decline_settings_stopped_prep();
+        if prep_build.stopped_for.is_some() {
+            // Once the worker finishes, close its cancellation gate before reading it for the last time.
+            if finished {
+                prep_build.task.set_cancellable(false);
+            }
+            if prep_build.task.cancel_accepted() {
+                self.decline_interrupted_prep();
+            }
         }
         if finished {
             self.finish_prep_build(&build, wanted);
             return false;
         }
         if !wanted {
-            // Leave the view attached if the user stopped the build first.
-            if !build.cancel.swap(true, Ordering::Relaxed) {
-                self.prep.settings_stopped_for = self.prep.started_for.take().map(|(sig, _)| sig);
-            }
+            self.interrupt_preview_build(&build, false);
         } else if hidden {
             // Already admitted photos can finish. The task's row wakes the app when it goes away.
             if !build.cancel.load(Ordering::Relaxed) && !build.deferred_for_visibility.swap(true, Ordering::Relaxed) {
@@ -829,7 +831,6 @@ impl Session {
     /// Record a completed view or preserve eligibility for interrupted work.
     fn finish_prep_build(&mut self, b: &Arc<PreviewBuild>, wanted: bool) {
         self.prep.build = None;
-        self.prep.settings_stopped_for = None;
         // (taken whatever the end was, so it never reaches a later build)
         let pending = self.prep.pending.take();
         let mine = self.preview_build.as_ref().is_some_and(|p| Arc::ptr_eq(p, b));
@@ -994,13 +995,15 @@ impl Session {
             return;
         }
         self.prep.library_gen = Some(self.library_generation());
-        if let Some(b) = self.prep.build.as_ref().map(|b| &b.worker).filter(|b| b.running()) {
-            b.cancel.store(true, Ordering::Relaxed);
+        if let Some(build) = &mut self.prep.build {
+            build.stopped_for = None;
+            if build.worker.running() {
+                build.worker.cancel.store(true, Ordering::Relaxed);
+            }
         }
         self.drop_plan();
         let p = &mut self.prep;
         (p.started_for, p.started_view, p.declined_for, p.retry_at, p.checked_for) = (None, None, None, None, None);
-        p.settings_stopped_for = None;
         p.deferred = None;
         (p.steps_in, p.last_at, p.steps) = (None, None, 0);
     }
@@ -1023,16 +1026,19 @@ impl Session {
         self.drop_plan();
     }
 
-    /// Stop the current build, including a settings-stopped build still draining.
+    /// Stop the current build, including an interrupted build still draining.
     pub(crate) fn cancel_preview_build(&mut self, build: &Arc<PreviewBuild>) {
         build.cancel.store(true, Ordering::Relaxed);
         if self.prep.library_gen == Some(self.library_generation()) && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(&b.worker, build)) {
-            self.decline_settings_stopped_prep();
+            self.decline_interrupted_prep();
         }
     }
 
-    fn decline_settings_stopped_prep(&mut self) {
-        if let Some(sig) = self.prep.settings_stopped_for.take() {
+    fn decline_interrupted_prep(&mut self) {
+        if let Some(sig) = self.prep.build.as_mut().and_then(|build| build.stopped_for.take()) {
+            if self.prep.deferred.is_some_and(|d| d.sig == sig) {
+                self.prep.deferred = None;
+            }
             self.prep.declined_for = Some(sig);
         }
     }
@@ -1040,11 +1046,19 @@ impl Session {
     /// Stop a build displaced by a new view or a successful explicit request. A scan hold or visibility deferral
     /// keeps the interrupted view eligible to finish from the grid.
     pub(crate) fn yield_preview_build(&mut self, build: &Arc<PreviewBuild>) {
-        let hold_requested = build.running() && build.scan_hold_requested();
-        if !build.cancel.swap(true, Ordering::Relaxed) && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(&b.worker, build)) {
-            let started_for = self.prep.started_for.take();
-            if hold_requested && !build.deferred_for_visibility() {
-                self.prep.deferred = started_for.zip(self.prep.started_view).map(|((sig, _), view)| Deferred { sig, view });
+        let resume_after_scan = build.running() && build.scan_hold_requested() && !build.deferred_for_visibility();
+        self.interrupt_preview_build(build, resume_after_scan);
+    }
+
+    fn interrupt_preview_build(&mut self, build: &Arc<PreviewBuild>, resume_after_scan: bool) {
+        // Leave the view attached if the user stopped the build first.
+        if !build.cancel.swap(true, Ordering::Relaxed)
+            && let Some(prep_build) = self.prep.build.as_mut().filter(|b| Arc::ptr_eq(&b.worker, build))
+        {
+            let sig = self.prep.started_for.take().map(|(sig, _)| sig);
+            prep_build.stopped_for = sig;
+            if resume_after_scan {
+                self.prep.deferred = sig.zip(self.prep.started_view).map(|(sig, view)| Deferred { sig, view });
             }
         }
     }
@@ -1106,7 +1120,7 @@ impl Session {
         };
         match started {
             Ok(task) => {
-                self.prep.build = self.preview_build.clone().map(|worker| PrepBuild { worker, task });
+                self.prep.build = self.preview_build.clone().map(|worker| PrepBuild { worker, task, stopped_for: None });
                 self.prep.pending = marker.map(|m| (self.library_generation(), m));
                 self.prep.retry_at = None;
             }

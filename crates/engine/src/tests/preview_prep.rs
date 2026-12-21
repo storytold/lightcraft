@@ -1191,7 +1191,9 @@ fn restoring_cancels_obsolete_work_in_a_draining_build() {
     use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
 
     let mode = crate::prep::Mode::Library;
-    for (change_view, start_edge, restore_edge) in [(false, 300, 500), (true, 300, 300), (false, 0, 0)] {
+    for (change_view, start_edge, restore_edge, user_stop) in
+        [(false, 300, 500, false), (true, 300, 300, false), (false, 0, 0, false), (false, 300, 500, true)]
+    {
         let (mut s, root, mut ids) = library("prep-hidden-obsolete", 4);
         s.prep.edge = start_edge;
         s.loupe_edge = 2048;
@@ -1211,19 +1213,28 @@ fn restoring_cancels_obsolete_work_in_a_draining_build() {
         s.prep_tick(mode, None, false);
         assert!(build.cancel.load(Ordering::Relaxed), "restoring cancels the obsolete jobs");
         assert!(build.deferred_for_visibility() && same_build(&s, &build), "the old worker is still draining");
+        if user_stop {
+            let row = prep_rows(&s).pop().expect("the old worker's row");
+            s.execute("activity.cancel", &json!({"id": row.id})).unwrap();
+        }
         drop(gate);
         assert!(wait_finished(&build));
         assert_eq!(build.done.load(Ordering::Relaxed), 0, "the stopped worker skips its next render job");
 
         s.prep_tick(mode, None, false);
-        let resumed = s.preview_build.as_ref().filter(|b| !std::sync::Arc::ptr_eq(b, &build)).expect("the grid resumes with current jobs");
-        assert!(wait_finished(resumed));
-        assert_eq!(resumed.done.load(Ordering::Relaxed), ids.len());
-        assert_eq!(resumed.failed.load(Ordering::Relaxed), 0);
-        let photo = s.catalog.photo(ids[0]).unwrap().clone();
-        let key = s.view_key(&photo, true);
-        let (w, h) = s.media.rendered.disk().unwrap().dims(key).unwrap();
-        assert_eq!(w.max(h), if restore_edge == 0 { 600 } else { restore_edge });
+        if user_stop {
+            step_through(&mut s, &ids, mode);
+            assert!(same_build(&s, &build) && !s.prep_planning(), "the Activity stop survives size revalidation");
+        } else {
+            let resumed = s.preview_build.as_ref().filter(|b| !std::sync::Arc::ptr_eq(b, &build)).expect("the grid resumes with current jobs");
+            assert!(wait_finished(resumed));
+            assert_eq!(resumed.done.load(Ordering::Relaxed), ids.len());
+            assert_eq!(resumed.failed.load(Ordering::Relaxed), 0);
+            let photo = s.catalog.photo(ids[0]).unwrap().clone();
+            let key = s.view_key(&photo, true);
+            let (w, h) = s.media.rendered.disk().unwrap().dims(key).unwrap();
+            assert_eq!(w.max(h), if restore_edge == 0 { 600 } else { restore_edge });
+        }
         drop(s);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1387,17 +1398,38 @@ fn cancelling_an_explicit_build_leaves_settings_stopped_preparation_eligible() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn explicit_takeover_preserves_grid_resume_and_earlier_user_stops_when_hidden() {
+fn explicit_takeover_preserves_grid_resume_and_user_stops() {
     use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
 
+    enum Stop {
+        None,
+        BeforeTakeover,
+        OldRow,
+        AllRows,
+        ReplacementRow,
+        PreviewCommand,
+    }
+
     let mode = crate::prep::Mode::Library;
-    for (hide_first, user_cancel) in [(false, false), (true, false), (false, true), (true, true)] {
+    for (hide_first, stop) in [
+        (false, Stop::None),
+        (true, Stop::None),
+        (false, Stop::BeforeTakeover),
+        (true, Stop::BeforeTakeover),
+        (true, Stop::OldRow),
+        (false, Stop::AllRows),
+        (true, Stop::ReplacementRow),
+        (true, Stop::PreviewCommand),
+    ] {
         let (mut s, root, ids) = library("prep-hidden-takeover", 4);
+        s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids_json(&ids[..3]), "rating": 3})).unwrap();
         let gate = ReleaseOnDrop(PreviewGate::new());
         test_gate::install(gate.0.clone());
         step_through(&mut s, &ids, mode);
         let build = s.preview_build.clone().expect("preparation started");
         assert!(gate.0.wait_entered(1), "an admitted photo keeps the worker running through takeover");
+        let old_row = prep_rows(&s).pop().expect("the automatic worker's row");
 
         let scan = if hide_first {
             s.defer_prep(mode);
@@ -1409,14 +1441,34 @@ fn explicit_takeover_preserves_grid_resume_and_earlier_user_stops_when_hidden() 
             assert!(build.scan_hold_requested());
             Some(scan)
         };
-        if user_cancel {
+        if matches!(stop, Stop::BeforeTakeover) {
             s.execute("library.cancelPreviews", &json!({})).unwrap();
             assert!(build.cancel.load(Ordering::Relaxed));
         }
-        s.execute("library.buildPreviews", &json!({"ids": [ids[0].0], "edge": 256})).unwrap();
+        let explicit_gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(explicit_gate.0.clone());
+        s.execute("library.buildPreviews", &json!({"ids": [ids[3].0], "edge": 256})).unwrap();
         let explicit = s.preview_build.clone().expect("the requested build started");
         assert!(!same_build(&s, &build) && !explicit.background);
+        assert!(explicit_gate.0.wait_entered(1), "the replacement is running alongside the draining worker");
         assert!(build.cancel.load(Ordering::Relaxed), "takeover interrupts admitted renders");
+        match stop {
+            Stop::OldRow => {
+                s.execute("activity.cancel", &json!({"id": old_row.id})).unwrap();
+            }
+            Stop::AllRows => {
+                assert_eq!(s.execute("activity.cancel", &json!({"all": true})).unwrap()["cancelled"], 2);
+            }
+            Stop::ReplacementRow => {
+                let row = prep_rows(&s).into_iter().find(|row| row.id != old_row.id).expect("the replacement worker's row");
+                s.execute("activity.cancel", &json!({"id": row.id})).unwrap();
+            }
+            Stop::PreviewCommand => {
+                s.execute("library.cancelPreviews", &json!({})).unwrap();
+            }
+            Stop::None | Stop::BeforeTakeover => {}
+        }
+        assert_eq!(explicit.cancel.load(Ordering::Relaxed), matches!(stop, Stop::AllRows | Stop::ReplacementRow | Stop::PreviewCommand));
         if !hide_first {
             s.defer_prep(mode);
             assert!(!build.deferred_for_visibility(), "hiding leaves a displaced build's stop in place");
@@ -1424,16 +1476,17 @@ fn explicit_takeover_preserves_grid_resume_and_earlier_user_stops_when_hidden() 
 
         drop(scan);
         drop(gate);
+        drop(explicit_gate);
         assert!(wait_finished(&build) && wait_finished(&explicit));
         assert_eq!(build.done.load(Ordering::Relaxed), 0, "the displaced worker left its admitted photos unfinished");
         s.defer_prep(mode);
         s.prep_tick(mode, None, false);
-        if user_cancel {
+        if matches!(stop, Stop::BeforeTakeover | Stop::OldRow | Stop::AllRows) {
             step_through(&mut s, &ids, mode);
-            assert!(same_build(&s, &explicit), "a user stop before takeover still declines the view");
+            assert!(same_build(&s, &explicit) && !s.prep_planning(), "stopping the automatic worker declines its view");
         } else {
             let resumed = s.preview_build.clone().filter(|b| b.background).expect("the grid resumes interrupted preparation");
-            assert!(wait_finished(&resumed) && all_built(&mut s, &ids));
+            assert!(wait_finished(&resumed) && all_built(&mut s, &ids[..3]));
         }
         drop(s);
         std::fs::remove_dir_all(root).unwrap();
