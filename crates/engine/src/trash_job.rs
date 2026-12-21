@@ -99,6 +99,8 @@ pub struct TrashPlan {
     /// Photos only browsed in Local, left alone.
     browsed: usize,
     going: HashSet<PhotoId>,
+    /// The files, as recorded, of the photos that stay in the folders of the named photos.
+    staying: HashSet<PathBuf>,
     bin: Arc<dyn Bin>,
     library: Arc<()>,
 }
@@ -133,7 +135,8 @@ impl Survey {
         self.folders.get(folder).map_or(TrashHere::Unknown, |f| f.trash)
     }
 
-    /// The photos whose files can be offered for explicit erase consent.
+    /// The photos whose files can be offered for explicit erase consent: those whose file is
+    /// there and that no photo that stays uses at the same path.
     pub fn no_trash_ids(&self) -> impl Iterator<Item = PhotoId> + '_ {
         self.candidates.keys().copied()
     }
@@ -183,7 +186,14 @@ impl TrashPlan {
                 None => no_file.push(*id),
             }
         }
-        Ok(TrashPlan { named, no_file, browsed, going, bin: s.trash.clone(), library: Arc::clone(&s.library_identity) })
+        let mut staying = HashSet::new();
+        let mut keys = HashSet::new();
+        for p in named.iter().filter(|p| keys.insert(p.key.clone())) {
+            for id in s.catalog.photos_in_folder_any_case(&p.key).into_iter().filter(|id| !going.contains(id)) {
+                staying.extend(file_of(s, id).map(PathBuf::from));
+            }
+        }
+        Ok(TrashPlan { named, no_file, browsed, going, staying, bin: s.trash.clone(), library: Arc::clone(&s.library_identity) })
     }
 
     /// Each folder's disk, and whether it has a Trash. Folders not reached before
@@ -215,6 +225,12 @@ impl TrashPlan {
             .filter_map(|p| {
                 let folder = folders.get(&p.folder)?;
                 let disk = folder.disk.as_ref().filter(|_| folder.trash == TrashHere::No)?;
+                // a file that is gone, or that a photo that stays has at this very path, is not
+                // erased: nothing to ask about (a read error says nothing: it may be there)
+                let gone = std::fs::symlink_metadata(&p.file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                if gone || self.staying.contains(&p.file) {
+                    return None;
+                }
                 Some((p.id, EraseCandidate { path: p.file.clone(), disk: Arc::clone(disk) }))
             })
             .collect();
@@ -274,7 +290,7 @@ impl TrashPlan {
             real_folders.entry(p.folder.clone()).or_insert_with(|| std::fs::canonicalize(&p.folder).ok());
         }
         let Ownership { near, mut beside } = self.ownership(s, &real_folders);
-        let TrashPlan { named, no_file, browsed, bin, library, going } = self;
+        let TrashPlan { named, no_file, browsed, bin, library, going, .. } = self;
         let erase: HashMap<_, _> = named
             .iter()
             .filter(|p| erase.contains(&p.id))
@@ -599,12 +615,6 @@ impl<'a> Worker<'a> {
         let survey_says = self.survey.trash_of(&p.folder);
         let trash = self.confirmed.get(&p.folder).map_or(survey_says, |c| c.0);
         let erasing = self.erase.contains_key(&p.id);
-        // Wait for consent before asking the Trash to take a file expected to need erasure.
-        if trash == TrashHere::No && !erasing {
-            let disk = self.confirmed.get(&p.folder).map_or_else(|| self.survey.folders.get(&p.folder).and_then(|f| f.disk.clone()), |c| c.1.clone());
-            self.no_trash(p, disk);
-            return;
-        }
         // a photo that stays in its folder is this file (another spelling of its name, or the
         // folder reached through a link): it stays with it
         if self.near.get(&(p.key.clone(), p.name.clone())).is_some_and(|same| same.iter().any(|k| *k == p.file || self.fs.same_file(k, &p.file))) {
@@ -643,6 +653,16 @@ impl<'a> Worker<'a> {
                 return;
             }
         };
+        // Wait for consent before asking the Trash to take a file expected to need erasure. Only a
+        // file that is there, and that no photo that stays uses, is asked about: a photo whose file
+        // is gone, or stays with another photo, leaves as on any other disk. (The other photos
+        // named that are this file are not looked at yet: all of them are asked about together.)
+        // Wait for consent before asking the Trash to take a file expected to need erasure.
+        if trash == TrashHere::No && !erasing {
+            let disk = self.confirmed.get(&p.folder).map_or_else(|| self.survey.folders.get(&p.folder).and_then(|f| f.disk.clone()), |c| c.1.clone());
+            self.no_trash(p, disk);
+            return;
+        }
         // the other photos named that are this file, before it moves: when one of them stayed
         // (for whatever reason), the file stays with it
         let others = self.others(p);

@@ -2166,3 +2166,26 @@ fn a_stop_after_a_photo_failed_with_nothing_removed_reports_the_failed_and_the_s
     assert_eq!((r["removed"].as_u64(), r["stopped"].as_u64(), r["failed"].as_array().map(Vec::len)), (Some(0), Some(1), Some(1)), "{r}");
     assert!(has(&s, il) && has(&s, io) && exists(&locked) && exists(&other));
 }
+
+#[test]
+fn photos_on_a_disk_without_a_trash_whose_files_would_not_be_erased_leave_without_consent() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("no-trash-no-erase");
+    let (there, kept) = (dir.file("nas/there.jpg", "T"), dir.file("nas/kept.jpg", "K"));
+    let gone = dir.at("nas/gone.jpg");
+    let mut s = session(&dir);
+    let (ithere, igone, ikept) = (add(&mut s, &there), add(&mut s, &gone), add(&mut s, &kept));
+    // another photo that stays uses the file of `kept`
+    let stays = add(&mut s, &kept);
+    let ids = [PhotoId(ithere), PhotoId(igone), PhotoId(ikept)];
+    // the question is about the one file that would be erased
+    let plan = TrashPlan::new(&s, &ids, C).unwrap();
+    let survey = plan.survey(&AtomicBool::new(false), None);
+    assert_eq!(survey.no_trash_ids().collect::<Vec<_>>(), [PhotoId(ithere)]);
+    // and so is the answer of the work, whether or not the survey was used
+    let r = job(&mut s, &[ithere, igone, ikept], &[], &RealFs).unwrap();
+    assert_eq!(r["noTrash"], json!([ithere]), "{r}");
+    assert_eq!((r["missing"].as_u64(), r["shared"].as_u64(), r["removed"].as_u64()), (Some(1), Some(1), Some(2)), "{r}");
+    assert!(has(&s, ithere) && !has(&s, igone) && !has(&s, ikept) && has(&s, stays));
+    assert!(exists(&there) && exists(&kept));
+}
