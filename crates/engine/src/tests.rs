@@ -21,7 +21,7 @@ mod cube_browser_bench;
 mod cube_profiles;
 mod dcp;
 mod dcp_corpus;
-mod denoise;
+pub(crate) mod denoise;
 mod export;
 mod face_models;
 #[cfg(not(target_arch = "wasm32"))]

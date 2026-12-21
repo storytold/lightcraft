@@ -56,7 +56,7 @@ fn dim_loader(runs: &Arc<AtomicUsize>) -> Loader {
     Arc::new(move |_, _| Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>))
 }
 
-fn manifest(id: &str) -> DenoiserManifest {
+pub(crate) fn manifest(id: &str) -> DenoiserManifest {
     DenoiserManifest {
         id: id.into(),
         name: "Stand-in".into(),
@@ -142,26 +142,96 @@ fn select_during_download_install(tag: &str, initial: Option<&str>, selection: O
     };
     select(&mut x.s, initial);
     let path = model_files(&x.dir, "downloaded");
-    let sha256 = lightcraft_denoise::hash::sha256_file(&path).unwrap();
-    x.s.denoise.downloads.set_outcome("downloaded", State::Done { path, sha256 });
+    let approved = approved_download(&path, "downloaded");
+    x.s.denoise.downloads.set_outcome("downloaded", State::Done { path, approved });
     let started = x.s.execute("denoise.models.downloads", &json!({})).unwrap();
     assert_eq!(started["downloads"][0]["state"], "installing");
 
     // Only the next pump can process the worker's result, so the selection changes first.
     select(&mut x.s, selection);
-    let deadline = std::time::Instant::now() + denoise_ready_timeout();
-    loop {
-        let status = x.s.execute("denoise.models.downloads", &json!({})).unwrap();
-        match status["downloads"][0]["state"].as_str() {
-            Some("installed") => break,
-            Some("installing") if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            _ => panic!("download did not install: {status}"),
-        }
-    }
+    let done = wait_for_download_install(&mut x.s);
+    assert_eq!(done["state"], "installed", "{done}");
     assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], expected);
 
     drop(x.s);
     let _ = std::fs::remove_dir_all(x.dir);
+}
+
+fn approved_download(path: &Path, id: &str) -> Arc<crate::model_download::ApprovedDownload> {
+    let bytes = std::fs::read(path).unwrap();
+    Arc::new(crate::model_download::approved_fixture(id, &bytes))
+}
+
+#[test]
+fn the_download_worker_uses_the_approved_manifest_even_with_a_sidecar() {
+    use crate::model_download::State;
+
+    let mut x = setup("approved-download", false);
+    let path = model_files(&x.dir, "local-import-only");
+    let approved = approved_download(&path, "approved");
+    let expected = approved.clone();
+    let loader = x.s.denoise.loader.clone();
+    x.s.denoise.loader = Arc::new(move |path, manifest| {
+        assert_eq!(manifest, &expected.manifest);
+        loader(path, manifest)
+    });
+    x.s.denoise.downloads.set_outcome("approved", State::Done { path, approved: approved.clone() });
+    let done = wait_for_download_install(&mut x.s);
+    assert_eq!(done["state"], "installed", "{done}");
+    let result = x.s.execute("denoise.models.list", &json!({})).unwrap();
+    let installed = result["models"].as_array().unwrap().iter().find(|row| row["installed"] == true).unwrap();
+    assert_eq!(installed["id"], approved.manifest.id);
+    assert_eq!(installed["licence"], json!(approved.manifest.licence));
+    assert_eq!(installed["accepted"]["sha256"], approved.spec.sha256);
+    assert!(!x.dir.join("denoise-models/local-import-only").exists());
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn the_download_worker_rejects_replaced_bytes_or_a_different_id_before_loading() {
+    use crate::model_download::State;
+
+    for (job_id, changed, expected) in [("approved", true, "SHA-256"), ("other-id", false, "model ID")] {
+        let mut x = setup(job_id, true);
+        let path = model_files(&x.dir, "local-import-only");
+        let approved = approved_download(&path, "approved");
+        if changed {
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let loads = Arc::new(AtomicUsize::new(0));
+        let worker_loads = loads.clone();
+        x.s.denoise.loader = Arc::new(move |_, _| {
+            worker_loads.fetch_add(1, Ordering::Relaxed);
+            Err("the worker loaded a rejected file".into())
+        });
+        x.s.denoise.downloads.set_outcome(job_id, State::Done { path, approved });
+        let done = wait_for_download_install(&mut x.s);
+        assert_eq!(done["state"], "failed", "{done}");
+        assert!(done.to_string().contains(expected), "{done}");
+        assert_eq!(loads.load(Ordering::Relaxed), 0);
+        assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "stand-in");
+        for id in ["approved", "local-import-only", "other-id"] {
+            assert!(!x.dir.join("denoise-models").join(id).exists());
+        }
+        drop(x.s);
+        let _ = std::fs::remove_dir_all(x.dir);
+    }
+}
+
+fn wait_for_download_install(s: &mut Session) -> Value {
+    let deadline = std::time::Instant::now() + denoise_ready_timeout();
+    loop {
+        let status = s.execute("denoise.models.downloads", &json!({})).unwrap();
+        let download = &status["downloads"][0];
+        match download["state"].as_str() {
+            Some("installed" | "failed") => return download.clone(),
+            Some("installing") if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => panic!("download did not finish installation: {status}"),
+        }
+    }
 }
 
 #[test]

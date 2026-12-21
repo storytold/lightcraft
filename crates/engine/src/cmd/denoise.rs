@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, str_param};
 use crate::denoise::{Pace, RunOn, Settings, forget_gpu_set_ups, installed_models, read_capped, read_settings, write_atomic, write_settings};
-use crate::model_download::State;
+use crate::model_download::{ApprovedDownload, State};
 use crate::{EngineError, Result, Session};
 
 fn fail(what: &str, e: impl std::fmt::Display) -> EngineError {
@@ -122,7 +122,11 @@ fn local_manifest(path: &Path, sibling: &Path, c: &str) -> Result<DenoiserManife
     Ok(manifest)
 }
 
-fn identify(path: &Path, c: &str, verified_download: bool) -> Result<Source> {
+fn file_name(path: &Path) -> String {
+    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn identify(path: &Path, c: &str) -> Result<Source> {
     let meta = std::fs::metadata(path).map_err(|e| bad(c, format!("cannot read `{}`: {e}", path.display())))?;
     if !meta.is_file() {
         return Err(bad(c, format!("`{}` is not a file", path.display())));
@@ -131,22 +135,25 @@ fn identify(path: &Path, c: &str, verified_download: bool) -> Result<Source> {
         return Err(bad(c, "a model file must be between 1 byte and 2 GiB"));
     }
     let size_bytes = meta.len();
-    let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let file_name = file_name(path);
     let onnx = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("onnx"));
     let sibling = path.with_file_name("denoise-model.json");
-    // A valid local sidecar can restore an identity already pinned in a photo.
-    // The pinned download uses the catalog description shown for that download.
+    let hash = known::matches_known_file_size(size_bytes)
+        .then(|| std::fs::File::open(path).and_then(|file| sha256_reader(file.take(size_bytes + 1))))
+        .transpose()
+        .map_err(|e| fail(&format!("could not read {}", path.display()), e))?;
+    // A matching local sidecar can restore an identity already pinned in a photo.
     let mut local_error = None;
-    if onnx && !verified_download && sibling.is_file() {
+    if onnx && sibling.is_file() {
         match local_manifest(path, &sibling, c) {
+            Ok(manifest) if manifest.sha256.as_ref().zip(hash.as_ref()).is_some_and(|(declared, actual)| declared != actual) => {
+                local_error = Some(bad(c, "denoise-model.json names a different file (its SHA-256 differs)"));
+            }
             Ok(manifest) => return Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest: false }),
             Err(error) => local_error = Some(error),
         }
     }
-    if known::matches_known_file_size(size_bytes) {
-        let hash = std::fs::File::open(path)
-            .and_then(|file| sha256_reader(file.take(size_bytes + 1)))
-            .map_err(|e| fail(&format!("could not read {}", path.display()), e))?;
+    if let Some(hash) = hash {
         let ignored_manifest = local_error.is_some();
         if let Some(k) = known::by_archive_sha256(&hash) {
             return Ok(Source { manifest: k.manifest, entry: k.entry, file_name, size_bytes, ignored_manifest });
@@ -168,8 +175,11 @@ fn identify(path: &Path, c: &str, verified_download: bool) -> Result<Source> {
     Ok(Source { manifest, entry: None, file_name, size_bytes, ignored_manifest: false })
 }
 
-/// Install the model in `src`. A model that passes its self-test becomes the one in use (`activate`, the default): installing
-/// a model is how someone says they want it. `verified` is for a download whose hash was already checked.
+enum InstallSource {
+    Local(Option<Box<DenoiserManifest>>),
+    Download(Arc<ApprovedDownload>),
+}
+
 struct InstallFile<'a> {
     dir: &'a Path,
     run_on: RunOn,
@@ -177,17 +187,34 @@ struct InstallFile<'a> {
     command: &'a str,
     src: &'a Path,
     acknowledged: bool,
-    verified: bool,
-    inspected_model: Option<&'a DenoiserManifest>,
+    source: &'a InstallSource,
+}
+
+fn download_hash(path: &Path, approved: &ApprovedDownload) -> Result<String> {
+    let file = std::fs::File::open(path).map_err(|e| fail("could not read the downloaded model", e))?;
+    let size = file.metadata().map_err(|e| fail("could not check the downloaded model", e))?.len();
+    if size != approved.spec.size_bytes {
+        return Err(EngineError::Other("the downloaded model no longer matches its approved size".into()));
+    }
+    let hash = sha256_reader(file.take(size + 1)).map_err(|e| fail("could not check the downloaded model", e))?;
+    if hash != approved.spec.sha256 {
+        return Err(EngineError::Other("the downloaded model no longer matches its approved SHA-256".into()));
+    }
+    Ok(hash)
 }
 
 fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Result<(Value, Arc<dyn crate::denoise::Model>)> {
-    let InstallFile { dir, run_on, accepted_at, command: c, src, acknowledged, verified, inspected_model } = request;
-    let ident = identify(src, c, verified)?;
-    let m = ident.manifest;
-    if inspected_model.is_some_and(|shown| shown != &m) {
-        return Err(bad(c, "the model description changed after inspection; reopen the file to review its terms"));
-    }
+    let InstallFile { dir, run_on, accepted_at, command: c, src, acknowledged, source } = request;
+    let (m, entry, download) = match source {
+        InstallSource::Local(inspected) => {
+            let ident = identify(src, c)?;
+            if inspected.as_deref().is_some_and(|shown| shown != &ident.manifest) {
+                return Err(bad(c, "the model description changed after inspection; reopen the file to review its terms"));
+            }
+            (ident.manifest, ident.entry, None)
+        }
+        InstallSource::Download(approved) => (approved.manifest.clone(), approved.entry, Some(approved.as_ref())),
+    };
     manifest::validate(&m).map_err(|e| bad(c, e.to_string()))?;
     if !acknowledged {
         return Err(bad(
@@ -203,24 +230,24 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
     let mut cleanup = InstallCleanup { home: home.clone(), armed: true };
     let (part, final_path) = (home.join("model.onnx.part"), home.join("model.onnx"));
     let _ = std::fs::remove_file(&part);
-    let placed: Result<()> = match ident.entry {
+    let placed: Result<()> = match entry {
         Some(entry) => {
+            if let Some(approved) = download {
+                download_hash(src, approved)?;
+            }
             archive::extract(src, entry, &part, MAX_MODEL_BYTES).map(|_| ()).map_err(|e| fail("could not take the model out of the archive", e))
         }
-        None if verified && std::fs::rename(src, &part).is_ok() => Ok(()),
+        None if download.is_some() && std::fs::rename(src, &part).is_ok() => Ok(()),
         None => std::fs::copy(src, &part).map(|_| ()).map_err(|e| fail("could not copy the model (is the disk full?)", e)),
     };
-    let sha256 = placed.and_then(|_| sha256_file(&part).map_err(|e| fail("could not check the model", e))).and_then(|h| match &m.sha256 {
-        Some(want) if *want != h => Err(EngineError::Other("the model file is not the one its description names (its SHA-256 differs)".into())),
-        _ => Ok(h),
-    });
-    let sha256 = match sha256 {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            return Err(e);
-        }
-    };
+    placed?;
+    let sha256 = match (entry, download) {
+        (None, Some(approved)) => download_hash(&part, approved),
+        _ => sha256_file(&part).map_err(|e| fail("could not check the model", e)),
+    }?;
+    if m.sha256.as_ref().is_some_and(|want| *want != sha256) {
+        return Err(EngineError::Other("the model file is not the one its description names (its SHA-256 differs)".into()));
+    }
     // Test the staged file first. A failed replacement preserves the installed model.
     let model = loader(&part, &m).map_err(|e| bad(c, e))?;
     let test = match model.self_test(run_on) {
@@ -241,7 +268,7 @@ fn install_file(loader: &crate::denoise::Loader, request: InstallFile<'_>) -> Re
         "acceptedAt": accepted_at,
         "licence": m.licence.name,
         "commercial": m.licence.commercial,
-        "fileName": ident.file_name,
+        "fileName": file_name(src),
         "sha256": sha256,
         "selfTest": test,
     });
@@ -298,14 +325,7 @@ fn activate_install(s: &mut Session, result: &Value, model: Arc<dyn crate::denoi
     Ok(v)
 }
 
-fn start_install(
-    s: &mut Session,
-    src: PathBuf,
-    id: String,
-    activation: InstallActivation,
-    verified: bool,
-    inspected_model: Option<DenoiserManifest>,
-) -> Result<Value> {
+fn start_install(s: &mut Session, src: PathBuf, id: String, activation: InstallActivation, source: InstallSource) -> Result<Value> {
     const C: &str = "denoise.models.install";
     if s.denoise.install.is_some() {
         return Err(bad(C, "another model is being installed"));
@@ -321,23 +341,11 @@ fn start_install(
         .spawn(move || {
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _held = crate::memory::work_gate().acquire(512 * 1024 * 1024);
-                install_file(
-                    &loader,
-                    InstallFile {
-                        dir: &dir,
-                        run_on,
-                        accepted_at: at,
-                        command: C,
-                        src: &src,
-                        acknowledged: true,
-                        verified,
-                        inspected_model: inspected_model.as_ref(),
-                    },
-                )
-                .map_err(|e| plain(&e))
+                install_file(&loader, InstallFile { dir: &dir, run_on, accepted_at: at, command: C, src: &src, acknowledged: true, source: &source })
+                    .map_err(|e| plain(&e))
             }))
             .unwrap_or_else(|_| Err("the model installation stopped unexpectedly".into()));
-            if verified {
+            if matches!(source, InstallSource::Download(_)) {
                 let _ = std::fs::remove_file(&src);
             }
             let _ = tx.send(outcome);
@@ -359,10 +367,11 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     let inspected_model = p
         .get("inspectedModel")
         .filter(|v| !v.is_null())
-        .map(|v| serde_json::from_value::<DenoiserManifest>(v.clone()).map_err(|e| bad(C, format!("invalid inspected model: {e}"))))
+        .map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(C, format!("invalid inspected model: {e}"))))
         .transpose()?;
+    let source = InstallSource::Local(inspected_model);
     if bool_or(p, "background", false) {
-        return start_install(s, PathBuf::from(path), "local-install".into(), InstallActivation::Explicit(activate), false, inspected_model);
+        return start_install(s, PathBuf::from(path), "local-install".into(), InstallActivation::Explicit(activate), source);
     }
     if s.denoise.install.is_some() {
         return Err(bad(C, "another model is being installed"));
@@ -376,8 +385,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
             command: C,
             src: Path::new(path),
             acknowledged,
-            verified: false,
-            inspected_model: inspected_model.as_ref(),
+            source: &source,
         },
     )?;
     activate_install(s, &result, model, InstallActivation::Explicit(activate))
@@ -387,7 +395,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "denoise.models.inspect";
     let path = str_param(p, "path").ok_or_else(|| bad(C, "missing `path`"))?;
-    let source = identify(Path::new(path), C, false)?;
+    let source = identify(Path::new(path), C)?;
     let dir = models_dir(s, C)?;
     Ok(json!({
         "kind": "model", "domain": "denoise", "path": path, "fileName": source.file_name,
@@ -427,10 +435,16 @@ pub(crate) fn finish_downloads(s: &mut Session) {
         }
     }
     if s.denoise.install.is_none()
-        && let Some((id, path, _sha)) = s.denoise.downloads.finished().into_iter().next()
-        && let Err(e) = start_install(s, path, id.clone(), InstallActivation::IfUnset, true, None)
+        && let Some((id, path, approved)) = s.denoise.downloads.finished().into_iter().next()
     {
-        s.denoise.downloads.set_outcome(&id, State::Failed(plain(&e)));
+        let result = if id == approved.spec.id && id == approved.manifest.id {
+            start_install(s, path, id.clone(), InstallActivation::IfUnset, InstallSource::Download(approved))
+        } else {
+            Err(bad("denoise.models.download", "the downloaded model does not match the approved model ID"))
+        };
+        if let Err(e) = result {
+            s.denoise.downloads.set_outcome(&id, State::Failed(plain(&e)));
+        }
     }
 }
 
@@ -452,8 +466,9 @@ fn download(s: &mut Session, p: &Value) -> Result<Value> {
     if installed_models(&dir).iter().any(|i| i.manifest.id == spec.id) {
         return Err(bad(C, "that model is already installed"));
     }
-    let host = lightcraft_denoise::known::host(&spec.url).to_string();
-    s.denoise.downloads.start(spec, &dir, &s.activity, &k.manifest.name).map_err(|e| bad(C, e))?;
+    let host = known::host(&spec.url).to_string();
+    let approved = ApprovedDownload { spec, manifest: k.manifest, entry: k.entry };
+    s.denoise.downloads.start(approved, &dir, &s.activity).map_err(|e| bad(C, e))?;
     Ok(json!({"started": id, "from": host}))
 }
 
