@@ -101,3 +101,28 @@ fn other_cameras_profiles_stay_out_of_favorites_recent_and_the_browser() {
     assert!(widget(&h, "profileMenu:lutGroupMenu:Other Camera Looks").is_none(), "left out of the groups");
     assert!(h.app.session.profile_favorites.iter().any(|f| f == "lut:cam-other"), "the favourite is kept");
 }
+
+/// An imported LUT profile whose folder is named like the camera profiles' group is listed in that group's submenu,
+/// not replaced by the camera tree.
+#[test]
+fn a_lut_profile_in_a_folder_named_like_the_camera_profiles_group_stays_in_the_menu() {
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let group = lightcraft_engine::cmd::dcp_profiles::DCP_GROUP;
+    let p = lightcraft_engine::cmd::lut_profiles::LutProfile {
+        id: "lut:named-alike".into(),
+        name: "Named Alike".into(),
+        group: group.into(),
+        file: String::new(),
+        look: None,
+    };
+    p.publish(&mut app.session.media.imported_profiles, None);
+    app.session.lut_profiles.push(p);
+    let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
+    let r = h.request("ui.set", json!({"view": "detail"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.app.ui.right = crate::state::RightPanel::Edit;
+    h.settle(SETTLE);
+    go(&mut h, "ui.clickWidget", "dropdown:profile");
+    go(&mut h, "ui.hoverWidget", &format!("profileMenu:lutGroupMenu:{group}"));
+    assert!(widget(&h, "profileMenu:group:lut:named-alike").is_some(), "the LUT profile is listed");
+}

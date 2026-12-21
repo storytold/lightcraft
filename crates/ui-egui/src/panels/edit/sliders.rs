@@ -206,6 +206,14 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
             };
             let row = ui.push_id(("profile-lut-group", g.as_str()), |ui| {
                 Menu::submenu_row(ui, crate::i18n::tr(g).to_owned(), |ui, _| {
+                    // (an imported LUT profile whose folder is named like this group is listed first, not lost)
+                    let luts: Vec<_> = imported.iter().filter(|p| &p.2 == g && !lightcraft_engine::cmd::dcp_profiles::is_dcp_id(&p.0)).collect();
+                    for (id, name, _) in &luts {
+                        item(ui, "group", id, name, &mut pick);
+                    }
+                    if !luts.is_empty() {
+                        crate::widgets::menu_divider(ui);
+                    }
                     let photo_camera = by_brand.iter().flat_map(|b| &b.2).find(|c| c.1);
                     if let Some((model, _, list)) = photo_camera {
                         let label = crate::i18n::tr_format!("{camera} (this photo)", camera = model.clone());

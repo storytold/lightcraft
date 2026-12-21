@@ -135,8 +135,10 @@ fn show_with_thumbnail(
         if g == lightcraft_engine::cmd::dcp_profiles::DCP_GROUP {
             let groups = lightcraft_engine::cmd::dcp_profiles::imported_by_camera(&app.session, camera.as_deref());
             other_cameras = groups.iter().filter(|g| !g.1).map(|g| g.2.len()).sum::<usize>();
+            // (with the imported LUT profiles whose folder is named like this group)
+            let luts = imported.iter().filter(|p| &p.2 == g && !lightcraft_engine::cmd::dcp_profiles::is_dcp_id(&p.0)).cloned();
             let mine: Vec<(String, String, String)> =
-                groups.into_iter().filter(|g| g.1).flat_map(|g| g.2).map(|(id, name)| (id, name, g.clone())).collect();
+                luts.chain(groups.into_iter().filter(|g| g.1).flat_map(|g| g.2).map(|(id, name)| (id, name, g.clone()))).collect();
             if !mine.is_empty() {
                 sections.push((g.as_str(), "", true, mine));
             }

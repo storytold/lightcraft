@@ -538,7 +538,13 @@ fn folders_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         // how many profiles the folders have for its camera (hidden ones left out)
         let found = app.session.media.dcp_folders.snapshot.for_camera(&p.meta.camera, "").len();
         let camera = p.meta.camera.clone();
-        let text = match app.session.media.auto_camera_profile(&p) {
+        // a camera profile chosen for the photo comes first: the automatic choice is only for a photo with none
+        let chosen = Some(p.develop.profile.id.as_str())
+            .filter(|id| lightcraft_engine::cmd::dcp_profiles::is_dcp_id(id))
+            .and_then(|id| app.session.profile_info(id))
+            .map(|(name, _)| name);
+        let text = match app.session.media.auto_camera_profile(&p).filter(|_| chosen.is_none()) {
+            _ if chosen.is_some() => crate::i18n::tr_format!("{camera}: {name} (chosen for this photo)", camera = camera, name = chosen.unwrap_or_default()),
             Some(e) => crate::i18n::tr_format!("{camera}: {name} (automatic)", camera = camera, name = e.name),
             None if !automatic => crate::i18n::tr_format!("{camera}: the camera's own colour (automatic choice off)", camera = camera),
             None if p.format.eq_ignore_ascii_case("DNG") => crate::i18n::tr_format!("{camera}: the DNG's own colour profile", camera = camera),
