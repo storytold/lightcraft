@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Develop compressed Olympus and OM System ORFs
+- Supported lossless ORFs now open with their sensor data. To update a photo previously marked **Preview only**,
+  connect the original and open its library or revisit its folder in Local. LightCraft keeps your edits and history
+  and updates existing Smart Previews. See [ORF support and recovery](orf-compression.md).
+
 ### The grid's thumbnails follow the memory budget, and unreadable files stop filling the log
 - The thumbnails the grid and the filmstrip kept off screen were capped at 600 pictures whatever Settings ▸ Performance ▸
   Memory for caches said: a small budget still gave them up to about 400 MB, and a large one never used its room. Those
