@@ -1005,7 +1005,8 @@ impl LightcraftApp {
         // the background build makes previews at Build Standard-Sized Previews' size (#3947)
         self.session.prep.edge = self.ui.settings.standard_build_edge(self.session.loupe_edge) as usize;
         let mode = panels::detail::prep_mode(self);
-        if self.defer_previews(ctx) {
+        // Quit Anyway can still leave the unsaved-changes prompt open. Resume only if quitting is cancelled.
+        if self.defer_previews(ctx) || self.ui.quit || self.quit_confirmed || matches!(self.quit_prompt, Some(crate::QuitPrompt::Unsaved(_))) {
             self.session.defer_prep(mode);
             return;
         }

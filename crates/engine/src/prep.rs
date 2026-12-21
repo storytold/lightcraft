@@ -1044,6 +1044,12 @@ impl Session {
         }
     }
 
+    /// Stop background tasks for quit, leaving interrupted automatic preparation eligible to resume.
+    pub fn cancel_tasks_for_quit(&mut self) {
+        self.stop_prep_for_handoff();
+        self.activity.cancel_all();
+    }
+
     /// Seal the old activities before reading the last stops accepted for this library.
     pub(crate) fn stop_prep_for_handoff(&mut self) {
         if let Some(p) = &self.prep.plan {
@@ -1054,14 +1060,19 @@ impl Session {
         }
         let _ = self.record_prep_cancellation();
         self.drop_plan();
+        // Without a view to decline, a later tick treats the shutdown as an interruption.
         self.prep.started_for = None;
-        self.prep.pending = None;
         if let Some(build) = &mut self.prep.build {
             build.stopped_for = None;
-            if build.worker.running() {
+            if build.worker.finished.load(Ordering::Acquire) {
+                // Final counts are published. The marker records work already done for this library.
+                let worker = build.worker.clone();
+                self.finish_prep_build(&worker, true);
+            } else {
                 build.worker.cancel.store(true, Ordering::Relaxed);
             }
         }
+        self.prep.pending = None;
     }
 
     /// Count steps and track tried views afresh in each library, even if its photo IDs match the prior one.

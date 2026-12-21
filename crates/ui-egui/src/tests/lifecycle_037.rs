@@ -2457,6 +2457,10 @@ fn an_unfinished_background_build_is_taken_up_again_in_the_grid() {
     let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
     app.session.set_prep_settings(settings, false).unwrap();
     app.session.prep.settle = Some(Duration::ZERO);
+    app.quit_prompt = Some(crate::QuitPrompt::Unsaved("Unsaved changes".into()));
+    let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
+    assert!(app.session.preview_build.is_none(), "the grid waits for the quit decision");
+    app.quit_prompt = None;
     let _ = ctx.run_logic(&visible, |ctx| app.background_prep(ctx));
     let build = app.session.preview_build.clone().expect("the unfinished build is taken up again");
     assert!(build.background);

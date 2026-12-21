@@ -763,7 +763,7 @@ fn marking_a_photo_prepares_it_in_the_marked_scope() {
 /// Waits (up to 30 s) for a build's workers to finish.
 fn wait_finished(b: &crate::cmd::previews::PreviewBuild) -> bool {
     for _ in 0..1500 {
-        if b.finished.load(Ordering::Relaxed) {
+        if b.finished.load(Ordering::Acquire) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -837,6 +837,8 @@ fn an_unfinished_build_reopens_in_the_grid_and_skips_cached_previews() {
     interrupted.cancel.store(true, Ordering::Relaxed);
     drop(hold);
     assert!(wait_finished(&interrupted));
+    s.close_library().unwrap();
+    assert!(saved_unfinished(&root), "a stopped worker with work remaining still resumes after close");
     drop(s);
 
     let mut s = Session::new().with_fs();
@@ -1735,6 +1737,76 @@ fn a_library_just_opened_is_planned_through_to_its_build() {
     assert!(wait_finished(&b), "a cancelled build stops");
     drop(s);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn close_and_switch_save_a_build_that_finished_since_the_last_tick() {
+    for switch in [false, true] {
+        let (mut s, root, ids) = library("prep-finished-handoff", 4);
+        step_through(&mut s, &ids, crate::prep::Mode::Library);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(wait_finished(&build) && build.done.load(Ordering::Relaxed) == build.total);
+        assert!(saved_unfinished(&root) && s.prep.prepared.is_empty(), "no tick has recorded completion");
+
+        if switch {
+            s.open_library(root.join("other"), false).unwrap();
+        } else {
+            s.close_library().unwrap();
+        }
+        assert!(!saved_unfinished(&root), "handoff records completion in the previous library");
+        drop(s);
+
+        let s = reopen(&root);
+        assert!(!s.prep.prepared.is_empty(), "the prepared view is remembered on reopen");
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn quit_interrupts_preparation_and_honors_a_row_stop_already_accepted() {
+    use crate::activity::Cancel;
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for user_stop in [false, true] {
+        let (mut s, root, ids) = library("prep-quit", 4);
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1));
+        let row = prep_rows(&s).pop().expect("the automatic worker's row");
+        let export = s.activity.start("export", "Exporting", Cancel::Yes);
+        if user_stop {
+            s.activity.cancel(row.id).unwrap();
+        }
+        assert!(saved_unfinished(&root), "the next session operation has yet to record any stop");
+
+        s.cancel_tasks_for_quit();
+        assert!(build.cancel.load(Ordering::Relaxed) && export.is_cancelled());
+        assert!(s.activity.cancel(row.id).is_err(), "the draining row no longer accepts stops");
+        s.defer_prep(mode);
+        assert_eq!(saved_unfinished(&root), !user_stop);
+        drop(gate);
+        assert!(wait_finished(&build));
+        s.defer_prep(mode);
+        assert_eq!(saved_unfinished(&root), !user_stop, "a tick after the worker drains preserves the stop decision");
+
+        // The user can abandon quit after a save prompt.
+        s.prep_tick(mode, None, false);
+        if user_stop {
+            step_through(&mut s, &ids, mode);
+            assert!(same_build(&s, &build) && !s.prep_planning());
+        } else {
+            let resumed = s.preview_build.as_ref().filter(|b| !std::sync::Arc::ptr_eq(b, &build)).expect("the grid resumes interrupted work");
+            assert!(wait_finished(resumed));
+        }
+        drop(export);
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// CodeRabbit on #3936: opening another library that shows the same photo ids (and as many photos) stops the
