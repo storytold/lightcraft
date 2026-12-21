@@ -7,7 +7,6 @@ use serde_json::json;
 use super::EmptyAction;
 use crate::LightcraftApp;
 use crate::shortcuts::Keymap;
-use crate::state::ViewMode;
 
 /// The library holds no photos: none, or only ones in Recently Deleted or browsed under Local.
 pub fn is_empty(session: &lightcraft_engine::Session) -> bool {
@@ -22,14 +21,12 @@ pub fn shown(session: &lightcraft_engine::Session) -> bool {
 }
 
 /// At launch, an empty library opens on a grid with the sidebar, where the way in is (Detail had
-/// only "Choose a photo in the grid" to say). Square Grid stays as it is; a library with photos
-/// opens as left. The desktop host calls this before it notes what its settings file holds, so
+/// only "Choose a photo in the grid" to say): the grid last on show, Photo Grid or Square Grid.
+/// A library with photos opens as left. The desktop host calls this before it notes what its settings file holds, so
 /// the switch isn't saved for its own sake.
 pub fn open_on_empty_library(app: &mut LightcraftApp) {
     if is_empty(&app.session) {
-        if app.ui.view != ViewMode::SquareGrid {
-            app.ui.view = ViewMode::PhotoGrid;
-        }
+        app.ui.view = app.ui.grid();
         app.ui.left_panel = true;
     }
 }
@@ -46,6 +43,18 @@ pub fn hint(keymap: &Keymap, mac: bool) -> String {
     match crate::shortcuts::shortcut_of(keymap, "file.addPhotos") {
         Some(sc) => format!("{drop} · {}", crate::menubar::shortcut_text(sc, mac)),
         None => drop.to_string(),
+    }
+}
+
+/// The grid's second line when a view with no photos is not the empty library (an empty album, say):
+/// the way in is File → Import Photos…, with the shortcut that command is bound to now, written as
+/// menus write it. With no shortcut the sentence leaves it out.
+pub fn no_photos_body(keymap: &Keymap, mac: bool) -> String {
+    match crate::shortcuts::shortcut_of(keymap, "file.addPhotos") {
+        Some(sc) => {
+            crate::i18n::tr_format!("Import photos with File → Import Photos… ({}), or drop them here", crate::menubar::shortcut_text(sc, mac))
+        }
+        None => crate::i18n::tr("Import photos with File → Import Photos…, or drop them here").to_string(),
     }
 }
 

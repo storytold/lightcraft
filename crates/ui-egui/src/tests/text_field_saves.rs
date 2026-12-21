@@ -117,9 +117,15 @@ fn a_click_on_another_settings_tab_saves_the_text_typed_in_a_box() {
 fn a_click_on_a_tab_with_the_boxs_menu_open_saves_the_text() {
     let mut h = typing_in_copyright("Example Name");
     click(&mut h, "field:settings.copyright", "right");
-    assert!(egui::Popup::is_any_open(&h.view.ctx), "the box's menu is open");
+    assert!(crate::dialogs::popup_open(&h.view.ctx), "the box's menu is open");
     let tab = rect(&h, "button:settingsTab-general");
     press_and_release(&mut h, tab.center());
+    if settings_open(&h, "import") {
+        // The SDK menu can take the outside click to dismiss itself.
+        assert!(!crate::dialogs::popup_open(&h.view.ctx));
+        assert_eq!(import(&mut h, "copyright"), json!(""), "dismissing the menu keeps the edit");
+        press_and_release(&mut h, tab.center());
+    }
     assert!(settings_open(&h, "general"), "{:?}", h.app.ui.dialog);
     assert_eq!(import(&mut h, "copyright"), json!("Example Name"), "the text was dropped: the menu was open when the tab was clicked");
 }
@@ -162,7 +168,7 @@ fn slideshow_options_chosen_from_a_menu_saves_the_text_typed_in_a_box() {
 fn a_command_with_the_boxs_menu_open_saves_the_text() {
     let mut h = typing_in_copyright("Example Name");
     click(&mut h, "field:settings.copyright", "right");
-    assert!(egui::Popup::is_any_open(&h.view.ctx), "the box's menu is open");
+    assert!(crate::dialogs::popup_open(&h.view.ctx), "the box's menu is open");
     show(&mut h, "general");
     assert!(settings_open(&h, "general"), "{:?}", h.app.ui.dialog);
     assert_eq!(import(&mut h, "copyright"), json!("Example Name"), "the text was dropped: the menu was open when the command came");
@@ -208,6 +214,23 @@ fn quitting_saves_the_text_typed_in_a_box() {
     let ctx = h.view.ctx.clone();
     assert!(h.app.may_close_after_saving_edits(&ctx), "nothing is left to ask about once the text is saved");
     assert_eq!(import(&mut h, "copyright"), json!("Example Name"), "the text was dropped when Quit was chosen");
+}
+
+#[test]
+fn new_library_rejects_a_nonempty_destination_before_saving_the_edit() {
+    let mut h = typing_in_copyright("Example Name");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("existing"), "keep").unwrap();
+    let generation = h.app.session.library_generation();
+
+    let err = h.app.run("app.newLibrary", json!({"path": dir.path()})).unwrap_err();
+    assert!(err.contains("folder isn't empty"), "{err}");
+    assert_eq!(h.app.session.library_generation(), generation);
+    assert_eq!(import(&mut h, "copyright"), json!(""), "an invalid destination must leave the edit pending");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "the destination was left alone");
+
+    show(&mut h, "general");
+    assert_eq!(import(&mut h, "copyright"), json!("Example Name"), "leaving the field still saves the pending edit");
 }
 
 /// The Info panel of a selected photo, its Title box typed in and not yet ended.
@@ -288,6 +311,7 @@ fn closing_the_window_saves_the_text_typed_in_an_info_box() {
 fn esc_still_discards_the_edit() {
     let mut h = typing_in_copyright("Example Name");
     key(&mut h, egui::Key::Escape);
+    assert!(settings_open(&h, "import"), "the field takes the first Escape");
     assert_eq!(import(&mut h, "copyright"), json!(""), "Esc gave the edit up: nothing is saved");
     show(&mut h, "general");
     assert_eq!(import(&mut h, "copyright"), json!(""), "and the tab's end finds nothing to save");
@@ -336,7 +360,7 @@ fn a_box_that_stays_drawn_saves_exactly_once() {
 #[test]
 fn cancel_does_not_save_the_text_typed_in_a_dialog_box() {
     let mut h = demo();
-    h.app.ui.dialog = Some(Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: false });
+    h.app.ui.dialog = Some(Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: false, ids: None });
     steps(&mut h);
     let albums = h.app.session.catalog.albums().count();
     type_into(&mut h, "field:albumName", "Never Made");
@@ -408,7 +432,7 @@ fn a_refused_save_stops_the_window_closing_and_a_second_close_discards() {
     h.step();
     assert!(h.window_commands.contains(&egui::ViewportCommand::CancelClose), "the close was not canceled: the refused text would be lost");
     assert!(h.app.ui.toast.is_some(), "the error is shown");
-    assert!(h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:gps"))), "the box still holds the text");
+    assert!(crate::text_field::focused(&h.view.ctx, "field:gps"), "the box still holds the text");
     h.window_commands.clear();
     h.request_close();
     h.step();
@@ -439,7 +463,7 @@ fn a_refused_save_stops_a_library_switch_and_a_second_try_discards() {
     assert!(first.is_err(), "the switch went ahead with refused text typed: {first:?}");
     assert_eq!(h.app.session.library_generation(), generation, "the library stays open");
     steps(&mut h);
-    assert!(h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:gps"))), "the box still holds the text");
+    assert!(crate::text_field::focused(&h.view.ctx, "field:gps"), "the box still holds the text");
     let second = h.app.run("app.openLibrary", json!({"path": dir.to_string_lossy()}));
     assert!(second.is_ok(), "the second try gives the text up: {second:?}");
     assert_ne!(h.app.session.library_generation(), generation, "and the library was switched");
@@ -492,7 +516,7 @@ fn a_refused_save_is_given_up_when_the_switch_comes_from_inside_a_pass() {
     };
     choose(&mut h);
     assert_eq!(h.app.session.library_generation(), generation, "refused the first time: the library stays");
-    assert!(h.view.ctx.memory(|m| m.has_focus(crate::text_field::id("field:gps"))), "the box still holds the text");
+    assert!(crate::text_field::focused(&h.view.ctx, "field:gps"), "the box still holds the text");
     choose(&mut h);
     assert_ne!(h.app.session.library_generation(), generation, "given up the second time: the library switched");
     let _ = h.app.session.close_library();
