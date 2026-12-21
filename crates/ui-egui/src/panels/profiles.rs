@@ -100,7 +100,6 @@ fn show_with_thumbnail(
     divider(ui);
     // the applied profile and its amount
     let (cr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
-    let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
     ui.painter().text(
         pos2(cr.left() + 24.0, cr.center().y),
         Align2::LEFT_CENTER,
@@ -109,17 +108,14 @@ fn show_with_thumbnail(
         t.text_dim,
     );
     // a long name is cut short (with …) at the panel's edge
-    let g = one_line(
-        ui.painter(),
-        crate::i18n::profile_label(&d.profile.id, name),
-        Tokens::role(ui, TypeRole::Body),
-        t.text_label,
-        cr.width() - 84.0 - 24.0,
-    );
+    let g =
+        one_line(ui.painter(), applied_profile_label(app, &d.profile.id), Tokens::role(ui, TypeRole::Body), t.text_label, cr.width() - 84.0 - 24.0);
     ui.painter().galley(pos2(cr.left() + 84.0, cr.center().y - g.size().y / 2.0), g, t.text_label);
-    if d.profile.id != "lc.color" {
+    if shows_profile_amount(app, &d.profile.id) {
         super::edit::control(app, ui, &d, "profile.amount", true);
         ui.add_space(6.0);
+    } else {
+        super::edit::end_hidden_drag(app, "profile.amount");
     }
     divider(ui);
     // (title, cell tag, imported LUT folder, profiles)
@@ -271,6 +267,23 @@ fn profile_group_header_response(ui: &mut egui::Ui, title: &str, imported: bool,
     }
     // Keep the existing expansion timing: this frame's body follows its starting open state.
     (open, out.response)
+}
+
+/// The name a photo's profile setting `id` shows as, in the Edit panel's Profile row and the profile browser's header:
+/// "Missing Profile" for one this library can't render with ([`lightcraft_engine::Session::profile_is_missing`]),
+/// not a name it doesn't render as.
+pub(crate) fn applied_profile_label<'a>(app: &'a LightcraftApp, id: &str) -> &'a str {
+    if app.session.profile_is_missing(id) {
+        return crate::i18n::tr("Missing Profile");
+    }
+    // (an empty id renders as Color)
+    app.session.profile_info(id).map_or_else(|| crate::i18n::tr("Color"), |(name, _)| crate::i18n::profile_label(id, name))
+}
+
+/// Whether the Edit panel and the profile browser offer an Amount for the photo's profile setting `id`: not for Color,
+/// and not for a missing profile, which the photo renders without.
+pub(crate) fn shows_profile_amount(app: &LightcraftApp, id: &str) -> bool {
+    id != "lc.color" && !app.session.profile_is_missing(id)
 }
 
 /// Right-click menu of an imported profile group's header: rename it, or delete it with its profiles.
