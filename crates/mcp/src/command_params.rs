@@ -55,6 +55,9 @@ const TEXT_KEYS: &[&str] = &[
     "usageTerms",
 ];
 
+/// Text keys that take a list when the doc doesn't describe them (see [`is_undocumented_list`]).
+const LIST_KEYS: &[&str] = &["keywords"];
+
 /// Words a doc starts a key's description with when the value is text (`photosAlbum?: top-level album
 /// name`, `watermark?: text | {…}`): a stringified number or boolean stays text there.
 const TEXT_DESCRIPTIONS: &[&str] = &["text", "name", "string", "top-level album name", "keyword"];
@@ -162,7 +165,26 @@ fn is_text_description(desc: &str) -> bool {
 /// whose doc names a list or an object (`camera?: {camera, preset?}`), and a text description that
 /// offers a list or object, aren't.
 fn string_only(key: &str, desc: &str) -> bool {
-    (is_text_key(key) && !desc.starts_with(['[', '{'])) || (is_text_description(desc) && !desc.contains(['|', '{', '[']))
+    (is_text_key(key) && !is_number_description(desc) && !is_undocumented_list(key, desc) && !desc.starts_with(['[', '{']))
+        || (is_text_description(desc) && !desc.contains(['|', '{', '[']))
+}
+
+/// Whether the doc describes the value as a number (`to?: index (0 = top)`, `from?: id`,
+/// `delta?: ±n`): then a text key (`to`, `from`) holds a number there, not text.
+fn is_number_description(desc: &str) -> bool {
+    ["index", "id", "±n"].iter().any(|w| desc.strip_prefix(w).is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')))
+}
+
+/// Whether the key is one that takes a list, though the doc gives no description for it
+/// (`keyword.delete`'s `{keywords: [keyword]}` is only in prose after the leading object).
+fn is_undocumented_list(key: &str, desc: &str) -> bool {
+    desc.is_empty() && LIST_KEYS.contains(&key)
+}
+
+/// Whether the key holds text, so a stringified number or boolean stays text: a text key unless the
+/// doc describes a number there, or a doc describing it as text.
+fn holds_text(key: &str, desc: &str) -> bool {
+    (is_text_key(key) && !is_number_description(desc)) || is_text_description(desc)
 }
 
 /// Whether the description offers a list at its top level: it starts with `[` or has a `| [`
@@ -236,10 +258,10 @@ pub fn repair_args(args: &Value, doc: &str) -> Value {
         .iter()
         .map(|(k, v)| {
             let desc = keys.iter().find(|(key, _)| key == k).map_or("", |(_, d)| d.as_str());
-            let text = is_text_key(k) || is_text_description(desc);
+            let text = holds_text(k, desc);
             let structured = !string_only(k, desc);
             let fixed = v.as_str().and_then(|s| serde_json::from_str::<Value>(s.trim()).ok()).filter(|parsed| match parsed {
-                Value::Array(_) => structured && (!text || offers_list(desc)),
+                Value::Array(_) => structured && (!text || offers_list(desc) || is_undocumented_list(k, desc)),
                 Value::Object(_) => structured && (!text || desc.contains('{')),
                 Value::Number(_) | Value::Bool(_) => !text,
                 Value::Null => !text || (!is_text_key(k) && desc.contains("null")),
@@ -357,6 +379,20 @@ mod tests {
         assert_eq!(fixed["watermark"], "[1]", "text or an object: a list stays text (CodeRabbit on #4677)");
         assert_eq!(fixed["ids"], json!([1]));
         assert_eq!(repair_args(&json!({"name": "[\"a\"]"}), "{name: [name]}"), json!({"name": ["a"]}), "the doc names a list");
+    }
+
+    #[test]
+    fn repair_args_decodes_numbers_and_lists_under_text_keys() {
+        let mask = "{id?, to?: index (0 = top), delta?: ±n} — reorder";
+        assert_eq!(repair_args(&json!({"to": "2"}), mask), json!({"to": 2}));
+        assert!(schema(mask)["properties"]["to"].get("type").is_none());
+        assert_eq!(repair_args(&json!({"from": "7"}), "{from?: id, backward?: bool}"), json!({"from": 7}));
+        // no description: still text
+        assert_eq!(repair_args(&json!({"from": "7", "to": "2026"}), "{from, to}"), json!({"from": "7", "to": "2026"}));
+        // `keywords` is a list in the prose after the leading object, so it has no entry
+        let delete = "{keyword} — removes it. Several at once: {keywords: [keyword]}";
+        assert_eq!(repair_args(&json!({"keywords": "[\"a\",\"b\"]"}), delete), json!({"keywords": ["a", "b"]}));
+        assert_eq!(repair_args(&json!({"keywords": "2026"}), delete), json!({"keywords": "2026"}), "a number stays text");
     }
 
     /// Text keys missing from the first lists keep their text (a year search, a keyword `2026`), and a

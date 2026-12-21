@@ -417,6 +417,26 @@ fn command_tools_keep_numeric_text_for_text_keys() {
     assert!(!b.session.catalog.has_keyword("Trip"));
 }
 
+/// `keywords` (a list in the prose of `keyword.delete` / `keyword.move`) and the `to` / `from` that
+/// are an index or a photo id (`mask.move`, `library.buildPreviews`) still decode, though text elsewhere.
+#[test]
+fn command_tools_decode_lists_and_numbers_under_text_keys() {
+    let mut b = Headless::demo();
+    for k in ["Aa", "Bb"] {
+        let r = call_tool(&mut b, "cmd_keyword_create", &json!({"name": k}));
+        assert!(!r.is_error, "{r:?}");
+    }
+    let r = call_tool(&mut b, "cmd_keyword_delete", &json!({"keywords": "[\"Aa\", \"Bb\"]"}));
+    assert!(!r.is_error, "{r:?}");
+    assert!(!b.session.catalog.has_keyword("Aa") && !b.session.catalog.has_keyword("Bb"));
+    let (_tools, _) = crate::tool_definitions(&mut b, true);
+    let doc = |name: &str| crate::command_params::doc_of(name).unwrap_or_default();
+    let fixed = crate::command_params::repair_args(&json!({"to": "0"}), &doc("cmd_mask_move"));
+    assert_eq!(fixed, json!({"to": 0}), "the mask index reaches `mask.move` as a number");
+    let fixed = crate::command_params::repair_args(&json!({"from": "7"}), &doc("cmd_library_buildPreviews"));
+    assert_eq!(fixed, json!({"from": 7}), "the photo id reaches `library.buildPreviews` as a number");
+}
+
 /// Each generated tool lists the keys its params doc names, typed where the doc is certain.
 #[test]
 fn command_tool_schemas_list_documented_keys() {
