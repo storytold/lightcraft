@@ -186,11 +186,12 @@ fn agents_json(_: &LightcraftApp) -> Value {
     Value::Null
 }
 
-/// Bytes held by the engine's caches and the renderer's (`ui.inspect` → `memory`).
+/// Bytes held by the engine's and renderer's caches, including the thumbnail eviction threshold.
 pub fn memory(app: &LightcraftApp) -> Value {
     let mut v = serde_json::to_value(app.session.memory_report()).unwrap_or_default();
     if let (Some(o), Value::Object(r)) = (v.as_object_mut(), app.renderer.memory()) {
         o.extend(r);
+        o.insert("thumbnails".into(), app.renderer.thumbnail_memory());
     }
     v
 }
