@@ -3,6 +3,7 @@
 //! Runs on a background thread (the app keeps working; progress / cancel by command, and a row in
 //! the activity stack, issue #345), or inline with `wait` (CLI, MCP, tests).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -114,6 +115,16 @@ impl PreviewBuild {
         self.scan_hold.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Read completion and signal any interruption in the order the lanes publish progress.
+    pub(crate) fn finish_or_cancel_for_handoff(&self) -> bool {
+        let _progress = self.lock_scan_hold();
+        if self.finished.load(Ordering::Acquire) || self.done.load(Ordering::Relaxed) == self.total {
+            return true;
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+        false
+    }
+
     pub(crate) fn scan_hold_requested(&self) -> bool {
         self.lock_scan_hold().requested
     }
@@ -172,15 +183,12 @@ impl PreviewBuild {
 
     /// Index of the next photo to build in `queue` (`None`: none left): the first one still there
     /// from the focus on in the direction of travel, then the rest the other way.
-    pub(crate) fn next_index<T>(&self, queue: &[Option<T>]) -> Option<usize> {
-        let n = queue.len();
-        let at = self.focus.load(Ordering::Relaxed).min(n.saturating_sub(1));
-        let there = |i: &usize| queue.get(*i).is_some_and(Option::is_some);
-        if self.backward.load(Ordering::Relaxed) {
-            (0..=at).rev().find(there).or_else(|| (at..n).find(there))
-        } else {
-            (at..n).find(there).or_else(|| (0..at).rev().find(there))
-        }
+    pub(crate) fn next_index<T>(&self, queue: &BTreeMap<usize, T>) -> Option<usize> {
+        let at = self.focus.load(Ordering::Relaxed);
+        let forward = || queue.range(at..).next();
+        let backward = || queue.range(..=at).next_back();
+        let next = if self.backward.load(Ordering::Relaxed) { backward().or_else(forward) } else { forward().or_else(backward) };
+        next.map(|(&index, _)| index)
     }
 
     pub fn error(&self) -> Option<String> {
@@ -454,7 +462,7 @@ fn run_photo_cancellable(jobs: Vec<RenderJob>, cancel: Option<&AtomicBool>, forc
         // CodeRabbit on #3577)
         let rewrite = if force { j.cache.take().map(|c| (c, j.cache_generation)) } else { None };
         let reads_file = matches!(j.source, crate::media::SourceRef::File { .. });
-        let r = j.run();
+        let r = j.run_for_preview_build();
         // a Smart Preview standing in for an original that failed to read is not the original's preview; the
         // photo's other jobs would read the same unreadable file, so they are left
         if reads_file && r.loaded.as_ref().is_some_and(|l| l.from_proxy) {
@@ -639,7 +647,7 @@ fn online_only(jobs: &[RenderJob]) -> bool {
 /// Getting photos ready).
 fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>, lanes: usize, force: bool, light: &AtomicBool) {
     let total = jobs.len();
-    let queue = std::sync::Mutex::new(jobs.into_iter().map(Some).collect::<Vec<_>>());
+    let queue = Mutex::new(jobs.into_iter().enumerate().collect::<BTreeMap<_, _>>());
     let work = || {
         loop {
             if state.stopping() {
@@ -650,18 +658,15 @@ fn run_all(jobs: Vec<PhotoJobs>, state: &PreviewBuild, task: Option<&TaskGuard>,
                 if state.error().is_some() {
                     break;
                 }
-                let nothing_left = || {
-                    let q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state.next_index(&q).is_none()
-                };
+                let nothing_left = || queue.lock().unwrap_or_else(PoisonError::into_inner).is_empty();
                 let Some(lane) = state.admit_background_lane(&nothing_left) else { break };
                 Some(lane)
             } else {
                 None
             };
             let next = {
-                let mut q = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.next_index(&q).and_then(|i| q.get_mut(i)).and_then(Option::take)
+                let mut q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                state.next_index(&q).and_then(|i| q.remove(&i))
             };
             let Some((id, photo_jobs)) = next else { break };
             // A lane that stopped while waiting for the queue leaves this photo for a later build.
@@ -1722,15 +1727,27 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(s.prep_json())
             }
         ),
-        cmd!("library.cancelPreviews", "Cancel Preview Build", [], None, "{}", always, |s, _| {
-            // Choose one target before signalling the worker, which can finish immediately.
-            if let Some(b) = s.preview_build.as_ref().filter(|b| b.running()).cloned() {
-                s.cancel_preview_build(&b);
-            } else {
-                s.cancel_prep_plan();
+        cmd!(
+            "library.cancelPreviews",
+            "Cancel Preview Build",
+            [],
+            None,
+            "{} → as library.previewProgress, with warnings if the stop could not be saved",
+            always,
+            |s, _| {
+                // Choose one target before signalling the worker, which can finish immediately.
+                let warned = if let Some(b) = s.preview_build.as_ref().filter(|b| b.running()).cloned() {
+                    s.cancel_preview_build(&b)
+                } else {
+                    s.cancel_prep_plan()
+                };
+                let mut result = s.preview_build.as_ref().map_or(Value::Null, |b| b.json());
+                if warned {
+                    result["warnings"] = json!([crate::prep::PREP_STOP_WARNING]);
+                }
+                Ok(result)
             }
-            Ok(s.preview_build.as_ref().map_or(Value::Null, |b| b.json()))
-        }),
+        ),
     ]
 }
 
@@ -1779,6 +1796,31 @@ mod tests {
             reduced: None,
         };
         assert!(run_photo(jobs), "the thumbnail rendered from the view's decoded source");
+    }
+
+    #[test]
+    fn preview_build_fails_when_only_the_thumbnail_cannot_be_written() {
+        let dir = crate::tests::TestDir::new("preview-thumbnail-write");
+        let blocked = dir.join("thumbnails");
+        std::fs::write(&blocked, b"not a directory").unwrap();
+        let cache = super::Arc::new(lightcraft_preview::PreviewCache::with_disk(8 << 20, &blocked, 8 << 20));
+        let mut s = Session::with_demo();
+        let id = s.active().unwrap();
+        let mut jobs = jobs_for(&mut s, id, Some(512));
+        let mut thumbnail = jobs.pop().unwrap();
+        let key = thumbnail.cache.as_ref().unwrap().1;
+        thumbnail.cache_generation = cache.generation();
+        thumbnail.cache = Some((cache.clone(), key));
+        let (view_cache, view_key) = jobs[0].view_cache.as_ref().unwrap().clone();
+        jobs.push(thumbnail.clone());
+
+        assert!(!run_photo(jobs), "the thumbnail write failure fails the photo");
+        assert!(view_cache.stored_dims(view_key).is_some(), "the view preview succeeded");
+        assert!(cache.get_memory(key).is_some(), "the failed write left a memory copy");
+        assert!(!run_photo(vec![thumbnail.clone()]), "the memory copy still needs to be written");
+        std::fs::remove_file(&blocked).unwrap();
+        assert!(run_photo(vec![thumbnail]), "a retry writes the cached thumbnail");
+        assert!(cache.stored_dims(key).is_some());
     }
 
     // Given many photos, a standard preview build renders them side by side and counts every one

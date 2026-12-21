@@ -1012,12 +1012,14 @@ impl LightcraftApp {
 
     /// Preparing photos in the background ([`lightcraft_engine::prep`]): the whole view's previews
     /// once the user is culling in the loupe, built from the photo on screen in the direction of travel.
+    /// An interrupted build can also resume in the grid once the view settles.
     /// Advanced on visible logic passes. A hidden desktop viewport defers speculative work.
     pub(crate) fn background_prep(&mut self, ctx: &egui::Context) {
         // the background build makes previews at Build Standard-Sized Previews' size (#3947)
         self.session.prep.edge = self.ui.settings.standard_build_edge(self.session.loupe_edge) as usize;
         let mode = panels::detail::prep_mode(self);
-        if self.defer_previews(ctx) {
+        // Quit Anyway can still leave the unsaved-changes prompt open. Resume only if quitting is cancelled.
+        if self.defer_previews(ctx) || self.ui.quit || self.quit_confirmed || matches!(self.quit_prompt, Some(crate::QuitPrompt::Unsaved(_))) {
             self.session.defer_prep(mode);
             return;
         }
@@ -1037,7 +1039,7 @@ impl LightcraftApp {
         if self.session.prep_planning() {
             ctx.request_repaint();
         }
-        // a build that couldn't start tries again at its time, also when nothing else draws a frame
+        // Wake an idle grid when the view settles or a failed start is due for retry.
         if let Some(wait) = self.session.prep_retry_in() {
             ctx.request_repaint_after(wait);
         }
