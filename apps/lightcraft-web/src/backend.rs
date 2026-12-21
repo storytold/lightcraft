@@ -80,25 +80,25 @@ async fn idb_req(req: &web_sys::IdbRequest) -> Result<JsValue, String> {
     JsFuture::from(p).await.map_err(err)
 }
 
-/// Wait for an IndexedDB transaction to commit.
+/// Wait for the commit or abort. A request error may fire before the transaction has aborted.
 async fn idb_done(tx: &web_sys::IdbTransaction) -> Result<(), String> {
     let t1 = tx.clone();
     let p = js_sys::Promise::new(&mut |resolve, reject| {
         let ok = Closure::once_into_js(move || {
             let _ = resolve.call0(&JsValue::NULL);
         });
-        let rej = reject.clone();
-        let fail = Closure::once_into_js(move |e: JsValue| {
-            let _ = rej.call1(&JsValue::NULL, &e);
-        });
-        let abort = Closure::once_into_js(move |e: JsValue| {
-            let _ = reject.call1(&JsValue::NULL, &e);
+        let abort = Closure::once_into_js(move || {
+            let _ = reject.call0(&JsValue::NULL);
         });
         t1.set_oncomplete(Some(ok.unchecked_ref()));
-        t1.set_onerror(Some(fail.unchecked_ref()));
         t1.set_onabort(Some(abort.unchecked_ref()));
     });
-    JsFuture::from(p).await.map(|_| ()).map_err(err)
+    JsFuture::from(p).await.map(|_| ()).map_err(|_| {
+        Reflect::get(tx.as_ref(), &"error".into())
+            .ok()
+            .and_then(|e| dom_exception_name(&e))
+            .unwrap_or_else(|| "IndexedDB transaction aborted".to_string())
+    })
 }
 
 impl Backend {
@@ -211,6 +211,28 @@ impl Backend {
     /// Replace a file atomically (OPFS: the writable's swap file is committed on close).
     pub async fn write(&self, path: &str, data: &[u8]) -> Result<(), String> {
         self.write_at(path, None, data).await
+    }
+
+    /// Keep a recovery copy without replacing an entry that appeared after start-up.
+    pub async fn create(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        if !crate::safety::tab_lock_held() {
+            return Err(crate::files::RECOVERY_LOCK_REQUIRED.into());
+        }
+        match self {
+            Backend::Opfs(_) => {
+                // OPFS has no exclusive create. The page lock covers the absence check and write.
+                if self.exists(path).await? {
+                    return Err(format!("{path} already exists"));
+                }
+                // On failure, leave any entry in place. A later open can choose another name.
+                self.write(path, data).await
+            }
+            Backend::Idb(db) => {
+                let (tx, store) = Self::idb_store(db, true)?;
+                store.add_with_key(&Uint8Array::from(data), &path.into()).map_err(err)?;
+                idb_done(&tx).await
+            }
+        }
     }
 
     /// Write `data` at `offset` keeping the bytes before it (`None`: replace the file). Atomic.

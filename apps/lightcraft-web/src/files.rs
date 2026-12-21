@@ -18,9 +18,13 @@ use std::sync::{Arc, Mutex};
 
 use lightcraft_engine::catalog::Store;
 
+pub(crate) const RECOVERY_LOCK_REQUIRED: &str = "recovering the damaged catalog log requires this page to hold the browser's library lock";
+
 /// What has to be written for a dirty file.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FlushOp {
+    /// Create a file, failing if the name is taken.
+    Create { name: String, data: Vec<u8> },
     /// Replace the whole file.
     Write { name: String, data: Vec<u8> },
     /// Bytes appended since the last flush, starting at `offset` (the stored file's length).
@@ -30,13 +34,14 @@ pub enum FlushOp {
 impl FlushOp {
     pub fn name(&self) -> &str {
         match self {
-            FlushOp::Write { name, .. } | FlushOp::Append { name, .. } => name,
+            FlushOp::Create { name, .. } | FlushOp::Write { name, .. } | FlushOp::Append { name, .. } => name,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Dirty {
+    Create,
     Rewrite,
     /// Only appended since the last flush; the stored file has `from` bytes.
     Append {
@@ -50,17 +55,27 @@ struct Mirror {
     /// Folders start-up found beside the files (not files themselves: never dirty, never
     /// flushed), e.g. a `segments` folder the catalog store's `has_folder` check asks about.
     folders: std::collections::BTreeSet<String>,
-    /// Dirty files, least recently modified first.
+    /// Dirty files in write order. A create keeps its place until it reaches storage.
     dirty: Vec<(String, Dirty)>,
     /// Why the last flush to browser storage failed (quota, eviction…), until one succeeds.
     error: Option<String>,
     /// Names of kept files that exist in storage but weren't read (see [`Files::hold`]).
     held: BTreeSet<String>,
+    /// Persistent recovery requires a lock held for this page's lifetime.
+    recovery_blocked: bool,
 }
 
 impl Mirror {
     fn mark(&mut self, name: &str, d: Dirty) {
-        let prev = self.dirty.iter().position(|(n, _)| n == name).map(|i| self.dirty.remove(i).1);
+        let prev = if let Some(i) = self.dirty.iter().position(|(n, _)| n == name) {
+            // A recovery copy must be created before the writes queued behind it.
+            if self.dirty[i].1 == Dirty::Create {
+                return;
+            }
+            Some(self.dirty.remove(i).1)
+        } else {
+            None
+        };
         let d = match (prev, d) {
             // appends after appends keep the original offset; anything else needs a rewrite
             (Some(Dirty::Append { from }), Dirty::Append { .. }) => Dirty::Append { from },
@@ -76,6 +91,11 @@ impl Mirror {
 pub struct Files(Arc<Mutex<Mirror>>);
 
 impl Files {
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) fn for_browser_storage(tab_lock_held: bool) -> Self {
+        Self(Arc::new(Mutex::new(Mirror { recovery_blocked: !tab_lock_held, ..Mirror::default() })))
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Mirror> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -99,7 +119,7 @@ impl Files {
             return false;
         }
         m.files.insert(name.to_string(), data.to_vec());
-        m.mark(name, Dirty::Rewrite);
+        m.mark(name, Dirty::Create);
         true
     }
 
@@ -159,6 +179,7 @@ impl Files {
             .map(|(name, d)| {
                 let data = m.files.get(&name).cloned().unwrap_or_default();
                 match d {
+                    Dirty::Create => FlushOp::Create { name, data },
                     Dirty::Append { from } if from <= data.len() => FlushOp::Append { offset: from, data: data[from..].to_vec(), name },
                     _ => FlushOp::Write { name, data },
                 }
@@ -166,14 +187,39 @@ impl Files {
             .collect()
     }
 
-    /// A flush failed: write these files in full next time (keeps any newer modification order).
+    /// Retry unwritten files in full. Creates stay ahead of the writes they protect.
     pub fn failed(&self, ops: &[FlushOp]) {
         let mut m = self.lock();
         for op in ops.iter().rev() {
-            if !m.dirty.iter().any(|(n, _)| n == op.name()) {
+            let pending = m.dirty.iter().position(|(n, _)| n == op.name());
+            if matches!(op, FlushOp::Create { .. }) {
+                if let Some(i) = pending {
+                    m.dirty.remove(i);
+                }
+                m.dirty.insert(0, (op.name().to_string(), Dirty::Create));
+            } else if let Some(i) = pending {
+                if m.dirty[i].1 != Dirty::Create {
+                    m.dirty[i].1 = Dirty::Rewrite;
+                }
+            } else {
                 m.dirty.insert(0, (op.name().to_string(), Dirty::Rewrite));
-            } else if let Some(d) = m.dirty.iter_mut().find(|(n, _)| n == op.name()) {
-                d.1 = Dirty::Rewrite;
+            }
+        }
+    }
+
+    /// Flush in order, leaving a failed operation and everything behind it queued for retry.
+    #[cfg(any(test, target_arch = "wasm32"))]
+    pub(crate) async fn flush_pending(&self, mut apply: impl AsyncFnMut(&FlushOp) -> Result<(), String>) -> Result<(), String> {
+        loop {
+            let ops = self.take_dirty();
+            if ops.is_empty() {
+                return Ok(());
+            }
+            for (i, op) in ops.iter().enumerate() {
+                if let Err(e) = apply(op).await {
+                    self.failed(&ops[i..]);
+                    return Err(format!("saving {} failed: {e}", op.name()));
+                }
             }
         }
     }
@@ -207,6 +253,13 @@ impl FilesStore {
             None => Ok(()),
         }
     }
+
+    fn can_keep_recovery_copy(&self) -> io::Result<()> {
+        if self.0.lock().recovery_blocked {
+            return Err(io::Error::other(RECOVERY_LOCK_REQUIRED));
+        }
+        self.writable()
+    }
 }
 
 impl Store for FilesStore {
@@ -219,7 +272,7 @@ impl Store for FilesStore {
         Ok(())
     }
     fn write_new_with(&mut self, name: &str, fill: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<()>) -> io::Result<u64> {
-        self.writable()?;
+        self.can_keep_recovery_copy()?;
         let mut data = Vec::new();
         fill(&mut data)?;
         if self.0.create(name, &data) {
@@ -227,6 +280,10 @@ impl Store for FilesStore {
         } else {
             Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{name} already exists")))
         }
+    }
+    fn sync(&mut self) -> io::Result<()> {
+        // The catalog also calls this before recovery that reuses an identical copy.
+        self.can_keep_recovery_copy()
     }
     fn append(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
         self.writable()?;
@@ -403,20 +460,29 @@ mod tests {
     use lightcraft_engine::library::LibraryStores;
     use serde_json::json;
 
-    /// Apply flush ops to a "disk" map, as the backend would.
-    fn flush(files: &Files, disk: &mut BTreeMap<String, Vec<u8>>) {
-        for op in files.take_dirty() {
-            match op {
-                FlushOp::Write { name, data } => {
-                    disk.insert(name, data);
+    /// Apply a flush op to a "disk" map, as the backend would.
+    fn apply_to_disk(op: &FlushOp, disk: &mut BTreeMap<String, Vec<u8>>) -> Result<(), String> {
+        match op {
+            FlushOp::Create { name, data } => {
+                if disk.contains_key(name) {
+                    return Err(format!("{name} already exists"));
                 }
-                FlushOp::Append { name, offset, data } => {
-                    let f = disk.entry(name).or_default();
-                    assert_eq!(f.len(), offset, "append offset matches the stored length");
-                    f.extend_from_slice(&data);
-                }
+                disk.insert(name.clone(), data.clone());
+            }
+            FlushOp::Write { name, data } => {
+                disk.insert(name.clone(), data.clone());
+            }
+            FlushOp::Append { name, offset, data } => {
+                let f = disk.entry(name.clone()).or_default();
+                assert_eq!(f.len(), *offset, "append offset matches the stored length");
+                f.extend_from_slice(data);
             }
         }
+        Ok(())
+    }
+
+    fn flush(files: &Files, disk: &mut BTreeMap<String, Vec<u8>>) {
+        block_on(files.flush_pending(async |op| apply_to_disk(op, disk))).unwrap();
     }
 
     #[test]
@@ -447,6 +513,22 @@ mod tests {
         f.write("catalog.log", b"");
         let names: Vec<_> = f.take_dirty().iter().map(|o| o.name().to_string()).collect();
         assert_eq!(names, ["catalog.snap", "catalog.log"]);
+    }
+
+    #[test]
+    fn a_create_stays_ahead_of_later_writes_when_coalesced_and_retried() {
+        let f = Files::default();
+        assert!(f.create("copy", b"a"));
+        f.write("snap", b"recovered");
+        f.write("log", b"");
+        f.append("copy", b"b");
+        let ops = f.take_dirty();
+        assert_eq!(ops[0], FlushOp::Create { name: "copy".into(), data: b"ab".to_vec() });
+        f.write("copy", b"abc");
+        f.failed(&ops);
+        let retry = f.take_dirty();
+        assert_eq!(retry[0], FlushOp::Create { name: "copy".into(), data: b"abc".to_vec() });
+        assert_eq!(retry[1..], ops[1..]);
     }
 
     /// A failing flush (quota exceeded, storage evicted) is not silent: commands report the change
@@ -817,27 +899,8 @@ mod tests {
         assert!(!files.create(first, b"new"));
     }
 
-    /// A damaged log kept in an earlier page load is known at start-up, so the next one kept at the
-    /// same change goes under another name instead of replacing it: whether that copy was read or
-    /// is only held by name.
-    #[test]
-    fn a_damaged_log_kept_in_an_earlier_page_load_is_not_replaced() {
+    fn recovery_fixture() -> BTreeMap<String, Vec<u8>> {
         use lightcraft_engine::catalog::{Journal, Op};
-
-        // one page load: the start-up reads what the folder holds, then open, flush back
-        let page_load = |disk: &mut BTreeMap<String, Vec<u8>>, reads_left: usize| {
-            let files = Files::default();
-            start_up(&files, disk, reads_left, usize::MAX).unwrap();
-            let (_, _, report) = Journal::open(Box::new(files.store())).unwrap();
-            flush(&files, disk);
-            report.damaged
-        };
-        let damage = |clean: &[u8], mark: &str| {
-            let text = String::from_utf8(clean.to_vec()).unwrap();
-            let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-            lines[2] = lines[2].replacen("\"op\":{\"op\":\"", &format!("\"op\":{{\"op\":\"{mark}"), 1);
-            format!("{}\n", lines.join("\n")).into_bytes()
-        };
 
         let files = Files::default();
         let (mut j, _, _) = Journal::open(Box::new(files.store())).unwrap();
@@ -845,24 +908,112 @@ mod tests {
             j.append(&[Op::Batch { ops: vec![] }]).unwrap();
         }
         drop(j);
-        let clean = files.get("catalog.log").unwrap();
         let mut disk = BTreeMap::new();
         flush(&files, &mut disk);
+        disk
+    }
+
+    fn damage_log(clean: &[u8], mark: &str) -> Vec<u8> {
+        let text = std::str::from_utf8(clean).unwrap();
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        lines[2] = lines[2].replacen("\"op\":{\"op\":\"", &format!("\"op\":{{\"op\":\"{mark}"), 1);
+        format!("{}\n", lines.join("\n")).into_bytes()
+    }
+
+    /// A damaged log kept in an earlier page load is known at start-up, so the next one kept at the
+    /// same change goes under another name instead of replacing it: whether that copy was read or
+    /// is only held by name.
+    #[test]
+    fn a_damaged_log_kept_in_an_earlier_page_load_is_not_replaced() {
+        use lightcraft_engine::catalog::Journal;
+
+        let page_load = |disk: &mut BTreeMap<String, Vec<u8>>, reads_left: usize| {
+            let files = Files::default();
+            start_up(&files, disk, reads_left, usize::MAX).unwrap();
+            let (_, _, report) = Journal::open(Box::new(files.store())).unwrap();
+            flush(&files, disk);
+            report.damaged
+        };
+        let disk = recovery_fixture();
+        let clean = &disk["catalog.log"];
 
         for reads_left in [usize::MAX, 0] {
             let mut disk = disk.clone();
-            let first = damage(&clean, "x");
+            let first = damage_log(clean, "x");
             disk.insert("catalog.log".to_string(), first.clone());
             let name1 = page_load(&mut disk, reads_left).expect("damage reported");
             assert_eq!(disk.get(&name1), Some(&first));
 
             // another page load, the log damaged again at the same change
-            let second = damage(&clean, "y");
+            let second = damage_log(clean, "y");
             disk.insert("catalog.log".to_string(), second.clone());
             let name2 = page_load(&mut disk, reads_left).expect("damage reported again");
             assert_eq!(name2, format!("{name1}-2"), "(copies read: {reads_left})");
             assert_eq!(disk.get(&name1), Some(&first), "the first copy is untouched");
             assert_eq!(disk.get(&name2), Some(&second));
+        }
+    }
+
+    #[test]
+    fn a_late_recovery_copy_collision_leaves_the_catalog_unchanged_on_retry() {
+        use lightcraft_engine::catalog::Journal;
+
+        let mut disk = recovery_fixture();
+        let bad = damage_log(&disk["catalog.log"], "x");
+        disk.insert("catalog.log".into(), bad.clone());
+        let files = Files::for_browser_storage(true);
+        start_up(&files, &disk, usize::MAX, usize::MAX).unwrap();
+        let (_, _, report) = Journal::open(Box::new(files.store())).unwrap();
+        let copy = report.damaged.unwrap();
+        disk.insert(copy.clone(), b"another recovery copy".to_vec());
+        let before = disk.clone();
+        for _ in 0..2 {
+            let e = block_on(files.flush_pending(async |op| apply_to_disk(op, &mut disk))).unwrap_err();
+            assert!(e.contains("already exists"), "{e}");
+            assert_eq!(disk, before, "the copy, snapshot and log all stay in place");
+        }
+
+        disk.remove(&copy);
+        let mut names = Vec::new();
+        block_on(files.flush_pending(async |op| {
+            names.push(op.name().to_string());
+            apply_to_disk(op, &mut disk)
+        }))
+        .unwrap();
+        assert_eq!(names, [copy.as_str(), "catalog.snap", "catalog.log"]);
+        assert_eq!(disk[&copy], bad);
+        assert!(disk["catalog.log"].is_empty());
+    }
+
+    #[test]
+    fn opening_without_the_tab_lock_allows_a_healthy_library_but_refuses_recovery() {
+        use lightcraft_engine::catalog::{Journal, Op};
+
+        let mut disk = recovery_fixture();
+        let files = Files::for_browser_storage(false);
+        start_up(&files, &disk, usize::MAX, usize::MAX).unwrap();
+        let (mut j, _, report) = Journal::open(Box::new(files.store())).unwrap();
+        assert!(report.damaged.is_none());
+        j.append(&[Op::Batch { ops: vec![] }]).unwrap();
+        flush(&files, &mut disk);
+
+        let bad = damage_log(&disk["catalog.log"], "x");
+        disk.insert("catalog.log".into(), bad.clone());
+        let locked = Files::for_browser_storage(true);
+        start_up(&locked, &disk, usize::MAX, usize::MAX).unwrap();
+        let (_, _, report) = Journal::open(Box::new(locked.store())).unwrap();
+        let copy = report.damaged.unwrap();
+        for already_kept in [false, true] {
+            if already_kept {
+                disk.insert(copy.clone(), bad.clone());
+            }
+            let files = Files::for_browser_storage(false);
+            start_up(&files, &disk, usize::MAX, usize::MAX).unwrap();
+            let Err(e) = Journal::open(Box::new(files.store())) else {
+                panic!("damaged recovery opened without the tab lock");
+            };
+            assert!(e.to_string().contains("library lock"), "{e}");
+            assert!(!files.is_dirty());
         }
     }
 

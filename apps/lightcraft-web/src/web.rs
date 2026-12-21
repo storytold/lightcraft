@@ -363,27 +363,24 @@ fn services(
 /// storage cleared) is recorded in `files` — the catalog then reports changes as unsaved instead
 /// of accepting them silently — and retried after [`SAVE_RETRY_MS`].
 async fn flush(files: Files, backend: Backend, dir: String, flushing: Rc<Cell<bool>>, failed_at: Rc<Cell<f64>>) {
-    'outer: loop {
-        let ops = files.take_dirty();
-        if ops.is_empty() {
+    let result = files
+        .flush_pending(async |op| match op {
+            FlushOp::Create { name, data } => backend.create(&library_key(&dir, name), data).await,
+            FlushOp::Write { name, data } => backend.write(&library_key(&dir, name), data).await,
+            FlushOp::Append { name, offset, data } => backend.write_at(&library_key(&dir, name), Some(*offset), data).await,
+        })
+        .await;
+    match result {
+        Ok(()) => {
             if files.error().is_some() {
                 log::info!("lightcraft: saving works again");
             }
             files.set_error(None);
-            break;
         }
-        for (i, op) in ops.iter().enumerate() {
-            let r = match op {
-                FlushOp::Write { name, data } => backend.write(&library_key(&dir, name), data).await,
-                FlushOp::Append { name, offset, data } => backend.write_at(&library_key(&dir, name), Some(*offset), data).await,
-            };
-            if let Err(e) = r {
-                log::error!("saving {} failed: {e}", op.name());
-                files.failed(&ops[i..]);
-                files.set_error(Some(e));
-                failed_at.set(lightcraft_ui_egui::monotonic_ms());
-                break 'outer;
-            }
+        Err(e) => {
+            log::error!("{e}");
+            files.set_error(Some(e));
+            failed_at.set(lightcraft_ui_egui::monotonic_ms());
         }
     }
     flushing.set(false);
@@ -420,7 +417,7 @@ async fn boot(opts: Options, bridge: Option<crate::host::Bridge>) -> Boot {
             }
         }
     };
-    let files = Files::default();
+    let files = if backend.is_some() { Files::for_browser_storage(safety::tab_lock_held()) } else { Files::default() };
     let mut index = ThumbIndex::default();
     let mut lib_dir = DEFAULT_LIBRARY_DIR.to_string();
     let mut load_error = None;
