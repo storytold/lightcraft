@@ -24,6 +24,8 @@ pub struct Tasks {
     running: Vec<Task>,
     /// Repaints the window when a task finishes (set every frame).
     pub(crate) repaint: Option<egui::Context>,
+    /// The Smart Preview status queries in flight, as (library generation, photo id).
+    pub(crate) smart_status: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(u64, lightcraft_catalog::PhotoId)>>>,
 }
 
 impl Tasks {

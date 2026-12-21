@@ -33,6 +33,8 @@ impl LightcraftApp {
             // worker fills: a sleeping NAS or a dropped share never stalls a frame
             let repaint = ctx.clone();
             self.session.media.availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
+            let repaint = ctx.clone();
+            self.session.media.smart_availability.run_in_background(std::sync::Arc::new(move || repaint.request_repaint()));
             self.styled = true;
             self.font_language = self.ui.language;
         } else if self.font_language != self.ui.language {
@@ -445,6 +447,8 @@ impl LightcraftApp {
         self.image_rect = body.image;
         // a frame without the loupe (grid, Compare, Survey, slideshow…) ends the loupe's step timing
         self.loupe_timing.end_frame(body.ui_time);
+        // Age thumbnail requests once the host accepts a drawn frame. Hidden logic ticks do not age them.
+        self.renderer.frame_drawn();
         panels::notices::apply_completion(self, body.notice);
         panels::library_problem::apply_completion(self, body.library);
         self.client_pastes_asked = self.client_pastes_asked.saturating_add(body.client_pastes);
@@ -523,7 +527,6 @@ impl LightcraftApp {
         // (a tool panel opened some other way still remembers the panel it took the place of)
         self.ui.note_right();
         self.ui.second_hover = None;
-        self.renderer.thumbs_in_use.clear();
         // panels set it again this frame while the pointer rests on a preset or profile
         self.hover_preview = None;
         // (and the mask pin or component row under the pointer: the overlay shows that mask)

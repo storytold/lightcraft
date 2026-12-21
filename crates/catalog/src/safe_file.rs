@@ -35,7 +35,7 @@
 
 use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -217,7 +217,7 @@ fn create_temp(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
     for _ in 0..1000 {
         let tmp = dir.join(format!(".lightcraft-{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         if private {
             use std::os::unix::fs::OpenOptionsExt;
@@ -235,8 +235,8 @@ fn create_temp(path: &Path, private: bool) -> io::Result<(PathBuf, File)> {
 }
 
 /// Write a temp file next to `path` with what `fill` writes, synced to disk when `sync`. On
-/// failure the temp file is removed. Returns its path and length.
-fn write_temp(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<(PathBuf, u64)> {
+/// failure the temp file is removed. Returns its path, length and open handle.
+fn write_temp(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<(PathBuf, u64, File)> {
     let (tmp, file) = create_temp(path, private)?;
     let r = (|| {
         let limit = FAIL_AFTER.with(Cell::get);
@@ -248,10 +248,10 @@ fn write_temp(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut 
         if sync {
             sync_file(&f)?;
         }
-        Ok(n)
+        Ok((n, f))
     })();
     match r {
-        Ok(n) => Ok((tmp, n)),
+        Ok((n, file)) => Ok((tmp, n, file)),
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             Err(e)
@@ -293,7 +293,8 @@ pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write
 
 /// Temp file (synced when `sync`) renamed over `path`, then the folder synced when `sync`.
 fn replace_with(path: &Path, sync: bool, private: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
-    let (tmp, n) = write_temp(path, sync, private, fill)?;
+    let (tmp, n, file) = write_temp(path, sync, private, fill)?;
+    drop(file);
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
@@ -314,16 +315,24 @@ pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
 /// `IMG_1.dng`, `IMG_1-2.dng`, …): the file is written once and then given the first name that
 /// is not taken. Returns that name; `AlreadyExists` when every candidate is taken.
 pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u8]) -> io::Result<PathBuf> {
+    write_new_unique_open(candidates, data).map(|(path, _)| path)
+}
+
+/// Like [`write_new_unique`], also returns the verified file handle so a caller can track the
+/// file it created even if the name is reused later.
+pub fn write_new_unique_open(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u8]) -> io::Result<(PathBuf, File)> {
     let mut candidates = candidates.peekable();
     let Some(first) = candidates.peek().cloned() else {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "no file name to write"));
     };
-    let (tmp, _) = write_temp(&first, true, false, &mut |w| w.write_all(data))?;
+    let (tmp, _, mut file) = write_temp(&first, true, false, &mut |w| w.write_all(data))?;
+    #[cfg(windows)]
+    require_new_output_id(&tmp, &file)?;
     let r = (|| {
         // Kept (issue #134 point 4): these files replace raws (Convert / Copy as DNG) or become
         // library photos (merges). On a local disk the read usually comes from the cache, but on a
         // network volume it can go back to the server, and next to encoding a DNG it costs little.
-        if !same_content(&tmp, data)? {
+        if !same_content(&tmp, &mut file, data)? {
             return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
         }
         for path in candidates.by_ref().take(100_000) {
@@ -339,8 +348,14 @@ pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u
         Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{}: no free file name", first.display())))
     })();
     // after a hard link the temp name is a second name of the new file; after a rename it's gone
-    let _ = fs::remove_file(&tmp);
-    r
+    if names_handle(&tmp, &file) {
+        let _ = fs::remove_file(&tmp);
+    }
+    let path = r?;
+    if !names_handle(&path, &file) {
+        return Err(io::Error::other("the published file changed during verification"));
+    }
+    Ok((path, file))
 }
 
 /// Give the complete temp file `tmp` (in the same folder) the name `path`, unless that is taken
@@ -392,12 +407,14 @@ fn publish_new_by_rename(tmp: &Path, path: &Path, before_claim: &dyn Fn()) -> io
     Ok(())
 }
 
-/// Does the file at `path` hold exactly `data`?
-fn same_content(path: &Path, data: &[u8]) -> io::Result<bool> {
+/// Does the open file hold exactly `data`?
+fn same_content(path: &Path, f: &mut File, data: &[u8]) -> io::Result<bool> {
     use std::io::Read;
-    // the temp file was written by us, but anyone who can write the folder can swap it for a FIFO (#5634)
-    let (mut f, meta) = open_to_read(path)?;
-    if meta.len() != data.len() as u64 {
+    if !names_handle(path, f) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "the verification path no longer names the written file"));
+    }
+    f.rewind()?;
+    if f.metadata()?.len() != data.len() as u64 {
         return Ok(false);
     }
     let mut buf = vec![0u8; 1 << 20];
@@ -413,6 +430,60 @@ fn same_content(path: &Path, data: &[u8]) -> io::Result<bool> {
             return Ok(false);
         }
         at += k;
+    }
+}
+
+#[cfg(windows)]
+pub fn open_file_id(file: &File) -> Option<(u64, [u8; 16])> {
+    // FAT and some shares provide only the older volume and file index pair.
+    lightcraft_wincolor::open_file_id(file).or_else(|| {
+        let (volume, index) = windows_file_id(file).ok()?;
+        (index != 0).then_some((volume, u128::from(index).to_le_bytes()))
+    })
+}
+
+#[cfg(windows)]
+pub use lightcraft_wincolor::discard_open_output;
+
+/// A new DNG needs a stable identity for verified publication and cleanup. If the
+/// volume provides neither kind of file ID, discard just the file we made by handle.
+/// Never compare two unknown IDs as equal or remove an unverified directory entry.
+#[cfg(windows)]
+pub fn require_new_output_id(path: &Path, file: &File) -> io::Result<()> {
+    if open_file_id(file).is_none() {
+        return Err(discard_unidentified_output(path, file));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn discard_unidentified_output(path: &Path, file: &File) -> io::Error {
+    let reason = format!("{}: the destination did not provide a file ID for verification", path.display());
+    match discard_open_output(file) {
+        Ok(()) => io::Error::new(io::ErrorKind::Unsupported, reason),
+        Err(e) => io::Error::other(format!("{reason}; could not remove the new file ({e})")),
+    }
+}
+
+/// Check publication against the handle that passed readback. Never follow a substituted symlink.
+pub fn names_handle(path: &Path, file: &File) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file.metadata().is_ok_and(|m| m.ino() != 0 && (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let Some(id) = open_file_id(file) else { return false };
+        open_regular(path, OpenOptions::new().read(true)).is_ok_and(|entry| entry.is_some_and(|current| open_file_id(&current) == Some(id)))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        file.metadata().is_ok_and(|m| m.len() == meta.len() && m.modified().ok() == meta.modified().ok())
     }
 }
 
@@ -598,13 +669,37 @@ pub fn same_file_identity(a: &Path, b: &Path) -> Option<bool> {
     }
 }
 
+/// Whether another directory entry could name this file. When the count
+/// cannot be read, keep checking other names instead of assuming uniqueness.
+pub fn has_multiple_links(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).map_or(true, |m| m.nlink() > 1)
+    }
+    #[cfg(windows)]
+    {
+        File::open(path).and_then(|f| winapi_util::file::information(&f)).map_or(true, |i| i.number_of_links() > 1)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        true
+    }
+}
+
 /// The volume serial number and file index of `a` and `b`, read while both files are open.
 #[cfg(windows)]
 fn file_ids(a: &Path, b: &Path) -> io::Result<((u64, u64), (u64, u64))> {
-    use winapi_util::{Handle, file::information};
+    use winapi_util::Handle;
     let (ha, hb) = (Handle::from_path_any(a)?, Handle::from_path_any(b)?);
-    let (ia, ib) = (information(&ha)?, information(&hb)?);
-    Ok(((ia.volume_serial_number(), ia.file_index()), (ib.volume_serial_number(), ib.file_index())))
+    Ok((windows_file_id(&ha)?, windows_file_id(&hb)?))
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: impl winapi_util::AsHandleRef) -> io::Result<(u64, u64)> {
+    let info = winapi_util::file::information(file)?;
+    Ok((info.volume_serial_number(), info.file_index()))
 }
 
 /// The comparison uses each file's volume serial number and file index. Strict mode returns an error for file index 0.
@@ -632,6 +727,50 @@ pub(crate) fn plant_link(target: &Path, link: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn published_name_must_still_refer_to_verified_file() {
+        let dir = temp("published-identity");
+        let path = dir.join("out");
+        let (_, file) = write_new_unique_open(&mut std::iter::once(path.clone()), b"original").unwrap();
+        assert!(names_handle(&path, &file));
+        fs::rename(&path, dir.join("old")).unwrap();
+        fs::write(&path, b"replaced").unwrap();
+        assert!(!names_handle(&path, &file));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unidentifiable_output_is_discarded_by_handle_without_removing_a_replacement() {
+        let dir = temp("missing-file-id");
+        let path = dir.join("output");
+        let old = dir.join("old");
+        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        fs::rename(&path, &old).unwrap();
+        fs::write(&path, b"other").unwrap();
+        let err = discard_unidentified_output(&path, &file);
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        drop(file);
+        assert!(!old.exists());
+        assert_eq!(fs::read(path).unwrap(), b"other");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_windows_file_id_distinguishes_files_with_identical_bytes() {
+        let dir = temp("full-file-id");
+        let original = dir.join("original");
+        let replacement = dir.join("replacement");
+        for path in [&original, &replacement] {
+            fs::write(path, b"same data").unwrap();
+        }
+        let id = |path| open_file_id(&File::open(path).unwrap()).expect("test volume supports file IDs");
+        assert_eq!(id(&original), id(&original));
+        assert_ne!(id(&original), id(&replacement));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn temp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("lc-safe-file-{tag}-{}", std::process::id()));
@@ -947,10 +1086,13 @@ mod tests {
         use std::os::unix::fs::OpenOptionsExt;
         let dir = temp("same-content-fifo");
         let fifo = dir.join("pipe");
+        fs::write(&fifo, b"data").unwrap();
+        let mut file = File::open(&fifo).unwrap();
+        fs::rename(&fifo, dir.join("displaced")).unwrap();
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
         let (tx, rx) = std::sync::mpsc::channel();
         let path = fifo.clone();
-        std::thread::spawn(move || tx.send(same_content(&path, b"data")).unwrap());
+        std::thread::spawn(move || tx.send(same_content(&path, &mut file, b"data")).unwrap());
         let result = rx.recv_timeout(std::time::Duration::from_secs(5));
         if result.is_err() {
             // Release a blocked open on regression without waiting for a reader ourselves.

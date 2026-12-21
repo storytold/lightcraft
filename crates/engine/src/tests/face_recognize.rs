@@ -547,6 +547,8 @@ fn slower_pumps_keep_photos_in_reserve_without_raising_the_worker_limit() {
     s.execute("faces.enable", &json!({"enabled": false})).unwrap();
     assert!(s.faces.in_flight.is_empty() && !s.activity.any_of(&["faces"]));
     s.execute("faces.enable", &json!({"enabled": true})).unwrap();
+    // Earlier workers can still wake their Activity, so give the restart its own.
+    s.activity = crate::activity::Activity::default();
     let (wake, requests) = std::sync::mpsc::channel();
     s.activity.set_wake(move || {
         let _ = wake.send(());

@@ -132,7 +132,7 @@ fn each_render_request_and_how_it_ended_is_a_debug_line_with_its_file() {
     app.renderer.request(slot, j, 10);
     let j = job(&mut app, 128);
     app.renderer.request(slot, j, 10);
-    app.renderer.evict_thumbs(&Default::default(), 0);
+    app.renderer.evict_thumbs_within(&Default::default(), 0);
     let j = job(&mut app, 64);
     app.renderer.request(slot, j, 5);
     app.renderer.forget_all();
@@ -170,7 +170,7 @@ fn each_render_request_and_how_it_ended_is_a_debug_line_with_its_file() {
     );
 }
 
-struct Blocked;
+pub(super) struct Blocked;
 impl RenderOffload for Blocked {
     fn try_start(&mut self, _: Slot, job: RenderJob) -> Option<RenderJob> {
         Some(job)
@@ -259,7 +259,7 @@ fn queue_promotions_running_work_and_cancellation() {
     assert!(r.thumb_current(&p, 384, 5));
     r.pending.clear();
     assert!(!r.thumb_current(&p, 384, 10));
-    r.evict_thumbs(&Default::default(), 600);
+    r.evict_thumbs(&Default::default());
     assert!(r.thumb_inputs.is_empty());
 }
 fn queued_quick_thumbnail(id: PhotoId) -> (Arc<Photo>, QuickJob) {
@@ -2509,7 +2509,10 @@ fn a_thumbnail_replacing_its_stand_in_is_not_counted_again() {
     assert!(app.renderer.textures.contains_key(&Slot::Thumb(id)), "the render replaced the stand-in");
     assert_eq!(app.renderer.thumbs_made, 1, "still one photo");
     // evicted and made again (scrolled away and back): the same photo (CodeRabbit on #3055)
-    app.renderer.evict_thumbs(&Default::default(), 0);
+    // (two frames that don't ask for it: the trim keeps what was asked in this frame or the last)
+    app.renderer.frame_drawn();
+    app.renderer.frame_drawn();
+    app.renderer.evict_thumbs_within(&Default::default(), 0);
     assert!(!app.renderer.textures.contains_key(&Slot::Thumb(id)), "evicted");
     crate::panels::grid::request_thumb(&mut app, id, 384, 10);
     let (slot, job) = take_job(&work);
@@ -2814,6 +2817,100 @@ fn only_an_online_only_failure_is_asked_again() {
     assert!(r.request_needed(cloud, 7, 5), "asked again");
     assert!(!r.quick_tried.contains_key(&cloud));
     assert!(!r.request_needed(broken, 8, 5), "a real failure stays");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_visibility_deferred_build_refreshes_thumbnails_and_reports_completion_or_failures() {
+    use crate::{headless::test_wait, tests_fixtures::SyntheticLibrary};
+    use lightcraft_engine::prep::{Mode, STEPS_BEFORE_BUILD};
+    use serde_json::json;
+    use std::sync::{Mutex, atomic::Ordering, mpsc};
+    use std::time::{Duration, Instant};
+
+    let photos = SyntheticLibrary::with_photos("deferred-build-results", 4);
+    let timeout = test_wait(Duration::from_secs(10));
+    for (single_photo, decode_fails, build_error) in
+        [(false, false, None), (false, true, None), (false, true, Some("preview worker unavailable")), (true, false, None)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new().with_fs();
+        session.open_library(dir.path(), false).unwrap();
+        session.execute("library.import", &json!({"paths": photos.paths()})).unwrap();
+        session.execute("denoise.pump", &json!({"pace": "pause"})).unwrap();
+        let ids = session.visible().to_vec();
+        let id = ids[0];
+        if single_photo {
+            session.execute("photo.rate", &json!({"ids": [id.0], "rating": 1})).unwrap();
+            session.execute("prefs.setBackgroundPrep", &json!({"library": true, "settings": {"library": {"scope": "marked"}}})).unwrap();
+        }
+
+        let (entered, decoding) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let gate = Mutex::new(gate);
+        let load = session.media.file_loader.take().unwrap();
+        session.media.reduced_loader = None;
+        session.media.file_loader = Some(Arc::new(move |path, edge, raw| {
+            let _ = entered.send(());
+            // Dropping the sender also unblocks the worker if an assertion fails.
+            let _ = gate.lock().unwrap().recv();
+            if decode_fails { Err("unreadable photo".into()) } else { load(path, edge, raw) }
+        }));
+
+        let mut app = crate::LightcraftApp::new(session, crate::Services::default());
+        for &at in &ids[..STEPS_BEFORE_BUILD] {
+            app.session.prep_tick(Mode::Library, Some(at), false);
+        }
+        let build = app.session.preview_build.clone().expect("automatic preview preparation started");
+        decoding.recv_timeout(timeout).expect("an admitted photo began decoding");
+        app.session.defer_prep(Mode::Library);
+        assert!(build.deferred_for_visibility());
+        if let Some(error) = build_error {
+            *build.error.lock().unwrap() = Some(error.into());
+        }
+
+        let cloud = lightcraft_engine::media::ONLINE_ONLY;
+        app.renderer.failed.insert(Slot::Thumb(id), (7, cloud.into(), app.renderer.catalog_rev, id));
+        let ctx = egui::Context::default();
+        app.tick_preview_builds(&ctx);
+        assert_eq!(app.renderer.thumb_failure(id), Some(cloud), "the build is still draining");
+
+        drop(release);
+        let start = Instant::now();
+        while !build.finished.load(Ordering::Acquire) {
+            assert!(start.elapsed() < timeout, "the deferred build did not drain");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let done = build.done.load(Ordering::Relaxed);
+        if single_photo {
+            assert_eq!((done, build.total), (1, 1), "the last photo finished while hidden");
+        } else {
+            assert!((1..build.total).contains(&done), "hiding interrupted the build after some work");
+        }
+        app.tick_preview_builds(&ctx);
+        assert!(app.renderer.thumb_failure(id).is_none(), "the cell can check the thumbnail cache again");
+        let toast = app.ui.toast.take().map(|t| t.0);
+        if decode_fails {
+            let toast = toast.expect("the failures were reported");
+            let failed = build.failed.load(Ordering::Relaxed);
+            assert!(failed > 0);
+            if let Some(error) = build_error {
+                assert!(toast.contains(&format!("{error} · {failed} couldn't be rendered")), "{toast}");
+                assert!(!toast.contains("Previews ready"), "{toast}");
+            } else {
+                let plural = crate::i18n::plural_s(failed);
+                assert_eq!(toast, format!("Couldn't render previews for {failed} photo{plural}"));
+            }
+        } else if single_photo {
+            assert_eq!(toast.as_deref(), Some("Previews ready for 1 photo"));
+        } else {
+            assert!(toast.is_none(), "the interrupted build has no success toast");
+        }
+        let retried_at = app.renderer.online_only_retried_at;
+        app.tick_preview_builds(&ctx);
+        assert_eq!(app.renderer.online_only_retried_at, retried_at, "the thumbnail retry runs once");
+        assert!(app.ui.toast.is_none(), "the same result is only reported once");
+    }
 }
 
 /// Opening a photo downloads it, so only that photo's online-only cell is asked again, not every other one's.

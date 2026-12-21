@@ -245,7 +245,7 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
     // Any thumbnail will do at this size: one is asked for only when there is none, so the grid's
     // larger ones are never asked again at this size (and back) every frame. Above the grid's own
     // priorities: a member hidden in a collapsed stack isn't in the grid, which evicts the rest.
-    app.renderer.thumbs_in_use.insert(id);
+    app.renderer.thumb_asked(id);
     if app.renderer.thumb(id).is_none() && !app.renderer.is_pending(crate::render::Slot::Thumb(id)) {
         let px = (CELL * ui.ctx().pixels_per_point()).ceil() as usize;
         super::grid::request_thumb(app, id, px, 12);

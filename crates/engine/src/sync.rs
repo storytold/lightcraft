@@ -330,6 +330,8 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
         match (c.duplicate.as_deref(), &c.error) {
             (Some("path"), _) => {}
             (Some(_), _) => changes.duplicates += 1,
+            // (a deleted photo's file, as the library has it: not new)
+            (None, None) if c.restore_refused.is_some() => {}
             (None, Some(_)) => changes.unreadable.push(c),
             // (a file only looked at in Local is not in the library yet: it is new)
             (None, None) => changes.new.push(ImportCandidate { existing: None, local: false, ..c }),

@@ -32,6 +32,7 @@ fault-injection = []
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
+lightcraft-wincolor = { workspace = true }
 winapi-util = { workspace = true }
 
 [dev-dependencies]

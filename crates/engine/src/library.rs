@@ -1021,7 +1021,26 @@ impl Session {
         let (mut journal, mut catalog, report) = Journal::open_with_legacy_denoise(catalog, || {
             crate::denoise::capture_legacy_pin(self.denoise.models_dir.as_deref()).map_err(lightcraft_catalog::CatalogError::Io)
         })?;
+        // Cancel before changing any session state. If an unlink is already
+        // in progress, leave the current library intact and allow a retry.
+        // The cancel flag is stored only once no later step can refuse the switch, with the
+        // guard still held.
+        #[cfg(not(target_arch = "wasm32"))]
+        let discard = self.preview_build.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let discard_guard = match discard.as_deref().and_then(|build| build.discard_retention.as_deref()) {
+            Some(retention) => Some(crate::cmd::previews::DiscardRetention::for_edit(retention)?),
+            None => None,
+        };
         let sidecar_notice = self.finish_sidecar_retries()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(discard) = &discard
+            && discard_guard.is_some()
+        {
+            discard.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        drop(discard_guard);
         self.media.smart_dir = on_disk.then(|| crate::smart::dir(&dir));
         // Photo ids belong to one library; denoise work must not carry into the next.
         self.denoise.library_changed();
@@ -1856,12 +1875,21 @@ impl Session {
     /// library that could not upgrade at open, try before changing either one.
     /// A failed upgrade then leaves the log available for older-format edits.
     pub(crate) fn prepare_filter_save(&mut self, filter: &lightcraft_catalog::Filter) -> Result<()> {
-        if !self.library.as_ref().is_some_and(|lib| lib.journal.needs_snapshot_for_filter(filter)) {
+        self.prepare_upgrade(|journal| journal.needs_snapshot_for_filter(filter))
+    }
+
+    /// Check before writing DNGs. An unavailable upgrade must not strand later edits in memory.
+    pub(crate) fn prepare_dng_save(&mut self) -> Result<()> {
+        self.prepare_upgrade(Journal::needs_snapshot_for_dng_origin)
+    }
+
+    fn prepare_upgrade(&mut self, needed: impl Fn(&Journal) -> bool) -> Result<()> {
+        if !self.library.as_ref().is_some_and(|lib| needed(&lib.journal)) {
             return Ok(());
         }
         self.persist()?;
         if let Some(lib) = self.library.as_mut()
-            && lib.journal.needs_snapshot_for_filter(filter)
+            && needed(&lib.journal)
         {
             let saved = snapshot_for_upgrade(&mut lib.journal, &self.catalog, 0, self.interaction.as_ref());
             note_upgrade_kept(lib);
