@@ -864,7 +864,8 @@ impl Session {
         if !d.masks[i].components.get(comp).is_some_and(waiting) {
             return;
         }
-        d.masks[i].components.remove(comp);
+        // (a boundary added for it goes too, and a whole-mask inversion it split comes back)
+        d.masks[i].remove_component(comp);
         let gone = d.masks[i].components.is_empty();
         if gone {
             d.masks.remove(i);
@@ -1446,6 +1447,68 @@ mod tests {
         s.drop_waiting((id, 6, 0), SubjectFill { request: 1, invert: Some(true), at: None }, &mut polled);
         assert_eq!(s.commits(), commits, "no removal step of its own");
         assert_eq!(s.develop_of(id).unwrap().masks.len(), 1);
+    }
+
+    /// Review of #5582 (round 13): Subject / Background added as a component of an inverted mask with
+    /// no shapes (which selects the whole frame) follows a boundary at 0, as any shape added there
+    /// does (`Mask::append_component`): it combines with the whole frame by its operation once
+    /// filled. Before, it was pushed under the whole-mask inversion, so every operation gave its
+    /// complement.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_subject_added_to_an_inverted_empty_mask_follows_a_boundary_at_0() {
+        use serde_json::json;
+        let dir = looks_installed("inverted-empty");
+        for kind in ["subject", "background"] {
+            for op in ["add", "intersect", "subtract"] {
+                let mut s = Session::with_demo();
+                s.segmenter.background = true;
+                s.segmenter.dir = Some(dir.clone());
+                let id = s.active().unwrap();
+                s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.15, "feather": 0})).unwrap();
+                let mut d = (*s.develop_of(id).unwrap()).clone();
+                d.masks[0].components.clear();
+                s.set_develop(id, d, "Empty").unwrap();
+                s.execute("mask.invert", &json!({})).unwrap();
+                let m = s.develop_of(id).unwrap().masks[0].clone();
+                assert!(m.invert && m.components.is_empty() && m.inverted_prefixes.is_empty(), "{m:?}");
+                let r = s.execute("mask.addComponent", &json!({"kind": kind, "op": op})).unwrap();
+                assert_eq!(r["pending"], true, "{kind} {op}: {r}");
+                let m = s.develop_of(id).unwrap().masks[0].clone();
+                assert_eq!(m.components.len(), 1, "{kind} {op}: {m:?}");
+                assert!(!m.invert && m.inverted_prefixes.iter().eq([&0]), "{kind} {op}: the inversion is before the shape: {m:?}");
+                assert!(s.segmenter.subjects.contains_key(&(id, m.id, 0)), "{kind} {op}: the request is for component 0");
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review of #5582 (round 13): a Subject / Background component added to an inverted mask whose
+    /// request fails is removed with the boundary its addition made (`Mask::remove_component`): the
+    /// mask is exactly as before, the whole-mask inversion back on and no boundary left over.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_dropped_subject_on_an_inverted_mask_gives_the_mask_back_as_it_was() {
+        use serde_json::json;
+        let dir = looks_installed("inverted-drop");
+        for kind in ["subject", "background"] {
+            let mut s = Session::with_demo();
+            s.segmenter.background = true;
+            s.segmenter.dir = Some(dir.clone());
+            let id = s.active().unwrap();
+            s.execute("mask.brushStroke", &json!({"points": [[0.5, 0.5]], "size": 0.15, "feather": 0})).unwrap();
+            s.execute("mask.invert", &json!({})).unwrap();
+            let before = s.develop_of(id).unwrap().masks[0].clone();
+            assert!(before.invert && before.components.len() == 1 && before.inverted_prefixes.is_empty(), "{before:?}");
+            s.execute("mask.addComponent", &json!({"kind": kind, "op": "intersect"})).unwrap();
+            let m = s.develop_of(id).unwrap().masks[0].clone();
+            assert!(!m.invert && m.components.len() == 2 && m.inverted_prefixes.iter().eq([&1]), "{kind}: {m:?}");
+            let mut polled = Polled::default();
+            s.drop_waiting((id, m.id, 1), SubjectFill { request: 1, invert: Some(kind == "background"), at: None }, &mut polled);
+            assert!(polled.messages.is_empty(), "{:?}", polled.messages);
+            assert_eq!(s.develop_of(id).unwrap().masks, vec![before.clone()], "{kind}: the mask is as it was");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Waiting for the model (no background worker) that then fails leaves no half-made mask.
