@@ -6,6 +6,7 @@ use std::time::Duration;
 use lightcraft_catalog::{Op, PhotoId, Source};
 use serde_json::{Value, json};
 
+use crate::control::{ControlRequest, Outcome};
 use crate::headless::Headless;
 use crate::{LightcraftApp, Services};
 
@@ -90,4 +91,30 @@ fn a_control_redo_of_a_converted_dng_answers_with_its_refusal_or_its_result() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(reply["result"].get("redone").is_some(), "the redo's own result, not a pending one: {reply}");
     assert_eq!(h.app.session.catalog.photo(id).unwrap().library_file(), Some(dng.as_str()));
+}
+
+#[test]
+fn a_redo_refusal_that_nobody_waits_for_is_toasted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut h, _, dng) = converted_and_undone(dir.path());
+    // the check's result is applied only by `tasks::wait`, so what happens before it is in order
+    let ctx = egui::Context::default();
+    let toast = |h: &mut Headless| h.app.ui.toast.take().map(|t| t.0).unwrap_or_default();
+    std::fs::write(&dng, b"other pixels").unwrap();
+
+    // the control caller stopped waiting before the check ended
+    let (request, reply) = ControlRequest::new("engine.execute", json!({"command": "edit.redo"}));
+    assert!(matches!(crate::control::handle(&mut h.app, &ctx, &request), Outcome::Later));
+    drop(reply);
+    assert!(crate::tasks::wait(&mut h.app, &ctx, T));
+    let said = toast(&mut h);
+    assert!(said.contains("DNG changed"), "{said}");
+
+    // another library is opened while the window's own Redo checks the DNG
+    let r = h.app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(r["checkingDng"], true, "{r}");
+    h.app.run("app.openLibrary", json!({"path": dir.path().join("second").to_string_lossy()})).unwrap();
+    assert!(crate::tasks::wait(&mut h.app, &ctx, T));
+    let said = toast(&mut h);
+    assert!(said.contains("Another library was opened"), "{said}");
 }

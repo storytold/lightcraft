@@ -531,8 +531,9 @@ impl LightcraftApp {
 
     /// Redo of a Convert to DNG step whose DNG must be read again first: the read runs on a worker thread, then the
     /// redo is applied. A control request waiting in [`crate::tasks::Tasks::reply_later`] gets the redo's result or
-    /// refusal then; otherwise a refusal is toasted. `None` when the redo needs no check, so the engine runs it in
-    /// place.
+    /// refusal then. A refusal nobody hears (the window's own Redo, or a control caller that stopped waiting) is
+    /// toasted, another library opened during the check included. `None` when the redo needs no check, so the engine
+    /// runs it in place.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_dng_redo(&mut self, params: &Value) -> Option<Result<(), CommandError>> {
         let check = self.session.dng_redo_job()?;
@@ -542,10 +543,15 @@ impl LightcraftApp {
         // (a panic in the check is answered to the control request with its message: it would wait for the reply in vain)
         let guarded = move || lightcraft_engine::guard::catch("Checking converted DNG", check);
         let started = crate::tasks::spawn(self, "Checking converted DNG", Some("dngRedo"), guarded, move |app, ctx, result| {
+            // `false`: no one hears the answer (no control request, or its caller stopped waiting)
+            let heard = |answer| reply.is_some_and(|reply| reply.send(answer).is_ok());
             if app.session.library_generation() != generation {
                 // (nothing was redone; the redo step belonged to the library before)
-                if let Some(reply) = reply {
-                    let _ = reply.send(crate::control::failure("edit.redo: another library was opened before the DNG check ended"));
+                if !heard(crate::control::failure("edit.redo: another library was opened before the DNG check ended")) {
+                    app.toast_error(
+                        ctx,
+                        crate::i18n::tr("Another library was opened while the converted DNG was being checked. Nothing was redone."),
+                    );
                 }
                 return;
             }
@@ -553,15 +559,15 @@ impl LightcraftApp {
                 .map_err(CommandError::from)
                 .and_then(|checked| checked.and_then(|verified| verified.finish(&mut app.session)).map_err(CommandError::from));
             app.after_command("edit.redo", &params, &r);
-            match (reply, r) {
-                (Some(reply), r) => {
-                    let _ = reply.send(match r {
-                        Ok(v) => crate::control::success(v),
-                        Err(e) => crate::control::failure(e.message),
-                    });
+            match r {
+                Ok(v) => {
+                    heard(crate::control::success(v));
                 }
-                (None, Err(e)) => app.toast_error(ctx, crate::i18n::tr(&e.message)),
-                (None, Ok(_)) => {}
+                Err(e) => {
+                    if !heard(crate::control::failure(&e.message)) {
+                        app.toast_error(ctx, crate::i18n::tr(&e.message));
+                    }
+                }
             }
         });
         Some(started.map_err(CommandError::from))
