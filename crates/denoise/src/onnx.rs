@@ -231,7 +231,7 @@ pub(crate) fn read_bytes(bytes: &[u8]) -> Result<Net, NetError> {
             "PRelu" => {
                 let [src, slope] = node.input.as_slice() else { return invalid("PRelu without its input and slope") };
                 let slope = stored(slope, &initialisers, &mut weights_total)?;
-                if !matches!(slope.0.as_slice(), [_] | [_, 1, 1] | [1, _, 1, 1]) {
+                if !is_slope_per_channel(&slope.0) {
                     return unsupported("a PRelu slope that is not one per channel");
                 }
                 let src = lookup(src)?;
@@ -297,6 +297,12 @@ fn four(dims: &[i64]) -> Result<(usize, usize, usize, usize), NetError> {
 }
 
 type Weights = ((Vec<i64>, Vec<f32>), Vec<f32>);
+
+/// Whether a `PRelu` slope of this shape holds one value per channel. ONNX lines a rank-one slope up with
+/// the picture's width, so only a single value may come without the channel axis.
+fn is_slope_per_channel(dims: &[i64]) -> bool {
+    matches!(dims, [1] | [_, 1, 1] | [1, _, 1, 1])
+}
 
 /// The dimensions and numbers of the stored value `name`, counted into the network's `total`.
 fn stored(name: &str, initialisers: &HashMap<&str, &TensorProto>, total: &mut usize) -> Result<(Vec<i64>, Vec<f32>), NetError> {
@@ -475,6 +481,12 @@ mod tests {
         // a network already at its limit takes no more numbers, not even a Resize's
         let mut total = MAX_WEIGHTS - 3;
         assert!(matches!(resize_factor(&node, &initialisers, &mut total), Err(NetError::Invalid(_))));
+    }
+
+    #[test]
+    fn a_prelu_slope_along_the_width_is_refused() {
+        assert!(is_slope_per_channel(&[1]) && is_slope_per_channel(&[8, 1, 1]) && is_slope_per_channel(&[1, 8, 1, 1]));
+        assert!(!is_slope_per_channel(&[8]) && !is_slope_per_channel(&[1, 1, 8]));
     }
 
     #[test]
