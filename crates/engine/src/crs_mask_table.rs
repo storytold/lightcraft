@@ -8,8 +8,9 @@
 //!   whose base-85 digits are written least significant first, with Z85's alphabet except that
 //!   `&`, `<` and `>` (which XML would escape) are `` ` ``, `'` and `|`.
 //! - The bytes are a 16-byte header (four little-endian `u32`, `2, 1, 0, 0` in every packet seen)
-//!   followed by a TIFF: one 8-bit grey image, tiled, compressed with JPEG XL (52546, as in DNG
-//!   1.7), lossy, its transfer declared linear. 255 is fully selected.
+//!   followed by a TIFF: one 8-bit grey image, tiled and compressed with JPEG XL (52546, as in DNG
+//!   1.7), lossy, its transfer declared linear, or stored in Deflate strips (a zlib stream,
+//!   compression 8) with horizontal differencing (predictor 2). 255 is fully selected.
 //! - The image is the selection's bounding box. The component places it: `crs:Origin` (`x,y`, its
 //!   top-left corner) within `crs:WholeImageArea` (`top,left,bottom,right` as rationals) of a
 //!   `crs:FullMaskSize` (`width,height`) mask over the photo as stored, before its orientation.
@@ -17,6 +18,8 @@
 //! The selection becomes our model-segmentation storage ([`SegMask`]: logits on a grid over the
 //! box), so it renders like an Object selection made here and needs no model. Like Lightroom's
 //! other mask positions it is on the stored image; [`turn_seg`] puts it in the photo's frame.
+
+use std::borrow::Cow;
 
 use lightcraft_develop::SegMask;
 use lightcraft_geom::Orientation;
@@ -35,11 +38,16 @@ const MAX_PIXELS: u64 = 64 << 20;
 const BOX_SLACK: f64 = 0.01;
 /// Longest side of a selection image (Lightroom's seen so far are 2880 px wide): bounds the grid's resampling.
 const MAX_EDGE: u64 = 1 << 15;
-/// Most tiles a selection image may claim.
+/// Most tiles a selection image may claim. Strips are counted the same way (as tiles the image's
+/// width wide), so this bounds them too.
 const MAX_TILES: u64 = 4096;
-/// TIFF compression codes: none, JPEG XL (DNG 1.7).
+/// TIFF compression and predictor codes. `NONE` (1) serves for both: no compression, no predictor.
+/// Deflate (8) is a zlib stream; JPEG XL (52546) as in DNG 1.7; horizontal differencing (2)
+/// precedes every row by one byte and stores each sample as the difference from the one before.
 const NONE: u64 = 1;
+const DEFLATE: u64 = 8;
 const JPEG_XL: u64 = 52546;
+const H_DIFF: u64 = 2;
 /// Logit of a fully selected (or unselected) cell: well inside [`SegMask`]'s ±15.9.
 const FULL: f32 = 13.8;
 
@@ -78,6 +86,7 @@ pub fn decode_image(bytes: &[u8]) -> Option<(usize, usize, Vec<f32>)> {
     let bits = u(0x102, 0).unwrap_or(1);
     let compression = u(0x103, 0).unwrap_or(NONE);
     let samples = u(0x115, 0).unwrap_or(1);
+    let predictor = u(0x13D, 0).unwrap_or(NONE);
     if w == 0
         || h == 0
         || w > MAX_EDGE
@@ -85,10 +94,17 @@ pub fn decode_image(bytes: &[u8]) -> Option<(usize, usize, Vec<f32>)> {
         || w.checked_mul(h)? > MAX_PIXELS
         || bits != 8
         || samples != 1
-        || !matches!(compression, NONE | JPEG_XL)
+        || !matches!(compression, NONE | DEFLATE | JPEG_XL)
     {
         return None;
     }
+    // differencing sits in the stored bytes of an uncompressed or Deflate image; a JPEG XL tile is
+    // coded whole, so there is nothing here to undo (and no other predictor is one we can read)
+    let differenced = match (compression, predictor) {
+        (_, NONE) => false,
+        (NONE | DEFLATE, H_DIFF) => true,
+        _ => return None,
+    };
     // tiles, or strips as tiles the image's width wide
     let (tw, th, offsets, counts) = match (u(0x142, 0), u(0x143, 0)) {
         (Some(tw), Some(th)) => (tw, th, 0x144, 0x145),
@@ -105,10 +121,16 @@ pub fn decode_image(bytes: &[u8]) -> Option<(usize, usize, Vec<f32>)> {
     let (w, h, tw, th) = (w as usize, h as usize, tw as usize, th as usize);
     let mut out = vec![0.0f32; w * h];
     for t in 0..n as usize {
-        let (off, len) = (u(offsets, t)? as usize, u(counts, t)? as usize);
+        let (off, len) = (usize::try_from(u(offsets, t)?).ok()?, usize::try_from(u(counts, t)?).ok()?);
         let data = tiff.get(off..off.checked_add(len)?)?;
         let (x0, y0) = ((t % across as usize) * tw, (t / across as usize) * th);
-        place(&mut out, (w, h), (x0, y0), (tw.min(w.saturating_sub(x0)), th.min(h.saturating_sub(y0))), &decode_tile(data, compression, tw, th)?)?;
+        place(
+            &mut out,
+            (w, h),
+            (x0, y0),
+            (tw.min(w.saturating_sub(x0)), th.min(h.saturating_sub(y0))),
+            &decode_tile(data, compression, tw, th, differenced)?,
+        )?;
     }
     Some((w, h, out))
 }
@@ -130,17 +152,45 @@ fn place(out: &mut [f32], size: (usize, usize), at: (usize, usize), need: (usize
     Some(())
 }
 
-/// One tile's values 0..1 as `(width, height, values)`.
-fn decode_tile(data: &[u8], compression: u64, tw: usize, th: usize) -> Option<(usize, usize, Vec<f32>)> {
-    if compression == NONE {
-        let v: Vec<f32> = data.iter().take(tw * th).map(|b| f32::from(*b) / 255.0).collect();
-        return (v.len() == tw * th).then_some((tw, th, v));
+/// One tile's values 0..1 as `(width, height, values)`. `differenced` undoes horizontal
+/// differencing row by row; a table's last strip can hold fewer than `th` rows, and `place` needs
+/// exactly the rows it asks for, so the height returned is the one the bytes hold.
+fn decode_tile(data: &[u8], compression: u64, tw: usize, th: usize, differenced: bool) -> Option<(usize, usize, Vec<f32>)> {
+    if compression == JPEG_XL {
+        let d = lightcraft_codecs::decode(data, lightcraft_codecs::DecodeOptions { max_size: None, max_pixels: MAX_PIXELS }).ok()?;
+        // the decoder hands back linear light: Lightroom's tiles declare a linear transfer, so that is the stored
+        // selection (a tile declaring another transfer would come back linearised)
+        let v = d.image.data.iter().map(|p| p[0].clamp(0.0, 1.0)).collect();
+        return (d.image.width > 0 && d.image.height > 0).then_some((d.image.width, d.image.height, v));
     }
-    let d = lightcraft_codecs::decode(data, lightcraft_codecs::DecodeOptions { max_size: None, max_pixels: MAX_PIXELS }).ok()?;
-    // the decoder hands back linear light: Lightroom's tiles declare a linear transfer, so that is the stored
-    // selection (a tile declaring another transfer would come back linearised)
-    let v = d.image.data.iter().map(|p| p[0].clamp(0.0, 1.0)).collect();
-    (d.image.width > 0 && d.image.height > 0).then_some((d.image.width, d.image.height, v))
+    // one row's bytes: the `tw` samples, plus the differencing initialiser where the rows carry one
+    let row = tw.checked_add(usize::from(differenced))?;
+    let raw: Cow<[u8]> = match compression {
+        NONE => data.into(),
+        // the stream is stopped at what the tile could hold, so a small one cannot unpack the memory
+        DEFLATE => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, row.checked_mul(th)?).ok()?.into(),
+        _ => return None,
+    };
+    if !raw.len().is_multiple_of(row) {
+        return None;
+    }
+    let rows = raw.len() / row;
+    if rows == 0 || rows > th {
+        return None;
+    }
+    let mut v: Vec<f32> = Vec::with_capacity(rows * tw);
+    for r in raw.chunks_exact(row) {
+        if differenced {
+            let mut prev = r[0];
+            v.extend(r[1..].iter().map(|&d| {
+                prev = prev.wrapping_add(d);
+                f32::from(prev) / 255.0
+            }));
+        } else {
+            v.extend(r.iter().map(|&b| f32::from(b) / 255.0));
+        }
+    }
+    Some((tw, rows, v))
 }
 
 fn pair(m: &XmpValue, k: &str) -> Option<(f64, f64)> {
@@ -527,6 +577,63 @@ mod tests {
         }
     }
 
+    /// The same selection in strips of two rows, stored as it is and stored Deflate-compressed with
+    /// horizontal differencing (how a DNG keeps its own): the two must decode to the same values.
+    #[test]
+    fn a_deflate_selection_in_strips_decodes_as_the_same_image_stored_raw() {
+        let (w, h, band) = (6usize, 3usize, 2usize);
+        let value = |x: usize, y: usize| (x * 37 + y * 91) as u8;
+        let strip = |i: usize| -> Vec<u8> { (i * band..((i + 1) * band).min(h)).flat_map(|y| (0..w).map(move |x| value(x, y))).collect() };
+        let plain: Vec<Vec<u8>> = (0..h.div_ceil(band)).map(strip).collect();
+        // every row preceded by its differencing initialiser, every strip one zlib stream
+        let packed: Vec<Vec<u8>> = plain
+            .iter()
+            .map(|b| {
+                let mut d = Vec::with_capacity(b.len() + b.len() / w);
+                for row in b.chunks(w) {
+                    let mut prev = 0u8;
+                    d.push(prev);
+                    for &v in row {
+                        d.push(v.wrapping_sub(prev));
+                        prev = v;
+                    }
+                }
+                miniz_oxide::deflate::compress_to_vec_zlib(&d, 6)
+            })
+            .collect();
+        let table = |strips: &[Vec<u8>], compression: u32, predictor: Option<u32>| {
+            let mut tags = vec![
+                (0x100, 4, vec![w as u32]),
+                (0x101, 4, vec![h as u32]),
+                (0x102, 3, vec![8]),
+                (0x103, 3, vec![compression]),
+                (0x115, 3, vec![1]),
+                (0x116, 4, vec![band as u32]),
+                (0x111, 4, vec![]),
+                (0x117, 4, strips.iter().map(|b| b.len() as u32).collect()),
+            ];
+            if let Some(p) = predictor {
+                tags.push((0x13D, 3, vec![p]));
+            }
+            tiff_ifd(&tags, 0x111, strips)
+        };
+        let raw = decode_image(&table(&plain, 1, None)).expect("the uncompressed strips decode");
+        let zipped = decode_image(&table(&packed, 8, Some(2))).expect("the Deflate strips decode");
+        assert_eq!((zipped.0, zipped.1), (raw.0, raw.1), "the same size");
+        assert_eq!(zipped.2, raw.2, "differencing undoes to the same selection");
+        assert!(zipped.2.iter().any(|&v| v > 0.5) && zipped.2.iter().any(|&v| v < 0.5), "both levels are there");
+        // a stream cut short is refused, not half a selection
+        let mut cut = packed.clone();
+        let last = cut.len() - 1;
+        let half = cut[last].len() / 2;
+        cut[last].truncate(half);
+        assert_eq!(decode_image(&table(&cut, 8, Some(2))), None, "a truncated Deflate stream");
+        // and one that unpacks to more than the strip holds is stopped at the strip's own size
+        let mut bomb = packed.clone();
+        bomb[0] = miniz_oxide::deflate::compress_to_vec_zlib(&vec![0u8; 1 << 20], 6);
+        assert_eq!(decode_image(&table(&bomb, 8, Some(2))), None, "a Deflate bomb");
+    }
+
     #[test]
     fn a_hostile_selection_image_is_refused() {
         // a 4 × 2 strip image; each case breaks one thing about it
@@ -550,7 +657,17 @@ mod tests {
             ("16-bit samples", strip(&set(0x102, vec![16]))),
             ("three samples", strip(&set(0x115, vec![3]))),
             ("old-style JPEG", strip(&set(0x103, vec![6]))),
-            ("Deflate", strip(&set(0x103, vec![8]))),
+            // a Deflate tile whose bytes aren't a zlib stream (a real one is decoded below)
+            ("a corrupt Deflate stream", strip(&set(0x103, vec![8]))),
+            ("a predictor we can't undo", strip(&|tags| tags.push((0x13D, 3, vec![3])))),
+            (
+                "differenced JPEG XL",
+                strip(&|tags| {
+                    tags.retain(|t| t.0 != 0x103);
+                    tags.push((0x103, 3, vec![52546]));
+                    tags.push((0x13D, 3, vec![2]));
+                }),
+            ),
             ("a strip longer than the file", strip(&set(0x117, vec![4096]))),
             ("no width", strip(&|tags| tags.retain(|t| t.0 != 0x100))),
         ] {
