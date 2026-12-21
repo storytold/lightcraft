@@ -929,7 +929,7 @@ fn lens_blur_block(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &lightcraft_de
     let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let a = &m.adjust;
     let open = !app.ui.section_folded("maskLensBlur");
-    let (resp, toggled) = crate::widgets::section_header(ui, "maskLensBlur", "Lens Blur", open, Some(!a.lens_blur_off));
+    let (resp, toggled) = crate::widgets::section_header(ui, "maskLensBlur", "Lens Blur", open, Some(!a.lens_blur_off), false);
     if let Some(on) = toggled {
         // switched on with nothing to blur: a visible amount, as the Edit section's Apply does
         let mut v = json!({"lens_blur_off": !on});

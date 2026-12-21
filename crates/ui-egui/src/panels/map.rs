@@ -1766,9 +1766,12 @@ fn hover_thumbnail(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, (at, 
     crate::widgets::register(ui, "map:hoverThumb", card);
     if ids.len() > 1 {
         let text = crate::i18n::tr_format!("{n} of {count}", n = index + 1, count = ids.len());
-        let b = Rect::from_min_size(pos2(card.right() - 58.0, card.top() + 4.0), vec2(54.0, 16.0));
+        // sized from the text (a three-digit count is wider than the usual pill), right-aligned on the card
+        let g = p.layout_no_wrap(text, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text);
+        let w = (g.size().x + 12.0).max(54.0);
+        let b = Rect::from_min_size(pos2(card.right() - 4.0 - w, card.top() + 4.0), vec2(w, 16.0));
         p.rect_filled(b, 8.0, t.map_selected_bubble);
-        p.text(b.center(), Align2::CENTER_CENTER, text, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text);
+        p.galley(b.center() - g.size() / 2.0, g, t.text);
         // over the card: the next frame shows the photo stepped to
         for (icon, key, step, x) in
             [(Icon::ChevronLeft, "prev", ids.len() - 1, card.left() + 4.0), (Icon::ChevronRight, "next", 1, card.right() - 24.0)]

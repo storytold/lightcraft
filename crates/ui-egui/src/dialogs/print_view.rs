@@ -1327,16 +1327,8 @@ fn paint_cell(
         painter.rect_filled(frame.intersect(cell), 0.0, Color32::from_rgb(c[0], c[1], c[2]));
     }
     let clip = painter.with_clip_rect(avail.intersect(painter.clip_rect()));
-    let tex = photo.and_then(|id| {
-        // Use the library's thumbnail, asked for every frame as the grid does, so an edit made where
-        // no grid or filmstrip showed the photo still reaches the page. A thumbnail is kept at one
-        // size, so it is asked for at the size it already has: asking for another size here every
-        // frame made the preview and the grid behind the dialog re-render each other's thumbnail
-        // for as long as the dialog stayed open.
-        let px = app.renderer.thumb_bucket(id).unwrap_or_else(|| (shown.width().max(shown.height()) * 2.0).clamp(64.0, 1024.0) as usize);
-        crate::panels::grid::request_thumb(app, id, px, 10);
-        app.renderer.thumb(id).map(|tex| tex.id())
-    });
+    let px = (shown.width().max(shown.height()) * 2.0).clamp(64.0, 1024.0) as usize;
+    let tex = photo.and_then(|id| cell_thumbnail(app, id, px));
     match tex {
         Some(id) => {
             let mut mesh = egui::Mesh::with_texture(id);
@@ -1375,6 +1367,15 @@ fn paint_cell(
     Some(visible)
 }
 
+/// Ask every frame so edits refresh the print preview. Reuse the existing size bucket so the
+/// print cell and the grid share one thumbnail. The request also protects the cell's thumbnail
+/// from the grid's trim, which runs before the dialog draws.
+pub(crate) fn cell_thumbnail(app: &mut LightcraftApp, id: PhotoId, px: usize) -> Option<egui::TextureId> {
+    let px = app.renderer.thumb_bucket(id).unwrap_or(px);
+    crate::panels::grid::request_thumb(app, id, px, 10);
+    app.renderer.thumb(id).map(|tex| tex.id())
+}
+
 /// The Page Options as the print draws them ([`compose`]): crop marks at the corners of each
 /// photo, the page number at the bottom right and the print settings at the bottom left.
 /// Packages draw only the crop marks, as their Cut Guides at each cell's corners
@@ -1400,6 +1401,7 @@ fn page_options(painter: &egui::Painter, st: &PrintSettings, sheet: &Sheet, phot
         return;
     }
     let area = sheet.rect(&area);
+    // an exact size, not a role: page text is scaled to its printed size, so it is not UI text
     let font = egui::FontId::proportional((compose::PAGE_TEXT_PT as f32 / 72.0 * sheet.scale).max(4.0));
     let y = (area.bottom() + sheet.page.bottom()) / 2.0;
     if p.page_numbers {

@@ -20,8 +20,9 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let edge = (width / columns as f32).min(app.ui.thumb_size * 1.5);
     let scroll = egui::ScrollArea::vertical().id_salt("second-grid").auto_shrink([false, false]);
     let active = app.session.active();
-    let follow = thumbnails::follow_active(ui.ctx(), egui::Id::unique("second-grid-follow"), active, app.session.source);
-    let scroll_to = active.filter(|_| follow).and_then(|id| ids.iter().position(|&p| p == id));
+    let follow = thumbnails::follow_active(ui.ctx(), egui::Id::unique("second-grid-follow"), thumbnails::Seen::strip(app));
+    // this grid has no date headers, so a new order only brings the active photo into view
+    let scroll_to = active.filter(|_| follow != thumbnails::Follow::Stay).and_then(|id| ids.iter().position(|&p| p == id));
     scroll.show(ui, |ui| {
         let rows = ids.len().div_ceil(columns);
         let pitch = edge + ui.spacing().item_spacing.y;
@@ -42,16 +43,14 @@ pub(super) fn grid(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
         crate::panels::scroll_focus::reveal_focus(ui, egui::Id::unique("second-grid-focus"));
     });
-    // The main grid evicts from this cache every frame. In other views (the loupe only
-    // evicts as it steps) this grid can be the only one scrolling through a library, so
-    // it evicts, keeping what the main window shows.
+    // When the main grid isn't open, this grid can be the only view scrolling through
+    // the library. Trim here too, keeping the loupe's neighbours and both windows' requests.
     let main_grid = !app.ui.fullscreen && matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid);
-    if !main_grid && app.renderer.thumb_textures() > 600 {
-        let mut keep = app.renderer.thumbs_in_use.clone();
-        if let Some(id) = active.filter(|_| app.ui.fullscreen || app.ui.view == crate::state::ViewMode::Detail) {
-            keep.extend(detail::thumbs_around(app, id));
-        }
-        app.renderer.evict_thumbs(&keep, 600);
+    if !main_grid && app.renderer.thumbs_over_limit() {
+        let keep = active
+            .filter(|_| app.ui.fullscreen || app.ui.view == crate::state::ViewMode::Detail)
+            .map_or_else(Default::default, |id| detail::thumbs_around(app, id));
+        app.renderer.evict_thumbs(&keep);
     }
 }
 
@@ -196,11 +195,8 @@ fn paint_status(app: &LightcraftApp, ui: &mut egui::Ui, photo: &lightcraft_catal
             let now = ui.input(|i| i.time);
             // (the wait belongs to the photo in the tile: one moved in starts its own)
             let rendering = ui.ctx().data_mut(|d| {
-                let (shown, wait) = d.get_temp_mut_or(egui::Id::unique(("second-rendering", slot)), (id, None));
-                if *shown != id {
-                    (*shown, *wait) = (id, None);
-                }
-                detail::rendering_overdue(wait, [key, None, None, None], coming, now)
+                let state = d.get_temp_mut_or(egui::Id::unique(("second-rendering", slot)), (id, None));
+                detail::rendering_overdue_for(state, id, [key, None, None, None], coming, now, detail::RENDERING_AFTER_SECS)
             });
             let failed = requested
                 .filter(|&wanted| !rendering && key != Some(wanted) && (!r.is_pending(slot) || r.retrying(slot)))

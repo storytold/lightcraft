@@ -51,41 +51,67 @@ fn existing_dng_names(path: &str) -> Vec<PathBuf> {
     found.into_iter().map(|(_, p)| p).collect()
 }
 
-/// Write the DNG for raw file `path` (develop settings in `packet`) next to it under a free name;
-/// returns the new path. An empty `packet` writes no XMP.
-///
-/// The DNG is checked before anyone relies on it (Convert to DNG relinks the photo to it, Copy as
-/// DNG deletes the raw copy): the encoded file must decode to the same raw data, and it is
-/// written to a temp file, synced, read back identical and only then given its name — never
-/// replacing an existing file. On any failure no DNG is left behind and the raw stays in use.
-///
-/// Takes the file reader instead of the session so imports can convert on a worker thread.
-pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
-    match write_dng(file_bytes, path, packet, None)? {
-        DngFile::Written(out) | DngFile::Existing(out) => Ok(out),
+#[derive(Debug)]
+pub(crate) enum CopyDngError {
+    Changed,
+    Conversion(String),
+}
+
+/// The path of a verified raw copy may have been reused. Only give the resulting DNG the
+/// original raw's alias if the bytes supplied to the encoder really have that hash.
+pub(crate) fn write_dng_with(
+    file_bytes: Option<&crate::merge::ByteReader>,
+    path: &str,
+    expected: Option<&str>,
+) -> std::result::Result<WrittenDng, CopyDngError> {
+    let (bytes, hash) = raw_input(file_bytes, path).map_err(CopyDngError::Conversion)?;
+    if expected.is_some_and(|h| h != hash) {
+        return Err(CopyDngError::Changed);
     }
+    let (dng, _) = encode_verified_dng(bytes, path, String::new()).map_err(CopyDngError::Conversion)?;
+    write_verified_dng(path, &dng).map_err(CopyDngError::Conversion)
 }
 
-/// Where a raw's DNG came from.
-pub(crate) enum DngFile {
-    /// Newly written under a free name.
-    Written(String),
-    /// A DNG next to the raw that already holds the same raw data and sensor/colour tags; nothing was written.
-    Existing(String),
+type WrittenDng = (String, crate::media::ProbeInfo, std::fs::File);
+
+/// A matching DNG whose path is free is preferred. When every match is taken, return the first
+/// match for the caller to handle. Probe the actual bytes of a reused file, including its own hash.
+fn write_or_find_dng_for(
+    s: &Session,
+    path: &str,
+    packet: String,
+    taken: &dyn Fn(&str) -> bool,
+) -> std::result::Result<(WrittenDng, bool, String, DngImage), String> {
+    let file_bytes = s.media.file_bytes.as_ref();
+    let (bytes, input_hash) = raw_input(file_bytes, path)?;
+    let (dng, decoded) = encode_verified_dng(bytes, path, packet)?;
+    let image = DngImage::of(&decoded);
+    if let Some((existing, info)) = find_same_dng(file_bytes, path, &decoded, taken) {
+        let file = crate::read_file::open_regular(&existing).map_err(|e| format!("{existing}: {e}"))?;
+        return Ok(((existing, info, file), true, input_hash, image));
+    }
+    drop(decoded);
+    write_verified_dng(path, &dng).map(|written| (written, false, input_hash, image))
 }
 
-/// [`write_dng_with`], except that a DNG next to the raw (`<stem>.dng`, `<stem>-2.dng`…) holding the same raw data and
-/// sensor/colour tags as the one that would be written is reused instead of writing another one. Its embedded settings
-/// may be older than `packet`: the catalog is authoritative and an existing file is never replaced.
-///
-/// A matching DNG for which `taken` is false is preferred; when every match is taken, the first one is returned
-/// anyway (the caller decides what to do with it) and nothing is written.
-pub(crate) fn write_or_find_dng_for(s: &Session, path: &str, packet: String, taken: &dyn Fn(&str) -> bool) -> std::result::Result<DngFile, String> {
-    write_dng(s.media.file_bytes.as_ref(), path, packet, Some(taken))
+fn write_verified_dng(path: &str, dng: &[u8]) -> std::result::Result<WrittenDng, String> {
+    let info = crate::files::probe_bytes("converted.dng", dng)?;
+    let (out, file) = lightcraft_catalog::safe_file::write_new_unique_open(&mut dng_names(path), dng)
+        .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
+    Ok((out.to_string_lossy().to_string(), info, file))
+}
+
+pub(crate) fn converted_lens(photo: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<lightcraft_develop::EmbeddedLens> {
+    use lightcraft_develop::LensSource;
+    let stored = photo.embedded_lens.as_deref().copied();
+    stored
+        .filter(|lens| lens.source == LensSource::Chosen)
+        .or(info.embedded_lens)
+        .or_else(|| stored.filter(|lens| lens.source == LensSource::Database))
 }
 
 /// Do two decoded rasters hold the same raw data (dimensions, channels and every sample)?
-fn same_raw_samples(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
+pub(crate) fn same_raw_samples(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
     (a.width, a.height, a.cpp) == (b.width, b.height, b.cpp)
         && match (&a.data, &b.data) {
             (lightcraft_raw::RawData::U16(a), lightcraft_raw::RawData::U16(b)) => a == b,
@@ -96,11 +122,46 @@ fn same_raw_samples(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) 
         }
 }
 
+/// Keep the same evidence as `same_dng_image` for Redo without retaining the raster
+/// or depending on the original raw still being available.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DngImage {
+    tags: lightcraft_raw::RawInfo,
+    black: lightcraft_raw::BlackLevel,
+    white: Vec<f32>,
+    linearized: bool,
+    samples: lightcraft_preview::Hash128,
+}
+
+fn image_tags(raw: &lightcraft_raw::RawImage) -> lightcraft_raw::RawInfo {
+    lightcraft_raw::RawInfo { metadata: Default::default(), ..raw.info() }
+}
+
+impl DngImage {
+    pub(crate) fn of(raw: &lightcraft_raw::RawImage) -> Self {
+        let mut hash = lightcraft_preview::Hasher128::new();
+        match &raw.data {
+            lightcraft_raw::RawData::U16(data) => {
+                hash.str("u16");
+                for v in data.iter() {
+                    hash.update(&v.to_le_bytes());
+                }
+            }
+            lightcraft_raw::RawData::F32(data) => {
+                hash.str("f32");
+                for v in data.iter() {
+                    hash.update(&v.to_le_bytes());
+                }
+            }
+        }
+        Self { tags: image_tags(raw), black: raw.black.clone(), white: raw.white.clone(), linearized: raw.linearized, samples: hash.finish() }
+    }
+}
+
 /// Would two decoded DNGs develop the same: the same raw data, levels and sensor/colour tags? The metadata (and the
 /// develop settings in it) is not compared.
-fn same_dng_image(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
-    let tags = |r: &lightcraft_raw::RawImage| lightcraft_raw::RawInfo { metadata: Default::default(), ..r.info() };
-    same_raw_samples(a, b) && a.black == b.black && a.white == b.white && a.linearized == b.linearized && tags(a) == tags(b)
+pub(crate) fn same_dng_image(a: &lightcraft_raw::RawImage, b: &lightcraft_raw::RawImage) -> bool {
+    same_raw_samples(a, b) && a.black == b.black && a.white == b.white && a.linearized == b.linearized && image_tags(a) == image_tags(b)
 }
 
 /// A DNG path and its size, read once, so that comparing many paths with one costs one stat each and only paths of
@@ -154,38 +215,41 @@ fn find_same_dng(
     path: &str,
     dng: &lightcraft_raw::RawImage,
     taken: &dyn Fn(&str) -> bool,
-) -> Option<String> {
+) -> Option<(String, crate::media::ProbeInfo)> {
     let mut first_taken = None;
     for cand in existing_dng_names(path) {
         let cand = cand.to_string_lossy().to_string();
-        if Path::new(&cand) == Path::new(path) {
+        if Path::new(&cand) == Path::new(path) || !std::fs::symlink_metadata(&cand).is_ok_and(|m| m.is_file()) {
             continue;
         }
         let bytes = match file_bytes {
             Some(r) => r(&cand).ok(),
-            None => std::fs::read(&cand).ok(),
+            None => crate::read_file::read_regular(&cand, crate::read_file::MAX_MEDIA_BYTES).ok(),
         };
-        let Some(other) = bytes.and_then(|b| lightcraft_raw::decode(&b).ok()) else { continue };
-        if same_dng_image(&other, dng) {
+        let Some(bytes) = bytes else { continue };
+        let Ok(other) = lightcraft_raw::decode(&bytes) else { continue };
+        if same_dng_image(&other, dng)
+            && let Ok(info) = crate::files::probe_bytes(&cand, &bytes)
+        {
             if !taken(&cand) {
-                return Some(cand);
+                return Some((cand, info));
             }
-            first_taken.get_or_insert(cand);
+            first_taken.get_or_insert((cand, info));
         }
     }
     first_taken
 }
 
-fn write_dng(
-    file_bytes: Option<&crate::merge::ByteReader>,
-    path: &str,
-    packet: String,
-    reuse: Option<&dyn Fn(&str) -> bool>,
-) -> std::result::Result<DngFile, String> {
+fn raw_input(file_bytes: Option<&crate::merge::ByteReader>, path: &str) -> std::result::Result<(Vec<u8>, String), String> {
     let bytes = match file_bytes {
         Some(r) => r(path)?,
-        None => std::fs::read(path).map_err(|e| format!("{path}: {e}"))?,
+        None => crate::read_file::read_regular(path, crate::read_file::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?,
     };
+    let input_hash = lightcraft_preview::hash_bytes(&bytes).to_string();
+    Ok((bytes, input_hash))
+}
+
+fn encode_verified_dng(bytes: Vec<u8>, path: &str, packet: String) -> std::result::Result<(Vec<u8>, lightcraft_raw::RawImage), String> {
     let mut raw = lightcraft_raw::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
     crate::camera_preview::with_starting_colour(&mut raw, &bytes);
     drop(bytes);
@@ -195,27 +259,29 @@ fn write_dng(
     if !same_raw_samples(&back, &raw) {
         return Err(format!("{path}: the DNG written for it doesn't hold the same raw data; the raw is kept"));
     }
-    drop(raw);
-    // compared with what would be written, not with the raw: writing a DNG may restate its tags
-    if let Some(taken) = reuse
-        && let Some(existing) = find_same_dng(file_bytes, path, &back, taken)
-    {
-        return Ok(DngFile::Existing(existing));
-    }
-    drop(back);
-    let out = lightcraft_catalog::safe_file::write_new_unique(&mut dng_names(path), &dng)
-        .map_err(|e| format!("{path}: could not write its DNG ({e}); the raw is kept"))?;
-    Ok(DngFile::Written(out.to_string_lossy().to_string()))
+    Ok((dng, back))
+}
+
+/// Keep the relinks and any Local removals together until the batch's final verification.
+struct PlannedConversion {
+    id: lightcraft_catalog::PhotoId,
+    original: String,
+    dng: DngRef,
+    reused: bool,
+    input_hash: String,
+    input_stamp: Option<crate::import::RestoreStamp>,
+    output_hash: String,
+    image: std::sync::Arc<DngImage>,
+    output: crate::import::CopyOutput,
+    ops: Vec<Op>,
 }
 
 fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.convertToDng";
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<_> = s.targets(p)?.into_iter().filter(|id| seen.insert(*id)).collect();
-    let mut ops = Vec::new();
-    let mut converted = Vec::new();
-    // the DNGs converted to so far in this batch
-    let mut batch: Vec<DngRef> = Vec::new();
+    let mut prepared = false;
+    let mut batch: Vec<PlannedConversion> = Vec::new();
     // the catalog's photos on DNGs, listed (and their sizes read) once, when a DNG is first reused; the catalog does
     // not change until the batch is committed
     let holders = std::cell::OnceCell::new();
@@ -239,6 +305,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             ]));
             continue;
         }
+        if !prepared {
+            s.prepare_dng_save()?;
+            prepared = true;
+        }
         let packet = s.sidecar_packet_of(&ph);
         // A record of any photo in the library, a deleted one too (restoring it must not leave two photos on one
         // file), or a deleted record of only having browsed it in Local (restoring that one would do the same),
@@ -250,16 +320,14 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 .any(|o| (!o.local || o.deleted) && o.id != id && o.copy_of != Some(id) && o.dng.same_file_as(dng))
         };
         // earlier in this batch (nothing is committed yet)
-        let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.same_file_as(dng));
+        let held_in_batch = |dng: &DngRef| batch.iter().any(|b| b.dng.same_file_as(dng));
+        let input_stamp = crate::import::restore_stamp(path);
         match write_or_find_dng_for(s, path, packet, &|dng| {
             let dng = DngRef::new(dng);
             held_in_library(&dng) || held_in_batch(&dng)
         }) {
-            Ok(file) => {
-                let (out, reused) = match file {
-                    DngFile::Written(out) => (out, false),
-                    DngFile::Existing(out) => (out, true),
-                };
+            Ok(((out, info, file), reused, input_hash, image)) => {
+                let mut ops = Vec::new();
                 let file_name = Path::new(&out).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 let out_ref = DngRef::new(&out);
                 // another photo uses it already
@@ -291,47 +359,112 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     ops.extend(local.untouched.into_iter().map(|id| Op::RemovePhoto { id }));
                 }
-                // the DNG's length, not the raw's, is on record: a folder scan compares the file on disk with it
-                let dng_size = std::fs::metadata(&out).map(|m| m.len()).ok();
-                // virtual copies of this photo follow it to the DNG
-                let mut relinked = Vec::new();
-                for c in s.catalog.photos().filter(|c| c.copy_of == Some(id)) {
-                    relinked.push(c.id);
-                    ops.push(Op::Relink {
-                        id: c.id,
-                        file_name: file_name.clone(),
-                        source: Source::File { path: out.clone() },
-                        format: Some("DNG".into()),
-                        kind: Some(lightcraft_catalog::MediaKind::Raw),
-                    });
-                    ops.extend(dng_size.and_then(|n| size_op(c, n)));
-                    // a DNG edits in Kelvin: the raw's stored scale does not follow
-                    ops.extend(c.source_relative_wb.map(|_| Op::SetSourceWb { id: c.id, wb: c.as_shot_wb, relative: None }));
+                let Some(output_hash) = info.content_hash.clone() else {
+                    skipped.push(json!([id.0, format!("its DNG {file_name} could not be verified")]));
+                    continue;
+                };
+                let output = crate::import::CopyOutput::new(file, Some(&output_hash), &out);
+                relink_converted_source(&s.catalog, &ph, &out, &file_name, &info, &mut ops);
+                // A physical Duplicate deliberately does not claim another import of the original.
+                if input_hash != output_hash && !ph.content_hash.as_deref().is_some_and(|h| h.contains(":dup")) {
+                    ops.push(Op::SetDngOrigin { id, origin: Some(Box::new((input_hash.clone(), output_hash.clone()))) });
                 }
-                ops.push(Op::Relink {
+                batch.push(PlannedConversion {
                     id,
-                    file_name,
-                    source: Source::File { path: out.clone() },
-                    format: Some("DNG".into()),
-                    kind: Some(lightcraft_catalog::MediaKind::Raw),
+                    original: path.clone(),
+                    dng: out_ref,
+                    reused,
+                    input_hash,
+                    input_stamp,
+                    output_hash,
+                    image: std::sync::Arc::new(image),
+                    output,
+                    ops,
                 });
-                ops.extend(dng_size.and_then(|n| size_op(&ph, n)));
-                ops.extend(ph.source_relative_wb.map(|_| Op::SetSourceWb { id, wb: ph.as_shot_wb, relative: None }));
-                relinked.push(id);
-                // the DNG is another file than the one a lens lookup remembered finding nothing in (the decode the
-                // lookup reads may differ): the photos pointed at it are looked up again
-                ops.extend(clear_lens_stamps(&s.catalog, relinked));
-                converted.push(json!({"id": id.0, "path": out, "original": path, "reused": reused}));
-                batch.push(out_ref);
             }
             Err(e) => skipped.push(json!([id.0, e])),
         }
     }
+    let mut ops = Vec::new();
+    let mut converted = Vec::new();
+    let mut verified = std::collections::HashMap::new();
+    // A changed stamp can require an expensive read. Finish all such reads
+    // before checking the whole batch again with only metadata lookups.
+    let stamps: Vec<_> = batch
+        .iter()
+        .map(|plan| {
+            let path = &plan.dng.path;
+            crate::import::copy_path_stamp(path).filter(|_| plan.output.is_current(path, Some(&plan.output_hash)))
+        })
+        .collect();
+    for (plan, stamp) in batch.iter_mut().zip(stamps) {
+        let Some(output_stamp) = stamp.filter(|stamp| crate::import::copy_path_stamp(&plan.dng.path) == Some(*stamp)) else {
+            skipped.push(json!([plan.id.0, format!("{} changed before conversion could be committed", plan.dng.path)]));
+            continue;
+        };
+        for op in &plan.ops {
+            if let Op::Relink { id, .. } = op
+                && let Some(previous) = s.catalog.photo(*id)
+            {
+                // A stale RAW hash rules out reusing faces, but Redo still
+                // has to check the destination against the verified DNG.
+                let input = plan.input_stamp.filter(|_| super::missing::stored_hash(previous).is_none_or(|h| h == plan.input_hash));
+                verified.insert(
+                    *id,
+                    crate::ConversionProof {
+                        raw: plan.original.clone(),
+                        before: input,
+                        after: output_stamp,
+                        hash: plan.output_hash.clone(),
+                        image: plan.image.clone(),
+                    },
+                );
+            }
+        }
+        converted.push(json!({"id": plan.id.0, "path": plan.dng.path, "original": plan.original, "reused": plan.reused}));
+        ops.append(&mut plan.ops);
+    }
     if !ops.is_empty() {
         let n = converted.len();
-        s.commit(&format!("Convert {n} Photo{} to DNG", if n == 1 { "" } else { "s" }), Op::Batch { ops }).map_err(|e| bad(C, e.to_string()))?;
+        s.commit_lossless_conversion(&format!("Convert {n} Photo{} to DNG", if n == 1 { "" } else { "s" }), Op::Batch { ops }, verified)
+            .map_err(|e| bad(C, e.to_string()))?;
     }
     Ok(json!({"converted": converted, "skipped": skipped}))
+}
+
+fn relink_converted_source(
+    catalog: &lightcraft_catalog::Catalog,
+    photo: &lightcraft_catalog::Photo,
+    path: &str,
+    file_name: &str,
+    info: &crate::media::ProbeInfo,
+    ops: &mut Vec<Op>,
+) {
+    // Independently relinked copies keep their own source.
+    let mut relinked = Vec::new();
+    for copy in catalog
+        .photos()
+        .filter(|copy| copy.copy_of == Some(photo.id) && shares_reload_source(copy, photo))
+        .map(|copy| copy.as_ref())
+        .chain(std::iter::once(photo))
+    {
+        relinked.push(copy.id);
+        ops.push(Op::Relink {
+            id: copy.id,
+            file_name: file_name.into(),
+            source: Source::File { path: path.into() },
+            format: Some(info.format.clone()),
+            kind: Some(info.kind),
+        });
+        ops.extend(content_facts_op(copy.id, copy, &info.format, info));
+        ops.extend(reload_wb_op(copy, info, &info.meta.camera, false));
+        let lens = converted_lens(copy, info);
+        if lens.as_ref() != copy.embedded_lens.as_deref() {
+            ops.push(Op::SetEmbeddedLens { id: copy.id, lens: lens.map(Box::new) });
+        }
+    }
+    // A lens lookup may obtain different facts from the converted file.
+    ops.extend(clear_lens_stamps(catalog, relinked));
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -474,20 +607,6 @@ fn stack_on_top(s: &mut Session, copy: u64, original: u64) {
     if let Err(e) = s.execute("stack.group", &json!({"ids": [copy, original], "top": copy, "collapsed": false})) {
         log::warn!("the edit copy was added but not stacked with its original: {e}");
     }
-}
-
-/// The op that records `file_size` as `ph`'s file's length, everything else about its content kept, or `None` when it
-/// already is.
-fn size_op(ph: &lightcraft_catalog::Photo, file_size: u64) -> Option<Op> {
-    (ph.file_size != file_size).then(|| Op::SetContent {
-        id: ph.id,
-        width: ph.width,
-        height: ph.height,
-        file_size,
-        content_hash: ph.content_hash.clone(),
-        preview_only: ph.preview_only.clone(),
-        preview_checked: ph.preview_checked.clone(),
-    })
 }
 
 /// The op that brings a photo up to date with what its file is now (`info`, a fresh probe), or
@@ -697,7 +816,7 @@ pub(crate) fn reload_ops(
 ) {
     let Some(ph) = cat.photo(id) else { return };
     let mut lookup_changed = false;
-    let mut stamped = Vec::new();
+    let mut clear_misses = Vec::new();
     // Only current same-file family members share a probe.
     for c in targets.into_iter().filter_map(|id| cat.photo(id)).filter(|c| shares_reload_source(c, ph)) {
         let metadata = if metadata_target(c.id) {
@@ -718,9 +837,7 @@ pub(crate) fn reload_ops(
         let wb = reload_wb_op(c, info, camera, true);
         let lens = lens_ops(c.id, c, info);
         lookup_changed |= file_changed(c, info) || !lens.is_empty() || lookup_meta_changed(c, &metadata);
-        if !c.lens_checked.is_empty() {
-            stamped.push(c.id);
-        }
+        clear_misses.extend(clear_lens_miss(c));
         let before = ops.len();
         ops.extend(content_op(c.id, c, info).into_iter().chain(metadata).chain(lens).chain(wb));
         if ops.len() != before {
@@ -730,7 +847,7 @@ pub(crate) fn reload_ops(
     // A changed lookup input makes every remembered miss for this read's file stale.
     // Clearing the stamp alone does not count as reloading a photo.
     if lookup_changed {
-        ops.extend(stamped.into_iter().map(|id| Op::SetLensChecked { id, checked: String::new() }));
+        ops.extend(clear_misses);
     }
 }
 
@@ -769,14 +886,15 @@ pub(crate) fn file_changed(ph: &lightcraft_catalog::Photo, info: &crate::media::
 
 /// The ops that drop the remembered lens miss ([`lightcraft_catalog::Photo::lens_checked`]) of each photo of `ids`
 /// and of the photos that refer to the same file ([`file_family`]), for a step that points them at a file not
-/// confirmed to have the same content. Each photo once; photos without a stamp get none.
+/// confirmed to have the same content. Each photo once; pending database replacements stay queued.
 pub(crate) fn clear_lens_stamps(cat: &lightcraft_catalog::Catalog, ids: impl IntoIterator<Item = lightcraft_catalog::PhotoId>) -> Vec<Op> {
     let mut seen = std::collections::HashSet::new();
-    ids.into_iter()
-        .flat_map(|id| file_family(cat, id))
-        .filter(|m| cat.photo(*m).is_some_and(|p| !p.lens_checked.is_empty()) && seen.insert(*m))
-        .map(|id| Op::SetLensChecked { id, checked: String::new() })
-        .collect()
+    ids.into_iter().flat_map(|id| file_family(cat, id)).filter(|m| seen.insert(*m)).filter_map(|id| clear_lens_miss(cat.photo(id)?)).collect()
+}
+
+fn clear_lens_miss(p: &lightcraft_catalog::Photo) -> Option<Op> {
+    let checked = super::lens_refresh::without_lens_miss(&p.lens_checked)?;
+    Some(Op::SetLensChecked { id: p.id, checked })
 }
 
 /// Copies share probe results only while both the family and the actual file agree.

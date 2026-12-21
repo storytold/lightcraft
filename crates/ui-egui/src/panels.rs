@@ -287,6 +287,8 @@ fn toast_layout(
     let foreground = foreground.gamma_multiply(fade);
     let background = background.gamma_multiply(fade);
     let galley = ctx.fonts_mut(|f| {
+        // an exact size, not a role: the toast floats over the photo and is read at a glance, so it stays a step
+        // larger than the panels' body text
         let font = t.font(TOAST_FONT);
         let full = f.layout(text, font.clone(), foreground, wrap);
         if full.size().y + TOAST_PAD_Y <= canvas.height() {

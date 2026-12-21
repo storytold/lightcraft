@@ -562,43 +562,56 @@ pub(crate) enum Picked {
 /// They go above the box where the window has no room for them under it. Returns the offer
 /// clicked and where the offers were drawn.
 pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at: Option<&str>) -> (Option<Picked>, egui::Rect) {
+    use egui::emath::GuiRounding as _;
     use egui::{Align2, Sense, vec2};
     use lightcraft_catalog::keywords::SEP;
+    const ROW_HEIGHT: f32 = 24.0;
     let t = Tokens::get(ui.ctx());
     let mut picked = None;
     let width = (below.width() - 10.0).max(60.0);
-    // under the box, or over it where the window has more room there; as many lines as fit that
-    // side, so that the offers never cover the box (the highlighted one is always among them)
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+    let frame = egui::Frame::popup(ui.style()).inner_margin(space.pad.chip);
+    let frame_margin = frame.total_margin().sum();
+    let field_gap = space.gap.tight;
+    let divider_gap = space.gap.inline.round_ui();
+    let divider_height = Divider::horizontal().measure_in(ui, craft::behavior::Proposal::Width(width)).y;
     let window = ui.ctx().content_rect();
     let create = usize::from(offers.create.is_some());
-    let fits = |room: f32| {
-        let lines = (room - 2.0 - if create > 0 && !offers.keywords.is_empty() { 17.0 } else { 10.0 }) / 24.0;
-        if lines.is_finite() && lines >= 1.0 { lines as usize } else { 0 }
+    let wanted = offers.keywords.len() + create;
+    let height = |rows: usize| {
+        // Create shares a divider with the matching keywords only when both are shown.
+        let separator = if create == 1 && rows > 1 { divider_height + 2.0 * divider_gap } else { 0.0 };
+        frame_margin.y + rows as f32 * ROW_HEIGHT + separator
     };
-    let wanted = offers.keywords.len().saturating_add(create);
+    let fits = |room: f32| (1..=wanted).rev().find(|&rows| height(rows) + field_gap <= room).unwrap_or(0);
     let (under, above) = (fits(window.bottom() - below.bottom()), fits(below.top() - window.top()));
-    let over = under < wanted && above > under;
-    let room = (if over { above } else { under }).clamp(1, wanted.max(1));
+    let over = above > under;
+    let rows = above.max(under);
+    if rows == 0 {
+        return (None, egui::Rect::NOTHING);
+    }
     // the keywords shown: those up to the highlighted one when not all fit
-    let count = room.saturating_sub(create).min(offers.keywords.len());
+    let count = rows - create;
     let lit = at.and_then(|k| offers.keywords.iter().position(|x| x == k));
     let first = lit.map_or(0, |a| a.saturating_add(1).saturating_sub(count)).min(offers.keywords.len().saturating_sub(count));
     let listed = offers.keywords.iter().skip(first).take(count);
-    let area = egui::Area::new(egui::Id::unique("keyword-offers")).order(egui::Order::Foreground).constrain(true);
+    let area = egui::Area::new(egui::Id::unique("keyword-offers"))
+        .order(egui::Order::Foreground)
+        .default_size(vec2(width + frame_margin.x, height(rows)))
+        .max_height_from_constrain(true);
     let area = if over {
-        area.pivot(Align2::LEFT_BOTTOM).fixed_pos(below.left_top() - vec2(0.0, 2.0))
+        area.pivot(Align2::LEFT_BOTTOM).fixed_pos(below.left_top() - vec2(0.0, field_gap))
     } else {
-        area.fixed_pos(below.left_bottom() + vec2(0.0, 2.0))
+        area.fixed_pos(below.left_bottom() + vec2(0.0, field_gap))
     };
-    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
     let shown = area.show(ui.ctx(), |ui| {
-        egui::Frame::popup(ui.style()).inner_margin(space.pad.chip).show(ui, |ui| {
+        frame.show(ui, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
             // a line: the keyword's own name, then (dimmer, cut from the front) where it is; the framework's
             // push button, as wide as the offers, whose text starts at its edge
             let line = |ui: &mut egui::Ui, id: egui::Id, name: &str, place: &str, said: &str, lit: bool, tip: Option<String>| {
-                let (r, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
+                let (r, _) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
                 let shown_name = chip_label(name, false, width - 16.0, |s| {
                     ui.painter().layout_no_wrap(s.to_string(), Tokens::role(ui, TypeRole::Body), t.text).size().x
                 });
@@ -628,9 +641,10 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
             }
             if let Some(new) = &offers.create {
                 if count > 0 {
-                    ui.add_space(space.gap.inline);
-                    Divider::horizontal().show(ui);
-                    ui.add_space(space.gap.inline);
+                    ui.add_space(divider_gap);
+                    let (divider, _) = ui.allocate_exact_size(vec2(width, divider_height), Sense::hover());
+                    Divider::horizontal().show_at(ui, divider);
+                    ui.add_space(divider_gap);
                 }
                 let (place, name) = new.rsplit_once(SEP).unwrap_or(("", new));
                 let whole = new.replace(SEP, " › ");
@@ -654,9 +668,9 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
                     }
                 }
             }
-        });
+        })
     });
-    (picked, shown.response.rect)
+    (picked, shown.inner.response.rect)
 }
 
 /// Keywords of the selection that are inside the same keyword, as the grouped box shows them.
@@ -1313,6 +1327,28 @@ mod tests {
         assert_eq!(offers(&c, &[], "harbour").create.as_deref(), Some("Inbox|harbour"));
         assert_eq!(offers(&c, &[], "a|b").create.as_deref(), Some("a|b"), "a path typed whole goes where it says");
         assert!(offers(&c, &[], "p").keywords.len() <= OFFERS);
+    }
+
+    #[test]
+    fn keyword_popup_moves_above_when_its_frame_or_divider_does_not_fit_below() {
+        check_popup_above(Vec::new(), 36.0);
+        check_popup_above(vec!["Harbour lights".to_owned()], 82.0);
+    }
+
+    fn check_popup_above(keywords: Vec<String>, below: f32) {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.visuals.window_stroke.width = 12.0);
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 132.0 + below));
+        let field = egui::Rect::from_min_size(egui::pos2(24.0, 120.0), egui::vec2(160.0, 12.0));
+        let offers = Offers { keywords, create: Some("Harbour".to_owned()) };
+        let mut popup = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect: Some(window), ..Default::default() }, |ui| {
+                popup = offers_below(ui, field, &offers, None).1;
+            });
+        }
+        assert!(popup.is_positive() && window.contains_rect(popup), "{popup:?}");
+        assert!(popup.bottom() <= field.top(), "{popup:?} overlaps or is below {field:?}");
     }
 
     /// A keyword two photos spell differently is offered once.

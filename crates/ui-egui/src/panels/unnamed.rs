@@ -304,11 +304,19 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
     } else {
         "Click faces to select them, Shift-click for a range, then type a name.".to_string()
     };
-    let line = p.text(pos2(at.x, at.y + 24.0), Align2::LEFT_CENTER, &sub, Tokens::role(ui, TypeRole::Body), t.text_dim);
+    let select_all = (!list.faces.is_empty() && !waiting).then(|| Rect::from_min_size(pos2(right - 130.0, at.y + 12.0), vec2(130.0, 22.0)));
+    let font = Tokens::role(ui, TypeRole::Body);
+    let status_right = select_all.map_or(right, |r| r.left() - craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline).max(at.x);
+    let status = super::people::fit(p, &sub, font.clone(), status_right - at.x);
+    let clip = Rect::from_min_max(pos2(at.x, p.clip_rect().top()), pos2(status_right, p.clip_rect().bottom()));
+    let line = p.with_clip_rect(clip).text(pos2(at.x, at.y + 24.0), Align2::LEFT_CENTER, &status, font, t.text_dim);
     if real {
         // the line is painted: this puts what it says in the accessibility tree
-        ui.interact(line, ui.scope_id().with("unnamed-status"), egui::Sense::hover())
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &sub));
+        let response = ui.interact(line.intersect(clip), ui.scope_id().with("unnamed-status"), egui::Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &sub));
+        if status != sub {
+            response.on_hover_text(&sub);
+        }
     }
     if !list.ready && list.faces.is_empty() {
         let r = Rect::from_min_size(pos2(at.x, at.y + 38.0), vec2(120.0, 22.0));
@@ -319,8 +327,7 @@ pub fn section_header(app: &mut LightcraftApp, ui: &mut egui::Ui, list: &Unnamed
         if real && b.clicked() {
             let _ = app.run("app.settings", json!({"tab": "faces"}));
         }
-    } else if !list.faces.is_empty() && !waiting {
-        let r = Rect::from_min_size(pos2(right - 130.0, at.y + 12.0), vec2(130.0, 22.0));
+    } else if let Some(r) = select_all {
         let all = app.ui.unnamed_selected.len() == list.faces.len();
         let b = Button::new(crate::i18n::tr(if all { "Select none" } else { "Select all" }))
             .id_salt("unnamed:selectAll")
