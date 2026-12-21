@@ -959,13 +959,21 @@ impl Session {
         }
     }
 
-    /// Keep a displaced build for [`Session::take_unreported_builds`], evicting the oldest at capacity.
+    /// Keep the 16 newest displaced builds in each state, finished and draining.
     pub(crate) fn keep_unreported_build(&mut self, build: std::sync::Arc<cmd::previews::PreviewBuild>) {
         const KEEP: usize = 16;
-        if self.unreported_builds.len() >= KEEP {
-            self.unreported_builds.remove(0);
-        }
         self.unreported_builds.push(build);
+        let mut finished_slots = KEEP;
+        let mut draining_slots = KEEP;
+        for index in (0..self.unreported_builds.len()).rev() {
+            let finished = self.unreported_builds[index].finished.load(std::sync::atomic::Ordering::Acquire);
+            let remaining = if finished { &mut finished_slots } else { &mut draining_slots };
+            if *remaining == 0 {
+                self.unreported_builds.remove(index);
+            } else {
+                *remaining -= 1;
+            }
+        }
     }
 
     /// Take finished displaced builds once, in queue order. Builds still draining stay queued. The frontend announces

@@ -41,8 +41,9 @@ pub struct PreviewBuild {
     pub skipped: AtomicUsize,
     /// Photos left alone because another job was building them at that moment.
     pub shared: AtomicUsize,
-    /// Started by the background preparation ([`crate::prep`]): it yields to the photo on screen,
-    /// and a build the user (or an import) asks for replaces it.
+    /// Started by an automatic preparation plan. Explicit requests can also use background pacing.
+    pub automatic: bool,
+    /// Yield to the photo on screen and to foreground build requests.
     pub background: bool,
     /// Face-scan admission and the lanes finishing work already admitted.
     pub(crate) scan_hold: Mutex<ScanHold>,
@@ -908,7 +909,7 @@ fn launch_build(
     let order = jobs.iter().map(|j| j.0).collect();
     let (adopted_task, cancel) = adopted.map_or_else(|| (None, Arc::default()), |(task, cancel)| (Some(task), cancel));
     #[cfg_attr(not(test), allow(unused_mut))]
-    let mut build_state = PreviewBuild { total: jobs.len(), background, order, cancel, ..Default::default() };
+    let mut build_state = PreviewBuild { total: jobs.len(), automatic: adopted_task.is_some(), background, order, cancel, ..Default::default() };
     #[cfg(test)]
     {
         build_state.gate = launch.gate;
@@ -1433,8 +1434,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("library.cancelPreviews", "Cancel Preview Build", [], None, "{}", always, |s, _| {
             // Choose one target before signalling the worker, which can finish immediately.
-            if let Some(b) = s.preview_build.as_ref().filter(|b| b.running()) {
-                b.cancel.store(true, Ordering::Relaxed);
+            if let Some(b) = s.preview_build.as_ref().filter(|b| b.running()).cloned() {
+                s.cancel_preview_build(&b);
             } else {
                 s.cancel_prep_plan();
             }

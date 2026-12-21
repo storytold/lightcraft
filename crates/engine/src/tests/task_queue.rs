@@ -304,6 +304,33 @@ fn explicit_takeover_keeps_a_draining_builds_failures_until_it_finishes() {
     }
 }
 
+#[test]
+fn displaced_builds_keep_separate_finished_and_draining_capacity() {
+    let mut s = Session::new();
+    let builds: Vec<_> = (0..34).map(|total| Arc::new(PreviewBuild { total, ..Default::default() })).collect();
+    // Queue 16 finished builds and 17 draining builds, so the oldest draining build is evicted.
+    for build in &builds[..33] {
+        build.finished.store(build.total < 16, Ordering::Release);
+        s.keep_unreported_build(build.clone());
+    }
+
+    // Two retained builds finish before the next insertion and displace the two oldest finished results.
+    for build in &builds[17..19] {
+        build.finished.store(true, Ordering::Release);
+    }
+    s.keep_unreported_build(builds[33].clone());
+
+    let report_totals = |s: &mut Session| s.take_unreported_builds().into_iter().map(|build| build.total).collect::<Vec<_>>();
+    assert_eq!(report_totals(&mut s), (2..16).chain(17..19).collect::<Vec<_>>());
+    assert!(report_totals(&mut s).is_empty());
+
+    for build in &builds[16..] {
+        build.finished.store(true, Ordering::Release);
+    }
+    assert_eq!(report_totals(&mut s), (19..34).collect::<Vec<_>>());
+    assert!(report_totals(&mut s).is_empty());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn worker_spawn_failures_leave_the_current_result_available_once() {

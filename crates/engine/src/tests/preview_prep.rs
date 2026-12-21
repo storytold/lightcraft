@@ -1187,13 +1187,61 @@ fn hiding_an_active_build_stops_it_and_honors_cancellation_while_it_drains() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn restoring_cancels_obsolete_work_in_a_draining_build() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for (change_view, start_edge, restore_edge) in [(false, 300, 500), (true, 300, 300), (false, 0, 0)] {
+        let (mut s, root, mut ids) = library("prep-hidden-obsolete", 4);
+        s.prep.edge = start_edge;
+        s.loupe_edge = 2048;
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1), "an admitted photo keeps the worker draining");
+        s.defer_prep(mode);
+        if change_view {
+            let id = ids.pop().unwrap();
+            s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+        }
+        s.prep.edge = restore_edge;
+        s.loupe_edge = 3000;
+
+        s.prep_tick(mode, None, false);
+        assert!(build.cancel.load(Ordering::Relaxed), "restoring cancels the obsolete jobs");
+        assert!(build.deferred_for_visibility() && same_build(&s, &build), "the old worker is still draining");
+        drop(gate);
+        assert!(wait_finished(&build));
+        assert_eq!(build.done.load(Ordering::Relaxed), 0, "the stopped worker skips its next render job");
+
+        s.prep_tick(mode, None, false);
+        let resumed = s.preview_build.as_ref().filter(|b| !std::sync::Arc::ptr_eq(b, &build)).expect("the grid resumes with current jobs");
+        assert!(wait_finished(resumed));
+        assert_eq!(resumed.done.load(Ordering::Relaxed), ids.len());
+        assert_eq!(resumed.failed.load(Ordering::Relaxed), 0);
+        let photo = s.catalog.photo(ids[0]).unwrap().clone();
+        let key = s.view_key(&photo, true);
+        let (w, h) = s.media.rendered.disk().unwrap().dims(key).unwrap();
+        assert_eq!(w.max(h), if restore_edge == 0 { 600 } else { restore_edge });
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn disabling_automatic_preparation_cancels_hidden_work_without_resuming_in_the_grid() {
     use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
 
     let mode = crate::prep::Mode::Library;
-    for (defer_first, user_cancel, settings) in
-        [(false, false, json!({"previews": false})), (true, false, json!({"scope": "onScreen"})), (true, true, json!({"previews": false}))]
-    {
+    for (defer_first, cancel_before_settings, cancel_after_settings, settings) in [
+        (false, false, false, json!({"previews": false})),
+        (true, false, false, json!({"scope": "onScreen"})),
+        (true, true, false, json!({"previews": false})),
+        (false, false, true, json!({"previews": false})),
+        (true, false, true, json!({"scope": "onScreen"})),
+    ] {
         let (mut s, root, ids) = library("prep-hidden-disabled", 4);
         let original = s.prep_settings();
         let gate = ReleaseOnDrop(PreviewGate::new());
@@ -1205,7 +1253,7 @@ fn disabling_automatic_preparation_cancels_hidden_work_without_resuming_in_the_g
             s.defer_prep(mode);
             assert!(build.deferred_for_visibility() && !build.cancel.load(Ordering::Relaxed));
         }
-        if user_cancel {
+        if cancel_before_settings {
             s.execute("library.cancelPreviews", &json!({})).unwrap();
         }
 
@@ -1216,6 +1264,10 @@ fn disabling_automatic_preparation_cancels_hidden_work_without_resuming_in_the_g
             s.defer_prep(mode);
         }
         assert!(build.cancel.load(Ordering::Relaxed), "the settings change cancels on the next tick");
+        if cancel_after_settings {
+            assert!(build.running(), "the settings-stopped build is still draining");
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+        }
         drop(gate);
         assert!(wait_finished(&build));
         s.prep_tick(mode, None, false);
@@ -1224,8 +1276,8 @@ fn disabling_automatic_preparation_cancels_hidden_work_without_resuming_in_the_g
         s.prep_tick(mode, None, false);
         assert!(same_build(&s, &build) && !s.prep_planning(), "re-enabling in the grid does not resume cancelled work");
         step_through(&mut s, &ids, mode);
-        if user_cancel {
-            assert!(same_build(&s, &build), "the earlier user stop still holds after re-enabling");
+        if cancel_before_settings || cancel_after_settings {
+            assert!(same_build(&s, &build), "the user stop still holds after re-enabling");
         } else {
             let next = s.preview_build.as_ref().filter(|next| !std::sync::Arc::ptr_eq(next, &build)).expect("preparation restarts in the loupe");
             assert!(wait_finished(next));
@@ -1233,6 +1285,44 @@ fn disabling_automatic_preparation_cancels_hidden_work_without_resuming_in_the_g
         drop(s);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelling_an_explicit_build_leaves_settings_stopped_preparation_eligible() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, ids) = library("prep-disabled-explicit-cancel", 4);
+    let mode = crate::prep::Mode::Library;
+    s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids_json(&ids[..3]), "rating": 3})).unwrap();
+    let original = s.prep_settings();
+    let auto_gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(auto_gate.0.clone());
+    step_through(&mut s, &ids, mode);
+    let auto = s.preview_build.clone().expect("preparation started");
+    assert!(auto_gate.0.wait_entered(1));
+    s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"previews": false}}})).unwrap();
+    s.defer_prep(mode);
+    assert!(auto.cancel.load(Ordering::Relaxed));
+
+    let explicit_gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(explicit_gate.0.clone());
+    s.execute("library.buildPreviews", &json!({"ids": [ids[3].0]})).unwrap();
+    let explicit = s.preview_build.clone().expect("the requested build started");
+    assert!(!same_build(&s, &auto) && explicit_gate.0.wait_entered(1));
+    s.execute("library.cancelPreviews", &json!({})).unwrap();
+    assert!(explicit.cancel.load(Ordering::Relaxed));
+    drop(explicit_gate);
+    drop(auto_gate);
+    assert!(wait_finished(&auto) && wait_finished(&explicit));
+
+    s.set_prep_settings(original, false).unwrap();
+    step_through(&mut s, &ids, mode);
+    let resumed = s.preview_build.as_ref().filter(|b| b.background).expect("automatic preparation is still eligible");
+    assert!(wait_finished(resumed) && all_built(&mut s, &ids[..3]));
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(not(target_arch = "wasm32"))]

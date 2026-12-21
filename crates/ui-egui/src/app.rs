@@ -791,14 +791,14 @@ impl LightcraftApp {
         }
     }
 
-    /// A cancelled build or one interrupted by visibility deferral only reports failures.
+    /// Interrupted automatic builds only report failures. Explicit builds also report progress when stopped.
     fn build_message(b: &lightcraft_engine::cmd::previews::PreviewBuild) -> Option<String> {
         use std::sync::atomic::Ordering;
         let done = b.done.load(Ordering::Relaxed);
         let failed = b.failed.load(Ordering::Relaxed);
         let error = b.error();
-        let interrupted = b.cancel.load(Ordering::Relaxed) || (b.deferred_for_visibility() && done < b.total);
-        if interrupted && error.is_none() {
+        let cancelled = b.cancel.load(Ordering::Relaxed);
+        if b.automatic && done < b.total && (cancelled || b.deferred_for_visibility()) && error.is_none() {
             return (failed > 0).then(|| {
                 let plural = crate::i18n::plural_s(failed);
                 crate::i18n::tr_format!("Couldn't render previews for {failed} photo{plural}", failed = failed, plural = plural)
@@ -809,6 +809,10 @@ impl LightcraftApp {
             (Some(e), what) => {
                 let what = crate::i18n::tr(if what.is_empty() { "previews" } else { what });
                 crate::i18n::tr_format!("{what}: {e}", what = what, e = e)
+            }
+            (None, what) if cancelled && done < b.total => {
+                let what = crate::i18n::tr(if what.is_empty() { "previews" } else { what });
+                crate::i18n::tr_format!("Stopped ({what}): {done} photo{plural} processed", what = what, done = done, plural = plural)
             }
             (None, "") => crate::i18n::tr_format!("Previews ready for {done} photo{plural}", done = done, plural = plural),
             (None, what) => {

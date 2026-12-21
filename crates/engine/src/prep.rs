@@ -223,6 +223,8 @@ pub struct PrepState {
     /// it in, which holds whatever the size.
     started_for: Option<(u64, usize)>,
     declined_for: Option<u64>,
+    /// The view's signature while a build stopped by settings drains.
+    settings_stopped_for: Option<u64>,
     /// A build that couldn't start: the view (its signature) and when it may try again.
     pub retry_at: Option<(u64, web_time::Instant)>,
     /// The long edge (px) the frontend builds standard previews at (its Build Standard-Sized
@@ -798,14 +800,14 @@ impl Session {
         if !wanted {
             // Leave the view attached if the user stopped the build first.
             if !build.cancel.swap(true, Ordering::Relaxed) {
-                self.prep.started_for = None;
+                self.prep.settings_stopped_for = self.prep.started_for.take().map(|(sig, _)| sig);
             }
         } else if hidden {
             // Already admitted photos can finish. The task's row wakes the app when it goes away.
             if !build.cancel.load(Ordering::Relaxed) && !build.deferred_for_visibility.swap(true, Ordering::Relaxed) {
                 self.prep.deferred = self.prep.started_for.zip(self.prep.started_view).map(|((sig, _), view)| Deferred { sig, view });
             }
-        } else if !build.deferred_for_visibility() {
+        } else {
             self.update_prep_build(&build, scope, at, backward);
         }
         true
@@ -814,6 +816,7 @@ impl Session {
     /// Record a completed view or preserve eligibility for interrupted work.
     fn finish_prep_build(&mut self, b: &Arc<PreviewBuild>, wanted: bool) {
         self.prep.build = None;
+        self.prep.settings_stopped_for = None;
         // (taken whatever the end was, so it never reaches a later build)
         let pending = self.prep.pending.take();
         let mine = self.preview_build.as_ref().is_some_and(|p| Arc::ptr_eq(p, b));
@@ -866,7 +869,8 @@ impl Session {
 
     fn update_prep_build(&mut self, build: &Arc<PreviewBuild>, scope: Scope, at: Option<PhotoId>, backward: bool) {
         // Hold before checking the view, and only release a worker whose jobs are still current.
-        let scanning = self.face_scan_running();
+        let draining = build.deferred_for_visibility();
+        let scanning = !draining && self.face_scan_running();
         if scanning {
             build.set_scan_hold(true);
         }
@@ -874,9 +878,15 @@ impl Session {
         // ones wanted. (One already stopping, from its row say, keeps its view until it has, so a stop still holds
         // for that view when the size changes meanwhile: CodeRabbit on #4096.)
         if self.prep.started_for.is_some_and(|(sig, edge)| {
-            sig != self.view_signature(scope).0 || (!covers(edge, self.prep.edge) && !build.cancel.load(Ordering::Relaxed))
+            // The default edge can follow the loupe size while the viewport is hidden.
+            let size_changed = !covers(edge, self.prep.edge)
+                || (draining && self.prep.pending.is_some_and(|(_, marker)| !covers(marker.edge, self.prep_standard_edge())));
+            sig != self.view_signature(scope).0 || (size_changed && !build.cancel.load(Ordering::Relaxed))
         }) {
             self.yield_preview_build(build);
+            return;
+        }
+        if draining {
             return;
         }
         if let Some(id) = at {
@@ -977,6 +987,7 @@ impl Session {
         self.drop_plan();
         let p = &mut self.prep;
         (p.started_for, p.started_view, p.declined_for, p.retry_at, p.checked_for) = (None, None, None, None, None);
+        p.settings_stopped_for = None;
         p.deferred = None;
         (p.steps_in, p.last_at, p.steps) = (None, None, 0);
     }
@@ -997,6 +1008,17 @@ impl Session {
             self.prep.declined_for = Some(sig);
         }
         self.drop_plan();
+    }
+
+    /// Stop the current build, including a settings-stopped build still draining.
+    pub(crate) fn cancel_preview_build(&mut self, build: &Arc<PreviewBuild>) {
+        build.cancel.store(true, Ordering::Relaxed);
+        if self.prep.library_gen == Some(self.library_generation())
+            && self.prep.build.as_ref().is_some_and(|b| Arc::ptr_eq(b, build))
+            && let Some(sig) = self.prep.settings_stopped_for.take()
+        {
+            self.prep.declined_for = Some(sig);
+        }
     }
 
     /// Stop a build displaced by a new view or a successful explicit request. A scan hold or visibility deferral
