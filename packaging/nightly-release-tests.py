@@ -836,5 +836,33 @@ class NightlySignerBranchTrustClosure(unittest.TestCase):
                          "automatic signer actor must stay limited to github-actions[bot]")
 
 
+class CachePruneWorkflowPolicy(unittest.TestCase):
+    def test_cache_prune_workflow_allowlist_permissions_and_pins(self):
+        source = (ROOT / ".github/workflows/cache-prune.yml").read_text(encoding="utf-8")
+        entries, refused = workflow_entries(source)
+        self.assertEqual(refused, [], f"unexpected unparsed workflow lines: {refused}")
+        self.assertIn("    workflows: [CI]", source.splitlines())
+        self.assertIn("    types: [completed]", source.splitlines())
+        self.assertIn("    branches: [main]", source.splitlines())
+        (_, guard), = job_conditions(source.split("\njobs:\n", 1)[1])
+        self.assertEqual(
+            " ".join(guard.split()),
+            "github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_repository.full_name == github.repository",
+            "cache-prune must stay restricted to same-repository pushes to main",
+        )
+        perms = [(k, v) for _, k, v, _ in entries if k in ("permissions", "contents", "actions")]
+        self.assertIn(("contents", "read"), perms)
+        self.assertIn(("actions", "write"), perms)
+        uses = re.findall(r"(?m)^\s*uses:\s*(\S+)", source)
+        self.assertEqual(
+            uses,
+            [
+                "step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a",
+                "storytold/craft-common-actions/actions/cache-prune@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9",
+            ],
+            "cache-prune actions must remain pinned to reviewed full 40-char SHAs",
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
