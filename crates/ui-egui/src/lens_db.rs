@@ -6,10 +6,12 @@
 //! library's raws that have none are looked up again on a worker thread (`lightcraft_engine::cmd::lens_refresh`);
 //! when its files were replaced, so are those whose profile came from the database and those that named no lens.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use lightcraft_catalog::PhotoId;
+use lightcraft_develop::LensSource;
 use lightcraft_engine::activity::{Cancel, TaskGuard};
 use lightcraft_engine::cmd::{lens_refresh, recheck};
 use lightcraft_engine::media::FileProbe;
@@ -25,7 +27,7 @@ const START_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 pub(crate) struct Lookup {
     key: (u64, u64, u64),
-    explicit_ids: Vec<PhotoId>,
+    explicit: Option<ExplicitLookup>,
     plan: lens_refresh::Plan,
     probe: FileProbe,
     guard: TaskGuard,
@@ -35,6 +37,11 @@ pub(crate) struct Lookup {
     found: usize,
     failed: bool,
     retry_at: Option<Instant>,
+}
+
+enum ExplicitLookup {
+    Missing { ids: Vec<PhotoId>, committed_local: HashSet<PhotoId> },
+    ReplaceLocal(Vec<PhotoId>),
 }
 
 /// Called every frame.
@@ -121,7 +128,7 @@ pub fn offer(ui: &mut egui::Ui) {
 /// selected photos are left alone unless their corrections were already on.
 pub fn to_look_up(session: &lightcraft_engine::Session, id: PhotoId) -> Vec<PhotoId> {
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     for t in std::iter::once(id).chain(session.selection.ids.iter().copied()) {
         if seen.insert(t) && session.catalog.photo(t).is_some_and(|p| p.embedded_lens.is_none() && p.develop.optics.lens_profile) {
             out.push(t);
@@ -150,13 +157,23 @@ fn refresh(app: &mut LightcraftApp) {
 
 fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut LightcraftApp, &mut Lookup) -> Result<(), String>) {
     let key = lookup_key(app);
-    let queued = app.ui.lens_lookup_queue(key.0);
+    app.ui.lens_lookup_queue(key.0);
     if let Some(job) = &mut app.lens_lookup {
         if job.key != key && !job.guard.is_cancelled() {
             job.guard.set_cancellable(false);
             // Only invalidation can put this request back. Freeze cancellation before checking the flag.
             if !job.cancel.swap(true, Relaxed) && job.key.0 == key.0 {
-                queued.append(&mut job.explicit_ids);
+                match job.explicit.take() {
+                    Some(ExplicitLookup::Missing { mut ids, committed_local }) => {
+                        if job.key.2 != key.2 {
+                            ids.retain(|id| !committed_local.contains(id));
+                            app.ui.lens_replacement_ids.extend(committed_local);
+                        }
+                        app.ui.lens_lookup_ids.append(&mut ids);
+                    }
+                    Some(ExplicitLookup::ReplaceLocal(mut ids)) => app.ui.lens_replacement_ids.append(&mut ids),
+                    None => {}
+                }
             }
         }
         if app.tasks.is_running(LABEL) {
@@ -179,7 +196,7 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
             return;
         }
         if job.failed {
-            let message = if job.explicit_ids.is_empty() {
+            let message = if job.explicit.is_none() {
                 crate::i18n::tr_format!("Could not save the lens profile lookup ({found} found). Reopen the library to try again.", found = job.found)
             } else {
                 crate::i18n::tr_format!(
@@ -197,7 +214,7 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
         }
     }
     let mut sweep = app.ui.lens_refreshed != Some(key);
-    if !sweep && app.ui.lens_lookup_ids.is_empty() {
+    if !sweep && app.ui.lens_lookup_ids.is_empty() && app.ui.lens_replacement_ids.is_empty() {
         return;
     }
     let again = sweep && look_up_again(app.ui.lens_refreshed, key);
@@ -205,14 +222,27 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
     app.ui.lens_refreshed = Some(key);
     let Some(probe) = recheck::file_probe(&app.session) else { return };
     let Some(db) = lens_profiles::database() else { return };
-    let (plan, explicit_ids) = loop {
-        // Local photos need an explicit plan even when a database change also starts a sweep.
-        let explicit_ids = if sweep { Vec::new() } else { std::mem::take(&mut app.ui.lens_lookup_ids) };
-        let ids = (!sweep).then_some(explicit_ids.as_slice());
-        match lens_refresh::Plan::new(&mut app.session, &db, ids, sweep && again) {
-            Ok(plan) if !plan.is_empty() => break (plan, explicit_ids),
-            Ok(_) if sweep && !app.ui.lens_lookup_ids.is_empty() => sweep = false,
-            Ok(_) => return,
+    let (plan, explicit) = loop {
+        // Keep Local replacements separate from the sweep and ordinary requests.
+        let explicit = if sweep {
+            None
+        } else if !app.ui.lens_replacement_ids.is_empty() {
+            let mut ids = std::mem::take(&mut app.ui.lens_replacement_ids);
+            ids.retain(|id| app.session.catalog.photo(*id).is_some_and(|p| p.local));
+            Some(ExplicitLookup::ReplaceLocal(ids))
+        } else if !app.ui.lens_lookup_ids.is_empty() {
+            Some(ExplicitLookup::Missing { ids: std::mem::take(&mut app.ui.lens_lookup_ids), committed_local: HashSet::new() })
+        } else {
+            return;
+        };
+        let (ids, again) = match &explicit {
+            None => (None, again),
+            Some(ExplicitLookup::Missing { ids, .. }) => (Some(ids.as_slice()), false),
+            Some(ExplicitLookup::ReplaceLocal(ids)) => (Some(ids.as_slice()), true),
+        };
+        match lens_refresh::Plan::new(&mut app.session, &db, ids, again) {
+            Ok(plan) if !plan.is_empty() => break (plan, explicit),
+            Ok(_) => sweep = false,
             Err(e) => {
                 log::warn!("lens profile lookup: {e}");
                 app.toast_error_now(crate::i18n::tr("Could not prepare the lens profile lookup."));
@@ -225,7 +255,7 @@ fn refresh_at(app: &mut LightcraftApp, now: Instant, start: impl FnOnce(&mut Lig
     let guard = app.session.activity.start("lensLookup", LABEL, Cancel::Flag(cancel.clone()));
     guard.progress(0, total);
     let job =
-        Lookup { key, explicit_ids, plan, probe, guard, cancel, done: Arc::new(AtomicUsize::new(0)), total, found: 0, failed: false, retry_at: None };
+        Lookup { key, explicit, plan, probe, guard, cancel, done: Arc::new(AtomicUsize::new(0)), total, found: 0, failed: false, retry_at: None };
     launch_batch(app, job, now, start);
 }
 
@@ -235,7 +265,7 @@ fn launch_batch(app: &mut LightcraftApp, mut job: Lookup, now: Instant, start: i
         Err(e) => {
             log::warn!("{e}");
             if job.retry_at.is_some() {
-                let message = if job.explicit_ids.is_empty() {
+                let message = if job.explicit.is_none() {
                     crate::i18n::tr_format!(
                         "Could not finish looking up lens profiles ({found} found). Reopen the library to try again.",
                         found = job.found
@@ -273,7 +303,14 @@ fn start_batch(app: &mut LightcraftApp, job: &mut Lookup) -> Result<(), String> 
             Ok(found) => {
                 job.found += found.len();
                 if job.plan.is_empty() {
-                    job.explicit_ids.clear();
+                    job.explicit = None;
+                } else if let Some(ExplicitLookup::Missing { committed_local, .. }) = &mut job.explicit {
+                    committed_local.extend(found.into_iter().filter(|id| {
+                        app.session
+                            .catalog
+                            .photo(*id)
+                            .is_some_and(|p| p.local && p.embedded_lens.as_deref().is_some_and(|l| l.source == LensSource::Database))
+                    }));
                 }
             }
             Err(e) => {
@@ -312,7 +349,6 @@ fn database_name(camera: &str, lens: &str) -> Option<String> {
 /// What the Optics panel says about photo `p`'s lens profile: which one is loaded and from where, or why there is
 /// none.
 pub fn readout(app: &LightcraftApp, p: &lightcraft_catalog::Photo) -> String {
-    use lightcraft_develop::LensSource;
     match p.embedded_lens.as_deref().map(|l| l.source) {
         Some(LensSource::File) => crate::i18n::tr("Profile: from the file (the camera's own correction)").to_string(),
         Some(LensSource::Chosen) => crate::i18n::tr_format!("Profile: {} (chosen)", p.meta.lens.trim()),

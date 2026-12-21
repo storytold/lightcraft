@@ -165,6 +165,86 @@ fn explicit_local_lookups_survive_only_same_library_database_changes() {
 }
 
 #[test]
+fn replacing_the_database_updates_local_profiles_committed_by_an_unfinished_lookup() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
+    use lightcraft_engine::{import, lens_profiles, media::ProbeInfo};
+    use lightcraft_geom::Orientation;
+    use lightcraft_meta::Metadata;
+
+    use crate::lens_db::{LABEL, tick};
+
+    if !in_lens_db_child("tests::lens_lookup::replacing_the_database_updates_local_profiles_committed_by_an_unfinished_lookup") {
+        return;
+    }
+
+    let profile = || {
+        let db = lens_profiles::database().unwrap();
+        let meta = Metadata {
+            make: Some("Testcam".into()),
+            model: Some("TC-1".into()),
+            lens_model: Some("Testcam 50mm f/1.8".into()),
+            focal_length: Some(50.0),
+            ..Default::default()
+        };
+        lens_profiles::lookup(&db, &meta, 600.0, 400.0, Orientation::Normal).unwrap()
+    };
+    let old = profile();
+    let requested = import::batch_size() as u64 + 1;
+    let unrelated = requested + 1;
+    let mut session = Session::new();
+    for n in 1..=unrelated {
+        let name = format!("{n}.cr3");
+        let mut photo = Photo::new(PhotoId(n), Source::File { path: format!("/photos/{name}") }, &name, "CR3", 600, 400, "");
+        photo.kind = MediaKind::Raw;
+        photo.local = true;
+        photo.meta.camera = "Testcam TC-1".into();
+        photo.meta.lens = "50mm F1.8".into();
+        photo.embedded_lens = (n == unrelated).then(|| Box::new(old));
+        session.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    session.media.file_probe = Some(Arc::new(move |_| Ok(ProbeInfo { embedded_lens: Some(profile()), ..Default::default() })));
+    let mut app = crate::LightcraftApp::new(session, Default::default());
+    app.ui.lens_lookup_queue(app.session.library_generation()).extend((1..=requested).map(PhotoId));
+    let ctx = egui::Context::default();
+    let finish_batch = |app: &mut crate::LightcraftApp| {
+        assert!(app.tasks.is_running(LABEL));
+        assert!(crate::tasks::wait_for(app, &ctx, LABEL, Duration::from_secs(10)));
+    };
+    let installed = |app: &crate::LightcraftApp, n| app.session.catalog.photo(PhotoId(n)).unwrap().embedded_lens.as_deref().copied();
+    tick(&mut app);
+    finish_batch(&mut app);
+    let committed = (1..=requested).filter(|&n| installed(&app, n) == Some(old)).count();
+    assert!(committed > 0 && committed < requested as usize);
+
+    let xml = lens_profiles::dir().unwrap().join("lenses.xml");
+    let replacement_xml = std::fs::read_to_string(&xml).unwrap().replace("-0.01", "-0.05");
+    std::fs::write(xml, replacement_xml).unwrap();
+    lens_profiles::replaced();
+    let replacement = profile();
+    assert_ne!(old, replacement);
+    tick(&mut app);
+
+    // A reload while the replacement batch is in flight must keep its queued IDs.
+    lens_profiles::reload();
+    tick(&mut app);
+    finish_batch(&mut app);
+
+    tick(&mut app);
+    finish_batch(&mut app);
+    tick(&mut app);
+    finish_batch(&mut app);
+    tick(&mut app);
+    for n in 1..=requested {
+        assert_eq!(installed(&app, n), Some(replacement), "explicit photo {n}");
+    }
+    assert_eq!(installed(&app, unrelated), Some(old));
+    assert!(app.tasks.is_empty());
+}
+
+#[test]
 fn cancelling_a_lookup_keeps_the_saved_batch_and_retries_only_unfinished_reads_on_reopen() {
     use std::sync::Arc;
     use std::time::Duration;

@@ -60,7 +60,7 @@ pub struct Missing {
     pub lookup: String,
     /// A routine retry for a partial automatic profile can fill a gap but must never remove an existing correction.
     pub complete_only: bool,
-    /// An unfinished replacement lookup, which can replace or remove an automatic profile.
+    /// A replacement lookup, which can replace or remove a database profile.
     pub replacement: bool,
     /// Listed by a library-wide sweep nobody asked for by photo (`ids` `None`). While the library's format upgrade is
     /// deferred, [`apply`] leaves such a photo alone when its lens data needs that upgrade to be saved, so the sweep
@@ -68,20 +68,36 @@ pub struct Missing {
     pub automatic: bool,
 }
 
-/// Each photo's virtual copies, gathered in one pass over the catalog.
-fn copies_of(cat: &Catalog) -> HashMap<PhotoId, Vec<PhotoId>> {
-    let mut copies: HashMap<PhotoId, Vec<PhotoId>> = HashMap::new();
-    for p in cat.photos() {
-        if let Some(original) = p.copy_of {
-            copies.entry(original).or_default().push(p.id);
-        }
-    }
-    copies
+/// A sweep can depend on the whole family. An explicit read only visits copies of the probed file.
+#[derive(Default)]
+struct Copies {
+    by_original: HashMap<PhotoId, Vec<PhotoId>>,
+    by_file: HashMap<PhotoId, HashMap<String, Vec<PhotoId>>>,
 }
 
-fn other_family_ids<'a>(p: &'a Photo, copies: &'a HashMap<PhotoId, Vec<PhotoId>>) -> impl Iterator<Item = PhotoId> + 'a {
-    let original = p.copy_of.unwrap_or(p.id);
-    p.copy_of.into_iter().chain(copies.get(&original).into_iter().flatten().copied()).filter(move |&id| id != p.id)
+impl Copies {
+    fn new(cat: &Catalog) -> Self {
+        let mut copies = Self::default();
+        for p in cat.photos() {
+            if let Some(original) = p.copy_of {
+                copies.by_original.entry(original).or_default().push(p.id);
+                if let Some(path) = source_file(p) {
+                    copies.by_file.entry(original).or_default().entry(path.to_string()).or_default().push(p.id);
+                }
+            }
+        }
+        copies
+    }
+
+    fn other_ids(&self, p: &Photo, file: Option<&str>) -> impl Iterator<Item = PhotoId> + '_ {
+        let original = p.copy_of.unwrap_or(p.id);
+        let siblings = match file {
+            Some(path) => self.by_file.get(&original).and_then(|files| files.get(path)),
+            None => self.by_original.get(&original),
+        };
+        let id = p.id;
+        p.copy_of.into_iter().chain(siblings.into_iter().flatten().copied()).filter(move |&sibling| sibling != id)
+    }
 }
 
 fn source_file(p: &Photo) -> Option<&str> {
@@ -98,10 +114,11 @@ fn lookup_file(p: &Photo, automatic: bool) -> Option<&str> {
 
 /// A replacement depends only on eligible photos that share the file. An explicit lookup depends on its file's family.
 /// Duplicating existing lookup inputs leaves the key unchanged.
-fn lookup_key(cat: &Catalog, p: &Photo, copies: &HashMap<PhotoId, Vec<PhotoId>>, replacement: bool, automatic: bool) -> String {
+fn lookup_key(cat: &Catalog, p: &Photo, copies: &Copies, replacement: bool, automatic: bool) -> String {
     let inputs = lookup_inputs(p, automatic);
     let path = lookup_file(p, automatic);
-    let mut distinct: Vec<_> = other_family_ids(p, copies)
+    let mut distinct: Vec<_> = copies
+        .other_ids(p, if automatic && !replacement { None } else { path })
         .filter_map(|id| cat.photo(id))
         .filter(|copy| (automatic && !replacement) || lookup_file(copy, automatic) == path)
         .map(|copy| lookup_inputs(copy, automatic))
@@ -159,8 +176,8 @@ pub(crate) fn coverage(db: &lightcraft_lensdb::LensDb, camera: &str, lens_make: 
 }
 
 /// Library raws with a file, no lens profile and a lens the database `db` knows by name, or no lens name and a camera
-/// whose built-in lens it knows. Explicit `ids` also allow Local photos. An eligible requested virtual copy follows
-/// its original when they use the same file and the original is also eligible. With `again` (the database's files
+/// whose built-in lens it knows. Explicit `ids` also allow Local photos and read each file once per virtual-copy
+/// family, preferring an eligible original that shares the file. With `again` (the database's files
 /// were replaced, or an agent asked for every photo), also list raws with database profiles and raws whose file named no lens at import.
 ///
 /// A library-wide listing (`ids` `None`, not `again`) leaves out the photos whose file was already read against
@@ -188,56 +205,76 @@ pub(crate) fn missing_with(
     checked: &str,
     known: impl FnMut(&str, &str, &str) -> Coverage,
 ) -> Vec<Missing> {
-    list_missing(cat, ids, again, false, checked, &copies_of(cat), known)
+    list_missing(cat, ids, again, false, checked, &Copies::new(cat), known)
 }
 
-fn list_missing(
-    cat: &Catalog,
+fn list_missing<'a>(
+    cat: &'a Catalog,
     ids: Option<&[PhotoId]>,
     again: bool,
     resume_pending: bool,
     checked: &str,
-    copies: &HashMap<PhotoId, Vec<PhotoId>>,
+    copies: &Copies,
     mut known: impl FnMut(&str, &str, &str) -> Coverage,
 ) -> Vec<Missing> {
-    // Sweeps list originals once, in library order. An explicit request for a separately relinked copy reads its own file.
-    let mut seen = HashSet::new();
     let mut triples: HashMap<(&str, &str, &str), Coverage> = HashMap::new();
-    let automatic = ids.is_none();
+    let requested = ids.map(|ids| ids.iter().copied().collect::<HashSet<_>>());
+    let automatic = requested.is_none();
     let sweep = automatic && !again;
-    cat.photos()
-        .filter(|p| ids.is_none_or(|ids| ids.contains(&p.id)))
-        .filter(|p| automatic || lookup_file(p, false).is_some())
-        .map(|p| {
-            p.copy_of
-                .and_then(|id| cat.photo(id))
-                .filter(|orig| automatic || (lookup_file(orig, false).is_some() && super::convert::shares_reload_source(p, orig)))
-                .map_or(&**p, |orig| &**orig)
-        })
-        .filter(|p| p.develops_raw())
-        .filter(|p| seen.insert(p.id))
-        .filter_map(|p| {
-            let path = lookup_file(p, automatic)?;
-            let (camera, lens_make, lens) = (p.meta.camera.as_str(), p.meta.lens_make.trim(), p.meta.lens.trim());
-            let (pending, miss) = lens_checks(&p.lens_checked);
-            let resume = resume_pending && pending == Some(checked);
-            // An ordinary read can leave an old database profile on a same-file copy even if the root has none.
-            let replacement = (again || resume)
-                && (database_profile(p)
-                    || (p.embedded_lens.is_none() && (pending.is_some() || lens.is_empty()))
-                    || other_family_ids(p, copies)
+    let mut database_files = HashMap::new();
+    let mut candidate = |p: &'a Photo, path: &'a str| {
+        let (camera, lens_make, lens) = (p.meta.camera.as_str(), p.meta.lens_make.trim(), p.meta.lens.trim());
+        let (pending, miss) = lens_checks(&p.lens_checked);
+        let resume = resume_pending && pending == Some(checked);
+        // An ordinary read can leave an old database profile on a same-file copy even if the root has none.
+        let replacement = (again || resume)
+            && (database_profile(p)
+                || (p.embedded_lens.is_none() && (pending.is_some() || lens.is_empty()))
+                || *database_files.entry((p.copy_of.unwrap_or(p.id), path)).or_insert_with(|| {
+                    copies
+                        .other_ids(p, Some(path))
                         .filter_map(|id| cat.photo(id))
-                        .any(|copy| lookup_file(copy, automatic) == Some(path) && database_profile(copy)));
-            if sweep && !replacement && miss == checked {
-                return None;
-            }
-            let mut candidate = || *triples.entry((camera, lens_make, lens)).or_insert_with(|| known(camera, lens_make, lens));
-            let eligible = replacement
-                || match &p.embedded_lens {
-                    None => candidate() != Coverage::Unknown,
-                    Some(_) => sweep && partial(p) && candidate() == Coverage::WarpAndVignette,
-                };
-            eligible.then(|| Missing {
+                        .any(|copy| lookup_file(copy, automatic) == Some(path) && database_profile(copy))
+                }));
+        if sweep && !replacement && miss == checked {
+            return None;
+        }
+        let mut coverage = || *triples.entry((camera, lens_make, lens)).or_insert_with(|| known(camera, lens_make, lens));
+        let eligible = replacement
+            || match &p.embedded_lens {
+                None => coverage() != Coverage::Unknown,
+                Some(_) => sweep && partial(p) && coverage() == Coverage::WarpAndVignette,
+            };
+        eligible.then_some(replacement)
+    };
+
+    let mut seen_originals = HashSet::new();
+    let mut seen_files = HashSet::new();
+    cat.photos()
+        .filter(|p| requested.as_ref().is_none_or(|ids| ids.contains(&p.id)))
+        .filter_map(|requested| {
+            let original = requested.copy_of.and_then(|id| cat.photo(id)).map(|p| &**p);
+            let (p, path, replacement) = if automatic {
+                let p = original.unwrap_or(requested);
+                if !p.develops_raw() || !seen_originals.insert(p.id) {
+                    return None;
+                }
+                let path = lookup_file(p, true)?;
+                (p, path, candidate(p, path)?)
+            } else {
+                let path = lookup_file(requested, false)?;
+                let file = (requested.copy_of.unwrap_or(requested.id), path);
+                if seen_files.contains(&file) {
+                    return None;
+                }
+                let preferred = original
+                    .filter(|p| lookup_file(p, false) == Some(path) && super::convert::shares_reload_source(requested, p))
+                    .and_then(|p| candidate(p, path).map(|replacement| (p, replacement)));
+                let (p, replacement) = preferred.or_else(|| candidate(requested, path).map(|replacement| (&**requested, replacement)))?;
+                seen_files.insert(file);
+                (p, path, replacement)
+            };
+            Some(Missing {
                 id: p.id,
                 path: path.to_string(),
                 checked: checked.to_string(),
@@ -255,19 +292,19 @@ type Probed = (Missing, std::result::Result<ProbeInfo, String>);
 /// A lens refresh planned once, with bounded reads and journal commits.
 pub struct Plan {
     remaining: std::vec::IntoIter<Missing>,
-    copies: HashMap<PhotoId, Vec<PhotoId>>,
+    copies: Copies,
     revision: u64,
 }
 
 impl Plan {
-    /// An automatic desktop sweep can resume unfinished replacements for this database.
+    /// An automatic desktop sweep can resume unfinished replacements for this database. Explicit plans only queue
+    /// work in memory.
     pub fn new(s: &mut Session, db: &lightcraft_lensdb::LensDb, ids: Option<&[PhotoId]>, again: bool) -> Result<Self> {
-        let copies = copies_of(&s.catalog);
+        let copies = Copies::new(&s.catalog);
         let checked = crate::lens_profiles::stamp(db);
-        let again = again && ids.is_none();
         let items =
             list_missing(&s.catalog, ids, again, ids.is_none(), &checked, &copies, |camera, lens_make, lens| coverage(db, camera, lens_make, lens));
-        if again {
+        if again && ids.is_none() {
             // Record the queue before any worker starts so even batches never handed to a
             // worker stay eligible when this library is opened again.
             for batch in items.chunks(crate::import::batch_size()) {
@@ -311,14 +348,17 @@ impl Plan {
     }
 
     pub fn apply(&mut self, s: &mut Session, mut results: Vec<Probed>) -> Result<Vec<PhotoId>> {
-        // A copy can be created or removed while the worker reads. Check for possible membership
-        // changes since our last batch. Our own lens and metadata ops leave membership alone.
-        if s.catalog.revision != self.revision && s.catalog.photos_changed_since(self.revision, Aspects::PRESENCE).is_none_or(|ids| !ids.is_empty()) {
-            self.copies = copies_of(&s.catalog);
+        // A copy can be created, removed or relinked while the worker reads.
+        if s.catalog.revision != self.revision
+            && s.catalog.photos_changed_since(self.revision, Aspects::PRESENCE.with(Aspects::FILE)).is_none_or(|ids| !ids.is_empty())
+        {
+            self.copies = Copies::new(&s.catalog);
         }
         // A newer replacement can take over the queue without changing a photo's profile yet.
         results.retain(|(item, _)| {
-            !item.replacement || s.catalog.photo(item.id).and_then(|p| lens_checks(&p.lens_checked).0) == Some(item.checked.as_str())
+            !item.automatic
+                || !item.replacement
+                || s.catalog.photo(item.id).and_then(|p| lens_checks(&p.lens_checked).0) == Some(item.checked.as_str())
         });
         let found = apply_with_copies(s, results, &self.copies);
         self.revision = s.catalog.revision;
@@ -347,11 +387,11 @@ pub fn probe_batch(probe: &FileProbe, list: Vec<Missing>, done: &AtomicUsize, ca
 /// or stamp). Returns the photos that gained or
 /// changed a profile.
 pub fn apply(s: &mut Session, results: Vec<Probed>) -> Result<Vec<PhotoId>> {
-    let copies = copies_of(&s.catalog);
+    let copies = Copies::new(&s.catalog);
     apply_with_copies(s, results, &copies)
 }
 
-fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<PhotoId, Vec<PhotoId>>) -> Result<Vec<PhotoId>> {
+fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &Copies) -> Result<Vec<PhotoId>> {
     let mut ops = Vec::new();
     let mut found = Vec::new();
     let mut changed = Vec::new();
@@ -371,7 +411,7 @@ fn apply_with_copies(s: &mut Session, results: Vec<Probed>, copies: &HashMap<Pho
         }
         let incomplete = item.complete_only
             && !info.embedded_lens.as_ref().is_some_and(|l| l.source == LensSource::Database && l.warp.is_some() && l.vignette.is_some());
-        let family = std::iter::once(item.id).chain(other_family_ids(root, copies));
+        let family = std::iter::once(item.id).chain(copies.other_ids(root, path));
         let mut root_miss = None;
         let mut family_complete = true;
         for id in family {

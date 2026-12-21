@@ -886,6 +886,9 @@ pub struct UiState {
     /// Photos to look up for a lens profile on the next frame (Enable Lens Corrections ticked without one).
     #[serde(skip)]
     pub lens_lookup_ids: Vec<lightcraft_catalog::PhotoId>,
+    /// Local photos whose database profiles need replacing after an interrupted explicit lookup.
+    #[serde(skip)]
+    pub lens_replacement_ids: Vec<lightcraft_catalog::PhotoId>,
     /// Library generation that owns the queued photo IDs.
     #[serde(skip)]
     pub lens_lookup_library: Option<u64>,
@@ -914,6 +917,7 @@ impl UiState {
     pub(crate) fn lens_lookup_queue(&mut self, library: u64) -> &mut Vec<lightcraft_catalog::PhotoId> {
         if self.lens_lookup_library != Some(library) {
             self.lens_lookup_ids.clear();
+            self.lens_replacement_ids.clear();
             self.lens_lookup_library = Some(library);
         }
         &mut self.lens_lookup_ids
@@ -1234,6 +1238,7 @@ impl Default for UiState {
             lens_download_checked: false,
             lens_refreshed: None,
             lens_lookup_ids: Vec::new(),
+            lens_replacement_ids: Vec::new(),
             lens_lookup_library: None,
             status: String::new(),
             dialog: None,
