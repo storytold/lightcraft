@@ -535,18 +535,25 @@ impl LightcraftApp {
     }
 
     /// Run the saves fields declared ([`crate::text_field::Save`]), all of them; the first
-    /// refusal's message is the `Err`.
+    /// refusal's message is the `Err`. A text overlay's save whose list changed while it was
+    /// typed in is not run (it would bring back a removed overlay or overwrite another one); that
+    /// is an `Err` too, so the person is told the text was not saved.
     fn run_saves(&mut self, ctx: &egui::Context, saves: Vec<crate::text_field::Save>) -> Result<(), String> {
         if saves.is_empty() {
             return Ok(());
         }
         let mut refused = Ok(());
+        let total = saves.len();
         let saves: Vec<_> =
             saves.into_iter().filter(|save| save.overlay_texts.as_ref().is_none_or(|texts| *texts == self.session.slide_overlays.texts)).collect();
+        let dropped = total - saves.len();
         for save in saves {
             if let Err(e) = self.run(save.command, save.params) {
                 refused = refused.and(Err(e));
             }
+        }
+        if dropped > 0 {
+            refused = refused.and(Err(crate::i18n::tr("The text overlay changed while it was being typed in; the text was not saved").to_string()));
         }
         ctx.request_repaint();
         refused
