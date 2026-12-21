@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use crate::Session;
 use crate::activity::TaskHandle;
 use crate::cmd::previews::PreviewBuild;
-use crate::library::{LibraryWarning, LibraryWarningKind};
+use crate::library::{LibraryWarning, LibraryWarningKind, RETRY_BACKOFF};
 
 /// Which photos a mode prepares.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,8 +226,8 @@ pub struct PrepState {
     /// A build started and still owes previews to this library. Kept in `prefs.json` until
     /// the build runs to completion or the user stops it.
     pub unfinished: bool,
-    /// The current resume flag still needs a best-effort preferences write.
-    pub(crate) unfinished_save_pending: bool,
+    /// When to retry a failed best-effort write of the current resume flag.
+    pub(crate) unfinished_save_at: Option<web_time::Instant>,
     /// Override the settle delay for tests and hosts with their own timing.
     pub settle: Option<std::time::Duration>,
     settled_view: Option<(u64, u64)>,
@@ -644,16 +644,23 @@ impl Session {
         value
     }
 
-    /// When the frontend should next tick without input, for a retry, settle delay, or index wait.
+    /// When the frontend should next tick without input, for a retry (build or save), settle delay, or index wait.
     pub fn prep_retry_in(&self) -> Option<std::time::Duration> {
         self.prep_retry_in_at(web_time::Instant::now())
     }
 
     pub(crate) fn prep_retry_in_at(&self, now: web_time::Instant) -> Option<std::time::Duration> {
-        // An expired build retry asks for no frame. A settle or index wait observed in this tick
-        // still needs its next tick even if the deadline elapsed before the frontend read it.
+        // An expired build retry asks for no frame. A settle or index wait observed in this tick,
+        // or a pending save, still needs its next tick even after the deadline elapses.
         let retry = self.prep.retry_at.and_then(|(_, at)| at.checked_duration_since(now)).filter(|wait| !wait.is_zero());
-        [retry, self.prep.waited_until.map(|at| at.saturating_duration_since(now))].into_iter().flatten().min()
+        [
+            retry,
+            self.prep.waited_until.map(|at| at.saturating_duration_since(now)),
+            self.automatic_prep_save_at().map(|at| at.saturating_duration_since(now)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Whether the last [`Self::prep_tick`] would have looked at the view but waited for the
@@ -929,7 +936,7 @@ impl Session {
                 s.prep.prepared = previous;
             }
         }) {
-            self.prep.unfinished_save_pending = true;
+            self.prep.unfinished_save_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
             log::warn!("background preparation: {e}");
             return false;
         }
@@ -1200,7 +1207,14 @@ impl Session {
                 self.prep.plan = Some(planning);
                 return;
             }
-            Ok(true) if planning.plan.selected == 0 => return,
+            Ok(true) if planning.plan.selected == 0 => {
+                self.prep.retry_at = None;
+                if std::mem::take(&mut self.prep.unfinished) {
+                    self.prep.reset_settle();
+                    self.save_automatic_prep(None);
+                }
+                return;
+            }
             Ok(true) => {
                 let plan = planning.plan;
                 marker = Some(Prepared { view: plan.view_marker(), edge: planning.standard });
@@ -1233,8 +1247,7 @@ impl Session {
                 self.prep.build = self.preview_build.clone().map(|worker| PrepBuild { worker, task, stopped_for: None });
                 self.prep.pending = marker.map(|m| (self.library_generation(), m));
                 self.prep.retry_at = None;
-                // Start writing the resume flag only once a real build launches. Plans that
-                // never reach a selected photo leave the previous flag intact.
+                // Start writing the resume flag only once a real build launches.
                 if !std::mem::replace(&mut self.prep.unfinished, true) {
                     self.save_automatic_prep(None);
                 }

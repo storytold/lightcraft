@@ -536,8 +536,8 @@ fn note_upgrade_kept(lib: &mut Library) {
     }
 }
 
-/// How long the frame loop waits before retrying a failed append (commands retry at once).
-const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+/// Backoff for failed library writes retried by the frame loop.
+pub(crate) const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `a` and `b` name the same directory.
 fn same_dir(a: &Path, b: &Path) -> bool {
@@ -1346,7 +1346,7 @@ impl Session {
     /// [`EngineError::NotSaved`]) only when the queued ops couldn't be written; they stay queued.
     pub fn persist(&mut self) -> Result<()> {
         let result = self.persist_changes();
-        self.retry_automatic_prep_save();
+        self.retry_automatic_prep_save(false);
         result
     }
 
@@ -1471,6 +1471,7 @@ impl Session {
         } else if let Some(lib) = self.library.as_mut() {
             poll_compaction(lib);
         }
+        self.retry_automatic_prep_save(false);
     }
 
     /// Read again what the catalog log's own thread holds because writing it failed (never waits):
@@ -1604,7 +1605,7 @@ impl Session {
             self.finish_prep_handoff();
             self.library_identity = std::sync::Arc::new(());
         } else {
-            self.retry_automatic_prep_save();
+            self.retry_automatic_prep_save(true);
         }
         result
     }
@@ -1722,12 +1723,17 @@ impl Session {
 
     fn finish_prep_handoff(&mut self) {
         self.stop_prep_for_handoff();
-        self.retry_automatic_prep_save();
-        self.prep.unfinished_save_pending = false;
+        self.retry_automatic_prep_save(true);
+        self.prep.unfinished_save_at = None;
     }
 
-    fn retry_automatic_prep_save(&mut self) {
-        if self.prep.unfinished_save_pending && self.library.as_ref().is_some_and(|l| l.prefs_error.is_none() && !l.blocked.contains(&"prefs.json")) {
+    /// A pending automatic write that can be retried separately from ordinary preferences.
+    pub(crate) fn automatic_prep_save_at(&self) -> Option<web_time::Instant> {
+        self.prep.unfinished_save_at.filter(|_| self.library.as_ref().is_some_and(|l| l.prefs_error.is_none() && !l.blocked.contains(&"prefs.json")))
+    }
+
+    fn retry_automatic_prep_save(&mut self, force: bool) {
+        if self.automatic_prep_save_at().is_some_and(|at| force || web_time::Instant::now() >= at) {
             self.save_automatic_prep(None);
         }
     }
@@ -1817,7 +1823,7 @@ impl Session {
         let written = lib.files.write_atomic("prefs.json", &v).map_err(|e| format!("prefs: {e}"));
         lib.prefs_error = written.as_ref().err().cloned();
         if written.is_ok() {
-            self.prep.unfinished_save_pending = false;
+            self.prep.unfinished_save_at = None;
         }
         written.map_err(EngineError::Other)
     }

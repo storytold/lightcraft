@@ -665,12 +665,14 @@ fn a_prepared_view_that_cant_be_saved_leaves_nothing_unsaved() {
         s.prep_tick(mode, None, false);
         assert!(s.prep.prepared.is_empty(), "the prepared view was discarded after the failed save");
         assert_eq!(s.unsaved(), None);
+        let deadline = s.prep.unfinished_save_at.expect("the failed completion write scheduled a retry");
+        s.prep.unfinished_save_at = Some(deadline + std::time::Duration::from_secs(3600));
         if recover {
             std::fs::remove_dir_all(&prefs).unwrap();
             std::fs::rename(&backup, &prefs).unwrap();
         }
         s.close_library().unwrap();
-        assert!(!s.prep.unfinished_save_pending);
+        assert!(s.prep.unfinished_save_at.is_none());
         if recover {
             assert!(!saved_unfinished(&root), "close retried the completed build's resume flag");
         }
@@ -680,7 +682,7 @@ fn a_prepared_view_that_cant_be_saved_leaves_nothing_unsaved() {
 }
 
 #[test]
-fn an_automatic_resume_save_retries_at_persist() {
+fn an_automatic_resume_save_retries_after_backoff() {
     let (mut s, root, ids) = library("prep-launch-save-retry", 4);
     s.save_prefs().unwrap();
     let prefs = root.join("lib/prefs.json");
@@ -693,13 +695,26 @@ fn an_automatic_resume_save_retries_at_persist() {
     assert!(s.prep.unfinished);
     assert_eq!(s.unsaved(), None);
 
+    let deadline = s.prep.unfinished_save_at.expect("the failed launch write scheduled a retry");
+    assert_eq!(s.prep_retry_in_at(deadline), Some(std::time::Duration::ZERO), "an idle window wakes for the save");
+    let due = web_time::Instant::now();
+    s.prep.unfinished_save_at = Some(due);
+    s.persist().unwrap();
+    let deadline = s.prep.unfinished_save_at.expect("a retry that still fails schedules another");
+    assert!(deadline > due);
+    assert_eq!(s.unsaved(), None);
+
     std::fs::remove_dir_all(&prefs).unwrap();
     std::fs::rename(backup, prefs).unwrap();
-    s.persist_if_dirty();
-    assert!(!saved_unfinished(&root), "an idle frame leaves the retry alone");
+    s.prep.unfinished_save_at = Some(deadline + std::time::Duration::from_secs(3600));
     s.persist().unwrap();
-    assert!(saved_unfinished(&root), "persist retries the launch write");
-    assert!(!s.prep.unfinished_save_pending);
+    s.persist_if_dirty();
+    assert!(!saved_unfinished(&root), "commands and frames wait out the backoff");
+
+    s.prep.unfinished_save_at = Some(web_time::Instant::now());
+    s.persist_if_dirty();
+    assert!(saved_unfinished(&root), "an idle frame retries the launch write when due");
+    assert!(s.prep.unfinished_save_at.is_none());
     assert!(wait_finished(&b));
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
@@ -834,7 +849,8 @@ fn an_unfinished_build_reopens_in_the_grid_and_skips_cached_previews() {
     step_through(&mut s, &ids, mode);
     let interrupted = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &prepared) && b.running()).expect("a build of the full view");
     assert!(saved_unfinished(&root), "the resume flag is saved at launch");
-    interrupted.cancel.store(true, Ordering::Relaxed);
+    s.cancel_tasks_for_quit();
+    assert!(interrupted.cancel.load(Ordering::Relaxed), "quit stops the background worker");
     drop(hold);
     assert!(wait_finished(&interrupted));
     s.close_library().unwrap();
@@ -870,6 +886,31 @@ fn an_unfinished_build_reopens_in_the_grid_and_skips_cached_previews() {
     let mut s = reopen(&root);
     s.prep_tick(mode, None, false);
     assert!(s.preview_build.is_none() && !s.prep_planning(), "the completed library stays idle in the grid");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resuming_a_marked_view_without_marks_clears_the_saved_flag() {
+    let (mut s, root, ids) = library("prep-restart-unmarked", 4);
+    let mode = crate::prep::Mode::Library;
+    s.execute("prefs.setBackgroundPrep", &json!({"library": true, "settings": {"library": {"scope": "marked"}}})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids_json(&ids), "rating": 3})).unwrap();
+    let hold = crate::prep::TestHold::new();
+    step_through(&mut s, &ids, mode);
+    let build = s.preview_build.clone().expect("preparation started");
+    s.execute("photo.rate", &json!({"ids": ids_json(&ids), "rating": 0})).unwrap();
+    s.cancel_tasks_for_quit();
+    drop(hold);
+    assert!(wait_finished(&build));
+    s.close_library().unwrap();
+    assert!(saved_unfinished(&root));
+    drop(s);
+
+    let mut s = reopen(&root);
+    s.prep_tick(mode, None, false);
+    assert!(!saved_unfinished(&root), "an empty plan clears the resume flag");
+    assert!(s.preview_build.is_none() && !s.prep_planning() && s.prep.prepared.is_empty());
     drop(s);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1942,7 +1983,7 @@ fn a_failed_stop_save_still_allows_close_and_switch() {
         } else {
             s.close_library().unwrap();
         }
-        assert!(!s.prep.unfinished_save_pending);
+        assert!(s.prep.unfinished_save_at.is_none());
         if recover {
             assert!(!saved_unfinished(&root), "handoff retried saving the stop");
         }
