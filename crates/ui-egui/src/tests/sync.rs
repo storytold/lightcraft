@@ -565,6 +565,44 @@ fn find_missing_photos_here_looks_for_a_folder_that_is_gone_off_the_ui_thread() 
     assert_eq!(toast.as_deref(), Some("This folder is not on disk"));
 }
 
+/// A look that fails without saying the folder is gone (here a parent folder it
+/// may not read; a share that timed out is the same) isn't "not on disk".
+#[cfg(unix)]
+#[test]
+fn find_missing_photos_here_says_when_the_folder_couldnt_be_checked() {
+    use std::os::unix::fs::PermissionsExt;
+    /// Gives the folder its permissions back, also when an assertion fails (a
+    /// folder left at mode 000 can't be removed).
+    struct Unlock(std::path::PathBuf);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let dir = Scratch::new("find-here-locked");
+    let mut h = changed_folder(&dir);
+    let locked = dir.0.join("locked");
+    let inside = locked.join("inside");
+    std::fs::create_dir_all(&inside).unwrap();
+    let path = inside.to_string_lossy().to_string();
+    let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": path}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    local_menu_offers_synchronize(&mut h, &path);
+    let _unlock = Unlock(locked.clone());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::metadata(&inside).is_ok() {
+        // running as root (some CI containers): the mode bits don't stop it
+        lightcraft_testkit::skip!(System, "a folder with no permissions can still be read (running as root)");
+        return;
+    }
+    let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.ui.last_find_missing_result.is_some()), "the click started no search");
+    let toast = h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default();
+    assert!(toast.starts_with("This folder couldn't be checked:"), "{toast}");
+}
+
 #[test]
 fn while_the_folder_is_listed_its_row_says_what_was_listed_and_its_bar_moves_on_its_own() {
     use std::sync::atomic::Ordering::Relaxed;

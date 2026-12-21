@@ -2860,15 +2860,21 @@ fn spawn_folder_search(app: &mut LightcraftApp, folder: String, within: Option<S
     }
     #[cfg(test)]
     let test_delay = app.ui.find_missing_test_delay;
+    // translated here: the worker thread doesn't know the UI's language
+    let unchecked = crate::i18n::tr("This folder couldn't be checked:").to_string();
     let work = move || {
         #[cfg(test)]
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        if let Some(gone) = gone
-            && !std::path::Path::new(&folder).is_dir()
-        {
-            return Err(gone);
+        if let Some(gone) = gone {
+            use std::io::ErrorKind::{NotADirectory, NotFound};
+            match std::fs::metadata(&folder) {
+                Ok(m) if m.is_dir() => {}
+                // such as a share that timed out: the folder may well be there
+                Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => return Err(format!("{unchecked} {e}")),
+                _ => return Err(gone),
+            }
         }
         lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)
     };
