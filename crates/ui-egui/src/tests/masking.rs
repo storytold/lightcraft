@@ -2555,12 +2555,16 @@ fn second_window_tiles_keep_their_thumbnails_when_the_main_grid_evicts_its_own()
         exec(&mut h, "view.secondWindow", json!({"view":mode}));
         assert!(h.settle(SETTLE));
         assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()));
-        h.app.renderer.evict_thumbs(&keep, keep.len());
+        h.app.renderer.frame_drawn();
+        h.app.renderer.frame_drawn();
+        h.app.renderer.evict_thumbs_within(&keep, 0);
         assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()), "{mode} would have to remake a visible thumbnail");
     }
     exec(&mut h, "view.secondWindow", json!({"show":false}));
     h.step();
-    h.app.renderer.evict_thumbs(&keep, keep.len());
+    h.app.renderer.frame_drawn();
+    h.app.renderer.frame_drawn();
+    h.app.renderer.evict_thumbs_within(&keep, 0);
     assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_none()));
 }
 

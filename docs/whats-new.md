@@ -6,8 +6,22 @@
 - Nikon Z cameras record their Picture Control's sharpening (and, on the Z 8, Z 9 and Z f, its clarity and mid-range
   sharpening) and their noise reduction in every NEF. Turn on Settings → Import → **Use the sharpening and noise
   reduction the camera recorded** and new raws start from those values instead of LightCraft's generic ones; a
-  default preset still goes on top, and Reset returns to them. Off by default; photos already in the library don't
-  change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
+  default preset still goes on top, and Reset returns to that import look (the camera's values with the default
+  preset over them). Off by default; photos already in the library don't change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
+
+### The grid's thumbnails follow the memory budget, and unreadable files stop filling the log
+- The thumbnails the grid and the filmstrip kept off screen were capped at 600 pictures whatever Settings ▸ Performance ▸
+  Memory for caches said: a small budget still gave them up to about 400 MB, and a large one never used its room. Those
+  off screen are now kept up to a quarter of the budget (the ones on screen stay, over it if need be), so a smaller
+  budget keeps fewer pictures off screen and a larger one more.
+- A folder whose files can't be read (a drive that went to sleep, a card of damaged files) wrote a warning, with the
+  file's path, for every photo the grid asked about, and kept a note of each one for as long as the app ran. The log
+  now has the first 20 such warnings and then one a second, saying how many it left out (in a line of its own once
+  the failures stop); `LIGHTCRAFT_LOG=debug` still lists every one. The notes, which keep the grid from asking for
+  the same file every frame, are kept for the photos on screen, and for 1,024 others at most.
+- `ui.inspect` reports the grid's thumbnails and the budget past which the ones off screen are dropped, and
+  `library.memory` the photo records of the catalog, which the memory budget doesn't limit (`docs/control-protocol.md`,
+  `docs/gpu-pipeline.md`).
 
 ### Custom Order in albums
 - Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom

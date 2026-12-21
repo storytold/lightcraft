@@ -222,6 +222,7 @@ fn fit_photo(app: &mut LightcraftApp, ui: &egui::Ui, id: PhotoId, area: Rect, sl
         let priority = if matches!(slot, Slot::SecondTile(_)) { 60 } else { 95 };
         app.renderer.request(slot, job, priority);
     }
+    app.renderer.thumb_asked(id);
     let mine = |s: Slot| app.renderer.textures.get(&s).filter(|t| t.photo == id);
     // Main can be explicitly zoomed while this automatic Fit view is open. Do not borrow
     // its nearest sampler: use the smooth thumbnail until this window's render is ready.

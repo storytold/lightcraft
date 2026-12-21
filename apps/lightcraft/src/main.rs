@@ -711,6 +711,11 @@ fn main() -> eframe::Result {
             lightcraft_ui_egui::channel::name(),
             options,
             Box::new(move |cc| {
+                // Outside Windows, eframe creates the device without our probe. Cover the first
+                // frame and windows the compute renderer never adopts (#2826).
+                if let Some(rs) = &cc.wgpu_render_state {
+                    window_gpu::install_error_handler(&rs.device);
+                }
                 // the window's renderer is up (eframe calls this after creating it)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -374,6 +374,7 @@ impl LightcraftApp {
         // the panel a command left on show is noted now, not at the next frame, success or not: the next command
         // of the same frame (a script, queued shortcuts) sees it (Close Panel, B, Done = the column stays hidden)
         self.ui.note_right();
+        self.ui.note_grid();
         self.selection_changes();
         // A script can move to another photo and back before a single frame is drawn.
         self.ui.scope_region = self.ui.scope_region.for_session(&self.session);
@@ -798,34 +799,54 @@ impl LightcraftApp {
         self.preview_build_status(ctx);
     }
 
-    /// Announce the end of a Build Previews run, and of those a build waiting in line replaced before it was announced
-    /// (in one toast, oldest first). A build is announced once: its `reported` flag says so, not where it lives.
+    /// Refresh thumbnails and report the results of newly finished preview builds, oldest first.
     fn preview_build_status(&mut self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering;
         let mut ended = self.session.take_unreported_builds();
-        match self.session.preview_build.clone() {
-            Some(b) if b.finished.load(Ordering::Relaxed) => ended.push(b),
-            Some(_) => {
-                // The activity stack shows the run while it works; poll for the end.
+        if let Some(b) = &self.session.preview_build {
+            if b.finished.load(Ordering::Acquire) {
+                if !b.reported.load(Ordering::Relaxed) {
+                    ended.push(b.clone());
+                }
+            } else if !b.deferred_for_visibility() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(250));
             }
-            None => {}
         }
-        let msgs: Vec<String> = ended.iter().filter(|b| !b.reported.swap(true, Ordering::Relaxed)).map(|b| Self::build_message(b)).collect();
+        ended.retain(|b| !b.reported.swap(true, Ordering::Relaxed));
+        if ended.is_empty() {
+            return;
+        }
+        // A thumbnail saved before the build stopped can replace a cell's cloud icon.
+        self.renderer.retry_online_only(None);
+        let msgs: Vec<_> = ended.iter().filter_map(|b| Self::build_message(b)).collect();
         if !msgs.is_empty() {
-            // (what the build kept may be the thumbnail of a cell that showed the cloud)
-            self.renderer.retry_online_only(None);
             self.toast(ctx, msgs.join("; "));
         }
     }
 
-    /// How a finished Build Previews run ended, as the toast words it.
-    fn build_message(b: &lightcraft_engine::cmd::previews::PreviewBuild) -> String {
+    /// Interrupted automatic builds only report failures. Explicit builds also report progress when stopped.
+    fn build_message(b: &lightcraft_engine::cmd::previews::PreviewBuild) -> Option<String> {
         use std::sync::atomic::Ordering;
-        let (done, failed) = (b.done.load(Ordering::Relaxed), b.failed.load(Ordering::Relaxed));
-        let plural = if done == 1 { "" } else { "s" };
-        let mut msg = match (b.error(), b.what) {
-            (Some(e), what) => format!("{}: {e}", if what.is_empty() { "previews" } else { what }),
+        let done = b.done.load(Ordering::Relaxed);
+        let failed = b.failed.load(Ordering::Relaxed);
+        let error = b.error();
+        let cancelled = b.cancel.load(Ordering::Relaxed);
+        if b.automatic && done < b.total && (cancelled || b.deferred_for_visibility()) && error.is_none() {
+            return (failed > 0).then(|| {
+                let plural = crate::i18n::plural_s(failed);
+                crate::i18n::tr_format!("Couldn't render previews for {failed} photo{plural}", failed = failed, plural = plural)
+            });
+        }
+        let plural = crate::i18n::plural_s(done);
+        let mut msg = match (error, b.what) {
+            (Some(e), what) => {
+                let what = crate::i18n::tr(if what.is_empty() { "previews" } else { what });
+                crate::i18n::tr_format!("{what}: {e}", what = what, e = e)
+            }
+            (None, what) if cancelled && done < b.total => {
+                let what = crate::i18n::tr(if what.is_empty() { "previews" } else { what });
+                crate::i18n::tr_format!("Stopped ({what}): {done} photo{plural} processed", what = what, done = done, plural = plural)
+            }
             (None, "") => crate::i18n::tr_format!("Previews ready for {done} photo{plural}", done = done, plural = plural),
             (None, what) => {
                 crate::i18n::tr_format!("Done ({what}): {done} photo{plural}", done = done, plural = plural, what = crate::i18n::tr(what))
@@ -834,7 +855,7 @@ impl LightcraftApp {
         if failed > 0 {
             msg.push_str(&crate::i18n::tr_format!(" · {failed} couldn't be rendered", failed = failed));
         }
-        msg
+        Some(msg)
     }
 
     /// Announce when saving the library starts failing (changes then live only in memory and are
@@ -973,23 +994,31 @@ impl LightcraftApp {
         self.session.prep.set_light(!focused || panels::faces::background_pace(self, ctx, self.tick_now()) != "normal");
     }
 
+    pub(crate) fn defer_previews(&self, ctx: &egui::Context) -> bool {
+        !cfg!(target_arch = "wasm32") && !self.headless_host && ctx.input(|i| i.viewport().visible() == Some(false))
+    }
+
     /// Preparing photos in the background ([`lightcraft_engine::prep`]): the whole view's previews
     /// once the user is culling in the loupe, built from the photo on screen in the direction of travel.
-    /// Advanced on every logic pass, the hidden ones too (a minimised window keeps preparing).
+    /// Advanced on visible logic passes. A hidden desktop viewport defers speculative work.
     pub(crate) fn background_prep(&mut self, ctx: &egui::Context) {
+        // the background build makes previews at Build Standard-Sized Previews' size (#3947)
+        self.session.prep.edge = self.ui.settings.standard_build_edge(self.session.loupe_edge) as usize;
+        let mode = panels::detail::prep_mode(self);
+        if self.defer_previews(ctx) {
+            self.session.defer_prep(mode);
+            return;
+        }
         #[cfg(test)]
         {
             self.prep_ticks += 1;
         }
-        let mode = panels::detail::prep_mode(self);
         let loupe = self.ui.fullscreen || self.ui.view == state::ViewMode::Detail;
         let at = if loupe { self.session.active() } else { None };
         let backward = self.look_ahead.backward();
-        // the background build makes previews at Build Standard-Sized Previews' size (#3947)
-        self.session.prep.edge = self.ui.settings.standard_build_edge(self.session.loupe_edge) as usize;
         self.pace_previews(ctx);
         self.session.prep_tick(mode, at, backward);
-        if self.session.preview_build.as_ref().is_some_and(|b| b.running()) {
+        if self.session.preview_build.as_ref().is_some_and(|b| b.running() && !b.deferred_for_visibility()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
         // the build's photos are planned a slice a frame: the next frame goes on with them
@@ -1128,6 +1157,7 @@ impl LightcraftApp {
     /// `i.time`, events, keys or dropped files.
     pub fn logic(&mut self, ctx: &egui::Context) {
         self.drain_ui_completions(ctx);
+        self.ui.note_grid();
         self.sync_prep_settings();
         i18n::set_language(self.ui.language);
         // The fork's AccessKit root language and bidi runs follow the locale; presentation only.
