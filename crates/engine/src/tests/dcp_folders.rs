@@ -515,6 +515,22 @@ fn a_profile_file_that_comes_back_is_usable_again_once_it_loads() {
     assert_ne!(f.usable_fingerprint(&e), 0, "back in the render keys");
 }
 
+/// A profile an import's worker could not read stays usable in the session, which may have scanned again meanwhile.
+/// Before, the two shared what was found unreadable.
+#[test]
+fn a_profile_a_worker_could_not_read_stays_usable_in_the_session() {
+    let root = temp_dir("worker");
+    fill(&root);
+    let f = folders(&root);
+    let e = f.snapshot.for_camera("SONY ILCE-7M4", DEFAULT)[0].clone();
+    let worker = f.reader();
+    let away = root.join("away");
+    std::fs::rename(&e.path, &away).unwrap();
+    assert!(worker.load(&e).is_none());
+    std::fs::rename(&away, &e.path).unwrap();
+    assert_eq!(f.usable_fingerprint(&e), e.fingerprint);
+}
+
 /// A remembered preset preview of a raw is worked out again when the default camera profile names change: the photo's
 /// automatic camera profile can change with them, the catalog staying as it was. Before, only the imported camera
 /// profiles were in what the memo is checked against.
@@ -874,6 +890,9 @@ fn a_sidecar_with_another_cameras_folder_profile_is_no_update_to_synchronize() {
     read.profile.id = folders(&root).snapshot.for_camera("SONY ILCE-7M4", DEFAULT)[0].id();
     let xmp = lightcraft_meta::write_xmp(&Default::default(), Some(&serde_json::to_string(&read).unwrap()));
     std::fs::write(src.join("a.xmp"), xmp).unwrap();
+    // (a minute ahead, so it is newer than the import whatever the clock's resolution)
+    let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(src.join("a.xmp")).unwrap().set_modified(ahead).unwrap();
     let updates = |s: &mut Session| s.execute("folder.scanChanges", &json!({"path": folder})).unwrap()["metadata"].as_array().unwrap().len();
     assert_eq!(updates(&mut s), 1, "a profile no folder has says nothing of its camera");
     s.media.dcp_folders = folders(&root);

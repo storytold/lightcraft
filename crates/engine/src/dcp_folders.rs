@@ -131,6 +131,9 @@ pub struct Root {
     pub files: usize,
     /// Of which read as camera profiles.
     pub profiles: usize,
+    /// Of which could not be read as one (all of them, unlike [`Index::failed`]).
+    #[serde(default)]
+    pub failed: usize,
     /// The walk stopped at its limits (there may be more files).
     pub truncated: bool,
 }
@@ -444,9 +447,8 @@ fn within(mut index: Index, roots: &[PathBuf]) -> Index {
     index.roots.retain(|r| roots.contains(&r.path));
     let inside = |path: &str| roots.iter().any(|r| Path::new(path).starts_with(r));
     index.entries.retain(|e| inside(&e.path));
-    let failed = index.failed.len();
     index.failed.retain(|f| inside(&f.path));
-    index.failed_count = index.failed_count.saturating_sub(failed - index.failed.len());
+    index.failed_count = index.roots.iter().map(|r| r.failed).sum();
     index
 }
 
@@ -464,13 +466,13 @@ pub fn scan(roots: &[PathBuf], previous: &Index) -> Index {
         }
         let shown = root.display().to_string();
         if !root.is_dir() {
-            index.roots.push(Root { path: shown, found: false, files: 0, profiles: 0, truncated: false });
+            index.roots.push(Root { path: shown, found: false, files: 0, profiles: 0, failed: 0, truncated: false });
             continue;
         }
         let inside = |p: &Path| !is_link(p) || !leads_outside(root, p);
         let is_dcp = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
         let walked = crate::walk::files_in_entering(root, None, crate::walk::Limits::default(), |f| is_dcp(f) && inside(f), inside);
-        let mut r = Root { path: shown, found: true, files: walked.files.len(), profiles: 0, truncated: walked.truncated };
+        let mut r = Root { path: shown, found: true, files: walked.files.len(), profiles: 0, failed: 0, truncated: walked.truncated };
         for f in walked.files {
             let path = f.display().to_string();
             // (a regular file only: a pipe or device named .dcp would block the read)
@@ -490,6 +492,7 @@ pub fn scan(roots: &[PathBuf], previous: &Index) -> Index {
                     }
                 }
                 Err(error) => {
+                    r.failed += 1;
                     index.failed_count += 1;
                     if index.failed.len() < MAX_FAILURES {
                         index.failed.push(Failure { path, error });
@@ -536,8 +539,8 @@ type Job = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct Files {
     loaded: Mutex<Vec<LoadedCameraProfile>>,
-    /// Fingerprints of indexed files found changed or unreadable since the scan ([`DcpFolders::usable_fingerprint`]):
-    /// they render without their profile, as a scan will say.
+    /// Fingerprints of indexed files found changed or unreadable since the scan, or whose folder did not answer
+    /// ([`DcpFolders::usable_fingerprint`]): they render without their profile until one loads.
     gone: Mutex<std::collections::HashSet<u64>>,
     /// Folders that did not answer in time, each with whether its question has ended since: nothing more is asked of
     /// them until then.
@@ -548,7 +551,7 @@ struct Files {
 
 impl Files {
     /// The answer of `job`, a question about a file in `folder`, waited for [`PATIENCE`] at most. `None`: the folder does
-    /// not answer.
+    /// not answer, or no thread can be started to ask it (never asked on the caller's, which must not block).
     fn ask<T: Send + 'static>(&self, folder: &str, job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
         {
             let mut stuck = lock(&self.stuck);
@@ -564,7 +567,7 @@ impl Files {
                 let (w, jobs) = std::sync::mpsc::channel::<Job>();
                 let run = move || jobs.into_iter().for_each(|job| job());
                 if std::thread::Builder::new().name("dcp-folders-read".into()).spawn(run).is_err() {
-                    return Some(job());
+                    return None;
                 }
                 w
             }
@@ -609,7 +612,7 @@ pub struct DcpFolders {
     generation: u64,
     /// A scan under way: its index lands here.
     pending: Option<Mutex<Receiver<Index>>>,
-    files: Arc<Files>,
+    files: Files,
     /// Nothing is written to disk ([`Self::unsaved`]).
     unsaved: bool,
     /// The folders changed since the last scan was started ([`Self::needs_scan`]).
@@ -645,9 +648,12 @@ impl DcpFolders {
         self.unsaved
     }
 
-    /// What a worker needs to develop with these folders as they are now (it neither scans nor saves).
+    /// What a worker needs to develop with these folders as they are now (it neither scans nor saves). What it finds
+    /// unreadable is its own: the session may have scanned again by then.
     pub(crate) fn reader(&self) -> DcpFolders {
-        DcpFolders { settings: self.settings.clone(), snapshot: self.snapshot.clone(), files: self.files.clone(), ..DcpFolders::default() }
+        let files =
+            Files { loaded: Mutex::new(lock(&self.files.loaded).clone()), stuck: Mutex::new(lock(&self.files.stuck).clone()), ..Files::default() };
+        DcpFolders { settings: self.settings.clone(), snapshot: self.snapshot.clone(), files, ..DcpFolders::default() }
     }
 
     /// Have the folders changed with no scan started since? Another session's folders come in with a save
@@ -816,7 +822,8 @@ impl DcpFolders {
     /// What a render adds to its cache key for `entry`: its fingerprint while the profile can be used, 0 when its file
     /// changed or went since the scan (the render then has no profile, [`Self::load`]). A profile not parsed yet is
     /// checked against the file's size and time; one parsed is the bytes the key names, whatever the file does later.
-    /// 0, too, while its folder does not answer.
+    /// 0, too, once its folder did not answer, until [`Self::load`] reads it: a folder that recovers between a render's
+    /// read and its key must not put a render without the profile under the profile's key.
     pub fn usable_fingerprint(&self, entry: &Entry) -> u64 {
         if lock(&self.files.gone).contains(&entry.fingerprint) {
             return 0;
@@ -827,11 +834,10 @@ impl DcpFolders {
         let path = entry.path.clone();
         match self.files.ask(&self.folder_of(entry), move || std::fs::metadata(path)) {
             Some(Ok(m)) if m.is_file() && m.len() == entry.size && modified_ns(&m) == entry.modified => entry.fingerprint,
-            Some(_) => {
+            _ => {
                 lock(&self.files.gone).insert(entry.fingerprint);
                 0
             }
-            None => 0,
         }
     }
 
@@ -856,7 +862,7 @@ impl DcpFolders {
             }
             read_dcp(&path).ok().and_then(|b| LoadedCameraProfile::parse(&b).ok())
         };
-        let parsed = self.files.ask(&folder, read)?;
+        let parsed = self.files.ask(&folder, read).flatten();
         let Some(l) = parsed.filter(|l| l.fingerprint == entry.fingerprint) else {
             lock(&self.files.gone).insert(entry.fingerprint);
             return None;
@@ -991,6 +997,50 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(ask(&files, "hung"), Some(true), "asked again once it answered");
+    }
+
+    /// A profile whose folder did not answer when a photo asked for it stays out of the render keys, though the folder
+    /// answers by the time the key is made, until the profile loads. Before, the render without it was kept under the
+    /// profile's key.
+    #[test]
+    fn a_profile_that_did_not_answer_stays_out_of_the_render_keys_until_it_loads() {
+        let root = crate::tests::TestDir::new("dcp-slow");
+        let m = lightcraft_color::Mat3([[0.8, -0.2, 0.0], [-0.3, 1.2, 0.1], [0.0, -0.2, 0.9]]);
+        let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(m), None], ..Default::default() };
+        let profile = lightcraft_raw::dcp::DcpProfile { name: "Slow".into(), camera_model: "Nikon Z 8".into(), color };
+        std::fs::write(root.join("slow.dcp"), lightcraft_raw::dcp::write_dcp(&profile).unwrap()).unwrap();
+        let mut f = DcpFolders::new(vec![root.to_path_buf()], None);
+        f.rescan_now(false);
+        let e = f.snapshot.index.entries[0].clone();
+        let folder = f.folder_of(&e);
+        let (free, blocked) = std::sync::mpsc::channel::<()>();
+        assert_eq!(f.files.ask(&folder, move || blocked.recv().is_ok()), None);
+        assert!(f.load(&e).is_none());
+        free.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(30);
+        while f.files.ask(&folder, || ()).is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(f.usable_fingerprint(&e), 0, "the photo was read without it");
+        assert!(f.load(&e).is_some());
+        assert_eq!(f.usable_fingerprint(&e), e.fingerprint);
+    }
+
+    /// A folder removed takes all its failures with it, also those past the ones listed. Before, only the listed ones
+    /// were taken off the count.
+    #[test]
+    fn a_removed_folder_takes_all_its_failures_off_the_count() {
+        let dir = crate::tests::TestDir::new("dcp-failures");
+        let (bad, kept) = (dir.join("bad"), dir.join("kept"));
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::create_dir_all(&kept).unwrap();
+        for i in 0..MAX_FAILURES + 5 {
+            std::fs::write(bad.join(format!("{i}.dcp")), b"junk").unwrap();
+        }
+        std::fs::write(kept.join("one.dcp"), b"junk").unwrap();
+        let index = scan(&[bad, kept.clone()], &Index::default());
+        assert_eq!(index.failed_count, MAX_FAILURES + 6);
+        assert_eq!(within(index, &[kept]).failed_count, 1);
     }
 
     #[test]
