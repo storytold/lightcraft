@@ -13,7 +13,7 @@ mod run;
 mod ui_commands;
 
 pub use files::{confirm_delete, delete_in_album, reveal_label, reveal_path, show_in_folders_enabled};
-pub(crate) use run::{find_missing_for_control, resize_brush};
+pub(crate) use run::{find_missing_for_control, find_missing_on_other_drives_for_control, profile_row_note, resize_brush};
 pub use run::{parse_rgb, run_ui_command};
 pub use ui_commands::{LANGUAGE_COMMANDS, UI_COMMANDS, language_from_command, ui_commands};
 
@@ -32,7 +32,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "library.selectOnlyActive" => app.session.active().is_some(),
         "view.thumbSizeUp" | "view.thumbSizeDown" => thumb_size_view(app),
         "dialog.contactSheet" | "app.contactSheet" | "dialog.print" | "app.print" => {
-            !cfg!(target_arch = "wasm32") && app.session.active().is_some() && app.export.is_none()
+            !cfg!(target_arch = "wasm32") && app.session.active().is_some() && !crate::export_task::exports_waiting_or_running(app)
         }
         "dialog.slideshowExport" | "app.slideshowExport" => {
             !cfg!(target_arch = "wasm32") && !app.session.slideshow_export.as_ref().is_some_and(|r| r.running())
@@ -53,6 +53,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "photo.tagFromTracklog" => app.session.active().is_some() && app.services.pick_tracklog.is_some(),
         "photo.editInPhotoCraft" | "photo.editInExternal" => app.session.active().is_some() && app.services.open_with.is_some(),
         "app.exportPrevious" => app.session.active().is_some() && app.session.last_export.is_some(),
+        "app.copyPhoto" => crate::export_task::can_copy_photo(app),
         "dialog.pasteSettings" => app.session.active().is_some() && app.session.clipboard.is_some(),
         "photo.openOriginalInExternal" => {
             // only a file type LightCraft reads can be handed over (#2135); the extension alone
@@ -76,6 +77,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         "file.exportPresets" => app.session.presets.iter().any(|p| !p.builtin),
         "file.exportMaskEffects" => !app.session.mask_effects.is_empty(),
         "dialog.saveMaskEffect" => app.session.active().is_some() && app.session.active_mask.is_some(),
+        "view.maskEffects" => app.mask_preview_photo().is_some(),
         "file.exportCurvePresets" => !app.session.curve_presets.is_empty(),
         "view.compare" => app.session.catalog.len() > 1,
         "view.fullScreenPreview" | "view.infoOverlay" | "view.navigator" => app.session.active().is_some() || app.ui.fullscreen,
@@ -93,6 +95,7 @@ pub fn ui_enabled(app: &LightcraftApp, id: &str) -> bool {
         s if s.starts_with("dialog.merge") || (s.starts_with("merge.") && s.ends_with("Last")) => {
             app.session.selected().len() >= 2 && app.merge.final_task.is_none()
         }
+        s if crate::shortcuts::is_culling_command(s) => app.session.active().is_some(),
         _ => true,
     }
 }

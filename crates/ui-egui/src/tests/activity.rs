@@ -64,6 +64,62 @@ fn click(h: &mut Headless, id: &str) {
 }
 
 #[test]
+fn task_transitions_wake_an_idle_window_but_progress_does_not() {
+    let h = activity_only();
+    let ctx = &h.view.ctx;
+    let (wake, requests) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |info| {
+        if info.viewport_id == egui::ViewportId::ROOT && info.delay.is_zero() {
+            let _ = wake.send(());
+        }
+    });
+    let settle = || {
+        for _ in 0..3 {
+            let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
+        }
+        requests.try_iter().for_each(drop);
+    };
+    settle();
+    let task = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    assert!(requests.try_recv().is_ok(), "start");
+    settle();
+    task.progress(1, 10);
+    task.detail("first file");
+    assert!(requests.try_recv().is_err(), "counts and details wait for the next progress frame");
+    h.app.session.activity.cancel(task.id()).unwrap();
+    assert!(requests.try_recv().is_ok(), "cancel");
+    settle();
+    std::thread::spawn(move || drop(task)).join().unwrap();
+    assert!(requests.try_recv().is_ok(), "the worker finished");
+}
+
+#[test]
+fn an_unknown_total_does_not_speed_up_the_activity_stack() {
+    let mut h = activity_only();
+    let task = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    wait_visible(&mut h);
+    let ctx = h.view.ctx.clone();
+    let mut time = h.time();
+    let mut delay = |app: &mut LightcraftApp| {
+        let mut after = Duration::ZERO;
+        // Let the area settle before looking at what it schedules.
+        for _ in 0..5 {
+            time += 1.0;
+            let raw = egui::RawInput { time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(raw, |ui| crate::panels::activity::show(app, ui.ctx()));
+            out.textures_delta.clear();
+            after = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        after
+    };
+    let sweeping = delay(&mut h.app);
+    task.progress(1, 5);
+    let counted = delay(&mut h.app);
+    assert!(!counted.is_zero() && counted < Duration::MAX, "progress asks for a future frame");
+    assert!(sweeping >= counted, "the sweeping bar woke the window earlier: {sweeping:?} vs {counted:?}");
+}
+
+#[test]
 fn rows_appear_after_half_a_second_and_cancel_by_click() {
     let mut h = activity_only();
     let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
@@ -822,6 +878,34 @@ fn immediate_library_commands_and_auto_sync_show_completion() {
     h.app.ui.toast = None;
     assert!(h.app.run("library.compact", json!({})).is_err());
     assert!(h.app.ui.toast.is_none());
+}
+
+#[test]
+fn a_stopped_preview_build_reports_progress_and_failures() {
+    use lightcraft_engine::cmd::previews::PreviewBuild;
+    use std::sync::{Arc, atomic::Ordering};
+
+    let mut h = activity_only();
+    let ctx = h.view.ctx.clone();
+    for (what, background, failed) in [("", false, 1), ("smart previews", false, 1), ("", true, 0)] {
+        let mut build = PreviewBuild::default();
+        build.total = 7;
+        build.what = what;
+        build.background = background;
+        build.done.store(3, Ordering::Relaxed);
+        build.failed.store(failed, Ordering::Relaxed);
+        let build = Arc::new(build);
+        h.app.session.preview_build = Some(build.clone());
+
+        h.app.session.execute("library.cancelPreviews", &json!({})).unwrap();
+        build.finished.store(true, Ordering::Release);
+        h.app.tick_preview_builds(&ctx);
+
+        let toast = h.app.ui.toast.take().expect("a stopped explicit build reports its progress").0;
+        let label = if what.is_empty() { "previews" } else { what };
+        assert!(toast.starts_with(&format!("Stopped ({label}): 3 photos processed")), "{toast}");
+        assert_eq!(toast.contains("1 couldn't be rendered"), failed > 0);
+    }
 }
 
 /// Given a preview build running and another waiting in line behind it, then the stack shows the running build only,

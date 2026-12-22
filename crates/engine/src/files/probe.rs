@@ -5,13 +5,27 @@ use super::{MediaKind, Meta, Orientation, ProbeInfo};
 pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
     let exposure_time = m.exposure_time.filter(|t| t.is_finite() && *t > 0.0);
     let shutter = exposure_time.and_then(lightcraft_meta::format_exposure_time).unwrap_or_default();
-    let camera = [m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default()].join(" ").trim().to_string();
+    let mut camera = [m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default()].join(" ").trim().to_string();
+    let mut make = m.make.clone().unwrap_or_default();
+    let mut lens_make = m.lens_make.clone().unwrap_or_default();
+    // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
+    let mut lens = m.lens_model.clone().or_else(|| m.lens_spec.and_then(lightcraft_meta::lens_spec_name)).unwrap_or_default();
+    // A file whose Model and LensModel hold the film camera and lens keeps the device they replaced in `lc:scan*`
+    // (an empty one says the device had none): that is the photo's camera and lens, as the sidecar merge takes it.
+    let film = &m.film;
+    if film.scan_camera.is_some() || film.scan_make.is_some() {
+        camera = film.scan_camera.clone().unwrap_or_default();
+        make = film.scan_make.clone().unwrap_or_default();
+    }
+    if film.scan_lens.is_some() || film.scan_lens_make.is_some() {
+        lens = film.scan_lens.clone().unwrap_or_default();
+        lens_make = film.scan_lens_make.clone().unwrap_or_default();
+    }
     let meta = Meta {
         camera,
-        make: m.make.clone().unwrap_or_default(),
-        lens_make: m.lens_make.clone().unwrap_or_default(),
-        // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
-        lens: m.lens_model.clone().or_else(|| m.lens_spec.and_then(lightcraft_meta::lens_spec_name)).unwrap_or_default(),
+        make,
+        lens_make,
+        lens,
         focal_mm: m.focal_length.map(|f| f as f32),
         aperture: m.f_number.map(|f| f as f32),
         shutter,
@@ -34,6 +48,10 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         usage_terms: m.usage_terms.clone().unwrap_or_default(),
         copyright_url: m.copyright_url.clone().unwrap_or_default(),
         creator: m.artist.clone().unwrap_or_default(),
+        // what was shot on film is not in a file's Exif: the photographer records it
+        film_stock: String::new(),
+        film_camera: String::new(),
+        film_lens: String::new(),
         // paths from `lr:hierarchicalSubject`, names from `dc:subject` that aren't their levels
         keywords: lightcraft_catalog::keywords::from_file(&m.keywords, &m.hierarchical_keywords),
         regions: m.regions.clone(),
@@ -106,7 +124,7 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
             }
             Opcode::FixVignetteRadial { k, center } if lens.vignette.is_none() => {
                 let (center, radius) = centre(*center);
-                lens.vignette = Some(EmbeddedVignette { k: *k, center, radius });
+                lens.vignette = Some(EmbeddedVignette { k: (*k).into(), center, radius });
             }
             _ => {}
         }
@@ -135,6 +153,12 @@ fn proraw_local_tone(raw: &lightcraft_raw::RawInfo) -> bool {
 
 fn xmp_has_rating(x: &str) -> bool {
     lightcraft_meta::parse_xmp(x).ok().and_then(|d| d.metadata.rating).is_some()
+}
+
+/// The XMP packet import takes from a whole file's bytes, also what Read Metadata from File takes when the photo has no
+/// sidecar: the embedded packet, else one written from the file's Exif when that states a rating.
+pub(crate) fn embedded_packet(bytes: &[u8]) -> Option<String> {
+    embedded_or_exif_xmp(bytes, &lightcraft_meta::extract(bytes))
 }
 
 fn embedded_or_exif_xmp(bytes: &[u8], m: &lightcraft_meta::Metadata) -> Option<String> {

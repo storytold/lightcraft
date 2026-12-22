@@ -131,6 +131,7 @@ impl LightroomLibraryToken {
 
 /// Filesystem-free result of catalog preparation.
 pub struct PreparedLightroom {
+    excluded_images: usize,
     pub(crate) data: CatalogImport,
     pub(crate) normal: Prepared,
     pub(crate) index: ImportIndex,
@@ -267,6 +268,7 @@ impl LightroomProgress {
 
 /// A Lightroom import detached from the owner thread.
 pub struct LightroomJob {
+    file_types: Option<lightroom_catalog::FileTypes>,
     path: PathBuf,
     update_existing: bool,
     import: ImportJob,
@@ -294,6 +296,7 @@ impl LightroomJob {
             ..LightroomProgress::default()
         };
         Ok(Self {
+            file_types: None,
             path,
             update_existing,
             import,
@@ -302,6 +305,12 @@ impl LightroomJob {
             progress,
             placeholder: crate::cloud_files::path_is_placeholder,
         })
+    }
+
+    /// Restrict this job to the chosen original formats, before any original is probed.
+    pub fn with_file_types(mut self, types: Option<lightroom_catalog::FileTypes>) -> Self {
+        self.file_types = types;
+        self
     }
 
     /// Tests: tell online-only placeholders by `placeholder` (a test can't make a real one).
@@ -345,10 +354,11 @@ impl LightroomJob {
         )
         .map_err(|e| if cancel.load(Ordering::Relaxed) { cancelled() } else { error(e) })?;
         lightroom_catalog::validate_for_job(&data).map_err(error)?;
+        let selected = self.file_types.as_ref().map(|types| data.selected_masters(types)).transpose().map_err(error)?;
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        let Originals { read: paths, missing: missing_sources, cloud_only } = original_paths(&data, self.placeholder, cancel)?;
+        let Originals { read: paths, missing: missing_sources, cloud_only } = original_paths(&data, selected.as_ref(), self.placeholder, cancel)?;
         // Catalog entries name files, never folders. Missing originals already have enough
         // catalog metadata for placeholders; probing them again only adds failed I/O and errors.
         // Complete the catalog step before the separate read/add photo progress starts.
@@ -360,10 +370,14 @@ impl LightroomJob {
             normal.rollback();
             return Err(cancelled());
         }
+        // The archive preserves catalog rows, including history for excluded
+        // photos. Filtering it would consume a retention slot for every choice.
         let archive_path = stage_archive(self.archive_dir.as_deref(), &mut data)?;
+        let excluded_images = selected.map_or(0, |ids| data.keep_masters(ids));
         let index_path = self.archive_dir.as_ref().map(|dir| dir.join("lightroom-index.json"));
         let index = lightroom_catalog::load_index(index_path.as_deref())?;
         Ok(PreparedLightroom {
+            excluded_images,
             data,
             normal,
             index,
@@ -443,6 +457,7 @@ pub fn commit_prepared(s: &mut crate::Session, mut prepared: PreparedLightroom) 
     };
     let mut report = applied.report;
     if let Some(o) = report.as_object_mut() {
+        o.insert("excludedImages".into(), serde_json::json!(prepared.excluded_images));
         o.insert("cloudOnly".into(), serde_json::json!(prepared.cloud_only.len()));
     }
     let path = prepared.token.library_dir().map(|dir| dir.join("Interop/lightroom-index.json"));
@@ -460,7 +475,12 @@ struct Originals {
     cloud_only: HashSet<String>,
 }
 
-fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: &AtomicBool) -> crate::Result<Originals> {
+fn original_paths(
+    data: &CatalogImport,
+    selected: Option<&HashSet<i64>>,
+    placeholder: fn(&Path) -> bool,
+    cancel: &AtomicBool,
+) -> crate::Result<Originals> {
     let mut paths = Vec::new();
     let mut missing = HashSet::new();
     let mut cloud_only = HashSet::new();
@@ -469,7 +489,7 @@ fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: 
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
-        if lightroom_catalog::number_for_job(&photo.image, "masterImage") != 0 {
+        if lightroom_catalog::number_for_job(&photo.image, "masterImage") != 0 || selected.is_some_and(|ids| !ids.contains(&photo.source_id)) {
             continue;
         }
         let key = normalize(&photo.path);
@@ -487,7 +507,7 @@ fn original_paths(data: &CatalogImport, placeholder: fn(&Path) -> bool, cancel: 
     Ok(Originals { read: paths, missing, cloud_only })
 }
 
-fn normalize(path: &str) -> String {
+pub(crate) fn normalize(path: &str) -> String {
     let path = path.replace('\\', "/");
     if cfg!(windows) { path.to_lowercase() } else { path }
 }
@@ -519,6 +539,7 @@ mod tests {
             token: LightroomLibraryToken::capture(s),
             missing_sources: HashSet::new(),
             cloud_only: HashSet::new(),
+            excluded_images: 0,
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
             cancelled: true,
@@ -550,6 +571,7 @@ mod tests {
                     history: Vec::new(),
                     snapshots: Vec::new(),
                     original: lightroom_catalog::Original::Local,
+                    caption: String::new(),
                 }],
                 collections: Vec::new(),
                 members: Vec::new(),
@@ -563,6 +585,7 @@ mod tests {
             token: LightroomLibraryToken::capture(s),
             missing_sources: [normalize(path)].into_iter().collect(),
             cloud_only: HashSet::new(),
+            excluded_images: 0,
             update_existing: false,
             now: "2026-01-01T00:00:00".into(),
             cancelled: false,
@@ -700,6 +723,7 @@ mod tests {
                         )])],
                         snapshots: Vec::new(),
                         original: lightroom_catalog::Original::Local,
+                        caption: String::new(),
                     }
                 })
                 .collect();
@@ -715,6 +739,7 @@ mod tests {
                 token,
                 missing_sources: HashSet::new(),
                 cloud_only: HashSet::new(),
+                excluded_images: 0,
                 update_existing: false,
                 now: "2026-01-01T00:00:00".into(),
                 cancelled: false,
@@ -972,6 +997,51 @@ mod tests {
         let source = dir.join("source.lrcat");
         std::fs::write(&source, native_catalog(&photo_tables((dir.to_str().unwrap(), "")))).unwrap();
         (guard, source)
+    }
+
+    /// A new photo whose default preset names a profile made for another camera keeps its own profile in the import's
+    /// file step; the catalogue, which gives it no other profile, leaves it so, and the import's report counts it. Before,
+    /// the catalogue step started every photo it found in the library as not kept, and the file step's count was lost.
+    #[test]
+    fn a_new_photo_that_kept_its_own_profile_in_the_file_step_is_reported() {
+        let (_dir, source) = catalog_with_original("kept-profile");
+        let mut s = crate::Session::new();
+        s.lut_profiles.push(crate::cmd::lut_profiles::LutProfile {
+            id: "lut:job-kept-s1".into(),
+            name: "Job Kept S1".into(),
+            group: "Job Kept".into(),
+            file: String::new(),
+            look: Some(crate::cmd::lut_profiles::LookInfo { camera_model: "Synthetic S1".into(), ..Default::default() }),
+        });
+        let preset = lightcraft_develop::Preset {
+            id: "user.job-kept".into(),
+            name: "Job kept".into(),
+            group: "User Presets".into(),
+            settings: serde_json::json!({"profile": {"id": "lut:job-kept-s1", "amount": 80}, "light": {"exposure": 0.3}}),
+            favorite: false,
+            builtin: false,
+        };
+        let pid = s.add_presets(vec![preset]).into_iter().next().unwrap();
+        (s.import_defaults.raw_preset, s.import_defaults.other_preset) = (Some(pid.clone()), Some(pid));
+        s.media.file_probe = Some(Arc::new(|_| {
+            let meta = lightcraft_catalog::Meta { camera: "Testmaker Synthetic X2".into(), ..Default::default() };
+            Ok(crate::media::ProbeInfo {
+                format: "ARW".into(),
+                width: 20,
+                height: 10,
+                kind: lightcraft_catalog::MediaKind::Raw,
+                meta,
+                ..Default::default()
+            })
+        }));
+        let mut job = LightroomJob::new(&mut s, source, false).unwrap().with_placeholder_check(|_| false);
+        let prepared = job.prepare(&AtomicBool::new(false)).unwrap();
+        let report = commit_prepared(&mut s, prepared).unwrap().report;
+        let id = lightcraft_catalog::PhotoId(report["mapping"]["1"].as_u64().unwrap());
+        let photo = s.catalog.photo(id).unwrap();
+        assert_ne!(photo.develop.profile.id, "lut:job-kept-s1", "keeps its own profile: {report}");
+        assert!(photo.develop.light.exposure > 0.0, "and takes the rest of the preset: {report}");
+        assert_eq!(report["keptOwnProfile"], 1, "{report}");
     }
 
     /// An online-only original (a Dropbox placeholder) is not read, so not downloaded (#4549): the photo comes from
