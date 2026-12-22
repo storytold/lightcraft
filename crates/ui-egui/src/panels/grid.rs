@@ -496,6 +496,7 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     ui.ctx().data_mut(|d| d.insert_temp(seen_key, settled));
     app.caches.grid_stats.cells_visited += visited;
     app.renderer.evict_thumbs(&visible_ids);
+    // never painted
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
 }
 
@@ -1081,7 +1082,7 @@ fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo:
         let fmt = photo.format.clone();
         let g = p.layout_no_wrap(fmt, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text_label);
         let br = Rect::from_min_size(pos2(r.right() - g.size().x - 14.0, r.top() + 5.0), g.size() + vec2(8.0, 3.0));
-        p.rect_filled(br, 2.0, Color32::from_gray(26));
+        p.rect_filled(br, 2.0, t.inset);
         p.galley(br.min + vec2(4.0, 1.5), g, t.text_label);
     }
 }
@@ -1470,7 +1471,7 @@ pub fn drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
             // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
                 let label =
-                    ui.add(egui::Label::new(egui::RichText::new(text).color(Color32::WHITE).font(Tokens::role(ui, TypeRole::BodyStrong))).extend());
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(t.on_accent).font(Tokens::role(ui, TypeRole::BodyStrong))).extend());
                 crate::widgets::register(ui, "dragPhotos", label.rect);
             });
         },
