@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Agents: the export tool applies its JPEG XL options
+- The MCP `export` tool lists `jxlLossless`, `jxlEffort` and `jxlProgressive`, and ignored all three: asking for a
+  lossless JPEG XL wrote a lossy one at the default effort and reported success. They now reach the export, as they
+  already did through `command_run app.export`.
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
