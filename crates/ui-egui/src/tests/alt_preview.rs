@@ -128,7 +128,7 @@ fn two_colour_photo(dir: &std::path::Path) -> lightcraft_engine::Session {
 /// The loupe render's colour a quarter in from the left edge and from the right edge, halfway down.
 fn left_and_right(h: &Headless) -> ([u8; 3], [u8; 3]) {
     let t = h.app.renderer.textures.get(&crate::render::Slot::Main).expect("loupe render");
-    let img = t.pixels.as_ref().expect("pixels kept");
+    let img = t.cpu_image().expect("pixels kept");
     let at = |fx: f32| {
         let (x, y) = ((img.size[0] as f32 * fx) as usize, img.size[1] / 2);
         let c = img.pixels[y * img.size[0] + x];
