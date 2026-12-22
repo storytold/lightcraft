@@ -158,6 +158,16 @@ impl MediaCache {
         self.full.clear();
     }
 
+    /// Release decoded pixels for photos other than the ones in use and the on-screen photo.
+    /// Rendered previews, cache limits and job-owned sources stay available.
+    pub fn release_cold_sources(&mut self, keep: impl Fn(PhotoId) -> bool) {
+        let on_screen = self.on_screen;
+        let keep = |id| Some(id) == on_screen || keep(id);
+        self.thumbs.retain(|&id| keep(id));
+        self.previews.retain(|e| keep(e.0));
+        self.full.retain(|e| keep(e.0));
+    }
+
     /// How many full-resolution originals to keep at once (at least one). Compare and Reference
     /// views zoomed to 1:1 cut windows from two photos' originals: with room for one, every window
     /// render of one side would evict the other side's original and decode its own again. Lowering
