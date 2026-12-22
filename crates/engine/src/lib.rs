@@ -587,7 +587,9 @@ pub struct Session {
     pub(crate) pending_sidecar_repairs: Vec<rename::SidecarMove>,
     /// File restores that no longer have a matching undo or redo step.
     pending_trash_restores: Vec<trash_job::TrashRecovery>,
-    /// The last command's evidence for files awaiting erase consent.
+    /// Irreversible outcomes of the most recent rejected Trash commit in this session.
+    last_failed_trash_commit: Vec<Value>,
+    /// Evidence already reported for files awaiting erase consent in this library.
     trash_retry_survey: Option<trash_job::Survey>,
     pub interaction: Option<Interaction>,
     /// The number the last begun interaction was given ([`Interaction::serial`]).
@@ -887,6 +889,7 @@ impl Session {
             redo: Vec::new(),
             pending_sidecar_repairs: Vec::new(),
             pending_trash_restores: Vec::new(),
+            last_failed_trash_commit: Vec::new(),
             trash_retry_survey: None,
             interaction: None,
             interaction_serial: 0,

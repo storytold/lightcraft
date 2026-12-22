@@ -1954,6 +1954,24 @@ fn partial_trash_commit_replays_only_the_files_of_photos_that_left() {
 }
 
 #[test]
+fn invalid_membership_is_rejected_before_an_irreversible_erase() {
+    let dir = Scratch::new("erase-membership");
+    let path = dir.file("nas/original.jpg", "A");
+    let mut s = session(&dir);
+    let id = add(&mut s, &path);
+    let locked = add(&mut s, &dir.file("locked.jpg", "B"));
+    let mut folder = lightcraft_catalog::Album::new(s.catalog.alloc_album_id(), "Folder");
+    folder.folder = true;
+    folder.photos = vec![PhotoId(id), PhotoId(locked)];
+    s.commit("Add malformed folder", Op::AddAlbum { album: folder }).unwrap();
+
+    let error = run(&mut s, "photo.trashFiles", &[id, locked], json!({"noTrash": "delete"})).unwrap_err();
+    assert!(error.to_string().contains("album"), "{error}");
+    assert!(has(&s, id) && has(&s, locked));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "A");
+}
+
+#[test]
 fn a_rejected_catalog_commit_identifies_the_erased_original() {
     const C: &str = "photo.trashFiles";
     let dir = Scratch::new("erase-commit-failure");
@@ -1968,6 +1986,8 @@ fn a_rejected_catalog_commit_identifies_the_erased_original() {
     let error = finished.result.unwrap_err().to_string();
     assert!(has(&s, id.0) && !exists(&path));
     assert!(error.contains("commit rejected") && error.contains("lost.jpg") && error.contains(&format!("photo {}", id.0)), "{error}");
+    let report = s.execute("library.lastFailedTrashCommit", &json!({})).unwrap();
+    assert_eq!(report, json!([{"id": id.0, "path": path, "recordRemoved": false}]));
 }
 
 #[test]
@@ -2432,7 +2452,7 @@ fn a_trash_command_retry_only_erases_files_the_previous_attempt_could_identify()
 }
 
 #[test]
-fn an_erase_retry_uses_the_fresh_survey_after_a_photo_is_relinked() {
+fn retrying_erase_requires_fresh_consent_after_a_photo_is_relinked() {
     const C: &str = "photo.trashFiles";
     let dir = Scratch::new("fresh-erase-survey");
     let (old, current) = (dir.file("nas/old/a.jpg", "OLD"), dir.file("nas/current/a.jpg", "CURRENT"));
@@ -2446,8 +2466,14 @@ fn an_erase_retry_uses_the_fresh_survey_after_a_photo_is_relinked() {
     )
     .unwrap();
 
-    let r = s.execute(C, &json!({"ids": [id], "noTrash": "delete"})).unwrap();
-    assert_eq!(r["erased"], 1, "{r}");
+    let retry = s.execute(C, &json!({"ids": [id], "noTrash": "delete"})).unwrap();
+    assert_eq!(retry["noTrash"], json!([id]), "{retry}");
+    assert_eq!(retry["changedOriginals"], json!([id]), "{retry}");
+    assert_eq!(retry["erased"], 0, "{retry}");
+    assert!(exists(&old) && exists(&current) && has(&s, id));
+
+    let confirmed = s.execute(C, &json!({"ids": [id], "noTrash": "delete"})).unwrap();
+    assert_eq!(confirmed["erased"], 1, "{confirmed}");
     assert!(exists(&old) && !exists(&current) && !has(&s, id));
 }
 
@@ -2458,11 +2484,18 @@ fn retrying_erase_requires_fresh_consent_after_the_file_is_replaced() {
         let file = dir.file("nas/a.jpg", "ORIGINAL");
         let mut s = session(&dir);
         if !surveyed {
-            s.trash = Arc::new(UnknownTrash(FolderBin::default()));
+            s.trash = Arc::new(UnknownTrash(FolderBin { dir: dir.0.join("bin"), ..FolderBin::default() }));
         }
         let id = add(&mut s, &file);
         let first = run(&mut s, "photo.trashFiles", &[id], json!({})).unwrap();
         assert_eq!(first["noTrash"], json!([id]), "{first}");
+
+        let unrelated = add(&mut s, &dir.file("nas/unrelated.jpg", "UNRELATED"));
+        let other = run(&mut s, "photo.trashFiles", &[unrelated], json!({})).unwrap();
+        assert_eq!(other["noTrash"], json!([unrelated]), "{other}");
+        let movable = add(&mut s, &dir.file("normal.jpg", "NORMAL"));
+        let moved = run(&mut s, "photo.trashFiles", &[movable], json!({})).unwrap();
+        assert_eq!(moved["trashed"], 1, "{moved}");
 
         let original = dir.at("nas/original.jpg");
         std::fs::rename(&file, &original).unwrap();
@@ -2470,6 +2503,7 @@ fn retrying_erase_requires_fresh_consent_after_the_file_is_replaced() {
 
         let retry = run(&mut s, "photo.trashFiles", &[id], json!({"noTrash": "delete"})).unwrap();
         assert_eq!(retry["noTrash"], json!([id]), "{retry}");
+        assert_eq!(retry["changedOriginals"], json!([id]), "{retry}");
         assert_eq!(retry["erased"], 0, "{retry}");
         assert!(has(&s, id));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "REPLACEMENT");
@@ -2479,4 +2513,107 @@ fn retrying_erase_requires_fresh_consent_after_the_file_is_replaced() {
         assert!(!exists(&file) && !has(&s, id));
         assert_eq!(std::fs::read_to_string(&original).unwrap(), "ORIGINAL");
     }
+}
+
+#[test]
+fn an_erase_failure_keeps_the_previously_reported_original() {
+    let dir = Scratch::new("erase-retry-after-failure");
+    let file = dir.file("nas/a.jpg", "ORIGINAL");
+    let mut s = Session::new();
+    s.trash = Arc::new(EraseFailsOnce { inner: FolderBin::default(), asked: AtomicBool::new(false) });
+    let id = add(&mut s, &file);
+    let first = run(&mut s, "photo.trashFiles", &[id], json!({})).unwrap();
+    assert_eq!(first["noTrash"], json!([id]), "{first}");
+    assert!(run(&mut s, "photo.trashFiles", &[id], json!({"noTrash": "delete"})).is_err());
+
+    std::fs::rename(&file, dir.at("nas/original.jpg")).unwrap();
+    std::fs::write(&file, "REPLACEMENT").unwrap();
+    let retry = run(&mut s, "photo.trashFiles", &[id], json!({"noTrash": "delete"})).unwrap();
+    assert_eq!(retry["noTrash"], json!([id]), "{retry}");
+    assert_eq!(retry["changedOriginals"], json!([id]), "{retry}");
+    assert!(has(&s, id));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "REPLACEMENT");
+}
+
+#[test]
+fn a_new_library_does_not_inherit_erase_evidence_for_the_same_photo_id() {
+    let dir = Scratch::new("erase-retry-new-library");
+    let file = dir.file("nas/a.jpg", "ORIGINAL");
+    let mut s = session(&dir);
+    let id = add(&mut s, &file);
+    let first = run(&mut s, "photo.trashFiles", &[id], json!({})).unwrap();
+    assert_eq!(first["noTrash"], json!([id]), "{first}");
+
+    s.library_identity = Arc::new(());
+    let original = dir.at("nas/original.jpg");
+    std::fs::rename(&file, &original).unwrap();
+    std::fs::write(&file, "NEW LIBRARY").unwrap();
+    let result = run(&mut s, "photo.trashFiles", &[id], json!({"noTrash": "delete"})).unwrap();
+    assert_eq!(result["erased"], 1, "{result}");
+    assert!(!exists(&file) && exists(&original));
+}
+
+#[cfg(unix)]
+#[test]
+fn both_trash_commands_can_erase_two_hard_links_in_one_request() {
+    for recently_deleted in [false, true] {
+        let dir = Scratch::new("erase-hard-links");
+        let one = dir.file("nas/a.jpg", "A");
+        let two = dir.at("nas/b.jpg");
+        std::fs::hard_link(&one, &two).unwrap();
+        let mut s = session(&dir);
+        let ids = [add(&mut s, &one), add(&mut s, &two)];
+
+        let result = if recently_deleted {
+            run(&mut s, "photo.delete", &ids, json!({})).unwrap();
+            s.execute("library.emptyRecentlyDeleted", &json!({"files": "trash", "noTrash": "delete"})).unwrap()
+        } else {
+            run(&mut s, "photo.trashFiles", &ids, json!({"noTrash": "delete"})).unwrap()
+        };
+        assert_eq!(result["erased"], 2, "{result}");
+        assert_eq!(result["removed"], 2, "{result}");
+        assert!(!exists(&one) && !exists(&two));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unlinking_one_hard_link_does_not_approve_a_replacement_for_another() {
+    struct ReplaceAfterUnlink {
+        bin: FolderBin,
+        other: PathBuf,
+    }
+
+    impl Bin for ReplaceAfterUnlink {
+        fn trash(&self, path: &Path) -> Result<Option<PathBuf>, BinError> {
+            self.bin.trash(path)
+        }
+
+        fn trash_here(&self, folder: &Path) -> TrashHere {
+            self.bin.trash_here(folder)
+        }
+
+        fn erase(&self, path: &Path) -> std::io::Result<()> {
+            std::fs::remove_file(path)?;
+            if path != self.other {
+                std::fs::rename(&self.other, self.other.with_file_name("saved.jpg"))?;
+                std::fs::write(&self.other, "A")?;
+            }
+            Ok(())
+        }
+    }
+
+    let dir = Scratch::new("replace-hard-link");
+    let first = dir.file("nas/a.jpg", "A");
+    let second = dir.at("nas/b.jpg");
+    std::fs::hard_link(&first, &second).unwrap();
+    let mut s = Session::new();
+    s.trash = Arc::new(ReplaceAfterUnlink { bin: FolderBin::default(), other: PathBuf::from(&second) });
+    let ids = [add(&mut s, &first), add(&mut s, &second)];
+
+    let result = run(&mut s, "photo.trashFiles", &ids, json!({"noTrash": "delete"})).unwrap();
+    assert_eq!(result["erased"], 1, "{result}");
+    assert_eq!(result["noTrash"], json!([ids[1]]), "{result}");
+    assert_eq!(result["changedOriginals"], json!([ids[1]]), "{result}");
+    assert!(!exists(&first) && exists(&second) && has(&s, ids[1]));
 }

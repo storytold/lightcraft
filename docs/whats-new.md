@@ -12,12 +12,21 @@
   selected photo's record can be removed without appearing in `noTrash`. Passing `"noTrash": "delete"`
   explicitly allows permanent erasure on those disks. Undo can restore the library records and recover
   files still available in the Trash. It cannot recover erased files.
+- If a file was replaced or relinked between attempts, check `changedOriginals` in the result. Verify
+  each listed photo's current file and get fresh approval before retrying. After restarting LightCraft,
+  request a new `noTrash` list before allowing permanent deletion.
 - `sidecarsLeft` reports XMP sidecars left behind for originals that moved or were erased. Sidecars stay
   on disk after permanent erasure, when another photo needs them, or when the sidecar move fails.
   If an original's move fails, its sidecars stay with it.
-- If a restore is blocked, clear the obstruction and run `library.retryTrashRestores` in the same session
-  to retry pending restores without replaying catalog edits. If catalog removal fails after permanent
-  erasure, the error identifies the erased originals.
+- If Undo cannot put a file back, run Redo, clear the obstruction at the original path, then run Undo
+  again. If a new edit discarded Redo, or a failed command left a restore pending outside history,
+  clear the obstruction and run `library.retryTrashRestores` in the same session.
+- Restore requests do not survive a restart. After an interruption, check the system Trash for missing
+  originals and sidecars and put them back manually before repeating cleanup.
+- Keep other programs from changing files during permanent deletion. The identity check and removal
+  are separate operations. If catalog removal unexpectedly fails after erasure, the error identifies
+  the erased originals. `library.lastFailedTrashCommit` lists their IDs, paths and whether each record
+  was removed. Neither Undo nor the system Trash can recover permanently erased files.
 - An external disk can use its own Trash even when the home Trash cannot be created. Moving files to
   the Trash is unavailable on Windows and in the browser.
 
