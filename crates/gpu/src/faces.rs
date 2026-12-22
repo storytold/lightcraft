@@ -62,7 +62,11 @@ fn mark_broken(why: &str) {
     if w.is_none() {
         *w = Some(why.to_string());
     }
+    drop(w);
     BROKEN.store(true, Ordering::Relaxed);
+    // A waiter checks the flag and starts waiting while it holds PACE, so taking PACE here (after the store)
+    // means it has either seen the flag or is already waiting when the notification goes out.
+    drop(PACE.lock().unwrap_or_else(PoisonError::into_inner));
     // wake the workers queued for a turn so they see it now
     PACE_FREED.notify_all();
 }
