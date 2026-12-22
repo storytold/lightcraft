@@ -371,12 +371,10 @@ impl LightsOut {
     }
 }
 
-/// The saved click-zoom preference. Fixed ratios retain their original numeric percentage in ui.json.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// The effective choice shown by the click-zoom menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClickZoom {
     LastUsed,
-    #[serde(untagged)]
     Fixed(u32),
 }
 

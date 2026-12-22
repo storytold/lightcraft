@@ -354,10 +354,10 @@ fn right_side(app: &mut LightcraftApp, ui: &mut egui::Ui, full: Rect, compact_zo
         }
         if !compact_zoom {
             child.add_space(gap.inline);
-            let cz = dropdown_face(&mut child, "clickZoom", &click_zoom_label(app.ui.click_zoom));
+            let cz = dropdown_face(&mut child, "clickZoom", &click_zoom_label(app.ui.click_zoom_mode()));
             let mut params = None;
             Menu::new(crate::i18n::tr("Click zoom")).id_salt("click-zoom-menu").values().opened_by(&cz, Trigger::Click).show(&mut child, |ui, _| {
-                params = click_zoom_rows(app.ui.click_zoom, ui);
+                params = click_zoom_rows(app.ui.click_zoom_mode(), ui);
             });
             if let Some(params) = params {
                 let _ = app.run("view.clickZoom", params);
@@ -557,9 +557,9 @@ fn view_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, opener: &egui::Response
         Divider::horizontal().show(ui);
         Menu::submenu_row_enabled(ui, crate::i18n::tr("Sort"), enabled, |ui, _| sort_rows(app, ui, enabled, &mut pick));
         if compact_zoom && matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
-            let label = click_zoom_label(app.ui.click_zoom);
+            let label = click_zoom_label(app.ui.click_zoom_mode());
             Menu::submenu_row_enabled(ui, label, enabled, |ui, _| {
-                if let Some(params) = click_zoom_rows(app.ui.click_zoom, ui) {
+                if let Some(params) = click_zoom_rows(app.ui.click_zoom_mode(), ui) {
                     pick = Some(("view.clickZoom", params));
                 }
             });

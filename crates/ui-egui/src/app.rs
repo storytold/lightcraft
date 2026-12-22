@@ -73,7 +73,7 @@ impl LightcraftApp {
     pub(crate) fn toggle_zoom(&mut self) {
         self.ui.zoom = if self.ui.zoom == Zoom::Fit {
             let recent = if self.detail_loupe() { self.last_detail_zoom } else { None };
-            Zoom::Percent(self.ui.click_zoom.target(recent))
+            Zoom::Percent(self.ui.click_zoom_mode().target(recent))
         } else {
             Zoom::Fit
         };

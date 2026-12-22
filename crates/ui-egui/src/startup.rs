@@ -41,6 +41,16 @@ pub fn parse_version(version: &str) -> Option<(u64, u64, u64)> {
 /// first-run tour. `None` stays reserved for no settings at all.
 pub const LEGACY_SEEN_VERSION: &str = "0.0.0";
 
+/// Migrate the settings shared by the desktop and browser before decoding UiState.
+pub fn migrate_saved_ui(fields: &mut serde_json::Map<String, serde_json::Value>) {
+    migrate_legacy_seen_version(fields);
+    // Early Last Used builds wrote a string where older versions require a percentage.
+    if fields.get("clickZoom").and_then(serde_json::Value::as_str) == Some("lastUsed") {
+        fields.remove("clickZoom");
+        fields.insert("clickZoomLastUsed".into(), serde_json::Value::Bool(true));
+    }
+}
+
 /// The legacy `seenVersion` migration both settings loaders share — the desktop settings file
 /// (`lightcraft`'s `prefs`) and the browser's stored `ui.json` — applied to the parsed JSON
 /// object before it deserializes into [`crate::state::UiState`]. A saved file from before the

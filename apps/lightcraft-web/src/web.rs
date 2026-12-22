@@ -9,7 +9,7 @@ use std::sync::Arc;
 use lightcraft_engine::Session;
 use lightcraft_engine::catalog::Source;
 use lightcraft_engine::library::LibraryStores;
-use lightcraft_ui_egui::{LightcraftApp, Services, UiState, WriteFn};
+use lightcraft_ui_egui::{LightcraftApp, Services, WriteFn};
 use serde_json::json;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -536,7 +536,7 @@ struct WebApp {
     /// The page title last set (`document.title`), so it is written only when it changes.
     title: String,
     last_save: f64,
-    ui_written: Vec<u8>,
+    ui_prefs: crate::ui_prefs::UiPrefs,
     bridge: Option<crate::host::Bridge>,
 }
 
@@ -630,24 +630,9 @@ impl WebApp {
         let services = services(originals.clone(), backend.clone(), files.clone(), frozen.clone(), cc.egui_ctx.clone(), bridge.clone());
         let mut app = LightcraftApp::new(session, services).with_chinese_font(chinese_font);
         app.try_install_framework(&cc.egui_ctx)?;
-        let ui_written = files.get("ui.json").unwrap_or_default();
-        // an arrangement from an older docking version starts again from the default
-        let mut saved = if ui_written.is_empty() {
-            serde_json::Value::default()
-        } else {
-            serde_json::from_slice::<serde_json::Value>(&ui_written).unwrap_or_else(|e| {
-                log::warn!("ui.json is unreadable, using the default arrangement: {e}");
-                serde_json::Value::default()
-            })
-        };
-        if let Some(fields) = saved.as_object_mut() {
-            lightcraft_ui_egui::docking::drop_outdated(fields);
-            // a stored ui.json means an installation that has been run: due What's New, never
-            // the first-run tour (the same migration the desktop settings loader runs)
-            lightcraft_ui_egui::startup::migrate_legacy_seen_version(fields);
-        }
-        if let Ok(ui) = serde_json::from_value::<UiState>(saved) {
-            app.ui = ui;
+        let ui_prefs = crate::ui_prefs::UiPrefs::load(files.get("ui.json"), &mut app.ui);
+        if ui_prefs.unreadable() {
+            notice(lightcraft_ui_egui::i18n::tr("Could not load interface settings. Using defaults without overwriting your saved settings."));
         }
         app.ui = app.ui.sanitized();
         app.library_problem = problem;
@@ -694,7 +679,7 @@ impl WebApp {
             first_frame_logged: false,
             title: String::new(),
             last_save: 0.0,
-            ui_written,
+            ui_prefs,
             bridge,
         })
     }
@@ -820,11 +805,8 @@ impl WebApp {
         if now - self.last_save >= SAVE_EVERY_MS {
             self.last_save = now;
             self.app.session.save_view();
-            if let Ok(ui) = serde_json::to_vec_pretty(&self.app.ui)
-                && ui != self.ui_written
-            {
-                self.files.write("ui.json", &ui);
-                self.ui_written = ui;
+            if let Some(ui) = self.ui_prefs.changed(&self.app.ui) {
+                self.files.write("ui.json", ui);
             }
             if let (Some(w), Some(b)) = (&self.workers, &self.backend)
                 && let Some(index) = w.take_index_if_dirty()

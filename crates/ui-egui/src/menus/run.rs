@@ -1263,15 +1263,16 @@ fn ui_commands_5(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, p: &Val
         "view.clickZoom" => {
             use crate::state::ClickZoom;
             if let Some(ratio) = p.get("ratio") {
-                app.ui.click_zoom = if ratio.as_str() == Some("lastUsed") {
-                    ClickZoom::LastUsed
+                if ratio.as_str() == Some("lastUsed") {
+                    app.ui.click_zoom_last_used = true;
                 } else if let Some(pct) = ratio.as_f64().map(|r| (r * 100.0).round() as u32).filter(|pct| crate::state::CLICK_ZOOMS.contains(pct)) {
-                    ClickZoom::Fixed(pct)
+                    app.ui.click_zoom = pct;
+                    app.ui.click_zoom_last_used = false;
                 } else {
                     return Some(Err(format!("view.clickZoom: ratio {ratio} (1, 2, 3, 4, 8 or lastUsed)")));
-                };
+                }
             }
-            Ok(match app.ui.click_zoom {
+            Ok(match app.ui.click_zoom_mode() {
                 ClickZoom::Fixed(pct) => json!({"ratio": pct / 100}),
                 ClickZoom::LastUsed => json!({"ratio": "lastUsed"}),
             })

@@ -626,6 +626,7 @@ fn last_used_click_zoom_survives_reload_with_a_fresh_manual_level() {
     let mut app = open();
     app.run("view.zoomToggle", json!({})).unwrap();
     assert_eq!(app.ui.zoom, Zoom::Percent(300.0));
+    app.ui.settings.library_path = "saved-library".into();
     app.run("view.clickZoom", json!({"ratio": "lastUsed"})).unwrap();
     app.run("view.navigate", json!({"zoom": {"percent": 67.375}})).unwrap();
     app.run("view.zoomFit", json!({})).unwrap();
@@ -635,6 +636,11 @@ fn last_used_click_zoom_survives_reload_with_a_fresh_manual_level() {
     let mut writer = PrefsWriter { path: Some(path.clone()), ..Default::default() };
     writer.save(&app).unwrap();
     drop(app);
+
+    // A rollback must still decode the fixed percentage and reopen the same library.
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["clickZoom"], 300);
+    assert_eq!(saved["settings"]["libraryPath"], "saved-library");
 
     let mut reopened = open();
     assert_eq!(reopened.run("view.clickZoom", json!({})).unwrap()["ratio"], "lastUsed");
