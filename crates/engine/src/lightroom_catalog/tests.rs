@@ -3944,6 +3944,46 @@ fn a_repeated_catalog_row_starts_from_what_the_earlier_row_staged() {
     assert!(r.get("keptOwnProfile").is_none(), "{r}");
 }
 
+/// Two edited catalogue rows of one library photo, with `updateExisting`: each row is a whole edit of the file, so the
+/// photo's settings are the last row's alone, not the last row's on top of the earlier row's; its metadata still
+/// composes. Before, a second row whose packet set only Contrast kept the first row's Exposure under it (#6298).
+#[test]
+fn a_later_edited_catalog_row_replaces_the_earlier_rows_settings() {
+    let packet = |setting: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {setting}/>
+</rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let import = |rows: &dyn Fn(&mut CatalogImport)| {
+        let mut s = crate::Session::new();
+        let id = library_photo(&mut s, "/missing/test.ARW", |p| {
+            p.format = "ARW".into();
+            p.kind = lightcraft_catalog::MediaKind::Raw;
+        });
+        let mut data = sample();
+        data.photos.retain(|p| number(&p.image, "masterImage") == 0);
+        data.members.retain(|m| number(m, "image") != 2);
+        data.photos[0].settings = String::new();
+        data.photos[0].xmp = packet(r#"crs:Exposure2012="-0.75""#);
+        data.photos[0].keywords = vec!["first-row-keyword".into()];
+        let mut twin = data.photos[0].clone();
+        (twin.source_id, twin.uuid, twin.xmp, twin.keywords) = (9010, "a-twin-with-contrast".into(), packet(r#"crs:Contrast2012="+20""#), Vec::new());
+        data.photos.push(twin);
+        rows(&mut data);
+        let r = apply(&mut s, data, true).unwrap();
+        s.catalog.photo(id).map(|p| ((*p.develop).clone(), p.meta.keywords.clone())).unwrap_or_else(|| panic!("{r}"))
+    };
+    let (both, keywords) = import(&|_| {});
+    let (second_alone, _) = import(&|data| {
+        data.photos.remove(0);
+    });
+    assert_ne!(second_alone.light.contrast, lightcraft_develop::DevelopSettings::default().light.contrast, "the second row sets Contrast");
+    assert_eq!(both, second_alone, "the photo's settings are the second row's alone");
+    assert_eq!(keywords, vec!["first-row-keyword".to_string()], "the first row's keywords stay");
+}
+
 /// Every before/after comparison of a repeated catalogue row is with the photo as the earlier row staged it. Here the
 /// first row carries a partial packet from the other app (only an exposure value), which records the profile at that
 /// read; the second row of the same file carries our own full sidecar packet, which reads none. Before, the second
