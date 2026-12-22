@@ -185,8 +185,9 @@ adapter selection (#6489). On timeout, renders can continue on the CPU and the w
 next renderer. The process skips subsequent DX12 lookups. The deadline cannot cancel a call
 inside the driver and does not cover device creation or shader compilation. For the compute devices
 (render, denoise, faces, SAM 3) the lookup runs under the init marker on the worker itself, so after a
-timeout the marker stays until the driver returns: if the process ends first, the next launch finds it
-and starts with GPU rendering off instead of stalling again. The window probe has its own marker.
+timeout the marker stays until the driver returns and the worker has dropped any late result: if the
+process ends first, the next launch finds it and starts with GPU rendering off instead of stalling
+again. The window probe has its own marker.
 
 After selecting an adapter, the window probe creates a device and builds egui's
 pipeline inside wgpu error scopes, so a driver that cannot compile egui's shaders ("The parameter is

@@ -314,9 +314,10 @@ pub fn instance_and_adapter(
 
 /// [`instance_and_adapter`] for a compute device (render, denoise, faces, SAM 3): the worker's
 /// instance creation and `select` run under the init marker ([`with_marker`]), on the worker's own
-/// thread. When the deadline passes and the caller's marker scope ends, the worker's scope still
-/// counts, so the marker file stays until the driver returns; if the process ends first, the next
-/// launch finds it and keeps the GPU off instead of stalling again. The window probes use
+/// thread. The scope ends only after a late result (one the caller no longer waits for) is dropped
+/// on the worker. When the deadline passes and the caller's marker scope ends, the worker's scope
+/// still counts, so the marker file stays until the driver returns; if the process ends first, the
+/// next launch finds it and keeps the GPU off instead of stalling again. The window probes use
 /// [`instance_and_adapter`]: they have their own marker.
 pub(crate) fn compute_instance_and_adapter(
     desc: wgpu::InstanceDescriptor,
@@ -333,20 +334,20 @@ fn instance_and_adapter_in(
     #[cfg(windows)]
     let uses_dx12 = desc.backends.contains(Backends::DX12);
     let backends = desc.backends;
-    let find = move || {
+    // The marker scope travels with the result: after a timeout the worker drops a late
+    // (instance, adapter) pair itself, a driver call too, and only then ends its scope.
+    let probe = move || {
+        let scope = marked.then(|| marker_scope(&format!("adapter selection (backends {backends:?})")));
         let instance = wgpu::Instance::new(desc);
         let adapter = select(&instance)?;
-        Ok((instance, adapter))
-    };
-    let probe = move || {
-        if marked { with_marker(&format!("adapter selection (backends {backends:?})"), find) } else { find() }
+        Ok((instance, adapter, scope))
     };
     #[cfg(windows)]
     if uses_dx12 {
         static TIMED_OUT: Mutex<bool> = Mutex::new(false);
-        return probe_dx12(&TIMED_OUT, std::time::Duration::from_secs(30), probe);
+        return probe_dx12(&TIMED_OUT, std::time::Duration::from_secs(30), probe).map(|(instance, adapter, _scope)| (instance, adapter));
     }
-    probe()
+    probe().map(|(instance, adapter, _scope)| (instance, adapter))
 }
 
 #[cfg(any(windows, test))]
@@ -560,6 +561,16 @@ impl Drop for Armed<'_> {
             disarm(m, self.1);
         }
     }
+}
+
+/// Enter a driver-work scope on the init marker (if one is set) that ends when the returned guard
+/// is dropped: for work that spans threads, where [`with_marker`] cannot wrap it.
+fn marker_scope(what: &str) -> Armed<'static> {
+    let marker = MARKER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(m) = &marker {
+        arm(m, &ACTIVE, what);
+    }
+    Armed(marker, &ACTIVE)
 }
 
 /// Run driver work `f` (`what`: "device creation", "kernel compilation"…) between writing and
@@ -885,36 +896,51 @@ mod tests {
         assert_eq!(wait_dropped.recv_timeout(PROBE_TEST_WAIT).unwrap(), worker);
     }
 
-    /// A timed-out probe's own marker scope outlives the caller's: the file stays until the driver returns.
+    /// A timed-out probe's marker scope outlives the caller's, and ends only after the worker has
+    /// dropped the late result: the file stays until then.
     #[test]
     fn timed_out_adapter_probe_keeps_the_marker_until_the_worker_returns() {
+        // a static scope counter of its own: other tests create real devices through the process-wide one
+        static ACTIVE_HERE: Mutex<u32> = Mutex::new(0);
+        struct Late {
+            marker: PathBuf,
+            seen: Sender<bool>,
+            _scope: Armed<'static>,
+        }
+        impl Drop for Late {
+            fn drop(&mut self) {
+                // runs before the scope field is dropped
+                let _ = self.seen.send(self.marker.exists());
+            }
+        }
+
         let dir = std::env::temp_dir().join(format!("lc-gpu-probe-marker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let m = dir.join("gpu-init.marker");
-        // local scope counter: other tests create real devices through the process-wide one
-        let active = std::sync::Arc::new(Mutex::new(0));
         let timed_out = Mutex::new(false);
         let (entered, wait_entered) = channel();
         let (release, wait_release) = channel();
-        let (probe_marker, probe_active) = (m.clone(), active.clone());
-        let result = with_marker_on(Some(m.clone()), &active, "device creation", || {
-            probe_dx12(&timed_out, Duration::from_millis(50), move || {
-                with_marker_on(Some(probe_marker), &probe_active, "adapter selection", || {
-                    entered.send(()).unwrap();
-                    wait_release.recv_timeout(PROBE_TEST_WAIT).unwrap();
-                    Ok(())
-                })
+        let (seen, wait_seen) = channel();
+        let (probe_marker, caller_marker) = (m.clone(), m.clone());
+        let result = with_marker_on(Some(caller_marker), &ACTIVE_HERE, "device creation", || {
+            probe_dx12(&timed_out, Duration::ZERO, move || {
+                arm(&probe_marker, &ACTIVE_HERE, "adapter selection");
+                let _scope = Armed(Some(probe_marker.clone()), &ACTIVE_HERE);
+                entered.send(()).unwrap();
+                wait_release.recv_timeout(PROBE_TEST_WAIT).unwrap();
+                Ok(Late { marker: probe_marker, seen, _scope })
             })
         });
         assert!(result.is_err_and(|e| e.contains("timed out")));
         wait_entered.recv_timeout(PROBE_TEST_WAIT).unwrap();
         assert!(m.exists(), "the caller's scope ended, the stuck worker's did not");
         release.send(()).unwrap();
+        assert!(wait_seen.recv_timeout(PROBE_TEST_WAIT).unwrap(), "the marker is there while the late result is dropped");
         let end = std::time::Instant::now() + PROBE_TEST_WAIT;
         while m.exists() && std::time::Instant::now() < end {
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(!m.exists(), "removed once the worker returned");
+        assert!(!m.exists(), "removed once the worker is done");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
