@@ -10,6 +10,15 @@
   They pause during imports, import review scans, folder synchronization and Local folder listings.
   Switching libraries stops the previous library’s check.
 
+### Raws can start from the camera's sharpening and noise reduction
+- Nikon Z cameras record their Picture Control's sharpening (and, on the Z 8, Z 9 and Z f, its clarity and mid-range
+  sharpening) and their noise reduction in every NEF. Turn on Settings → Import → **Use the sharpening and noise
+  reduction the camera recorded** and new raws start from the values their file records instead of LightCraft's
+  generic ones. A raw that records none, or is shown only from its embedded preview, keeps the usual defaults, and so
+  does any single value a file doesn't record. A default preset still goes on top, and Reset returns to that import
+  look (the camera's values with the default preset over them). Off by default; photos already in the library don't
+  change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
+
 ### Language: Sync with System
 - Settings ▸ General ▸ Language has a new first choice, Sync with System. Choosing it switches to the system's
   preferred language right away (the browser's in the web build) and keeps following it each time LightCraft starts.
