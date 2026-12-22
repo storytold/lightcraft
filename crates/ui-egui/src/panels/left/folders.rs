@@ -1,18 +1,30 @@
 use std::collections::HashMap;
 
+use super::FocusedFolder;
 use super::albums::pointer_over_row;
-use super::local::same_folder;
 use super::rows::{
-    LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_with, side_list,
-    submenu, tree_inside, tree_open,
+    LIBFOLDER_REVEALED, MAX_DEPTH, MenuAt, Said, SideEvent, SideRow, SideSpec, entry, host_menu, rule, set_tree_open, set_tree_open_at,
+    set_tree_open_with, side_list, submenu, tree_inside, tree_open,
 };
 use super::{FolderNode, LibrarySource, LightcraftApp, Rect, Tokens, json, vec2};
+
+pub(super) fn same_folder(a: &str, b: &str) -> bool {
+    a == b || lightcraft_catalog::query::folder_key(a) == lightcraft_catalog::query::folder_key(b)
+}
+
+pub(super) fn focused_target(node: &FolderNode) -> FocusedFolder {
+    if node.children.is_empty() { FocusedFolder::Leaf } else { FocusedFolder::Library(node.path.clone()) }
+}
 
 /// What a Folders row stands for, by the row's key.
 struct Meta<'a> {
     node: &'a FolderNode,
     open_id: egui::Id,
     open: bool,
+}
+
+pub(super) fn open_id_for(path: &str) -> egui::Id {
+    egui::Id::unique(("libfolder-open", lightcraft_catalog::query::folder_key(path)))
 }
 
 /// The rows of `nodes` and, for the open ones, of the folders inside them.
@@ -26,8 +38,7 @@ fn flatten<'a>(
     above: Option<Said>,
 ) {
     for n in nodes {
-        let key = lightcraft_catalog::query::folder_key(&n.path);
-        let open_id = egui::Id::unique(("libfolder-open", key));
+        let open_id = open_id_for(&n.path);
         // a disk starts open, and so does a folder that holds nothing itself and leads to one
         // folder (`Users` → `me`): the first row where the library branches is what you look for
         let leads_on = n.own == 0 && n.children.len() == 1;
@@ -74,6 +85,11 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
         .map(|(key, _)| key.clone());
     let spec = SideSpec::new("folders", crate::i18n::tr("Folders"), app.ui.show_counts).selected(selected.as_deref());
     let out = side_list(ui, spec, rows);
+    if let Some(key) = out.focused_key.as_deref()
+        && let Some(m) = meta.get(key)
+    {
+        super::set_focused_folder(ui.ctx(), FocusedFolder::Library(m.node.path.clone()));
+    }
     let mut request = None;
     for event in &out.events {
         match event {
@@ -122,26 +138,27 @@ pub(super) fn folder_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, nodes: &[F
 
 /// Whenever the shown folder changes (a click, an agent, a rename or its undo), open the rows
 /// above it so it is on screen; folding one by hand afterwards sticks until the choice changes.
-pub(super) fn reveal_chosen(app: &LightcraftApp, ui: &egui::Ui, tree: &[FolderNode]) {
+pub(super) fn reveal_chosen(app: &LightcraftApp, ctx: &egui::Context, tree: &[FolderNode]) {
     let shown = app.session.library_folder.clone().filter(|_| app.session.source == LibrarySource::LibraryFolder);
     let chosen = shown.filter(|c| !lightcraft_catalog::query::folder_key(c).is_empty());
     let seen = egui::Id::unique(LIBFOLDER_REVEALED);
     let now = chosen.as_deref().map(lightcraft_catalog::query::folder_key);
-    if ui.data(|d| d.get_temp::<Option<String>>(seen)) == Some(now.clone()) {
+    if ctx.data(|d| d.get_temp::<Option<String>>(seen)) == Some(now.clone()) {
         return;
     }
-    ui.data_mut(|d| d.insert_temp(seen, now));
+    ctx.data_mut(|d| d.insert_temp(seen, now));
     let Some(chosen) = chosen else { return };
-    fn open_above(ui: &egui::Ui, nodes: &[FolderNode], chosen: &str) {
-        for n in nodes {
-            if lightcraft_catalog::query::folder_within(chosen, &n.path) && !same_folder(chosen, &n.path) {
-                let key = lightcraft_catalog::query::folder_key(&n.path);
-                set_tree_open(ui, egui::Id::unique(("libfolder-open", key)), true);
-                open_above(ui, &n.children, chosen);
-            }
+    reveal_folder_path(ctx, tree, &chosen);
+}
+
+/// Open this path's ancestors without changing the last revealed selection.
+pub(super) fn reveal_folder_path(ctx: &egui::Context, tree: &[FolderNode], chosen: &str) {
+    for node in tree {
+        if lightcraft_catalog::query::folder_within(chosen, &node.path) && !same_folder(chosen, &node.path) {
+            set_tree_open_at(ctx, open_id_for(&node.path), true, false);
+            reveal_folder_path(ctx, &node.children, chosen);
         }
     }
-    open_above(ui, tree, &chosen);
 }
 
 /// The Folders row that stands for folder `dir`, however it is spelled. `None` when no row is that

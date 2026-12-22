@@ -103,7 +103,7 @@ impl Selection {
 
     /// Whether libtest runs `test` under these arguments: a filter (if any) is a substring of its
     /// name and no skip is.
-    fn selects(&self, test: &str) -> bool {
+    pub(crate) fn selects(&self, test: &str) -> bool {
         (self.filters.is_empty() || self.filters.iter().any(|f| test.contains(f.as_str()))) && !self.skips.iter().any(|s| test.contains(s.as_str()))
     }
 }
@@ -123,9 +123,8 @@ pub(crate) fn select(modules: Option<&BTreeMap<String, usize>>, shard: Shard) ->
     (!filters.is_empty()).then_some(Selection { filters, skips: Vec::new() })
 }
 
-/// Build every workspace test target as `ci` does (`--workspace --lib --bins --tests`, so the
-/// artifacts are the full run's) and list the test binaries ([`test::build`]); with `packages`
-/// (`ci --shard -p`), build and list only theirs ([`test::build_only`]).
+/// Build the full workspace or the original `-p` list together. Filtering before the build
+/// could drop features enabled by another package in the same shard.
 fn test_binaries(packages: &std::collections::BTreeSet<String>) -> Result<Vec<Binary>, String> {
     let selected = test::packages(&super::metadata()?, packages)?;
     if packages.is_empty() { test::build(&selected, None) } else { test::build_only(&selected) }
@@ -139,8 +138,9 @@ fn test_command(root: &Path, binary: &Binary, skip_log: &Path) -> Command {
 }
 
 /// The tests (not benchmarks) a test binary would run with `args`.
-fn list(root: &Path, binary: &Binary, args: &[String], skip_log: &Path) -> Result<Vec<String>, String> {
+fn list(root: &Path, binary: &Binary, args: &[String], skip_log: &Path, env: &[(String, String)]) -> Result<Vec<String>, String> {
     let mut c = test_command(root, binary, skip_log);
+    c.envs(env.iter().map(|(k, v)| (k, v)));
     c.args(["--list", "--format", "terse"]).args(args);
     let out = c.output().map_err(|e| format!("{}: --list: {e}", binary.key))?;
     if !out.status.success() {
@@ -150,22 +150,36 @@ fn list(root: &Path, binary: &Binary, args: &[String], skip_log: &Path) -> Resul
 }
 
 /// Run shard `shard`'s tests, checking first that the map was made for this many shards. Prints how
-/// many tests it listed in each test binary (`#[ignore]` ones included), so the shards of one commit
-/// can be added up.
-pub(crate) fn run_shard(root: &Path, shard: Shard, packages: &std::collections::BTreeSet<String>, skip_log: &Path) -> Result<(), String> {
+/// many tests it listed in each test binary (`#[ignore]` ones included) and returns the total.
+pub(crate) fn run_shard(
+    root: &Path,
+    shard: Shard,
+    packages: &std::collections::BTreeSet<String>,
+    affected: Option<&std::collections::BTreeSet<String>>,
+    prebuilt: Option<&Path>,
+    skip_log: &Path,
+) -> Result<usize, String> {
     let map = load_map(root)?;
     if map.shards != shard.n {
         return Err(format!("{MAP_FILE} is for {} shards, not {}: run `cargo xtask shard-map --shards {}`", map.shards, shard.n, shard.n));
     }
-    test::record_xtask();
-    let binaries = test_binaries(packages)?;
+    let (mut binaries, bin_env) = match prebuilt {
+        Some(dir) => crate::ci_prebuilt::load(root, dir, packages)?,
+        None => {
+            test::record_xtask();
+            (test_binaries(packages)?, Vec::new())
+        }
+    };
+    if let Some(affected) = affected {
+        binaries.retain(|binary| affected.contains(&binary.package));
+    }
     let mut counts = Vec::new();
     let mut failed = Vec::new();
     for binary in &binaries {
         let Some(selection) = select(map.binaries.get(&binary.key), shard) else { continue };
         let args = selection.args();
         // a binary that can't list its tests fails the shard, after the others have run
-        let count = match list(root, binary, &args, skip_log) {
+        let count = match list(root, binary, &args, skip_log, &bin_env) {
             Ok(tests) => tests.len(),
             Err(e) => {
                 eprintln!("{e}");
@@ -178,7 +192,7 @@ pub(crate) fn run_shard(root: &Path, shard: Shard, packages: &std::collections::
             continue;
         }
         let mut c = test_command(root, binary, skip_log);
-        c.args(&args);
+        c.envs(bin_env.iter().map(|(k, v)| (k, v))).args(&args);
         if run(c, &format!("{} {}", binary.key, args.join(" "))).is_err() {
             failed.push(binary.key.as_str());
         }
@@ -187,8 +201,9 @@ pub(crate) fn run_shard(root: &Path, shard: Shard, packages: &std::collections::
     for (key, count) in &counts {
         println!("  {count:>6}  {key}");
     }
-    println!("  {:>6}  total listed", counts.iter().map(|(_, c)| c).sum::<usize>());
-    if failed.is_empty() { Ok(()) } else { Err(format!("tests failed in {}", failed.join(", "))) }
+    let total = counts.iter().map(|(_, count)| count).sum::<usize>();
+    println!("  {total:>6}  total listed");
+    if failed.is_empty() { Ok(total) } else { Err(format!("tests failed in {}", failed.join(", "))) }
 }
 
 /// Whether `test` is in module path `path`.
@@ -296,7 +311,7 @@ fn write(root: &Path, shards: usize, fresh: bool, skip_log: &Path) -> Result<(),
     let listed: Vec<_> = binaries
         .iter()
         .map(|binary| {
-            let tests = list(root, binary, &[], skip_log)?;
+            let tests = list(root, binary, &[], skip_log, &[])?;
             let fingerprint = super::file_sha256(Path::new(&binary.exe))?;
             Ok((binary, tests, format!("{}|{fingerprint}", binary.key)))
         })
@@ -401,7 +416,7 @@ fn check(root: &Path, skip_log: &Path) -> Result<(), String> {
     let mut per_shard = vec![0usize; map.shards];
     let (mut uncovered, mut distinct, mut twice) = (Vec::new(), 0usize, 0usize);
     for binary in &binaries {
-        let tests = list(root, binary, &[], skip_log)?;
+        let tests = list(root, binary, &[], skip_log, &[])?;
         let entry = map.binaries.get(&binary.key);
         let selections: Vec<Option<Selection>> = (1..=map.shards).map(|k| select(entry, Shard { k, n: map.shards })).collect();
         distinct += tests.len();

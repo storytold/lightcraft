@@ -128,6 +128,8 @@ const FIELDS: &[(&str, usize)] = &[
     ("PROOF_DISP_WARN", 1),
     // first row of a band dispatch (the kernel runs over rows Y0.., see `render`)
     ("Y0", 1),
+    // Frame row corresponding to row zero of the bound storage.
+    ("BAND_Y", 1),
     ("GRID_GROUPS", 1),
     ("GRID_DONE", 1),
     // process V4's calibrated Contrast, Blacks (`FinishParams::light`): the number of active
@@ -139,6 +141,10 @@ const FIELDS: &[(&str, usize)] = &[
     ("LIGHT_OFF", 1),
     // the render's peak over SDR white (`FinishParams::peak`; above 1: an HDR render)
     ("PEAK", 1),
+    ("MONOTONE_CHROMA", 1),
+    // `finish::ChromaBound`: working → linear sRGB, and the slopes the fit needs
+    ("CHROMA_REF_M", 9),
+    ("CHROMA_NEED", 2),
     // Apple ProRAW's tone in Lightroom's chain (`FinishParams::proraw`, `proraw::ProRawMap`): on
     // (its table on greys is the tone LUT), then its stages (`proraw::ToneStages`, Whites / Blacks
     // set): on, the stage tables' offsets in `aux` and the Blacks / Whites luminance-gain share
@@ -394,6 +400,11 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], present: &Pr
     }
     p.fs("LIGHT_W", &light.iter().map(|op| op.weight).collect::<Vec<f32>>());
     p.f("PEAK", fp.peak);
+    p.b("MONOTONE_CHROMA", fp.chroma_bound.is_some());
+    if let Some(bound) = &fp.chroma_bound {
+        p.fs("CHROMA_REF_M", bound.reference.as_flattened());
+        p.fs("CHROMA_NEED", &bound.need);
+    }
     p.b("DEEP", deep);
     p.u("GRID_GROUPS", grid_groups);
     p.u("W", fp.w as u32);

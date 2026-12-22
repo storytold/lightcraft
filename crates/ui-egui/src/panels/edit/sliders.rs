@@ -38,12 +38,25 @@ pub fn apply_slider_out(
         let _ = set(app, v);
     }
     if out.drag_stopped {
-        // As with a cancel: only the drag's own interaction is ended. One another client began in its place is
-        // that client's to finish.
-        if owns_live(app) {
-            let _ = app.run("develop.endInteraction", json!({}));
-        }
-        release(app);
+        end_drag(app);
+    }
+}
+
+/// The drag is released: as with a cancel, only its own interaction is ended. One another client began in its
+/// place is that client's to finish.
+fn end_drag(app: &mut LightcraftApp) {
+    if owns_live(app) {
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
+    release(app);
+}
+
+/// A slider that is no longer drawn never sees its release, so the drag it began would stay open: end it, as a
+/// release would, when the control's slider goes away mid-drag (the applied profile was set to Color or deleted
+/// while its Amount was being dragged).
+pub(crate) fn end_hidden_drag(app: &mut LightcraftApp, id: &str) {
+    if app.ui.dragging_control.as_deref() == Some(id) {
+        end_drag(app);
     }
 }
 
@@ -279,7 +292,18 @@ pub(super) fn section(
     use craft::ui::menu::Menu;
 
     let open = app.ui.section_open(id);
-    let (resp, toggled) = section_header(ui, id, title, open, Some(d.section_enabled(id)));
+    // a dot after the title shows a section that differs from the photo's starting settings (issue #5674)
+    let edited = app.session.active().and_then(|photo| app.session.catalog.photo(photo)).is_some_and(|photo| {
+        let mut base = photo.import_defaults();
+        // as `Photo::is_edited`: a photo without an import look doesn't record which Remove Hot Pixels default it got
+        if photo.import_look.is_none() {
+            base.detail.nr_outliers = photo.develop.detail.nr_outliers;
+        }
+        // the photo's stored settings, not `d`: the panel's copy shows the white balance in effect, which the stored
+        // import settings don't
+        photo.develop.panel_differs(&base, id)
+    });
+    let (resp, toggled) = section_header(ui, id, title, open, Some(d.section_enabled(id)), edited);
     if let Some(on) = toggled {
         let _ = app.run("develop.sectionEnabled", json!({"section": id, "enabled": on}));
     } else if resp.clicked() {

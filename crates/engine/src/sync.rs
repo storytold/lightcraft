@@ -330,6 +330,8 @@ pub fn scan_with_mode(input: SyncInput, progress: &SyncProgress, mode: SyncMode)
         match (c.duplicate.as_deref(), &c.error) {
             (Some("path"), _) => {}
             (Some(_), _) => changes.duplicates += 1,
+            // (a deleted photo's file, as the library has it: not new)
+            (None, None) if c.restore_refused.is_some() => {}
             (None, Some(_)) => changes.unreadable.push(c),
             // (a file only looked at in Local is not in the library yet: it is new)
             (None, None) => changes.new.push(ImportCandidate { existing: None, local: false, ..c }),
@@ -778,11 +780,11 @@ pub struct SyncCommit {
     /// The library the run was readied for: steps never land in another one (File › Open
     /// Library while the work runs), whose photo ids name other photos.
     library: Arc<()>,
-    /// The run's own undo steps so far, and the history's length after the last of them: they
+    /// The run's own undo steps so far, and the commit count and undo depth after the last one. They
     /// are merged only while nothing else came in between (an Undo or an edit made meanwhile
     /// stays its own step, and the run's parts stay theirs).
     own: usize,
-    after_last: Option<usize>,
+    after_last: Option<(u64, usize)>,
     interleaved: bool,
     report: SyncReport,
 }
@@ -937,13 +939,13 @@ impl SyncCommit {
             return;
         }
         let commits = s.commits();
-        if self.after_last.is_some_and(|n| n != s.undo.len()) {
+        if self.after_last.is_some_and(|last| last != (commits, s.undo.len())) {
             self.interleaved = true;
         }
         self.apply_step(s, step);
         if s.commits() != commits {
             self.own += usize::try_from(s.commits().wrapping_sub(commits)).unwrap_or(0);
-            self.after_last = Some(s.undo.len());
+            self.after_last = Some((s.commits(), s.undo.len()));
         }
     }
 
@@ -982,6 +984,8 @@ impl SyncCommit {
                 }
             }
             SyncStep::Sidecars(read) => {
+                // Only count kept profiles if the commit goes through, matching a failed nested command.
+                let before = s.take_kept_own_profile();
                 let mut ops = Vec::new();
                 for (id, path, sc) in read {
                     match sc.map_err(EngineError::Other).and_then(|sc| s.sidecar_op(id, sc)) {
@@ -989,10 +993,19 @@ impl SyncCommit {
                         Err(e) => report.failed.push((path, e.to_string())),
                     }
                 }
+                let noted = s.take_kept_own_profile();
+                for id in before {
+                    s.note_kept_own_profile(id);
+                }
                 let n = ops.len();
                 if n > 0 {
                     match s.commit_keeping_wb("Read Metadata from File", Op::Batch { ops }) {
-                        Ok(()) => report.read += n,
+                        Ok(()) => {
+                            for id in noted {
+                                s.note_kept_own_profile(id);
+                            }
+                            report.read += n;
+                        }
                         Err(e) => report.failed.push((String::new(), e.to_string())),
                     }
                 }
@@ -1004,7 +1017,7 @@ impl SyncCommit {
     pub fn finish(mut self, s: &mut Session) -> SyncReport {
         // a report line once, however many steps came after a library switch
         self.report.failed.dedup();
-        let ours = Arc::ptr_eq(&self.library, &s.library_identity) && !self.interleaved && self.after_last == Some(s.undo.len());
+        let ours = Arc::ptr_eq(&self.library, &s.library_identity) && !self.interleaved && self.after_last == Some((s.commits(), s.undo.len()));
         let steps = if ours { self.own.min(s.undo.len()) } else { 0 };
         s.merge_undo(steps, "Synchronize Folder");
         if let Some(last) = s.undo.last_mut().filter(|_| steps == 1) {

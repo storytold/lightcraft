@@ -7,6 +7,7 @@
 //! (`ui.menu.tree`). Items are a command id plus parameters, run through [`run_item`] so they
 //! behave exactly like their keyboard shortcuts.
 
+use craft::theme::TypeRole;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -179,6 +180,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "file.backupLibrary",
             "file.restoreLibrary",
             "file.findMissing",
+            "file.findMissingOnOtherDrives",
             "library.compact",
             "---",
             "dialog.newAlbum",
@@ -305,6 +307,7 @@ const LAYOUT: &[(&str, &[&str])] = &[
             "photo.convertToDng",
             "---",
             "develop.auto",
+            "develop.autoFix",
             "develop.treatment",
             "photo.convertNegative",
             "develop.reset",
@@ -455,6 +458,9 @@ const HIDDEN: &[&str] = &[
     "photo.clearLabel",
     "library.sort",
     "library.shuffle",
+    // View ▸ Sort: built by hand there, after Custom Order
+    "album.moveEarlier",
+    "album.moveLater",
     "album.addPhotos",
     "album.create",
     "library.import",
@@ -666,15 +672,13 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
 }
 
 /// The parameterized submenus.
-/// The params of Build Standard-Sized Previews: automatic builds as big as the loupe on this screen shows photos
-/// (the engine's standard size, once a loupe has been drawn); before that, in a fresh session, the standard
-/// 2560 px, not the engine's 2048 px minimum, so a typical fit view needn't render again; a chosen limit is used as is.
+/// The params of Build Standard-Sized Previews: automatic builds at the standard 2560 px (not the engine's
+/// 2048 px minimum, so a typical fit view needn't render again), or as big as the loupe on this screen shows
+/// photos when that is more; a chosen limit is used as is. The background preparation builds at least at the same
+/// size ([`crate::state::AppSettings::standard_build_edge`], on Automatic rounded up to the next 512 px step so a
+/// resize finds its previews), so this build skips what it made (#3947).
 pub(crate) fn standard_build_params(settings: &crate::state::AppSettings, loupe_edge: usize) -> Value {
-    match settings.preview_limit {
-        0 if loupe_edge == 0 => json!({"size": "standard", "edge": settings.standard_preview_edge()}),
-        0 => json!({"size": "standard"}),
-        edge => json!({"size": "standard", "edge": edge}),
-    }
+    json!({"size": "standard", "edge": settings.standard_build_edge(loupe_edge)})
 }
 
 pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>> {
@@ -737,8 +741,8 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
         "Set Rating" => (0..=5u8)
             .map(|r| {
                 let label = if r == 0 { "None".to_string() } else { "★".repeat(r as usize) };
-                let sc = ["0", "1", "2", "3", "4", "5"][r as usize];
-                item("photo.rate", json!({"rating": r}), label, Some(sc), has, Some(active.as_ref().is_some_and(|p| p.rating == r)))
+                let sc = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &format!("photo.rate{r}"));
+                item("photo.rate", json!({"rating": r}), label, sc, has, Some(active.as_ref().is_some_and(|p| p.rating == r)))
             })
             .collect(),
         "Set Flag" => [
@@ -754,8 +758,9 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
         "Set Color Label" => {
             let mut v: Vec<MenuNode> = lightcraft_catalog::ColorLabel::ALL
                 .iter()
-                .zip([Some("6"), Some("7"), Some("8"), Some("9"), None])
-                .map(|(l, sc)| {
+                .zip([Some("photo.labelRed"), Some("photo.labelYellow"), Some("photo.labelGreen"), Some("photo.labelBlue"), None])
+                .map(|(l, key)| {
+                    let sc = key.and_then(|id| crate::shortcuts::shortcut_of(&app.ui.settings.keymap, id));
                     let name = format!("{l:?}");
                     let label = match app.session.catalog.custom_label_name(*l) {
                         Some(custom) => format!("{custom} ({})", crate::i18n::tr(&name)),
@@ -912,6 +917,9 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
         "Sort" => {
             use lightcraft_catalog::SortKey::*;
             let cur = app.session.sort;
+            // Custom Order outside a regular album sorts by capture date (`SortKey::Custom`): that row shows as on
+            let in_album = crate::panels::grid::custom_order_album(app).is_some();
+            let shown_key = app.session.view_sort().key;
             let mut v: Vec<MenuNode> = [
                 ("Capture Date", CaptureDate, "captureDate"),
                 ("Import Date", ImportDate, "importDate"),
@@ -923,8 +931,17 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
                 ("Random", Random, "random"),
             ]
             .into_iter()
-            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))
+            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(shown_key == key)))
             .collect();
+            v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, in_album, Some(shown_key == Custom)));
+            // the drag's keyboard alternative: the selection one place earlier or later in the album's order
+            // as the commands' own check (`in_custom_album`): an album shown and photos selected
+            let sel = &app.session.selection;
+            let can_move = in_album && !(sel.ids.is_empty() && sel.active.is_none());
+            let keymap = &app.ui.settings.keymap;
+            for (id, label) in [("album.moveEarlier", "Move Earlier in Album"), ("album.moveLater", "Move Later in Album")] {
+                v.push(item(id, json!({}), label, crate::shortcuts::shortcut_of(keymap, id), can_move, None));
+            }
             v.push(item("library.shuffle", json!({}), "Reshuffle", None, cur.key == Random, None));
             v.push(MenuNode::Separator);
             // a shuffle has no direction worth choosing
@@ -960,18 +977,18 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             let can = crate::panels::settings::can_switch_library(app).is_ok();
             let open = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
             let recent = &app.ui.settings.recent_libraries;
-            let label = |r: &str| {
-                let d = std::path::Path::new(r);
-                format!("{} — {}", crate::panels::settings::library_name(d), d.parent().map(|p| p.display().to_string()).unwrap_or_default())
-            };
+            // names, and folders only where two share a name (issue #4000)
+            let home = lightcraft_engine::library::home_folder().map(|h| h.to_string_lossy().into_owned());
+            let labels = crate::panels::settings::recent_library_labels(recent, home.as_deref());
             let mut v: Vec<MenuNode> = recent
                 .iter()
-                .map(|r| {
+                .zip(&labels)
+                .map(|(r, label)| {
                     let d = std::path::Path::new(r);
                     // a library a check found missing (moved, drive disconnected) is greyed out; the
                     // check runs on a worker (`RecentChecks`), never here: the menu is rebuilt every frame
                     let gone = app.recent_checks.exists(r) == Some(false);
-                    item("app.openLibrary", json!({"path": r}), label(r), None, can && !gone, Some(open.as_deref() == Some(d)))
+                    item("app.openLibrary", json!({"path": r}), label.clone(), None, can && !gone, Some(open.as_deref() == Some(d)))
                 })
                 .collect();
             if v.is_empty() {
@@ -979,7 +996,8 @@ pub(crate) fn expanded(app: &LightcraftApp, name: &str) -> Option<Vec<MenuNode>>
             } else {
                 v.push(MenuNode::Separator);
                 // one entry at a time, missing ones too: only the list forgets it (issue #1290)
-                let forget = recent.iter().map(|r| item("app.recentLibraries", json!({"remove": r}), label(r), None, true, None)).collect();
+                let forget =
+                    recent.iter().zip(labels).map(|(r, label)| item("app.recentLibraries", json!({"remove": r}), label, None, true, None)).collect();
                 v.push(MenuNode::Submenu { id: None, label: "Remove from List".into(), children: forget });
                 v.push(item("app.clearRecentLibraries", Value::Null, "Clear Recent Libraries", None, true, None));
             }
@@ -1372,7 +1390,12 @@ const MENU_MIN: f32 = 48.0;
 /// Width of the in-window menu bar's titles.
 pub fn bar_width(ui: &egui::Ui) -> f32 {
     let t = crate::theme::Tokens::get(ui.ctx());
-    MENUS.iter().map(|m| ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), t.font(13.0), t.text).size().x + TITLE_GAP).sum::<f32>()
+    MENUS
+        .iter()
+        .map(|m| {
+            ui.painter().layout_no_wrap(crate::i18n::tr(m).to_string(), crate::theme::Tokens::role(ui, TypeRole::Body), t.text).size().x + TITLE_GAP
+        })
+        .sum::<f32>()
 }
 
 /// The command a clicked menu row asked for: its id and parameters.

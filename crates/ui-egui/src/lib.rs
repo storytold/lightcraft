@@ -112,8 +112,8 @@ pub use clock::{monotonic_ms, now_ms};
 #[cfg(target_os = "linux")]
 pub use services::OpenModelFolderFn;
 pub use services::{
-    CheckEditorFn, HostAction, OpenAllWithFn, OpenUrlFn, OpenWithFn, PickFiles, PickFolder, PngEncode, RevealFn, RevealManyFn, Revealed, SaveFile,
-    ScreenProfileFn, Services, SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
+    CheckEditorFn, HostAction, KeepAwakeFn, OpenAllWithFn, OpenUrlFn, OpenWithFn, PickFiles, PickFolder, PngEncode, RevealFn, RevealManyFn, Revealed,
+    SaveFile, ScreenProfileFn, Services, SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
 };
 use state::{GestureFrame, InjectedPress};
 
@@ -197,6 +197,16 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
+    /// but must reach the widgets' memory (saving a text edit under way before a library closes).
+    egui_ctx: Option<egui::Context>,
+    /// The saves the engine refused the last time the text edits under way were saved before
+    /// leaving (close, Quit, another library): the same text offered again is given up.
+    /// With the pass the refusal was in: a box drawn earlier in that same pass records its save
+    /// again only in the next one.
+    edit_saves_refused: (u64, Vec<crate::text_field::Save>),
+    /// Escape received before the framework routes it away from egui's input.
+    text_save_escape: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     /// Agents in the open window through the ArtCraft Launcher's switch ([`agents`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -248,6 +258,10 @@ pub struct LightcraftApp {
     /// The user's input held back from a pass a batch a hidden logic tick took goes into
     /// ([`LightcraftApp::raw_input_hook`]).
     held_input: Vec<egui::Event>,
+    /// Later host events separated from a folder shortcut until the sidebar draws.
+    after_folder_shortcut: Vec<egui::Event>,
+    /// A hidden logic tick's host requeues its delivered prefix before newly arrived input.
+    folder_shortcut_prefix_len: Option<usize>,
     /// The host's input for this pass cuts or pastes (the framework takes those events before a
     /// field's caller sees them).
     host_clipboard: bool,
@@ -387,8 +401,9 @@ pub struct LightcraftApp {
     pub(crate) size_hold: region::SizeHold,
     /// The size of a slider drag's whole-frame drafts (full size where they keep up, issue #330).
     pub(crate) drag_scale: region::DragScale,
-    /// (photo, look, window frame size) a window was refused for: it reads more than one render holds.
-    pub(crate) window_refused: Option<(lightcraft_catalog::PhotoId, u64, usize)>,
+    /// The last loupe view and frame edge whose window read exceeded the render limit. Main keeps
+    /// its fallback size for this photo until its visible windows are admitted.
+    pub(crate) window_refused: Option<(panels::detail::WindowScope, usize)>,
     pub(crate) region_tiles: std::collections::HashMap<(bool, u64), region::RegionView>,
     /// The window render each pane of Compare / Reference asked for last (left, right), as
     /// [`Self::region_view`] is for the loupe.
@@ -422,6 +437,11 @@ pub struct LightcraftApp {
     pub lightroom: Option<lightroom_import::LightroomTask>,
     /// Last terminal Lightroom result, exposed by the command's status/wait response.
     pub lightroom_last: Option<Value>,
+    /// Settings ▸ Missing photos: the originals finished Lightroom imports couldn't find, waiting to be looked for on
+    /// the other drives while a search for missing photos (on the other drives or in a folder) runs or a Lightroom
+    /// import is under way ([`lightroom_import::search_other_drives`]), and the library (its generation) they are in.
+    pub other_drives_waiting: Vec<Value>,
+    pub other_drives_waiting_in: u64,
     /// Control requests that asked to `wait` for the Lightroom task: answered with its result when it ends (#6003).
     pub lightroom_waiting: Vec<std::sync::mpsc::Sender<Value>>,
     /// File ▸ Import Lightroom Catalog… with several catalogs chosen and the first one's destination confirmed:
@@ -442,6 +462,7 @@ pub struct LightcraftApp {
     pub export_queue: std::collections::VecDeque<export_task::Queued>,
     /// Background file-system work of other commands (Find Missing Photos, auto import…).
     pub tasks: tasks::Tasks,
+    pub(crate) lens_lookup: Option<lens_db::Lookup>,
     /// The files of the last finished background export (`ui.inspect` → `export.last`).
     pub last_export_result: Option<Value>,
     /// The last slideshow export's end has been told (a toast).
@@ -476,6 +497,10 @@ pub struct LightcraftApp {
     /// and when it was last read (egui time, s).
     pub(crate) screen_profile: Option<Vec<u8>>,
     pub(crate) screen_profile_read: Option<f64>,
+    /// What the host last took as keeping the machine awake (`services.keep_awake`): the reason, or `None` for idle.
+    pub(crate) awake_told: Option<String>,
+    /// The reason the host could not take and when it was asked (app clock, s), until it takes one.
+    pub(crate) awake_failed: Option<(f64, String)>,
     /// The last answer of `services.system_reduce_motion` and when it was read.
     pub(crate) system_reduce_motion: Option<bool>,
     pub(crate) system_reduce_motion_read: Option<f64>,
@@ -708,6 +733,8 @@ pub struct Caches {
     keyword_names: Option<(u64, u64, std::sync::Arc<Vec<panels::keywording::Chip>>)>,
     /// The Keywording box's chips, by library revision and selection.
     keyword_chips: Option<(u64, u64, std::sync::Arc<Vec<panels::keywording::Chip>>)>,
+    /// The Info panel's shown metadata and edit targets.
+    info: Option<std::sync::Arc<panels::right::InfoData>>,
     /// How many photos of the library the selection is, by library revision and selection.
     selected_photos: Option<(u64, u64, usize)>,
     /// The Keywording box's chips grouped by the keyword they are inside, by library revision and
@@ -745,7 +772,10 @@ pub struct Caches {
     pub album_count_scans: usize,
     /// What the open smart-album rule dialog shows besides the rules ([`Caches::rules_view`]).
     rules_view: Option<(u64, std::sync::Arc<RulesView>)>,
-    pub rules_view_scans: usize,
+    /// How many photos the open smart-album rule dialog's rules match ([`Caches::rules_view`]), counted on a worker.
+    pub rules_count: caches::LiveCount,
+    /// The same for Create Smart Album's ([`Caches::smart_album_count`]).
+    pub new_smart_album_count: caches::LiveCount,
     /// A count an open dialog shows ([`Caches::dialog_count`]), by what it counts.
     dialog_count: Option<(u64, usize)>,
     pub dialog_count_scans: usize,
@@ -767,6 +797,11 @@ pub struct Caches {
     pub faces_pending: u64,
     pub faces_save_error: Option<String>,
     pub faces_next_pump: f64,
+    /// What the pump said about the order of the unnamed faces: how many were finished, whether one is being worked out,
+    /// and how many of the catalog's revisions were the scan adding faces.
+    pub faces_orders_done: u64,
+    pub faces_ordering: bool,
+    pub faces_scan_revisions: u64,
     /// When to ask the focus-point reader again (`focus_scan::pump`).
     pub focus_next_pump: f64,
     /// When the user last dragged, typed or scrolled, and when they last moved the pointer (egui time).
@@ -779,9 +814,8 @@ pub struct Caches {
     pub face_hints: Option<(u64, u64, u64, std::sync::Arc<panels::faces::Hints>)>,
     /// The open person page: (name, catalog revision, faces indexed, when it was asked for, the page).
     pub person_page: Option<(String, u64, u64, f64, std::sync::Arc<panels::person::PersonPage>)>,
-    /// The unnamed faces: (catalog revision, what the view shows ([`Caches::people_scope`]), faces indexed, when it was
-    /// asked for, the list).
-    pub unnamed: Option<(u64, String, u64, f64, std::sync::Arc<panels::unnamed::Unnamed>)>,
+    /// The unnamed faces of what the view shows, with what there was to know when they were asked for.
+    pub unnamed: Option<(panels::unnamed::Asked, std::sync::Arc<panels::unnamed::Unnamed>)>,
     /// The most photos the face scan has had left at once since it last finished (the progress bar's whole).
     pub faces_peak: u64,
     person_names: Option<(u64, std::sync::Arc<Vec<String>>)>,

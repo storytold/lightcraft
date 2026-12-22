@@ -112,6 +112,9 @@ pub enum SortKey {
     /// A shuffle fixed by [`Sort::seed`]: the same seed always gives the same order, and photos
     /// added or edited later never reshuffle the others. Pick a new seed to reshuffle.
     Random,
+    /// Custom Order: the order set by hand in a regular album ([`Catalog::album_photo_order`]).
+    /// Anywhere else (no album, a smart album) it sorts by capture date.
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,7 +132,8 @@ impl Sort {
     /// Which of two photos comes first in this order (never `Equal` for two photos: the id decides last).
     pub fn order(&self, a: &Photo, b: &Photo) -> std::cmp::Ordering {
         let o = match self.key {
-            SortKey::CaptureDate => a.captured.cmp(&b.captured).then_with(|| a.imported.cmp(&b.imported)),
+            // `Custom` only reaches here outside a Custom Order (see [`Catalog::query_keeping`]): capture date
+            SortKey::CaptureDate | SortKey::Custom => a.captured.cmp(&b.captured).then_with(|| a.imported.cmp(&b.imported)),
             SortKey::ImportDate => a.imported.cmp(&b.imported),
             SortKey::EditDate => a.edited.cmp(&b.edited),
             SortKey::FileName => cmp_name(&a.file_name, &b.file_name),
@@ -687,14 +691,45 @@ impl Filter {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many name comparisons were handed to the Unicode lower-casing (`cmp_name` on this thread).
+    pub(crate) static CASE_FOLDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// File name order, without allocating: letters ignore case (per-character `char::to_lowercase`) and
 /// a run of digits counts as one number, so `IMG_2.jpg` comes before `IMG_10.jpg` (#4881). Numbers
 /// of any length compare, as no run is parsed into an integer. Where two names differ only in
 /// leading zeros (`a1`, `a01`), the one with fewer comes first.
+///
+/// A sort by file name compares nothing else, and a sort by a date comes to the names of the photos that tie on it (a
+/// burst, one import batch), so walking two `to_lowercase` iterators was most of what sorting a big library by name
+/// cost. An ASCII letter lower-cases to the one ASCII letter that `eq_ignore_ascii_case` says it is, so the names'
+/// common start (bytes equal but for ASCII case) is skipped byte by byte, back to the start of a run of digits it ends
+/// in (a number is compared whole); the rest is compared in ASCII lower case when it is ASCII in both names, and only
+/// otherwise through the Unicode tables. The order is the same as comparing the whole names through the tables.
 pub fn cmp_name(a: &str, b: &str) -> std::cmp::Ordering {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    let mut same = ab.iter().zip(bb).take_while(|(x, y)| x.is_ascii() && x.eq_ignore_ascii_case(y)).count();
+    // (the skipped bytes are ASCII, so every point in them is a character boundary)
+    while same > 0 && ab.get(same - 1).is_some_and(u8::is_ascii_digit) {
+        same -= 1;
+    }
+    let (rest_a, rest_b) = (a.get(same..).unwrap_or_default(), b.get(same..).unwrap_or_default());
+    if rest_a.is_ascii() && rest_b.is_ascii() {
+        let lower = |c: u8| char::from(c.to_ascii_lowercase());
+        return cmp_natural(rest_a.bytes().map(lower), rest_b.bytes().map(lower));
+    }
+    #[cfg(test)]
+    CASE_FOLDED.with(|n| n.set(n.get() + 1));
+    cmp_natural(rest_a.chars().flat_map(char::to_lowercase), rest_b.chars().flat_map(char::to_lowercase))
+}
+
+/// [`cmp_name`] of two names already in lower case, character by character.
+pub(crate) fn cmp_natural(x: impl Iterator<Item = char>, y: impl Iterator<Item = char>) -> std::cmp::Ordering {
     use std::cmp::Ordering::{Equal, Greater, Less};
-    let mut x = a.chars().flat_map(char::to_lowercase).peekable();
-    let mut y = b.chars().flat_map(char::to_lowercase).peekable();
+    let mut x = x.peekable();
+    let mut y = y.peekable();
     // the first difference in leading zeros, said only when the names are otherwise the same
     let mut zeros = Equal;
     loop {
@@ -847,7 +882,13 @@ impl Catalog {
             .map(|p| p.as_ref())
             .filter(|p| filter.matches_in(p, self, &prepared) || (keep.contains(&p.id) && within.matches_in(p, self, &within_prepared)))
             .collect();
-        if sort.key == SortKey::FileName {
+        if let Some(rank) = self.custom_rank(filter, sort) {
+            let at = |p: &Photo| rank.get(&p.id).copied().unwrap_or(usize::MAX);
+            v.sort_by(|a, b| {
+                let o = at(a).cmp(&at(b)).then(a.id.cmp(&b.id));
+                if sort.ascending { o } else { o.reverse() }
+            });
+        } else if sort.key == SortKey::FileName {
             // `Sort::order` for `FileName` is (`cmp_name`, id), reversed when descending. Ids are
             // unique, so that order is total and descending is exactly the reverse of ascending.
             v.sort_by_cached_key(|p| (NameKey::new(&p.file_name), p.id));
@@ -860,6 +901,13 @@ impl Catalog {
         v.into_iter().map(|p| p.id).collect()
     }
 
+    /// Where each photo of the album sits in its Custom Order, when `sort` is [`SortKey::Custom`] and `filter`
+    /// looks into a regular album; `None` for every other query (they sort by [`Sort::order`]).
+    fn custom_rank(&self, filter: &Filter, sort: &Sort) -> Option<std::collections::HashMap<PhotoId, usize>> {
+        let album = filter.album.filter(|a| sort.key == SortKey::Custom && self.has_custom_order(*a))?;
+        Some(self.album_photo_order(album).into_iter().enumerate().map(|(i, p)| (p, i)).collect())
+    }
+
     /// The list `was` (a [`Catalog::query`] of `filter` in `sort` order, or a [`Catalog::query_keeping`]), after ops
     /// that touched only the photos `touched` (sorted by id, each once: [`Catalog::touched_since`]): those photos
     /// taken out, and the ones that match `filter` now put back at their place in the order. With `within`, a
@@ -867,6 +915,17 @@ impl Catalog {
     /// the query would give, without asking every photo again.
     pub fn follow(&self, was: &[PhotoId], touched: &[PhotoId], filter: &Filter, sort: &Sort, within: Option<&Filter>) -> Vec<PhotoId> {
         let listed: std::collections::HashSet<PhotoId> = was.iter().copied().filter(|id| touched.binary_search(id).is_ok()).collect();
+        // a Custom Order isn't a property of each photo: the album's ranks stand in for `sort.order` (an edit that
+        // changes the order itself touches no single photo, so it is never followed)
+        let rank = self.custom_rank(filter, sort);
+        let before = |a: &Photo, b: &Photo| match &rank {
+            Some(rank) => {
+                let at = |p: &Photo| rank.get(&p.id).copied().unwrap_or(usize::MAX);
+                let o = at(a).cmp(&at(b)).then(a.id.cmp(&b.id));
+                (if sort.ascending { o } else { o.reverse() }).is_lt()
+            }
+            None => sort.order(a, b).is_lt(),
+        };
         let mut ids: Vec<PhotoId> = was.iter().copied().filter(|id| !listed.contains(id)).collect();
         let (prepared, within_prepared) = (filter.prepare_one(self), within.map(|w| w.prepare_one(self)));
         for id in touched {
@@ -874,7 +933,7 @@ impl Catalog {
             let kept = within.zip(within_prepared.as_ref()).is_some_and(|(w, wp)| listed.contains(id) && w.matches_in(p, self, wp));
             if filter.matches_in(p, self, &prepared) || kept {
                 // (the list is in order without the touched photos, and stays so as each is put back)
-                let at = ids.partition_point(|other| self.photo(*other).is_some_and(|o| sort.order(o, p).is_lt()));
+                let at = ids.partition_point(|other| self.photo(*other).is_some_and(|o| before(o, p)));
                 ids.insert(at, *id);
             }
         }
@@ -885,6 +944,22 @@ impl Catalog {
     pub fn count(&self, filter: &Filter) -> usize {
         let prepared = filter.prepare(self);
         self.photos().filter(|p| filter.matches_in(p, self, &prepared)).count()
+    }
+
+    /// Whether the album can have a Custom Order (a regular album, not a smart album or folder).
+    pub fn has_custom_order(&self, id: AlbumId) -> bool {
+        self.album(id).is_some_and(|a| !a.folder && a.smart.is_none())
+    }
+
+    /// The album's photos in Custom Order: [`crate::Album::photo_order`] (members only), then the
+    /// photos it doesn't list in the order they were added. Empty for smart albums and folders.
+    pub fn album_photo_order(&self, id: AlbumId) -> Vec<PhotoId> {
+        let Some(a) = self.album(id).filter(|_| self.has_custom_order(id)) else { return Vec::new() };
+        let members: std::collections::HashSet<PhotoId> = a.photos.iter().copied().collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<PhotoId> = a.photo_order.iter().copied().filter(|p| members.contains(p) && seen.insert(*p)).collect();
+        out.extend(a.photos.iter().copied().filter(|p| seen.insert(*p)));
+        out
     }
 
     /// Year → month → day counts for the "By Date" section (newest first).
