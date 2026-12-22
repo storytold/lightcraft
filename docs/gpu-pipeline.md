@@ -259,12 +259,23 @@ walks the drive.
   `aux` buffer, trilinear like `Lut3d::apply`, after grain), masks with Refine Edges (the cross
   guided filter of Auto Mask, blended by √refine before the mask's invert and amount) and soft
   proofs into a colour space (proof-space gamut mapping and both gamut warnings, into an output
-  space or a display). The float HDR render (`OutputDepth::F32Hdr`) takes the GPU path too: the
-  `finish` kernel keeps values up to the edit's peak, encodes with the exact sRGB curve and writes
-  three linear floats per pixel into `out` (within 1 step of 8 on the sRGB curve of the CPU's float
-  render, 0.02 on average: `hdr_float_render_matches`). These render on the CPU: 16-bit and linear float exports,
-  Visualize HDR (it draws the float render over the 8-bit one), and soft proofs to an output device's
-  profile (a printer or paper profile).
+  space or a display).
+- High-bit-depth exports use the exact sRGB curve before curves and grain. For 16-bit SDR
+  (`U16`), the finish kernel applies the output space's transfer curve and rounds to the nearest
+  16-bit value without dithering. Linear float (`F32Linear`) stays in 0–1. HDR float (`F32Hdr`)
+  keeps values up to the edit's peak. The encoders receive the same sample types as on the CPU.
+  A 16-bit SDR or linear float file export skips the 8-bit preview and histogram on both paths.
+  Its dimensions come from the deep image. Preview requests and HDR checks still get the 8-bit image.
+  For batches of these SDR exports, one photo can render while earlier photos encode. The batch
+  holds each photo's memory reservation through encoding and admits at most one extra render.
+  Source decoding, denoising and AI Defringe stay in parallel across the batch's lanes: a photo takes
+  the single render slot only for the develop step, after its source is loaded.
+  A batch takes this path only when the GPU will attempt every photo; one with a device-profile
+  soft proof keeps the whole-photo lanes, so its CPU renders still run side by side.
+  If the GPU stops in the middle of a staged batch, the remaining photos no longer wait for the
+  render slot: they render on the CPU side by side, still within the memory gate and the encoders.
+- Visualize HDR (it draws the float render over the 8-bit one) and soft proofs to an output device's
+  profile (a printer or paper profile) render on the CPU.
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
@@ -362,7 +373,7 @@ cannot vouch for:
 - **Limits.** The device is created with the adapter's limits; every buffer is checked against
   `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. If RGB f32 or the packed mask
   and chroma planes exceed that limit (24 MP RGB needs 275 MiB on a 128 MiB adapter), ordinary
-  8-bit and float HDR renders without a view's stage cache (exports) prepare the full frame on the CPU. This keeps neighbourhood
+  exports at any depth prepare the full frame on the CPU. This keeps neighbourhood
   filters and global values such as dehaze airlight consistent. The GPU finishes one band of
   rows at a time, using local buffer indices and full-frame coordinates for vignette, grain
   and dither. The same input buffers are refilled after each checked readback. Mask and
@@ -375,17 +386,21 @@ cannot vouch for:
   Host memory still scales with the full frame. Oversized diagnostic overlays, a row that cannot fit, or an oversized auxiliary
   table still trigger CPU fallback. Dispatches stay under 65535 workgroups per dimension
   (`groups1` folds 1-D kernels onto two axes).
-- **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage, which
-  writes alpha 255 everywhere: any pixel without it means work did not run, and the GPU is not used
-  again (`incomplete image`). An entirely black result (n ≥ 4096 pixels) is re-rendered on the CPU
-  for that render only — a really black photo costs one extra CPU render, nothing else; there are
-  no false positives because the CPU result is what is returned.
+- **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage.
+  Each 8-bit pixel gets alpha 255. For deeper output, each RGB channel gets a marker in the
+  high bit of its own 32-bit word, so even a zero sample can be distinguished from a missing
+  write. For U16, a second kernel checks those markers and packs two samples into each word
+  before readback. Each group records how many of its 512 pixels were complete in a separate
+  word after the payload. A group that never ran leaves a zero count, even on an all-black frame.
+  A missing marker or incomplete group stops GPU use (`incomplete image`). For 8-bit and HDR output, an
+  entirely black preview (n ≥ 4096 pixels) triggers a CPU retry. For 16-bit and linear float SDR
+  exports, a fully written black image is valid. Deep shadows can also round to black in the preview.
 
 | failure | this render | later renders |
 |---|---|---|
 | buffer over the device limit | CPU | GPU |
 | out of device memory | CPU (buffer pool emptied) | GPU |
-| entirely black result | CPU | GPU |
+| entirely black 8-bit or HDR preview | CPU | GPU |
 | validation / internal error, device lost, readback failure or timeout, incomplete image, panic | CPU | CPU (whole process) |
 
 **Diagnosing.** `ui.inspect` → `perf.gpu` (adapter in use), `perf.gpuReason` (why renders don't use
@@ -423,6 +438,10 @@ fresh ones. `windows_match` runs the settings cases again as a window of a 3000 
 from outside the window: the vignette geometry arrives as the `VIG_VIEW` parameter, the airlight and
 noise-reduction size come from the whole frame, and a window that spots or Auto Mask strokes grew is
 cut back after the readback. The tests skip (pass with a note) when no adapter exists.
+`deep_sdr_gradients_match_at_export_depth` also compares the native samples of 16-bit (`U16`) and
+linear float (`F32Linear`) exports at export depth, in sRGB, ProPhoto and Rec. 2020, with a crop and
+with forced bands. The bounds are **mean |Δ| < 1 and max |Δ| ≤ 8 steps of 16 bits** for `U16`, and
+**|Δ| ≤ 2·10⁻⁶ + 2·10⁻⁴·|CPU value|** for each `F32Linear` sample.
 
 **AMD Radeon 8060S (RADV STRIX_HALO, Vulkan 1.4, Mesa 26.2.4, Linux 7.2), 2026-10-12**, the first
 non-Apple GPU verified: all 16 tests pass, 135 compared cases. 124 differ by max 1 LSB, 10 are

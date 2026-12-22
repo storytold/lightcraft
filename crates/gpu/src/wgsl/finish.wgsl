@@ -1,8 +1,8 @@
 // The per-pixel stage: a straight port of `lightcraft_pipeline::finish` (keep in step with it).
 // Bindings: img (rgb, pre-exposure), log_l, base, clar, tex, dark, masks (NMASK planes, then the
 // blurred chromaticity when HAS_CHROMA), aux
-// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | light operator tables), out (packed RGBA8; a float render:
-// three words per pixel, see `F_DEEP`).
+// (tone LUT | chroma curve | sRGB LUT | curve LUTs | mask terms | light operator tables), out
+// (packed RGBA8 or three words per pixel for a deep render, see `F_DEEP`).
 
 // `lightcraft_pipeline::finish::PAINT_LEVEL`: where a painted corner settles, as a fraction of white.
 const PAINT_LEVEL: f32 = 0.08;
@@ -90,7 +90,7 @@ fn encode_srgb(v: f32) -> f32 {
     return aux[o + i] + (aux[o + i + 1u] - aux[o + i]) * t;
 }
 
-// `linear_to_srgb`: the exact sRGB curve, unbounded above 1 (a float render encodes with it).
+// `linear_to_srgb`: the exact sRGB curve, unbounded above 1 (deep renders encode with it).
 fn srgb_exact(v: f32) -> f32 {
     if (v <= 0.0031308) {
         return v * 12.92;
@@ -947,7 +947,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
     let row = gid.y + pu(F_Y0);
     // Leave the output unwritten on incomplete geometry. The same check then
-    // rejects a display texture, an 8-bit readback and a float export.
+    // rejects a display texture, an 8-bit readback and a deep export.
     if (pu(F_GRID_DONE) != pu(F_GRID_GROUPS)) {
         return;
     }
@@ -961,7 +961,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ev = pf(F_EV);
     let peak = pf(F_PEAK);
     let hdr = peak > 1.0;
-    let deep = pu(F_DEEP) != 0u;
+    let depth = pu(F_DEEP);
+    let deep = depth != 0u;
     var c = vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
     if (gain != 1.0) {
         c = c * gain;
@@ -1324,12 +1325,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         e = vec3<f32>(PROOF_DISP_R, PROOF_DISP_G, PROOF_DISP_B);
     }
     if (deep) {
-        // `finish_deep`: linear, 0..peak. The sign bit a value in that range leaves free says the
-        // word was written (`DEEP_WRITTEN`: `out` starts cleared, and 0 is a valid value).
+        // `finish_deep`: integer samples use the output transfer curve and round without dithering.
+        // Float samples stay linear up to peak (1 for SDR). The high bit marks every written word
+        // so valid zeros differ from the cleared output.
         let o3 = 3u * i;
         for (var k = 0u; k < 3u; k++) {
-            let v = select(0.0, min(srgb_linear(e[k]), peak), e[k] > 0.0);
-            out[o3 + k] = bitcast<u32>(v) | DEEP_WRITTEN;
+            var word = 0u;
+            if (e[k] > 0.0) {
+                if (depth == DEEP_U16) {
+                    word = u32(clamp(out_encode(e[k]), 0.0, 1.0) * 65535.0 + 0.5);
+                } else {
+                    word = bitcast<u32>(min(srgb_linear(e[k]), peak));
+                }
+            }
+            out[o3 + k] = word | DEEP_WRITTEN;
         }
         return;
     }

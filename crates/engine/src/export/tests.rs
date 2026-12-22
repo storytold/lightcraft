@@ -1510,6 +1510,37 @@ fn float_tiff_is_linear_with_a_linear_profile() {
 }
 
 #[test]
+fn prepared_deep_exports_keep_the_encoded_dimensions_and_depth() {
+    let mut s = crate::Session::with_demo();
+    let id = s.visible()[0];
+    for bit_depth in [16, 32] {
+        let opts = ExportOptions::from_json(&json!({"format": "tiff", "bitDepth": bit_depth, "width": 96}));
+        let photo = s.catalog.photo(id).unwrap();
+        let (w, h) = output_size(photo, &opts);
+        let preview = s.render_export(id, w, h, opts.effective_space(), opts.effective_depth()).unwrap();
+        let deep = preview.deep.expect("deep samples from an export render");
+        assert_eq!(preview.image, deep.to_rgba8());
+        assert_eq!(preview.histogram, lightcraft_raster::Histogram::of_srgb8(&preview.image));
+
+        let prepared = prepare_export(&mut s, id, &opts, 1).unwrap();
+        let gpu = lightcraft_gpu::available();
+        if gpu {
+            // A 96-pixel RGB row does not fit, so the export must use the CPU render.
+            lightcraft_gpu::inject_fault(lightcraft_gpu::Fault::Limit(1 << 10));
+        }
+        let file = prepared.run().unwrap();
+        if gpu {
+            assert!(file.gpu_fallback.as_deref().is_some_and(|why| why.contains("limit")));
+        }
+        let decoded = lightcraft_codecs::decode(&file.bytes, Default::default()).unwrap();
+        assert_eq!((file.width, file.height), (w, h));
+        assert_eq!((decoded.image.width, decoded.image.height), (w, h));
+        assert_eq!(decoded.bit_depth, bit_depth);
+        assert!(decoded.image.data.iter().flatten().any(|&sample| sample > 0.0));
+    }
+}
+
+#[test]
 fn jxl_options() {
     assert_eq!(ExportFormat::parse("JPEG-XL"), Some(ExportFormat::Jxl));
     let o = ExportOptions::from_params(&json!({"format": "jxl", "jxlLossless": true, "jxlEffort": "fast", "jxlProgressive": true})).unwrap();
