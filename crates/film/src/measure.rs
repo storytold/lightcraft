@@ -128,6 +128,7 @@ impl Pool {
 
     /// The measurement of all the samples added.
     pub fn finish(&self, o: &MeasureOptions) -> Result<Measurement, String> {
+        const NO_TONAL_RANGE: &str = "the scan has no tonal range between black and white (a flat image, or the border leaves too little)";
         if self.store.count() == 0 {
             return Err("no pixels to measure".into());
         }
@@ -141,8 +142,13 @@ impl Pool {
             m.white[ch] = white;
             *med = mid;
             if m.white[ch] >= m.black[ch] {
-                return Err("the scan has no tonal range between black and white (a flat image, or the border leaves too little)".into());
+                return Err(NO_TONAL_RANGE.into());
             }
+        }
+        // Ordered raw values can still lie below film::exposure's usable floor; validate in
+        // analysis space so `Measurement::analysis(None)` is always `Some` for a returned measurement.
+        if m.analysis(None).is_none() {
+            return Err(NO_TONAL_RANGE.into());
         }
         if o.neutral {
             m.balance = neutral_balance(&m, median);
@@ -236,7 +242,7 @@ fn rank_quantile(buf: &mut [f32], q: f32) -> Option<f32> {
 
 /// Stops covered below `1.0` by [`LogHistogram`]: `[2^-24, 1.0)` (~5.96e-8 .. 1.0).
 const OCTAVES: u32 = 24;
-/// Mantissa bits retained per octave (`2048` sub-bins per stop; max relative midpoint error `<= 1/4096`).
+/// Mantissa bits retained per octave (`2048` sub-bins per stop; max relative midpoint error `<= 1/4096` in `[2^-24, 1.0)`; values below `2^-24` map to `0.0`).
 const MANTISSA_BITS: u32 = 11;
 const SHIFT: u32 = 23 - MANTISSA_BITS;
 const MIN_BITS: u32 = (127 - OCTAVES) << 23;
@@ -455,6 +461,26 @@ mod tests {
             assert!((m.white[ch] - exact_white).abs() < 1e-6, "ch {ch}: got {}, want {exact_white} ({m:?})", m.white[ch]);
             assert!((m.balance[ch] - 1.0).abs() < 1e-5, "ch {ch}: balance {m:?}");
         }
+    }
+
+    #[test]
+    fn sub_floor_quantiles_with_no_usable_density_range_are_rejected() {
+        let px = [[1e-6; 3], [2e-6; 3]];
+        let err = measure(&px, 2, 1, &MeasureOptions { border: 0.0, ..MeasureOptions::default() }).unwrap_err();
+        assert!(err.contains("no tonal range"), "{err}");
+    }
+
+    #[test]
+    fn quantiles_above_the_exposure_floor_keep_their_exact_values() {
+        let (dark, light) = (1.1e-5_f32, 2.0e-5_f32);
+        let px = [[dark; 3], [light; 3]];
+        let m = measure(&px, 2, 1, &MeasureOptions { border: 0.0, ..MeasureOptions::default() }).unwrap();
+        assert_eq!(m.base, [light; 3]);
+        assert_eq!(m.black, [light; 3]);
+        assert_eq!(m.white, [dark; 3]);
+        let a = m.analysis(None).expect("levels just above the exposure floor have a usable range");
+        assert_eq!(a.base, [light; 3]);
+        assert!(a.white.iter().zip(a.black).all(|(w, b)| *w > b));
     }
 
     #[test]
