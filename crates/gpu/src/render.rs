@@ -1505,10 +1505,8 @@ fn defringe(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
 
 /// Spot removal (`spots::apply`), spot by spot written to `img` in place: each spot reads its
 /// source, target tone and automatic source from a copy of the image as it was before any spot,
-/// and blends against the pixel as the earlier spots left it. Process V14's heal (a membrane solve
-/// per spot) has no kernel yet: each of its spots runs on the CPU on the rectangle it reads, the
-/// only part of the image that crosses to the host and back; the rest of the render stays on the
-/// device.
+/// and blends against the pixel as the earlier spots left it. Fill and spots using the pinned
+/// method (V14 on) run on the CPU, reading their patches and writing back their boxes.
 fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, black: Option<f32>) -> Buf {
     use lightcraft_pipeline::spots;
     let (w, h) = (plan.w, plan.h);
@@ -1520,32 +1518,28 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, black: Option<f32>) -> Buf 
     if layouts.is_empty() {
         return img;
     }
-    let orig = cx.copy(&img);
-    if method == spots::HealMethod::Pinned {
-        for l in layouts {
-            let Some(&first) = l.pts.first() else { continue };
-            let offset = match l.offset {
-                Some(o) => o,
-                None => auto_source(cx, &orig, w, h, first, l.r),
-            };
-            let r = spots::spot_reads(&l, offset, method, w, h);
-            let crop = cx.read_rect(&orig, w, r);
-            let patches = spots::read_patches(&crop, (r[0], r[1]), &l, offset, method);
-            // only the spot's box changes: it is blended against the box as the earlier spots left it
-            let bx = [l.bx, l.by, l.bx + l.bw, l.by + l.bh];
-            let mut cur = cx.read_rect(&img, w, bx);
-            spots::write_spot(&mut cur, (bx[0], bx[1]), l, patches, method, black);
-            let up = cx.gpu.upload(rgb_words(&cur));
-            cx.write_rect(&up, &img, w, bx);
-        }
-        return img;
-    }
+    // A lone Fill reads and blends the same padded box, so one readback also holds its original.
+    let single_fill = matches!(layouts.as_slice(), [spot] if spot.fill);
+    let snapshot = (!single_fill).then(|| cx.copy(&img));
+    let orig = snapshot.as_ref().unwrap_or(&img);
     for l in layouts {
         let Some(&first) = l.pts.first() else { continue };
         let offset = match l.offset {
             Some(o) => o,
-            None => auto_source(cx, &orig, w, h, first, l.r),
+            None => auto_source(cx, orig, w, h, first, l.r),
         };
+        if method == spots::HealMethod::Pinned || l.fill {
+            let bx = [l.bx, l.by, l.bx + l.bw, l.by + l.bh];
+            let r = if l.fill { bx } else { spots::spot_reads(&l, offset, method, w, h) };
+            let crop = cx.read_rect(orig, w, r);
+            let patches = spots::read_patches(&crop, (r[0], r[1]), &l, offset, method);
+            // only the spot's box changes: it is blended against the box as the earlier spots left it
+            let mut cur = if single_fill { crop } else { cx.read_rect(&img, w, bx) };
+            spots::write_spot(&mut cur, (bx[0], bx[1]), l, patches, method, black);
+            let up = cx.gpu.upload(rgb_words(&cur));
+            cx.write_rect(&up, &img, w, bx);
+            continue;
+        }
         let pts = cx.gpu.upload(&l.pts.iter().flat_map(|p| [p.0, p.1]).collect::<Vec<f32>>());
         let nb = l.bw * l.bh;
         let (al, sp, df, wt) = (cx.gpu.buffer(nb), cx.gpu.buffer(3 * nb), cx.gpu.buffer(3 * nb), cx.gpu.buffer(nb));
@@ -1553,14 +1547,14 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, black: Option<f32>) -> Buf 
         p.extend([l.r, l.inner, l.opacity, offset.0, offset.1].map(f32::to_bits));
         p.push(l.heal as u32);
         let groups = groups2(l.bw, l.bh, [16, 16]);
-        cx.run("spot_prep", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(&df), Some(&wt), Some(&orig)], groups);
+        cx.run("spot_prep", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(&df), Some(&wt), Some(orig)], groups);
         // Heal: the tone correction is the masked difference's normalized blur
         let blurred = l.heal.then(|| {
             let sigma = (l.r * 0.6).max(1.0);
             (gaussian(cx, &df, l.bw, l.bh, 3, sigma), gaussian(cx, &wt, l.bw, l.bh, 1, sigma))
         });
         let (bd, bm) = blurred.as_ref().map_or((&df, &wt), |(d, m)| (d, m));
-        cx.run("spot_apply", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(bd), Some(bm), Some(&orig)], groups);
+        cx.run("spot_apply", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(bd), Some(bm), Some(orig)], groups);
     }
     img
 }

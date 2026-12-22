@@ -2349,6 +2349,65 @@ fn spots_match() {
     }
 }
 
+#[test]
+fn fill_spots_match() {
+    if !gpu() {
+        return;
+    }
+    use lightcraft_develop::SpotMode;
+    use lightcraft_pipeline::PixelWindow;
+    let side = 256;
+    let norm = |x: f64| x / side as f64;
+    let point = |x, y| Point::new(norm(x), norm(y));
+    // Dark blemishes on a flat field, with a bright source outside the Fill box.
+    let src = Arc::new(Rgb32f::from_fn(side, side, |x, y| {
+        let v = if (x.abs_diff(128) <= 5 && y.abs_diff(128) <= 5) || (x <= 7 && y.abs_diff(64) <= 5) {
+            0.03125
+        } else if x.abs_diff(192) <= 12 && y.abs_diff(128) <= 12 {
+            0.75
+        } else {
+            0.25
+        };
+        [v; 3]
+    }));
+    let fill = |x, y| Spot { mode: SpotMode::Fill, points: vec![point(x, y)], size: norm(12.0), feather: 50.0, opacity: 60.0, ..Default::default() };
+    let clone = Spot {
+        mode: SpotMode::Clone,
+        points: vec![point(128.0, 128.0)],
+        size: norm(10.0),
+        source_offset: Some(point(64.5, 0.0)),
+        ..Default::default()
+    };
+    let heal = Spot {
+        mode: SpotMode::Heal,
+        points: vec![point(139.0, 128.0)],
+        size: norm(10.0),
+        source_offset: Some(point(-11.5, 0.0)),
+        ..Default::default()
+    };
+    // Fill blends over Clone. Heal overlaps Fill and reads the original blemish as its source.
+    let mixed = [clone, fill(128.0, 128.0), heal];
+    let edge = [fill(2.0, 64.0)];
+    let fit = RenderRequest::fit(side, side);
+    let zoom = RenderRequest { window: Some(PixelWindow { x: 124, y: 122, w: 22, h: 14 }), ..fit };
+    let info = SourceInfo::default();
+    for process in [Process::V13, Process::V14] {
+        for (name, spots, req) in [("overlap", mixed.as_slice(), fit), ("edge", edge.as_slice(), fit), ("zoom", mixed.as_slice(), zoom)] {
+            let mut s = DevelopSettings { process: process.version(), spots: spots.to_vec(), ..Default::default() };
+            let cpu = render(&src, &info, &s, &req).image;
+            let gpu = lightcraft_gpu::try_render(&src, &info, &s, &req, None)
+                .unwrap_or_else(|e| panic!("{process:?} Fill {name} must render on the GPU: {e:?}"))
+                .image;
+            let (mean, max, _) = diff(&cpu, &gpu);
+            assert!(mean < MEAN_LSB && max <= MAX_LSB, "{process:?} Fill {name}: mean {mean:.4} LSB, max {max} LSB");
+
+            s.spots.retain(|s| s.mode != SpotMode::Fill);
+            let without_fill = render(&src, &info, &s, &req).image;
+            assert!(diff(&cpu, &without_fill).1 > MAX_LSB, "{process:?} Fill {name} should change the image");
+        }
+    }
+}
+
 /// Defringe on the device: purple and green at several amounts and hue ranges, at preview and
 /// full size (its filter radius follows the output size).
 #[test]
