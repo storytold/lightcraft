@@ -502,7 +502,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "versions": ph.versions.iter().map(|v| json!({"name": v.name, "created": v.created})).collect::<Vec<_>>(),
             }))
         }),
-        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once)", always, |_, p| {
+        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once). Otherwise it starts the device when none exists yet and waits for it (up to 15 s)", always, |_, p| {
             if let Some(on) = p.get("enabled").and_then(Value::as_bool) {
                 lightcraft_gpu::set_enabled(on);
             }
@@ -523,6 +523,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     "reason": if on { None } else { lightcraft_gpu::unavailable_reason() },
                     "lastFallback": lightcraft_gpu::last_fallback(),
                 }));
+            }
+            // the window's device may only be offered, and nothing has asked for it yet: start the
+            // warm-up and wait for it (bounded), so the answer is the outcome, not "no device yet"
+            if lightcraft_gpu::enabled() && !lightcraft_gpu::ready() {
+                lightcraft_gpu::warm_up();
+                lightcraft_gpu::wait_warm_up(std::time::Duration::from_secs(15));
             }
             Ok(json!({
                 "enabled": lightcraft_gpu::enabled(),
