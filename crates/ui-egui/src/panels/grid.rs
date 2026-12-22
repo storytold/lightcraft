@@ -1840,8 +1840,11 @@ fn context_menu_stack_and_edits(app: &mut LightcraftApp, ui: &mut egui::Ui, id: 
         }
     });
     divider(ui);
-    if Row::new(crate::i18n::tr("Copy Edit Settings")).show(ui) {
-        let _ = app.run("develop.copy", json!({}));
+    if Row::new(crate::i18n::tr("Copy All Edit Settings")).show(ui) {
+        let _ = crate::menubar::run_item(app, "develop.copy", serde_json::Value::Null);
+    }
+    if Row::new(crate::i18n::tr("Choose Edit Settings to Copy…")).show(ui) {
+        let _ = app.run("dialog.copySettings", json!({}));
     }
     let pasteable = app.session.clipboard.is_some();
     if Row::new(crate::i18n::tr("Paste Edit Settings")).enabled(pasteable).show(ui) {

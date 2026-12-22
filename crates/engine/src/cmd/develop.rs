@@ -1670,13 +1670,21 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Edit Settings",
             ["Edit"],
             Some("Cmd+C"),
-            "{groups?: [settingsGroup]} (default: all but crop, masks, remove, red eye, lens blur)",
+            "{groups?: [settingsGroup] | all?: bool} → {groups} — remember these groups or reuse the saved selection. all copies every group once.",
             has_active,
             |s, p| {
                 let c = "develop.copy";
                 let id = active(s, c)?;
-                if let Some(g) = groups_param(p, c)? {
-                    s.copy_groups = g;
+                match (p.get("all"), groups_param(p, c)?) {
+                    (Some(Value::Bool(true)), None) => s.copy_groups = SettingsGroup::ALL.to_vec(),
+                    (Some(Value::Bool(true)), Some(_)) => return Err(bad(c, "choose either all or groups")),
+                    (None | Some(Value::Bool(false) | Value::Null), groups) => {
+                        if let Some(g) = groups {
+                            s.chosen_copy_groups = g;
+                        }
+                        s.copy_groups.clone_from(&s.chosen_copy_groups);
+                    }
+                    _ => return Err(bad(c, "all must be a boolean")),
                 }
                 let d = s.develop_of(id).unwrap_or_default();
                 s.clipboard = Some(lightcraft_develop::extract_groups(&d, &s.copy_groups));
@@ -1688,13 +1696,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Edit"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup] (default: the copy groups)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
+            "{ids?, groups?: [settingsGroup] (default: the saved copy selection)} → {changed, from, notMeasured?: [{id, reason}], keptOwnProfile?: photos that kept their own profile and Amount, the carried one being made for another camera} (as develop.paste) — from the photo that was active before this one; copied AI masks are recomputed on each destination (SAM 3 required)",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
                 let prev =
                     s.previous_active.filter(|id| s.catalog.photo(*id).is_some_and(|ph| !ph.deleted)).ok_or_else(|| bad(c, "no previous photo"))?;
-                let groups = groups_param(p, c)?.unwrap_or_else(|| s.copy_groups.clone());
+                let groups = groups_param(p, c)?.unwrap_or_else(|| s.chosen_copy_groups.clone());
                 let prev_settings = s.develop_of(prev).unwrap_or_default();
                 let partial = lightcraft_develop::extract_groups(&prev_settings, &groups);
                 let prev_profile = prev_settings.profile.id.clone();

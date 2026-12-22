@@ -529,7 +529,7 @@ fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -
     if id == "edit.redo" {
         app.tasks.reply_later = Some(req.reply.clone());
     }
-    let r = app.run(id, params);
+    let r = if req.method == "ui.menu.invoke" && id == "develop.copy" { crate::menubar::run_item(app, id, params) } else { app.run(id, params) };
     ctx.request_repaint();
     if app.tasks.reply_later.take().is_none() && id == "edit.redo" && r.is_ok() {
         return Outcome::Later;

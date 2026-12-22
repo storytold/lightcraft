@@ -213,6 +213,7 @@ fn settings_transfer_owner(app: &LightcraftApp) -> egui::Id {
         crate::panels::compare::culling(app),
         &app.session.clipboard,
         &app.session.copy_groups,
+        &app.session.chosen_copy_groups,
     ))
 }
 

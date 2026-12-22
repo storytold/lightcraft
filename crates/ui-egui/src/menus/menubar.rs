@@ -656,6 +656,7 @@ pub(crate) const EXIT_FULL_SCREEN: &str = "Exit Full Screen";
 fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
     let n = app.session.selection.ids.len();
     match id {
+        "develop.copy" => crate::i18n::tr("Copy All Edit Settings").to_string(),
         "edit.undo" => {
             app.session.undo.last().map(|e| crate::i18n::tr_format!("Undo {}", crate::i18n::tr(&e.label))).unwrap_or_else(|| "Undo".into())
         }
@@ -1239,6 +1240,11 @@ pub fn menu_bar(app: &LightcraftApp) -> Vec<(String, Vec<MenuNode>)> {
 /// Compare/Survey; Auto Advance moves on).
 pub fn run_item(app: &mut LightcraftApp, id: &str, params: Value) -> Result<Value, String> {
     let mut params = if params.is_null() { json!({}) } else { params };
+    // Keep the command id (and its saved shortcut) while leaving the bottom bar's
+    // unparameterized copy and the checklist's explicit groups alone.
+    if id == "develop.copy" && params.as_object().is_some_and(serde_json::Map::is_empty) {
+        params = json!({"all": true});
+    }
     let culling_cmd = matches!(
         id,
         "photo.rate"
