@@ -210,7 +210,7 @@ fn grading_wheel(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSettings
             ui,
             ("wheel", key),
             r,
-            crate::panels::detail::host::Target::new(format!("{} {key}", crate::i18n::tr("Color wheel")))
+            crate::panels::detail::host::Target::new(format!("{} {}", crate::i18n::tr("Color wheel"), crate::i18n::tr(label)))
                 .tooltip(crate::i18n::tr(
                     "Drag to set hue and saturation. Hold Shift to keep the hue, Cmd/Ctrl to keep the saturation, Alt/Option to fine-adjust. Double-click to reset.",
                 ))

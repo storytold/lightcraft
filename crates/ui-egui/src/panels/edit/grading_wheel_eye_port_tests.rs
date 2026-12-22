@@ -525,3 +525,43 @@ fn grading_cancelled_eye_releases_overlap_for_ordinary_wheel_drag_end_and_double
     assert!(h.app.session.interaction.is_none());
     assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 4]);
 }
+
+#[test]
+fn grading_cancelled_global_eye_press_never_edits_or_hides_and_releases_the_global_wheel() {
+    for cancel in ["outside", "escape", "blur"] {
+        let mut h = Frames::new("global");
+        let before = h.durable();
+        let eye = h.rect("global").center();
+        let wheel = h.rects.iter().find(|(n, _)| n == "wheel:global").unwrap().1.center();
+        h.frame(vec![Event::PointerMoved(eye)]);
+        h.pointer(eye, PointerButton::Primary, true);
+        assert_eq!(h.last_eye_down, Some(h.hit("global").id), "{cancel}");
+        match cancel {
+            "outside" => h.pointer(wheel, PointerButton::Primary, false),
+            "escape" => {
+                h.tap(Key::Escape);
+                h.pointer(eye, PointerButton::Primary, false);
+            }
+            _ => {
+                h.frame(vec![Event::WindowFocused(false)]);
+                h.pointer(eye, PointerButton::Primary, false);
+            }
+        }
+        h.settle();
+        assert_eq!(h.app.ui.grading_hidden_for(h.photo), [false; 4], "{cancel}");
+        assert_eq!(h.durable(), before, "{cancel}: neither the eye nor the native wheel may act");
+        // the eye's press left the wheel free: an ordinary drag edits only the global wheel, once
+        let undo = h.app.session.undo.len();
+        let at = wheel + vec2(18.0, -18.0);
+        h.pointer(wheel, PointerButton::Primary, true);
+        h.frame(vec![Event::PointerMoved(at)]);
+        assert!(h.app.session.interaction.is_some(), "{cancel}");
+        h.pointer(at, PointerButton::Primary, false);
+        h.settle();
+        assert!(h.app.session.interaction.is_none(), "{cancel}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{cancel}");
+        let grading = h.app.session.catalog.photo(h.photo).unwrap().develop.grading;
+        assert!(grading.global.sat > 0.0, "{cancel}");
+        assert_eq!((grading.shadows.sat, grading.midtones.sat, grading.highlights.sat), (60.0, 50.0, 40.0), "{cancel}");
+    }
+}
