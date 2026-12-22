@@ -2955,3 +2955,42 @@ fn relink_to_a_file_turned_another_way_turns_face_boxes_before_a_save() {
     assert!(close(r[0].rect), "read back from the sidecar: {:?}", r[0].rect);
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// Find Missing Photos takes a file by name and size alone when its content changed. One turned in place meanwhile
+/// (Exif 6 before, 1 now: the size stays) turns the photo's size and face box with it, in the same undo step.
+#[test]
+fn find_missing_turns_face_boxes_with_a_file_turned_in_place() {
+    use lightcraft_meta::{Rect, Region, RegionKind};
+    let src = temp_dir("find-missing-turn");
+    let (old, new) = (src.join("t.jpg"), src.join("moved").join("t.jpg"));
+    write_turned_jpeg(&old, None);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [old.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.regions =
+        vec![Region { rect: Rect { x0: 0.6, y0: 0.1, x1: 0.8, y1: 0.3 }, kind: RegionKind::Face, name: Some("Ann".into()), description: None }];
+    s.commit("Faces", lightcraft_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+    let before = s.catalog.photo(id).unwrap().clone();
+
+    let size = std::fs::metadata(&old).unwrap().len();
+    std::fs::remove_file(&old).unwrap();
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    write_upright_jpeg(&new);
+    assert_eq!(std::fs::metadata(&new).unwrap().len(), size, "only the orientation differs");
+    // as the app does it: the search's result goes back in as JSON
+    let plan = crate::cmd::missing::plan_find_missing(&crate::cmd::missing::find_candidates(&s.catalog), &src.to_string_lossy()).unwrap();
+    let r = s.execute("library.findMissing", &plan.to_json()).unwrap();
+    assert_eq!(r["found"].as_array().map(Vec::len), Some(1), "{r}");
+
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((p.width, p.height), (before.height, before.width), "the size turns too");
+    let b = p.meta.regions[0].rect;
+    // where the stored pixels have the face: the upright box turned a quarter back
+    assert!([b.x0, b.y0, b.x1, b.y1].iter().zip([0.1, 0.2, 0.3, 0.4]).all(|(g, w)| (g - w).abs() < 1e-9), "{b:?}");
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert_eq!((&p.source, &p.meta, p.width), (&before.source, &before.meta, before.width), "one undo step");
+    let _ = std::fs::remove_dir_all(&src);
+}

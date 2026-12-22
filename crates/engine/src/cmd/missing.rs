@@ -113,6 +113,20 @@ pub(crate) fn relink_op(id: PhotoId, path: &str) -> Op {
     Op::Relink { id, file_name, source: Source::File { path: path.to_string() }, format: None }
 }
 
+/// The ops that bring photo `id` in line with the file at `path` it is being relinked to, which may differ from the one
+/// imported (another export, a raw that decodes now or not, a photo turned in place): its size, dimensions and
+/// preview-only state follow it, and so do its orientation and the face boxes on it. None when the file can't be read.
+fn follow_file_ops(s: &Session, id: PhotoId, path: &str) -> Vec<Op> {
+    if s.media.file_probe.is_none() {
+        return Vec::new();
+    }
+    let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, &[path.to_string()]).pop(), s.catalog.photo(id)) else {
+        return Vec::new();
+    };
+    let orientation = crate::cmd::convert::orientation_op(id, ph, &info);
+    orientation.into_iter().chain(crate::cmd::convert::content_op(id, ph, info)).collect()
+}
+
 fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.relink";
     let id = super::photo_id(p, C)?.or(s.active()).ok_or_else(|| bad(C, "no photo (give `id`)"))?;
@@ -125,15 +139,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "only photos from files can be relinked"));
     }
     let abs = abs.to_string_lossy().to_string();
-    // the file may differ from the one imported (another export, a raw that decodes now or not):
-    // its size, dimensions and preview-only state follow it, and so do its orientation and the face boxes on it
     let mut ops = vec![relink_op(id, &abs)];
-    if s.media.file_probe.is_some()
-        && let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop(), s.catalog.photo(id))
-    {
-        ops.extend(crate::cmd::convert::orientation_op(id, ph, &info));
-        ops.extend(crate::cmd::convert::content_op(id, ph, info));
-    }
+    ops.extend(follow_file_ops(s, id, &abs));
     let op = match <[Op; 1]>::try_from(ops) {
         Ok([op]) => op,
         Err(ops) => Op::Batch { ops },
@@ -274,6 +281,9 @@ pub struct FoundFile {
     pub from: String,
     pub to: String,
     pub by: MatchBy,
+    /// The file's own orientation, read only for a match its content didn't confirm: that file may have been turned
+    /// in place since (rewriting its Exif orientation leaves the size as it was).
+    pub orientation: Option<lightcraft_geom::Orientation>,
 }
 
 /// A missing photo with several look-alike files (same name and size, no hash to tell them
@@ -295,10 +305,20 @@ pub struct FindPlan {
 }
 
 impl FindPlan {
-    /// `{found: [{id, from, to, by}], missing, ambiguous: [{id, from, candidates}]}` — the
+    /// `{found: [{id, from, to, by, orientation?}], missing, ambiguous: [{id, from, candidates}]}` — the
     /// command's result, and what `library.findMissing {found, …}` takes back.
     pub fn to_json(&self) -> Value {
-        let found: Vec<Value> = self.found.iter().map(|f| json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str()})).collect();
+        let found: Vec<Value> = self
+            .found
+            .iter()
+            .map(|f| {
+                let mut v = json!({"id": f.id.0, "from": f.from, "to": f.to, "by": f.by.as_str()});
+                if let Some(o) = f.orientation {
+                    v["orientation"] = json!(o.to_exif());
+                }
+                v
+            })
+            .collect();
         let ambiguous: Vec<Value> = self.ambiguous.iter().map(|a| json!({"id": a.id.0, "from": a.from, "candidates": a.candidates})).collect();
         json!({"found": found, "missing": self.missing, "ambiguous": ambiguous})
     }
@@ -315,6 +335,12 @@ impl FindPlan {
                     from: str_param(f, "from")?.to_string(),
                     to: str_param(f, "to")?.to_string(),
                     by,
+                    orientation: f
+                        .get("orientation")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u16::try_from(n).ok())
+                        .filter(|n| (1..=8).contains(n))
+                        .map(lightcraft_geom::Orientation::from_exif),
                 })
             })
             .collect();
@@ -418,9 +444,13 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
         }
         // 3. same name and size only (no hash, or the file was edited in place): one candidate
         //    is taken, several are ambiguous and skipped rather than guessed
+        let mut orientation = None;
         if hit.is_none() {
             match named.as_slice() {
-                [one] => hit = Some(((*one).clone(), MatchBy::Name)),
+                [one] => {
+                    orientation = crate::files::orientations_of_file(one, crate::read_file::MAX_MEDIA_BYTES).kept;
+                    hit = Some(((*one).clone(), MatchBy::Name));
+                }
                 [] => {}
                 _ => {
                     plan.ambiguous.push(AmbiguousFile { id: c.id, from: c.path.clone(), candidates: named.iter().map(|f| (*f).clone()).collect() });
@@ -430,7 +460,7 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
         }
         let Some((path, by)) = hit else { continue };
         used.insert(path.clone());
-        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by });
+        plan.found.push(FoundFile { id: c.id, from: c.path.clone(), to: path, by, orientation });
     }
     plan.missing = lost.len() - plan.found.len();
     Ok(plan)
@@ -441,7 +471,8 @@ pub fn plan_find_missing(candidates: &[FindCandidate], folder: &str) -> std::res
 /// photo that no longer points at the path it was missing from (relinked, removed) is left
 /// alone, and a file that is now some photo's original — or that the plan names twice — is not
 /// used (that photo stays missing). `missing` is the plan's count, corrected for what changed
-/// among the photos the plan names.
+/// among the photos the plan names. A file turned another way than the photo's was ([`FoundFile::orientation`]) is
+/// followed as Locate Photo does ([`follow_file_ops`]); only such files are read here.
 fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     let still_at = |cat: &Catalog, id: PhotoId, from: &str| cat.photo(id).and_then(|p| p.library_file()) == Some(from);
     let mut in_use: HashSet<String> = candidates(&s.catalog).into_iter().collect();
@@ -463,7 +494,15 @@ fn commit_find(s: &mut Session, plan: FindPlan) -> Result<Value> {
     // ambiguous photos relinked meanwhile aren't missing any more
     missing = missing.saturating_sub(planned - ambiguous.len());
     if !found.is_empty() {
-        s.commit("Find Missing Photos", Op::Batch { ops: found.iter().map(|f| relink_op(f.id, &f.to)).collect() })?;
+        let mut ops = Vec::with_capacity(found.len());
+        for f in &found {
+            ops.push(relink_op(f.id, &f.to));
+            let kept = s.catalog.photo(f.id).and_then(|p| p.meta.file_orientation);
+            if f.orientation.is_some() && kept.is_some() && f.orientation != kept {
+                ops.extend(follow_file_ops(s, f.id, &f.to));
+            }
+        }
+        s.commit("Find Missing Photos", Op::Batch { ops })?;
         for f in &found {
             s.media.forget(f.id);
         }
@@ -503,7 +542,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Find Missing Photos",
             [],
             None,
-            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
+            "{folder} — relink every missing photo whose file is somewhere in the folder: same name and size (and content, when the library knows its hash), or — renamed — same size and content; or {found, missing, ambiguous} — relink what a search already found (the app searches on a worker thread; photos relinked meanwhile and files now in use are skipped) → {found: [{id, from, to, by: name|content, orientation?}], missing, ambiguous: [{id, from, candidates}] (several same-name candidates and no hash to tell them apart: skipped)}",
             always,
             find_missing
         ),

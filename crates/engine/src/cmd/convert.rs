@@ -301,8 +301,9 @@ fn turn_with_file(m: &mut lightcraft_catalog::Meta, now: Option<lightcraft_geom:
 }
 
 /// The op that gives photo `id` the orientation of the file it now has (`info`, a fresh probe of it), turning its face
-/// and pet boxes with it ([`turn_with_file`]), or `None` when nothing changes. For Locate Photo: the file put in place
-/// of the old one may be turned another way, and its boxes and the next sidecar save go by the kept orientation.
+/// and pet boxes with it ([`turn_with_file`]), or `None` when nothing changes. For Locate Photo and Find Missing
+/// Photos: the file put in place of the old one may be turned another way, and its boxes and the next sidecar save go
+/// by the kept orientation.
 pub(crate) fn orientation_op(id: lightcraft_catalog::PhotoId, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<Op> {
     let mut meta = ph.meta.clone();
     turn_with_file(&mut meta, info.upright_by, true).then(|| Op::SetMeta { id, meta: Box::new(meta) })
