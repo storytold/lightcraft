@@ -633,6 +633,13 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> (Vec<
 }
 
 fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
+    if command == "library.import" && matches!(params["mode"].as_str(), Some("copy" | "move")) {
+        let tags =
+            lightcraft_engine::import::camera_tags(params["organize"].as_str().unwrap_or_default(), params["rename"].as_str().unwrap_or_default());
+        if !tags.is_empty() {
+            return b.import_requiring(&tags, params);
+        }
+    }
     b.call("engine.execute", json!({"command": command, "params": params}))
 }
 
