@@ -331,6 +331,7 @@ impl LightcraftApp {
                 }
             }
             state::ViewMode::Reference => keep.extend(self.ui.reference.map(PhotoId)),
+            state::ViewMode::Survey => keep.extend(crate::panels::compare::survey_photos(self)),
             _ => {}
         }
         keep.extend(crate::panels::second::photos_in_use(self));

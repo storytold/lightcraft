@@ -407,6 +407,14 @@ fn a_hidden_desktop_reclaims_cold_caches_once_until_confirmed_visible() {
     app.ui.second_hover = None;
     app.ui.second_window = false;
 
+    // The main Survey's tiles are in use, not only its active photo.
+    app.ui.view = ViewMode::Survey;
+    app.session.selection.ids = vec![active, cold];
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (true, true), "a Survey tile is in use");
+    tick(&mut app, Some(false), Some(false));
+    app.session.selection.ids = vec![active];
+
     app.ui.view = ViewMode::Reference;
     app.ui.reference = Some(cold.0);
     tick(&mut app, None, Some(true));
