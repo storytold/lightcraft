@@ -7725,6 +7725,7 @@ fn the_import_commit_reads_no_pixels_for_an_auto_white_balance() {
 
 /// The reads an import makes for a preset on Auto, whether or not it converts a negative too, and the parallel work inside
 /// each decode, run on a pool of their own that leaves part of the machine to the interactive work of the global pool.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_auto_reads_of_an_import_stay_on_their_bounded_pool() {
     use rayon::prelude::*;
