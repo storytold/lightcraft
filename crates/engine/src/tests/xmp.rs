@@ -3786,3 +3786,30 @@ fn a_country_code_alone_is_left_out_of_the_sidecar_write_per_photo_and_on_undo_a
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+#[test]
+fn a_later_country_code_request_does_not_suppress_an_earlier_write_in_the_same_command() {
+    let src = temp_dir("code-after-title");
+    let lib = temp_dir("code-after-title-library");
+    write_png(&src.join("a.png"), 3);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    s.execute("library.import", &json!({"paths": [src]})).unwrap();
+    let id = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id.0;
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    s.execute("photo.setMeta", &json!({"ids": [id], "title": "New"})).unwrap();
+    let _ = std::fs::remove_file(src.join("a.xmp"));
+    // one command that edits the title and then sets a code alone (a macro or an automation batch)
+    s.depth += 1;
+    let log_start = s.pending_log.len();
+    s.execute("photo.setMeta", &json!({"ids": [id], "title": "Newer"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id], "countryCode": "FR"})).unwrap();
+    s.depth -= 1;
+    s.auto_write_sidecars_since(log_start);
+    s.auto_write_exempt.clear();
+    assert!(src.join("a.xmp").exists(), "the title edit in the same command still reaches the sidecar");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
