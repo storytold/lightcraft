@@ -882,7 +882,7 @@ fn cached_tree_follows_folder_toggles_reveal_and_target_changes() {
     }
     let mut app = LightcraftApp::new(session, crate::Services::default());
     let ctx = egui::Context::default();
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
         let open = album_tree(&mut app, ui, None);
         assert!(open.meta.contains_key("album:11"));
         if let Some(id) = open.meta["folder:10"].open_id {
@@ -896,4 +896,5 @@ fn cached_tree_follows_folder_toggles_reveal_and_target_changes() {
         let targeted = album_tree(&mut app, ui, None);
         assert!(targeted.rows.iter().any(|row| row.label == "Ferry +"));
     });
+    output.textures_delta.clear();
 }
