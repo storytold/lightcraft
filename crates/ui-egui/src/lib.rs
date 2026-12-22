@@ -349,7 +349,7 @@ pub struct LightcraftApp {
     /// Where the loupe shows the edited photo: the After pane of a side-by-side or stacked
     /// Before/After, otherwise the canvas.
     pub after_pane: Option<egui::Rect>,
-    /// Scroll offsets (points) of the photo grid (vertical) and the filmstrip (horizontal) as
+    /// Scroll offsets (points) of the photo grid (vertical) and the filmstrip (the way it runs) as
     /// drawn last (`ui.inspect` → `scroll`).
     pub grid_scroll: Option<f32>,
     pub film_scroll: Option<f32>,
