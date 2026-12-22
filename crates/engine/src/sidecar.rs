@@ -1792,7 +1792,7 @@ pub(crate) fn lookups_in(
 impl Session {
     /// Leaves the sidecar of each photo that `ops` change in nothing but the country code (what files do not hold
     /// yet, [`lightcraft_catalog::Meta::COUNTRY_CODE_LIBRARY_ONLY`]) out of the automatic write of this command: a
-    /// sidecar would be created or rewritten for a change it cannot carry. A photo in `keep` (its position was
+    /// sidecar would be created or rewritten for a change it cannot carry (an unchanged code too). A photo in `keep` (its position was
     /// set or cleared on purpose: the sidecar must follow) and any photo with another change are written as always.
     /// Call it before the ops are applied (the catalog still holds what they replace).
     pub(crate) fn exempt_library_only_from_auto_write(&mut self, ops: &[Op], keep: &[PhotoId]) {
@@ -1804,7 +1804,6 @@ impl Session {
             if let Op::SetMeta { id, meta } = op
                 && !keep.contains(id)
                 && let Some(ph) = self.catalog.photo(*id)
-                && ph.meta.country_code != meta.country_code
             {
                 let mut same = ph.meta.clone();
                 same.country_code.clone_from(&meta.country_code);
