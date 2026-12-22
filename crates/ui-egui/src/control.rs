@@ -1349,7 +1349,7 @@ fn ui_set_preserves_lens_lookup_runtime_state() {
     app.ui.lens_lookup_queue(library).push(PhotoId(1));
     app.ui.lens_lookup_committed_local.insert(PhotoId(2));
     app.ui.lens_replacement_ids.push(PhotoId(3));
-    app.ui.lens_refreshed = Some((library, 4, 5));
+    app.ui.lens_refreshed = Some((library, 4, 5, 6));
     app.ui.lens_download_checked = true;
 
     let (req, _) = ControlRequest::new(
@@ -1368,7 +1368,7 @@ fn ui_set_preserves_lens_lookup_runtime_state() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert!(app.ui.show_clipping);
     assert!(app.ui.lens_download_checked);
-    assert_eq!(app.ui.lens_refreshed, Some((library, 4, 5)));
+    assert_eq!(app.ui.lens_refreshed, Some((library, 4, 5, 6)));
     assert_eq!(app.ui.lens_lookup_library, Some(library));
     assert_eq!(app.ui.lens_lookup_ids, [PhotoId(1)]);
     assert_eq!(app.ui.lens_lookup_committed_local, std::collections::HashSet::from([PhotoId(2)]));
