@@ -1050,6 +1050,25 @@ fn find_missing_planned_on_a_worker_matches_the_command() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A folder that is there but may not be listed is an error, not a search that found nothing, as in an empty folder.
+#[test]
+fn find_missing_fails_for_a_folder_it_cannot_list() {
+    let (dir, mut s) = renamed_and_ambiguous_scene("missing-unlistable");
+    let folder = dir.join("closed");
+    std::fs::create_dir_all(&folder).unwrap();
+    let p = json!({"folder": folder.to_string_lossy()});
+    let empty = s.execute("library.findMissing", &p).unwrap();
+    assert_eq!((empty["found"].as_array().map(Vec::len), &empty["missing"]), (Some(0), &json!(3)), "{empty}");
+    match Unlistable::new(&folder) {
+        Some(_closed) => {
+            let e = s.execute("library.findMissing", &p).unwrap_err().to_string();
+            assert!(e.contains("couldn't be listed"), "{e}");
+        }
+        None => lightcraft_testkit::skip!(System, "a folder can't be made unlistable here (running as root)"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A second copy of A has the name B is missing. With A located elsewhere the
 /// worker can only offer it to B. Undo makes A a contender again (#5539).
 #[test]

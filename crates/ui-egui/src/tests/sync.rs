@@ -565,8 +565,8 @@ fn find_missing_photos_here_looks_for_a_folder_that_is_gone_off_the_ui_thread() 
     assert_eq!(toast.as_deref(), Some("This folder is not on disk"));
 }
 
-/// A look that fails without saying the folder is gone (here a parent folder it
-/// may not read; a share that timed out is the same) isn't "not on disk".
+/// A look that fails without saying the folder is gone (here a parent folder it may not read, or the folder itself; a
+/// share that timed out is the same) isn't "not on disk", nor a search that found nothing.
 #[cfg(unix)]
 #[test]
 fn find_missing_photos_here_says_when_the_folder_couldnt_be_checked() {
@@ -579,28 +579,31 @@ fn find_missing_photos_here_says_when_the_folder_couldnt_be_checked() {
             let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
         }
     }
-    let dir = Scratch::new("find-here-locked");
-    let mut h = changed_folder(&dir);
-    let locked = dir.0.join("locked");
-    let inside = locked.join("inside");
-    std::fs::create_dir_all(&inside).unwrap();
-    let path = inside.to_string_lossy().to_string();
-    let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": path}}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    local_menu_offers_synchronize(&mut h, &path);
-    let _unlock = Unlock(locked.clone());
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-    if std::fs::metadata(&inside).is_ok() {
-        // running as root (some CI containers): the mode bits don't stop it
-        lightcraft_testkit::skip!(System, "a folder with no permissions can still be read (running as root)");
-        return;
+    for lock_parent in [true, false] {
+        let dir = Scratch::new("find-here-locked");
+        let mut h = changed_folder(&dir);
+        let parent = dir.0.join("locked");
+        let inside = parent.join("inside");
+        std::fs::create_dir_all(&inside).unwrap();
+        let path = inside.to_string_lossy().to_string();
+        let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": path}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        local_menu_offers_synchronize(&mut h, &path);
+        let locked = if lock_parent { &parent } else { &inside };
+        let _unlock = Unlock(locked.clone());
+        std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&inside).is_ok() {
+            // running as root (some CI containers): the mode bits don't stop it
+            lightcraft_testkit::skip!(System, "a folder with no permissions can still be read (running as root)");
+            return;
+        }
+        let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(h.step_until(T, |h| h.app.ui.last_find_missing_result.is_some()), "the click started no search");
+        let toast = h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default();
+        assert!(toast.starts_with("This folder couldn't be checked:"), "{lock_parent}: {toast}");
     }
-    let r = h.request("ui.clickWidget", json!({"id": "folderFindMissingHere"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    assert!(h.step_until(T, |h| h.app.ui.last_find_missing_result.is_some()), "the click started no search");
-    let toast = h.app.ui.toast.as_ref().map(|(t, _, _)| t.clone()).unwrap_or_default();
-    assert!(toast.starts_with("This folder couldn't be checked:"), "{toast}");
 }
 
 #[test]

@@ -2869,11 +2869,11 @@ fn spawn_folder_search(app: &mut LightcraftApp, folder: String, within: Option<S
         }
         if let Some(gone) = gone {
             use std::io::ErrorKind::{NotADirectory, NotFound};
-            match std::fs::metadata(&folder) {
-                Ok(m) if m.is_dir() => {}
-                // such as a share that timed out: the folder may well be there
-                Err(e) if !matches!(e.kind(), NotFound | NotADirectory) => return Err(format!("{unchecked} {e}")),
-                _ => return Err(gone),
+            match std::fs::read_dir(&folder) {
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return Err(gone),
+                // such as a share that timed out, or no permission to list the folder: it may well be there
+                Err(e) => return Err(format!("{unchecked} {e}")),
             }
         }
         lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)

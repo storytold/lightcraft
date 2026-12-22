@@ -511,6 +511,10 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     if lost.is_empty() {
         return Ok(plan);
     }
+    // the walk below only counts the folders it can't list: a search that saw nothing must not end as "found 0"
+    if let Err(e) = std::fs::read_dir(folder) {
+        return Err(format!("{folder}: this folder couldn't be listed: {e}"));
+    }
     let in_use: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
