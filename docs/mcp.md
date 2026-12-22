@@ -17,7 +17,7 @@ It runs in one of these modes:
 The connect mode, and the open-window mode while it can reach a window, add the UI tools (screenshot, clicks, keys, pointer gestures); a session without a window doesn't list them, with the exceptions below. In the open-window mode that means an established headless session (it stays headless until the MCP server restarts) and a session where agents aren't allowed. The exception: before a route is established, with agents allowed, the UI tools are listed even without an open window when the closed-app choice is `launch` (a UI call opens the app) or `error` (the call's message says to open it); with `headless` and no open window they are not listed.
 
 Options: `--library DIR` opens (or creates) a persistent LightCraft library — the same crash-safe
-format the desktop app uses (`~/Pictures/LightCraft Library` by default there) — so ratings, edits and albums
+format the desktop app uses (`LightCraft Library` in the Pictures folder by default there) — so ratings, edits and albums
 survive between sessions (with `--demo`, a new library is seeded with the demo photos). A library
 is open in one program at a time (`catalog.lock` in the library folder): while the desktop app has
 it open, `--library` on the same folder fails with "This library is already open in LightCraft

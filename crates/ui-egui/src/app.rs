@@ -111,6 +111,7 @@ impl LightcraftApp {
             smart_rules_refocus: Default::default(),
             quit_confirmed: false,
             egui_ctx: None,
+            dock_revealed: None,
             edit_saves_refused: (0, Vec::new()),
             text_save_escape: false,
             control_rx: None,

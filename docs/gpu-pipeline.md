@@ -318,6 +318,13 @@ walks the drive.
 - Stage cache: `GpuStages` mirrors `StageCache` (same keys: source identity + `geo`, `lin_key`,
   per-plane radii) and lives in it as an extension, so the UI needs no change. The uploaded source is
   kept per view. A tone / colour / exposure drag re-runs one dispatch of `finish` plus the readback.
+  Both renderers keep one alpha plane per evaluated mask in each stage entry. The cache key
+  covers the components, Refine Edges, Invert, Amount, coordinate frame (`on_photo`) and
+  geometry. Masks that depend on image content also use `lin_key`. Luminance range, colour
+  range and Sky include global exposure. The cache tracks source mattes by weak reference.
+  Changing a mask’s exposure reuses its alpha. Changing Amount recomputes it. A new zoom
+  window changes geometry and needs its own planes. Both caches count retained alpha planes
+  in their memory budgets.
 - One command encoder per render; the only mid-render readback is the airlight samples (dehaze, when
   the dark channel is recomputed). Dropped buffers are recycled (exact size, ≤ 2 GB pool) once the
   thread that dropped them has submitted — allocating and zero-filling fresh 100–300 MB buffers

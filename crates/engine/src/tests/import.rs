@@ -7723,6 +7723,50 @@ fn the_import_commit_reads_no_pixels_for_an_auto_white_balance() {
     let _ = std::fs::remove_dir_all(src);
 }
 
+/// The reads an import makes for a preset on Auto, whether or not it converts a negative too, and the parallel work inside
+/// each decode, run on a pool of their own that leaves part of the machine to the interactive work of the global pool.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_auto_reads_of_an_import_stay_on_their_bounded_pool() {
+    use rayon::prelude::*;
+    use std::{
+        collections::HashSet,
+        sync::{Arc, Mutex},
+        thread::{ThreadId, current},
+    };
+    let src = temp_dir("auto-wb-pool");
+    let paths: Vec<String> = (0..4u8)
+        .map(|i| {
+            let path = src.join(format!("{i}.png"));
+            write_png(&path, 40 + i * 40);
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let pool = crate::import::auto_read_pool().expect("the pool starts");
+    let own: HashSet<ThreadId> = pool.broadcast(|_| current().id()).into_iter().collect();
+    let auto = auto_foreign_preset();
+    let converting = converting_preset("user.0.auto-converting", json!({"wb": auto.settings["wb"]}));
+    for preset in [auto, converting] {
+        let name = preset.name.clone();
+        let mut s = Session::new().with_fs();
+        let decode = s.media.file_loader.clone().unwrap();
+        let ran_on = Arc::new(Mutex::new(HashSet::<ThreadId>::new()));
+        let seen = ran_on.clone();
+        s.media.file_loader = Some(Arc::new(move |path, edge, with| {
+            let nested: Vec<ThreadId> = (0..256).into_par_iter().map(|_| current().id()).collect();
+            seen.lock().unwrap().extend(nested.into_iter().chain([current().id()]));
+            decode(path, edge, with)
+        }));
+        let opts = crate::import::ImportOptions { preset: Some(preset), ..Default::default() };
+        crate::import::ImportJob::new(&mut s, opts).unwrap().prepare(&paths, &std::sync::atomic::AtomicBool::new(false));
+        let ran_on = ran_on.lock().unwrap();
+        assert!(!ran_on.is_empty() && ran_on.is_subset(&own), "{name}: a read ran outside the import's pool");
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    assert!(cores <= 2 || own.len() < cores, "the pool leaves no core free");
+    let _ = std::fs::remove_dir_all(src);
+}
+
 fn auto_foreign_preset() -> lightcraft_develop::Preset {
     lightcraft_develop::Preset {
         id: "user.0.auto-foreign".into(),

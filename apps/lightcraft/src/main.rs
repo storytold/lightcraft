@@ -5,8 +5,8 @@
 //! The library (catalog, presets, thumbnail cache) lives in `--library DIR`, else
 //! `$LIGHTCRAFT_LIBRARY`, else — with Settings ▸ General ▸ At launch set to *Ask me*, or Alt/Option
 //! held as the window appears — the one chosen in a list of the recent libraries, else the library
-//! last opened, else `~/Pictures/LightCraft Library`
-//! ([`lightcraft_ui_egui::panels::library_problem::launch_plan`]); a new library starts with the
+//! last opened, else `LightCraft Library` in the user's Pictures folder
+//! ([`lightcraft_engine::library::default_dir`], [`lightcraft_ui_egui::panels::library_problem::launch_plan`]); a new library starts with the
 //! procedural demo photos unless `--no-demo` or files are given. Files and folders on the command
 //! line are imported (duplicates are skipped). `--memory` runs an in-memory session that writes
 //! nothing (demo photos unless files are given; used by the README showcase scripts). A library
@@ -249,7 +249,7 @@ impl App {
         self.0.sync_settings_at_exit();
         // (a size the window was just given is remembered too)
         self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
-        if let Err(e) = self.1.save(&self.0) {
+        if let Err(e) = self.1.save(&mut self.0) {
             log::error!("{e}");
         }
     }
@@ -312,6 +312,12 @@ impl eframe::App for App {
         self.save_settings_at_exit();
         if let Err(e) = self.0.session.close_library() {
             log::error!("saving the library failed: {e}");
+        }
+        // a default library whose catalog only the save above put on disk is remembered now
+        if self.1.default_library.is_some()
+            && let Err(e) = self.1.save(&mut self.0)
+        {
+            log::error!("{e}");
         }
         // last, with everything saved: no render may be inside the GPU driver when the process ends
         stop_background_work_at_exit(&mut self.0, EXIT_WAIT);
@@ -616,13 +622,14 @@ fn main() -> eframe::Result {
         lightcraft_ui_egui::i18n::set_language(ui.language);
     }
     // --library, else LIGHTCRAFT_LIBRARY, else the list of recent libraries if Settings say Ask
-    // me, else the library last opened from Settings, else the default location
+    // me, else the library last opened from Settings, else the default location (looked for only
+    // then: it can look in a folder on a share that doesn't answer)
     let launch = lightcraft_ui_egui::panels::library_problem::launch_plan(
         in_memory,
         library_dir,
         env_library,
         prefs.as_ref().map(|u| &u.settings),
-        lightcraft_engine::library::default_dir(),
+        lightcraft_engine::library::default_dir,
     );
     // GPU compute: off if the preference says so, or if the last launch died creating the device
     // (issue #136) — before anything can create it
@@ -779,7 +786,7 @@ fn main() -> eframe::Result {
                     lightcraft_ui_egui::panels::empty_library::open_on_empty_library(&mut app);
                 }
                 // what's on disk now: only changes are written
-                let writer = PrefsWriter {
+                let mut writer = PrefsWriter {
                     path: if in_memory { None } else { prefs_path() },
                     written: serde_json::to_vec_pretty(&app.ui).unwrap_or_default(),
                     library: app.ui.settings.library_path.clone(),
@@ -803,6 +810,14 @@ fn main() -> eframe::Result {
                     }
                     lightcraft_ui_egui::panels::settings::remember_library(&mut settings.recent_libraries, &dir);
                     settings.library_path = dir;
+                }
+                // so is one opened from the default location, which follows the desktop's Pictures
+                // folder and can name another one next time (issue #6044): now, or when the
+                // writer saves the settings once its catalog is on disk. Not on Nightly, whose
+                // library is the one in its profile, wherever the profile is
+                if problem.is_none() && lightcraft_engine::config::profile_root().is_none() {
+                    writer.default_library = app.session.library.as_ref().map(|l| (launch.clone(), l.dir.clone()));
+                    writer.remember_default(&mut app);
                 }
                 // after the snapshot above, so the writer saves the switched-off preference
                 if let Some(notice) = gpu_crash {
