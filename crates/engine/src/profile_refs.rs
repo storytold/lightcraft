@@ -195,7 +195,8 @@ fn uuid_names_another(look: &Value, luts: &[LutProfile], p: &LutProfile) -> bool
 /// ([`apply`]): the profiles whose file has that fingerprint ([`LutProfile::digest`]) come first.
 /// Of them, only those with the UUID the reference names count when a profile has it ([`uuid_names_another`]). Among
 /// several the one the preset applies now (`current`) stays, else name and group decide, else the first. A reference
-/// that none of them is left for is resolved by [`resolve`], and so is one whose fingerprint is a stand-in's
+/// that none of them is left for keeps `current` while that one's file can't be read, else is resolved by [`resolve`],
+/// and so is one whose fingerprint is a stand-in's
 /// ([`PROVISIONAL`]) once the profile it names is there.
 fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resolved {
     if is_provisional(look)
@@ -214,6 +215,10 @@ fn resolve_in(look: &Value, luts: &[LutProfile], current: Option<&str>) -> Resol
         if let Some(p) = pick {
             return Resolved::Imported(p.id.clone());
         }
+    }
+    // the profile it applies is there, but its file can't be read now: no reason to take a namesake
+    if let Some(p) = luts.iter().find(|p| Some(p.id.as_str()) == current && p.digest.is_none() && !uuid_names_another(look, luts, p)) {
+        return Resolved::Imported(p.id.clone());
     }
     resolve(look, luts)
 }
@@ -289,6 +294,9 @@ pub fn report(look: &Value, r: &Resolved, luts: &[LutProfile]) -> Option<String>
 /// when a library opens, so references resolved before they kept fingerprints get them while the names still match).
 /// Only the presets that change are touched, so an unchanged list isn't saved again.
 pub fn refresh(s: &mut Session) {
+    if let Some(lib) = s.library.as_mut() {
+        lib.presets_opened = None;
+    }
     let luts = &s.lut_profiles;
     // a preset that applies the profile whose file has the fingerprint its reference keeps resolves to it again (and
     // the same file has the same Amount rule): not resolved again, so opening a library with thousands of them stays

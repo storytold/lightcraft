@@ -258,6 +258,36 @@ fn a_namesake_in_another_pack_only_stands_in_for_a_presets_profile() {
     assert_eq!(applied(&s), Some(json!(ours)), "renamed");
 }
 
+/// A stand-in whose file can't be read when the library opens stays: another profile of the name the preset asks for
+/// doesn't take its place (nor its fingerprint, which would keep the preset there once the file is back).
+#[test]
+fn a_stand_in_that_cannot_be_read_on_opening_is_kept() {
+    let src = TestDir::new("refs-unread-src");
+    let lib = TestDir::new("refs-unread-lib");
+    let a = write(&src, "Pack A", "Portra.cube", &cube(0.5));
+    let c = write(&src, "Pack C", "Portra.cube", &cube(0.7));
+    let preset = write(&src, "Presets", "portra.xmp", PRESET);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    s.execute("profile.import", &json!({"paths": [folder(&a)]})).unwrap();
+    s.execute("preset.import", &json!({"paths": [preset]})).unwrap();
+    let id = id_of(&s, "Portra", "Pack A");
+    s.execute("profile.renameImported", &json!({"id": id, "name": "Portra Cold"})).unwrap();
+    s.execute("profile.import", &json!({"paths": [folder(&c)]})).unwrap();
+    assert_eq!(applied(&s), Some(json!(id)), "the stand-in it has");
+    let copy = s.lut_profiles.iter().find(|p| p.id == id).map(|p| p.file.clone()).unwrap();
+    let away = src.join("away.cube");
+    std::fs::rename(&copy, &away).unwrap();
+    let mut s = reopen(s, &lib);
+    assert_eq!(digest_of(&s, &id), None, "its file isn't read");
+    assert_eq!(applied(&s), Some(json!(id)), "kept meanwhile");
+    let other = write(&src, "Pack D", "Other.cube", &cube(0.2));
+    s.execute("profile.import", &json!({"paths": [folder(&other)]})).unwrap();
+    assert_eq!(applied(&s), Some(json!(id)), "also when another profile is imported");
+    std::fs::rename(&away, &copy).unwrap();
+    assert_eq!(applied(&reopen(s, &lib)), Some(json!(id)), "and once the file is back");
+}
+
 /// The digest of profile `id`'s file (`None`: not known).
 fn digest_of(s: &Session, id: &str) -> Option<u128> {
     s.lut_profiles.iter().find(|p| p.id == id).and_then(|p| p.digest)
@@ -372,6 +402,17 @@ fn a_library_opened_after_another_keeps_its_own_presets() {
     let ours = applied(&s);
     assert!(ours.is_some());
     let user = |s: &Session| -> Vec<(String, String)> { s.presets.iter().filter(|p| !p.builtin).map(|p| (p.id.clone(), p.name.clone())).collect() };
+    // stars on a built-in preset and on a profile, which is also in the recent ones
+    let builtin = s.presets.iter().find(|p| p.builtin).map(|p| p.id.clone()).unwrap();
+    s.execute("preset.favorite", &json!({"id": builtin})).unwrap();
+    s.execute("profile.favorite", &json!({"id": ours})).unwrap();
+    s.execute("develop.profile", &json!({"id": ours})).unwrap();
+    let stars = |s: &Session| (s.presets.iter().filter(|p| p.favorite).count(), s.profile_favorites.len(), s.profile_recent.len());
+    assert_eq!(stars(&s), (1, 1, 1));
+    s.open_library(&*new, true).unwrap();
+    assert_eq!(user(&s), [], "a new library has no presets of the user's");
+    assert_eq!(stars(&s), (0, 0, 0), "nor the other one's stars and recent profiles");
+    s.switch_library(&*one).unwrap();
     let id = user(&s)[0].0.clone();
     // the second library: another preset with that id, and no profile
     let mut t = Session::new().with_fs();
@@ -394,8 +435,7 @@ fn a_library_opened_after_another_keeps_its_own_presets() {
     s.switch_library(&*two).unwrap();
     assert_eq!(user(&s), [(id, "Own".to_string())]);
     assert_eq!(std::fs::read_to_string(two.join("presets.json")).unwrap(), saved, "opening it changes nothing");
-    s.open_library(&*new, true).unwrap();
-    assert_eq!(user(&s), [], "a new library has none");
     s.switch_library(&*one).unwrap();
     assert_eq!(applied(&s), ours, "the first library still has its preset");
+    assert_eq!(stars(&s), (1, 1, 1), "and its stars");
 }
