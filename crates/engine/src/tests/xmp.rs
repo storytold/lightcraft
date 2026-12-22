@@ -3775,6 +3775,10 @@ fn a_country_code_alone_is_left_out_of_the_sidecar_write_per_photo_and_on_undo_a
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(!src.join("a.xmp").exists(), "undo and redo of a country code alone write no sidecar");
+    // a direct undo (no command around it) leaves nothing behind for the next command
+    s.undo_step().unwrap();
+    s.redo_step().unwrap();
+    assert!(s.auto_write_exempt.is_empty(), "no exemption is left for a later command");
     // the same code again changes nothing a file holds
     let _ = std::fs::remove_file(src.join("a.xmp"));
     s.execute("photo.setMeta", &json!({"ids": [a], "countryCode": "DE"})).unwrap();
