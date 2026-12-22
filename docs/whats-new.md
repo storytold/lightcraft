@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### An export preset no longer overrides the size you ask for
+- Exporting with a preset and a size of your own, for example `app.export {"preset": "JPEG (Small)", "percent": 50}`
+  from an agent or a script, now exports at the size you gave. Before, the preset's own size could win: a built-in
+  preset's long edge over a `shortEdge`, `megapixels` or `percent`, and one saved from the Export dialog with a size
+  over every size but a `resize` object, `longEdge: 0` (full size) included, with no error. The rest of the preset still
+  applies.
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.

@@ -1,6 +1,7 @@
 //! Export presets: built-in ones ([`crate::export::builtin_presets`]) and the user's, saved with the
 //! library. `app.export {preset}` (desktop app, MCP, `lightcraft-cli run`) starts from a preset's
-//! params; the call's own params override them (see [`Session::export_params`]).
+//! params; the call's own params override them, and a size it names replaces the preset's whole size
+//! (see [`Session::export_params`]).
 
 use serde_json::{Value, json};
 
@@ -40,7 +41,8 @@ impl Session {
     }
 
     /// `app.export` params with a named `preset` expanded: the preset's params, overridden by the
-    /// call's own (`preset` itself removed). Unknown preset names are an error.
+    /// call's own (`preset` itself removed). A size the call names replaces the preset's whole size,
+    /// whichever size param each uses. Unknown preset names are an error.
     pub fn export_params(&self, p: &Value) -> std::result::Result<Value, String> {
         self.export_params_or(p, crate::export::ExportFormat::default())
     }
@@ -56,8 +58,15 @@ impl Session {
             .ok_or_else(|| format!("unknown export preset `{name}` (see export.presets)"))?;
         // a preset saved by another version may hold keys this one doesn't know: not the caller's typo
         let mut out = crate::export::ExportOptions::known_keys(&preset.params);
+        let size = |k: &str| crate::export::ExportOptions::SIZE_PARAMS.contains(&k);
         if let (Some(o), Some(own)) = (out.as_object_mut(), p.as_object()) {
-            for (k, v) in own.iter().filter(|(k, _)| *k != "preset") {
+            // the size params are read in a fixed order, not "the call's first": a preset's `resize`
+            // or `longEdge` left in place would win over the call's `percent`
+            if own.iter().any(|(k, v)| size(k) && !v.is_null()) {
+                o.retain(|k, _| !size(k) && k != "fit");
+            }
+            // a null size is "not given": it leaves the preset's size as it is
+            for (k, v) in own.iter().filter(|(k, v)| *k != "preset" && !(size(k) && v.is_null())) {
                 o.insert(k.clone(), v.clone());
             }
         }

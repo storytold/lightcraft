@@ -189,6 +189,30 @@ fn presets_conflicts_and_subfolders() {
     assert_eq!(written, ["out/Sub/LC01347.png"]);
 }
 
+/// The size params are read in a fixed order (`resize`, `width`/`height`, `longEdge`, ...), so a
+/// preset's size left beside the call's could win over it.
+#[test]
+fn a_size_in_the_call_replaces_the_presets_size() {
+    use crate::export::{Resize, ResizeMode};
+    let mut s = Session::with_demo();
+    let size = |s: &Session, p: serde_json::Value| ExportOptions::from_params(&s.export_params(&p).unwrap()).unwrap().resize;
+    // a built-in holds `longEdge`
+    let builtin = size(&s, json!({"preset": "JPEG (Small)"})).unwrap();
+    assert_eq!(size(&s, json!({"preset": "JPEG (Small)", "percent": 50})).map(|r| r.mode), Some(ResizeMode::Percent));
+    assert_eq!(size(&s, json!({"preset": "JPEG (Small)", "longEdge": null})), Some(builtin), "null is not a size");
+    // the Export dialog saves a `resize` object
+    let saved = Resize { dont_enlarge: false, ..Resize::long_edge(4000) };
+    s.execute("export.savePreset", &json!({"name": "Big", "params": ExportOptions::resize_json(Some(&saved))})).unwrap();
+    let smaller = size(&s, json!({"preset": "Big", "longEdge": 800})).unwrap();
+    assert!(smaller.value < saved.value, "{smaller:?}");
+    assert!(!smaller.dont_enlarge, "the preset's dontEnlarge stays");
+    assert_eq!(size(&s, json!({"preset": "Big", "longEdge": 0})), None, "0 = full size");
+    assert_eq!(size(&s, json!({"preset": "Big", "longEdge": null})), Some(saved));
+    // and a preset's `width` gives way to the call's `longEdge`
+    s.execute("export.savePreset", &json!({"name": "Wide", "params": {"width": 64}})).unwrap();
+    assert_eq!(size(&s, json!({"preset": "Wide", "longEdge": 800})).map(|r| r.mode), Some(ResizeMode::LongEdge));
+}
+
 #[test]
 fn export_subfolder_tokens_are_expanded_per_photo() {
     use crate::export::{Destination, export_batch};
