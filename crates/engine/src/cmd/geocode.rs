@@ -490,8 +490,11 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(given) = p.get("place").filter(|v| v.is_object()) else {
         return Err(bad(C, "`place` is one of the places map.search found"));
     };
-    let part =
-        |k: &str| given[k].as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).take(MAX_FIELD).collect::<String>().trim().to_string();
+    // (control characters out, then trimmed, then capped: leading spaces do not use up the cap)
+    let part = |k: &str| {
+        let cleaned: String = given[k].as_str().unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
+        cleaned.trim().chars().take(MAX_FIELD).collect::<String>().trim().to_string()
+    };
     let place = lightcraft_geocode::Place {
         sublocation: part("location"),
         city: part("city"),
@@ -1124,6 +1127,10 @@ mod tests {
         let r = s.execute("map.applyPlace", &json!({"ids": [id.0, id.0], "place": place, "overwrite": true})).unwrap();
         assert_eq!(r["changed"], 1, "{r}");
         assert_eq!(s.catalog.photo(id).unwrap().meta.city, "Paris");
+        // leading spaces do not use up the length cap
+        let padded = json!({"city": format!("{}Lyon", " ".repeat(MAX_FIELD)), "lat": 45.76, "lon": 4.84});
+        s.execute("map.applyPlace", &json!({"ids": [id.0], "place": padded, "overwrite": true})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().meta.city, "Lyon");
     }
 
     /// All Metadata shows what the catalog saved (GPS and copyright status too) when the original can't be read.
