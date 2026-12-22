@@ -201,7 +201,7 @@ fn short_limits(have: &wgpu::Limits) -> Vec<String> {
 
 fn make_device(backends: wgpu::Backends) -> Result<Dev, String> {
     let desc = crate::backend::compute_instance_descriptor(backends);
-    let (_instance, adapter) = crate::backend::instance_and_adapter(desc, move |instance| match crate::backend::wanted_adapter() {
+    let (_instance, adapter) = crate::backend::compute_instance_and_adapter(desc, move |instance| match crate::backend::wanted_adapter() {
         Some(wanted) => pollster::block_on(instance.enumerate_adapters(backends))
             .into_iter()
             .find(|a| {

@@ -309,12 +309,37 @@ pub fn instance_and_adapter(
     desc: wgpu::InstanceDescriptor,
     select: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Adapter, String> + Send + 'static,
 ) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    instance_and_adapter_in(desc, false, select)
+}
+
+/// [`instance_and_adapter`] for a compute device (render, denoise, faces, SAM 3): the worker's
+/// instance creation and `select` run under the init marker ([`with_marker`]), on the worker's own
+/// thread. When the deadline passes and the caller's marker scope ends, the worker's scope still
+/// counts, so the marker file stays until the driver returns; if the process ends first, the next
+/// launch finds it and keeps the GPU off instead of stalling again. The window probes use
+/// [`instance_and_adapter`]: they have their own marker.
+pub(crate) fn compute_instance_and_adapter(
+    desc: wgpu::InstanceDescriptor,
+    select: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Adapter, String> + Send + 'static,
+) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    instance_and_adapter_in(desc, true, select)
+}
+
+fn instance_and_adapter_in(
+    desc: wgpu::InstanceDescriptor,
+    marked: bool,
+    select: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Adapter, String> + Send + 'static,
+) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
     #[cfg(windows)]
     let uses_dx12 = desc.backends.contains(Backends::DX12);
-    let probe = move || {
+    let backends = desc.backends;
+    let find = move || {
         let instance = wgpu::Instance::new(desc);
         let adapter = select(&instance)?;
         Ok((instance, adapter))
+    };
+    let probe = move || {
+        if marked { with_marker(&format!("adapter selection (backends {backends:?})"), find) } else { find() }
     };
     #[cfg(windows)]
     if uses_dx12 {
@@ -373,7 +398,7 @@ pub(crate) fn compute_instance_descriptor(backends: Backends) -> wgpu::InstanceD
 
 /// The instance and preferred adapter for the render, denoise and face detection devices.
 pub(crate) fn compute_adapter(backends: Backends) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
-    instance_and_adapter(compute_instance_descriptor(backends), move |instance| pick_adapter(instance, backends))
+    compute_instance_and_adapter(compute_instance_descriptor(backends), move |instance| pick_adapter(instance, backends))
 }
 
 /// Whether the graphics card called `name` is an older AMD one (GCN, up to Polaris) that macOS
@@ -858,6 +883,39 @@ mod tests {
         assert!(retry.is_err_and(|e| e.contains("already timed out")));
         release.send(()).unwrap();
         assert_eq!(wait_dropped.recv_timeout(PROBE_TEST_WAIT).unwrap(), worker);
+    }
+
+    /// A timed-out probe's own marker scope outlives the caller's: the file stays until the driver returns.
+    #[test]
+    fn timed_out_adapter_probe_keeps_the_marker_until_the_worker_returns() {
+        let dir = std::env::temp_dir().join(format!("lc-gpu-probe-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = dir.join("gpu-init.marker");
+        // local scope counter: other tests create real devices through the process-wide one
+        let active = std::sync::Arc::new(Mutex::new(0));
+        let timed_out = Mutex::new(false);
+        let (entered, wait_entered) = channel();
+        let (release, wait_release) = channel();
+        let (probe_marker, probe_active) = (m.clone(), active.clone());
+        let result = with_marker_on(Some(m.clone()), &active, "device creation", || {
+            probe_dx12(&timed_out, Duration::from_millis(50), move || {
+                with_marker_on(Some(probe_marker), &probe_active, "adapter selection", || {
+                    entered.send(()).unwrap();
+                    wait_release.recv_timeout(PROBE_TEST_WAIT).unwrap();
+                    Ok(())
+                })
+            })
+        });
+        assert!(result.is_err_and(|e| e.contains("timed out")));
+        wait_entered.recv_timeout(PROBE_TEST_WAIT).unwrap();
+        assert!(m.exists(), "the caller's scope ended, the stuck worker's did not");
+        release.send(()).unwrap();
+        let end = std::time::Instant::now() + PROBE_TEST_WAIT;
+        while m.exists() && std::time::Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!m.exists(), "removed once the worker returned");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #250: the indirect-call validation pipeline is off unless asked for; other flags are kept.
