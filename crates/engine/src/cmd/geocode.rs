@@ -370,12 +370,17 @@ pub fn has_usable_gps(s: &Session, ids: &[PhotoId]) -> bool {
 }
 
 fn fill(meta: &mut lightcraft_catalog::Meta, place: &lightcraft_geocode::Place, overwrite: bool) {
+    // a Country kept that isn't the place's (or only spelled another way: it can't be told) gets no code beside it,
+    // which could name another country
+    let is = |name: &str| meta.country.trim().to_lowercase() == name.to_lowercase();
+    let code_fits = overwrite || meta.country.trim().is_empty() || is(&place.country) || is(&place.iso);
+    let none = String::new();
     for (field, value) in [
         (&mut meta.location, &place.sublocation),
         (&mut meta.city, &place.city),
         (&mut meta.state, &place.state),
         (&mut meta.country, &place.country),
-        (&mut meta.country_code, &place.iso),
+        (&mut meta.country_code, if code_fits { &place.iso } else { &none }),
     ] {
         if !value.is_empty() && (overwrite || field.trim().is_empty()) {
             *field = value.clone();
@@ -524,13 +529,14 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
         },
         _ => return Err(bad(C, "`lat` and `lon` come together")),
     };
-    if gps.is_none() && [&place.sublocation, &place.city, &place.state, &place.country, &place.iso].iter().all(|t| t.is_empty()) {
+    let named = [&place.sublocation, &place.city, &place.state, &place.country, &place.iso].iter().any(|t| !t.is_empty());
+    if gps.is_none() && !named {
         return Err(bad(C, "this place has no position, location, city, state or country to write"));
     }
     // a town is an area (its position is only its centre); a sight is a point
     let area = given.get("area").and_then(Value::as_bool).unwrap_or(false);
     let overwrite = bool_or(p, "overwrite", false);
-    let mut ops = Vec::new();
+    let (mut ops, mut unchanged) = (Vec::new(), Vec::new());
     let mut owned = Vec::new();
     // a named photo the library no longer has refuses the batch, as photo.setGps does: nothing is written
     let mut seen = std::collections::HashSet::new();
@@ -541,7 +547,18 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
     if targets.is_empty() {
         return Err(bad(C, "no photos: select some, or name them in `ids`"));
     }
-    let (mut replaces, mut area_gps) = (0, 0);
+    // what a dry run looked at: an apply that names it is refused once any of it is another
+    let dry_run = bool_or(p, "dryRun", false);
+    let wanted = match p.get("preview") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) => Some(t),
+        Some(_) => return Err(bad(C, "`preview` is the text a dryRun returned")),
+    };
+    let preview = (dry_run || wanted.is_some()).then(|| preview_of(s, &targets, &json!([place, gps, area])));
+    if !dry_run && wanted.is_some() && wanted != preview.as_ref() {
+        return Err(bad(C, "the place, the photos or the library are not those of this `preview` any more: run dryRun again"));
+    }
+    let (mut replaces, mut area_gps, mut gps_owned) = (0, 0, 0);
     for id in targets {
         let Some(ph) = s.catalog.photo(id) else { continue };
         let (mut kept, mut meta) = (ph.meta.clone(), ph.meta.clone());
@@ -552,6 +569,22 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
             meta.gps = Some(g);
             // a position kept unless there is none (another one, even nearby, is a replacement)
             kept.gps = kept.gps.or(Some(g));
+            // the address goes as a whole: a part this place doesn't have is the old place's, not this one's (a
+            // Location inside the town applied stands, unless the photo was somewhere else)
+            if named {
+                let keep_location = area && kept == meta;
+                for (field, value, keep) in [
+                    (&mut meta.location, &place.sublocation, keep_location),
+                    (&mut meta.city, &place.city, false),
+                    (&mut meta.state, &place.state, false),
+                    (&mut meta.country, &place.country, false),
+                    (&mut meta.country_code, &place.iso, false),
+                ] {
+                    if value.is_empty() && !keep {
+                        field.clear();
+                    }
+                }
+            }
         }
         replaces += usize::from(kept != meta);
         // an area's centre isn't where the photo was taken: only with the user's yes
@@ -563,16 +596,24 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let meta = if overwrite { meta } else { kept };
         // the position applied is LightCraft's, changed or not (as photo.setMeta's `gps`)
-        if gps.is_some() && meta.gps == gps {
+        let applied = gps.is_some() && meta.gps == gps;
+        if applied {
             owned.push(id);
+            gps_owned += usize::from(!s.gps_edited.contains(&id));
         }
         if meta != ph.meta {
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+        } else if applied && s.xmp.auto_write {
+            // nothing to change in the library, but its sidecar may hold another position
+            unchanged.push(Op::SetMeta { id, meta: Box::new(meta) });
         }
     }
     let changed = ops.len();
-    if bool_or(p, "dryRun", false) {
-        return Ok(json!({"changed": changed, "replaces": replaces, "areaGps": area_gps, "dryRun": true, "attribution": GEONAMES_ATTRIBUTION}));
+    let mut out = json!({"changed": changed, "replaces": replaces, "areaGps": area_gps, "gpsOwned": gps_owned, "attribution": GEONAMES_ATTRIBUTION});
+    if dry_run {
+        out["dryRun"] = json!(true);
+        out["preview"] = json!(preview);
+        return Ok(out);
     }
     if area_gps > 0 && !overwrite {
         return Err(bad(C, format!("{area_gps} photo(s) would get the centre of this area as their GPS position: pass `overwrite: true` to set it")));
@@ -584,12 +625,31 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     if changed > 0 {
+        ops.extend(unchanged);
+        let library_only = s.library_only_changes(&ops, &owned);
         s.commit("Apply Place", Op::Batch { ops })?;
+        s.exempt_from_auto_write(library_only);
+    } else if !unchanged.is_empty() {
+        // (logged for the automatic sidecar write, with no undo step that would undo nothing)
+        s.apply_system(Op::Batch { ops: unchanged })?;
     }
     // the position applied is LightCraft's, written or already the same: its sidecar follows it (as
     // photo.setMeta's `gps`); marked once a commit, if any, landed
     s.own_gps(owned);
-    Ok(json!({"changed": changed, "replaces": replaces, "areaGps": area_gps, "attribution": GEONAMES_ATTRIBUTION}))
+    Ok(out)
+}
+
+/// What `map.applyPlace` would work on, as one text: the open library, `place`, and each photo with its source and
+/// metadata (photo ids are a library's own, so the ids alone could name other photos in another one).
+fn preview_of(s: &Session, targets: &[PhotoId], place: &Value) -> String {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::hash::DefaultHasher::new();
+    s.library.as_ref().map(|l| &l.dir).hash(&mut h);
+    place.to_string().hash(&mut h);
+    for ph in targets.iter().filter_map(|id| s.catalog.photo(*id)) {
+        (ph.id, json!([ph.source, ph.meta]).to_string()).hash(&mut h);
+    }
+    format!("{:016x}", h.finish())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -721,7 +781,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fill Locations in Current View",
             ["Photo", "Metadata"],
             None,
-            "{ids?, dataset?: folder} — fill missing City / State / Country for a snapshot of the current view (folder, subfolders and filters included); lookup advances with metadata.pumpLocations and is saved by metadata.applyLocations, cancellable, one undo step; saves in catalog and follows existing XMP preferences",
+            "{ids?, dataset?: folder} — fill missing City / State / Country and ISO country code (the code only beside an empty or the same Country) for a snapshot of the current view (folder, subfolders and filters included); lookup advances with metadata.pumpLocations and is saved by metadata.applyLocations, cancellable, one undo step; saves in catalog and follows existing XMP preferences",
             always,
             start_fill
         ),
@@ -741,7 +801,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fill Location from GPS",
             ["Photo", "Metadata"],
             None,
-            "{ids?, overwrite?: bool (also replace place fields that already have text; default false: only empty ones are filled), dryRun?, dataset?: folder, maxDistance?: metres (past this distance from the town found, City is left empty and the town is given as nearestCity)} → {looked, found, changed, photos: [{id, place: {sublocation, city, state, country, iso, distance}, nearestCity?}], attribution} — fills City / State / Country (and Sublocation when known) from GPS with the offline GeoNames place names (download them first); one undo step. The place names list towns of 15 000 people or more (GeoNames cities15000): a photo taken in a smaller town gets the nearest larger one, up to 50 km away (`distance` says how far); `maxDistance` keeps such a town out of City",
+            "{ids?, overwrite?: bool (also replace place fields that already have text; default false: only empty ones are filled), dryRun?, dataset?: folder, maxDistance?: metres (past this distance from the town found, City is left empty and the town is given as nearestCity)} → {looked, found, changed, photos: [{id, place: {sublocation, city, state, country, iso, distance}, nearestCity?}], attribution} — fills City / State / Country, the ISO country code (without overwrite only beside an empty or the same Country) and Sublocation when known from GPS with the offline GeoNames place names (download them first); one undo step. The place names list towns of 15 000 people or more (GeoNames cities15000): a photo taken in a smaller town gets the nearest larger one, up to 50 km away (`distance` says how far); `maxDistance` keeps such a town out of City",
             has_selection,
             reverse
         ),
@@ -762,7 +822,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Apply Place to Photos",
                 [],
                 None,
-                "{ids?, place: one of map.search's places ({location?, city?, state?, country?, iso? or countryCode?, lat?, lon?, area?}), overwrite?: bool (the user's yes; default false: refused when a photo has other text in one of these fields or another GPS position, or when a photo without GPS would get the centre of an area, `area: true`: a town), dryRun?: bool} → {changed, replaces, areaGps, attribution} — writes the GeoNames place's Location (a point of interest's own name), City, State/Province, Country, ISO country code and position (GPS) to the photos (`ids`, else the selection) as one undo step; empty fields are filled, replacing text or a position needs overwrite (dryRun counts the photos it would replace in, `replaces`, and those that would get an area's centre, `areaGps`, and changes nothing). Only on an explicit request, one place at a time; show the attribution with the result",
+                "{ids?, place: one of map.search's places ({location?, city?, state?, country?, iso? or countryCode?, lat?, lon?, area?}), overwrite?: bool (the user's yes; default false: refused when a photo has other text in one of these fields, or text in one a place with a position doesn't have (it is cleared: the address is replaced as a whole), or another GPS position, or when a photo without GPS would get the centre of an area, `area: true`: a town), dryRun?: bool, preview?: the `preview` a dryRun returned (refused when the place, the photos, their metadata or the library changed since)} → {changed, replaces, areaGps, gpsOwned, preview? (dryRun), attribution} — writes the GeoNames place's Location (a point of interest's own name), City, State/Province, Country, ISO country code and position (GPS) to the photos (`ids`, else the selection) as one undo step; empty fields are filled, replacing text or a position needs overwrite (dryRun counts the photos it would replace in, `replaces`, and those that would get an area's centre, `areaGps`, and changes nothing). The position applied is LightCraft's from then on, also where the photo had it already: later sidecar writes replace the sidecar's GPS with it (`gpsOwned` counts the photos newly so). Only on an explicit request, one place at a time; show the attribution with the result",
                 has_selection,
                 apply_place
             )
@@ -1101,6 +1161,78 @@ mod tests {
         assert_eq!(r["total"], 1, "the missing code makes it a candidate: {r}");
         s.execute("metadata.applyLocations", &json!({})).unwrap();
         assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().meta.country_code, "FR");
+    }
+
+    /// An ISO code is filled beside the Country it belongs to, never beside another one the photo keeps.
+    #[test]
+    fn fill_location_adds_no_country_code_that_contradicts_the_country() {
+        let dir = dataset("code-contradicts");
+        let mut s = Session::new();
+        for (id, country) in [(1, "Spain"), (2, "france"), (3, "")] {
+            view_photo(&mut s, id, &format!("/photos/{id}.jpg"), Some((48.86, 2.34)));
+            let mut meta = s.catalog.photo(PhotoId(id)).unwrap().meta.clone();
+            meta.country = country.into();
+            s.commit("test", Op::SetMeta { id: PhotoId(id), meta: Box::new(meta) }).unwrap();
+        }
+        // (metadata.reverseGeocode wants a selection, also with `ids`)
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: "/photos".into(), subfolders: true });
+        s.execute("library.select", &json!({"ids": [1]})).unwrap();
+        let codes = |s: &Session| [1, 2, 3].map(|id| s.catalog.photo(PhotoId(id)).unwrap().meta.country_code.clone());
+        s.execute("metadata.reverseGeocode", &json!({"ids": [1, 2, 3], "dataset": dir})).unwrap();
+        assert_eq!(codes(&s), ["", "FR", "FR"]);
+        s.undo_step().unwrap();
+        s.execute("metadata.fillLocations", &json!({"ids": [1, 2, 3], "dataset": dir})).unwrap();
+        s.execute("metadata.applyLocations", &json!({})).unwrap();
+        assert_eq!(codes(&s), ["", "FR", "FR"], "Fill view follows the same rule");
+        s.execute("metadata.reverseGeocode", &json!({"ids": [1], "dataset": dir, "overwrite": true})).unwrap();
+        let m = &s.catalog.photo(PhotoId(1)).unwrap().meta;
+        assert_eq!((m.country.as_str(), m.country_code.as_str()), ("France", "FR"), "both are replaced on request");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The yes to a replacement replaces the whole address: a City the place found doesn't have is not left beside its
+    /// position, and it is asked about first. A town leaves a Location inside it.
+    #[test]
+    fn apply_place_leaves_no_part_of_another_address() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let meta = |s: &Session| s.catalog.photo(id).unwrap().meta.clone();
+        set_gps(&mut s, id, None, "Lyon");
+        let sight = json!({"location": "Cabane", "city": "", "country": "France", "iso": "FR", "lat": 46.0, "lon": 7.0, "area": false});
+        assert!(s.execute("map.applyPlace", &json!({"ids": [id.0], "place": sight})).is_err(), "the old City would go: asked first");
+        s.execute("map.applyPlace", &json!({"ids": [id.0], "place": sight, "overwrite": true})).unwrap();
+        assert_eq!((meta(&s).location.as_str(), meta(&s).city.as_str(), meta(&s).country_code.as_str()), ("Cabane", "", "FR"));
+        // a town: the photo's Location stands when nothing else says it was elsewhere, and goes with another City
+        let town = json!({"city": "Paris", "country": "France", "iso": "FR", "lat": 48.85, "lon": 2.35, "area": true});
+        for (city, left) in [("", "Chez nous"), ("Lyon", "")] {
+            set_gps(&mut s, id, None, city);
+            s.execute("photo.setMeta", &json!({"ids": [id.0], "location": "Chez nous", "countryCode": ""})).unwrap();
+            let dry = s.execute("map.applyPlace", &json!({"ids": [id.0], "place": town, "dryRun": true})).unwrap();
+            assert_eq!(dry["replaces"] == 0, city.is_empty(), "{dry}");
+            s.execute("map.applyPlace", &json!({"ids": [id.0], "place": town, "overwrite": true})).unwrap();
+            assert_eq!((meta(&s).location.as_str(), meta(&s).city.as_str()), (left, "Paris"));
+        }
+    }
+
+    /// An apply that names its dry run is refused once a photo, or the place, is not what was previewed.
+    #[test]
+    fn apply_place_can_be_bound_to_its_preview() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        set_gps(&mut s, id, None, "");
+        let place = json!({"city": "Paris", "country": "France", "lat": 48.86, "lon": 2.34});
+        let preview =
+            |s: &mut Session| s.execute("map.applyPlace", &json!({"ids": [id.0], "place": place, "dryRun": true})).unwrap()["preview"].clone();
+        let old = preview(&mut s);
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "title": "Edited since"})).unwrap();
+        assert!(s.execute("map.applyPlace", &json!({"ids": [id.0], "place": place, "preview": old})).is_err());
+        assert!(s.catalog.photo(id).unwrap().meta.city.is_empty(), "nothing written");
+        let now = preview(&mut s);
+        let other = json!({"city": "Lyon", "lat": 45.76, "lon": 4.84});
+        assert!(s.execute("map.applyPlace", &json!({"ids": [id.0], "place": other, "preview": now})).is_err(), "another place");
+        s.execute("map.applyPlace", &json!({"ids": [id.0], "place": place, "preview": now})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().meta.city, "Paris");
     }
 
     /// A place with a country code that is not text, or a photo that is gone, refuses the whole apply: nothing is written.

@@ -168,9 +168,10 @@ fn pinned_place(m: &MapUi) -> Option<&FoundPlace> {
     m.search_pin.as_ref().and_then(|h| h.place.as_ref()).filter(|_| !open(m))
 }
 
-/// The box under the field for the pinned place: a question or the button, a note, the credit.
-fn card_rect(at: Pos2) -> Rect {
-    Rect::from_min_size(pos2(at.x, at.y + 30.0), vec2(WIDTH, ROW_H * 3.0 + 4.0))
+/// The box under the field for the pinned place: a question or the button, a note, the credit. As tall as what was
+/// last drawn in it (a long question or large text wraps to more lines), three rows at least.
+fn card_rect(at: Pos2, m: &MapUi) -> Rect {
+    Rect::from_min_size(pos2(at.x, at.y + 30.0), vec2(WIDTH, m.search_card_h.max(ROW_H * 3.0 + 4.0)))
 }
 
 /// The field and its open list (or the pinned place's box), which photos carried over the map aren't
@@ -181,7 +182,7 @@ pub fn area(canvas: Rect, m: &MapUi, top: f32) -> Option<Rect> {
     Some(if open(m) {
         field.union(list_rect(canvas, at, m))
     } else if pinned_place(m).is_some() {
-        field.union(card_rect(at))
+        field.union(card_rect(at, m))
     } else {
         field
     })
@@ -285,17 +286,22 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
     if picked.is_none()
         && let Some(place) = pinned_place(m).cloned()
     {
-        pin_card(app, ui, &t, card_rect(at), &place);
-    } else if app.ui.map.search_pin.is_none() {
-        // no pin (Esc, a new search, a command): its replace question goes with it, so pinning the same place again asks afresh
+        let height = pin_card(app, ui, &t, card_rect(at, m), &place);
+        if height != m.search_card_h {
+            m.search_card_h = height;
+            ui.ctx().request_repaint();
+        }
+    } else {
+        // no box (no pin after Esc, a new search or a command, or a pin of coordinates): its replace question goes with
+        // it, so pinning the same place again asks afresh
         ui.data_mut(|d| d.remove::<Question>(crate::text_field::id("map:search").with("replace")));
     }
     picked
 }
 
 /// The pinned place's box: Apply to Selected Photos (disabled, with why, when none is selected); a
-/// question first when it would replace place text a photo has; the GeoNames credit.
-fn pin_card(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, rect: Rect, place: &FoundPlace) {
+/// question first when it would replace place text a photo has; the GeoNames credit. Returns the height it needs.
+fn pin_card(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, rect: Rect, place: &FoundPlace) -> f32 {
     ui.painter().rect_filled(rect, 4.0, t.chrome);
     ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, t.button_border), egui::StrokeKind::Inside);
     let mut card =
@@ -360,10 +366,13 @@ fn pin_card(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, rect: Rect, 
         };
         card.label(egui::RichText::new(note).small());
     }
-    card.label(egui::RichText::new(lightcraft_engine::cmd::geocode::GEONAMES_ATTRIBUTION).small().color(t.text_dim));
+    let credit = card.label(egui::RichText::new(lightcraft_engine::cmd::geocode::GEONAMES_ATTRIBUTION).small().color(t.text_dim));
+    crate::widgets::register(&card, "map:search:credit", credit.rect);
+    let height = credit.rect.bottom() + 2.0 - rect.top();
     if let Some(overwrite) = run {
         apply_place(app, ui.ctx(), place, overwrite, asking_key);
     }
+    height
 }
 
 fn forget_question(ctx: &egui::Context, key: egui::Id) {
@@ -417,6 +426,10 @@ fn apply_place(app: &mut LightcraftApp, ctx: &egui::Context, place: &FoundPlace,
         Ok(r) => {
             let n = r["changed"].as_u64().unwrap_or(0);
             let says = match n {
+                0 if r["gpsOwned"].as_u64().unwrap_or(0) > 0 => crate::i18n::tr(
+                    "The selected photos already have this place. Their GPS position is now LightCraft's: saving metadata replaces the one in their sidecars.",
+                )
+                .to_string(),
                 0 => crate::i18n::tr("The selected photos already have this place: nothing changed.").to_string(),
                 1 => crate::i18n::tr("Place applied to 1 photo.").to_string(),
                 n => crate::i18n::tr_format!("Place applied to {n} photos.", n = n),
