@@ -1789,7 +1789,9 @@ impl Session {
 
     pub(crate) fn undo_step_with(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let mut e = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
-        self.exempt_library_only_from_auto_write(std::slice::from_ref(&e.op), &[]);
+        // (a photo whose position LightCraft owns keeps its sidecar write: the step may carry an explicit position change)
+        let owned: Vec<PhotoId> = self.gps_edited.iter().copied().collect();
+        self.exempt_library_only_from_auto_write(std::slice::from_ref(&e.op), &owned);
         let album_order = self.album_removal_order(&e.op);
         let redo = match self.apply_with_files(&mut e, fs) {
             Ok(r) => r,
@@ -1893,7 +1895,9 @@ impl Session {
 
     fn redo_checked_step(&mut self, fs: &dyn rename::MoveFs) -> Result<String> {
         let mut e = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
-        self.exempt_library_only_from_auto_write(std::slice::from_ref(&e.op), &[]);
+        // (a photo whose position LightCraft owns keeps its sidecar write: the step may carry an explicit position change)
+        let owned: Vec<PhotoId> = self.gps_edited.iter().copied().collect();
+        self.exempt_library_only_from_auto_write(std::slice::from_ref(&e.op), &owned);
         let album_order = self.album_removal_order(&e.op);
         // Finish the drag with its original Auto Sync selection. A new edit
         // clears redo, so hold this entry out of the stack until it commits.
