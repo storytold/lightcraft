@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 ///
 /// Several photos render side by side ([`export_parallelism`], within the memory of
 /// [`crate::memory::export_gate`]), so one photo's decode, encode or GPU wait overlaps another's
-/// render (issue #496). A deep GPU batch reserves one render slot beside its encoder lanes
-/// (issue #6331). Paths, writes, results and `progress` still follow the batch order, and the files
+/// render (issue #496). A batch of 16-bit or linear float photos that the GPU will all attempt
+/// reserves one render slot beside its encoder lanes (issue #6331); the others use whole-photo lanes. Paths, writes, results and `progress` still follow the batch order, and the files
 /// are the same as one at a time.
 pub fn run_batch(
     items: Vec<PreparedExport>,

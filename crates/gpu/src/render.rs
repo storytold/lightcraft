@@ -1091,8 +1091,10 @@ fn read_packed_u16(cx: &mut Cx<'_>, packed: &Buf, n: usize, band: Option<Band>) 
         return None;
     }
     #[cfg(target_endian = "big")]
-    for pair in samples.as_chunks_mut::<2>().0 {
-        pair.swap(0, 1);
+    // The GPU's words are little-endian and the low half comes first, so each element has only
+    // its bytes reversed on this host; its place, and the tail's low and high halves, are right.
+    for sample in &mut samples {
+        *sample = sample.swap_bytes();
     }
     // Each tail word counts complete RGB pixels, so a cleared word also detects a skipped
     // packing workgroup. Read the payload directly into its final U16 allocation.

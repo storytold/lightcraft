@@ -447,8 +447,13 @@ fn spot_snapshot_bytes(p: &lightcraft_catalog::Photo, s: &lightcraft_develop::De
 }
 
 impl PreparedExport {
+    /// A 16-bit or linear float render the GPU will attempt (not a device-profile soft proof or a
+    /// photo with a Fill spot, which the CPU renders): the photos a batch can stage behind one
+    /// render slot without serialising CPU renders.
     pub(super) fn is_deep_render(&self) -> bool {
-        matches!(&self.work, Work::Render(w) if matches!(w.job.request.depth, OutputDepth::U16 | OutputDepth::F32Linear) && w.hdr_job.is_none())
+        matches!(&self.work, Work::Render(w) if matches!(w.job.request.depth, OutputDepth::U16 | OutputDepth::F32Linear)
+            && w.hdr_job.is_none()
+            && lightcraft_gpu::will_try(&w.job.settings, &w.job.request))
     }
 
     pub(super) fn render_for_batch(self) -> Result<impl FnOnce() -> Result<Exported, String>, String> {

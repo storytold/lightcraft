@@ -268,6 +268,8 @@ walks the drive.
   Its dimensions come from the deep image. Preview requests and HDR checks still get the 8-bit image.
   For batches of these SDR exports, one photo can render while earlier photos encode. The batch
   holds each photo's memory reservation through encoding and admits at most one extra render.
+  A batch takes this path only when the GPU will attempt every photo; one with a device-profile
+  soft proof or a Fill spot keeps the whole-photo lanes, so its CPU renders still run side by side.
 - Visualize HDR (it draws the float render over the 8-bit one), soft proofs to an output device's
   profile (a printer or paper profile), and photos with a content-aware Fill spot (no GPU kernel
   for it) render on the CPU.
@@ -423,6 +425,10 @@ fresh ones. `windows_match` runs the settings cases again as a window of a 3000 
 from outside the window: the vignette geometry arrives as the `VIG_VIEW` parameter, the airlight and
 noise-reduction size come from the whole frame, and a window that spots or Auto Mask strokes grew is
 cut back after the readback. The tests skip (pass with a note) when no adapter exists.
+`deep_sdr_gradients_match_at_export_depth` also compares the native samples of 16-bit (`U16`) and
+linear float (`F32Linear`) exports at export depth, in sRGB, ProPhoto and Rec. 2020, with a crop and
+with forced bands. The bounds are **mean |Δ| < 1 and max |Δ| ≤ 8 steps of 16 bits** for `U16`, and
+**|Δ| ≤ 2·10⁻⁶ + 2·10⁻⁴·|CPU value|** for each `F32Linear` sample.
 
 **AMD Radeon 8060S (RADV STRIX_HALO, Vulkan 1.4, Mesa 26.2.4, Linux 7.2), 2026-10-12**, the first
 non-Apple GPU verified: all 16 tests pass, 135 compared cases. 124 differ by max 1 LSB, 10 are
