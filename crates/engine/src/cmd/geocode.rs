@@ -95,7 +95,12 @@ fn start_fill(s: &mut Session, p: &Value) -> Result<Value> {
         .into_iter()
         .filter_map(|id| {
             let ph = s.catalog.photo(id)?;
-            if ph.deleted || (!ph.meta.city.trim().is_empty() && !ph.meta.state.trim().is_empty() && !ph.meta.country.trim().is_empty()) {
+            if ph.deleted
+                || (!ph.meta.city.trim().is_empty()
+                    && !ph.meta.state.trim().is_empty()
+                    && !ph.meta.country.trim().is_empty()
+                    && !ph.meta.country_code.trim().is_empty())
+            {
                 return None;
             }
             let (lat, lon) = ph.meta.gps?;
@@ -491,9 +496,13 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
         city: part("city"),
         state: part("state"),
         country: part("country"),
-        iso: match given.get("countryCode").or_else(|| given.get("iso")).and_then(Value::as_str) {
+        // absent: no code; "" clears nothing here (a place without a code); anything but text is refused
+        iso: match given.get("countryCode").or_else(|| given.get("iso")) {
             None => String::new(),
-            Some(t) => lightcraft_catalog::Meta::country_code_of(t).ok_or_else(|| bad(C, format!("countryCode `{t}`: two letters (ISO 3166-1)")))?,
+            Some(Value::String(t)) => {
+                lightcraft_catalog::Meta::country_code_of(t).ok_or_else(|| bad(C, format!("countryCode `{t}`: two letters (ISO 3166-1)")))?
+            }
+            Some(_) => return Err(bad(C, "`countryCode` / `iso` are two letters (ISO 3166-1)")),
         },
         ..Default::default()
     };
@@ -514,7 +523,11 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
     let overwrite = bool_or(p, "overwrite", false);
     let mut ops = Vec::new();
     let mut owned = Vec::new();
-    let targets: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some()).collect();
+    // a named photo the library no longer has refuses the batch, as photo.setGps does: nothing is written
+    let targets: Vec<PhotoId> = s.targets(p)?;
+    if let Some(gone) = targets.iter().find(|id| s.catalog.photo(**id).is_none()) {
+        return Err(bad(C, format!("no such photo {}", gone.0)));
+    }
     if targets.is_empty() {
         return Err(bad(C, "no photos: select some, or name them in `ids`"));
     }
@@ -549,7 +562,7 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let changed = ops.len();
     if bool_or(p, "dryRun", false) {
-        return Ok(json!({"changed": changed, "replaces": replaces, "areaGps": area_gps, "dryRun": true}));
+        return Ok(json!({"changed": changed, "replaces": replaces, "areaGps": area_gps, "dryRun": true, "attribution": GEONAMES_ATTRIBUTION}));
     }
     if area_gps > 0 && !overwrite {
         return Err(bad(C, format!("{area_gps} photo(s) would get the centre of this area as their GPS position: pass `overwrite: true` to set it")));
@@ -1065,6 +1078,37 @@ mod tests {
         assert_eq!(cities, ["", "Paris", ""]);
     }
 
+    /// A photo with City, State and Country but no country code is still filled (its code), not skipped as complete.
+    #[test]
+    fn fill_location_adds_the_country_code_to_a_photo_that_has_the_text() {
+        let dir = dataset("code-missing");
+        let mut s = Session::new();
+        view_photo(&mut s, 1, "/photos/1.jpg", Some((48.86, 2.34)));
+        let mut meta = s.catalog.photo(PhotoId(1)).unwrap().meta.clone();
+        (meta.city, meta.state, meta.country) = ("Paris".into(), "Île-de-France".into(), "France".into());
+        s.commit("test", Op::SetMeta { id: PhotoId(1), meta: Box::new(meta) }).unwrap();
+        let r = s.execute("metadata.fillLocations", &json!({"id": 1, "dataset": dir})).unwrap();
+        assert_eq!(r["total"], 1, "the missing code makes it a candidate: {r}");
+        s.execute("metadata.applyLocations", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().meta.country_code, "FR");
+    }
+
+    /// A place with a country code that is not text, or a photo that is gone, refuses the whole apply: nothing is written.
+    #[test]
+    fn apply_place_refuses_a_code_that_is_not_text_and_a_named_photo_that_is_gone() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        set_gps(&mut s, id, None, "");
+        let before = s.catalog.photo(id).unwrap().meta.clone();
+        for bad_code in [json!(12), json!(null)] {
+            let place = json!({"city": "Paris", "lat": 48.86, "lon": 2.34, "countryCode": bad_code});
+            assert!(s.execute("map.applyPlace", &json!({"ids": [id.0], "place": place, "overwrite": true})).is_err());
+        }
+        let place = json!({"city": "Paris", "lat": 48.86, "lon": 2.34, "countryCode": "fr"});
+        assert!(s.execute("map.applyPlace", &json!({"ids": [id.0, 9_999_999], "place": place, "overwrite": true})).is_err());
+        assert_eq!(s.catalog.photo(id).unwrap().meta, before, "a refusal writes nothing");
+    }
+
     /// All Metadata shows what the catalog saved (GPS and copyright status too) when the original can't be read.
     #[test]
     fn all_metadata_shows_the_catalog_when_the_file_is_gone() {
@@ -1223,6 +1267,7 @@ mod tests {
         assert!(meta(&s, 0).city.is_empty() && meta(&s, 1) == before, "a refusal writes nothing");
         let dry = s.execute("map.applyPlace", &json!({"ids": both, "place": place, "dryRun": true})).unwrap();
         assert!(dry["replaces"].as_u64() > Some(0) && meta(&s, 0).city.is_empty(), "{dry}");
+        assert!(dry["attribution"].as_str().is_some_and(|a| a.contains("GeoNames")), "a dry run carries the credit too: {dry}");
         // an empty photo alone is filled
         s.execute("map.applyPlace", &json!({"ids": [ids[0].0], "place": place})).unwrap();
         let m0 = meta(&s, 0);
