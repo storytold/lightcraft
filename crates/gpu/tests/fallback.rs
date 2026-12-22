@@ -11,7 +11,7 @@ use lightcraft_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape
 use lightcraft_geom::Point;
 use lightcraft_gpu::{Fallback, Fault};
 use lightcraft_pipeline::{DeepSamples, OutputDepth, RenderRequest, SourceInfo, render};
-use lightcraft_raster::Rgba8;
+use lightcraft_raster::{Rgb32f, Rgba8};
 
 fn mean_abs_diff(a: &Rgba8, b: &Rgba8) -> f64 {
     let sum: u64 = a.data.iter().zip(&b.data).map(|(p, q)| (0..3).map(|c| p[c].abs_diff(q[c]) as u64).sum::<u64>()).sum();
@@ -119,27 +119,40 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     assert!(!lightcraft_gpu::available());
     lightcraft_gpu::reset_failures();
     ok("after dropped work");
+    check_deep_failures(&src, &info, &s, &req);
+    ok("after dropped deep work");
+
+    check_black_output(&info);
+
+    // Content-aware Fill is still CPU-only at export depth.
+    s.spots.push(Spot { mode: SpotMode::Fill, points: vec![Point::new(0.5, 0.5)], ..Default::default() });
+    let deep = RenderRequest { depth: OutputDepth::U16, ..req };
+    assert_eq!(lightcraft_gpu::try_render(&src, &info, &s, &deep, None).err(), Some(Fallback::NotTried));
+}
+
+fn check_deep_failures(src: &Arc<Rgb32f>, info: &SourceInfo, s: &DevelopSettings, req: &RenderRequest) {
     // Deep readback must distinguish a cleared word from a written black sample at every depth.
     for depth in [OutputDepth::F32Hdr, OutputDepth::U16, OutputDepth::F32Linear] {
-        let deep = RenderRequest { depth, ..req };
+        let deep = RenderRequest { depth, ..*req };
         lightcraft_gpu::inject_fault(Fault::Limit(1024));
-        let limited = lightcraft_gpu::try_render(&src, &info, &s, &deep, None).err();
+        let limited = lightcraft_gpu::try_render(src, info, s, &deep, None).err();
         assert!(matches!(limited, Some(Fallback::Failed(ref why)) if why.contains("limit")), "{depth:?}: {limited:?}");
         assert!(lightcraft_gpu::available(), "{depth:?}: a limit is recoverable");
 
         lightcraft_gpu::inject_fault(Fault::DropWork);
-        let dropped = lightcraft_gpu::try_render(&src, &info, &s, &deep, None).err();
+        let dropped = lightcraft_gpu::try_render(src, info, s, &deep, None).err();
         assert!(matches!(dropped, Some(Fallback::Failed(ref why)) if why.contains("incomplete")), "{depth:?}: {dropped:?}");
         assert!(!lightcraft_gpu::available(), "{depth:?}: incomplete work disables GPU rendering on this thread");
         lightcraft_gpu::reset_failures();
     }
-    ok("after dropped deep work");
+}
 
+fn check_black_output(info: &SourceInfo) {
     // U8 still falls back for an entirely black preview. Deep SDR readback can validate written zeros.
-    let black = Arc::new(lightcraft_raster::Rgb32f::from_fn(256, 256, |_, _| [0.0; 3]));
-    let s0 = DevelopSettings::default();
+    let black = Arc::new(Rgb32f::filled(256, 256, [0.0; 3]));
+    let settings = DevelopSettings::default();
     let black_req = RenderRequest::fit(256, 256);
-    match lightcraft_gpu::try_render(&black, &info, &s0, &black_req, None) {
+    match lightcraft_gpu::try_render(&black, info, &settings, &black_req, None) {
         Err(Fallback::Failed(why)) => assert!(why.contains("black"), "{why}"),
         other => panic!("a black result is redone on the CPU: {:?}", other.map(|_| ())),
     }
@@ -147,7 +160,7 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
     assert!(lightcraft_gpu::available());
     for depth in [OutputDepth::U16, OutputDepth::F32Linear] {
         let req = RenderRequest { depth, ..black_req };
-        let gpu = lightcraft_gpu::try_render(&black, &info, &s0, &req, None).expect("written black export");
+        let gpu = lightcraft_gpu::try_render(&black, info, &settings, &req, None).expect("written black export");
         let deep = gpu.deep.expect("black export samples");
         match (depth, deep.samples) {
             (OutputDepth::U16, DeepSamples::U16(v)) => assert!(v.len() == 256 * 256 * 3 && v.iter().all(|&v| v == 0)),
@@ -155,11 +168,6 @@ fn failed_gpu_renders_fall_back_with_a_reason() {
             _ => panic!("{depth:?}: wrong sample format"),
         }
     }
-
-    // Content-aware Fill is still CPU-only at export depth.
-    s.spots.push(Spot { mode: SpotMode::Fill, points: vec![Point::new(0.5, 0.5)], ..Default::default() });
-    let deep = RenderRequest { depth: OutputDepth::U16, ..black_req };
-    assert_eq!(lightcraft_gpu::try_render(&src, &info, &s, &deep, None).err(), Some(Fallback::NotTried));
 }
 
 #[test]
