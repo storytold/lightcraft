@@ -2058,6 +2058,9 @@ mod tests {
         assert_eq!(puts_back(RestoreParent { volume: elsewhere, ..here.clone() }), here.created.is_some());
         assert!(!puts_back(RestoreParent { created: Some(later), ..here.clone() }), "another folder at that path");
         assert!(!puts_back(RestoreParent { file_id: here.file_id.wrapping_add(1), ..here.clone() }), "another folder at that path");
+        // (the same on every file system, whether or not this one has creation times)
+        let dated = RestoreParent { created: Some(later), ..here.clone() };
+        assert!(dated.is_same(&RestoreParent { volume: elsewhere, ..dated.clone() }));
         let undated = RestoreParent { created: None, ..here.clone() };
         assert!(undated.is_same(&undated));
         assert!(!undated.is_same(&RestoreParent { volume: elsewhere, ..undated.clone() }), "nothing else tells the disks apart");
