@@ -497,6 +497,9 @@ pub struct Renderer {
     /// Per photo, the tick of the last [`Self::retry_online_only`] for it, set even when no failure was recorded yet:
     /// a quick thumbnail's online-only answer still in flight when the photo opened is as stale as a remembered one.
     online_only_opened_at: HashMap<PhotoId, u64>,
+    /// Per photo, the tick of the last [`Self::retry_kept`]: a thumbnail asked for before it that fails later is asked
+    /// again too, not remembered.
+    thumbs_kept_at: HashMap<PhotoId, u64>,
     /// The camera-preview edge each loupe stand-in ([`Slot::Preview`], [`Slot::QuickAhead`]) was
     /// asked for (0: one that doesn't depend on the size): a stand-in made ahead for a smaller loupe
     /// isn't taken over by a larger one.
@@ -662,6 +665,7 @@ impl Renderer {
             quick_tried: HashMap::new(),
             online_only_retried_at: 0,
             online_only_opened_at: HashMap::new(),
+            thumbs_kept_at: HashMap::new(),
             quick_edge: HashMap::new(),
             failed: HashMap::new(),
             catalog_rev: 0,
@@ -1468,6 +1472,12 @@ impl Renderer {
         self.failed.insert(Slot::Thumb(id), (0, lightcraft_engine::media::ONLINE_ONLY.into(), self.catalog_rev, id));
     }
 
+    /// Test seam: the grid thumbnail of `id` failed with `error`.
+    #[cfg(test)]
+    pub(crate) fn thumb_failed_for_test(&mut self, id: PhotoId, error: &str) {
+        self.failed.insert(Slot::Thumb(id), (0, error.into(), self.catalog_rev, id));
+    }
+
     /// Test seam: make the renderer look busy without starting a job (capture deadlines).
     #[cfg(test)]
     pub(crate) fn force_in_flight_for_test(&mut self, count: usize) {
@@ -2040,10 +2050,13 @@ impl Renderer {
                     });
                     x
                 }
-                Err(e) if e == lightcraft_engine::media::ONLINE_ONLY && self.online_only_is_stale(r.photo, r.request_id) => {
+                Err(e)
+                    if (e == lightcraft_engine::media::ONLINE_ONLY && self.online_only_is_stale(r.photo, r.request_id))
+                        || self.asked_before_kept(slot, r.photo, r.request_id) =>
+                {
                     // asked before the original was fetched or its previews built: the grid asks again
                     self.decided(|| {
-                        format!("{}: online only, but asked before it changed; asking again", render_subject(slot, r.photo, source.as_ref()))
+                        format!("{}: failed, but asked before it had a picture; asking again", render_subject(slot, r.photo, source.as_ref()))
                     });
                     self.failed.remove(&slot);
                     self.quick_tried.remove(&slot);
@@ -2263,6 +2276,32 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// Ask again for `photos`' thumbnails that failed, whatever the reason: the thumbnail cache was given pictures of them
+    /// without a library change (Lightroom's previews of missing originals), so the failure no longer stands. Other
+    /// photos' failures do.
+    pub fn retry_kept(&mut self, photos: &[PhotoId]) {
+        let now = lightcraft_preview::next_tick();
+        for &id in photos {
+            self.thumbs_kept_at.insert(id, now);
+            self.thumb_failed_at.remove(&id);
+            let slots = [Slot::Thumb(id), Slot::ThumbQuick(id)];
+            let failed = slots.map(|slot| self.failed.remove(&slot).is_some());
+            if failed.contains(&true) {
+                for slot in slots {
+                    if !self.pending.contains_key(&slot) {
+                        self.quick_tried.remove(&slot);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `slot` is a thumbnail of `photo` asked for (`request_id`) before the cache was given its picture
+    /// ([`Self::retry_kept`]).
+    fn asked_before_kept(&self, slot: Slot, photo: PhotoId, request_id: u64) -> bool {
+        matches!(slot, Slot::Thumb(_) | Slot::ThumbQuick(_)) && self.thumbs_kept_at.get(&photo).is_some_and(|at| request_id < *at)
     }
 
     /// Whether an online-only answer to request `request_id` for `photo` predates the last retry that covers it.

@@ -369,10 +369,10 @@ impl ImportIndex {
     /// [`Self::photo`], also when the library spells the original's path another way than the catalog does, through a
     /// link (`~/Dropbox` for `~/Library/CloudStorage/Dropbox`): both name the same file. A missing original does
     /// not resolve, so it is matched by its resolved folder and its file name. Only the paths are resolved; no file is
-    /// opened.
-    pub(crate) fn photo_of_file(&self, s: &crate::Session, data: &CatalogImport, src: &CatalogPhoto) -> Option<PhotoId> {
+    /// opened. A folder that doesn't answer (a network drive) is waited for: call it on a worker.
+    pub(crate) fn photo_of_file(&self, library: &lightcraft_catalog::Catalog, data: &CatalogImport, src: &CatalogPhoto) -> Option<PhotoId> {
         let id = self.photos.get(&identity(data, src)).copied().map(PhotoId)?;
-        let path = source_path(s.catalog.photo(id)?)?;
+        let path = source_path(library.photo(id)?)?;
         let same = |a: &Path, b: &Path| matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b);
         let (a, b) = (Path::new(path), Path::new(&src.path));
         let same_in_folder = || a.file_name() == b.file_name() && matches!((a.parent(), b.parent()), (Some(a), Some(b)) if same(a, b));
@@ -408,9 +408,10 @@ pub(crate) struct AppliedImport {
     pub(crate) index: ImportIndex,
     /// Each catalog image (`Adobe_images.id_local`) and the library photo it became or matched.
     pub(crate) ids: HashMap<i64, PhotoId>,
-    /// The catalog images whose library photo kept settings other than the ones this catalog gives it (`update_existing`
-    /// off; see [`shows_catalog_look`]): Lightroom's rendering of them is not what the photo looks like.
-    pub(crate) edited_here: HashSet<i64>,
+    /// The catalog images whose library photo has settings other than the ones this catalog gives it: it kept its own
+    /// (`update_existing` off; see [`shows_catalog_look`]), or the catalog's could not be read. Lightroom's rendering of
+    /// them is not what the photo looks like.
+    pub(crate) other_look: HashSet<i64>,
 }
 
 /// Whether `p`'s settings are what catalog photo `src` gives it, so that Lightroom's rendering of `src` shows the
@@ -1443,7 +1444,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
     let mut preserved = HashSet::new();
-    let mut edited_here = HashSet::new();
+    let mut other_look = HashSet::new();
     // Library photos in Recently Deleted that a catalog photo matched: they stay there (only an
     // import of the files themselves brings a photo back, see `OnDeleted`), and the report says so.
     let mut in_trash = HashSet::new();
@@ -1615,7 +1616,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                         unmapped.insert(src.source_id, unknown);
                     }
                 }
-                Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
+                Err(e) => {
+                    other_look.insert(src.source_id);
+                    warnings.push(format!("image {} settings: {e}", src.source_id));
+                }
             }
         }
         if keep_develop {
@@ -1623,7 +1627,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             // Lightroom's rendering shows the photo only while its settings are what the catalog gives it now: an edit
             // in LightCraft, or an earlier import's Lightroom edit the catalog has since changed, makes them differ
             if !shows_catalog_look(&p, src) {
-                edited_here.insert(src.source_id);
+                other_look.insert(src.source_id);
             }
         }
         s.pin_import_denoisers(&mut p, &mut default_denoiser);
@@ -1681,7 +1685,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         report: json!({"source":data.source,"photos":ids.len(),"imported":imported,"library":s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.to_string_lossy()),"collections":album_count,"preservedExistingEdits":preserved.len(),"inRecentlyDeleted":in_trash.len(),"missing":missing,"failed":files.failed,"warnings":warnings,"skipped":data.skipped,"unmapped":unmapped,"archive":archive_path,"mapping":ids}),
         index: index.clone(),
         ids,
-        edited_here,
+        other_look,
     })
 }
 

@@ -2744,6 +2744,27 @@ fn only_an_online_only_failure_is_asked_again() {
     assert!(!r.request_needed(broken, 8, 5), "a real failure stays");
 }
 
+/// A missing original's cell that failed is asked again, at every size, once the cache was given its picture
+/// (Lightroom's preview), and so is one whose request from before that fails later; another photo's failure stays.
+#[test]
+fn a_failed_cell_is_asked_again_once_its_picture_is_kept() {
+    let mut r = Renderer::default();
+    let (kept, other) = (Slot::Thumb(PhotoId(1)), Slot::Thumb(PhotoId(2)));
+    for (slot, id) in [(kept, 1), (other, 2)] {
+        r.failed.insert(slot, (7, "no such file".into(), r.catalog_rev, PhotoId(id)));
+        r.thumb_failed_at.insert(PhotoId(id), (std::sync::Weak::new(), vec![128]));
+    }
+    let asked = lightcraft_preview::next_tick();
+    r.retry_kept(&[PhotoId(1)]);
+    assert!(r.request_needed(kept, 7, 5), "asked again");
+    assert!(!r.thumb_failed_at.contains_key(&PhotoId(1)), "at every size");
+    assert!(r.asked_before_kept(kept, PhotoId(1), asked), "a request from before is stale");
+    assert!(!r.asked_before_kept(kept, PhotoId(1), lightcraft_preview::next_tick()), "a later failure is remembered");
+    assert!(!r.request_needed(other, 7, 5), "another photo's failure stays");
+    assert!(r.thumb_failed_at.contains_key(&PhotoId(2)));
+    assert!(!r.asked_before_kept(other, PhotoId(2), asked));
+}
+
 /// Opening a photo downloads it, so only that photo's online-only cell is asked again, not every other one's.
 #[test]
 fn opening_a_photo_asks_again_for_its_own_online_only_cell_only() {

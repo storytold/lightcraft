@@ -162,6 +162,7 @@ pub fn decode(stand_in: &StandIn) -> Result<Rgba8, String> {
 
 /// One photo to seed: its stand-in and the cache keys its thumbnails take, by size.
 struct Seed {
+    photo: PhotoId,
     stand_in: StandIn,
     thumbs: Vec<(usize, Hash128)>,
 }
@@ -176,12 +177,15 @@ pub struct PreviewSeed {
 }
 
 /// What [`PreviewSeed::run`] did.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SeedReport {
     /// Photos whose thumbnails were stored on disk, where they last.
     pub seeded: usize,
     /// Photos whose preview could not be decoded, or whose thumbnails the disk cache could not write.
     pub failed: usize,
+    /// The photos the cache has thumbnails of now (some perhaps for this session only): a cell that failed before can
+    /// show one.
+    pub photos: Vec<PhotoId>,
 }
 
 impl PreviewSeed {
@@ -205,7 +209,7 @@ impl PreviewSeed {
                 }
             }
             if !thumbs.is_empty() {
-                seeds.push(Seed { stand_in, thumbs });
+                seeds.push(Seed { photo: id, stand_in, thumbs });
             }
         }
         let cache = cache?;
@@ -234,6 +238,7 @@ impl PreviewSeed {
             }
             let wanted: Vec<_> = seed.thumbs.iter().filter(|(_, k)| self.cache.stored_dims(*k).is_none()).copied().collect();
             if wanted.is_empty() {
+                report.photos.push(seed.photo);
                 continue;
             }
             let image = match crate::guard::catch("a Lightroom preview", || decode(&seed.stand_in)) {
@@ -259,6 +264,7 @@ impl PreviewSeed {
                     written = false;
                 }
             }
+            report.photos.push(seed.photo);
             // (a thumbnail the disk cache could not write shows for this session only: the photo isn't seeded)
             if written {
                 report.seeded += 1;
@@ -291,11 +297,32 @@ impl PreviewSeed {
 // ---- a library that imported the catalog before
 
 /// Lightroom's previews read for a library that imported `catalog` earlier ([`find`], on a worker): the previews of
-/// the catalog's photos whose originals are online only or missing.
+/// the library photos whose originals are online only or missing.
 pub struct Found {
     catalog: PathBuf,
-    data: crate::lightroom_catalog::CatalogImport,
-    stand_ins: HashMap<i64, StandIn>,
+    photos: Vec<FoundPhoto>,
+}
+
+/// A library photo a catalog photo became in an import, and Lightroom's preview of it.
+struct FoundPhoto {
+    id: PhotoId,
+    /// The photo's original when it was matched: one that names another file by now is left out.
+    source: lightcraft_catalog::Source,
+    src: crate::lightroom_catalog::CatalogPhoto,
+    stand_in: StandIn,
+}
+
+/// The open library as [`find`] needs it on a worker, taken on the owner thread.
+#[derive(Clone)]
+pub struct Library {
+    photos: lightcraft_catalog::Catalog,
+    index: Option<PathBuf>,
+}
+
+impl Library {
+    pub fn of(s: &crate::Session) -> Self {
+        Self { photos: s.catalog.clone(), index: index_path(s) }
+    }
 }
 
 /// Where the open library keeps its Lightroom import index (`None`: a library in memory, which keeps none).
@@ -309,34 +336,44 @@ pub fn catalogs_of(s: &crate::Session) -> crate::Result<Vec<PathBuf>> {
     Ok(index.catalogs().into_iter().map(PathBuf::from).filter(|c| store_of(c).is_some()).collect())
 }
 
-/// Read `catalog` and its preview store, on a worker (a large catalog takes a while): the previews of the photos
-/// whose originals are online only (`placeholder`) or missing. Nothing is downloaded or changed.
-pub fn find(catalog: &Path, placeholder: fn(&Path) -> bool, cancel: &AtomicBool) -> Result<Found, String> {
+/// Read `catalog` and its preview store, on a worker (a large catalog takes a while, and so does a folder that doesn't
+/// answer): the previews of `library`'s photos whose originals are online only (`placeholder`) or missing. Nothing is
+/// downloaded or changed.
+pub fn find(library: &Library, catalog: &Path, placeholder: fn(&Path) -> bool, cancel: &AtomicBool) -> Result<Found, String> {
     if store_of(catalog).is_none() {
         return Err(format!("{}: no Lightroom previews beside it", catalog.display()));
     }
     let (total, done) = Default::default();
     let data = crate::lightroom_catalog::read_source(catalog, None, cancel, &total, &done)?;
     let originals = crate::lightroom_job::original_paths(&data, placeholder, cancel).map_err(|e| e.to_string())?;
-    let stand_ins = crate::lightroom_job::stand_ins(catalog, &data, &originals.missing, &originals.cloud_only, cancel);
-    Ok(Found { catalog: catalog.to_path_buf(), data, stand_ins })
+    let mut stand_ins = crate::lightroom_job::stand_ins(catalog, &data, &originals.missing, &originals.cloud_only, cancel);
+    let index = crate::lightroom_catalog::load_index(library.index.as_deref()).map_err(|e| e.to_string())?;
+    let mut photos = Vec::new();
+    for src in &data.photos {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(stand_in) = stand_ins.remove(&src.source_id) else { continue };
+        let Some(p) = index.photo_of_file(&library.photos, &data, src).and_then(|id| library.photos.photo(id)) else { continue };
+        photos.push(FoundPhoto { id: p.id, source: p.source.clone(), src: src.clone(), stand_in });
+    }
+    Ok(Found { catalog: catalog.to_path_buf(), photos })
 }
 
 impl Found {
     /// On the owner thread: the seed of the library photos the previews show, and what was found →
     /// `{catalog, previews, edited, seeding}`. A preview shows a photo the catalog's photo became in an import, with
-    /// the same original, whose settings are still the catalog's (`edited` counts the others).
-    pub fn plan(mut self, s: &mut crate::Session) -> crate::Result<(Option<PreviewSeed>, serde_json::Value)> {
-        let index = crate::lightroom_catalog::load_index(index_path(s).as_deref())?;
+    /// the same original, whose settings are still the catalog's (`edited` counts the others). No file is looked at to
+    /// match them: [`find`] did that.
+    pub fn plan(self, s: &mut crate::Session) -> crate::Result<(Option<PreviewSeed>, serde_json::Value)> {
         let (mut photos, mut edited) = (Vec::new(), 0);
-        for src in &self.data.photos {
-            let Some(stand_in) = self.stand_ins.remove(&src.source_id) else { continue };
-            let Some(p) = index.photo_of_file(s, &self.data, src).and_then(|id| s.catalog.photo(id)) else { continue };
-            if !crate::lightroom_catalog::shows_catalog_look(p, src) {
+        for FoundPhoto { id, source, src, stand_in } in self.photos {
+            let Some(p) = s.catalog.photo(id).filter(|p| p.source == source) else { continue };
+            if !crate::lightroom_catalog::shows_catalog_look(p, &src) {
                 edited += 1;
                 continue;
             }
-            photos.push((p.id, stand_in));
+            photos.push((id, stand_in));
         }
         let previews = photos.len();
         let seed = PreviewSeed::plan(s, photos);
@@ -361,7 +398,7 @@ pub fn use_for_library(s: &mut crate::Session, catalog: Option<&Path>) -> crate:
     let cancel = task.cancel_flag().unwrap_or_default();
     let mut out = Vec::new();
     for catalog in catalogs {
-        let found = find(&catalog, crate::cloud_files::path_is_placeholder, &cancel).map_err(crate::EngineError::Other)?;
+        let found = find(&Library::of(s), &catalog, crate::cloud_files::path_is_placeholder, &cancel).map_err(crate::EngineError::Other)?;
         let (seed, mut report) = found.plan(s)?;
         let done = seed.map(|seed| seed.run(&cancel, Some(&task))).unwrap_or_default();
         report["used"] = done.seeded.into();

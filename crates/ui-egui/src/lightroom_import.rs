@@ -494,7 +494,7 @@ pub fn command(app: &mut LightcraftApp, id: &str, p: &Value, ctx: &egui::Context
 /// get one → `{background: true, catalogs}`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn use_previews(app: &mut LightcraftApp, p: &Value) -> Result<Value, String> {
-    use lightcraft_engine::lightroom_previews::{self as previews, Found};
+    use lightcraft_engine::lightroom_previews::{self as previews, Found, Library};
     const C: &str = "library.useLightroomPreviews";
     let catalogs = match p.get("path").and_then(Value::as_str) {
         Some(path) => vec![PathBuf::from(path)],
@@ -505,10 +505,11 @@ pub fn use_previews(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
     }
     let names: Vec<_> = catalogs.iter().map(|c| c.to_string_lossy().into_owned()).collect();
     let library = app.session.library_generation();
+    let photos = Library::of(&app.session);
     let cancel = Arc::new(AtomicBool::new(false));
     let (flag, stopped) = (cancel.clone(), cancel.clone());
     let work = move |_: lightcraft_engine::activity::TaskHandle| -> Vec<Result<Found, String>> {
-        catalogs.iter().map(|c| previews::find(c, lightcraft_engine::cloud_files::path_is_placeholder, &flag)).collect()
+        catalogs.iter().map(|c| previews::find(&photos, c, lightcraft_engine::cloud_files::path_is_placeholder, &flag)).collect()
     };
     let done = move |app: &mut LightcraftApp, ctx: &egui::Context, found: Vec<Result<Found, String>>| {
         // (another library's photos have nothing to gain; whoever stopped it knows)
@@ -544,15 +545,19 @@ pub fn use_previews(app: &mut LightcraftApp, p: &Value) -> Result<Value, String>
 }
 
 /// When a worker putting Lightroom's previews in the thumbnail cache ends, ask again for the cells that showed the
-/// cloud: the grid asked for them while the worker ran, and the catalog, which would make it ask again, is unchanged.
+/// cloud, and for the photos it put there whose cells failed (their originals are missing): the grid asked for them
+/// while the worker ran, or before, and the catalog, which would make it ask again, is unchanged.
 fn seeds_ended(app: &mut LightcraftApp, ctx: &egui::Context) {
     if app.lightroom_seeds.is_empty() {
         return;
     }
-    let before = app.lightroom_seeds.len();
-    app.lightroom_seeds.retain(|worker| !worker.is_finished());
-    if app.lightroom_seeds.len() < before {
+    let (ended, running): (Vec<_>, Vec<_>) = std::mem::take(&mut app.lightroom_seeds).into_iter().partition(|worker| worker.is_finished());
+    app.lightroom_seeds = running;
+    if !ended.is_empty() {
         app.renderer.retry_online_only(None);
+    }
+    for report in ended.into_iter().filter_map(|worker| worker.join().ok()) {
+        app.renderer.retry_kept(&report.photos);
     }
     if !app.lightroom_seeds.is_empty() {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -717,16 +722,20 @@ mod tests {
     }
 
     /// A cell that showed the cloud while Lightroom's previews went into the thumbnail cache is asked again when that
-    /// worker ends (nothing else would: the catalog is unchanged); while it runs, the cell keeps its answer.
+    /// worker ends (nothing else would: the catalog is unchanged); while it runs, the cell keeps its answer. So is a
+    /// cell whose original is missing, when the worker kept a preview of it; one it kept none of stays failed.
     #[test]
     fn a_cloud_cell_is_asked_again_when_the_lightroom_previews_are_in() {
         let mut h = demo();
         let id = lightcraft_catalog::PhotoId(1);
+        let (missing, broken) = (lightcraft_catalog::PhotoId(2), lightcraft_catalog::PhotoId(3));
         h.app.renderer.online_only_for_test(id);
+        h.app.renderer.thumb_failed_for_test(missing, "no such file");
+        h.app.renderer.thumb_failed_for_test(broken, "bad header");
         let (done, wait) = mpsc::channel::<()>();
         h.app.lightroom_seeds.push(std::thread::spawn(move || {
             let _ = wait.recv();
-            lightcraft_engine::lightroom_previews::SeedReport::default()
+            lightcraft_engine::lightroom_previews::SeedReport { seeded: 1, failed: 0, photos: vec![missing] }
         }));
         seeds_ended(&mut h.app, &h.view.ctx);
         assert!(h.app.renderer.thumb_failure(id).is_some(), "asked again while the previews are still going in");
@@ -736,6 +745,8 @@ mod tests {
         }
         seeds_ended(&mut h.app, &h.view.ctx);
         assert!(h.app.renderer.thumb_failure(id).is_none(), "the cell kept its cloud");
+        assert!(h.app.renderer.thumb_failure(missing).is_none(), "the missing original's cell kept its failure");
+        assert!(h.app.renderer.thumb_failure(broken).is_some(), "a cell without a preview was asked again");
         assert!(h.app.lightroom_seeds.is_empty());
     }
 

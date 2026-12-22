@@ -177,7 +177,7 @@ fn an_online_only_original_is_not_read_and_shows_lightroom_preview() {
     let id = PhotoId(r["mapping"]["1"].as_u64().unwrap());
     assert_eq!(s.catalog.photo(id).unwrap().rating, 5, "the catalog's record: {r}");
     let seed = completion.previews.unwrap();
-    assert_eq!(seed.run(&AtomicBool::new(false), None), SeedReport { seeded: 1, failed: 0 });
+    assert_eq!(seed.run(&AtomicBool::new(false), None), SeedReport { seeded: 1, failed: 0, photos: vec![id] });
     for size in crate::media::THUMB_SIZES {
         let (cache, key) = s.thumb_job(id, size).unwrap().cache.unwrap();
         let thumb = cache.get(key).unwrap_or_else(|| panic!("no {size} px thumbnail"));
@@ -222,6 +222,19 @@ fn a_missing_original_gets_the_preview_and_a_local_one_is_read() {
     assert_eq!(probed.load(Ordering::Relaxed), 1, "{r}");
     assert_eq!((r["cloudOnly"].as_u64(), r["lightroomPreviews"].as_u64()), (Some(0), Some(0)), "{r}");
     assert!(r.get("lightroomPreviewsUsed").is_none(), "{r}");
+}
+
+/// A photo whose Lightroom settings can't be read is imported without them, so Lightroom's rendering, which has them, is
+/// not what it looks like (CodeRabbit on #5571).
+#[test]
+fn a_photo_whose_settings_cannot_be_read_gets_no_preview() {
+    let (_dir, source) = catalog_with_settings("malformed", false, Some("s = {"));
+    let mut s = crate::Session::new();
+    counting_probe(&mut s);
+    let r = crate::lightroom_catalog::import(&mut s, &source, false).unwrap();
+    assert_eq!(r["photos"], 1, "{r}");
+    assert!(r["warnings"].to_string().contains("settings"), "{r}");
+    assert_eq!(r["lightroomPreviews"], 0, "{r}");
 }
 
 /// A photo that kept its LightCraft edit on a re-import (Update existing off) is not shown as Lightroom
@@ -279,7 +292,8 @@ fn a_thumbnail_the_disk_cannot_keep_is_not_counted_as_seeded() {
     std::fs::write(&blocked, b"not a folder").unwrap();
     seed.cache = Arc::new(PreviewCache::with_disk(1 << 20, &blocked, 1 << 20));
     seed.generation = seed.cache.generation();
-    assert_eq!(seed.run(&AtomicBool::new(false), None), SeedReport { seeded: 0, failed: 1 });
+    let id = seed.seeds[0].photo;
+    assert_eq!(seed.run(&AtomicBool::new(false), None), SeedReport { seeded: 0, failed: 1, photos: vec![id] });
 }
 
 /// A library that imported its catalog before Lightroom's previews were used (or whose thumbnails went since) gets
@@ -301,7 +315,7 @@ fn a_library_that_imported_the_catalog_gets_its_previews_later() {
     assert!(cache.stored_dims(key).is_none());
 
     assert_eq!(catalogs_of(&s).unwrap(), vec![source.clone()]);
-    let later = |s: &mut crate::Session| find(&source, |_| true, &AtomicBool::new(false)).unwrap().plan(s).unwrap();
+    let later = |s: &mut crate::Session| find(&Library::of(s), &source, |_| true, &AtomicBool::new(false)).unwrap().plan(s).unwrap();
     let (seed, report) = later(&mut s);
     assert_eq!((report["previews"].as_u64(), report["edited"].as_u64()), (Some(1), Some(0)), "{report}");
     assert_eq!(seed.unwrap().run(&AtomicBool::new(false), None).seeded, 1);
@@ -356,7 +370,11 @@ fn linked_folder_gets_the_previews(name: &str, original: bool) {
         vec![Null, Integer(1), Text("s = { Exposure2012 = 0.5 }".into())],
     ));
     std::fs::write(&source, native_catalog(&tables)).unwrap();
-    let (seed, report) = find(&source, if original { |_| true } else { |_| false }, &AtomicBool::new(false)).unwrap().plan(&mut s).unwrap();
+    let placeholder: fn(&Path) -> bool = if original { |_| true } else { |_| false };
+    let found = find(&Library::of(&s), &source, placeholder, &AtomicBool::new(false)).unwrap();
+    // the worker resolved the link: the owner thread, which must not wait for a folder, matches without it
+    std::fs::remove_file(&alias).unwrap();
+    let (seed, report) = found.plan(&mut s).unwrap();
     assert_eq!(report["previews"].as_u64(), Some(1), "{name}: {report}");
     assert!(seed.is_some());
 }
