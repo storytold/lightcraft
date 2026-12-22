@@ -341,6 +341,10 @@ should come before the full file-local fit for these models is open until one is
 
 ## Smart previews and the look version
 
+**Before downgrading**, check that you can reconnect your originals. Smart Preview names now include the RAW interpretation for all RAW formats, including DNG and ORF. An older build that looks up previews by file content alone may miss them. First [restore the pre-upgrade catalog](catalog-persistence.md#going-back-to-an-older-version) if the older build cannot read the upgraded library. Reconnect originals and run Build Smart Previews in the older build before going offline.
+
+**After upgrading**, cached renders, grid thumbnails and loupe previews of RAW photos other than ORF that open from their embedded JPEG are keyed by that interpretation too, so the ones cached before the upgrade no longer match and are drawn again once. This is the same one-time cache loss as a render cache version bump. Photos developed from their sensor data keep their cache hits. If such a photo's original is offline and it has no Smart Preview, its grid thumbnail and loupe preview cannot be redrawn until the original is reconnected.
+
 A smart preview keeps the result of the fit twice: the colour matrix is baked into its pixels and the tone and chroma curves are stored in its header. When the fit changes, a preview built earlier keeps the old look until it is rebuilt, and the render cache version does not reach it (renders are keyed on the library's files, proxies are files of their own).
 
 Version 27 introduced resolved-profile geometry for non-CR3 files. Version 28 extends it to eligible CR3s for file-local fits, pooled calibration and merge/DNG colour tags. Render cache version 89 invalidates thumbnails fitted with the earlier geometry. Existing Smart Previews keep the lens database identity recorded when their originals were decoded.
@@ -354,6 +358,11 @@ A proxy older than the constant is brought up to date by the existing Build Smar
 - Build Smart Previews does the same for the photos it is run on (`refreshed` in its result), whatever the marker says;
 - when the original can't be read (offline drive), the proxy and its curve are kept exactly as they are (`staleKept`). The old version in its header is the mark: the next Build Smart Previews with the original online rebuilds it. A rebuilt proxy carries the current version, so nothing is rebuilt twice. A proxy is only ever rebuilt from the original, never from another proxy;
 - the two never write the same proxy at once: each proxy is checked and written under one lock.
+
+Older RAW Smart Previews may have a content-only name. LightCraft can still use them when their stored decoder
+facts agree with the catalog, except that a sensor ORF also needs the current decoder identity. Without those facts, it cannot tell sensor data from the embedded JPEG. For an
+unusable preview, reconnect the original and choose **Build Smart Previews**. When the original is offline,
+the opening scan leaves the file in place and finishes so it need not scan the whole library on each open.
 
 A raw's proxy also holds the source its decode made, which the fit does not decide: previews of sensors too small to
 bin at preview size are demosaiced like full-size developments. `SOURCE_VERSION` in `crates/engine/src/smart.rs` is
@@ -432,11 +441,11 @@ doesn't pass, so a file can only stay as before or move closer to its camera JPE
 
 ### Olympus ORF
 
-The ORF decoder (uncompressed files) supplies the as-shot white balance (ImageProcessing `WB_RBLevels`) and no colour
+The ORF decoder supplies the as-shot white balance (ImageProcessing `WB_RBLevels`) and no colour
 matrix, so ORF takes the same fit, gates and relative white balance. The reference is the camera's preview JPEG (on the
-E-1 the 1280 × 960 one the maker note points to). All three decodable corpus files are accepted (held-out RMS against
-the neutral fallback): E-1 0.126 → 0.014, E-400 0.087 → 0.022, XZ-2 0.061 → 0.023. Compressed ORFs (E-M1, E-M10 III)
-still open from their embedded JPEG. Against Lightroom Classic's render of a CC0 E-1 photo (2000 px, ΔE00 of the
+E-1 the 1280 × 960 one the maker note points to). All three uncompressed reference files are accepted (held-out RMS against
+the neutral fallback): E-1 0.126 → 0.014, E-400 0.087 → 0.022, XZ-2 0.061 → 0.023. Supported [compressed ORFs](orf-compression.md)
+also develop from sensor data. Against Lightroom Classic's render of a CC0 E-1 photo (2000 px, ΔE00 of the
 unedited render) the starting look moved from 11.25 to 8.30. Lightroom frames that E-1 file about 4 × 11 sensor pixels
 differently from the crop the file records (`CropLeft`/`CropTop` 36, 34); the file's own crop is kept.
 

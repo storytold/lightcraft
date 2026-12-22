@@ -19,9 +19,10 @@ mod crop_aspect;
 mod crop_aspects;
 mod cube_browser_bench;
 mod cube_profiles;
+mod custom_order;
 mod dcp;
 mod dcp_corpus;
-mod denoise;
+pub(crate) mod denoise;
 mod export;
 mod face_models;
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,6 +59,8 @@ mod move_to_share;
 mod negative;
 #[cfg(unix)]
 mod opened_folder;
+#[cfg(not(target_arch = "wasm32"))]
+mod orf_adoption;
 mod organize;
 mod persist;
 mod prefs;
@@ -78,10 +81,13 @@ mod slide;
 mod slideshow_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod slow_drive;
+#[cfg(not(target_arch = "wasm32"))]
+mod smart_interpretation;
 mod spots;
 mod sync;
 mod task_queue;
 mod tracklog;
+mod trash;
 mod vectorscope;
 mod view_follow;
 mod view_reconcile;
@@ -455,6 +461,23 @@ fn photo_commands_accept_named_ids_without_a_selection() {
     s.selection = Selection::default();
     s.execute("photo.restore", &json!({"ids": [restored.0]})).unwrap();
     assert!(!s.catalog.photo(restored).unwrap().deleted);
+}
+
+#[test]
+fn editing_info_of_named_photos_needs_no_selection() {
+    let mut s = demo();
+    let first = s.visible_cloned()[0];
+    // (what Select by leaves when nothing matches)
+    s.selection = Selection::default();
+    s.execute("photo.setMeta", &json!({"ids": [first], "caption": "Evening"})).unwrap();
+    assert_eq!(s.catalog.photo(first).unwrap().meta.caption, "Evening");
+    // photos that are gone change nothing and leave no empty undo step
+    let undo = s.undo.len();
+    assert_eq!(s.execute("photo.setMeta", &json!({"ids": [999_999], "caption": "Gone"})).unwrap()["changed"], 0);
+    assert_eq!(s.undo.len(), undo);
+    // without photos named it still acts on the selection, and there is none
+    assert!(s.execute("photo.setMeta", &json!({"caption": "Nowhere"})).is_err());
+    assert!(s.execute("photo.setMeta", &json!({"ids": [], "caption": "Nowhere"})).is_err());
 }
 
 #[test]
@@ -1388,6 +1411,24 @@ fn memory_report_counts_decoded_sources_and_renders() {
     let m = s.memory_report();
     assert_eq!(m.thumb_sources.count, 1);
     assert!(m.rendered.count >= 1, "the thumbnail render is cached");
+}
+
+/// The catalog is the library itself, not a cache: the memory budget doesn't hold it, however big
+/// the library, so the report says what the records take beside the caches, not in their sum.
+#[test]
+fn memory_report_counts_the_catalog_beside_the_caches() {
+    let mut s = demo();
+    let photos = s.catalog.len();
+    assert!(photos > 0);
+    let m = s.memory_report();
+    assert_eq!(m.catalog.count, photos);
+    // at least each record's fixed part (the strings and lists a photo owns come on top)
+    assert!(m.catalog.bytes >= photos * std::mem::size_of::<lightcraft_catalog::Photo>(), "{:?}", m.catalog);
+    // outside the caches' sum
+    assert_eq!(m.engine_bytes, m.thumb_sources.bytes + m.preview_sources.bytes + m.full_source.bytes + m.rendered.bytes);
+    let r = s.execute("library.memory", &json!({})).unwrap();
+    assert_eq!(r["catalog"]["count"], photos);
+    assert_eq!(r["catalog"]["bytes"], m.catalog.bytes);
 }
 
 #[test]

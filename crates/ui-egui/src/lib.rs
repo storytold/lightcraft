@@ -112,8 +112,8 @@ pub use clock::{monotonic_ms, now_ms};
 #[cfg(target_os = "linux")]
 pub use services::OpenModelFolderFn;
 pub use services::{
-    CheckEditorFn, HostAction, OpenAllWithFn, OpenUrlFn, OpenWithFn, PickFiles, PickFolder, PngEncode, RevealFn, RevealManyFn, Revealed, SaveFile,
-    ScreenProfileFn, Services, SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
+    CheckEditorFn, HostAction, KeepAwakeFn, OpenAllWithFn, OpenUrlFn, OpenWithFn, PickFiles, PickFolder, PngEncode, RevealFn, RevealManyFn, Revealed,
+    SaveFile, ScreenProfileFn, Services, SharedWrite, SystemReduceMotionFn, SystemThemeFn, WriteFn,
 };
 use state::{GestureFrame, InjectedPress};
 
@@ -197,6 +197,16 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
+    /// but must reach the widgets' memory (saving a text edit under way before a library closes).
+    egui_ctx: Option<egui::Context>,
+    /// The saves the engine refused the last time the text edits under way were saved before
+    /// leaving (close, Quit, another library): the same text offered again is given up.
+    /// With the pass the refusal was in: a box drawn earlier in that same pass records its save
+    /// again only in the next one.
+    edit_saves_refused: (u64, Vec<crate::text_field::Save>),
+    /// Escape received before the framework routes it away from egui's input.
+    text_save_escape: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     /// Agents in the open window through the ArtCraft Launcher's switch ([`agents`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -452,6 +462,7 @@ pub struct LightcraftApp {
     pub export_queue: std::collections::VecDeque<export_task::Queued>,
     /// Background file-system work of other commands (Find Missing Photos, auto import…).
     pub tasks: tasks::Tasks,
+    pub(crate) lens_lookup: Option<lens_db::Lookup>,
     /// The files of the last finished background export (`ui.inspect` → `export.last`).
     pub last_export_result: Option<Value>,
     /// The last slideshow export's end has been told (a toast).
@@ -486,6 +497,10 @@ pub struct LightcraftApp {
     /// and when it was last read (egui time, s).
     pub(crate) screen_profile: Option<Vec<u8>>,
     pub(crate) screen_profile_read: Option<f64>,
+    /// What the host last took as keeping the machine awake (`services.keep_awake`): the reason, or `None` for idle.
+    pub(crate) awake_told: Option<String>,
+    /// The reason the host could not take and when it was asked (app clock, s), until it takes one.
+    pub(crate) awake_failed: Option<(f64, String)>,
     /// The last answer of `services.system_reduce_motion` and when it was read.
     pub(crate) system_reduce_motion: Option<bool>,
     pub(crate) system_reduce_motion_read: Option<f64>,

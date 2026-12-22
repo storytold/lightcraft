@@ -355,7 +355,8 @@ pub struct Rendered {
 /// The image and planes are computed *before exposure* (so they can be reused while exposure is
 /// dragged): the per-pixel stage multiplies the image by `gain` and shifts log planes by `ev`.
 /// Spatial filters on log luminance are shift-equivariant, so this equals filtering after exposure.
-pub(crate) struct Prepared {
+#[non_exhaustive]
+pub struct Prepared {
     pub img: Arc<Rgb32f>,
     /// Log2 luminance relative to middle grey (before exposure: add `ev`).
     pub log_l: Arc<Plane>,
@@ -987,6 +988,12 @@ fn lap(what: &str, t: &mut Option<std::time::Instant>) {
         eprintln!("  {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
         *t = std::time::Instant::now();
     }
+}
+
+/// Run the whole-frame CPU stages of an existing render plan, including mask
+/// evaluation. A GPU finish can then consume arbitrary rows without halos.
+pub fn prepare_for_finish(src_img: &Rgb32f, info: &SourceInfo, plan: &Plan<'_>, req: &RenderRequest) -> Prepared {
+    prepare_cpu(&Src::Borrowed(src_img), info, plan, req, None, &mut None)
 }
 
 fn prepare_cpu(

@@ -12,7 +12,7 @@ mod header_tests;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft::theme::Variant;
+use craft::theme::{TypeRole, Variant};
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Props as _, Show as _};
 use craft::ui::display::Divider;
@@ -376,7 +376,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let target = app.ui.thumb_size;
     let avail_w = ui.available_width() - 8.0;
     let by = resolve_group(app.session.sort.group, target);
-    let group_key = app.session.source.group_key(app.session.sort.key);
+    // (a Custom Order left over from an album groups as the capture date it sorts by elsewhere)
+    let group_key = app.session.source.group_key(app.session.view_sort().key);
     let runs_key = (generation, group_key, by);
     let stats = &mut app.caches.grid_stats;
     let runs = app.caches.grid.runs(stats, &app.session.catalog, &ids, runs_key, square);
@@ -494,7 +495,8 @@ fn show_inner(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     };
     ui.ctx().data_mut(|d| d.insert_temp(seen_key, settled));
     app.caches.grid_stats.cells_visited += visited;
-    app.renderer.evict_thumbs(&visible_ids, 600);
+    app.renderer.evict_thumbs(&visible_ids);
+    // never painted
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
 }
 
@@ -820,11 +822,11 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
         p.rect_filled(r, 0.0, t.canvas);
         p.hline(r.x_range(), r.bottom(), Stroke::new(1.0, t.divider));
     }
-    let g = p.layout_no_wrap(label, t.semibold(15.0), if hovered { t.text } else { t.text_label });
+    let g = p.layout_no_wrap(label, Tokens::role(ui, TypeRole::Title), if hovered { t.text } else { t.text_label });
     let x = r.left() + 8.0;
     let gw = g.size().x;
     p.galley(pos2(x, r.center().y - g.size().y / 2.0), g, t.text);
-    p.text(pos2(x + gw + 10.0, r.center().y), Align2::LEFT_CENTER, count, t.font(12.5), t.text_dim);
+    p.text(pos2(x + gw + 10.0, r.center().y), Align2::LEFT_CENTER, count, Tokens::role(ui, TypeRole::Label), t.text_dim);
     if resp.is_some_and(|resp| resp.clicked()) {
         let group: Vec<u64> = ids[run.start..(run.start + run.count).min(ids.len())].iter().map(|p| p.0).collect();
         let m = ui.input(|i| i.modifiers);
@@ -839,7 +841,8 @@ fn group_header(app: &mut LightcraftApp, ui: &mut egui::Ui, run: &DateRun, ids: 
 /// [`lightcraft_engine::media::Session::embedded_thumb_is_final`]), which for a folder of raws on a
 /// network share is the difference between reading every file whole and reading a preview each.
 pub fn request_thumb(app: &mut LightcraftApp, id: PhotoId, size: usize, priority: u32) {
-    app.renderer.thumbs_in_use.insert(id);
+    // (the grid's trim keeps what any view asked for in this frame or the last, see `evict_thumbs`)
+    app.renderer.thumb_asked(id);
     // A slider drag changes the photo every frame: its thumbnail follows once the drag ends, so its
     // renders (a raw decode the first time) don't compete with the loupe's drafts.
     if app.session.interaction.as_ref().is_some_and(|i| i.photo == id) && app.renderer.thumb(id).is_some() {
@@ -918,16 +921,6 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     let state = app.session.selection.state_of(id);
     let selected = state != lightcraft_engine::SelectionState::NotSelected;
-    let spoken = photo_spoken(&app.session.catalog, &photo);
-    // sizing and SDK measuring passes only paint: they sense, publish and act on nothing. A selectable list item, as
-    // the filmstrip's thumbnail (`widgets::announce_cell`)
-    let target = host::Target::new(spoken).drag().selected(selected).list_item();
-    let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, target));
-    if let Some(resp) = &resp {
-        crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
-        super::second::thumbnail(app, id, resp);
-    }
-    let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
     let p = ui.painter();
     let img_rect = if square {
         let base = if selected { t.cell_selected } else { t.cell };
@@ -938,6 +931,20 @@ fn cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, view: 
     };
     let flags = ThumbFlags { state, onscreen, ppp, aspect: photo_aspect(Some(&*photo)) };
     let (photo_rect, failure) = paint_cell_thumbnail(app, p, &t, id, img_rect, flags);
+    let mut spoken = photo_spoken(&app.session.catalog, &photo);
+    if thumb_loading(app, id) {
+        spoken.push_str(&format!(", {}", crate::i18n::tr("Thumbnail loading")));
+    }
+    // sizing and SDK measuring passes only paint: they sense, publish and act on nothing. A selectable list item, as
+    // the filmstrip's thumbnail (`widgets::announce_cell`)
+    let target = host::Target::new(spoken).drag().selected(selected).list_item();
+    let resp = host::live(ui).then(|| host::target(ui, ("cell", id.0), r, target));
+    if let Some(resp) = &resp {
+        crate::widgets::register_response(format!("thumb:{}", id.0), r, resp);
+        super::second::thumbnail(app, id, resp);
+    }
+    let hovered = resp.as_ref().is_some_and(|resp| resp.hovered());
+    let p = ui.painter();
     // labels and badges
     paint_cell_caption(app, p, &t, &photo, r, square);
     // Stars on hover: the decision marks (flag, colour label) always show; the stars and the edited
@@ -1007,9 +1014,47 @@ pub(super) fn paint_cell_thumbnail(
         crate::thumb::paint_placeholder(p, ph, t);
         // not drawn yet (or unreadable): the selection is still visible
         selection_ring(p, t, ph, state);
-        (ph, app.renderer.thumb_failure(id).map(str::to_owned))
+        let failure = app.renderer.thumb_failure(id).map(str::to_owned);
+        if failure.is_none() && thumb_may_arrive(app, id) {
+            paint_loading_cue(p, t, img_rect, ph, "badge:loading:", id.0);
+        }
+        (ph, failure)
     };
     (photo_rect, failure)
+}
+
+/// Whether a thumbnail of `id` can still arrive, so its placeholder says so with the loading cue: no
+/// thumbnail job is ever asked for a video (`Session::thumb_job`: the image decoders can't read one), and
+/// its placeholder stays plain; nor for a photo the catalog no longer has.
+pub(crate) fn thumb_may_arrive(app: &LightcraftApp, id: PhotoId) -> bool {
+    app.session.catalog.photo(id).is_some_and(|p| !p.is_video())
+}
+
+/// Whether `id`'s cell is waiting for its thumbnail: none is drawn, none failed, and one can still arrive (what the
+/// loading cue shows, and what the cell's and the filmstrip tile's accessible names say).
+pub(crate) fn thumb_loading(app: &LightcraftApp, id: PhotoId) -> bool {
+    app.renderer.thumb(id).is_none() && app.renderer.thumb_failure(id).is_none() && thumb_may_arrive(app, id)
+}
+
+/// A quiet cue on a thumbnail's placeholder while the picture is still on its way (an unreadable one
+/// shows the failure mark instead): three small dots in the middle, in the icon color (3:1 on every theme's placeholder). It stands still, so
+/// Reduce motion has nothing to stop. It is left off tiles too small to hold it: judged by the
+/// `tile` (the placeholder's cell, smaller than 32 pt either way) and by the `rect` (the
+/// placeholder, which must have room for the dots). Registered as `{prefix}{id}` (the grid's
+/// `badge:loading:{id}`, the filmstrip's `film:badge:loading:{id}`).
+pub(crate) fn paint_loading_cue(p: &egui::Painter, t: &Tokens, tile: Rect, rect: Rect, prefix: &str, id: u64) {
+    const RADIUS: f32 = 1.75;
+    const GAP: f32 = 7.0;
+    const CUE_W: f32 = 2.0 * (GAP + RADIUS);
+    const CUE_H: f32 = 2.0 * RADIUS;
+    if tile.width().min(tile.height()) < 32.0 || rect.width() < CUE_W || rect.height() < CUE_H {
+        return;
+    }
+    let middle = rect.center();
+    for dx in [-GAP, 0.0, GAP] {
+        p.circle_filled(middle + vec2(dx, 0.0), RADIUS, t.icon);
+    }
+    crate::widgets::register_geometry(p.ctx(), format!("{prefix}{id}"), Rect::from_center_size(middle, vec2(CUE_W, CUE_H)));
 }
 
 fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo: &lightcraft_catalog::Photo, r: Rect, square: bool) {
@@ -1033,11 +1078,11 @@ fn paint_cell_caption(app: &LightcraftApp, p: &egui::Painter, t: &Tokens, photo:
             "date" => photo.captured.as_deref().map(crate::i18n::display_time).unwrap_or_else(|| crate::i18n::tr("No date").into()),
             _ => photo.file_name.rsplit_once('.').map(|(n, _)| n.to_string()).unwrap_or(photo.file_name.clone()),
         };
-        p.text(pos2(r.left() + 8.0, r.top() + 12.0), Align2::LEFT_CENTER, name, t.font(10.5), t.text_dim);
+        p.text(pos2(r.left() + 8.0, r.top() + 12.0), Align2::LEFT_CENTER, name, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text_dim);
         let fmt = photo.format.clone();
-        let g = p.layout_no_wrap(fmt, t.semibold(9.0), t.text_label);
+        let g = p.layout_no_wrap(fmt, Tokens::role_ctx(p.ctx(), TypeRole::Caption), t.text_label);
         let br = Rect::from_min_size(pos2(r.right() - g.size().x - 14.0, r.top() + 5.0), g.size() + vec2(8.0, 3.0));
-        p.rect_filled(br, 2.0, Color32::from_gray(26));
+        p.rect_filled(br, 2.0, t.inset);
         p.galley(br.min + vec2(4.0, 1.5), g, t.text_label);
     }
 }
@@ -1080,6 +1125,11 @@ fn cell_interaction(
     // only the primary button drags, so a right-button drag leaves the selection alone
     if resp.drag_started_by(egui::PointerButton::Primary) {
         begin_photo_drag(app, id);
+    } else if ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| resp.rect.contains(p) && ui.clip_rect().contains(p))
+        && let Some(dragged) = app.ui.dragging_photos.clone()
+    {
+        // only the cell under the pointer copies the dragged ids
+        reorder_drop(app, ui, id, resp.rect, &dragged);
     }
     // a right-click on a photo outside the selection selects it first; the menu then acts on the selection
     if resp.secondary_clicked() && !crate::widgets::carrying(ui.ctx()) && !app.session.selection.contains(id) {
@@ -1107,6 +1157,44 @@ struct CellView {
     stack: Option<(lightcraft_catalog::StackId, usize)>,
 }
 
+/// The regular album the library shows: the one whose photos can be put in Custom Order.
+pub fn custom_order_album(app: &LightcraftApp) -> Option<lightcraft_catalog::AlbumId> {
+    app.session.custom_order_album()
+}
+
+/// Photos dragged over a thumbnail of a regular album: a line on the side they would land
+/// (before this photo, or after it), and on release they move there in Custom Order (switching the
+/// sort to it, as Lightroom Classic does).
+fn reorder_drop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, dragged: &[u64]) {
+    let Some(album) = custom_order_album(app).filter(|_| !dragged.contains(&id.0)) else { return };
+    // the primary button carries the drag (`drag_feedback` ends it on that button's release)
+    let (pos, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_released()));
+    let Some(pos) = pos.filter(|p| r.contains(*p) && ui.clip_rect().contains(*p)) else { return };
+    let t = Tokens::get(ui.ctx());
+    let left = pos.x < r.center().x;
+    let x = if left { r.left() - 2.0 } else { r.right() + 2.0 };
+    ui.painter().line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], Stroke::new(3.0, t.accent));
+    if !released {
+        return;
+    }
+    let before = if left {
+        Some(id)
+    } else {
+        let vis = app.session.visible_cloned();
+        vis.iter().position(|v| *v == id).and_then(|i| vis.get(i + 1).copied())
+    };
+    app.ui.dragging_photos = None;
+    // a stale selection can hold photos that are not in the album; they are left out here, as the command would refuse them
+    let members: Vec<u64> =
+        app.session.catalog.album(album).map(|a| dragged.iter().copied().filter(|d| a.photos.contains(&PhotoId(*d))).collect()).unwrap_or_default();
+    if members.is_empty() {
+        return;
+    }
+    if let Err(e) = app.run("album.orderPhotos", json!({"album": album.0, "ids": members, "before": before.map(|b| b.0)})) {
+        app.toast(ui.ctx(), e);
+    }
+}
+
 /// The header of a library view (All Photos, an album, a library folder…): the source's title and
 /// the photo count.
 fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
@@ -1117,13 +1205,21 @@ fn library_header(app: &LightcraftApp, ui: &mut egui::Ui, cnt: &str) -> Rect {
     // the title gives way to the count: a long album or folder name is trimmed, in full on hover;
     // a count wider than all but the title's ellipsis (a narrow centre pane) is cut, as a Local
     // folder's is, and reads in full on hover
-    let count_w = ui.painter().layout_no_wrap(cnt.to_owned(), t.font(12.5), t.text_dim).size().x.ceil().min((hr.width() - 96.0).max(0.0).floor());
+    let count_w = ui
+        .painter()
+        .layout_no_wrap(cnt.to_owned(), Tokens::role(ui, TypeRole::Label), t.text_dim)
+        .size()
+        .x
+        .ceil()
+        .min((hr.width() - 96.0).max(0.0).floor());
     let room = (hr.width() - 20.0 - count_w - 36.0).max(0.0);
-    let font = t.semibold(17.0);
+    let font = Tokens::role(ui, TypeRole::Heading);
     let title = crate::widgets::elide_head(&full, room, |s| ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text).size().x);
     let title_rect = ui.painter().text(pos2(hr.left() + 20.0, hr.center().y), Align2::LEFT_CENTER, &title, font, t.text);
     let count_box = Rect::from_min_max(pos2(hr.right() - 20.0 - count_w, hr.top()), pos2(hr.right() - 20.0, hr.bottom()));
-    let label = egui::Label::new(egui::RichText::new(cnt).font(t.font(12.5)).color(t.text_dim)).truncate().show_tooltip_when_elided(false);
+    let label = egui::Label::new(egui::RichText::new(cnt).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim))
+        .truncate()
+        .show_tooltip_when_elided(false);
     let count = ui
         .scope_builder(egui::UiBuilder::new().max_rect(count_box).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| ui.add(label))
         .inner;
@@ -1147,82 +1243,99 @@ fn empty_folder_hint(browse: Option<&lightcraft_engine::Browse>) -> &'static str
 /// Include subfolders, Add to My Photos.
 fn folder_header(app: &mut LightcraftApp, ui: &mut egui::Ui, b: &lightcraft_engine::Browse, ids: &[PhotoId], local_n: usize, cnt: &str) -> Rect {
     let t = Tokens::get(ui.ctx());
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+    let (gap, pad) = (space.gap, space.pad);
     // The path/count and actions need independent rows. The frame reserves the actual height,
     // including any wrapped actions, so the grid below never paints under the header.
-    let header = egui::Frame::NONE.fill(t.canvas).inner_margin(egui::Margin::symmetric(16, 6)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let count_w =
-                ui.painter().layout_no_wrap(cnt.to_owned(), t.font(12.5), t.text_dim).size().x.ceil().min((ui.available_width() * 0.45).floor());
-            let path_w = (ui.available_width() - count_w - 8.0).max(0.0).floor();
-            ui.allocate_ui_with_layout(vec2(path_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                folder_breadcrumbs(app, ui, &b.path);
+    let header = egui::Frame::NONE.fill(t.canvas).inner_margin(egui::Margin::symmetric(craft::theme::Space::S16.px() as i8, pad.control as i8)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap.item;
+                let count_w = ui
+                    .painter()
+                    .layout_no_wrap(cnt.to_owned(), Tokens::role(ui, TypeRole::Label), t.text_dim)
+                    .size()
+                    .x
+                    .ceil()
+                    .min((ui.available_width() * 0.45).floor());
+                let path_w = (ui.available_width() - count_w - gap.item).max(0.0).floor();
+                ui.allocate_ui_with_layout(vec2(path_w, 24.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    folder_breadcrumbs(app, ui, &b.path);
+                });
+                let count = ui.add_sized(
+                    vec2(count_w, 24.0),
+                    egui::Label::new(egui::RichText::new(cnt).font(Tokens::role(ui, TypeRole::Label)).color(t.text_dim)).truncate(),
+                );
+                register(ui, "grid:count", count.rect);
+                craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
             });
-            let count = ui.add_sized(vec2(count_w, 24.0), egui::Label::new(egui::RichText::new(cnt).size(12.5).color(t.text_dim)).truncate());
-            register(ui, "grid:count", count.rect);
-            craft::ui::contract::tooltip::attach(&count, &cnt.to_owned().into());
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-            use craft::behavior::Proposal;
-            use craft::ui::contract::Bind;
-            let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
-            let interactive = real && ui.is_enabled();
-            let sub = {
-                let checkbox = || {
-                    craft::ui::choice::Checkbox::new(Bind::given(b.subfolders))
-                        .id_salt(("folder-header-subfolders", &b.path))
-                        .label(crate::i18n::tr("Include subfolders").to_owned())
-                        .enabled(interactive)
-                };
-                if !real {
-                    // Sizing and SDK measurement allocate only, with no capture, live alias or edit.
-                    let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
-                    let size = checkbox().measure_in(&child, Proposal::Width(ui.available_width()));
-                    ui.allocate_exact_size(size, Sense::hover());
-                    None
-                } else {
-                    let shown = checkbox().show(ui);
-                    crate::widgets::register_response("check:includeSubfolders", shown.response.interact_rect, &shown.response);
-                    shown.events.committed().copied().filter(|sub| ui.is_enabled() && *sub != b.subfolders)
-                }
-            };
-            if let Some(sub) = sub {
-                let _ = app.run("library.browse", json!({"path": b.path, "subfolders": sub}));
-            }
-            // Counted once per view (cached); the ids are only gathered on a click.
-            if local_n > 0 {
-                let label = crate::i18n::tr_format!("Add {local_n} to My Photos", local_n = local_n);
-                let clicked = {
-                    // A release belongs to this folder/view, never a replacement visible set. The
-                    // cached generation is constant-time; do not hash every visible photo each frame.
-                    let generation = app.session.visible_shared().0;
-                    let button =
-                        || craft::ui::buttons::Button::new(label.clone()).id_salt(("folder-header-add", &b.path, generation)).enabled(interactive);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = gap.section;
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                use craft::behavior::Proposal;
+                use craft::ui::contract::Bind;
+                let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+                let interactive = real && ui.is_enabled();
+                let sub = {
+                    let checkbox = || {
+                        craft::ui::choice::Checkbox::new(Bind::given(b.subfolders))
+                            .id_salt(("folder-header-subfolders", &b.path))
+                            .label(crate::i18n::tr("Include subfolders").to_owned())
+                            .enabled(interactive)
+                    };
                     if !real {
+                        // Sizing and SDK measurement allocate only, with no capture, live alias or edit.
                         let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
-                        let size = button().measure_in(&child, Proposal::Width(ui.available_width()));
+                        let size = checkbox().measure_in(&child, Proposal::Width(ui.available_width()));
                         ui.allocate_exact_size(size, Sense::hover());
-                        false
+                        None
                     } else {
-                        let shown = button().show(ui);
-                        crate::widgets::register_response("button:addToLibrary", shown.response.interact_rect, &shown.response);
-                        ui.is_enabled() && shown.clicked()
+                        let shown = checkbox().show(ui);
+                        crate::widgets::register_response("check:includeSubfolders", shown.response.interact_rect, &shown.response);
+                        shown.events.committed().copied().filter(|sub| ui.is_enabled() && *sub != b.subfolders)
                     }
                 };
-                if clicked {
-                    let local: Vec<u64> = ids.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.local)).map(|id| id.0).collect();
-                    let n = local.len();
-                    match app.run("photo.addToLibrary", json!({"ids": local})) {
-                        Ok(_) => app.toast(ui.ctx(), crate::i18n::tr_format!("Added {n} photo{} to My Photos", if n == 1 { "" } else { "s" }, n = n)),
-                        Err(e) => app.toast(ui.ctx(), e),
+                if let Some(sub) = sub {
+                    let _ = app.run("library.browse", json!({"path": b.path, "subfolders": sub}));
+                }
+                // Counted once per view (cached); the ids are only gathered on a click.
+                if local_n > 0 {
+                    let label = crate::i18n::tr_format!("Add {local_n} to My Photos", local_n = local_n);
+                    let clicked = {
+                        // A release belongs to this folder/view, never a replacement visible set. The
+                        // cached generation is constant-time; do not hash every visible photo each frame.
+                        let generation = app.session.visible_shared().0;
+                        let button = || {
+                            craft::ui::buttons::Button::new(label.clone()).id_salt(("folder-header-add", &b.path, generation)).enabled(interactive)
+                        };
+                        if !real {
+                            let child = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).sizing_pass().invisible());
+                            let size = button().measure_in(&child, Proposal::Width(ui.available_width()));
+                            ui.allocate_exact_size(size, Sense::hover());
+                            false
+                        } else {
+                            let shown = button().show(ui);
+                            crate::widgets::register_response("button:addToLibrary", shown.response.interact_rect, &shown.response);
+                            ui.is_enabled() && shown.clicked()
+                        }
+                    };
+                    if clicked {
+                        let local: Vec<u64> =
+                            ids.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| p.local)).map(|id| id.0).collect();
+                        let n = local.len();
+                        match app.run("photo.addToLibrary", json!({"ids": local})) {
+                            Ok(_) => {
+                                app.toast(ui.ctx(), crate::i18n::tr_format!("Added {n} photo{} to My Photos", if n == 1 { "" } else { "s" }, n = n))
+                            }
+                            Err(e) => app.toast(ui.ctx(), e),
+                        }
                     }
                 }
-            }
-        });
-    });
+            });
+        },
+    );
     register(ui, "grid:folderHeader", header.response.rect);
     header.response.rect
 }
@@ -1251,7 +1364,7 @@ pub(crate) fn crumbs(path: &str) -> Vec<(&str, String)> {
 
 fn folder_breadcrumbs(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
     let t = Tokens::get(ui.ctx());
-    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.inline;
     let crumbs = crumbs(path);
     let parts: Vec<&str> = crumbs.iter().map(|(name, _)| *name).collect();
     // With all sidebars open even four ellipses and their separators can exceed the row.
@@ -1283,7 +1396,7 @@ fn folder_breadcrumbs(app: &mut LightcraftApp, ui: &mut egui::Ui, path: &str) {
         }
         if last {
             // the folder being shown: its name, with the whole path on hover
-            let text = egui::RichText::new(*part).size(13.0).color(t.text).strong();
+            let text = egui::RichText::new(*part).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text);
             let label = ui.put(rect, egui::Label::new(text).truncate());
             craft::ui::contract::tooltip::attach(&label, &path.to_owned().into());
             crate::widgets::register_response(format!("crumb:{i}"), rect, &label);
@@ -1355,8 +1468,10 @@ pub fn drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
     egui::Area::new(egui::Id::unique("drag-photos")).order(egui::Order::Tooltip).interactable(false).fixed_pos(pos + vec2(14.0, 10.0)).show(
         ctx,
         |ui| {
+            // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
-                let label = ui.add(egui::Label::new(egui::RichText::new(text).color(Color32::WHITE).font(t.semibold(12.0))).extend());
+                let label =
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(t.on_accent).font(Tokens::role(ui, TypeRole::BodyStrong))).extend());
                 crate::widgets::register(ui, "dragPhotos", label.rect);
             });
         },
@@ -1794,8 +1909,9 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
                 row = row.tooltip(crate::i18n::tr(note));
             }
             if row.show(ui) {
+                let o = lightcraft_engine::export::ExportOptions::from_json(&p.params);
                 let r = app.run("app.export", json!({"preset": p.name, "background": true}));
-                preset_export_done(app, ui.ctx(), r);
+                preset_export_done(app, ui.ctx(), r, o.limit_kb.map(|_| o.quality));
             }
         }
     });
@@ -1803,13 +1919,19 @@ fn context_menu_locate_and_export(app: &mut LightcraftApp, ui: &mut egui::Ui, id
 }
 
 /// What Export with Preset says once `app.export` returns. A background export says it when it finishes; one that
-/// ran here (no background writer) says it now, with its `warning`, which this toast would otherwise replace.
-pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>) {
+/// ran here (no background writer) says it now, with its `warning`, which this toast would otherwise replace, and
+/// the quality a size limit settled on. `limit_from` is the preset's quality when it sets a size limit.
+pub(crate) fn preset_export_done(app: &mut LightcraftApp, ctx: &egui::Context, r: Result<Value, String>, limit_from: Option<u8>) {
     match r {
         Ok(r) if r.get("background").is_some() => {}
         Ok(r) => {
-            let n = r["files"].as_array().map_or(0, Vec::len);
+            let files = r["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let n = files.len();
             let mut m = crate::i18n::tr_format!("Exported {n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+            if let Some(note) = limit_from.and_then(|q| crate::export_task::limit_quality_note(files, q)) {
+                m += " · ";
+                m += &note;
+            }
             if let Some(w) = r["warning"].as_str() {
                 m += " · ";
                 m += crate::i18n::tr(w);

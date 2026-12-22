@@ -79,7 +79,7 @@ fn mask_effects_eye_previews_only_global_edits_and_restores_each_masks_visibilit
     exec(&mut h, "view.maskOverlay", json!({"show": false}));
     let render = |h: &mut Headless| {
         assert!(h.settle(SETTLE));
-        h.app.renderer.textures[&crate::render::Slot::Main].pixels.clone().unwrap()
+        h.app.renderer.textures[&crate::render::Slot::Main].cpu_image().unwrap()
     };
     let light = |image: &egui::ColorImage| image.pixels.iter().map(|p| u64::from(p.g())).sum::<u64>();
     let edited = render(&mut h);
@@ -2555,12 +2555,16 @@ fn second_window_tiles_keep_their_thumbnails_when_the_main_grid_evicts_its_own()
         exec(&mut h, "view.secondWindow", json!({"view":mode}));
         assert!(h.settle(SETTLE));
         assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()));
-        h.app.renderer.evict_thumbs(&keep, keep.len());
+        h.app.renderer.frame_drawn();
+        h.app.renderer.frame_drawn();
+        h.app.renderer.evict_thumbs_within(&keep, 0);
         assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_some()), "{mode} would have to remake a visible thumbnail");
     }
     exec(&mut h, "view.secondWindow", json!({"show":false}));
     h.step();
-    h.app.renderer.evict_thumbs(&keep, keep.len());
+    h.app.renderer.frame_drawn();
+    h.app.renderer.frame_drawn();
+    h.app.renderer.evict_thumbs_within(&keep, 0);
     assert!(ids[..2].iter().all(|&id| h.app.renderer.thumb(id).is_none()));
 }
 
@@ -2960,7 +2964,7 @@ fn soft_proofing_flags_out_of_gamut_colours_and_makes_proof_copies() {
     exec(&mut h, "develop.set", json!({"control": "color.vibrance", "value": 100}));
     let red = |h: &Headless| {
         let t = h.app.renderer.textures.get(&crate::render::Slot::Main).expect("loupe render");
-        t.pixels.as_ref().expect("pixels kept").pixels.iter().filter(|c| c.r() == 255 && c.g() == 0 && c.b() == 0).count()
+        t.cpu_image().expect("pixels kept").pixels.iter().filter(|c| c.r() == 255 && c.g() == 0 && c.b() == 0).count()
     };
     h.settle(SETTLE);
     let before = red(&h);
@@ -4849,26 +4853,32 @@ fn crop_suggestions_follow_the_remembered_ratio_before_the_first_edit() {
 
 #[test]
 fn crop_suggestions_refresh_when_denoising_finishes_without_replacing_the_photo() {
-    let mut h = detail("panel.crop");
-    let id = h.app.session.active().unwrap();
-    let mut settings = develop(&h);
+    let mut session = lightcraft_engine::Session::with_demo();
+    let id = session.active().unwrap();
+    let mut settings = (*session.develop_of(id).unwrap()).clone();
     assert!(lightcraft_develop::controls::set(&mut settings, "enhance.denoise", 60.0));
-    h.app
-        .session
+    session
         .commit("Denoise", lightcraft_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(settings), label: "Denoise".into(), edited: None })
         .unwrap();
+    // Index the edited catalog on the first frame so a later stale-index refresh
+    // won't discard the simulated product, which exists only in memory.
+    let mut h = detail_with_app(LightcraftApp::new(session, Services { png: None, ..Default::default() }), "panel.crop");
     let first = "button:cropSuggestion1";
     let visible = |h: &Headless| h.app.widgets.iter().any(|(key, _)| key == first);
     assert!(h.step_until(SETTLE, |h| visible(h)));
     let owner = h.app.session.catalog.photo(id).unwrap().clone();
     let before = develop(&h);
+    let previous = lightcraft_engine::crop_suggest::target(&h.app.session, &owner);
     h.app
         .session
         .media
         .denoise
         .set(id, lightcraft_engine::media::DenoiseSpec { product: "finished".into(), key: "new correction".into(), make: None });
+    let refreshed = lightcraft_engine::crop_suggest::target(&h.app.session, &owner);
+    assert_ne!(refreshed, previous, "completing denoise changes the crop inputs");
     h.step();
     assert!(h.step_until(SETTLE, |h| visible(h)));
+    assert_eq!(lightcraft_engine::crop_suggest::target(&h.app.session, &owner), refreshed);
     assert!(std::sync::Arc::ptr_eq(&owner, h.app.session.catalog.photo(id).unwrap()));
     assert_eq!(develop(&h), before);
     let r = h.request("ui.clickWidget", json!({"id":first}), T);

@@ -157,13 +157,16 @@ pub(crate) fn install_panic_hooks(logger: Option<&'static super::logging::AppLog
     }
 }
 
-/// What to tell the user when LightCraft stopped while running (`error`), and why when the GPU
-/// was lost (`lost`): GPU rendering is off from the next start.
-pub(crate) fn stopped_text(error: &str, lost: Option<&str>) -> String {
-    match lost {
+/// What to tell the user when LightCraft stopped while running, including any reported GPU failure.
+pub(crate) fn stopped_text(error: &str, gpu_failure: Option<&str>) -> String {
+    use lightcraft_ui_egui::i18n::tr;
+    match gpu_failure {
         Some(reason) => format!(
-            "{error}. The graphics driver reset the GPU ({reason}). LightCraft renders on the CPU from its next start; \
-             Settings → Performance → Use the GPU for rendering turns the GPU back on"
+            "{error}. {} ({reason}). {}",
+            tr("GPU failure"),
+            tr(
+                "LightCraft renders on the CPU from its next start. You can turn GPU rendering back on in Settings → Performance → Use the GPU for rendering."
+            ),
         ),
         None => error.to_string(),
     }
