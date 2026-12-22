@@ -419,7 +419,15 @@ fn model_checked(app: &mut LightcraftApp, ctx: &egui::Context, library: u64, che
     let waiting =
         matches!(&app.ui.dialog, Some(crate::state::Dialog::Settings { tab }) if tab == "denoise") && app.session.library_generation() == library;
     match checked {
-        Ok(info) if waiting => {
+        Ok(mut info) if waiting => {
+            // the model list stayed usable during the check: a model removed meanwhile is no longer installed
+            if info["alreadyInstalled"] == true {
+                app.caches.denoise.epoch += 1;
+                let list = models(app, ctx);
+                let id = info["model"]["id"].as_str();
+                let installed = list["models"].as_array().is_some_and(|all| all.iter().any(|m| m["id"].as_str() == id && m["installed"] == true));
+                info["alreadyInstalled"] = json!(installed);
+            }
             app.ui.dialog = Some(crate::state::Dialog::DenoiseModel { info, accepted: false });
         }
         Ok(_) => app.toast(ctx, tr("The model file is checked but not installed. To install it, choose it again in Settings → AI Denoise.")),
@@ -427,7 +435,10 @@ fn model_checked(app: &mut LightcraftApp, ctx: &egui::Context, library: u64, che
             if !waiting {
                 app.toast_error(ctx, sentence(tr(&why)));
             }
-            app.caches.denoise.rejected = Some(why);
+            // under the button of the library the file was picked in only
+            if app.session.library_generation() == library {
+                app.caches.denoise.rejected = Some(why);
+            }
         }
     }
 }
