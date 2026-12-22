@@ -232,15 +232,21 @@ fn from_linear(t: &Trc, y: f32) -> f32 {
 
 fn apply(x: &Transform, img: &mut Rgba8) -> Result<(), String> {
     const CHUNK: usize = 1 << 14; // pixels
-    let src = img.data.clone();
-    let run = |s: &[[u8; 4]], d: &mut [[u8; 4]]| x.convert_u8(s.as_flattened(), 4, d.as_flattened_mut(), 4, true).is_ok();
+    let run = |src: &mut Vec<[u8; 4]>, dst: &mut [[u8; 4]]| {
+        src.clear();
+        src.extend_from_slice(dst);
+        x.convert_u8(src.as_flattened(), 4, dst.as_flattened_mut(), 4, true).is_ok()
+    };
     #[cfg(feature = "parallel")]
     let ok = {
         use rayon::prelude::*;
-        src.par_chunks(CHUNK).zip(img.data.par_chunks_mut(CHUNK)).all(|(s, d)| run(s, d))
+        img.data.par_chunks_mut(CHUNK).map_init(Vec::new, run).all(|ok| ok)
     };
     #[cfg(not(feature = "parallel"))]
-    let ok = src.chunks(CHUNK).zip(img.data.chunks_mut(CHUNK)).all(|(s, d)| run(s, d));
+    let ok = {
+        let mut src = Vec::new();
+        img.data.chunks_mut(CHUNK).all(|dst| run(&mut src, dst))
+    };
     if ok { Ok(()) } else { Err("display profile transform failed".into()) }
 }
 

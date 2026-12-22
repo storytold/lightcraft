@@ -26,7 +26,8 @@ use crate::theme::Tokens;
 pub fn view_switch(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     use crate::state::KeywordingView as V;
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+        ui.spacing_mut().item_spacing = egui::vec2(gap.inline, gap.row);
         for (view, id, label) in [
             (V::Enter, "enter", "Enter Keywords"),
             (V::Keywords, "keywords", "Keywords"),
@@ -92,7 +93,7 @@ pub fn names_row(app: &mut LightcraftApp, ui: &mut egui::Ui) {
 }
 
 /// Chips on a line of the grouped box are this far apart.
-const GAP: f32 = 6.0;
+pub(crate) const GAP: f32 = 6.0;
 /// The × at a chip's end is a target this wide, and as tall as the chip.
 const CROSS_W: f32 = 22.0;
 
@@ -104,7 +105,7 @@ fn chip_edges(cross: bool) -> f32 {
 
 /// What a chip shows of `name` in a row `row_w` wide (cut short to fit it), and the chip's width.
 fn chip_size(ui: &mut egui::Ui, name: &str, partial: bool, cross: bool, row_w: f32) -> (String, f32) {
-    let font = Tokens::get(ui.ctx()).font(13.0);
+    let font = Tokens::role(ui, TypeRole::Body);
     let room = (row_w - chip_edges(cross)).max(24.0);
     let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), egui::Color32::WHITE).size().x;
     let shown = chip_label(name, partial, room, measure);
@@ -223,12 +224,13 @@ pub fn scope(app: &mut LightcraftApp, ui: &mut egui::Ui, selection: &[PhotoId]) 
     if !measuring(ui) {
         crate::widgets::register_response("keywordScope", r.rect, &r);
     }
-    ui.add_space(4.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
 }
 
 /// The selection's keywords as chips: the name (right-click for its menu), and × to take it off
 /// every selected photo. One only some of them have is marked with an asterisk. Whole names, or
-/// grouped by the keyword they are inside (Settings ▸ Interface).
+/// grouped by the keyword they are inside (Settings ▸ Interface). Either way a long list stops
+/// after [`LINES`] lines with "+N more".
 pub fn chip_row(app: &mut LightcraftApp, ui: &mut egui::Ui, selection: &[PhotoId]) {
     let chips = app.caches.keyword_chips(&app.session.catalog, selection);
     if chips.is_empty() {
@@ -243,12 +245,85 @@ pub fn chip_row(app: &mut LightcraftApp, ui: &mut egui::Ui, selection: &[PhotoId
         chip_groups(app, ui, &groups, crate::key_of(selection));
         return;
     }
-    ui.horizontal_wrapped(|ui| {
-        for c in chips.iter() {
-            let drawn = chip(ui, &c.path, &c.path, !c.on_all(), true, ui.max_rect().width(), chip_tip(c));
-            chip_acts(app, ui, c, drawn);
+    chip_paths(app, ui, &chips, crate::key_of(selection));
+}
+
+/// The whole-name box: a chip per keyword, side by side, and "+N more" where a long list stops.
+/// A shortened list measures and plans only the chips that can reach its lines.
+fn chip_paths(app: &mut LightcraftApp, ui: &mut egui::Ui, chips: &[Chip], selection: u64) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    let avail = ui.available_width();
+    let all = app.ui.keyword_chips_all == Some(selection);
+    let planned = if all { chips.len() } else { chips.len().min(measured(avail)) };
+    let widths: Vec<f32> = chips.iter().take(planned).map(|c| chip_size(ui, &c.path, !c.on_all(), true, avail).1).collect();
+    for (i, line) in path_lines(widths, chips.len(), avail, GAP, all).into_iter().enumerate() {
+        match line {
+            Line::Chips(_, row) => {
+                ui.add_space(if i == 0 { 0.0 } else { gap.row });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    for c in chips.get(row).into_iter().flatten() {
+                        let drawn = chip(ui, &c.path, &c.path, !c.on_all(), true, avail, chip_tip(c));
+                        chip_acts(app, ui, c, drawn);
+                    }
+                });
+            }
+            Line::Heading(_) => {}
+            other => more_or_fewer(app, ui, &other, selection),
         }
-    });
+    }
+}
+
+/// The lines of the whole-name box, planned from the `widths` of its first chips (all of them when
+/// `all` is asked for), of `total` chips in all. "+N more" counts every chip not shown, planned or
+/// not. A shortened list is given at least [`measured`] chips, more than its lines can hold.
+pub(crate) fn path_lines(widths: Vec<f32>, total: usize, avail: f32, gap: f32, all: bool) -> Vec<Line> {
+    let mut out = lines(&[(false, widths)], avail, gap, all);
+    let shown: usize = out.iter().map(|l| if let Line::Chips(_, row) = l { row.len() } else { 0 }).sum();
+    match out.last_mut() {
+        Some(Line::More(left)) => *left = total.saturating_sub(shown),
+        // (chips left out of the plan are never dropped unsaid)
+        _ if shown < total && !all => out.push(Line::More(total - shown)),
+        _ => {}
+    }
+    out
+}
+
+/// "+N more" under a shortened list (it shows the whole list, for this selection), or "Show fewer"
+/// under a list shown whole.
+fn more_or_fewer(app: &mut LightcraftApp, ui: &mut egui::Ui, line: &Line, selection: u64) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    match line {
+        Line::More(n) => {
+            ui.add_space(gap.stack);
+            let label = crate::i18n::tr_format!("+{n} more", n = n);
+            let shown = Button::new(label)
+                .id(egui::Id::unique(("keyword-chips-more", selection)))
+                .size(craft::theme::ControlSize::Sm)
+                .tooltip(crate::i18n::tr("Show every keyword of the selected photos").to_owned())
+                .show(ui);
+            if !measuring(ui) {
+                crate::widgets::register_response("keywordChipsMore", shown.response.rect, &shown.response);
+                if ui.is_enabled() && shown.clicked() {
+                    app.ui.keyword_chips_all = Some(selection);
+                }
+            }
+        }
+        Line::Fewer => {
+            ui.add_space(gap.stack);
+            let shown = Button::new(crate::i18n::tr("Show fewer"))
+                .id(egui::Id::unique(("keyword-chips-fewer", selection)))
+                .size(craft::theme::ControlSize::Sm)
+                .show(ui);
+            if !measuring(ui) {
+                crate::widgets::register_response("keywordChipsFewer", shown.response.rect, &shown.response);
+                if ui.is_enabled() && shown.clicked() {
+                    app.ui.keyword_chips_all = None;
+                }
+            }
+        }
+        Line::Heading(_) | Line::Chips(..) => {}
+    }
 }
 
 /// One tooltip for a chip: the whole name (it may be cut short), and how many photos have it.
@@ -298,6 +373,7 @@ pub(crate) fn measured(avail: f32) -> usize {
 /// The grouped box: each group's parent on a line of its own, its chips under it side by side,
 /// and "+N more" where a long list stops.
 fn chip_groups(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Group], selection: u64) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     use egui::{Sense, vec2};
     let avail = ui.available_width();
     // the whole list only for the selection it was asked of
@@ -323,7 +399,7 @@ fn chip_groups(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Group], sel
         match line {
             Line::Heading(g) => {
                 let Some(group) = groups.get(g) else { continue };
-                ui.add_space(if i == 0 { 0.0 } else { 8.0 });
+                ui.add_space(if i == 0 { 0.0 } else { gap.item });
                 let (r, _) = ui.allocate_exact_size(vec2(avail, 18.0), Sense::hover());
                 // (cut short at its start, it says its whole name on hover, as a chip does)
                 let full = group.parent.replace('|', " › ");
@@ -334,7 +410,7 @@ fn chip_groups(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Group], sel
             }
             Line::Chips(g, row) => {
                 let Some(group) = groups.get(g) else { continue };
-                ui.add_space(if i == 0 { 0.0 } else { 4.0 });
+                ui.add_space(if i == 0 { 0.0 } else { gap.row });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = GAP;
                     for (name, c) in group.chips.get(row).into_iter().flatten() {
@@ -343,34 +419,7 @@ fn chip_groups(app: &mut LightcraftApp, ui: &mut egui::Ui, groups: &[Group], sel
                     }
                 });
             }
-            Line::More(n) => {
-                ui.add_space(6.0);
-                let label = crate::i18n::tr_format!("+{n} more", n = n);
-                let shown = Button::new(label)
-                    .id(egui::Id::unique(("keyword-chips-more", selection)))
-                    .size(craft::theme::ControlSize::Sm)
-                    .tooltip(crate::i18n::tr("Show every keyword of the selected photos").to_owned())
-                    .show(ui);
-                if !measuring(ui) {
-                    crate::widgets::register_response("keywordChipsMore", shown.response.rect, &shown.response);
-                    if ui.is_enabled() && shown.clicked() {
-                        app.ui.keyword_chips_all = Some(selection);
-                    }
-                }
-            }
-            Line::Fewer => {
-                ui.add_space(6.0);
-                let shown = Button::new(crate::i18n::tr("Show fewer"))
-                    .id(egui::Id::unique(("keyword-chips-fewer", selection)))
-                    .size(craft::theme::ControlSize::Sm)
-                    .show(ui);
-                if !measuring(ui) {
-                    crate::widgets::register_response("keywordChipsFewer", shown.response.rect, &shown.response);
-                    if ui.is_enabled() && shown.clicked() {
-                        app.ui.keyword_chips_all = None;
-                    }
-                }
-            }
+            other => more_or_fewer(app, ui, &other, selection),
         }
     }
 }
@@ -513,43 +562,60 @@ pub(crate) enum Picked {
 /// They go above the box where the window has no room for them under it. Returns the offer
 /// clicked and where the offers were drawn.
 pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at: Option<&str>) -> (Option<Picked>, egui::Rect) {
+    use egui::emath::GuiRounding as _;
     use egui::{Align2, Sense, vec2};
     use lightcraft_catalog::keywords::SEP;
+    const ROW_HEIGHT: f32 = 24.0;
     let t = Tokens::get(ui.ctx());
     let mut picked = None;
     let width = (below.width() - 10.0).max(60.0);
-    // under the box, or over it where the window has more room there; as many lines as fit that
-    // side, so that the offers never cover the box (the highlighted one is always among them)
+    let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+    let frame = egui::Frame::popup(ui.style()).inner_margin(space.pad.chip);
+    let frame_margin = frame.total_margin().sum();
+    let field_gap = space.gap.tight;
+    let divider_gap = space.gap.inline.round_ui();
+    let divider_height = Divider::horizontal().measure_in(ui, craft::behavior::Proposal::Width(width)).y;
     let window = ui.ctx().content_rect();
     let create = usize::from(offers.create.is_some());
-    let fits = |room: f32| {
-        let lines = (room - 2.0 - if create > 0 && !offers.keywords.is_empty() { 17.0 } else { 10.0 }) / 24.0;
-        if lines.is_finite() && lines >= 1.0 { lines as usize } else { 0 }
+    let wanted = offers.keywords.len() + create;
+    let height = |rows: usize| {
+        // Create shares a divider with the matching keywords only when both are shown.
+        let separator = if create == 1 && rows > 1 { divider_height + 2.0 * divider_gap } else { 0.0 };
+        frame_margin.y + rows as f32 * ROW_HEIGHT + separator
     };
-    let wanted = offers.keywords.len().saturating_add(create);
-    let (under, above) = (fits(window.bottom() - below.bottom()), fits(below.top() - window.top()));
-    let over = under < wanted && above > under;
-    let room = (if over { above } else { under }).clamp(1, wanted.max(1));
+    let fits = |room: f32| (1..=wanted).rev().find(|&rows| height(rows) + field_gap <= room).unwrap_or(0);
+    if wanted == 0 {
+        return (None, egui::Rect::NOTHING);
+    }
+    let (room_under, room_above) = (window.bottom() - below.bottom(), below.top() - window.top());
+    let (under, above) = (fits(room_under), fits(room_above));
+    // where no side fits a row, one row goes on the side with more room
+    let (over, rows) = if above == 0 && under == 0 { (room_above > room_under, 1) } else { (above > under, above.max(under)) };
     // the keywords shown: those up to the highlighted one when not all fit
-    let count = room.saturating_sub(create).min(offers.keywords.len());
+    let count = rows - create;
     let lit = at.and_then(|k| offers.keywords.iter().position(|x| x == k));
     let first = lit.map_or(0, |a| a.saturating_add(1).saturating_sub(count)).min(offers.keywords.len().saturating_sub(count));
     let listed = offers.keywords.iter().skip(first).take(count);
-    let area = egui::Area::new(egui::Id::unique("keyword-offers")).order(egui::Order::Foreground).constrain(true);
+    let area = egui::Area::new(egui::Id::unique("keyword-offers"))
+        .order(egui::Order::Foreground)
+        .default_size(vec2(width + frame_margin.x, height(rows)))
+        .max_height_from_constrain(true);
     let area = if over {
-        area.pivot(Align2::LEFT_BOTTOM).fixed_pos(below.left_top() - vec2(0.0, 2.0))
+        area.pivot(Align2::LEFT_BOTTOM).fixed_pos(below.left_top() - vec2(0.0, field_gap))
     } else {
-        area.fixed_pos(below.left_bottom() + vec2(0.0, 2.0))
+        area.fixed_pos(below.left_bottom() + vec2(0.0, field_gap))
     };
     let shown = area.show(ui.ctx(), |ui| {
-        egui::Frame::popup(ui.style()).inner_margin(4.0).show(ui, |ui| {
+        frame.show(ui, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
             // a line: the keyword's own name, then (dimmer, cut from the front) where it is; the framework's
             // push button, as wide as the offers, whose text starts at its edge
             let line = |ui: &mut egui::Ui, id: egui::Id, name: &str, place: &str, said: &str, lit: bool, tip: Option<String>| {
-                let (r, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
-                let shown_name = chip_label(name, false, width - 16.0, |s| ui.painter().layout_no_wrap(s.to_string(), t.font(13.0), t.text).size().x);
+                let (r, _) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::hover());
+                let shown_name = chip_label(name, false, width - 16.0, |s| {
+                    ui.painter().layout_no_wrap(s.to_string(), Tokens::role(ui, TypeRole::Body), t.text).size().x
+                });
                 let text = if place.is_empty() { shown_name } else { format!("{shown_name}   ·   {}", place.replace(SEP, " › ")) };
                 let mut button =
                     Button::new(said.to_owned()).painted(text).id(id).variant(craft::theme::Variant::GHOST).align(HAlign::Start).selected(lit);
@@ -576,9 +642,10 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
             }
             if let Some(new) = &offers.create {
                 if count > 0 {
-                    ui.add_space(3.0);
-                    Divider::horizontal().show(ui);
-                    ui.add_space(3.0);
+                    ui.add_space(divider_gap);
+                    let (divider, _) = ui.allocate_exact_size(vec2(width, divider_height), Sense::hover());
+                    Divider::horizontal().show_at(ui, divider);
+                    ui.add_space(divider_gap);
                 }
                 let (place, name) = new.rsplit_once(SEP).unwrap_or(("", new));
                 let whole = new.replace(SEP, " › ");
@@ -602,9 +669,9 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
                     }
                 }
             }
-        });
+        })
     });
-    (picked, shown.response.rect)
+    (picked, shown.inner.response.rect)
 }
 
 /// Keywords of the selection that are inside the same keyword, as the grouped box shows them.
@@ -668,7 +735,7 @@ pub(crate) fn rows_of(widths: &[f32], avail: f32, gap: f32) -> Vec<std::ops::Ran
     rows
 }
 
-/// A line of the grouped box.
+/// A line of the Keywording box (the whole-name box has no headings).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Line {
     /// The name of a group's parent.
@@ -681,7 +748,7 @@ pub(crate) enum Line {
     Fewer,
 }
 
-/// The grouped box shows this many lines of a long list (then "+N more")…
+/// The Keywording box shows this many lines of a long list (then "+N more")…
 pub(crate) const LINES: usize = 8;
 /// …but a list only this many lines longer is shown whole: "+1 more" saves nothing.
 pub(crate) const SLACK: usize = 2;
@@ -1195,6 +1262,26 @@ mod tests {
         assert_eq!(rows_of(&[10.0, 10.0], 0.0, 6.0), [0..1, 1..2], "no room at all");
     }
 
+    /// Given a whole-name list of 15,000 chips planned from only the first ones it can show, when
+    /// it is shortened, then "+N more" counts every chip not shown, planned or not; and a plan
+    /// that fits its lines still says what was left out of it.
+    #[test]
+    fn a_shortened_whole_name_list_counts_the_chips_it_did_not_plan() {
+        let total = 15_000;
+        let (avail, narrow) = (300.0, 40.0);
+        let planned = measured(avail);
+        assert!(planned < total);
+        let plan = path_lines(vec![narrow; planned], total, avail, GAP, false);
+        let shown: usize = plan.iter().map(|l| if let Line::Chips(_, row) = l { row.len() } else { 0 }).sum();
+        assert!(shown > 0 && shown < planned, "{shown} of {planned}");
+        assert_eq!(plan.last(), Some(&Line::More(total - shown)), "{plan:?}");
+        // a plan that would fit its lines (here: one chip) still counts the rest
+        assert_eq!(path_lines(vec![narrow], 3, avail, GAP, false).last(), Some(&Line::More(2)));
+        // asked for whole, every chip is planned and nothing is counted
+        let whole = path_lines(vec![narrow; 200], 200, avail, GAP, true);
+        assert!(!whole.iter().any(|l| matches!(l, Line::More(_))));
+    }
+
     /// Given a list of more than LINES + SLACK lines, when it isn't asked for whole, then LINES
     /// lines show and the rest is counted; a heading is never the last line shown. Asked for
     /// whole, it ends in "Show fewer". A shorter list is shown as it is.
@@ -1241,6 +1328,29 @@ mod tests {
         assert_eq!(offers(&c, &[], "harbour").create.as_deref(), Some("Inbox|harbour"));
         assert_eq!(offers(&c, &[], "a|b").create.as_deref(), Some("a|b"), "a path typed whole goes where it says");
         assert!(offers(&c, &[], "p").keywords.len() <= OFFERS);
+    }
+
+    #[test]
+    fn keyword_popup_moves_above_when_its_frame_or_divider_does_not_fit_below() {
+        check_popup_above(Vec::new(), 36.0);
+        check_popup_above(vec!["Harbour lights".to_owned()], 82.0);
+    }
+
+    fn check_popup_above(keywords: Vec<String>, below: f32) {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.visuals.window_stroke.width = 12.0);
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 132.0 + below));
+        let field = egui::Rect::from_min_size(egui::pos2(24.0, 120.0), egui::vec2(160.0, 12.0));
+        let offers = Offers { keywords, create: Some("Harbour".to_owned()) };
+        let mut popup = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(window), ..Default::default() }, |ui| {
+                popup = offers_below(ui, field, &offers, None).1;
+            });
+            out.textures_delta.clear();
+        }
+        assert!(popup.is_positive() && window.contains_rect(popup), "{popup:?}");
+        assert!(popup.bottom() <= field.top(), "{popup:?} overlaps or is below {field:?}");
     }
 
     /// A keyword two photos spell differently is offered once.

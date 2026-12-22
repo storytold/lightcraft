@@ -150,6 +150,32 @@ fn run(files: &[FileSpec<'_>], mirrors: &[String], dir: &Path, cancel: &AtomicBo
 }
 
 #[test]
+fn early_hints_are_followed_by_the_final_response() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/early", listener.local_addr().unwrap());
+    let body = payload();
+    let served = body.clone();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        while request.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+            line.clear();
+        }
+        stream.write_all(b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+        stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", served.len()).as_bytes()).unwrap();
+        stream.write_all(&served).unwrap();
+    });
+    let dir = tmp("early-hints");
+    let (result, _) = run(&[pinned()], &[url], &dir, &AtomicBool::new(false));
+    worker.join().unwrap();
+    result.unwrap();
+    assert_eq!(std::fs::read(dir.join("model.bin")).unwrap(), body);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn falls_back_to_the_next_mirror_and_verifies() {
     let srv = server();
     let dir = tmp("fallback");
@@ -235,6 +261,25 @@ fn a_link_at_the_partial_name_is_never_written_through() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #6006: appending refuses a link even when it appears after the check, since the open itself doesn't follow one.
+#[cfg(unix)]
+#[test]
+fn the_append_open_refuses_a_link() {
+    let dir = tmp("append-link");
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, b"keep").unwrap();
+    let part = part_path(&dir, "model.bin");
+    std::os::unix::fs::symlink(&victim, &part).unwrap();
+    assert!(open_append(&part).is_err(), "a link was followed");
+    std::fs::remove_file(&part).unwrap();
+    std::fs::write(&part, b"abc").unwrap();
+    std::io::Write::write_all(&mut open_append(&part).unwrap(), b"def").unwrap();
+    assert_eq!(std::fs::read(&part).unwrap(), b"abcdef", "a plain file is appended to");
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_416_or_a_bad_complete_part_starts_over() {
     let srv = server();
@@ -276,6 +321,45 @@ fn chunked_bodies_and_unpinned_files() {
     assert!(e.contains("wrong size") || e.contains("more than"), "{e}");
     assert!(!dir2.join("vocab.json").exists() && !part_path(&dir2, "vocab.json").exists());
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// An unpinned file is never fetched over plain HTTP from outside loopback, and a redirect
+/// to one is refused before connecting; pinned files and loopback test servers keep working.
+#[test]
+fn unpinned_files_refuse_plain_http_outside_loopback() {
+    let unpinned = || FileSpec { name: "vocab.json", size: None, sha256: None, max: 1 << 20 };
+    let url = |s: &str| crate::http::Url::parse(s).unwrap();
+    assert!(allows_plain_http(&unpinned(), &url("https://mirror.example/vocab.json")));
+    assert!(allows_plain_http(&unpinned(), &url("http://127.0.0.1:8080/vocab.json")));
+    assert!(allows_plain_http(&unpinned(), &url("http://[::1]:8080/vocab.json")));
+    assert!(!allows_plain_http(&unpinned(), &url("http://mirror.example/vocab.json")));
+    assert!(allows_plain_http(&pinned(), &url("http://mirror.example/model.bin")));
+    let dir = tmp("unpinned-http");
+    let (r, _) = run(&[unpinned()], &["http://192.0.2.1/vocab.json".to_string()], &dir, &AtomicBool::new(false));
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("plain http") && e.contains("SHA-256"), "{e}");
+    assert!(!dir.join("vocab.json").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // a redirect from a loopback test server to another host over plain HTTP is refused too
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let worker = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut line = String::new();
+        while r.read_line(&mut line).unwrap_or(0) > 0 && !line.trim().is_empty() {
+            line.clear();
+        }
+        let _ = s.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://192.0.2.1/vocab.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    });
+    let dir2 = tmp("unpinned-redirect");
+    let (r, _) = run(&[unpinned()], &[format!("http://127.0.0.1:{port}/redirect")], &dir2, &AtomicBool::new(false));
+    worker.join().unwrap();
+    let e = r.unwrap_err().to_string();
+    assert!(e.contains("plain http") && e.contains("SHA-256"), "{e}");
+    assert!(!dir2.join("vocab.json").exists());
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
