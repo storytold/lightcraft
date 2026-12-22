@@ -326,6 +326,16 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
             "Applies to photos imported or read from file afterwards. To fix photos already in the library that have an XMP sidecar, or are raw or JPEG files, select them and use Read Metadata from File.",
         ),
     );
+    if check(ui, "settings.jpegDevelop", &mut xmp.jpeg_develop, "Apply edits embedded in JPEG files") {
+        let _ = app.run("library.xmpPreferences", json!({"jpegDevelop": xmp.jpeg_develop}));
+    }
+    hint(
+        ui,
+        t,
+        crate::i18n::tr(
+            "For original JPEGs that carry edits their pixels don't have yet. Leave it off for exported JPEGs, which may be edited twice. Files that say their edits are already applied are left alone.",
+        ),
+    );
     if !cfg!(target_arch = "wasm32") {
         heading(ui, t, "Dropped Files");
         check(ui, "settings.importDropped", &mut app.ui.settings.import_dropped_directly, "Import dropped files without review");

@@ -142,6 +142,26 @@ fn preferences_persist_with_the_library() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// Applying a JPEG's embedded edits is off until the library asks for it, is saved with the library, and takes only true
+/// or false.
+#[test]
+fn the_embedded_jpeg_edits_choice_persists_with_the_library() {
+    let lib = temp_dir("jpeg-develop-pref");
+    {
+        let mut s = Session::new().with_fs();
+        s.open_library(&lib, false).unwrap();
+        assert!(!s.xmp.jpeg_develop);
+        assert!(s.execute("library.xmpPreferences", &json!({"autoWrite": true, "jpegDevelop": "yes"})).is_err());
+        assert!(!s.xmp.jpeg_develop && !s.xmp.auto_write, "a refused call changes nothing");
+        assert_eq!(s.execute("library.xmpPreferences", &json!({"jpegDevelop": true})).unwrap()["jpegDevelop"], true);
+        s.close_library().unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(s.xmp.jpeg_develop);
+    s.close_library().unwrap();
+}
+
 /// The face region frame is a library preference: it survives closing and reopening, an older `prefs.json` without it
 /// reads as the default, and a value the command doesn't know is refused.
 #[test]
@@ -186,7 +206,15 @@ fn the_face_region_frame_persists_with_the_library() {
     std::fs::write(lib.join("prefs.json"), r#"{"xmp": {"autoWrite": true, "naming": "full", "regionFrame": "sideways"}, "cacheMb": 321}"#).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(&lib, false).unwrap();
-    assert_eq!(s.xmp, crate::sidecar::XmpPrefs { auto_write: true, naming: crate::sidecar::SidecarNaming::Full, region_frame: RegionFrame::Detect });
+    assert_eq!(
+        s.xmp,
+        crate::sidecar::XmpPrefs {
+            auto_write: true,
+            naming: crate::sidecar::SidecarNaming::Full,
+            region_frame: RegionFrame::Detect,
+            jpeg_develop: false
+        }
+    );
     assert_eq!(s.cache_mb, 321);
     let warnings = s.take_library_warnings();
     assert!(!warnings.iter().any(|w| w.contains("prefs.json")), "{warnings:?}");

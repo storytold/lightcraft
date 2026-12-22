@@ -91,6 +91,9 @@ fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
             other => return Err(bad(C, format!("unknown regionFrame `{other}` (detect|stored)"))),
         };
     }
+    if let Some(v) = given("jpegDevelop") {
+        next.jpeg_develop = v.as_bool().ok_or_else(|| bad(C, "`jpegDevelop` must be true or false"))?;
+    }
     s.xmp = next;
     if p.as_object().is_some_and(|o| !o.is_empty()) {
         s.save_prefs()?;
@@ -119,7 +122,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Read Metadata from File",
                 ["Photo", "Metadata"],
                 None,
-                "{ids?} — reads each photo's XMP sidecar, or when there is none the packet import takes from the original (the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG, else, except for a JPEG, one written from a rating its Exif states; a JPEG's packet is read from its header alone): metadata, and develop settings only from a sidecar or a raw's embedded packet (the settings in a rendered file's packet are already in its pixels and are not applied), one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback → {read, failed, warnings?: [{path, code, profile?, mode?, fields?}]}",
+                "{ids?} — reads each photo's XMP sidecar, or when there is none the packet import takes from the original (the XMP embedded in a raw, DNG, HEIF, PSD, JPEG XL, PNG, TIFF, WebP or JPEG, else, except for a JPEG, one written from a rating its Exif states; a JPEG's packet is read from its header alone): metadata, and develop settings only from a sidecar or a raw's embedded packet (the settings in a rendered file's packet are already in its pixels and are not applied, unless library.xmpPreferences {jpegDevelop: true} asks for a JPEG's), one undo step; never writes the sidecar, even with auto-write on; JPEG uses the first complete standard XMP APP1 before SOS/EOI, within 16 MiB of headers and 4096 marker/fill steps; an unreadable sidecar fails without embedded fallback → {read, failed, warnings?: [{path, code, profile?, mode?, fields?}]}",
                 has_selection,
                 read
             )
@@ -129,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "XMP Sidecar Preferences",
             [],
             None,
-            "{autoWrite?: bool, naming?: stem (IMG_1.xmp, default) | full (IMG_1.CR3.xmp), regionFrame?: detect (default: tell from the size the regions were drawn on) | stored (face regions without a rotation are on the photo as stored, before its orientation turns it; applies to photos imported or read from file afterwards, such as with photo.readMetadataFromFile)}; an unknown value or a wrong type refuses the whole call and changes nothing → current preferences (saved with the library)",
+            "{autoWrite?: bool, naming?: stem (IMG_1.xmp, default) | full (IMG_1.CR3.xmp), regionFrame?: detect (default: tell from the size the regions were drawn on) | stored (face regions without a rotation are on the photo as stored, before its orientation turns it; applies to photos imported or read from file afterwards, such as with photo.readMetadataFromFile), jpegDevelop?: bool (default false; true applies the crs: develop settings embedded in a JPEG when it is imported or read from file afterwards, unless they are marked crs:AlreadyApplied)}; an unknown value or a wrong type refuses the whole call and changes nothing → current preferences (saved with the library)",
             always,
             prefs
         ),

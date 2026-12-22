@@ -68,6 +68,10 @@ pub struct XmpPrefs {
     /// preferences still load.
     #[serde(deserialize_with = "lenient_region_frame")]
     pub region_frame: lightcraft_meta::RegionFrame,
+    /// Apply the `crs:` settings embedded in a JPEG when it is imported or its metadata is read from the file, for
+    /// originals saved with their settings and never rendered with them (#2993). Off by default: an exported JPEG
+    /// often holds the settings its pixels already have, and nothing in most files tells the two apart.
+    pub jpeg_develop: bool,
 }
 
 /// [`XmpPrefs::region_frame`] as `prefs.json` holds it, or the default ([`lightcraft_meta::RegionFrame::Detect`]) with
@@ -212,6 +216,20 @@ pub struct SidecarData {
     /// The profile the packet names (`crs:Look`, as [`crate::profile_refs::look_ref`] reads it), which [`merge_into`]
     /// resolves in the library ([`resolved_develop`]).
     pub look: Option<Value>,
+}
+
+impl SidecarData {
+    /// For a packet embedded in the original itself: drops the develop settings its pixels already hold. A raw keeps
+    /// them. A rendered file doesn't, except a JPEG when the library asks for them ([`XmpPrefs::jpeg_develop`]), and
+    /// then only another app's `crs:` settings: [`parse_sidecar_with`] reads none from a packet marked
+    /// `crs:AlreadyApplied`, and `lc:settings` in a JPEG are those LightCraft rendered it with.
+    pub(crate) fn drop_rendered_develop(&mut self, kind: MediaKind, format: &str, jpeg_develop: bool) {
+        let asked_for = jpeg_develop && format.eq_ignore_ascii_case("JPEG") && matches!(self.develop, Some(DevelopPatch::Partial(_)));
+        if kind != MediaKind::Raw && !asked_for {
+            self.develop = None;
+            self.warnings.clear();
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1915,11 +1933,9 @@ impl Session {
         let Some((packet, from)) = read_packet(orig, p.kind, lookup).map_err(EngineError::Other)? else { return Ok(None) };
         let mut sc = parse_sidecar_with(&packet, crate::crs::Target::for_photo(p), self.xmp.region_frame)
             .map_err(|e| EngineError::Other(format!("{}: {e}", from.display())))?;
-        // A rendered file's own packet describes adjustments already baked into its pixels: as import does, only a raw
-        // keeps the develop settings in its embedded XMP (a sidecar's are always read).
-        if p.kind != MediaKind::Raw && from == Path::new(orig) {
-            sc.develop = None;
-            sc.warnings.clear();
+        // The file's own packet follows import's rule (a sidecar's develop settings are always read).
+        if from == Path::new(orig) {
+            sc.drop_rendered_develop(p.kind, &p.format, self.xmp.jpeg_develop);
         }
         let sc = sc.with_file_orientation(orig);
         let mut warnings = sc.warnings.clone();
