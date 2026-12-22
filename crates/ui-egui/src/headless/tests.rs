@@ -7287,6 +7287,61 @@ fn settings_does_not_name_a_chosen_camera_profile_whose_file_is_gone() {
     assert!(other.contains("the camera's own colour") && !other.contains("chosen for this photo"), "{other}");
 }
 
+/// A profile ticked in Settings ▸ Profiles is not ticked in another library that has a profile of the same id, so Delete
+/// Selected can't take one the user did not tick there. An imported profile whose copy is damaged when the library
+/// opens is not said to be in use.
+#[test]
+fn settings_scopes_ticked_profiles_to_the_library_and_does_not_name_a_damaged_one() {
+    use crate::state::Dialog;
+    use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
+    use lightcraft_raw::dcp::{DcpProfile, write_dcp};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let m = lightcraft_raw::Mat3([[0.9, -0.2, 0.0], [-0.3, 1.2, 0.1], [0.0, -0.2, 0.9]]);
+    let color = lightcraft_raw::ColorData { illuminant: [21, 0], color_matrix: [Some(m), None], ..Default::default() };
+    let file = dir.join("A.dcp");
+    std::fs::write(&file, write_dcp(&DcpProfile { name: "Everyday".into(), camera_model: "Test Camera".into(), color }).unwrap()).unwrap();
+    let app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), crate::Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    let t = Duration::from_secs(10);
+    let import = |h: &mut Headless, library: &str| {
+        h.app.session.open_library(dir.join(library), false).unwrap();
+        h.app.session.execute("profile.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+        h.app.session.dcp_profiles[0].id.clone()
+    };
+    let id = import(&mut h, "one");
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "profiles".into() });
+    for _ in 0..3 {
+        h.step();
+    }
+    let r = h.request("ui.clickWidget", json!({"id": format!("check:cameraProfile:{id}")}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(import(&mut h, "two"), id, "the other library gives it the same id");
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "profiles".into() });
+    for _ in 0..3 {
+        h.step();
+    }
+    let _ = h.request("ui.clickWidget", json!({"id": "button:deleteSelectedCameraProfiles"}), t);
+    h.step();
+    assert_eq!(h.app.session.dcp_profiles.len(), 1, "nothing was ticked in this library");
+    // its copy damaged, and the library opened again
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "P1.ORF".into() }, "P1.ORF", "ORF", 4608, 3456, "2026-11-01T00:00:00");
+    raw.kind = MediaKind::Raw;
+    raw.meta.camera = "Test Camera".into();
+    std::sync::Arc::make_mut(&mut raw.develop).profile.id = id;
+    let readout = |h: &Headless| crate::dialogs::settings::folder_profile_readout(&h.app, &raw, true);
+    assert!(readout(&h).contains("Everyday (chosen for this photo)"), "{}", readout(&h));
+    std::fs::write(&h.app.session.dcp_profiles[0].file, b"junk").unwrap();
+    h.app.session.open_library(dir.join("one"), false).unwrap();
+    h.app.session.open_library(dir.join("two"), false).unwrap();
+    let damaged = readout(&h);
+    assert!(damaged.contains("the camera's own colour") && damaged.contains("Everyday"), "{damaged}");
+    assert!(!damaged.contains("chosen for this photo"), "{damaged}");
+}
+
 /// Bengali: no craft-fonts face covers it, so drawing it makes an installed OS fallback ask for a face.
 #[cfg(not(target_arch = "wasm32"))]
 const BENGALI: &str = "নমস্কার পৃথিবী";

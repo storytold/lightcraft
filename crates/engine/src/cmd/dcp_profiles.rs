@@ -474,7 +474,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Camera Profile Folders",
             [],
             None,
-            "{camera?} → {roots: [{path, found, files, profiles, truncated}], folders, automatic, defaultName, scanning, profiles, hidden, cameras, failedCount, failed, camera?: {name, default, profiles: [{id, name, cameraModel, file, default}]}}: the camera profiles found in the per-user folder and the folders added",
+            "{camera?} → {roots: [{path, found, files, profiles, failed, truncated}], folders, automatic, defaultName, scanning, profiles, hidden, cameras, failedCount, failed, camera?: {name, default, profiles: [{id, name, cameraModel, file, default}]}}: the camera profiles found in the per-user folder and the folders added",
             always,
             folders_report
         ),

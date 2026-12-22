@@ -921,3 +921,23 @@ fn an_import_look_with_another_camera_profile_does_not_use_the_settings_read() {
     assert_ne!((look.wb.temp, look.wb.tint), (p.develop.wb.temp, p.develop.wb.tint), "the profiles differ: so do the Autos");
     assert_ne!((p.develop.wb.temp, p.develop.wb.tint), (2500.0, -10.0), "the settings' own Auto");
 }
+
+/// The same when the import's preset converts a negative, whose files are read by another reader. Before, that one read
+/// only the settings' source and the look kept the preset's numbers.
+#[test]
+fn an_import_look_with_another_camera_profile_has_its_own_auto_when_the_settings_convert_a_negative() {
+    let dir = temp_dir("auto-look-negative");
+    let (mut s, raw, dcp_id) = library_with_profile_and_raw(&dir);
+    s.presets.push(auto_preset("user.1.look", 3000.0, 40.0, &dcp_id));
+    s.import_defaults.raw_preset = Some("user.1.look".into());
+    let mut own = auto_preset("user.2.own", 2500.0, -10.0, "lc.vivid");
+    own.settings["negative"] = json!({"enabled": true});
+    let p = import_raw_with(&mut s, &raw, Some(own));
+    assert!(p.develop.negative.enabled);
+    let look = p.import_look.as_ref().expect("the default preset's look");
+    assert_eq!((look.profile.id.as_str(), look.negative.enabled), (dcp_id.as_str(), false));
+    let (own_look, own_settings) = (own_auto_with(&mut s, p.id, look), own_auto_with(&mut s, p.id, &p.develop));
+    assert_eq!((look.wb.temp, look.wb.tint), (own_look.temp, own_look.tint), "the Auto on a read made with the look's profile");
+    assert_ne!((look.wb.temp, look.wb.tint), (3000.0, 40.0), "not the preset's numbers");
+    assert_eq!((p.develop.wb.temp, p.develop.wb.tint), (own_settings.temp, own_settings.tint), "the settings keep theirs");
+}

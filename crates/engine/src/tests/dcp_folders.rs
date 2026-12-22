@@ -682,6 +682,62 @@ fn each_new_snapshot_of_the_folders_changes_the_camera_profiles_stamp() {
     assert!(first != second && second != third && first != third, "{first:x} {second:x} {third:x}");
 }
 
+/// A folder profile that can't be read, then can again, changes the stamp with no new scan: an Auto white balance
+/// remembered from the decode without it is worked out again. Before, only a scan or a choice did.
+#[test]
+fn a_folder_profile_that_comes_back_changes_the_camera_profiles_stamp() {
+    let root = temp_dir("stamp-back");
+    fill(&root);
+    let mut s = Session::new();
+    s.media.dcp_folders = folders(&root);
+    let e = s.media.dcp_folders.snapshot.index.entries[0].clone();
+    let away = root.join("away");
+    std::fs::rename(&e.path, &away).unwrap();
+    assert!(s.media.dcp_folders.load(&e).is_none());
+    let without = s.media.camera_profiles_stamp();
+    assert_eq!(s.media.camera_profiles_stamp(), without, "steady while nothing changes");
+    std::fs::rename(&away, &e.path).unwrap();
+    assert!(s.media.dcp_folders.load(&e).is_some());
+    assert_ne!(s.media.camera_profiles_stamp(), without);
+}
+
+/// A folder inside a camera profile folder that can't be listed is reported as unreadable; the profiles around it are
+/// found. Before, the scan said nothing of it.
+#[test]
+fn a_scan_reports_a_folder_it_could_not_list() {
+    let root = temp_dir("unlistable");
+    let locked = root.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(root.join("in.dcp"), profile("Nikon Z 8", "Inside", 1.0)).unwrap();
+    let Some(guard) = crate::tests::import::Unlistable::new(&locked) else {
+        lightcraft_testkit::skip!(System, "this process can still list a folder it was denied");
+        return;
+    };
+    let index = scan(std::slice::from_ref(&*root), &Index::default());
+    drop(guard);
+    assert_eq!((index.entries.len(), index.failed_count, index.roots[0].failed), (1, 1, 1));
+    assert_eq!(index.failed[0].path, index.roots[0].path);
+}
+
+/// Folder profiles stay in the Favorites and Recent lists when the library is opened again, before its folders are
+/// read. Before, opening dropped them from both, and the next save lost them.
+#[test]
+fn folder_profiles_stay_favourite_and_recent_when_the_library_is_opened_again() {
+    let (root, lib) = (temp_dir("favourite-kept"), temp_dir("favourite-kept-lib"));
+    fill(&root);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    s.media.dcp_folders = folders(&root);
+    let id = s.media.dcp_folders.snapshot.index.entries[0].id();
+    s.execute("profile.favorite", &json!({"id": id, "favorite": true})).unwrap();
+    s.profile_recent.push(id.clone());
+    s.persist().unwrap();
+    drop(s);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    assert_eq!((&s.profile_favorites, &s.profile_recent), (&vec![id.clone()], &vec![id]));
+}
+
 /// `profiles.menu` with no photo named lists the active raw's camera profile folder group, as it does for the photo
 /// when it is named. Before, only the favourites and the imported profiles followed the active photo.
 #[test]

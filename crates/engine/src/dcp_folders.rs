@@ -131,7 +131,8 @@ pub struct Root {
     pub files: usize,
     /// Of which read as camera profiles.
     pub profiles: usize,
-    /// Of which could not be read as one (all of them, unlike [`Index::failed`]).
+    /// Of which could not be read as one (all of them, unlike [`Index::failed`]), and folders in it that could not be
+    /// listed.
     #[serde(default)]
     pub failed: usize,
     /// The walk stopped at its limits (there may be more files).
@@ -211,9 +212,7 @@ impl Snapshot {
 
     /// The entry with profile id `id` (hidden or not: a photo developed with a hidden profile keeps it).
     pub fn by_id(&self, id: &str) -> Option<&Entry> {
-        // (an imported profile's id can start alike, in a library from before the prefix was reserved)
-        let hex = id.strip_prefix(ID_PREFIX).filter(|h| h.len() == 16)?;
-        let fingerprint = u64::from_str_radix(hex, 16).ok()?;
+        let fingerprint = fingerprint_of(id)?;
         self.index.entries.iter().find(|e| e.fingerprint == fingerprint)
     }
 
@@ -472,7 +471,12 @@ pub fn scan(roots: &[PathBuf], previous: &Index) -> Index {
         let inside = |p: &Path| !is_link(p) || !leads_outside(root, p);
         let is_dcp = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
         let walked = crate::walk::files_in_entering(root, None, crate::walk::Limits::default(), |f| is_dcp(f) && inside(f), inside);
-        let mut r = Root { path: shown, found: true, files: walked.files.len(), profiles: 0, failed: 0, truncated: walked.truncated };
+        let mut r = Root { path: shown, found: true, files: walked.files.len(), profiles: 0, failed: walked.unreadable, truncated: walked.truncated };
+        index.failed_count += walked.unreadable;
+        if walked.unreadable > 0 && index.failed.len() < MAX_FAILURES {
+            let error = format!("{} folders in it could not be read", walked.unreadable);
+            index.failed.push(Failure { path: r.path.clone(), error });
+        }
         for f in walked.files {
             let path = f.display().to_string();
             // (a regular file only: a pipe or device named .dcp would block the read)
@@ -520,6 +524,13 @@ fn read_entry(f: &Path, path: String, size: u64, modified: u64) -> Result<Entry,
         p.name.trim().to_string()
     };
     Ok(Entry { path, size, modified, fingerprint: loaded.fingerprint, name, camera_model: p.camera_model.trim().to_string() })
+}
+
+/// The fingerprint in profile id `id` when it has the form of a folder profile's ([`Entry::id`]), found or not. (An
+/// imported profile's id can start alike, in a library from before the prefix was reserved.)
+pub(crate) fn fingerprint_of(id: &str) -> Option<u64> {
+    let hex = id.strip_prefix(ID_PREFIX).filter(|h| h.len() == 16)?;
+    u64::from_str_radix(hex, 16).ok()
 }
 
 /// A number no snapshot of this process had before ([`DcpFolders::generation`]).
@@ -803,6 +814,12 @@ impl DcpFolders {
     /// [`crate::media::MediaCache::camera_profiles_stamp`] hashes for them.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The profiles found that can't be used now ([`Self::usable_fingerprint`]), as a number: it changes when one goes or
+    /// comes back with no new scan, for [`crate::media::MediaCache::camera_profiles_stamp`] too.
+    pub(crate) fn unusable_stamp(&self) -> u64 {
+        lock(&self.files.gone).iter().fold(0, |a, f| a.wrapping_add(*f))
     }
 
     /// The profile raw photo `p` develops with when no camera profile is chosen ([`Snapshot::default_for`]). None when

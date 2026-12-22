@@ -26,3 +26,5 @@ they are: nothing is copied into a library, and LightCraft ships no profile of i
 - **Cost.** A folder that stops answering (a network share that went away) holds a photo up for two seconds at most; photos
   then develop without its profiles until it answers again. The folders are scanned on a worker thread; an index of each file's name and camera, saved in the config
   folder, makes the next start read only the files that changed.
+  Files that are not a profile, and folders that could not be listed, are counted as unreadable in Settings and in
+  `profiles.cameraFolders`.

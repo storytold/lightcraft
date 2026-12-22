@@ -90,6 +90,8 @@ struct GridState {
     name: String,
     /// The profiles ticked, by id.
     selected: std::collections::HashSet<String>,
+    /// The library they were ticked in: another one can hold profiles of the same ids.
+    library: Option<std::path::PathBuf>,
 }
 
 fn grid_state_id() -> egui::Id {
@@ -264,7 +266,12 @@ fn imported_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         hint(ui, t, "No camera profiles: import some, or add a folder that holds them.");
     }
     let mut st: GridState = ui.data_mut(|d| d.get_temp::<GridState>(grid_state_id())).unwrap_or_default();
-    // ticks of profiles no longer listed go
+    // ticks made in another library go, and those of profiles no longer listed
+    let library = app.session.library.as_ref().map(|l| &l.dir);
+    if st.library.as_ref() != library {
+        st.selected.clear();
+        st.library = library.cloned();
+    }
     st.selected.retain(|id| grid.ids.contains(id));
     let mut delete: Option<Vec<String>> = None;
     if !rows.is_empty() {
@@ -580,6 +587,14 @@ pub(crate) fn folder_profile_readout(app: &LightcraftApp, p: &lightcraft_catalog
         let camera_of = lightcraft_engine::presets::photo_camera(&p.meta);
         if folders.snapshot.by_id(id).is_some_and(|e| !e.fits(camera_of)) {
             return crate::i18n::tr_format!("{camera}: the camera's own colour ({name} is made for another camera)", camera = camera, name = name);
+        }
+        // (an imported profile whose copy is missing or damaged: likewise)
+        if folders.snapshot.by_id(id).is_none() && app.session.profile_is_missing(id) {
+            return crate::i18n::tr_format!(
+                "{camera}: the camera's own colour (the file of {name} is missing or damaged)",
+                camera = camera,
+                name = name
+            );
         }
         // (a folder profile whose file changed or went since the scan: the photo renders without it)
         return if folders.snapshot.by_id(id).is_some_and(|e| folders.usable_fingerprint(e) == 0) {

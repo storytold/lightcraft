@@ -581,14 +581,20 @@ impl MediaCache {
 
     /// What the camera profiles decode to, as one number: it changes when an imported profile is added, removed or
     /// replaced by other data under the same id, and when the camera profile folders' choice for a raw with none can
-    /// change (a new index, a profile hidden or shown, the automatic choice or the default names changed), whatever
-    /// the catalog did.
+    /// change (a new index, a profile hidden or shown, one that can no longer be read or can again, the automatic choice
+    /// or the default names changed), whatever the catalog did.
     pub fn camera_profiles_stamp(&self) -> u64 {
         let imported =
             self.camera_profiles.iter().fold(0u64, |a, (id, d)| a.wrapping_add(Hasher128::new().str(id).u64(d.fingerprint).finish().0 as u64));
         let f = &self.dcp_folders;
         // (a new scan, and every profile hidden or shown again, makes a new snapshot)
-        let folders = Hasher128::new().u64(f.generation()).u64(u64::from(f.settings.automatic)).str(&f.settings.default_name).finish().0 as u64;
+        let folders = Hasher128::new()
+            .u64(f.generation())
+            .u64(f.unusable_stamp())
+            .u64(u64::from(f.settings.automatic))
+            .str(&f.settings.default_name)
+            .finish()
+            .0 as u64;
         imported.wrapping_add(folders)
     }
 

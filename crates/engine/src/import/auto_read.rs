@@ -24,7 +24,7 @@ pub(super) struct AutoRead {
     /// One Auto per distinct conversion; empty while the pixels are kept.
     measured: Vec<Measured>,
     /// The same file read on the camera profile its import look develops with, when that is not the settings' one.
-    look: Option<Box<AutoRead>>,
+    pub(super) look: Option<Box<AutoRead>>,
 }
 
 /// An Auto `(temp, tint)` and the conversion of a negative it was worked out on.
@@ -237,7 +237,7 @@ impl AutoReader {
 
     /// How the thumbnail source `r`'s import look develops from is read, when that needs a read of its own: the look
     /// names Auto and another camera profile than the settings do. `None`: the settings' read serves it.
-    fn ask_look(&self, r: &super::job::ReadyFile) -> Option<SourceRef> {
+    pub(super) fn ask_look(&self, r: &super::job::ReadyFile) -> Option<SourceRef> {
         if !self.look_may_need_read(r) || !self.settings_may_need_read(r) {
             return None;
         }

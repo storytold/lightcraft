@@ -194,6 +194,8 @@ impl ScanReader {
             scan: Option<(SourceRef, Option<String>)>,
             /// The thumbnail the Auto is worked out on.
             auto: Option<SourceRef>,
+            /// The one the import look's is, when that develops with another camera profile ([`AutoReader::ask_look`]).
+            look: Option<SourceRef>,
             /// The settings the photo is predicted to end with.
             d: Arc<DevelopSettings>,
             /// The other settings the commit will hold the Auto of: the import look, and the History step before the recipe.
@@ -224,10 +226,11 @@ impl ScanReader {
                 };
                 (from, profile.map(|(id, _)| id))
             });
+            let look = auto.ask_look(r);
             let auto = auto.ask(r).and_then(|(from, converts)| converts.then_some(from));
             if scan.is_some() || auto.is_some() {
                 let others = p.import_look.iter().cloned().chain(before_recipe).collect();
-                asked.push(Ask { i, scan, auto, d: p.develop.clone(), others });
+                asked.push(Ask { i, scan, auto, look, d: p.develop.clone(), others });
             }
         }
         // (a few files at once: each is a preview-size image until it is measured)
@@ -262,7 +265,10 @@ impl ScanReader {
                             };
                             let all: Vec<DevelopSettings> = std::iter::once(&a.d).chain(&a.others).map(with_scan).collect();
                             let refs: Vec<&DevelopSettings> = all.iter().collect();
-                            Some(AutoRead::new_for(src, &refs))
+                            let mut read = AutoRead::new_for(src, &refs);
+                            // (the look's read is only that: its failure leaves the look on the preset's numbers)
+                            read.look = a.look.as_ref().and_then(|l| l.load_source().ok()).map(|src| Box::new(AutoRead::new_for(src, &refs)));
+                            Some(read)
                         }
                         Err(e) => {
                             log::warn!("Auto white balance on imported photo {}: {e}", a.i);
