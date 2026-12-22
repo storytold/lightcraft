@@ -416,6 +416,20 @@ pub(crate) fn profiles_dir(s: &Session) -> Option<PathBuf> {
 /// earlier would stop registering.
 const MAX_CUBE_BYTES: u64 = 1 << 30;
 
+/// Most bytes of parsed colour tables a library keeps loaded when it opens (a 65-point table is 3.3 MiB, so some 300 of
+/// those, or thousands of 33-point ones); the profiles past it open unloaded, with a warning.
+const MAX_RETAINED_TABLE_BYTES: usize = 1 << 30;
+
+/// Whether a table of `samples` floats (three per entry) still fits the budget `retained` counts; adds it when it does.
+fn admit_table(retained: &mut usize, samples: usize) -> bool {
+    let next = retained.saturating_add(samples.saturating_mul(std::mem::size_of::<f32>()));
+    if next > MAX_RETAINED_TABLE_BYTES {
+        return false;
+    }
+    *retained = next;
+    true
+}
+
 /// A `.cube` file's text; the opened file must be a regular file within [`MAX_CUBE_BYTES`].
 fn read_cube(path: &Path) -> std::io::Result<String> {
     let b = lightcraft_catalog::safe_file::read_regular(path, MAX_CUBE_BYTES)?;
@@ -444,6 +458,7 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
     // one whole. Render jobs built before keep the snapshot they took.
     let mut catalogue = lightcraft_pipeline::imported::ImportedProfiles::default();
     let mut warnings = Vec::new();
+    let mut retained = 0usize;
     for p in &mut s.lut_profiles {
         if p.look.is_some() {
             // its settings are in the list; its colour table is read again from its file
@@ -462,7 +477,18 @@ pub fn register_all(s: &mut Session, profiles: Option<&Path>) -> Vec<String> {
             continue;
         }
         // a file that can't be read leaves the profile unloaded (nothing under its id)
-        let lut = read_cube(Path::new(&p.file)).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
+        let mut lut = read_cube(Path::new(&p.file)).ok().and_then(|t| lightcraft_pipeline::lut::Lut3d::parse_cube(&t).ok());
+        // Each stored reference holds its own parsed table, also when many ids name one file: a library's total is bounded
+        if let Some(table) = &lut
+            && !admit_table(&mut retained, table.data.len().saturating_mul(3))
+        {
+            warnings.push(format!(
+                "Profile “{}”: not loaded, the library's profiles already hold {} MiB of colour tables. Remove profiles you don't use.",
+                p.name,
+                MAX_RETAINED_TABLE_BYTES >> 20
+            ));
+            lut = None;
+        }
         p.publish(&mut catalogue, lut, None);
     }
     s.media.imported_profiles = catalogue;
@@ -918,5 +944,14 @@ mod tests {
             assert!(!super::windows_device_name(fine), "{fine}");
             assert_eq!(super::copy_stem(&format!("lut:{fine}"), super::LUT_PREFIX).as_deref(), Some(fine));
         }
+    }
+
+    #[test]
+    fn the_tables_a_library_keeps_loaded_have_a_total_limit() {
+        let mut retained = 0;
+        let each = super::MAX_RETAINED_TABLE_BYTES / 4 / 4;
+        assert!((0..4).all(|_| super::admit_table(&mut retained, each)), "tables up to the limit are kept");
+        assert!(!super::admit_table(&mut retained, 1), "the next one is not");
+        assert_eq!(retained, super::MAX_RETAINED_TABLE_BYTES);
     }
 }
