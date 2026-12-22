@@ -1,4 +1,4 @@
-use super::defaults::apply_import_defaults;
+use super::defaults::apply_import_defaults_with;
 use super::files::copy_into;
 use super::job::{CopyOutput, Prepared, PreparedItem, ReadyFile, RestoreCheck, RestorePaths, RestoreTarget, normalize_import_path, restore_stamp};
 use super::types::{BackupCopy, Duplicate, FileFacts, ImportOptions, ImportReport, Kept, Moved, NotMeasured, OnDeleted};
@@ -311,10 +311,10 @@ fn trashed_file_differs(photo: &Photo, hash: Option<&str>, check: Option<&Restor
 /// is made for another camera ([`crate::presets::kept_own_profile`], through the steps by
 /// [`crate::presets::still_kept`]), for the import's `keptOwnProfile`.
 pub(crate) fn start_from_file(s: &Session, p: &mut Photo, file: FileFacts, now: &str, kept: &mut bool) -> Option<crate::sidecar::SidecarData> {
-    let FileFacts { meta, captured, orientation, stated_orientation, sidecar, .. } = file;
+    let FileFacts { meta, captured, orientation, stated_orientation, sidecar, camera_detail, .. } = file;
     p.meta = meta;
     p.captured = captured;
-    *kept = apply_import_defaults(s, p);
+    *kept = apply_import_defaults_with(s, p, camera_detail.as_ref());
     let sc = sidecar.map(|sc| sc.resolve_label(&s.catalog)).filter(|sc| *sc != crate::sidecar::SidecarData::default())?;
     // the photo is upright as the file's own orientation turns it, when the file states one
     // (after the check above: an orientation alone isn't a sidecar that said something)
@@ -534,6 +534,7 @@ fn ready_duplicate(
             stated_orientation: ready.info.stated_orientation,
             sidecar: ready.sidecar,
             proraw_local_tone: ready.info.proraw_local_tone,
+            camera_detail: ready.info.camera_detail,
         })),
     }
 }
@@ -1057,6 +1058,7 @@ pub fn commit_batch(
                         stated_orientation: info.stated_orientation,
                         sidecar,
                         proraw_local_tone: info.proraw_local_tone,
+                        camera_detail: info.camera_detail,
                     },
                     &now,
                     &mut kept_own_profile,

@@ -441,7 +441,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     // Space held over a tool: the view's hand takes the pointer from it (#1895)
     crate::space_hand::interact(app, ui, canvas, (main_area, img_rect), split.then(|| (areas[0], before_img)));
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
-    let nav = navigator(app, ui, canvas, img_rect, id);
+    let nav = navigator(app, ui, (canvas, main_area), img_rect, id);
     // what is on screen isn't the render on its way (a stand-in, the last render after an edit,
     // a magnified frame under its window): say so once that has lasted a moment
     let coming = render_coming(app, shown, &windows, ViewMode { split, show_before, split_view });
@@ -746,7 +746,7 @@ fn prepare_ahead(app: &LightcraftApp) -> Prepare {
 /// built at least this big.
 fn note_loupe_edge(app: &mut LightcraftApp, canvas_long: f32, single: bool) {
     if single && matches!(app.ui.zoom, Zoom::Fit) && canvas_long.is_finite() && canvas_long >= 1.0 {
-        app.session.loupe_edge = canvas_long.ceil() as usize;
+        app.session.note_loupe_edge(canvas_long.ceil() as usize);
     }
 }
 

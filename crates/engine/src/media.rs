@@ -52,6 +52,7 @@ pub use source::{
     PreviewLoader, ProbeInfo, RENDER_CACHE_VERSION, RawDecode, ReducedLoader, SourceLevel, SourceRef, THUMB_SIZES, Twin, default_disk_cache_bytes,
     face_edge, thumb_bucket,
 };
+pub(crate) use source::{disk_cache_bytes, preview_extra_bytes};
 
 /// Inputs to the automatic film measurement besides the preview pixels.
 #[derive(Clone, Copy, PartialEq)]

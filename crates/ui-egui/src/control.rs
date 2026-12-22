@@ -509,6 +509,34 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
     None
 }
 
+/// Run the engine or UI command a request names, answering it at once or, for work that finishes on a worker
+/// thread, when that work ends.
+fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    let (id, params) = match command_request(req) {
+        Ok(command) => command,
+        Err(why) => return err(why),
+    };
+    if let Some(started) = on_worker(app, ctx, id, &params, req) {
+        return started;
+    }
+    if id == "photo.smartPreview" {
+        let started = smart_preview_status(app, &params, req.reply.clone());
+        ctx.request_repaint();
+        return started;
+    }
+    // a Redo of Convert to DNG that must read the DNG again first is answered when the redo is done or refused,
+    // not with `pending` before the catalog has changed (the task that checks the DNG takes the reply)
+    if id == "edit.redo" {
+        app.tasks.reply_later = Some(req.reply.clone());
+    }
+    let r = app.run(id, params);
+    ctx.request_repaint();
+    if app.tasks.reply_later.take().is_none() && id == "edit.redo" && r.is_ok() {
+        return Outcome::Later;
+    }
+    wrap(r)
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -517,23 +545,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
-        "engine.execute" | "ui.menu.invoke" | "command" | "engine.executeWithFileTypes" => {
-            let (id, params) = match command_request(req) {
-                Ok(command) => command,
-                Err(why) => return err(why),
-            };
-            if let Some(started) = on_worker(app, ctx, id, &params, req) {
-                return started;
-            }
-            if id == "photo.smartPreview" {
-                let started = smart_preview_status(app, &params, req.reply.clone());
-                ctx.request_repaint();
-                return started;
-            }
-            let r = app.run(id, params);
-            ctx.request_repaint();
-            wrap(r)
-        }
+        "engine.execute" | "ui.menu.invoke" | "command" | "engine.executeWithFileTypes" => execute(app, ctx, req),
         "engine.commands" => ok(all_commands(app)),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.menu.tree" => {
@@ -588,8 +600,16 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
             };
             let mut v = serde_json::to_value(&app.ui).unwrap_or_default();
             lightcraft_develop::presets::deep_merge(&mut v, p);
+            // a language named here is a choice: it ends the sync with the system's, unless the same request turns it on
+            if p.get("language").is_some()
+                && p.get("followSystemLanguage").is_none()
+                && let Some(fields) = v.as_object_mut()
+            {
+                fields.remove("followSystemLanguage");
+            }
             match serde_json::from_value::<crate::UiState>(v) {
                 Ok(mut u) => {
+                    u.resolve_language();
                     if let Some(refused) = ui_set_refusal(app, &u) {
                         return err(refused);
                     }

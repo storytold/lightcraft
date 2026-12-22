@@ -13,7 +13,8 @@
 //!   either the old or the complete new content is there — never a truncated mix. The content
 //!   goes to a new temp file in the same folder (unique name, `create_new`), is synced to disk and
 //!   renamed over the target; then the folder is synced (POSIX). Any failure removes the temp
-//!   file and leaves the target as it was.
+//!   file and leaves the target as it was. A volume that refuses macOS's full flush (an SMB share)
+//!   gets a plain `fsync` instead ([`sync_file`]).
 //! - [`write_atomic_nosync`] is the same temp file + rename without the two syncs, for
 //!   recreatable outputs only: a failed write still removes the temp file and leaves the target as
 //!   it was, but after a power cut the new file may be lost (on some file systems left empty) —
@@ -98,6 +99,11 @@ thread_local! {
     static NO_HARD_LINKS: Cell<bool> = const { Cell::new(false) };
     #[cfg(feature = "fault-injection")]
     static FALLBACK_PUBLISHES: Cell<u64> = const { Cell::new(0) };
+    #[cfg(all(test, unix))]
+    static NO_FULL_FLUSH: Cell<bool> = const { Cell::new(false) };
+    /// Plain `fsync` fallbacks on regular files (not folders: `sync_dir` uses `sync_file` too).
+    #[cfg(all(test, unix))]
+    static FILE_PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// How many file and folder syncs this module made **on the calling thread** (for tests: a
@@ -107,9 +113,50 @@ pub fn syncs_on_this_thread() -> u64 {
     SYNCS.with(Cell::get)
 }
 
-fn sync_file(f: &File) -> io::Result<()> {
+/// Flush `f` to disk, for a durable write. That is `sync_all`, which on macOS is `F_FULLFSYNC`
+/// (data written through the drive's cache). An SMB share mounted by macOS refuses it with ENOTSUP
+/// although a plain `fsync` works there (issue #6390): such a volume gets that `fsync`, the
+/// strongest flush it offers. Any other error, or a failing `fsync`, fails the sync.
+pub fn sync_file(f: &File) -> io::Result<()> {
     SYNCS.with(|c| c.set(c.get() + 1));
+    let r = full_flush(f);
+    #[cfg(unix)]
+    if let Err(e) = &r
+        && full_flush_unsupported(e)
+    {
+        return plain_fsync(f);
+    }
+    r
+}
+
+fn full_flush(f: &File) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    if NO_FULL_FLUSH.with(Cell::get) {
+        return Err(io::Error::from_raw_os_error(rustix::io::Errno::NOTSUP.raw_os_error()));
+    }
     f.sync_all()
+}
+
+/// The volume has no full flush: ENOTSUP (smbfs) or EOPNOTSUPP.
+#[cfg(unix)]
+fn full_flush_unsupported(e: &io::Error) -> bool {
+    use rustix::io::Errno;
+    e.raw_os_error().is_some_and(|n| n == Errno::NOTSUP.raw_os_error() || n == Errno::OPNOTSUPP.raw_os_error())
+}
+
+/// The POSIX `fsync` (std has none on macOS, where `sync_all` is `F_FULLFSYNC`).
+#[cfg(unix)]
+fn plain_fsync(f: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if f.metadata().is_ok_and(|m| m.is_file()) {
+        FILE_PLAIN_FSYNCS.with(|c| c.set(c.get() + 1));
+    }
+    loop {
+        match rustix::fs::fsync(f) {
+            Err(rustix::io::Errno::INTR) => continue,
+            r => return r.map_err(io::Error::from),
+        }
+    }
 }
 
 /// Fault injection for tests (in any crate): while the returned guard lives, every write made by
@@ -819,6 +866,31 @@ mod tests {
         publish_new_by_rename(&tmp, &dest, &|| {}).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"new");
         assert!(!tmp.exists());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A photo on an SMB share mounted by macOS (issue #6390): the share refuses the full flush
+    /// (`F_FULLFSYNC`: ENOTSUP), so the sidecar is flushed with a plain `fsync` and still written.
+    #[cfg(unix)]
+    #[test]
+    fn a_volume_without_a_full_flush_still_gets_durable_files() {
+        let d = temp("nofullflush");
+        let p = d.join("repro.xmp");
+        fs::write(&p, b"old").unwrap();
+        let file_fsyncs = || FILE_PLAIN_FSYNCS.with(Cell::get);
+        let before = file_fsyncs();
+        NO_FULL_FLUSH.with(|c| c.set(true));
+        let replaced = write_atomic(&p, b"new sidecar");
+        let after_replace = file_fsyncs();
+        let created = write_new(&d.join("repro.dng"), b"dng");
+        let after_create = file_fsyncs();
+        NO_FULL_FLUSH.with(|c| c.set(false));
+        replaced.unwrap();
+        created.unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"new sidecar");
+        assert_eq!(names(&d), vec!["repro.dng", "repro.xmp"], "no temp file left");
+        assert!(after_replace > before, "the replaced sidecar was flushed with fsync, not left unflushed");
+        assert!(after_create > after_replace, "the new file was flushed with fsync, not left unflushed");
         let _ = fs::remove_dir_all(&d);
     }
 

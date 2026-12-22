@@ -149,7 +149,7 @@ fn spelled(path: &Path) -> PathBuf {
 
 /// Returns whether `a` and `b` have equal or case-equivalent names in the same canonical parent folder
 /// and identify the same entry without following its link target ([`same_entry`]).
-fn same_link(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_link(a: &Path, b: &Path) -> bool {
     let (Some(x), Some(y)) = (a.file_name(), b.file_name()) else { return false };
     let folder = |p: &Path| p.parent().and_then(|p| std::fs::canonicalize(p).ok());
     let Some(holder) = folder(a) else { return false };
