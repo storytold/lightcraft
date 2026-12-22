@@ -2481,6 +2481,12 @@ impl Session {
         f
     }
 
+    /// The people named on faces in the photos of the source shown (an album, a folder, Picks…) that the filter bar's
+    /// other filters let through, with photo counts: whom the filter bar can narrow the view to.
+    pub fn people_in_view(&self) -> Vec<lightcraft_catalog::Person> {
+        self.catalog.people_in(&self.view_filter(self.source, &self.filter))
+    }
+
     /// Let go of what a held view kept: the view shows what matches now ([`Session::hold_view`]).
     pub fn refresh_view(&mut self) {
         self.base = None;

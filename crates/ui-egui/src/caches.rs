@@ -73,6 +73,9 @@ const READS_KEYWORDS: lightcraft_catalog::Aspects =
 
 const READS_PEOPLE: lightcraft_catalog::Aspects = READS_META.with(lightcraft_catalog::Aspects::ANALYSIS);
 
+/// The source shown (with the folder of a folder source) and the filters besides the people.
+pub(crate) type Shown = (lightcraft_engine::LibrarySource, Option<lightcraft_engine::Browse>, Option<String>, lightcraft_catalog::Filter);
+
 const READS_CAPTURED: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::CAPTURED);
 
 const READS_FLAG: lightcraft_catalog::Aspects = lightcraft_catalog::Aspects::PRESENCE.with(lightcraft_catalog::Aspects::FLAG);
@@ -227,6 +230,18 @@ impl Caches {
             _ => {
                 let t = std::sync::Arc::new(cat.people_in(&key));
                 self.people = Some((cat.revision, key, t.clone()));
+                t
+            }
+        }
+    }
+    /// [`lightcraft_engine::Session::people_in_view`], kept until the library, the source or another filter changes.
+    pub fn people_in_view(&mut self, s: &lightcraft_engine::Session) -> std::sync::Arc<Vec<lightcraft_catalog::Person>> {
+        let key = (s.source, s.browse.clone(), s.library_folder.clone(), s.filter.without_people());
+        match &self.people_in_view {
+            Some((r, k, t)) if *r == s.catalog.revision && *k == key => t.clone(),
+            _ => {
+                let t = std::sync::Arc::new(s.people_in_view());
+                self.people_in_view = Some((s.catalog.revision, key, t.clone()));
                 t
             }
         }

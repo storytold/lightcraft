@@ -67,7 +67,7 @@ pub(super) fn picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     }
     let interactive = state.open;
     // (counted only while the list is open)
-    let people = if interactive { app.caches.people(&app.session.catalog, &app.session.filter) } else { Default::default() };
+    let people = if interactive { app.caches.people_in_view(&app.session) } else { Default::default() };
     let mut next: Option<(Vec<String>, bool)> = None;
     let mut open = state.open;
     Popover::new(tr("People").to_owned(), Bind::bound(&mut open))

@@ -90,6 +90,20 @@ fn the_list_is_searched_by_typing_and_follows_the_other_filters() {
     assert!(text.contains("Bob (1)"), "one of Bob's two photos has five stars: {text}");
 }
 
+#[test]
+fn the_list_has_only_the_people_of_the_album_shown() {
+    let mut h = app(1900.0);
+    let album = h.app.session.execute("album.create", &json!({"name": "Two", "addSelected": false})).unwrap()["id"].clone();
+    h.app.session.execute("album.addPhotos", &json!({"id": album, "ids": [1, 4]})).unwrap();
+    ask(&mut h, "engine.execute", json!({"command": "library.source", "params": {"kind": "album", "id": album}}));
+    click(&mut h, "dropdown:filter-people");
+    assert_eq!(offered(&h), ["Ann Lee", "Cid"], "Bob is in no photo of the album");
+    let text = h.view.painted_text().join(" ");
+    assert!(text.contains("Ann Lee (1)"), "one of Ann Lee's two photos is in the album: {text}");
+    ask(&mut h, "engine.execute", json!({"command": "library.source", "params": {"kind": "all"}}));
+    assert_eq!(offered(&h), ["Ann Lee", "Bob", "Cid"]);
+}
+
 /// However wide the window and however long the names, the last control of the filter bar is on the bar.
 #[test]
 fn the_filter_bar_never_runs_off_its_end() {
