@@ -83,7 +83,8 @@ type Wake = Weak<mpsc::SyncSender<()>>;
 fn watch(ctx: &egui::Context, published: &Mutex<Option<Arc<Vec<u8>>>>, changes: &mpsc::Receiver<()>, wake: &Wake) {
     let mut file = crate::profile_file::Cached::default();
     let mut connection = None;
-    // The last path colord answered with. A passing error keeps checking it instead of dropping the profile.
+    // The last path colord answered with. A passing error keeps checking it instead of dropping the profile,
+    // unless the bus then can't be connected to again.
     let mut last_path: Option<PathBuf> = None;
     while wake.strong_count() > 0 {
         if connection.is_none() {
