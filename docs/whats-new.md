@@ -34,6 +34,8 @@
   are separate operations. If catalog removal unexpectedly fails after erasure, the error identifies
   the erased originals. `library.lastFailedTrashCommit` lists their IDs, paths and whether each record
   was removed. Neither Undo nor the system Trash can recover permanently erased files.
+- A home Trash that is a symbolic link you own is used where it leads, if that folder is yours and private
+  (or inside a private folder of yours). `files/`, `info/` and a disk's own Trash must not be links.
 - An external disk can use its own Trash even when the home Trash cannot be created. Moving files to
   the Trash is unavailable on Windows and in the browser.
 

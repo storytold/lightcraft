@@ -879,21 +879,35 @@ pub mod xdg {
         Ok(())
     }
 
-    /// Keep existing modes. A shared mode is safe only inside a private directory of ours.
-    fn home_dirs(bin: &Path, uid: u32) -> std::io::Result<()> {
+    /// The home Trash folder to use, made when missing. Keep existing modes. A shared mode is safe
+    /// only inside a private directory of ours. The home Trash itself may be a link that we own
+    /// (to keep the Trash on a bigger disk, say): the folder it leads to is then the Trash, and
+    /// must be ours and private, or inside a private folder of ours, like any other. A link of
+    /// someone else's, or one that leads nowhere, is refused. (`files/` and `info/` in it, and
+    /// a disk's own Trash, are never links.)
+    fn home_dirs(bin: &Path, uid: u32) -> std::io::Result<PathBuf> {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(bin)?;
-        check(bin, uid, Need::Ours)?;
+        let bin = match std::fs::symlink_metadata(bin) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if meta.uid() != uid {
+                    return Err(unsafe_dir(bin, "is a symbolic link that belongs to someone else, so it isn't used as the Trash"));
+                }
+                bin.canonicalize().map_err(|e| unsafe_dir(bin, &format!("is a symbolic link to a folder that can't be reached: {e}")))?
+            }
+            _ => bin.to_path_buf(),
+        };
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&bin)?;
+        check(&bin, uid, Need::Ours)?;
         for dir in bin.ancestors() {
             let meta = std::fs::symlink_metadata(dir)?;
             if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o022 != 0 {
                 return Err(unsafe_dir(dir, "does not protect the home Trash; make the Trash private"));
             }
             if meta.mode() & 0o077 == 0 {
-                return Ok(());
+                return Ok(bin);
             }
         }
-        Err(unsafe_dir(bin, "must be private"))
+        Err(unsafe_dir(&bin, "must be private"))
     }
 
     /// One folder of a disk's own Trash: made with mode 700 when missing (the parent first, one
@@ -1092,12 +1106,14 @@ pub mod xdg {
             }
             (top.join(format!(".Trash-{}", places.uid)), Some(top))
         };
-        let (files, info) = (bin.join("files"), bin.join("info"));
+        let (mut files, mut info) = (bin.join("files"), bin.join("info"));
         if home {
             // (a home Trash that can't be made is a failure, never "no Trash": the disk the home
-            // folder is on has one, it only needs putting right)
-            home_dirs(&bin, places.uid)
-                .and_then(|()| make(&files, places.uid, Need::Ours))
+            // folder is on has one, it only needs putting right; one that is a link of ours is
+            // used where it leads)
+            let bin = home_dirs(&bin, places.uid).map_err(|e| failed("the Trash can't be written to", e))?;
+            (files, info) = (bin.join("files"), bin.join("info"));
+            make(&files, places.uid, Need::Ours)
                 .and_then(|()| make(&info, places.uid, Need::Ours))
                 .map_err(|e| failed("the Trash can't be written to", e))?;
         } else {
@@ -1584,6 +1600,29 @@ mod tests {
         symlink(dir.0.join("photos"), places.home_trash.join("files")).unwrap();
         assert!(matches!(trash(&photo, &places), Err(BinError::Failed(_))));
         assert!(photo.exists());
+    }
+
+    /// A home Trash that is a link of ours is used where it leads; a link that leads nowhere is a
+    /// failure and nothing moves. The folders inside it are never links.
+    #[test]
+    fn a_home_trash_that_is_a_link_of_ours_is_used_where_it_leads() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, places) = scratch("home-linked");
+        let photo = dir.0.join("photos/a.jpg");
+        std::fs::write(&photo, "x").unwrap();
+        std::fs::create_dir_all(dir.0.join("data")).unwrap();
+        let elsewhere = dir.0.join("bigger");
+        // (a link that leads nowhere yet)
+        symlink(&elsewhere, &places.home_trash).unwrap();
+        let e = trash(&photo, &places);
+        assert!(matches!(e, Err(BinError::Failed(_))), "{e:?}");
+        assert!(photo.exists());
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let at = trash(&photo, &places).unwrap();
+        assert_eq!(at, elsewhere.join("files/a.jpg"));
+        assert!(!photo.exists() && elsewhere.join("info/a.jpg.trashinfo").exists());
+        assert!(std::fs::symlink_metadata(&places.home_trash).unwrap().file_type().is_symlink());
     }
 
     /// A home Trash that can't be written to is a failure to put right, never "no Trash": the
