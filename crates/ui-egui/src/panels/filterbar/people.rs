@@ -46,12 +46,7 @@ fn listed(people: &[lightcraft_catalog::Person], first: &[String], query: &str) 
 
 /// Filter by these people, any or `all` of them.
 fn choose(app: &mut LightcraftApp, names: &[String], all: bool) {
-    let mut patch = json!({"people": names, "peopleAll": all});
-    // one person is kept in `person`; a command can set it beside `people`, and then it stays
-    if app.session.filter.people.is_empty() {
-        patch["person"] = serde_json::Value::Null;
-    }
-    filter(app, patch);
+    filter(app, json!({"people": names, "peopleAll": all}));
 }
 
 pub(super) fn picker(app: &mut LightcraftApp, ui: &mut egui::Ui) {

@@ -68,6 +68,12 @@ pub(super) fn command_filter(command: &str, request: &Value, base: Option<&Filte
     if let Some(rules) = f.rule_set.as_mut() {
         rules.upgrade();
     }
+    // One person alone is kept in `person` ([`Filter::tidy_people`]), so a request that chooses the people anew replaces
+    // that one too, unless it sets `person` itself.
+    if request.get("people").is_some() && request.get("person").is_none() && base.is_some_and(|base| base.people.is_empty()) {
+        f.person = None;
+    }
+    f.tidy_people();
     Ok(f)
 }
 

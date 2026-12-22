@@ -244,7 +244,6 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut f = crate::cmd::filters::command_filter("library.filter", p, Some(&s.filter))?;
                 // a blank folder is no folder: no hidden "filters active" state
                 f.library_folder = f.library_folder.filter(|d| !d.trim().is_empty());
-                f.tidy_people();
                 if f.library_folder.is_some() && s.source == LibrarySource::LibraryFolder {
                     return Err(bad("library.filter", "a folder is already shown (library.source): show another source first"));
                 }

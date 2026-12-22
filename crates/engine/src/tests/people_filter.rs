@@ -78,3 +78,31 @@ fn a_preset_and_a_smart_album_keep_the_people_and_whether_all_are_needed() {
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn choosing_people_again_replaces_a_person_chosen_alone() {
+    let mut s = Session::new();
+    add_photos(&mut s);
+    assert_eq!(filter(&mut s, json!({"people": ["Ann"]})), [1, 2]);
+    assert_eq!(filter(&mut s, json!({"people": ["Bob"]})), [2, 3]);
+    assert_eq!(filter(&mut s, json!({"people": []})).len(), 5);
+    // a person asked for beside several others is a rule of its own, and stays
+    assert_eq!(filter(&mut s, json!({"person": "Ann", "people": ["Bob", "Cid"]})), [2]);
+    assert_eq!(filter(&mut s, json!({"people": []})), [1, 2]);
+    // the same for the rules of a smart album
+    let id = s.execute("album.createSmart", &json!({"name": "One", "rules": {"people": ["Ann"]}})).unwrap()["id"].clone();
+    let changed = s.execute("album.setRules", &json!({"id": id, "rules": {"people": ["Cid"]}})).unwrap();
+    assert_eq!(changed["count"], 1);
+}
+
+#[test]
+fn a_smart_album_made_from_rules_keeps_its_people_as_the_filter_does() {
+    let mut s = Session::new();
+    add_photos(&mut s);
+    let made = s.execute("album.createSmart", &json!({"name": "Ann", "rules": {"people": ["Ann ", " "]}})).unwrap();
+    let id = lightcraft_catalog::AlbumId(made["id"].as_u64().unwrap());
+    let rules = |s: &Session| s.catalog.album(id).unwrap().smart.as_deref().cloned().unwrap();
+    assert_eq!(rules(&s), lightcraft_catalog::Filter { person: Some("Ann".into()), ..Default::default() });
+    let all = s.execute("album.setRules", &json!({"id": id.0, "replace": true, "rules": {"people": [" "]}})).unwrap();
+    assert_eq!((all["count"].as_u64(), rules(&s)), (Some(5), Default::default()), "a blank name asks for nobody");
+}
