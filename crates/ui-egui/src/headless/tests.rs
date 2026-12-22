@@ -802,6 +802,23 @@ fn a_guessed_face_name_is_confirmed_in_one_click() {
     assert!(h.app.ui.name_edit.is_none(), "no name box is opened");
 }
 
+/// A guess on a face panned wholly out of the loupe offers no ✓ (its label is kept in view, where the ✓ would name a
+/// face the user cannot see), so neither a click nor the keyboard reaches one; a face partly in view keeps its ✓.
+#[test]
+fn a_face_out_of_view_offers_no_confirm_button() {
+    let t = Duration::from_secs(10);
+    let (mut h, _) = loupe_with_a_guess([1400.0, 900.0], lightcraft_geom::Rect { x0: 0.6, y0: 0.3, x1: 0.8, y1: 0.6 }, "Ann");
+    let offered = |h: &mut Headless, x: f64| {
+        h.request("ui.set", json!({"zoom": {"percent": 400}, "pan": [x, 0.45]}), t);
+        h.settle(SETTLE);
+        let w = h.request("ui.widgets", json!({"filter": "regionConfirm:0"}), t);
+        w["result"].as_array().is_some_and(|a| !a.is_empty())
+    };
+    // (left of the face, and with the face's left edge at the middle of the loupe)
+    assert!(!offered(&mut h, 0.1), "no ✓ for a face out of view");
+    assert!(offered(&mut h, 0.6), "a face partly in view keeps its ✓");
+}
+
 /// A confirmation the engine refuses (a name it will not take) says so instead of doing nothing.
 #[test]
 fn a_refused_face_name_confirmation_is_shown() {

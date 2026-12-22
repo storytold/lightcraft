@@ -279,8 +279,11 @@ fn layout_labels(
                 (None, None) if is_face && !dragging => (crate::i18n::tr("Add name").to_string(), Color32::from_gray(150), 190, true),
                 _ => return None,
             };
+            // (no ✓ for a face wholly out of view: its label is kept in view, where
+            // the ✓ would name a face the user cannot see)
+            let seen = boxes[index].1.intersects(clip);
             let confirm = match (&r.name, hint.and_then(|h| h.suggestion.as_ref())) {
-                (None, Some((n, _))) if is_face && !dragging => Some(n.clone()),
+                (None, Some((n, _))) if is_face && !dragging && seen => Some(n.clone()),
                 _ => None,
             };
             // a guess wider than the view is cut short with …, so its label and ✓ stay in view; the ✓ still gives the
