@@ -587,31 +587,28 @@ fn set_develop_is_one_change_or_none() {
     assert_eq!(light(&b), edited, "one undo step");
 }
 
-/// An app from before `develop.merge` took `values` would apply only the settings, so nothing is sent to it.
+/// A refused `values` + `settings` call writes nothing, keeps the selection and leaves a slider drag open.
 #[test]
-fn set_develop_refuses_both_parts_for_an_app_that_would_drop_the_values() {
-    struct Older(Headless);
-    impl Backend for Older {
-        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
-            let mut r = self.0.call(method, params)?;
-            if method == "engine.commands" {
-                r.as_array_mut().into_iter().flatten().for_each(|c| c["params"] = json!("{settings, label?}"));
-            }
-            Ok(r)
-        }
-        fn has_ui(&self) -> bool {
-            false
-        }
-        fn describe(&self) -> String {
-            "older".into()
-        }
-    }
-    let mut b = Older(Headless::demo());
-    let first = b.0.session.visible_cloned()[0];
-    let before = b.0.session.develop_of(first).unwrap().light.contrast;
-    let r = call_tool(&mut b, "set_develop", &json!({"id": first.0, "values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": 20}}}));
+fn a_refused_set_develop_leaves_the_selection_and_an_open_drag() {
+    let mut b = Headless::demo();
+    let photos = b.session.visible_cloned();
+    let (first, second) = (photos[0], photos[1]);
+    b.call("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}})).unwrap();
+    let before = b.session.develop_of(second).unwrap();
+    let both = json!({"id": second.0, "values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": 20}}});
+    let bad = json!({"id": second.0, "values": {"light.exposure": 1.25}, "settings": {"light": {"contrast": "much"}}});
+    let r = call_tool(&mut b, "set_develop", &bad);
     assert!(r.is_error, "{r:?}");
-    assert_eq!(b.0.session.develop_of(first).unwrap().light.contrast, before);
+    b.session.begin_interaction("Exposure").unwrap();
+    let r = call_tool(&mut b, "set_develop", &both);
+    assert!(r.is_error, "{r:?}");
+    assert!(b.session.interaction.is_some());
+    assert_eq!(b.session.active(), Some(first));
+    assert_eq!(b.session.develop_of(second).unwrap(), before);
+    b.session.cancel_interaction().unwrap();
+    let r = call_tool(&mut b, "set_develop", &both);
+    assert!(!r.is_error, "{r:?}");
+    assert_eq!(b.session.active(), Some(second));
 }
 
 #[test]

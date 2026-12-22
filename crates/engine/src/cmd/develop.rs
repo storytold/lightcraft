@@ -17,6 +17,49 @@ fn active(s: &Session, c: &str) -> Result<PhotoId> {
     s.active().ok_or_else(|| bad(c, "no active photo"))
 }
 
+/// `develop.merge` on photo `id`, with the slider values `vals` set first: checked together, written once.
+/// `select`: make `id` the selection once every check has passed.
+fn merge_into(s: &mut Session, p: &Value, cmd: &str, id: PhotoId, vals: &[(String, f64)], select: bool) -> Result<Value> {
+    let partial = p.get("settings").cloned().ok_or_else(|| bad(cmd, "missing settings"))?;
+    let label = edit_label(p, cmd)?.to_string();
+    // the camera rule `develop.profile` keeps: a profile made for another camera than this photo's is refused,
+    // naming both cameras (it would render as no profile here)
+    if let Some(why) = partial.get("profile").and_then(|g| g.get("id")).and_then(Value::as_str).and_then(|pid| s.profile_misfit(pid, id)) {
+        return Err(bad(cmd, why));
+    }
+    let info = s.source_info(id);
+    let before = s.develop_of(id).unwrap_or_default();
+    let mut base = (*before).clone();
+    if !vals.is_empty() {
+        apply_values(vals, &mut base, &info, crop_dims(s, id));
+        // values that change a scan's conversion get its Auto worked out now, so the settings merge over it
+        if base.wb.mode == WbMode::Auto
+            && !super::converts_alike(&before, &base)
+            && let Err(e) = s.refresh_auto_wb(id, &before, &mut base)
+        {
+            log::warn!("Auto white balance on photo {}: {e}", id.0);
+        }
+    }
+    let mut d = merge_settings_for_photo(&base, &partial, &info).map_err(|e| bad(cmd, e.to_string()))?;
+    // (a changed balance choice without a measurement of its own measures the scan again)
+    super::negative::measure_for_choice(s, id, &base, &mut d, &partial, cmd)?;
+    if select {
+        s.execute("library.select", &serde_json::json!({"ids": [id.0], "active": id.0}))?;
+    }
+    // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
+    s.names_wb = wb_partial_names_a_field(&partial) || vals.iter().any(|(k, _)| k.starts_with("wb."));
+    // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
+    // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
+    // Auto, worked out by the commit
+    let numbers_only = partial.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
+    if numbers_only && base.wb.mode == WbMode::Auto && super::converts_alike(&base, &d) {
+        s.set_develop_with_wb_numbers(id, d, &label)?;
+    } else {
+        s.set_develop(id, d, &label)?;
+    }
+    ok()
+}
+
 /// Modify the active photo's settings with `f` and commit (or preview during an interaction).
 pub(super) fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettings) -> Result<()>) -> Result<Value> {
     edit_naming_wb(s, c, label, false, f)
@@ -638,46 +681,32 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         }),
+        cmd!("develop.merge", "Apply Settings JSON", [], None, "{settings: partial DevelopSettings JSON, label?}", has_active, |s, p| {
+            let id = active(s, "develop.merge")?;
+            merge_into(s, p, "develop.merge", id, &[], false)
+        }),
+        // a command of its own, so an app too old to take `values` refuses the call instead of dropping them (#5727)
         cmd!(
-            "develop.merge",
+            "develop.setAndMerge",
             "Apply Settings JSON",
             [],
             None,
-            "{settings: partial DevelopSettings JSON, values?: {controlId: number} (set first, in the same undo step), label?}",
-            has_active,
+            "{id?: photo (then selected), values: {controlId: number} (set first), settings: partial DevelopSettings JSON, label?} — one undo step; refused while a slider drag is open",
+            always,
             |s, p| {
-                let partial = p.get("settings").cloned().ok_or_else(|| bad("develop.merge", "missing settings"))?;
-                let label = edit_label(p, "develop.merge")?.to_string();
-                let id = active(s, "develop.merge")?;
-                // the camera rule `develop.profile` keeps: a profile made for another camera than this photo's is refused,
-                // naming both cameras (it would render as no profile here)
-                if let Some(why) = partial.get("profile").and_then(|g| g.get("id")).and_then(Value::as_str).and_then(|pid| s.profile_misfit(pid, id))
-                {
-                    return Err(bad("develop.merge", why));
+                const CMD: &str = "develop.setAndMerge";
+                let named = super::photo_id(p, CMD)?;
+                let id = match named {
+                    Some(id) if s.catalog.photo(id).is_some() => id,
+                    Some(id) => return Err(bad(CMD, format!("no such photo {}", id.0))),
+                    None => active(s, CMD)?,
+                };
+                // during a drag the edit would be a preview, lost if the drag is cancelled
+                if s.interaction.is_some() {
+                    return Err(bad(CMD, "a slider drag is open: end or cancel it first"));
                 }
-                let info = s.source_info(id);
-                let before = s.develop_of(id).unwrap_or_default();
-                // slider values given with the settings are set first: checked together, written once (#5727)
-                let vals = if p.get("values").is_some_and(|v| !v.is_null()) { control_values(p, "develop.merge")? } else { Vec::new() };
-                let mut base = (*before).clone();
-                if !vals.is_empty() {
-                    apply_values(&vals, &mut base, &info, crop_dims(s, id));
-                }
-                let mut d = merge_settings_for_photo(&base, &partial, &info).map_err(|e| bad("develop.merge", e.to_string()))?;
-                // (a changed balance choice without a measurement of its own measures the scan again)
-                super::negative::measure_for_choice(s, id, &base, &mut d, &partial, "develop.merge")?;
-                // (a white balance the merge names is asked for, also during a drag: see `edit_naming_wb`)
-                s.names_wb = wb_partial_names_a_field(&partial) || vals.iter().any(|(k, _)| k.starts_with("wb."));
-                // a partial that names white balance numbers but no mode on a photo already on Auto sets those numbers
-                // (Auto keeps its mode and reads them back); a partial that names Auto, or brings it, is the photo's own
-                // Auto, worked out by the commit
-                let numbers_only = partial.get("wb").and_then(Value::as_object).is_some_and(|w| !w.contains_key("mode"));
-                if numbers_only && base.wb.mode == WbMode::Auto && super::converts_alike(&before, &d) {
-                    s.set_develop_with_wb_numbers(id, d, &label)?;
-                } else {
-                    s.set_develop(id, d, &label)?;
-                }
-                ok()
+                let vals = control_values(p, CMD)?;
+                merge_into(s, p, CMD, id, &vals, named.is_some())
             }
         ),
         cmd!("develop.reset", "Reset Edits", ["Photo"], Some("Cmd+Shift+R"), "{ids?}", has_selection, |s, p| {

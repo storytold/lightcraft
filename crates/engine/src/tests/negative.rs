@@ -592,6 +592,18 @@ mod auto_wb_follows {
         (s, id)
     }
 
+    /// #5727: values are set first, settings second, so white balance numbers given with a value that changes the
+    /// conversion of a scan on Auto are the ones kept.
+    #[test]
+    fn set_and_merge_keeps_the_numbers_given_with_a_conversion_value() {
+        let mut s = converted();
+        s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+        s.execute("develop.setAndMerge", &json!({"values": {"negative.temp": 20}, "settings": {"wb": {"temp": 7000, "tint": 20}}})).unwrap();
+        let d = s.develop_of(s.active().unwrap()).unwrap();
+        assert_eq!((d.negative.temp, d.wb.temp, d.wb.tint), (20.0, 7000.0, 20.0));
+        assert_eq!(d.wb.mode, lightcraft_develop::WbMode::Auto);
+    }
+
     /// The balance choice alone does not change the positive: the measurement it made does. Stored
     /// without a measurement, a change of it leaves Auto alone (the photo is unreadable, so a
     /// refresh attempt would be named).
