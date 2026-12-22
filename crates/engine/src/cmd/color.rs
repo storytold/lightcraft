@@ -145,6 +145,8 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                 if pts.is_empty() {
                     *pts = vec![Point::new(0.0, 0.0), Point::new(1.0, 1.0)];
                 }
+                // (stored points may be in any order; the curve sorts its own copy, and neighbours are found by position)
+                pts.sort_by(|a, b| a.x.total_cmp(&b.x));
                 let curve = MonotoneCurve::new(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
                 let dy = delta / 255.0;
                 let (i, was) = match pts.iter().position(|q| (q.x - v).abs() < 0.03) {

@@ -116,6 +116,7 @@ fn targeted_adjustment_never_drives_a_point_past_its_neighbour() {
     for w in m.windows(2) {
         assert!(w[1].y >= w[0].y - 1e-9, "the tones turn round: {m:?}");
     }
+    assert!((m[1].y - n).abs() < 1e-9, "the drag takes the point up to its neighbour: {m:?}");
 }
 
 #[test]
@@ -129,10 +130,27 @@ fn targeted_adjustment_leaves_a_point_already_past_its_neighbour_where_it_is() {
     s.execute("develop.curve", &json!({"channel": "master", "points": pts})).unwrap();
     s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 1})).unwrap();
     let m = active_dev(&s).curve.master;
-    // Up a little, not snapped down to its neighbour.
-    assert!((m[1].y - 0.9).abs() < 0.01, "{m:?}");
+    // No further up, and not snapped down to its neighbour.
+    assert!((m[1].y - 0.9).abs() < 1e-9, "{m:?}");
     s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": -60})).unwrap();
-    assert!((active_dev(&s).curve.master[1].y - (0.9 + 1.0 / 255.0 - 60.0 / 255.0)).abs() < 0.01);
+    assert!((active_dev(&s).curve.master[1].y - (0.9 - 60.0 / 255.0)).abs() < 1e-9);
+}
+
+/// `develop.merge` stores points in the order given: the neighbours are the next ones along the curve all the same.
+#[test]
+fn targeted_adjustment_finds_the_neighbours_of_unsorted_points() {
+    let mut s = demo();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 0})).unwrap();
+    let x0 = active_dev(&s).curve.master.iter().find(|q| q.x > 0.01 && q.x < 0.99).map(|q| q.x).unwrap();
+    s.execute("develop.reset", &json!({})).unwrap();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.curve.master = [(0.0, 0.0), (1.0, 1.0), (x0, 0.5), ((x0 + 1.0) / 2.0, 0.6)].map(|(x, y)| lightcraft_geom::Point::new(x, y)).to_vec();
+    s.set_develop(id, d, "Unsorted").unwrap();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": -25.5})).unwrap();
+    let m = active_dev(&s).curve.master;
+    let p = m.iter().find(|q| (q.x - x0).abs() < 1e-6).unwrap();
+    assert!((p.y - 0.4).abs() < 1e-9, "{m:?}");
 }
 
 #[test]
