@@ -428,8 +428,7 @@ fn assert_common_geometry_fields(s: &DevelopSettings) {
     assert_eq!((c.rect.x0, c.rect.y0, c.rect.x1, c.rect.y1, c.angle), (0.05, 0.1, 0.8, 0.9, 1.5));
 }
 
-/// A sidecar curve with a `NaN` or `inf` point (Rust's `parse` reads both) is not a curve:
-/// it is left out, rather than stored with a point the curve editor can't place.
+/// A two-point curve on the diagonal is no curve only when it runs from corner to corner.
 #[test]
 fn a_straight_curve_is_kept_when_its_ends_are_moved_in() {
     let read = |a: &str, b: &str| {
@@ -440,6 +439,8 @@ fn a_straight_curve_is_kept_when_its_ends_are_moved_in() {
     assert_eq!(read("51, 51", "204, 204"), json!([{"x": 0.2, "y": 0.2}, {"x": 0.8, "y": 0.8}]));
 }
 
+/// A sidecar curve with a `NaN` or `inf` point (Rust's `parse` reads both) is not a curve:
+/// it is left out, rather than stored with a point the curve editor can't place.
 #[test]
 fn curves_with_non_finite_points_are_left_out() {
     for bad in ["NaN, 0", "64, inf", "-inf, 3"] {
