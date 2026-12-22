@@ -290,10 +290,36 @@ mod tests {
             captured: None,
         };
         let plan =
-            plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![old, new] }, dir.0.join("moved").to_str().unwrap()).unwrap();
+            plan_find_missing(&FindSnapshot { library: 0, revision: 0, photos: vec![old, new], only: None }, dir.0.join("moved").to_str().unwrap())
+                .unwrap();
         let found: Vec<(PhotoId, bool)> = plan.found.iter().map(|f| (f.id, f.verified)).collect();
         assert_eq!(found, vec![(PhotoId(2), true)], "{plan:?}");
         assert_eq!(plan.missing, 1, "the old photo stays missing: {plan:?}");
+    }
+
+    /// A search for some photos only: another missing photo with the same content, earlier in the catalog, takes no
+    /// file from them, and a file with only a photo's name and size is not taken for it.
+    #[test]
+    fn a_search_for_some_photos_gives_only_them_files_and_only_by_content() {
+        let dir = Scratch(std::env::temp_dir().join(format!("lc-find-only-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        let moved = dir.0.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join("a.png"), b"the same pixels").unwrap();
+        std::fs::write(moved.join("b.png"), b"other pixels").unwrap();
+        let photo = |id: u64, name: &str, bytes: &[u8]| FindCandidate {
+            id: PhotoId(id),
+            path: dir.0.join("gone").join(name).to_string_lossy().into_owned(),
+            size: bytes.len() as u64,
+            hash: Some(lightcraft_preview::hash_bytes(bytes).to_string()),
+            captured: None,
+        };
+        let photos = vec![photo(1, "a.png", b"the same pixels"), photo(2, "copy.png", b"the same pixels"), photo(3, "b.png", b"OTHER PIXELS")];
+        let snapshot = FindSnapshot { library: 0, revision: 0, photos, only: Some([PhotoId(2), PhotoId(3)].into()) };
+        let plan = plan_find_missing(&snapshot, moved.to_str().unwrap()).unwrap();
+        let found: Vec<(PhotoId, bool)> = plan.found.iter().map(|f| (f.id, f.verified)).collect();
+        assert_eq!(found, vec![(PhotoId(2), true)], "{plan:?}");
+        assert_eq!((plan.missing, plan.ambiguous.len()), (2, 0), "the other two stay missing: {plan:?}");
     }
 }
 
@@ -315,12 +341,20 @@ pub struct FindSnapshot {
     library: u64,
     revision: u64,
     photos: Vec<FindCandidate>,
+    /// The only photos a file is looked for, by content alone ([`FindSnapshot::relink_only`]).
+    only: Option<HashSet<PhotoId>>,
 }
 
 impl FindSnapshot {
     /// Restrict the search to a folder without losing the snapshot revision.
     pub fn retain(&mut self, keep: impl FnMut(&FindCandidate) -> bool) {
         self.photos.retain(keep);
+    }
+
+    /// Look for the files of `ids` only, and take a file only when its content is read and is the photo's. The other
+    /// photos stay in the snapshot: their files are still not used, but a missing one gets no file that `ids` could have.
+    pub fn relink_only(&mut self, ids: HashSet<PhotoId>) {
+        self.only = Some(ids);
     }
 }
 
@@ -341,7 +375,7 @@ pub fn find_candidates(s: &Session) -> FindSnapshot {
             })
         })
         .collect();
-    FindSnapshot { library: s.library_generation(), revision: s.catalog.revision, photos }
+    FindSnapshot { library: s.library_generation(), revision: s.catalog.revision, photos, only: None }
 }
 
 /// How a missing photo's file was recognised.
@@ -497,7 +531,8 @@ fn name_key(path: &str) -> String {
 /// Rules 1 and 2 run for every photo before rule 3: a file a photo's content confirms is that
 /// photo's, even when another photo with the same name and no size or hash on record comes first
 /// (camera file counters wrap, so an old and a new photo can share a name). Files that are already
-/// some photo's original, or that another photo was just matched with, are not used.
+/// some photo's original, or that another photo was just matched with, are not used. A snapshot limited to some photos
+/// ([`FindSnapshot::relink_only`]) gives files to those alone, and by rules 1 and 2 only.
 pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::Result<FindPlan, String> {
     if !Path::new(folder).is_dir() {
         return Err(format!("{folder}: not a folder"));
@@ -511,6 +546,9 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
     if lost.is_empty() {
         return Ok(plan);
     }
+    let gone = lost.len();
+    let only = snapshot.only.as_ref();
+    let lost: Vec<&FindCandidate> = lost.into_iter().filter(|c| only.is_none_or(|ids| ids.contains(&c.id))).collect();
     let in_use: HashSet<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
     // file name (lower case) → candidate paths; size → paths (filled lazily)
     let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
@@ -569,7 +607,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
         let mut hit = confirmed;
         // 3. same name and size only (no hash, or the file was edited in place): one candidate
         //    is taken, several are ambiguous and skipped rather than guessed
-        if hit.is_none() {
+        if hit.is_none() && only.is_none() {
             let size = c.size;
             let named: Vec<&String> = by_name
                 .get(&name_key(&c.path))
@@ -595,7 +633,7 @@ pub fn plan_find_missing(snapshot: &FindSnapshot, folder: &str) -> std::result::
             verified_hash: if verified { c.hash.clone() } else { None },
         });
     }
-    plan.missing = lost.len() - plan.found.len();
+    plan.missing = gone - plan.found.len();
     Ok(plan)
 }
 

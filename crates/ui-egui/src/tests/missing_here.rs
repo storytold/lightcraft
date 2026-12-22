@@ -118,3 +118,23 @@ fn the_offer_goes_when_the_missing_file_comes_back() {
     assert!(h.step_until(again, |h| !offered(h)), "there again");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The file here is replaced after the note counted it, by another picture of its name and size: Relink reads the file
+/// again and leaves the photo missing.
+#[test]
+fn relink_leaves_the_photo_when_the_file_here_was_replaced() {
+    let (mut h, dir, old, new) = library("missing-replaced", 1);
+    let a = h.app.session.catalog.photos().find(|p| p.file_name == "p0.png").map(|p| p.id).unwrap();
+    std::fs::rename(old.join("p0.png"), new.join("p0.png")).unwrap();
+    exec(&mut h, "library.browse", json!({"path": new.to_string_lossy()}));
+    let again = lightcraft_engine::availability::RECHECK * 3;
+    assert!(h.step_until(again, offered), "the moved one is offered");
+    let size = std::fs::metadata(new.join("p0.png")).unwrap().len();
+    std::fs::write(new.join("p0.png"), vec![7u8; size as usize]).unwrap();
+    let r = h.request("ui.clickWidget", json!({"id": "button:relinkMissingHere"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.step_until(T, |h| h.app.ui.last_find_missing.is_some()), "the search ends");
+    let lightcraft_catalog::Source::File { path } = &h.app.session.catalog.photo(a).unwrap().source else { panic!("a file") };
+    assert!(std::path::Path::new(path).starts_with(&old), "{path}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

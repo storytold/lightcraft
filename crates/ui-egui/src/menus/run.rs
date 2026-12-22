@@ -2698,8 +2698,8 @@ fn find_missing_within(p: &Value) -> Result<Option<String>, String> {
     }
 }
 
-/// `file.findMissing {ids?}`: the only photos relinked, if given (the folder bar's Relink: the photos it counted). The
-/// others are still in the search, so a file another photo uses is never taken.
+/// `file.findMissing {ids?}`: the only photos relinked, if given (the folder bar's Relink: the photos it counted), each
+/// to a file whose content is the photo's. A file another photo uses is still never taken.
 fn find_missing_ids(p: &Value) -> Result<Option<std::collections::HashSet<lightcraft_catalog::PhotoId>>, String> {
     match p.get("ids") {
         None | Some(Value::Null) => Ok(None),
@@ -2855,6 +2855,9 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
     if let Some(within) = within {
         candidates.retain(|candidate| lightcraft_catalog::query::folder_within(&candidate.path, &within));
     }
+    if let Some(only) = only {
+        candidates.relink_only(only);
+    }
     #[cfg(test)]
     let test_delay = app.ui.find_missing_test_delay;
     let work = move || {
@@ -2862,14 +2865,7 @@ fn file_find_missing_command(app: &mut LightcraftApp, id: &str, p: &Value) -> Re
         if let Some(d) = test_delay {
             std::thread::sleep(d);
         }
-        let mut plan = lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)?;
-        if let Some(only) = &only {
-            let before = plan.found.len();
-            plan.found.retain(|f| only.contains(&f.id));
-            plan.ambiguous.retain(|a| only.contains(&a.id));
-            plan.missing += before - plan.found.len();
-        }
-        Ok(plan)
+        lightcraft_engine::cmd::missing::plan_find_missing(&candidates, &folder)
     };
     app.ui.last_find_missing = None;
     app.ui.last_find_missing_result = None;
