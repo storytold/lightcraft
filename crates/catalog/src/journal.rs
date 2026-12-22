@@ -97,7 +97,7 @@
 //! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
 //! | 27 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
-//! | 28 | ISO country code of a photo | `Meta.country_code` |
+//! | 28 | ISO country code of a photo | `Meta.country_code`, `Op::SetCountryCode` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -1225,6 +1225,7 @@ impl Journal {
                 Op::SetDngOrigin { .. } if origin => return true,
                 Op::AddPhoto { photo } if origin && photo.dng_origin.is_some() => return true,
                 Op::AddPhoto { photo } if code && !photo.meta.country_code.is_empty() => return true,
+                Op::SetCountryCode { .. } if code => return true,
                 Op::SetMeta { meta, .. } if code && !meta.country_code.is_empty() => return true,
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
                 Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,

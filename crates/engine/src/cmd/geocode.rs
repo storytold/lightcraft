@@ -214,20 +214,18 @@ fn apply_fill(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if meta != ph.meta {
-            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+            // (a code alone makes no sidecar: Op::set_meta)
+            ops.push(Op::set_meta(ph, meta));
         }
     }
     let changed = ops.len();
     let job_id = job.id;
-    // (a code only the library holds, on a photo whose text was complete, makes no sidecar)
-    let library_only = s.library_only_changes(&ops, &[]);
     if changed > 0
         && let Err(e) = s.commit("Fill locations in view", Op::Batch { ops })
     {
         s.place_names.last_fill = Some(json!({"job":job_id,"saved":false,"error":e.to_string()}));
         return Err(e);
     }
-    s.exempt_from_auto_write(library_only);
     // (whether it reached the library is known only once the command's write is done: metadata.pumpLocations says)
     s.place_names.last_fill = Some(json!({"job":job_id,"changed":changed,"total":total}));
     Ok(json!({"complete":true,"changed":changed,"total":total,"job":job_id}))
@@ -253,6 +251,11 @@ impl FillJob {
                     if *empty && !value.trim().is_empty() {
                         self.typed.insert((*id, i));
                     }
+                }
+            }
+            Op::SetCountryCode { id, code } => {
+                if self.empty.get(id).is_some_and(|was| was[3]) && !code.trim().is_empty() {
+                    self.typed.insert((*id, 3));
                 }
             }
             Op::Batch { ops } => {
@@ -434,7 +437,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         let mut meta = ph.meta.clone();
         fill(&mut meta, &place, overwrite);
         if meta != ph.meta {
-            ops.push(Op::SetMeta { id: *id, meta: Box::new(meta) });
+            ops.push(Op::set_meta(ph, meta));
         }
         let mut entry = json!({"id": id.0, "place": place});
         if let Some(city) = nearest_city {
@@ -445,9 +448,7 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
     drop(task);
     let changed = ops.len();
     if !bool_or(p, "dryRun", false) && changed > 0 {
-        let library_only = s.library_only_changes(&ops, &[]);
         s.commit("Reverse Geocode", Op::Batch { ops })?;
-        s.exempt_from_auto_write(library_only);
     }
     Ok(json!({"looked": todo.len(), "found": found.len(), "changed": changed, "photos": found, "attribution": GEONAMES_ATTRIBUTION}))
 }
@@ -602,7 +603,8 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
             gps_owned += usize::from(!s.gps_edited.contains(&id));
         }
         if meta != ph.meta {
-            ops.push(Op::SetMeta { id, meta: Box::new(meta) });
+            // (a position applied is written to the sidecar even when the library already holds it)
+            ops.push(if applied { Op::SetMeta { id, meta: Box::new(meta) } } else { Op::set_meta(ph, meta) });
         } else if applied && s.xmp.auto_write {
             // nothing to change in the library, but its sidecar may hold another position
             unchanged.push(Op::SetMeta { id, meta: Box::new(meta) });
@@ -626,9 +628,7 @@ fn apply_place(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if changed > 0 {
         ops.extend(unchanged);
-        let library_only = s.library_only_changes(&ops, &owned);
         s.commit("Apply Place", Op::Batch { ops })?;
-        s.exempt_from_auto_write(library_only);
     } else if !unchanged.is_empty() {
         // (logged for the automatic sidecar write, with no undo step that would undo nothing)
         s.apply_system(Op::Batch { ops: unchanged })?;
@@ -875,6 +875,36 @@ mod tests {
         photo.local = true;
         photo.meta.gps = gps;
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+
+    /// Fill Location adds only the code to a photo whose text is complete: its sidecar is left alone, undone and redone
+    /// too, also when the photo's position is LightCraft's.
+    #[test]
+    fn a_fill_of_the_code_alone_leaves_the_sidecar_through_undo_and_redo() {
+        let dir = dataset("code-alone");
+        let src = crate::tests_xmp::temp_dir("fill-code-alone");
+        let file = src.join("a.jpg");
+        std::fs::write(&file, b"x").unwrap();
+        let mut s = Session::new().with_fs();
+        view_photo(&mut s, 1, &file.to_string_lossy(), None);
+        s.source = crate::LibrarySource::Folder;
+        s.browse = Some(crate::Browse { path: src.to_string_lossy().to_string(), subfolders: true });
+        s.execute("library.select", &json!({"ids": [1]})).unwrap();
+        let text = json!({"ids": [1], "gps": [48.86, 2.34], "city": "Paris", "state": "Île-de-France", "country": "France"});
+        s.execute("photo.setMeta", &text).unwrap();
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.execute("metadata.reverseGeocode", &json!({"ids": [1], "dataset": dir})).unwrap();
+        let code = |s: &Session| s.catalog.photo(PhotoId(1)).unwrap().meta.country_code.clone();
+        assert_eq!(code(&s), "FR");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(code(&s), "");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(code(&s), "FR");
+        assert!(!src.join("a.xmp").exists(), "no sidecar is written for a code it cannot carry");
+        s.execute("photo.setMeta", &json!({"ids": [1], "title": "T"})).unwrap();
+        assert!(src.join("a.xmp").exists(), "other text still writes it");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&src);
     }
 
     /// A country code typed during a Fill view and then cleared stays cleared; an untouched empty one is filled.

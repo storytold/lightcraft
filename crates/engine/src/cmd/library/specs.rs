@@ -1105,15 +1105,14 @@ pub fn specs() -> Vec<CommandSpec> {
                         if !removed.is_empty() {
                             m.keywords.retain(|x| !removed.contains(&clean(x).to_lowercase()));
                         }
-                        ops.push(Op::SetMeta { id, meta: Box::new(m) });
+                        // (a position given is written to the sidecar even when the library already holds it)
+                        ops.push(if country_code.is_some() && gps.is_none() { Op::set_meta(ph, m) } else { Op::SetMeta { id, meta: Box::new(m) } });
                     }
                     let n = ops.len();
                     if n == 0 {
                         return Ok(json!({"changed": 0}));
                     }
-                    let library_only = s.library_only_changes(&ops, &owned);
                     s.commit("Edit Info", Op::Batch { ops })?;
-                    s.exempt_from_auto_write(library_only);
                     // marked once the commit landed (a refused one marks nothing)
                     s.own_gps(owned);
                     // keywords just added become the Recent Keywords set
