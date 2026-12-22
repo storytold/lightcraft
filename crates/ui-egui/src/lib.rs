@@ -723,6 +723,7 @@ pub fn split_presets(dropped: Vec<String>) -> (Vec<String>, Vec<String>) {
 /// Results recomputed only when the catalog (or their inputs) change.
 #[derive(Default)]
 pub struct Caches {
+    album_sidebar: panels::left::AlbumSidebar,
     crop_suggestions: Option<crop_suggestions::State>,
     keyword_tree: Option<(u64, std::sync::Arc<Vec<lightcraft_catalog::KeywordNode>>)>,
     /// The Bursts panel's bursts, by the view's generation.
@@ -765,6 +766,8 @@ pub struct Caches {
     filter_values: Option<(u64, std::sync::Arc<FilterValues>)>,
     /// The albums' counts as the sidebar shows them, with the tally that follows edits.
     album_counts: Option<AlbumCounts>,
+    /// Whether any smart album depends on the clock, by library generation and catalog revision.
+    album_counts_clocked: Option<(u64, u64, bool)>,
     /// A count of every photo running off the UI thread; the counts above are shown until it is done.
     album_recount: Option<AlbumRecount>,
     /// The library, catalog revision and minute a count of every photo failed at: not tried again until one changes.
