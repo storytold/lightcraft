@@ -1628,7 +1628,8 @@ impl Session {
 
     /// Fold the last `n` undo steps into one, labelled `label` (commands that commit step by step because each op
     /// depends on the state the previous one left). They stay apart when one of them moved a folder, was applied in
-    /// part or switched the sort ([`UndoEntry::sort`]: a merged step has no one sort to put back), or when the files
+    /// part or switched the sort ([`UndoEntry::sort`]: a merged step has no one sort to put back), when only some leave
+    /// the sidecars alone ([`UndoEntry::leave_sidecars`]), or when the files
     /// they moved can't each be moved back by one move as undoing them one by one would ([`Session::merged_stem_shares`]).
     pub fn merge_undo(&mut self, n: usize, label: &str) {
         if n < 2 || n > self.undo.len() {
@@ -1646,8 +1647,11 @@ impl Session {
         }) {
             return;
         }
-        let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };
         let leave_sidecars = entries.iter().all(|e| e.leave_sidecars);
+        if !leave_sidecars && entries.iter().any(|e| e.leave_sidecars) {
+            return;
+        }
+        let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };
         let tail = self.undo.split_off(self.undo.len() - n);
         let ops = tail.into_iter().rev().map(|e| e.op).collect();
         self.undo.push(UndoEntry {

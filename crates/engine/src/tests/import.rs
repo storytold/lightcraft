@@ -1454,6 +1454,13 @@ fn locating_a_never_read_photo_leaves_its_unread_sidecar() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert!(s.catalog.photo(imported.id).unwrap().meta.aperture.is_some(), "filled again");
     assert!(unread(), "after redo");
+    // located while an import was running, which then folds the steps made since into one
+    s.execute("album.create", &json!({"name": "Meanwhile"})).unwrap();
+    s.merge_undo(2, "Add 1 Photo");
+    for command in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        s.execute(command, &json!({})).unwrap();
+        assert!(unread(), "after {command} beside another step");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
