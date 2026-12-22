@@ -309,7 +309,16 @@ impl LightcraftApp {
                 self.reclaimed_while_hidden = false;
                 return;
             }
-            _ => return,
+            Some(false) => return,
+            // A restored window. Windows never reports occlusion, so it reads
+            // `minimized: Some(false)` with `occluded: None`, which `visible()` calls unknown.
+            // Headless input (`minimized: None`) stays unknown and does not rearm.
+            None => {
+                if ctx.input(|i| i.viewport().minimized) == Some(false) {
+                    self.reclaimed_while_hidden = false;
+                }
+                return;
+            }
         }
 
         let mut keep: std::collections::HashSet<_> = self.renderer.thumbnail_photos_in_use().collect();
@@ -323,6 +332,12 @@ impl LightcraftApp {
             }
             state::ViewMode::Reference => keep.extend(self.ui.reference.map(PhotoId)),
             _ => {}
+        }
+        if self.ui.second_window
+            && self.ui.second_view == state::SecondView::Compare
+            && let Some((a, b)) = self.ui.second_compare
+        {
+            keep.extend([a, b]);
         }
         self.session.media.release_cold_sources(|id| keep.contains(&id));
         self.renderer.release_unused_thumbnail_textures(|id| keep.contains(id));

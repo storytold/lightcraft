@@ -323,7 +323,7 @@ fn a_hidden_desktop_reclaims_cold_caches_once_until_confirmed_visible() {
         viewport.occluded = occluded;
         let _ = ctx.run_logic(&raw, |ctx| app.logic(ctx));
     };
-    let unknown = |app: &mut crate::LightcraftApp| tick(app, Some(false), None);
+    let unknown = |app: &mut crate::LightcraftApp| tick(app, None, None);
     let minimized = |app: &mut crate::LightcraftApp| tick(app, Some(true), None);
 
     for id in [active, compare, last, recent, second, pending, cold] {
@@ -363,6 +363,26 @@ fn a_hidden_desktop_reclaims_cold_caches_once_until_confirmed_visible() {
 
     tick(&mut app, Some(false), Some(false));
     assert_eq!(held(&app, cold), (true, true));
+
+    // Windows never reports occlusion: a restore reads `(Some(false), None)` and must rearm.
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (false, false));
+    cache(&mut app, cold);
+    tick(&mut app, Some(false), None);
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (false, false), "a restore without occlusion rearmed reclamation");
+    cache(&mut app, cold);
+    tick(&mut app, Some(false), Some(false));
+
+    app.ui.second_window = true;
+    app.ui.second_view = crate::state::SecondView::Compare;
+    app.ui.second_compare = Some((active, cold));
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (true, true), "the second window's compare pair is in use");
+    tick(&mut app, Some(false), Some(false));
+    app.ui.second_window = false;
+    app.ui.second_compare = None;
+
     app.ui.view = ViewMode::Reference;
     app.ui.reference = Some(cold.0);
     tick(&mut app, None, Some(true));
