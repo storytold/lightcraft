@@ -899,7 +899,7 @@ fn sync_and_preset_resolve_describe_on_each_destination_in_one_step() {
         let second = s.catalog.photos().find(|p| p.id != source && p.id != first).unwrap().id;
         let mut d = settings();
         d.masks[0].components.remove(1);
-        let MaskShape::Prompt { text, .. } = &mut d.masks[0].components[0].shape else { unreachable!() };
+        let MaskShape::Prompt { text, .. } = &mut d.masks[0].components[0].shape else { panic!("expected a Describe component") };
         *text = "Background".into();
         s.set_develop(source, d.clone(), "Describe").unwrap();
         let original = s.develop_of(source).unwrap();
@@ -952,7 +952,7 @@ fn sync_and_preset_resolve_describe_on_each_destination_in_one_step() {
             assert_eq!(old, own);
             assert_eq!(new.adjust, d.masks[0].adjust);
             assert_eq!(new.components[1], d.masks[0].components[1]);
-            let MaskShape::Prompt { text, seg, detail, .. } = &new.components[0].shape else { unreachable!() };
+            let MaskShape::Prompt { text, seg, detail, .. } = &new.components[0].shape else { panic!("expected a Describe component") };
             assert_eq!(text, "Background");
             assert!(detail.is_empty());
             assert!(seg.is_some());
