@@ -537,9 +537,12 @@ fn a_refused_country_code_stays_in_the_field_to_be_corrected() {
     let code = |h: &Headless| h.app.session.catalog.photo(id).unwrap().meta.country_code.clone();
     assert!(code(&h).is_empty(), "no code yet");
     type_into(&mut h, "field:countryCode", "FRA");
+    let other = h.app.session.visible_cloned()[1];
+    h.app.run("library.select", json!({"ids": [other.0]})).unwrap();
     key(&mut h, egui::Key::Enter);
     assert!(code(&h).is_empty(), "three letters are refused");
     key(&mut h, egui::Key::Backspace);
     key(&mut h, egui::Key::Enter);
-    assert_eq!(code(&h), "FR", "corrected without typing it again");
+    assert_eq!(code(&h), "FR", "corrected without typing it again, on the photo it was typed for");
+    assert!(h.app.session.catalog.photo(other).unwrap().meta.country_code.is_empty(), "not on the photo selected since");
 }
