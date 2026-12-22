@@ -14,10 +14,11 @@
 //! Distances are along the Earth's surface (`lightcraft_catalog::rules::GpsCircle`), so circles
 //! across the antimeridian and around a pole work. Ported in spirit from PR #906 (Jason Baldwin).
 
+use craft::theme::TypeRole;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
-use egui::{Align2, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
+use egui::{Align2, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use lightcraft_catalog::rules::{EARTH_RADIUS_M, distance_m};
 use lightcraft_engine::locations::{LocationFolder, MAX_DEPTH, SavedLocation};
 use lightcraft_engine::map::Viewport;
@@ -140,7 +141,13 @@ pub fn draw(app: &mut LightcraftApp, painter: &Painter, canvas: Rect, vp: &Viewp
         let colour = if l.private { t.map_location_private } else { t.map_location };
         painter.circle_filled(c, r.max(3.0), colour.gamma_multiply(if active { 0.16 } else { 0.08 }));
         painter.circle_stroke(c, r.max(3.0), Stroke::new(if active { 2.0 } else { 1.5 }, colour.gamma_multiply(0.85)));
-        painter.text(pos2(c.x, c.y - r.max(3.0) - 4.0), Align2::CENTER_BOTTOM, &l.name, FontId::proportional(11.5), t.map_location_label);
+        painter.text(
+            pos2(c.x, c.y - r.max(3.0) - 4.0),
+            Align2::CENTER_BOTTOM,
+            &l.name,
+            Tokens::role_ctx(painter.ctx(), TypeRole::Label),
+            t.map_location_label,
+        );
         if active && !m.locked {
             for h in [c, pos2(c.x + r, c.y)] {
                 painter.circle(h, 5.0, t.map_edge_hover, Stroke::new(1.5, colour));
@@ -494,8 +501,9 @@ impl<'a> Tree<'a> {
     }
 
     fn count(&self, ui: &mut egui::Ui, n: usize) {
+        let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             ui.label(egui::RichText::new(n.to_string()).small().color(self.t.text_dim));
         });
     }
@@ -937,13 +945,14 @@ fn rename_field(ui: &mut egui::Ui, widget: &str, label: &str, text: &mut String)
 /// picked.
 pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &mut LatLon, zoom: &mut f64) {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let mut ask: Option<Ask> = None;
     let mut dropped_on_header: Option<Moving> = None;
     let header = ui.horizontal(|ui| {
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         ui.label(egui::RichText::new(crate::i18n::tr("Saved Locations")).strong().color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             let b = ui
                 .add(egui::Button::new("+").frame_when_inactive(false))
                 .on_hover_text(crate::i18n::tr("New saved location: around the selected photos, or at the map's centre"));
@@ -965,11 +974,11 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     } else if header.response.dnd_hover_payload::<(u64, Moving)>().is_some_and(|p| p.0 == library) {
         ui.painter().rect_stroke(header.response.rect, 3.0, Stroke::new(1.5, t.pick), egui::StrokeKind::Inside);
     }
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     // entries of locations.json were left out: exports protect every located photo until the list is kept
     if app.session.map.locations.is_incomplete() {
         ui.horizontal_wrapped(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             // a file blocked at open (unreadable, or its copy couldn't be kept) can't be kept as it is
             // (map.locations.confirm refuses): it is read again on reopening
             if app.session.locations_writable().is_err() {
@@ -989,7 +998,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
                 app.toast(ui.ctx(), e);
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
     }
     let selected: HashSet<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
     // which photos each location and folder holds: found again only when the points, what the
@@ -1049,7 +1058,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     if let Some(said) = &m.said {
         // (what a move did, said to screen readers as it happens)
         let r = ui.horizontal_wrapped(|ui| {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             ui.label(egui::RichText::new(said).small().color(t.text_dim))
         });
         crate::widgets::announce_live(&r.inner);
@@ -1057,7 +1066,7 @@ pub fn list(app: &mut LightcraftApp, ui: &mut egui::Ui, m: &mut MapUi, center: &
     egui::ScrollArea::vertical().id_salt("map-locations").show(ui, |ui| {
         if locations.is_empty() && folders.is_empty() {
             ui.horizontal(|ui| {
-                ui.add_space(12.0);
+                ui.add_space(gap.section);
                 ui.label(egui::RichText::new(crate::i18n::tr("No saved locations. Click + to save.")).small().italics().color(t.text_dim));
             });
         }

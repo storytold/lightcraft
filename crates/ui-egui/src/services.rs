@@ -15,6 +15,9 @@ pub type SharedWrite = std::sync::Arc<dyn Fn(&str, &[u8]) -> Result<(), String> 
 
 pub type PngEncode = Box<dyn Fn(&lightcraft_raster::Rgba8) -> Vec<u8>>;
 
+/// A model chooser, with an option to include legacy archives.
+pub type PickModelFile = Box<dyn FnMut(bool) -> Vec<String>>;
+
 /// A folder chooser (`None` = cancelled).
 pub type PickFolder = Box<dyn FnMut() -> Option<String>>;
 
@@ -56,6 +59,10 @@ pub type OpenModelFolderFn = std::sync::Arc<dyn Fn(&str) -> Result<(), String> +
 /// not known).
 pub type ScreenProfileFn = Box<dyn FnMut() -> Option<Vec<u8>>>;
 
+/// Told when the work that should keep the machine awake changes: `Some(reason)` while a job the person started runs
+/// (the reason names it), `None` once nothing needs it. Answers whether the host now does what was asked. Called on a
+/// change, and again (not on every frame) while the answer is `false`, always from the UI thread.
+pub type KeepAwakeFn = Box<dyn FnMut(Option<&str>) -> bool>;
 /// Whether the system asks for reduced motion (`None`: not known).
 pub type SystemReduceMotionFn = Box<dyn FnMut() -> Option<bool>>;
 
@@ -83,8 +90,8 @@ pub struct Services {
     pub picker: Option<pick::Picker>,
     /// Show an open dialog for photos; returns paths.
     pub pick_files: Option<PickFiles>,
-    /// Local ONNX model; a manifest must accompany it.
-    pub pick_denoise_model: Option<PickFiles>,
+    /// Open a local model. The caller allows a legacy archive only for AI Denoise.
+    pub pick_denoise_model: Option<PickModelFile>,
     /// Open dialog for a face model (`.onnx`; Settings ▸ Faces ▸ Add a model file…).
     pub pick_model_file: Option<PickFiles>,
     /// Open dialog for preset files (`.lcpreset`, `.xmp`, `.lrtemplate`, `.zip`, `.dng`, Luminar `.lmp` / `.mplumpack`).
@@ -163,4 +170,6 @@ pub struct Services {
     pub restore_library: Option<HostAction>,
     /// The system appearance for Appearance Mode ▸ Auto, ahead of egui's own report.
     pub system_theme: Option<SystemThemeFn>,
+    /// Keep the system from sleeping or throttling the app while a long job runs (macOS App Nap and idle sleep).
+    pub keep_awake: Option<KeepAwakeFn>,
 }

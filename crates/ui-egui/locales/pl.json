@@ -2458,5 +2458,6 @@
   "Export time (HHMM)": "Czas eksportu (HHMM)",
   "Insert variable": "Wstaw zmienną",
   "Insert…": "Wstaw…",
-  "none  ({album}, {date}, {hour})": "brak  ({album}, {date}, {hour})"
+  "none  ({album}, {date}, {hour})": "brak  ({album}, {date}, {hour})",
+  "Subject used basic detection. Install the SAM 3 model for better results.": "Obiekt wybrano podstawowym wykrywaniem. Zainstaluj model SAM 3, aby uzyskać lepsze wyniki."
 }

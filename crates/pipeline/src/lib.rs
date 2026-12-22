@@ -28,6 +28,7 @@
 pub mod auto;
 pub mod blemish;
 mod bridge;
+pub mod color_table;
 pub mod colorops;
 pub mod crystal;
 pub mod cull;
@@ -354,7 +355,8 @@ pub struct Rendered {
 /// The image and planes are computed *before exposure* (so they can be reused while exposure is
 /// dragged): the per-pixel stage multiplies the image by `gain` and shifts log planes by `ev`.
 /// Spatial filters on log luminance are shift-equivariant, so this equals filtering after exposure.
-pub(crate) struct Prepared {
+#[non_exhaustive]
+pub struct Prepared {
     pub img: Arc<Rgb32f>,
     /// Log2 luminance relative to middle grey (before exposure: add `ev`).
     pub log_l: Arc<Plane>,
@@ -551,6 +553,10 @@ fn hash_of(parts: impl std::hash::Hash) -> u64 {
 /// renderer and the GPU renderer (`lightcraft-gpu`), so both key their caches identically.
 pub struct Plan<'a> {
     pub settings: Cow<'a, DevelopSettings>,
+    /// The profile's imported look put something of its own in [`Self::settings`] ([`profiles::resolve`]): render-only
+    /// state of this resolution, which can't be read from the resolved settings (a look's point curve applies only
+    /// where the photo has none of its own, and the photo's own may equal it).
+    pub profile_look_applied: bool,
     pub frame: geometry::Frame,
     pub w: usize,
     pub h: usize,
@@ -611,7 +617,8 @@ const CONTEXT_PROXY_EDGE: usize = 512;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
-    let mut settings: Cow<'a, DevelopSettings> = match profiles::effective(s, info) {
+    let (resolved, profile_look_applied) = profiles::resolve(s, info);
+    let mut settings: Cow<'a, DevelopSettings> = match resolved {
         Cow::Borrowed(b) => upright::resolve(src, info, b),
         Cow::Owned(o) => Cow::Owned(upright::resolve(src, info, &o).into_owned()),
     };
@@ -696,8 +703,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let pre_nr_key = hash_of((
         geo,
         [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
-        // the process picks checked vs legacy Bradford WB (Update to Current Process, undo)
-        local::checked_wb(s),
+        // Updating or undoing the process can switch between legacy, checked and bounded Bradford WB.
+        (local::checked_wb(s), local::smooth_wb_tint(s)),
         format!("{:?}", s.spots),
         // the process picks how spots heal (Update to Current Process, undo)
         (!s.spots.is_empty()).then(|| spots::HealMethod::of(s)),
@@ -725,6 +732,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let black_key = hash_of((pre_nr_key, detail_scale.to_bits()));
     Plan {
         settings,
+        profile_look_applied,
         frame,
         w,
         h,
@@ -982,6 +990,12 @@ fn lap(what: &str, t: &mut Option<std::time::Instant>) {
     }
 }
 
+/// Run the whole-frame CPU stages of an existing render plan, including mask
+/// evaluation. A GPU finish can then consume arbitrary rows without halos.
+pub fn prepare_for_finish(src_img: &Rgb32f, info: &SourceInfo, plan: &Plan<'_>, req: &RenderRequest) -> Prepared {
+    prepare_cpu(&Src::Borrowed(src_img), info, plan, req, None, &mut None)
+}
+
 fn prepare_cpu(
     src: &Src<'_>,
     info: &SourceInfo,
@@ -1065,13 +1079,11 @@ fn render_impl(
     let src_img = src.image();
     let plan = plan(src_img, info, s, req);
     let prep = prepare_cpu(&src, info, &plan, req, cache, &mut t);
-    let frame = &plan.frame;
-    let s = &*plan.settings;
     if let Some(input) = input {
-        return curve_input::finish(&prep, s, frame, info, req, input);
+        return curve_input::finish(&prep, &plan, info, req, input);
     }
     if req.depth != OutputDepth::U8 {
-        let deep = finish::finish_deep(&prep, s, frame, info, req);
+        let deep = finish::finish_deep(&prep, &plan, info, req);
         let deep = match plan.keep {
             Some(k) => deep.crop(k.x, k.y, k.w, k.h),
             None => deep,
@@ -1081,7 +1093,7 @@ fn render_impl(
         lap("finish (deep)", &mut t);
         return Rendered { image, histogram, deep: Some(deep) };
     }
-    let image = finish::finish(&prep, s, frame, info, req);
+    let image = finish::finish(&prep, &plan, info, req);
     lap("finish", &mut t);
     let cut = |i: &Rgba8| match plan.keep {
         Some(k) => i.crop(k.x, k.y, k.w, k.h),
@@ -1232,6 +1244,8 @@ fn plan_preserves_matching_box_size() {
     assert_eq!((p.w, p.h), (192, 160));
 }
 
+#[cfg(test)]
+mod color_table_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
