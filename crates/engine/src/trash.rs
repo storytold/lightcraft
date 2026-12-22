@@ -194,6 +194,10 @@ impl Trashed {
         };
         Ok(Self { from: from.to_path_buf(), now })
     }
+
+    pub(crate) fn has_known_location(&self) -> bool {
+        matches!(self.now, Whereabouts::At { .. })
+    }
 }
 
 /// What became of a file `photo.trashFiles` took.
@@ -264,6 +268,8 @@ pub struct FileMark {
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(windows)]
+    entry_id: Option<(u64, u64)>,
 }
 
 impl FileMark {
@@ -277,13 +283,37 @@ impl FileMark {
             modified: m.modified().ok(),
             #[cfg(unix)]
             inode: m.ino(),
+            #[cfg(windows)]
+            entry_id: Self::entry_id(path),
         })
+    }
+
+    #[cfg(windows)]
+    fn entry_id(path: &Path) -> Option<(u64, u64)> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // FILE_FLAG_OPEN_REPARSE_POINT identifies a link itself.
+        let handle = std::fs::OpenOptions::new().access_mode(0).custom_flags(0x0020_0000).open(path).ok()?;
+        let info = winapi_util::file::information(&handle).ok()?;
+        let inode = info.file_index();
+        (inode != 0).then_some((info.volume_serial_number(), inode))
     }
 
     /// Whether the file at `path` is known to be another one than the one `was` marked: both
     /// can be read, and they differ.
     fn swapped(was: &Option<FileMark>, path: &Path) -> bool {
-        matches!((was, FileMark::of(path)), (Some(was), Some(now)) if *was != now)
+        matches!((was, Self::of(path)), (Some(was), Some(now)) if *was != now)
+    }
+
+    /// A sidecar retry requires a positive match against a mark captured before the retry.
+    fn verifies(&self, path: &Path) -> bool {
+        #[cfg(unix)]
+        let has_id = self.inode != 0;
+        #[cfg(windows)]
+        let has_id = self.entry_id.is_some();
+        #[cfg(not(any(unix, windows)))]
+        let has_id = false;
+        has_id && self.modified.is_some() && Self::of(path).as_ref() == Some(self)
     }
 }
 
@@ -328,6 +358,24 @@ pub(crate) enum Place {
     Back(Restored),
     /// Still out (in the Trash, or erased): the next undo tries it again.
     Out(Trashed),
+}
+
+impl Place {
+    pub(crate) fn path(&self) -> &Path {
+        match self {
+            Self::Back(file) => &file.from,
+            Self::Out(file) => &file.from,
+        }
+    }
+
+    pub(crate) fn verified_at_destination(&self) -> bool {
+        let mark = match self {
+            Self::Back(file) => &file.mark,
+            Self::Out(Trashed { now: Whereabouts::At { mark, .. } | Whereabouts::InPlace { mark }, .. }) => mark,
+            Self::Out(_) => return false,
+        };
+        mark.as_ref().is_some_and(|mark| mark.verifies(self.path()))
+    }
 }
 
 /// A photo's file after an undo, and its sidecars: they stay together, so that a redo can tell

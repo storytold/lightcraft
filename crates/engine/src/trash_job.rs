@@ -30,7 +30,7 @@ use crate::activity::TaskHandle;
 use crate::cmd::bad;
 use crate::rename::{MoveFs, RealFs};
 use crate::sidecar::{SidecarNaming, sidecar_path};
-use crate::trash::{Bin, BinError, Place, Taken, TrashHere, TrashStep, Trashed, Undone, Whereabouts, list, sidecar_owner_names};
+use crate::trash::{Bin, BinError, Place, Returned, Taken, TrashHere, TrashStep, Trashed, Undone, Whereabouts, files, list, sidecar_owner_names};
 use crate::{EngineError, Result, Session};
 
 /// Below this threshold, probe first to avoid listing folders without sidecars. A match
@@ -1390,14 +1390,8 @@ impl<'a> NewOwners<'a> {
             let Some(mut group) = groups.remove(id) else { continue };
             let put_original = group.original.now != Whereabouts::Erased
                 && real_entry(self.real_folders, &group.original.from).is_some_and(|entry| self.holds(&entry));
-            for sidecar in group.sidecars.extract_if(.., |sidecar| put_original || self.holds_sidecar(&sidecar.from)) {
-                let path = sidecar.from.clone();
-                if let Some(why) = recovery.restore(s, [(sidecar, Vec::new())]) {
-                    failed.push(json!({"id": id.0, "path": path, "why": why}));
-                } else {
-                    sidecars_left += 1;
-                }
-            }
+            let sidecars: Vec<_> = group.sidecars.extract_if(.., |sidecar| put_original || self.holds_sidecar(&sidecar.from)).collect();
+            let original = (!sidecars.is_empty()).then(|| Place::Out(group.original.clone()));
             if put_original {
                 let path = group.original.from.clone();
                 let aliases = group.aliases.clone();
@@ -1415,6 +1409,17 @@ impl<'a> NewOwners<'a> {
                 }
             } else {
                 groups.insert(*id, group);
+            }
+            if let Some(original) = original {
+                for sidecar in sidecars {
+                    let path = sidecar.from.clone();
+                    let group = RecoveryGroup { original: original.clone(), original_pending: false, aliases: Vec::new(), sidecars: vec![sidecar] };
+                    if let Some(why) = recovery.restore(s, [group], false) {
+                        failed.push(json!({"id": id.0, "path": path, "why": why}));
+                    } else {
+                        sidecars_left += 1;
+                    }
+                }
             }
         }
         if Arc::ptr_eq(&recovery.library, &s.library_identity) {
@@ -1438,40 +1443,66 @@ pub struct TrashFinish {
 pub struct TrashRecovery {
     bin: Arc<dyn Bin>,
     library: Arc<()>,
-    pending: Vec<(Trashed, Vec<PathBuf>)>,
+    pending: Vec<RecoveryGroup>,
+}
+
+struct RecoveryGroup {
+    /// The original's recorded identity, including when only a sidecar needs recovery.
+    original: Place,
+    original_pending: bool,
+    aliases: Vec<PathBuf>,
+    sidecars: Vec<Trashed>,
+}
+
+impl RecoveryGroup {
+    fn pending(&self) -> usize {
+        usize::from(self.original_pending) + self.sidecars.len()
+    }
 }
 
 impl TrashRecovery {
     /// Recover files left behind by Undo when its catalog redo is discarded.
-    pub(crate) fn from_history(s: &Session, groups: impl IntoIterator<Item = crate::trash::Returned>) -> Self {
+    pub(crate) fn from_history(s: &Session, groups: impl IntoIterator<Item = Returned>) -> Self {
         let pending = groups
             .into_iter()
-            .flat_map(|g| std::iter::once((g.original, g.aliases)).chain(g.sidecars.into_iter().map(|sidecar| (sidecar, Vec::new()))))
-            .filter_map(|(place, aliases)| match place {
-                Place::Out(file) if matches!(file.now, Whereabouts::At { .. }) => Some((file, aliases)),
-                _ => None,
+            .map(|Returned { original, sidecars, aliases }| RecoveryGroup {
+                original_pending: matches!(&original, Place::Out(file) if file.has_known_location()),
+                original,
+                aliases,
+                sidecars: sidecars
+                    .into_iter()
+                    .filter_map(|place| match place {
+                        Place::Out(file) if file.has_known_location() => Some(file),
+                        _ => None,
+                    })
+                    .collect(),
             })
+            .filter(|g| g.pending() > 0)
             .collect();
         Self { bin: Arc::clone(&s.trash), library: Arc::clone(&s.library_identity), pending }
     }
 
     pub fn pending(&self) -> usize {
-        self.pending.len()
+        self.pending.iter().map(RecoveryGroup::pending).sum()
     }
 
     /// Retry only outstanding put-backs and report any that still fail. Availability is
     /// refreshed only if `s` is the session for which the files were moved.
     pub fn retry(&mut self, s: &Session) -> Option<String> {
         let pending = std::mem::take(&mut self.pending);
-        self.restore(s, pending)
+        self.restore(s, pending, true)
     }
 
     fn compensate(&mut self, s: &Session, taken: impl IntoIterator<Item = Taken>) -> Option<String> {
         self.restore(
             s,
-            taken
-                .into_iter()
-                .flat_map(|g| std::iter::once((g.original, g.aliases)).chain(g.sidecars.into_iter().map(|sidecar| (sidecar, Vec::new())))),
+            taken.into_iter().map(|Taken { original, sidecars, aliases }| RecoveryGroup {
+                original: Place::Out(original),
+                original_pending: true,
+                aliases,
+                sidecars,
+            }),
+            false,
         )
     }
 
@@ -1495,20 +1526,50 @@ impl TrashRecovery {
         undone.note()
     }
 
-    fn restore(&mut self, s: &Session, files: impl IntoIterator<Item = (Trashed, Vec<PathBuf>)>) -> Option<String> {
+    fn restore(&mut self, s: &Session, groups: impl IntoIterator<Item = RecoveryGroup>, retry: bool) -> Option<String> {
         let mut undone = Undone::default();
         let mut back = Vec::new();
-        for (file, aliases) in files {
-            if let Place::Out(file) = undone.put(&file, self.bin.as_ref(), &aliases, &mut back)
-                && matches!(file.now, Whereabouts::At { .. })
+        let mut blocked = 0;
+        let mut first_blocked = None;
+        for mut group in groups {
+            if group.original_pending
+                && let Place::Out(original) = &group.original
             {
-                self.pending.push((file, aliases));
+                if retry && group.original.verified_at_destination() {
+                    // The original was restored manually while the retry was pending.
+                    back.push(original.from.clone());
+                    group.original_pending = false;
+                } else {
+                    let restored = undone.put(original, self.bin.as_ref(), &group.aliases, &mut back);
+                    group.original_pending = matches!(restored, Place::Out(file) if file.has_known_location());
+                }
+            }
+            group.sidecars.retain(|sidecar| {
+                if retry && !group.original.verified_at_destination() {
+                    blocked += 1;
+                    first_blocked.get_or_insert_with(|| group.original.path().to_path_buf());
+                    return true;
+                }
+                matches!(undone.put(sidecar, self.bin.as_ref(), &[], &mut back), Place::Out(file) if file.has_known_location())
+            });
+            if group.pending() > 0 {
+                self.pending.push(group);
             }
         }
         if Arc::ptr_eq(&self.library, &s.library_identity) {
             s.files_found(&back);
         }
-        undone.note()
+        let blocked_note = first_blocked.map(|path| {
+            format!(
+                "{} could not be put back from the Trash because the original at {} is missing, changed or unverifiable",
+                files(blocked),
+                path.display()
+            )
+        });
+        match (undone.note(), blocked_note) {
+            (Some(note), Some(blocked)) => Some(format!("{note}; {blocked}")),
+            (note, blocked) => note.or(blocked),
+        }
     }
 }
 

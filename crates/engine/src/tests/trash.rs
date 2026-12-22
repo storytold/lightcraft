@@ -773,6 +773,36 @@ fn a_commit_keeps_failed_undo_restores_for_a_file_only_retry() {
 }
 
 #[test]
+fn retrying_a_sidecar_from_discarded_undo_checks_the_original_restored_by_undo() {
+    let dir = Scratch::new("retry-sidecar-after-undo");
+    let (photo, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "XMP"));
+    let genuine = dir.at("genuine.jpg");
+    let mut s = session(&dir);
+    let id = add(&mut s, &photo);
+    trash(&mut s, &[id]);
+    std::fs::write(&sidecar, "IN THE WAY").unwrap();
+    s.undo_step().unwrap();
+    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "A");
+    std::fs::rename(&photo, &genuine).unwrap();
+    std::fs::write(&photo, "A").unwrap();
+
+    // Discard redo with the replacement already in place. The original's mark came from Undo.
+    add(&mut s, &dir.file("other.jpg", "B"));
+    std::fs::remove_file(&sidecar).unwrap();
+    assert_eq!(s.pending_trash_restores(), 1);
+    let error = s.execute("library.retryTrashRestores", &json!({})).unwrap_err().to_string();
+    assert!(error.contains(&photo) && error.contains("missing, changed or unverifiable"), "{error}");
+    assert_eq!(s.pending_trash_restores(), 1);
+    assert!(!exists(&sidecar));
+
+    std::fs::remove_file(&photo).unwrap();
+    std::fs::rename(&genuine, &photo).unwrap();
+    assert_eq!(s.execute("library.retryTrashRestores", &json!({})).unwrap()["restored"], 1);
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "XMP");
+    assert!(in_bin(&dir).is_empty());
+}
+
+#[test]
 fn partial_trash_undo_and_redo_keep_known_locations_for_file_recovery() {
     for redo in [false, true] {
         let dir = Scratch::new("partial-trash-history");
@@ -808,8 +838,13 @@ fn partial_trash_undo_and_redo_keep_known_locations_for_file_recovery() {
         assert_eq!(in_bin(&dir), in_trash);
         assert_eq!(exists(&sidecar), redo);
 
-        assert!(s.retry_trash_restores().is_some());
-        assert_eq!(s.pending_trash_restores(), 1);
+        let error = s.retry_trash_restores().unwrap();
+        assert_eq!(s.pending_trash_restores(), if redo { 1 } else { 2 });
+        assert_eq!(in_bin(&dir), in_trash);
+        assert_eq!(exists(&sidecar), redo);
+        if !redo {
+            assert!(error.contains(&photo) && error.contains("missing, changed or unverifiable"), "{error}");
+        }
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "IN THE WAY");
         std::fs::remove_file(&photo).unwrap();
         assert!(s.retry_trash_restores().is_none());
@@ -1863,6 +1898,76 @@ fn compensation_retries_only_files_it_could_not_put_back() {
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "A");
         assert!(exists(&sidecar) && in_bin(&dir).is_empty());
     }
+}
+
+#[test]
+fn compensation_retries_a_blocked_sidecar_only_beside_its_genuine_original() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("retry-compensated-sidecar");
+    let (photo, sidecar, replacement) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "XMP"), dir.file("b.jpg", "B"));
+    let genuine = dir.at("genuine.jpg");
+    let mut s = session(&dir);
+    let id = PhotoId(add(&mut s, &photo));
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[id], C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap();
+    s.commit("Relink", Op::Relink { id, file_name: "b.jpg".into(), source: Source::File { path: replacement }, format: None, kind: None }).unwrap();
+    std::fs::write(&sidecar, "IN THE WAY").unwrap();
+
+    let mut finished = work.finish(&mut s, C);
+    assert!(finished.result.is_err());
+    assert_eq!(finished.recovery.pending(), 1);
+    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "A");
+    std::fs::rename(&photo, &genuine).unwrap();
+    std::fs::remove_file(&sidecar).unwrap();
+
+    let error = finished.recovery.retry(&s).unwrap();
+    assert!(error.contains(&photo) && error.contains("missing, changed or unverifiable"), "{error}");
+    assert_eq!(finished.recovery.pending(), 1);
+    assert!(!exists(&sidecar));
+
+    std::fs::rename(&genuine, &photo).unwrap();
+    assert!(finished.recovery.retry(&s).is_none());
+    assert_eq!(finished.recovery.pending(), 0);
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "XMP");
+    assert!(in_bin(&dir).is_empty());
+}
+
+#[test]
+fn a_new_sidecar_owner_leaves_the_original_with_undo_while_recovery_waits_for_it() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("retry-new-owner-sidecar");
+    let (photo, sidecar) = (dir.file("a.jpg", "A"), dir.file("a.xmp", "XMP"));
+    let mut s = session(&dir);
+    let id = PhotoId(add(&mut s, &photo));
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[id], C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    let work = plan.work(&s, survey, &HashSet::new(), &cancel, None).unwrap();
+    let owner = add(&mut s, &dir.file("a.dng", "DNG"));
+    std::fs::write(&sidecar, "IN THE WAY").unwrap();
+
+    let finished = work.finish(&mut s, C);
+    assert_eq!(finished.result.unwrap()["pendingRestores"], 1);
+    s.keep_trash_recovery(finished.recovery);
+    assert!(has(&s, owner) && !has(&s, id.0));
+    assert!(!exists(&photo));
+    std::fs::remove_file(&sidecar).unwrap();
+    std::fs::write(&photo, "REPLACEMENT").unwrap();
+
+    let error = s.execute("library.retryTrashRestores", &json!({})).unwrap_err().to_string();
+    assert!(error.contains(&photo) && error.contains("missing, changed or unverifiable"), "{error}");
+    assert_eq!(s.pending_trash_restores(), 1);
+    assert!(!exists(&sidecar));
+    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "REPLACEMENT");
+
+    std::fs::remove_file(&photo).unwrap();
+    s.undo_step().unwrap();
+    assert_eq!(std::fs::read_to_string(&photo).unwrap(), "A");
+    assert_eq!(s.execute("library.retryTrashRestores", &json!({})).unwrap()["restored"], 1);
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "XMP");
+    assert!(in_bin(&dir).is_empty());
 }
 
 #[cfg(unix)]

@@ -12,8 +12,10 @@
   selected photo's record can be removed without appearing in `noTrash`. Passing `"noTrash": "delete"`
   explicitly allows permanent erasure on those disks. Undo can restore the library records and recover
   files still available in the Trash. It cannot recover erased files.
-- To approve only a previous `noTrash` list, pass its `retryOf` value with `"noTrash": "delete"`.
-  Without it, Empty Recently Deleted targets the entire current bin, including newly deleted photos.
+- To retry `photo.trashFiles`, pass the approved photo IDs in `ids` together with the report's
+  `retryOf` value and `"noTrash": "delete"`. The report does not select the photos for you.
+- For Empty Recently Deleted, pass `retryOf` with `"files": "trash"` and `"noTrash": "delete"` to
+  target only reported photos still in the bin. Without `retryOf`, the entire current bin is targeted.
 - If a file was replaced or relinked between attempts, check `changedOriginals` in the result. Verify
   each listed photo's current file and get fresh approval before retrying. After restarting LightCraft,
   request a new `noTrash` list before allowing permanent deletion.
@@ -22,7 +24,8 @@
   If an original's move fails, its sidecars stay with it.
 - If Undo cannot put a file back, run Redo, clear the obstruction at the original path, then run Undo
   again. If a new edit discarded Redo, or a failed command left a restore pending outside history,
-  clear the obstruction and run `library.retryTrashRestores` in the same session.
+  clear the obstruction and run `library.retryTrashRestores` in the same session. A pending XMP
+  sidecar stays in the Trash until the retry can verify the original at its old path.
 - Restore requests do not survive a restart. After an interruption, check the system Trash for missing
   originals and sidecars and put them back manually before repeating cleanup.
 - Keep other programs from changing files during permanent deletion. The identity check and removal

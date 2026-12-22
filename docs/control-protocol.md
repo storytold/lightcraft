@@ -295,17 +295,20 @@ are refused. Esc puts the picked gradient down. `mask.add` and `mask.addComponen
 
 ### Retrying a Trash request
 
-For `photo.trashFiles`, send the photo IDs in `ids`. For `library.emptyRecentlyDeleted`, use
-`engine.executeWithTrash` with `"files": "trash"`. Both commands immediately move eligible files.
-If the result lists IDs in `noTrash`, keep the accompanying `retryOf` value with that list.
+Both commands immediately move eligible files. If the result lists IDs in `noTrash`, keep the
+accompanying `retryOf` string with that list. After approval, pass both `"noTrash": "delete"` and
+the returned `retryOf` string.
 
-After approval, repeat the command with `"noTrash": "delete"` and the returned `retryOf` string.
-For `photo.trashFiles`, name only approved IDs from that result. For Empty Recently Deleted, a scoped
-retry excludes photos added to Recently Deleted after the report. Omitting `retryOf` makes a fresh
-request against the current selection or the entire current bin. Never drop it to bypass a stale
-report error. A new report for any of the same IDs expires the earlier report. Review the current
-originals and obtain new approval if the report expires or
-`changedOriginals` lists a photo.
+- `photo.trashFiles` uses `ids` first, then `id`, then the current selection (or the active photo
+  if the selection is empty). This order applies with or without `retryOf`. The report limits
+  which targets are allowed. It does not select them. Pass the approved IDs explicitly in `ids`.
+- For `library.emptyRecentlyDeleted`, use `engine.executeWithTrash` with `"files": "trash"`.
+  With `retryOf`, the command targets only reported photos still in Recently Deleted. Without
+  `retryOf`, it targets the entire current bin, including photos added since the report.
+
+A new report for any of the same IDs expires the earlier report. Never drop `retryOf` to bypass
+a stale report error. Review the current originals and obtain new approval if the report expires
+or `changedOriginals` lists a photo.
 
 File moves happen before the catalog journal is durable. After a timeout or interruption, check
 the catalog and the original paths before repeating a request. A new session cannot resume the old
