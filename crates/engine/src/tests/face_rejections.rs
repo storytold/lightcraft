@@ -83,6 +83,19 @@ fn a_rejected_name_is_kept_once_whatever_its_spelling() {
 }
 
 #[test]
+fn a_face_listed_more_than_once_counts_once() {
+    let (mut s, d, a, _) = library("rej-repeated");
+    let undo = s.undo.len();
+    // two names for the unnamed face, and Bob's own face twice
+    let entry = |index: u64, name: &str| json!({"photo": a.0, "index": index, "name": name});
+    let r = s.execute("faces.reject", &json!({"faces": [entry(2, "Ann"), entry(2, "Cy"), entry(1, "Bob"), entry(1, "bob")]})).unwrap();
+    assert_eq!((r["rejected"].clone(), r["skipped"].clone()), (json!(1), json!(1)), "{r}");
+    assert_eq!(rejected(&s, a, 2), ["Ann", "Cy"], "both names are kept");
+    assert_eq!(s.undo.len(), undo + 1);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn a_suggestion_query_skips_what_the_face_rejected() {
     let (mut s, d, a, _) = library("rej-suggest");
     let top = |s: &mut Session| {

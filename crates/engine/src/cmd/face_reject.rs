@@ -3,6 +3,8 @@
 //! face out (and moves the faces more like it than like them down), and naming the face with one of them drops it.
 //! One undo step for however many faces.
 
+use std::collections::BTreeSet;
+
 use lightcraft_catalog::{Op, PhotoId};
 use lightcraft_meta::{Region, RegionKind};
 use serde_json::{Value, json};
@@ -106,7 +108,9 @@ fn reject_faces(s: &mut Session, p: &Value) -> Result<Value> {
     for t in targets(p)? {
         by_photo.entry(t.photo).or_default().push(t);
     }
-    let (mut ops, mut found, mut listed, mut cleared, mut skipped) = (Vec::new(), 0usize, 0usize, 0usize, 0usize);
+    let (mut ops, mut found, mut names) = (Vec::new(), 0usize, 0usize);
+    // (sets: a face may be listed several times, each time with another name)
+    let (mut listed, mut cleared, mut skipped) = (BTreeSet::new(), 0usize, BTreeSet::new());
     for (photo, faces) in by_photo {
         let id = PhotoId(photo);
         let Some(ph) = s.catalog.photo(id) else { continue };
@@ -116,9 +120,14 @@ fn reject_faces(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(region) = meta.regions.get_mut(t.index).filter(|r| r.kind == RegionKind::Face) else { continue };
             found += 1;
             let e = reject(region, &t.name, clear)?;
-            listed += usize::from(e.listed);
+            if e.listed {
+                names += 1;
+                listed.insert((photo, t.index));
+            }
             cleared += usize::from(e.cleared);
-            skipped += usize::from(e.skipped);
+            if e.skipped {
+                skipped.insert((photo, t.index));
+            }
             changed |= e.listed || e.cleared;
         }
         if changed {
@@ -130,10 +139,10 @@ fn reject_faces(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let photos = ops.len();
     if !ops.is_empty() {
-        s.commit(if listed == 1 { "Reject Name" } else { "Reject Names" }, Op::Batch { ops })?;
+        s.commit(if names == 1 { "Reject Name" } else { "Reject Names" }, Op::Batch { ops })?;
         s.skip_auto_write = true;
     }
-    Ok(json!({"rejected": listed, "cleared": cleared, "skipped": skipped, "photos": photos}))
+    Ok(json!({"rejected": listed.len(), "cleared": cleared, "skipped": skipped.len(), "photos": photos}))
 }
 
 /// `faces.unreject {name}`: every face in the library said not to be `name` may be suggested for them again, as one
