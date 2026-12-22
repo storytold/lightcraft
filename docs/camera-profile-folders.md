@@ -9,8 +9,9 @@ they are: nothing is copied into a library, and LightCraft ships no profile of i
 - **Choosing one.** The Edit panel's Profile dropdown lists them under Camera Profiles ▸ maker ▸ camera, beside the
   imported camera profiles, with the raw's own camera (the `UniqueCameraModel` of the file) first. The profile browser
   and the `profiles.menu {id}` answer put the profiles made for that photo's camera in a group of their own, "Camera
-  Profile Folders". A raw left on Color with no profile chosen uses the profile of its camera whose
-  name is the one set in Settings ▸ Profiles (a DNG keeps its own colour model). Turn that off with Automatic.
+  Profile Folders". A raw with no camera profile chosen (on Color, or on a look such as Vivid or an imported creative
+  profile, which then applies on top) uses the profile of its camera whose name is the one set in Settings ▸ Profiles
+  (a DNG keeps its own colour model). Turn that off with Automatic.
 - **Commands.** `profiles.cameraFolders` lists the folders and what they hold, `profiles.setCameraFolders` sets them,
   `profiles.rescanCameraFolders` reads them again, `profiles.setDefaultCameraProfile` and
   `profiles.setAutomaticCameraProfile` set the default name and the automatic choice. `profiles.camera` lists the
