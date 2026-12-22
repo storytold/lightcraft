@@ -191,7 +191,8 @@ impl Backend {
         self.read_with_limit(path, None).await
     }
 
-    /// With a byte limit, return `None` if the file is too large or its size cannot be checked before reading.
+    /// With a byte limit, return `None` if the file is too large. OPFS checks the size before reading;
+    /// IndexedDB fetches the value first, since it exposes the size only then.
     pub async fn read_with_limit(&self, path: &str, max_bytes: Option<usize>) -> Result<Option<Vec<u8>>, String> {
         match self {
             Backend::Opfs { root, .. } => {
@@ -205,15 +206,16 @@ impl Backend {
             }
             Backend::Idb(db) => {
                 // IndexedDB exposes the size only after fetching the value.
-                if max_bytes.is_some() {
-                    return Ok(None);
-                }
                 let (_tx, store) = Self::idb_store(db, false)?;
                 let v = idb_req(&store.get(&path.into()).map_err(err)?).await?;
                 if v.is_undefined() || v.is_null() {
                     return Ok(None);
                 }
-                Ok(Some(Uint8Array::new(&v).to_vec()))
+                let bytes = Uint8Array::new(&v);
+                if max_bytes.is_some_and(|limit| bytes.length() as usize > limit) {
+                    return Ok(None);
+                }
+                Ok(Some(bytes.to_vec()))
             }
         }
     }

@@ -981,6 +981,45 @@ mod tests {
         }
     }
 
+    /// A copy kept by an open whose snapshot then failed is read at the next start-up (the size
+    /// limit is checked against the bytes, as the IndexedDB backend does), so the retried open
+    /// reuses it instead of keeping the same log again under the next name. A copy over the byte
+    /// limit is only held, and the retry then needs another name.
+    #[test]
+    fn a_retried_open_reuses_the_copy_it_kept() {
+        use lightcraft_engine::catalog::Journal;
+
+        let fixture = recovery_fixture();
+        let bad = damage_log(&fixture["catalog.log"], "x");
+        let mut disk = fixture.clone();
+        disk.insert("catalog.log".into(), bad.clone());
+        let files = Files::default();
+        start_up(&files, &disk, usize::MAX, usize::MAX).unwrap();
+        let (_, _, report) = Journal::open(Box::new(files.store())).unwrap();
+        let name = report.damaged.expect("damage reported");
+        flush(&files, &mut disk);
+        assert_eq!(disk.get(&name), Some(&bad));
+
+        for (bytes_left, reused) in [(bad.len(), true), (bad.len() - 1, false)] {
+            // the copy landed, but the snapshot and log reset did not
+            let mut disk = disk.clone();
+            disk.insert("catalog.snap".into(), fixture["catalog.snap"].clone());
+            disk.insert("catalog.log".into(), bad.clone());
+            let files = Files::default();
+            start_up(&files, &disk, usize::MAX, bytes_left).unwrap();
+            let (_, _, report) = Journal::open(Box::new(files.store())).unwrap();
+            flush(&files, &mut disk);
+            let again = report.damaged.expect("damage reported again");
+            if reused {
+                assert_eq!(again, name);
+                assert!(!disk.contains_key(&format!("{name}-2")), "no second copy of the same bytes");
+            } else {
+                assert_eq!(again, format!("{name}-2"));
+            }
+            assert_eq!(disk.get(&name), Some(&bad), "the first copy is untouched");
+        }
+    }
+
     #[test]
     fn a_late_recovery_copy_collision_leaves_the_catalog_unchanged_on_retry() {
         use lightcraft_engine::catalog::Journal;
