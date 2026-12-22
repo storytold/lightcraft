@@ -186,8 +186,9 @@ pub(crate) fn colour(ui: &mut egui::Ui, owner: egui::Id, name: &str, label: &str
     let chip = Button::new(words.clone()).id(owner.with("chip")).painted(Label::Empty).show_at(ui, rect);
     crate::widgets::register_response(format!("button:{name}"), rect, &chip.response);
     let face = rect.shrink2(vec2(7.0, 5.0));
+    // data: the colour the user picked
     ui.painter().rect_filled(face, 3.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-    ui.painter().rect_stroke(face, 3.0, egui::Stroke::new(1.0, Color32::from_gray(128)), egui::StrokeKind::Inside);
+    ui.painter().rect_stroke(face, 3.0, egui::Stroke::new(1.0, crate::theme::Tokens::get(ui.ctx()).swatch_border), egui::StrokeKind::Inside);
     if ui.is_enabled() && chip.clicked() {
         open = !open;
     }
