@@ -36,7 +36,9 @@ refreshes corrected recipe labels when the file bytes are unchanged. Older
 eligible photos, including DNGs with no recorded camera name, are read on a
 worker when Info needs them. Opening Info does not change the library. The cache
 key identifies the library and file. Relink and Convert to DNG refresh or
-invalidate the recipe, and undo restores it. Redo of Relink or Find Missing
+invalidate the recipe, and undo restores it. A DNG LightCraft wrote keeps no
+MakerNote, so Convert to DNG, and a later Reload or Relink of that DNG, keep the
+recipe stored from the raw instead of replacing it with an absence. Redo of Relink or Find Missing
 discards cached answers so Info can check a replacement at the same path,
 even when the previous camera was a different make. A synchronous Find
 Missing search retains a recipe only when its own search verified the

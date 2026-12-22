@@ -121,9 +121,10 @@ fn source_name<'a>(file: &'a str, catalog: &'a str, same_content: bool) -> &'a s
     if file.is_empty() || (same_content && !catalog.is_empty()) { catalog } else { file }
 }
 
-fn relink_recipe(ph: &Photo, meta: &mut Meta, info: Option<&ProbeInfo>) -> bool {
+fn relink_recipe(cat: &Catalog, ph: &Photo, meta: &mut Meta, info: Option<&ProbeInfo>) -> bool {
     match info {
-        Some(info) if info.meta.fuji_recipe_known => convert::adopt_fuji_recipe(meta, &info.meta),
+        // a DNG LightCraft wrote has no MakerNote: its absence does not replace the stored recipe
+        Some(info) if info.meta.fuji_recipe_known => convert::adopt_fuji_recipe(meta, &info.meta, convert::shares_generated_dng(cat, ph, info)),
         Some(info) if info.content_hash.is_some() && !convert::file_changed(ph, info) => false,
         _ => convert::forget_fuji_recipe(meta),
     }
@@ -258,7 +259,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             ops.extend(lens);
         }
         let mut meta = member.meta.clone();
-        if relink_recipe(member, &mut meta, probed.as_ref()) {
+        if relink_recipe(&s.catalog, member, &mut meta, probed.as_ref()) {
             ops.push(Op::SetMeta { id: member.id, meta: Box::new(meta) });
         }
     }
@@ -287,7 +288,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             meta.lens = lens.to_string();
             meta.lens_make = lens_make.to_string();
         }
-        let recipe_changed = relink_recipe(ph, &mut meta, Some(&info));
+        let recipe_changed = relink_recipe(&s.catalog, ph, &mut meta, Some(&info));
         if facts_meta_changed || recipe_changed {
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
         }

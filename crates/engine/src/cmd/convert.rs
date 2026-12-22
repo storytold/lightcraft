@@ -701,6 +701,29 @@ pub(crate) fn fill_missing_meta(
     info: &crate::media::ProbeInfo,
     refresh_recipe: bool,
 ) -> Vec<Op> {
+    fill_missing_meta_for(id, ph, info, refresh_recipe, is_generated_dng(ph, info))
+}
+
+/// Whether `info` probed the DNG whose conversion `ph` records ([`lightcraft_catalog::Photo::dng_origin`]),
+/// byte for byte: LightCraft wrote that file and it holds no MakerNote. A DNG replaced since, or any other
+/// file, is not.
+pub(crate) fn is_generated_dng(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    let hash = info.content_hash.as_deref().map(|h| h.split(':').next().unwrap_or(h));
+    ph.dng_origin.as_deref().is_some_and(|(_, output)| hash == Some(output.as_str()))
+}
+
+/// [`is_generated_dng`] for a photo that may be a virtual copy: the conversion is recorded on its original.
+pub(crate) fn shares_generated_dng(cat: &lightcraft_catalog::Catalog, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
+    is_generated_dng(ph, info) || ph.copy_of.and_then(|id| cat.photo(id)).is_some_and(|root| is_generated_dng(root, info))
+}
+
+fn fill_missing_meta_for(
+    id: lightcraft_catalog::PhotoId,
+    ph: &lightcraft_catalog::Photo,
+    info: &crate::media::ProbeInfo,
+    refresh_recipe: bool,
+    generated_dng: bool,
+) -> Vec<Op> {
     let (mut m, src) = (ph.meta.clone(), &info.meta);
     let before = m.clone();
     if m.camera.is_empty() {
@@ -735,7 +758,7 @@ pub(crate) fn fill_missing_meta(
         m.focus = src.focus.clone();
     }
     if refresh_recipe {
-        adopt_fuji_recipe(&mut m, src);
+        adopt_fuji_recipe(&mut m, src, generated_dng);
     }
     let mut ops = Vec::new();
     if m != before {
@@ -748,9 +771,10 @@ pub(crate) fn fill_missing_meta(
 }
 
 /// `SetMeta` that stores the probe's film recipe on `ph`, or nothing when the photo already has it.
+/// The DNG a conversion just wrote has no MakerNote: it never replaces the raw's recipe with an absence.
 fn fuji_recipe_op(ph: &lightcraft_catalog::Photo, fresh: &lightcraft_catalog::Meta) -> Option<Op> {
     let mut meta = ph.meta.clone();
-    adopt_fuji_recipe(&mut meta, fresh).then(|| Op::SetMeta { id: ph.id, meta: Box::new(meta) })
+    adopt_fuji_recipe(&mut meta, fresh, true).then(|| Op::SetMeta { id: ph.id, meta: Box::new(meta) })
 }
 
 /// Drop a stored film recipe. The photo now points at a file that was not confirmed to be the same
@@ -773,8 +797,12 @@ pub(crate) fn forget_fuji_recipe(meta: &mut lightcraft_catalog::Meta) -> bool {
 
 /// Accept a known fresh recipe, including absence. Reload also refreshes labels after parser
 /// improvements when the file's bytes did not change. Returns whether `meta` changed.
-pub(crate) fn adopt_fuji_recipe(meta: &mut lightcraft_catalog::Meta, fresh: &lightcraft_catalog::Meta) -> bool {
-    if !fresh.fuji_recipe_known {
+///
+/// `generated_dng`: the probed file is a DNG LightCraft wrote from the decoded raster. It carries no
+/// MakerNote, so its probe finding no recipe says nothing about the capture: the stored answer stays
+/// (a recipe, or not yet known), and only a recipe the DNG does hold replaces it.
+pub(crate) fn adopt_fuji_recipe(meta: &mut lightcraft_catalog::Meta, fresh: &lightcraft_catalog::Meta, generated_dng: bool) -> bool {
+    if !fresh.fuji_recipe_known || (generated_dng && fresh.fuji_recipe.is_none()) {
         return false;
     }
     if meta.fuji_recipe == fresh.fuji_recipe && meta.fuji_recipe_known {
@@ -907,14 +935,15 @@ pub(crate) fn reload_ops(
     let mut clear_misses = Vec::new();
     // Only current same-file family members share a probe.
     for c in targets.into_iter().filter_map(|id| cat.photo(id)).filter(|c| shares_reload_source(c, ph)) {
+        let generated = shares_generated_dng(cat, c, info);
         let metadata = if metadata_target(c.id) {
-            fill_missing_meta(c.id, c, info, true)
+            fill_missing_meta_for(c.id, c, info, true, generated)
         } else {
             // Repair recognizable legacy shutter values without filling a copy's independent metadata.
             // A recipe is file metadata, so a copy takes the same known recipe as the original.
             let mut meta = c.meta.clone();
             let shutter = repair_legacy_shutter(&mut meta, &info.meta);
-            let recipe = adopt_fuji_recipe(&mut meta, &info.meta);
+            let recipe = adopt_fuji_recipe(&mut meta, &info.meta, generated);
             (shutter || recipe).then(|| Op::SetMeta { id: c.id, meta: Box::new(meta) }).into_iter().collect()
         };
         let camera = metadata
@@ -1301,6 +1330,49 @@ mod tests {
             refreshed.meta = (**meta).clone();
             assert!(fill_missing_meta(ph.id, &refreshed, &info, true).is_empty(), "unchanged recipes add no operation");
         }
+    }
+
+    /// A DNG LightCraft wrote has no MakerNote: Reload and Relink of it, for the photo or a virtual copy,
+    /// keep the recipe stored from the raw. A DNG that is not the recorded output is read as any file.
+    #[test]
+    fn a_generated_dng_never_replaces_a_stored_recipe_with_an_absence() {
+        let mut cat = lightcraft_catalog::Catalog::new();
+        let id = cat.alloc_photo_id();
+        let mut original = Photo::new(id, Source::File { path: "/a.dng".into() }, "a.dng", "DNG", 100, 80, "t");
+        original.content_hash = Some("dng".into());
+        original.dng_origin = Some(Box::new(("raw".into(), "dng".into())));
+        original.meta.fuji_recipe_known = true;
+        original.meta.fuji_recipe = Some(eterna());
+        cat.apply(Op::AddPhoto { photo: Box::new(original.clone()) }).unwrap();
+        let cid = cat.alloc_photo_id();
+        let mut copy = original.clone();
+        copy.id = cid;
+        copy.copy_of = Some(id);
+        copy.copy_name = Some("Copy 1".into());
+        copy.dng_origin = None;
+        cat.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+
+        let mut info = crate::media::ProbeInfo { content_hash: Some("dng".into()), ..Default::default() };
+        info.meta.fuji_recipe_known = true;
+        let (mut ops, mut changed) = (Vec::new(), Vec::new());
+        reload_ops(&cat, id, &info, &mut ops, &mut changed, cat.photos().map(|p| p.id), |_| true);
+        assert!(ops.iter().all(|op| !matches!(op, Op::SetMeta { .. })), "{ops:?}");
+        assert!(fill_missing_meta(id, &original, &info, true).is_empty());
+
+        // the DNG holds a recipe of its own: that one is taken
+        let mut held = info.clone();
+        held.meta.fuji_recipe = Some(eterna());
+        let mut other = eterna();
+        other.rows[0].value = "Acros".into();
+        let mut stored = original.clone();
+        stored.meta.fuji_recipe = Some(other);
+        assert!(!fill_missing_meta(id, &stored, &held, true).is_empty());
+
+        // another file at the path: its absence is the answer
+        info.content_hash = Some("replaced".into());
+        let ops = fill_missing_meta(id, &original, &info, true);
+        let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
+        assert!(meta.fuji_recipe_known && meta.fuji_recipe.is_none());
     }
 
     /// Reload from Disk repairs a shutter speed an older import rounded (0.4 s stored as `1/2`, with no
