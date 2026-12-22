@@ -394,10 +394,10 @@ impl Session {
         // Every number is keyed as an f64 with -0.0 folded into 0.0: `0` and `0.0` are unequal
         // `Value`s with equal hashes, so a crafted file of them would collide in one bucket.
         // shortcut: integers past 2^53 lose precision in the key, so two such presets are one
-        // (the fingerprint of the profile file a preset resolved to is kept beside the key: a preset whose profile was
-        // deleted keeps it and the same preset imported again has none, so a missing one matches any; two presets
-        // that apply no profile and keep different ones follow different files and are both kept. Two that apply the
-        // same profile are one, whichever file each found it by: the key has the profile's id)
+        // The fingerprint of the profile file a preset resolved to is kept beside the key, not in it:
+        // - a preset without one repeats any with its key (a stored preset keeps its own when its profile is deleted)
+        // - a preset with one repeats only a preset with the same one, as no other finds that file
+        // - presets that apply a profile count as having none: the key has the profile's id
         type Key = (String, String, serde_json::Value);
         let key_of = |p: &Preset| -> (Key, Option<u128>) {
             let mut settings = canonical_numbers(&p.settings);
@@ -409,33 +409,17 @@ impl Session {
             }
             ((p.name.clone(), p.group.clone(), settings), fingerprint)
         };
-        // the fingerprints a key's presets keep, indexed too: whether one keeps none, and the others
-        #[derive(Default)]
-        struct Kept {
-            none: bool,
-            some: HashSet<u128>,
-        }
-        impl Kept {
-            fn add(&mut self, fingerprint: Option<u128>) {
-                match fingerprint {
-                    Some(f) => _ = self.some.insert(f),
-                    None => self.none = true,
-                }
-            }
-            fn matches(&self, fingerprint: Option<u128>) -> bool {
-                self.none || fingerprint.is_none_or(|f| self.some.contains(&f))
-            }
-        }
-        let mut present: HashMap<Key, Kept> = HashMap::new();
+        // the fingerprints each key's presets keep (empty: none keeps one)
+        let mut present: HashMap<Key, HashSet<u128>> = HashMap::new();
         for (key, fingerprint) in self.presets.iter().map(key_of) {
-            present.entry(key).or_default().add(fingerprint);
+            present.entry(key).or_default().extend(fingerprint);
         }
         // the next suffix to try per generated id, so a batch of clashes doesn't probe from 2 each time
         let mut next_suffix: HashMap<String, u32> = HashMap::new();
         let mut added = Vec::with_capacity(presets.len());
         for mut p in presets {
             let (key, fingerprint) = key_of(&p);
-            if present.get(&key).is_some_and(|kept| kept.matches(fingerprint)) {
+            if present.get(&key).is_some_and(|kept| fingerprint.is_none_or(|f| kept.contains(&f))) {
                 added.push(None);
                 continue;
             }
@@ -451,7 +435,7 @@ impl Session {
             }
             p.builtin = false;
             ids.insert(p.id.clone());
-            present.entry(key).or_default().add(fingerprint);
+            present.entry(key).or_default().extend(fingerprint);
             added.push(Some(p.id.clone()));
             self.presets.push(p);
         }

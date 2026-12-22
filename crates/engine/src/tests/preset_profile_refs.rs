@@ -324,3 +324,35 @@ fn a_profile_files_fingerprint_is_the_same_after_a_restart_and_in_another_librar
     t.execute("profile.import", &json!({"paths": [&f]})).unwrap();
     assert_eq!(digest_of(&t, &id_of(&t, "Fingerprinted", "Print Pack")), imported, "another library");
 }
+
+/// Presets that differ only in the file their profile was found by are all kept when they are imported before their
+/// profiles, also after one that doesn't know its file: each finds its own profile once that is imported.
+#[test]
+fn presets_that_know_different_files_are_kept_beside_one_that_knows_none() {
+    let src = TestDir::new("refs-unknown-src");
+    let preset = write(&src, "Presets", "portra.xmp", PRESET);
+    // the same preset exported from two libraries whose `Portra` of `Pack B` is a different file
+    let exported = |file: &str, red: f32| {
+        let profile = write(&src.join(file), "Pack B", "Portra.cube", &cube(red));
+        let mut s = Session::with_demo();
+        s.execute("profile.import", &json!({"paths": [folder(&profile)]})).unwrap();
+        s.execute("preset.import", &json!({"paths": [&preset]})).unwrap();
+        let out = src.join(format!("{file}.lcpreset")).to_string_lossy().to_string();
+        s.execute("preset.export", &json!({"path": out})).unwrap();
+        out
+    };
+    let (one, two) = (exported("one", 0.5), exported("two", 0.9));
+    let mut s = Session::with_demo();
+    for path in [&preset, &one, &two, &preset, &one] {
+        s.execute("preset.import", &json!({"paths": [path]})).unwrap();
+    }
+    let profiles = |s: &Session| -> Vec<Option<Value>> {
+        s.presets.iter().filter(|p| p.name == "Portra preset").map(|p| p.settings["profile"].get("id").cloned()).collect()
+    };
+    assert_eq!(profiles(&s), [None, None, None], "each once, no profile imported yet");
+    write(&src, "Film", "One.cube", &cube(0.5));
+    let film = folder(&write(&src, "Film", "Two.cube", &cube(0.9)));
+    s.execute("profile.import", &json!({"paths": [film]})).unwrap();
+    let ids = [None, Some(json!(id_of(&s, "One", "Film"))), Some(json!(id_of(&s, "Two", "Film")))];
+    assert_eq!(profiles(&s), ids, "each its own file");
+}
