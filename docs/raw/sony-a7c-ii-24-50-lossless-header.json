@@ -1,0 +1,589 @@
+{
+  "active_area": {
+    "height": 5120,
+    "width": 7168,
+    "x": 0,
+    "y": 0
+  },
+  "bits": 14,
+  "cfa": {
+    "height": 2,
+    "origin_x": 0,
+    "origin_y": 0,
+    "pattern": [
+      0,
+      1,
+      1,
+      2
+    ],
+    "width": 2
+  },
+  "color": {
+    "analog_balance": null,
+    "as_shot_neutral": null,
+    "as_shot_white_xy": null,
+    "baseline_exposure": 0.0,
+    "baseline_sharpness": null,
+    "camera_calibration": [
+      null,
+      null
+    ],
+    "color_matrix": [
+      null,
+      null
+    ],
+    "forward_matrix": [
+      null,
+      null
+    ],
+    "illuminant": [
+      0,
+      0
+    ],
+    "kelvin_presets": {
+      "pair": null,
+      "points": [
+        [
+          2500.0,
+          [
+            1.33984375,
+            1.0,
+            3.451171875
+          ]
+        ],
+        [
+          3200.0,
+          [
+            1.6884765625,
+            1.0,
+            2.572265625
+          ]
+        ],
+        [
+          4500.0,
+          [
+            2.1494140625,
+            1.0,
+            1.90625
+          ]
+        ],
+        [
+          6000.0,
+          [
+            2.517578125,
+            1.0,
+            1.58984375
+          ]
+        ],
+        [
+          8500.0,
+          [
+            2.9033203125,
+            1.0,
+            1.3359375
+          ]
+        ]
+      ]
+    },
+    "profile": {
+      "gain_table_map": null,
+      "hue_sat_map": [
+        null,
+        null
+      ],
+      "look_table": null,
+      "tone_curve": null
+    }
+  },
+  "cpp": 1,
+  "crop": {
+    "height": 4672,
+    "width": 7008,
+    "x": 12,
+    "y": 8
+  },
+  "format": "Arw",
+  "height": 5120,
+  "lens_metadata": {
+    "sony": {
+      "chromatic_aberration": {
+        "samples_per_channel": 16,
+        "setting": {
+          "copies_agree": true,
+          "raw_ifd": "Valid",
+          "raw_ifd_repeated": false,
+          "source": "RawIfd",
+          "sr2": "Valid",
+          "sr2_repeated": false,
+          "value": {
+            "meaning": "Auto",
+            "value": 1
+          }
+        },
+        "status": "NotValidatedComponent",
+        "table": {
+          "copies_agree": true,
+          "raw_ifd": "Valid",
+          "raw_ifd_repeated": false,
+          "source": "RawIfd",
+          "sr2": "Valid",
+          "sr2_repeated": false,
+          "value": [
+            [
+              -128,
+              -128,
+              -128,
+              -128,
+              -128,
+              -128,
+              -128,
+              -128,
+              -128,
+              0,
+              0,
+              0,
+              0,
+              128,
+              128,
+              256
+            ],
+            [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              -128,
+              -256,
+              -256,
+              -384
+            ]
+          ]
+        }
+      },
+      "distortion": {
+        "samples_per_channel": 16,
+        "setting": {
+          "copies_agree": true,
+          "raw_ifd": "Valid",
+          "raw_ifd_repeated": false,
+          "source": "RawIfd",
+          "sr2": "Valid",
+          "sr2_repeated": false,
+          "value": {
+            "meaning": "ForcedAuto",
+            "value": 17
+          }
+        },
+        "status": "Superseded",
+        "table": {
+          "copies_agree": true,
+          "raw_ifd": "Valid",
+          "raw_ifd_repeated": false,
+          "source": "RawIfd",
+          "sr2": "Valid",
+          "sr2_repeated": false,
+          "value": [
+            0,
+            -1,
+            -6,
+            -14,
+            -27,
+            -43,
+            -66,
+            -93,
+            -126,
+            -164,
+            -207,
+            -253,
+            -306,
+            -365,
+            -431,
+            -504
+          ]
+        }
+      },
+      "extended_distortion": {
+        "setting": {
+          "copies_agree": null,
+          "raw_ifd": "Absent",
+          "raw_ifd_repeated": false,
+          "source": "Sr2SubIfd",
+          "sr2": "Valid",
+          "sr2_repeated": false,
+          "value": [
+            17,
+            16
+          ]
+        },
+        "status": "Applied",
+        "table": {
+          "copies_agree": null,
+          "raw_ifd": "Absent",
+          "raw_ifd_repeated": false,
+          "source": "Sr2SubIfd",
+          "sr2": "Valid",
+          "sr2_repeated": false,
+          "value": [
+            0,
+            -2,
+            -12,
+            -30,
+            -56,
+            -92,
+            -139,
+            -198,
+            -267,
+            -347,
+            -438,
+            -538,
+            -651,
+            -776,
+            -916,
+            -1072,
+            -1247,
+            -1442,
+            -1661
+          ]
+        }
+      },
+      "geometry": {
+        "compression": 7,
+        "default_crop": {
+          "height": 4672,
+          "width": 7008,
+          "x": 12,
+          "y": 8
+        },
+        "image_crop": {
+          "height": 4672,
+          "width": 7008,
+          "x": 12,
+          "y": 8
+        },
+        "linear_ycbcr": false,
+        "native_3_2": true,
+        "reference": {
+          "height": 4672,
+          "width": 7008,
+          "x": 12,
+          "y": 8
+        },
+        "sony_crop": {
+          "height": 4672,
+          "width": 7008,
+          "x": 12,
+          "y": 8
+        },
+        "storage_height": 5120,
+        "storage_width": 7168
+      },
+      "shading": {
+        "samples_per_channel": 16,
+        "setting": {
+          "copies_agree": true,
+          "raw_ifd": "Valid",
+          "raw_ifd_repeated": false,
+          "source": "RawIfd",
+          "sr2": "Valid",
+          "sr2_repeated": false,
+          "value": {
+            "meaning": "Auto",
+            "value": 272
+          }
+        },
+        "status": "NotValidatedComponent",
+        "table": {
+          "copies_agree": true,
+          "raw_ifd": "Valid",
+          "raw_ifd_repeated": false,
+          "source": "RawIfd",
+          "sr2": "Valid",
+          "sr2_repeated": false,
+          "value": [
+            0,
+            16,
+            48,
+            128,
+            224,
+            352,
+            496,
+            656,
+            832,
+            1040,
+            1392,
+            2256,
+            3360,
+            4608,
+            5888,
+            7216
+          ]
+        }
+      },
+      "sr2_read": true
+    },
+    "sony_camera_settings": {
+      "chromatic_aberration": "Auto",
+      "distortion": "Auto",
+      "shading": "Auto"
+    },
+    "sony_capture_gains": {
+      "centers": [
+        [
+          3516,
+          2344
+        ],
+        [
+          3516,
+          2344
+        ],
+        [
+          3516,
+          2344
+        ],
+        [
+          3516,
+          2344
+        ]
+      ],
+      "gains_q16": [
+        [
+          65536,
+          65536,
+          65552,
+          65556,
+          65540,
+          65564,
+          65628,
+          65669,
+          65690,
+          65751,
+          65789,
+          65806,
+          65865,
+          65904,
+          65919,
+          65912,
+          65953,
+          65968,
+          66035,
+          66147,
+          66663,
+          67913,
+          69678,
+          71795,
+          74336,
+          77285,
+          80734,
+          84435,
+          88819,
+          93761,
+          99554,
+          99554
+        ],
+        [
+          65536,
+          65536,
+          65552,
+          65556,
+          65540,
+          65564,
+          65628,
+          65669,
+          65690,
+          65751,
+          65789,
+          65806,
+          65865,
+          65904,
+          65919,
+          65912,
+          65953,
+          65968,
+          66035,
+          66147,
+          66663,
+          67913,
+          69678,
+          71795,
+          74336,
+          77285,
+          80734,
+          84435,
+          88819,
+          93761,
+          99554,
+          99554
+        ],
+        [
+          65536,
+          65536,
+          65552,
+          65556,
+          65540,
+          65564,
+          65628,
+          65669,
+          65690,
+          65751,
+          65789,
+          65806,
+          65865,
+          65904,
+          65919,
+          65912,
+          65953,
+          65968,
+          66035,
+          66147,
+          66663,
+          67913,
+          69678,
+          71795,
+          74336,
+          77285,
+          80734,
+          84435,
+          88819,
+          93761,
+          99554,
+          99554
+        ],
+        [
+          65536,
+          65536,
+          65552,
+          65556,
+          65540,
+          65564,
+          65628,
+          65669,
+          65690,
+          65751,
+          65789,
+          65806,
+          65865,
+          65904,
+          65919,
+          65912,
+          65953,
+          65968,
+          66035,
+          66147,
+          66663,
+          67913,
+          69678,
+          71795,
+          74336,
+          77285,
+          80734,
+          84435,
+          88819,
+          93761,
+          99554,
+          99554
+        ]
+      ],
+      "native_shading": {
+        "endpoint": 8880,
+        "marker": [
+          2,
+          2
+        ],
+        "values": [
+          0,
+          0,
+          16,
+          32,
+          48,
+          80,
+          128,
+          176,
+          224,
+          288,
+          352,
+          416,
+          496,
+          576,
+          656,
+          736,
+          832,
+          928,
+          1040,
+          1168,
+          1392,
+          1776,
+          2256,
+          2784,
+          3360,
+          3968,
+          4608,
+          5232,
+          5888,
+          6544,
+          7216,
+          7872
+        ]
+      },
+      "radius_parameters": [
+        84,
+        84,
+        84,
+        84
+      ]
+    }
+  },
+  "metadata": {
+    "make": "SONY",
+    "model": "ILCE-7CM2",
+    "lens_model": "FE 24-50mm F2.8 G",
+    "focal_length": 50.0,
+    "f_number": 5.6,
+    "iso": 100,
+    "width": 7008,
+    "height": 4672,
+    "orientation": "Normal",
+    "keywords": [],
+    "hierarchical_keywords": [],
+    "regions": []
+  },
+  "opcodes": {
+    "list1": [],
+    "list2": [],
+    "list3": [
+      {
+        "WarpRectilinear": {
+          "center": [
+            0.4905120692060834,
+            0.45780425864426644
+          ],
+          "planes": [
+            [
+              1.009617361936574,
+              -0.035576830145098694,
+              -0.005844519910533741,
+              6.139944086164834e-06,
+              0.0,
+              0.0
+            ]
+          ]
+        }
+      }
+    ]
+  },
+  "orientation": "Normal",
+  "pixel_aspect": 1.0,
+  "wb_multipliers": [
+    2.365234375,
+    1.0,
+    1.73828125
+  ],
+  "width": 7168
+}

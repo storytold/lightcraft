@@ -225,6 +225,7 @@ impl ScanReader {
                     camera_profile: profile.clone(),
                     outliers: p.develop.removes_hot_pixels(),
                     lens: crate::media::chosen_lens(&p),
+                    sony_ca: crate::media::RawDecode::for_settings(&p.develop).sony_ca,
                     reduced: None,
                 };
                 (from, profile.map(|(id, _)| id))

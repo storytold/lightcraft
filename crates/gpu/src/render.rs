@@ -641,7 +641,11 @@ fn warp_params(
     p.extend([f(v.center.x), f(v.center.y), f(v.radius)]);
     p.push(wp.per_channel() as u32);
     p.push(wp.has_gain() as u32);
-    debug_assert_eq!(p.len(), 65);
+    // a tabulated vignette (its knots, followed by a monotone cubic) replaces the polynomial
+    let table = v.table.filter(|t| t.len >= 2).unwrap_or_default();
+    p.push(u32::from(table.len.min(16)));
+    p.extend(table.gains.map(f32::to_bits));
+    debug_assert_eq!(p.len(), 82, "geom.wgsl's WP_N: the tile offset follows");
     p
 }
 
@@ -2530,6 +2534,7 @@ mod tests {
             vignette: None,
             stages: Default::default(),
             source: Default::default(),
+            ..Default::default()
         };
         let mut s = DevelopSettings::default();
         s.optics.lens_profile = true;

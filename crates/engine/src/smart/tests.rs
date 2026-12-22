@@ -138,6 +138,8 @@ fn facts_and_mattes_travel_with_the_proxy() {
     mattes.push(MatteKind::Sky, Image { width: 16, height: 10, data: vec![255; 160] });
     let info = SourceInfo {
         raw: true,
+        sensor_ca_applied: true,
+        sony_baked_shading: true,
         as_shot_temp: 4200.0,
         as_shot_tint: -5.0,
         legacy_relative_wb: true,
@@ -147,6 +149,8 @@ fn facts_and_mattes_travel_with_the_proxy() {
     let bytes = encode(&img, Some(&info)).unwrap();
     let (_, _, back) = decode(&bytes).unwrap();
     let back = back.expect("the facts are read back");
+    assert!(back.sensor_ca_applied);
+    assert!(back.sony_baked_shading);
     assert_eq!((back.as_shot_temp, back.as_shot_tint, back.legacy_relative_wb), (4200.0, -5.0, true));
     assert_eq!(back.mattes.expect("the mattes are read back").bytes(), 160);
     // a proxy cut inside its tail is incomplete (rebuilt, not taken for a source of facts)
@@ -164,6 +168,31 @@ fn facts_and_mattes_travel_with_the_proxy() {
     lying.extend_from_slice(head.to_string().as_bytes());
     lying.extend_from_slice(&bytes[nl..]);
     assert!(decode(&lying).map(|(_, _, i)| i.is_none()).unwrap_or(true), "an over-large tail is not trusted");
+}
+
+/// An offline original's smart preview renders whichever way Remove Chromatic Aberration is set: it stands in with
+/// the CA state it was built with, and says which, so the render estimates CA when the proxy has none.
+#[test]
+fn a_proxy_stands_in_whatever_the_ca_setting() {
+    let dir = temp("sony-ca");
+    let mut photo = lightcraft_catalog::Photo::new(
+        lightcraft_catalog::PhotoId(1),
+        lightcraft_catalog::Source::File { path: "a.arw".into() },
+        "a.arw",
+        "ARW",
+        32,
+        24,
+        "",
+    );
+    photo.kind = lightcraft_catalog::MediaKind::Raw;
+    let path = PreviewPath::new(&dir, &photo);
+    std::fs::create_dir_all(path.write_path().parent().unwrap()).unwrap();
+    let info = SourceInfo { raw: true, sensor_ca_applied: true, ..Default::default() };
+    std::fs::write(path.write_path(), encode(&Rgb32f::filled(32, 24, [0.2; 3]), Some(&info)).unwrap()).unwrap();
+    let source = crate::media::SourceRef::Smart { path, decoded: None }.load_source().unwrap();
+    assert!(source.from_proxy && source.info.as_ref().unwrap().sensor_ca_applied);
+    assert!(source.fits_sony_ca(true) && source.fits_sony_ca(false));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

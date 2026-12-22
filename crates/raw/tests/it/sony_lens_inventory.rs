@@ -40,6 +40,7 @@ struct Component {
     setting: Option<(u16, SonySettingMeaning)>,
     /// Samples when the table was decoded.
     samples: Option<Vec<i16>>,
+    storage_samples: usize,
     source: Option<SonySource>,
     /// The raw-IFD and `SR2SubIFD` copies' states.
     copies: (SonyCopy, SonyCopy),
@@ -47,10 +48,17 @@ struct Component {
     status: String,
 }
 
-fn component<T>(setting: &SonyField<SonySetting>, table: &SonyField<T>, samples: Option<Vec<i16>>, status: SonyLensStatus) -> Component {
+fn component<T>(
+    setting: &SonyField<SonySetting>,
+    table: &SonyField<T>,
+    samples: Option<Vec<i16>>,
+    storage_samples: usize,
+    status: SonyLensStatus,
+) -> Component {
     Component {
         setting: setting.value.map(|s| (s.value, s.meaning)),
         samples,
+        storage_samples,
         source: table.source,
         copies: (table.raw_ifd, table.sr2),
         agree: table.copies_agree,
@@ -61,10 +69,13 @@ fn component<T>(setting: &SonyField<SonySetting>, table: &SonyField<T>, samples:
 /// Shading, CA and distortion of a record, by CSV column prefix.
 fn components(s: &SonyLensCorrections) -> [(&'static str, Component); 3] {
     let (sh, ca, d) = (&s.shading, &s.chromatic_aberration, &s.distortion);
+    let sn = usize::from(sh.samples_per_channel.unwrap_or(16)).min(16);
+    let cn = usize::from(ca.samples_per_channel.unwrap_or(16)).min(16);
+    let dn = usize::from(d.samples_per_channel.unwrap_or(16)).min(16);
     [
-        ("shading", component(&sh.setting, &sh.table, sh.table.value.map(|v| v.to_vec()), sh.status)),
-        ("ca", component(&ca.setting, &ca.table, ca.table.value.map(|v| v.concat()), ca.status)),
-        ("distortion", component(&d.setting, &d.table, d.table.value.map(|v| v.to_vec()), d.status)),
+        ("shading", component(&sh.setting, &sh.table, sh.table.value.map(|v| v[..sn].to_vec()), 16, sh.status)),
+        ("ca", component(&ca.setting, &ca.table, ca.table.value.map(|v| v.iter().flat_map(|a| a[..cn].iter().copied()).collect()), 32, ca.status)),
+        ("distortion", component(&d.setting, &d.table, d.table.value.map(|v| v[..dn].to_vec()), 16, d.status)),
     ]
 }
 
@@ -97,8 +108,8 @@ fn columns(path: &Path, info: &RawInfo) -> BTreeMap<String, String> {
     }
     for (name, c) in components(s) {
         if let Some(v) = &c.samples {
-            put(&format!("{name}_entries"), (v.len() + 1).to_string());
-            put(&format!("{name}_bytes"), (2 * (v.len() + 1)).to_string());
+            put(&format!("{name}_entries"), (c.storage_samples + 1).to_string());
+            put(&format!("{name}_bytes"), (2 * (c.storage_samples + 1)).to_string());
             put(&format!("{name}_samples"), v.len().to_string());
             put(&format!("{name}_min"), v.iter().min().map_or(String::new(), i16::to_string));
             put(&format!("{name}_max"), v.iter().max().map_or(String::new(), i16::to_string));

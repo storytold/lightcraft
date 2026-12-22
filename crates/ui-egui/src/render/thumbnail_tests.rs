@@ -799,6 +799,42 @@ fn finish(app: &mut crate::LightcraftApp, work: &std::rc::Rc<std::cell::RefCell<
     work.borrow_mut().finished.push((slot, result, 0.0));
     app.renderer.poll(ctx, &mut app.session);
 }
+
+#[test]
+fn remote_file_lens_updates_the_optics_readout_but_stale_results_do_not() {
+    use lightcraft_engine::develop::{EmbeddedLens, LensSource};
+    for stale in [false, true] {
+        let mut p = (*photo()).clone();
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.meta.lens = "Sony test lens".into();
+        let (mut app, work, ctx) = fixture_with(Session::new(), p);
+        let id = PhotoId(1);
+        let settings = app.session.catalog.photo(id).unwrap().develop.clone();
+        let job = app.session.render_job(id, 64, 64, false, true).unwrap();
+        app.renderer.request(Slot::Main, job, 100);
+        let (slot, job) = take_job(&work);
+        let mut result = job.run();
+        result.loaded = None;
+        result.file_lens = Some(lightcraft_engine::media::FileLensFact::Profile(Box::new(EmbeddedLens { sensor_ca: true, ..Default::default() })));
+        if stale {
+            app.session
+                .catalog
+                .apply(Op::SetEmbeddedLens { id, lens: Some(Box::new(EmbeddedLens { source: LensSource::Database, ..Default::default() })) })
+                .unwrap();
+        }
+        let before = crate::lens_db::readout(&app, app.session.catalog.photo(id).unwrap());
+        finish(&mut app, &work, &ctx, slot, result);
+        let after = crate::lens_db::readout(&app, app.session.catalog.photo(id).unwrap());
+        if stale {
+            assert_eq!(after, before);
+        } else {
+            assert_ne!(after, before);
+            assert_eq!(after, "Profile: from the file (the camera's own correction)");
+        }
+        assert_eq!(app.session.catalog.photo(id).unwrap().develop, settings);
+        assert!(!app.session.media.has_source(id, lightcraft_engine::SourceLevel::Thumb));
+    }
+}
 fn request(app: &mut crate::LightcraftApp) {
     crate::panels::grid::request_thumb(app, PhotoId(1), 256, 10);
 }

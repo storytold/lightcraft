@@ -4,7 +4,8 @@
 //! The denoised picture of a raw photo is *cached data*, never a file in the library: it is made from the untouched
 //! original by the model the user chose, kept in `<library>/denoise/<key>.lcdn`, and thrown away whenever space is
 //! needed (it is made again when it is next wanted). Its name is a hash of the model, the algorithm and the photo's
-//! content, so a changed file or another model simply does not find it. The Denoise *amount* is an ordinary develop
+//! content and supported Sony sensor-CA state, so a changed file, model or sensor geometry does not find it.
+//! The Denoise *amount* is an ordinary develop
 //! setting (`enhance.denoise`): a render mixes the plain and the denoised picture by it ([`crate::media`]).
 //!
 //! What runs where: the session thread only decides (which photos, which model) and keeps an index of what is ready
@@ -24,7 +25,7 @@ use std::time::{Duration, SystemTime};
 use lightcraft_catalog::{Photo, PhotoId, Source};
 use lightcraft_denoise::bayer::Layout;
 use lightcraft_denoise::manifest::DenoiserManifest;
-use lightcraft_denoise::run::{Control, Params, TileRunner, denoise_bayer};
+use lightcraft_denoise::run::{Control, Params, TileRunner};
 use lightcraft_denoise::{Error as RunError, product};
 use lightcraft_develop::{DenoiseModelPin, DevelopSettings};
 use lightcraft_preview::Hasher128;
@@ -56,9 +57,9 @@ use model::{GpuSide, Network, RemoteSide, network, worth_retrying};
 pub(crate) use model::{Loader, Model};
 #[cfg(feature = "denoise")]
 pub use model::{Serving, serving};
-pub(crate) use products::eligible;
 #[cfg(test)]
 pub(crate) use products::{JobSpec, MakeError, Progress, make_product};
+pub(crate) use products::{eligible, sony_ca};
 pub use settings::{DEFAULT_CACHE_GB, DIR, EXT};
 pub(crate) use settings::{
     Settings, capture_legacy_pin, ensure_legacy_settings, forget_gpu_set_ups, installed_models, read_capped, read_settings, write_atomic,

@@ -147,6 +147,9 @@ fn remove_ca_aligns_colour_planes() {
     let after = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h)).image;
     let (fb, fa) = (fringe(&before), fringe(&after));
     assert!(fa < fb * 0.35, "fringing {fb:.2} → {fa:.2}");
+    let corrected_source = SourceInfo { sensor_ca_applied: true, ..Default::default() };
+    let no_second_warp = render(&src, &corrected_source, &s, &RenderRequest::fit(w, h)).image;
+    assert_eq!(no_second_warp, before, "embedded sensor CA must suppress the otherwise nonzero automatic estimate");
     // manual sliders can do the same: +ca_red shrinks... the red plane is sampled further out
     let mut m = DevelopSettings::default();
     m.optics.ca_red = 0.005 / 0.003 * 100.0;
@@ -161,7 +164,7 @@ fn profile_corrections_use_embedded_lens_only_when_enabled() {
     let src = synth(w, h, |p| p, |p| [grid_value(p, 30.0); 3]);
     let lens = EmbeddedLens {
         warp: Some(EmbeddedWarp { planes: [[1.0, -0.08, 0.0, 0.0, 0.0, 0.0]; 3], center: Point::new(0.5, 0.5), radius: 0.6 }),
-        vignette: Some(EmbeddedVignette { k: [0.5, 0.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6 }),
+        vignette: Some(EmbeddedVignette { k: [0.5, 0.0, 0.0, 0.0, 0.0].into(), center: Point::new(0.5, 0.5), radius: 0.6, table: None }),
         ..Default::default()
     };
     let info = SourceInfo { lens: Some(lens), ..SourceInfo::default() };

@@ -686,6 +686,10 @@ impl Photo {
         if self.proraw_local_tone && self.develops_raw() {
             d.profile.camera_local_tone = true;
         }
+        // a file's own lateral-CA map (Sony) is applied by Remove Chromatic Aberration: on, like its other corrections
+        if self.embedded_lens.as_ref().is_some_and(|l| l.sensor_ca) {
+            d.optics.remove_ca = true;
+        }
         d.process = self.develop.process;
         d
     }
@@ -934,6 +938,20 @@ mod edited_tests {
         p.import_look = Some(Arc::new(preset));
         Arc::make_mut(&mut p.develop).enhance.denoise_on = Some(true);
         assert!(p.is_edited(), "a different model at the preset's active amount changes the look");
+    }
+
+    /// A file's own corrections are on as imported: the lens profile with any embedded lens, and Remove Chromatic
+    /// Aberration with a file's own lateral-CA map, which that box applies.
+    #[test]
+    fn a_files_own_corrections_are_on_as_imported() {
+        let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.arw", "ARW", 10, 10, "2026-10-01T00:00:00");
+        p.kind = MediaKind::Raw;
+        let optics = |p: &Photo| (p.camera_defaults().optics.lens_profile, p.camera_defaults().optics.remove_ca);
+        assert_eq!(optics(&p), (false, false));
+        p.embedded_lens = Some(Box::default());
+        assert_eq!(optics(&p), (true, false));
+        p.embedded_lens = Some(Box::new(lightcraft_develop::EmbeddedLens { sensor_ca: true, ..Default::default() }));
+        assert_eq!(optics(&p), (true, true));
     }
 
     #[test]

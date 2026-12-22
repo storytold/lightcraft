@@ -15,7 +15,7 @@ use std::sync::{Arc, Weak};
 
 use lightcraft_engine::catalog::Source;
 use lightcraft_engine::develop::{DevelopSettings, EmbeddedLens};
-use lightcraft_engine::media::{DecodedSource, MediaCache, RenderJob, SourceLevel, SourceRef};
+use lightcraft_engine::media::{DecodedSource, FileLensFact, MediaCache, RawDecode, RenderJob, SourceLevel, SourceRef};
 use lightcraft_engine::pipeline::imported::{ImportedProfile, ImportedProfiles, ProfileContent};
 use lightcraft_engine::pipeline::{OutputSpace, Quality, RenderRequest, Rendered, SourceInfo, StageCache};
 use lightcraft_preview::{Hash128, Lru, PreviewCache};
@@ -247,6 +247,10 @@ impl WireJob {
         self.lens.filter(|l| l.source == lightcraft_engine::develop::LensSource::Chosen)
     }
 
+    fn wants_sony_ca(&self) -> bool {
+        RawDecode::for_settings(&self.settings).sony_ca
+    }
+
     /// Identifies the decoded source this job needs.
     fn source_key(&self) -> String {
         match &self.origin {
@@ -254,11 +258,12 @@ impl WireJob {
                 // (a profile chosen by hand is part of the decode: the camera look is fitted with it)
                 let chosen = format!("{:?}", self.chosen_lens());
                 format!(
-                    "{}:{:?}:{}:{}:{chosen}:{path}",
+                    "{}:{:?}:{}:{}:{}:{chosen}:{path}",
                     self.cache_generation,
                     self.source_identity,
                     self.max_edge,
-                    self.settings.removes_hot_pixels()
+                    self.settings.removes_hot_pixels(),
+                    self.wants_sony_ca(),
                 )
             }
             Source::Demo { scene } => format!("{}:{:?}:{}:demo:{scene}", self.cache_generation, self.source_identity, self.max_edge),
@@ -273,6 +278,24 @@ impl WireJob {
 
 pub fn thumb_storage_key(hex: &str) -> String {
     format!("thumbs/{hex}.jpg")
+}
+
+/// What a decoded raw says of its own lens corrections: its profile without what a database added (that is catalog state,
+/// never evidence of a profile embedded in the file), or else that the camera already corrected the vignetting.
+fn file_lens_fact(lens: Option<EmbeddedLens>, sony_baked_shading: bool) -> Option<FileLensFact> {
+    lens.and_then(EmbeddedLens::file_only)
+        .map(|lens| FileLensFact::Profile(Box::new(lens)))
+        .or(sony_baked_shading.then_some(FileLensFact::SonyCaptureShading))
+}
+
+/// Ignore optional facts from an obsolete worker generation or malformed payload.
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) fn file_lens_reply(text: Option<&str>, sony_baked_shading: bool, current: bool) -> Option<FileLensFact> {
+    if !current {
+        return None;
+    }
+    let lens = text.filter(|s| s.len() <= 16 * 1024).and_then(|text| serde_json::from_str(text).ok());
+    file_lens_fact(lens, sony_baked_shading)
 }
 
 /// Decoded sources per worker.
@@ -334,15 +357,21 @@ impl WorkerCore {
 
     /// Render `job`; `original` holds the file's bytes when [`WorkerCore::needs_original`] asked.
     pub fn render(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<Rendered, String> {
+        self.render_with_file_lens(job, original).map(|(rendered, _)| rendered)
+    }
+
+    /// Render with authoritative original-file lens facts. The pixel cache remains in
+    /// this worker; only this small metadata record crosses back to the catalog.
+    pub fn render_with_file_lens(&mut self, job: &WireJob, original: Option<&[u8]>) -> Result<(Rendered, Option<FileLensFact>), String> {
         let key = job.source_key();
         let src = match self.sources.get(&key).cloned() {
             Some(s) => s,
             None => {
                 let src = match (&job.origin, original) {
                     (Source::File { .. }, Some(bytes)) => {
-                        let outliers = job.settings.removes_hot_pixels();
                         let lens = job.chosen_lens();
-                        let with = lightcraft_engine::media::RawDecode { dcp: None, outliers, lens: lens.as_ref() };
+                        let with = RawDecode { lens: lens.as_ref(), ..RawDecode::for_settings(&job.settings) };
+                        let outliers = with.outliers;
                         let (image, info) = lightcraft_engine::files::load_bytes_decoded(bytes, job.max_edge, with)?;
                         DecodedSource { outliers, lens, ..DecodedSource::new(Arc::new(image), Some(info)) }
                     }
@@ -354,15 +383,26 @@ impl WorkerCore {
                 src
             }
         };
+        // A profile request is conditional. Reject this unsupported browser combination only
+        // when the decoder actually applied Sony CA, including old catalogs without the flag.
+        if src.info.as_ref().is_some_and(|info| info.sensor_ca_applied) && job.settings.denoise_amount() > 0.0 {
+            return Err(
+                "AI Denoise with embedded Sony CA is unavailable in browser previews. Disable lens corrections or set AI Denoise to zero.".into()
+            );
+        }
         let src = match job.fit_edge {
             Some(max_edge) => SourceRef::Fit { from: Box::new(src), max_edge }.load_source()?,
             None => src,
         };
+        let file_lens =
+            src.info.as_ref().filter(|info| info.raw && !src.from_proxy).and_then(|info| file_lens_fact(info.lens, info.sony_baked_shading));
         let info = src.info_or(SourceInfo { profiles: self.job_profiles(job)?, ..job.info() });
         if let Some(input) = job.curve_input {
             let stages = job.stages.as_ref().map(|view| self.stages.entry(view.clone()).or_default().clone());
             // (checks the brush budget at the diagnostic's own size, so an over-budget mask fails as below)
-            return lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input);
+            let rendered =
+                lightcraft_engine::pipeline::curve_input::render(&src.image, &info, &job.settings, &job.request(), stages.as_deref(), input)?;
+            return Ok((rendered, file_lens));
         }
         // an over-budget brush mask is an error for the caller, not a preview missing its later strokes
         lightcraft_engine::pipeline::check_brush_budget(&src.image, &info, &job.settings, &job.request())?;
@@ -377,7 +417,7 @@ impl WorkerCore {
         if let Some(h) = lightcraft_engine::pipeline::hdr_histogram(&src.image, &info, &job.settings, &job.request()) {
             rendered.histogram = h;
         }
-        Ok(rendered)
+        Ok((rendered, file_lens))
     }
 }
 
@@ -543,6 +583,10 @@ impl WorkerSlots {
 }
 
 #[cfg(test)]
+#[path = "wire_sony_tests.rs"]
+mod sony_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use lightcraft_engine::Session;
@@ -694,6 +738,21 @@ mod tests {
     }
 
     #[test]
+    fn sony_ca_switch_and_section_change_worker_source_identity() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut wire = WireJob::from_job(&s.thumb_job(id, 128).unwrap(), false, "Thumb");
+        wire.origin = Source::File { path: "web/test.arw".into() };
+        wire.lens = Some(EmbeddedLens { sensor_ca: true, ..Default::default() });
+        Arc::make_mut(&mut wire.settings).optics.remove_ca = false;
+        let off = wire.source_key();
+        Arc::make_mut(&mut wire.settings).optics.remove_ca = true;
+        assert_ne!(wire.source_key(), off);
+        Arc::make_mut(&mut wire.settings).set_section_enabled("optics", false);
+        assert_eq!(wire.source_key(), off);
+    }
+
+    #[test]
     fn wire_job_renders_like_the_engine() {
         let mut s = Session::with_demo();
         let id = s.visible_cloned()[0];
@@ -715,6 +774,22 @@ mod tests {
         assert_eq!((a.image.width, a.image.height), (b.image.width, b.image.height));
         assert_eq!(a.image.data, b.image.data);
         assert_eq!(a.histogram, b.histogram);
+    }
+
+    /// Profile vignetting (Sony's remaining gain included) is the render's, not the decoded source's: changing its
+    /// amount or turning profile corrections off reuses the worker's source.
+    #[test]
+    fn profile_vignetting_is_not_part_of_worker_source_identity() {
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0];
+        let mut wire = WireJob::from_job(&s.thumb_job(id, 128).unwrap(), false, "Thumb");
+        wire.origin = Source::File { path: "web/test.arw".into() };
+        Arc::make_mut(&mut wire.settings).optics.lens_profile = true;
+        let full = wire.source_key();
+        Arc::make_mut(&mut wire.settings).optics.profile_vignetting = 50.0;
+        assert_eq!(full, wire.source_key());
+        Arc::make_mut(&mut wire.settings).optics.lens_profile = false;
+        assert_eq!(full, wire.source_key());
     }
 
     #[test]

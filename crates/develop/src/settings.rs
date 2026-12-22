@@ -1236,17 +1236,110 @@ impl CameraDetail {
 /// settings); "Enable Profile Corrections" applies it, scaled by the profile distortion/vignetting amounts.
 /// LightCraft never uses Adobe LCP lens profiles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "StoredLens", into = "StoredLens")]
 pub struct EmbeddedLens {
     pub warp: Option<EmbeddedWarp>,
     pub vignette: Option<EmbeddedVignette>,
-    /// Where the correction came from: the file itself, or a lens database looked up by the
-    /// lens named in the file (what the Optics panel says is loaded).
-    #[serde(skip_serializing_if = "LensSource::is_file")]
+    /// Vignetting absent from the camera JPEG (Sony's remaining gain, a database's field). Do not apply it to the
+    /// sensor proxy when fitting that JPEG's look; it belongs only to the final render.
+    pub vignette_render_only: bool,
+    /// The file's own lateral-CA map (Sony), applied by the source decoder before demosaicing (or on lossless M/S
+    /// and pixel-shift camera RGB) when Remove Chromatic Aberration is on, not by Optics.
+    pub sensor_ca: bool,
+    /// Where the corrections came from (what the Optics panel says is loaded).
     pub source: LensSource,
     /// A DNG 1.6 `WarpRectilinear2` chain (up to [`WARP_STAGES`] stages, in `OpcodeList3` order; each stage warps
     /// the result of the one before it). When any is set, `warp` is `None`: the chain holds every warp opcode.
     pub stages: [Option<EmbeddedWarpStage>; WARP_STAGES],
+}
+
+impl EmbeddedLens {
+    /// Corrections available to a consumer without a Lensfun database.
+    pub fn file_only(mut self) -> Option<Self> {
+        if self.source == LensSource::FileWithDatabaseShading {
+            self.vignette = None;
+            self.vignette_render_only = false;
+            self.source = LensSource::File;
+        }
+        if self.source == LensSource::FileWithDatabaseGeometry {
+            self.warp = None;
+            self.stages = [None; WARP_STAGES];
+            self.vignette = None;
+            self.vignette_render_only = false;
+            self.source = LensSource::File;
+        }
+        self.source.has_file().then_some(self)
+    }
+}
+
+/// [`EmbeddedLens`] as it is stored. A build that doesn't know the file's own Sony corrections reads it too: a journal
+/// op with a [`LensSource`] it can't name would make it refuse the whole library, so a file profile a database completed
+/// is stored as the file's, with the part the database supplied beside it, and fields that build lacks are ignored.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct StoredLens {
+    warp: Option<EmbeddedWarp>,
+    vignette: Option<EmbeddedVignette>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    vignette_render_only: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    sensor_ca: bool,
+    #[serde(skip_serializing_if = "StoredSource::is_file")]
+    source: StoredSource,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    database_part: Option<DatabasePart>,
+    stages: [Option<EmbeddedWarpStage>; WARP_STAGES],
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum StoredSource {
+    #[default]
+    File,
+    Database,
+    Chosen,
+}
+
+impl StoredSource {
+    fn is_file(&self) -> bool {
+        *self == StoredSource::File
+    }
+}
+
+/// What a lens database supplied to a file's own profile.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum DatabasePart {
+    Shading,
+    Geometry,
+}
+
+impl From<EmbeddedLens> for StoredLens {
+    fn from(l: EmbeddedLens) -> Self {
+        let EmbeddedLens { warp, vignette, vignette_render_only, sensor_ca, source, stages } = l;
+        let (source, database_part) = match source {
+            LensSource::File => (StoredSource::File, None),
+            LensSource::Database => (StoredSource::Database, None),
+            LensSource::Chosen => (StoredSource::Chosen, None),
+            LensSource::FileWithDatabaseShading => (StoredSource::File, Some(DatabasePart::Shading)),
+            LensSource::FileWithDatabaseGeometry => (StoredSource::File, Some(DatabasePart::Geometry)),
+        };
+        StoredLens { warp, vignette, vignette_render_only, sensor_ca, source, database_part, stages }
+    }
+}
+
+impl From<StoredLens> for EmbeddedLens {
+    fn from(l: StoredLens) -> Self {
+        let StoredLens { warp, vignette, vignette_render_only, sensor_ca, source, database_part, stages } = l;
+        let source = match (source, database_part) {
+            (StoredSource::File, None) => LensSource::File,
+            (StoredSource::File, Some(DatabasePart::Shading)) => LensSource::FileWithDatabaseShading,
+            (StoredSource::File, Some(DatabasePart::Geometry)) => LensSource::FileWithDatabaseGeometry,
+            (StoredSource::Database, _) => LensSource::Database,
+            (StoredSource::Chosen, _) => LensSource::Chosen,
+        };
+        EmbeddedLens { warp, vignette, vignette_render_only, sensor_ca, source, stages }
+    }
 }
 
 /// Where an [`EmbeddedLens`] came from.
@@ -1261,6 +1354,11 @@ pub enum LensSource {
     /// A lens database profile the user chose for the photo (issue #1049): kept when the file is read again or the
     /// database is looked up again, and preferred to the file's own correction.
     Chosen,
+    /// The file supplies its geometry, and Lensfun supplies the vignetting field.
+    FileWithDatabaseShading,
+    /// The file supplies lateral CA and/or vignetting but no distortion; Lensfun supplies the distortion (its
+    /// green plane alone when the file corrects CA), and vignetting when the file has none.
+    FileWithDatabaseGeometry,
 }
 
 impl LensSource {
@@ -1271,6 +1369,16 @@ impl LensSource {
     /// A profile the catalog holds for the photo (looked up in or chosen from a lens database), not the file's own.
     pub fn from_database(&self) -> bool {
         matches!(self, LensSource::Database | LensSource::Chosen)
+    }
+
+    /// The file supplies at least part of the correction.
+    pub fn has_file(self) -> bool {
+        !self.from_database()
+    }
+
+    /// A lens database supplies at least part of the correction.
+    pub fn uses_database(self) -> bool {
+        self.from_database() || matches!(self, Self::FileWithDatabaseShading | Self::FileWithDatabaseGeometry)
     }
 }
 
@@ -1351,12 +1459,23 @@ impl VignettePolynomial {
     }
 }
 
-/// Radial shading polynomial in `r = |p − center| / radius`.
+/// Radial shading in `r = |p − center| / radius`: the polynomial `k`, or, with a `table`, the gain the table gives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EmbeddedVignette {
     pub k: VignettePolynomial,
     pub center: Point,
     pub radius: f64,
+    /// A camera's own tabulated gain (Sony's shading table, less what the camera applied), used instead of `k`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<VignetteTable>,
+}
+
+/// Gains at evenly spaced radii from the centre (`r` 0) to `r` 1, followed by a monotone cubic between them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VignetteTable {
+    /// The first `len` entries are the knots.
+    pub gains: [f32; 16],
+    pub len: u8,
 }
 
 impl EmbeddedVignette {
@@ -1365,6 +1484,11 @@ impl EmbeddedVignette {
 
     /// Gain at a squared radius measured in this profile's normalized frame.
     pub fn gain_at_radius_squared(&self, r2: f64) -> f64 {
+        if let Some(table) = &self.table {
+            let knots = table.gains.map(f64::from);
+            let n = usize::from(table.len).min(knots.len());
+            return lightcraft_geom::monotone_cubic(knots.get(..n).unwrap_or(&knots), r2.max(0.0).sqrt());
+        }
         let mut value = 1.0;
         let mut power = r2;
         for k in self.k.coefficients() {

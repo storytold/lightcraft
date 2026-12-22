@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Sony raws use the lens corrections the camera recorded
+- Sony ARW raws are now corrected for distortion, colour fringing at the edges (lateral chromatic aberration) and
+  vignetting from the tables the camera writes into each file, for any lens and body that records them. No lens
+  database is needed. **Enable Lens Corrections** turns distortion and vignetting on or off, and **Remove Chromatic
+  Aberration** uses the file's own values. Vignetting adds only what the camera has not already corrected in the raw.
+- A file without usable tables, such as one from most manual lenses, still uses the lens database, and the Optics
+  panel says so. A profile you chose yourself stays in use (issue #329).
+
 ### Preview a Color Mixer band's range
 - Hold **Alt** (**Option** on a Mac) while dragging a **Hue**, **Saturation** or **Luminance** slider to see the
   selected colours against grey. The preview and histogram leave out that band's edits until you release Alt.

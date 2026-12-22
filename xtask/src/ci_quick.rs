@@ -41,6 +41,9 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("docs/whats-new.md", &["lightcraft-ui-egui"]),
     ("packaging/linux/flatpak/", &["lightcraft-ui-egui"]),
     ("docs/raw/coverage-sweep.tsv", &["lightcraft-raw"]),
+    // the Sony lens-correction measurements the tests check against
+    ("docs/raw/sony-a7c-ii-24-50-lossless-header.json", &["lightcraft-raw", "lightcraft-engine"]),
+    ("docs/raw/sony-combined-wall-2026-11.json", &["lightcraft-raw", "lightcraft-engine"]),
     ("docs/raf-corpus.sha256", &["lightcraft-raw"]),
     ("docs/xmp-interop.md", &["lightcraft-engine"]),
     ("xtask/src/raw_samples.rs", &["lightcraft-raw"]),

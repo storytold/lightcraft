@@ -395,3 +395,13 @@ This implementation supports **Bayer RAW only**. X-Trans, Foveon, demosaiced DNG
 non-RAW images remain unsupported by this model contract. No measured quality parity
 with Lightroom is claimed. Apple/Metal and wider hardware verification, model policy,
 a linear-RGB contract and a side-by-side fidelity suite remain future work.
+
+## Sony embedded CA
+
+For a Sony Bayer raw with its own lateral-CA map, Remove Chromatic Aberration corrects the sensor samples before
+noise measurement, model inference and demosaicing. Clipped samples keep their protection through the resampling,
+without artificial white samples reaching the model. The product key records whether the map was applied, so
+switching it makes or reuses the matching product, and a product made with the other setting is never mixed in.
+Profile distortion, vignetting and the denoise amount are not part of the product. Sony lossless M/S and pixel-shift
+files are not Bayer and are not denoised. See
+[Sony lens corrections](sony-lens-corrections.md#lateral-chromatic-aberration).

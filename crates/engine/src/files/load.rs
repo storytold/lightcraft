@@ -115,12 +115,13 @@ fn load_bytes_now(
         // Embedded lens corrections are applied by the pipeline ("Enable Profile Corrections"), not baked in
         // (removed before the camera look's binned sensor proxy too, which needs an empty `OpcodeList3`).
         let info = raw.info();
+        let ca = with.sony_ca.then(|| lightcraft_raw::sony_ca::SonyCa::from_info(&info)).flatten();
         let lens = crate::lens_profiles::for_raw(&info, || lightcraft_meta::extract(&bytes));
         // the camera look is fitted with the profile the render applies: one chosen by hand over one looked up here, as a
         // looked-up one would be (the share its camera JPEG shows); a file's own correction is what that JPEG shows, so
         // it stays (issue #1049)
         let fitted = match (lens, with.lens) {
-            (Some(own), _) if own.source == lightcraft_develop::LensSource::File => Some(own),
+            (Some(own), _) if own.source.has_file() => Some(own),
             (_, Some(chosen)) => Some(*chosen),
             (lens, None) => lens,
         };
@@ -181,16 +182,21 @@ fn load_bytes_now(
         let t0 = web_time::Instant::now();
         let bin = bin_factor(&raw, max_edge);
         // (binned: block means, and which colours had a clipped sample in each block)
-        let binned = match bin {
+        let binned = match bin.filter(|_| ca.is_none()) {
             Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
             None => None,
         };
-        let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
-        let use_twin_mask = binned.is_some();
-        let (img, clip_mask) = match binned {
-            Some((img, mask)) => (img, Some(mask)),
-            None => {
-                let method = if max_edge <= 600 { lightcraft_raw::Method::Bilinear } else { lightcraft_raw::Method::Ahd };
+        let factor = if binned.is_some() || ca.is_some() { bin.unwrap_or(1) } else { 1 };
+        let use_twin_mask = binned.is_some() || (ca.is_some() && bin.is_some());
+        let method = if max_edge <= 600 { lightcraft_raw::Method::Bilinear } else { lightcraft_raw::Method::Ahd };
+        let (img, clip_mask) = match (binned, &ca) {
+            (Some((img, mask)), _) => (img, Some(mask)),
+            // the file's own lateral-CA map, on the sensor samples (or camera RGB) before they are demosaiced as below
+            (None, Some(ca)) => {
+                let (image, mask) = ca.develop(&raw, bin, method, t.wb, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?;
+                (image, (!mask.is_empty()).then_some(mask))
+            }
+            (None, None) => {
                 // demosaiced white balanced (the as-shot white the colour model below applies), camera RGB after it
                 // (demosaiced on the sensor's own scale, neutral edges get coloured outlines), and which channels
                 // were interpolated from clipped samples (issue #1328)
@@ -198,7 +204,10 @@ fn load_bytes_now(
             }
         };
         // the same development from the denoised mosaic, when the photo has been denoised
-        let twin = denoise.and_then(|spec| denoised_camera_rgb(&raw, spec, factor)).filter(|d| d.width == img.width && d.height == img.height);
+        let twin = denoise
+            .filter(|spec| spec.sony_ca == ca.is_some())
+            .and_then(|spec| denoised_camera_rgb(&raw, spec, factor))
+            .filter(|d| d.width == img.width && d.height == img.height);
         // the samples aren't needed any more (the colour model below reads only the tags)
         raw.data = lightcraft_raw::RawData::U16(Vec::new());
         let hue_sat = camera_look.as_ref().and_then(|p| p.hue_sat.as_ref()).and_then(crate::camera_preview::HueSat::new);
@@ -277,6 +286,8 @@ fn load_bytes_now(
             twin,
             SourceInfo {
                 raw: true,
+                sensor_ca_applied: ca.is_some(),
+                sony_baked_shading: crate::lens_profiles::sony_baked_shading(&info.lens_metadata) == Some(true),
                 as_shot_temp: temp,
                 as_shot_tint: tint,
                 lens,

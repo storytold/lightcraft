@@ -311,7 +311,8 @@ const ENC_FIELD: &str = "enc";
 /// record the field at all (a version 1 proxy is stored at JPEG quality 92, which this build
 /// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
 /// version 4 adds Apple ProRAW's profile curve for Lightroom's tone chain (process V17). A stale
-/// proxy whose original is offline is kept as it is (see [`is_stale`]).
+/// proxy whose original is offline is kept as it is (see [`is_stale`]). (Facts added later, such as
+/// whether the file's CA map was applied, read as absent from an older proxy, which is what it was built with: no bump.)
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
 pub(crate) const ENCODE_VERSION: u64 = 4;
 
@@ -338,6 +339,10 @@ const SOURCE_FIELD: &str = "source_version";
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SmartFacts {
     raw: bool,
+    #[serde(default)]
+    sensor_ca_applied: bool,
+    #[serde(default)]
+    sony_baked_shading: bool,
     as_shot_temp: f64,
     as_shot_tint: f64,
     relative_wb: bool,
@@ -529,6 +534,8 @@ pub(crate) fn encode_with_lens_key(img: &Rgb32f, info: Option<&SourceInfo>, lens
             lens.as_mut().and_then(|l| l.vignette.take_if(|v| matches!(v.k, lightcraft_develop::VignettePolynomial::Attenuation { .. })));
         let facts = SmartFacts {
             raw: i.raw,
+            sensor_ca_applied: i.sensor_ca_applied,
+            sony_baked_shading: i.sony_baked_shading,
             as_shot_temp: i.as_shot_temp,
             as_shot_tint: i.as_shot_tint,
             relative_wb: i.relative_wb,
@@ -604,6 +611,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
     img.data.iter_mut().for_each(|c| *c = c.map(|v| v * scale));
     let info = facts.map(|(f, mattes)| SourceInfo {
         raw: f.raw,
+        sensor_ca_applied: f.sensor_ca_applied,
+        sony_baked_shading: f.sony_baked_shading,
         as_shot_temp: f.as_shot_temp,
         as_shot_tint: f.as_shot_tint,
         relative_wb: f.relative_wb,

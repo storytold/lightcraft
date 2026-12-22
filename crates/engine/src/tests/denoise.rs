@@ -17,6 +17,8 @@ use crate::denoise::{Loader, Model, PhotoState, RunOn};
 use crate::export::{ExportOptions, export_photo};
 use crate::tests_xmp::{synthetic_dng_of, temp_dir};
 
+mod sony;
+
 /// A model that makes every output pixel half of its cell's colour: a picture that is plainly not the plain one.
 struct Dim {
     runs: Arc<AtomicUsize>,
@@ -460,6 +462,54 @@ fn a_pending_variant_cannot_cache_plain_pixels_as_denoised() {
     assert_eq!(restored.run().rendered.unwrap().image.data, expected.data);
     assert_eq!(x.s.variant_job(id, &plain, 160).unwrap().key, plain_key);
     drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn sony_ca_denoise_keys_follow_export_overrides_without_changing_catalog_edits() {
+    let mut x = setup("sony-ca-keys", true);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counted = reads.clone();
+    x.s.media.file_bytes = Some(Arc::new(move |path| {
+        counted.fetch_add(1, Ordering::Relaxed);
+        std::fs::read(path).map_err(|e| e.to_string())
+    }));
+    let id = photo(&x.s);
+    x.s.catalog
+        .apply(lightcraft_catalog::Op::SetEmbeddedLens {
+            id,
+            lens: Some(Box::new(lightcraft_develop::EmbeddedLens { sensor_ca: true, ..Default::default() })),
+        })
+        .unwrap();
+    let mut d = (*x.s.catalog.photo(id).unwrap().develop).clone();
+    d.enhance.denoise = 50.0;
+    // the file's CA map follows Remove Chromatic Aberration
+    d.optics.remove_ca = false;
+    let off = x.s.denoise_for_export(id, &d).unwrap().unwrap().0;
+    d.optics.remove_ca = true;
+    let on = x.s.denoise_for_export(id, &d).unwrap().unwrap().0;
+    assert!(!off.sony_ca && on.sony_ca);
+    assert_ne!(off.key, on.key);
+    assert_ne!(off.product, on.product);
+    d.enhance.denoise = 100.0;
+    d.optics.profile_vignetting = 31.0;
+    d.optics.profile_distortion = 17.0;
+    assert_eq!(on.key, x.s.denoise_for_export(id, &d).unwrap().unwrap().0.key);
+    d.set_section_enabled("optics", false);
+    assert_eq!(off.key, x.s.denoise_for_export(id, &d).unwrap().unwrap().0.key);
+    assert!(!x.s.catalog.photo(id).unwrap().develop.optics.remove_ca);
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "job setup must not read the original on the UI thread");
+    let resolved = on.prepare.as_ref().unwrap()().unwrap();
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert!(!resolved.sony_ca, "the current DNG does not support Sony CA");
+    assert_eq!(resolved.key, off.key, "current file facts select the uncorrected key");
+    assert_eq!(resolved.product, off.product);
+    assert!(resolved.prepare.is_none(), "preparation is bounded to one pass");
+    // Metadata advertised a Sony profile, but this fixture is an ordinary DNG. Never silently
+    // cache uncorrected pixels under a corrected key when the actual raw disagrees.
+    let e = on.make.unwrap()().unwrap_err();
+    assert!(e.contains("supported Sony CA profile"), "{e}");
+    assert!(!on.product.exists());
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
@@ -981,6 +1031,7 @@ fn files_that_cannot_be_denoised_fail_with_a_reason_and_never_a_panic() {
         read: None,
         product: dir.join("p.lcdn"),
         key: "k".into(),
+        sony_ca: false,
         manifest: manifest("stand-in"),
         onnx: dir.join("model.onnx"),
         model: Default::default(),
@@ -1053,6 +1104,7 @@ fn two_threads_making_the_same_picture_make_it_once() {
         read: None,
         product: dir.join("p.lcdn"),
         key: "k".into(),
+        sony_ca: false,
         manifest: manifest("stand-in"),
         onnx: dir.join("model.onnx"),
         model: Default::default(),

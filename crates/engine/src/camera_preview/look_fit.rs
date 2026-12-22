@@ -546,7 +546,12 @@ pub(super) fn apply_vignetting(sensor: &mut Rgb32f, vignette: &lightcraft_develo
 /// Multiply the sensor proxy (sensor orientation, default crop) by the embedded vignetting correction, the gain the
 /// pipeline applies to the render (`optics::embedded_vignette_gain`; `lens` is in the oriented, cropped frame): the
 /// camera JPEG has it applied, so a tone fitted without it brightens the render's corners twice.
+/// Vignetting the camera JPEG lacks (`vignette_render_only`: what a Sony file's table leaves after the camera's own
+/// gain, or a database field for a capture shot with shading off) stays out, or the fitted tone would absorb it.
 pub(super) fn correct_vignetting(sensor: &mut Rgb32f, lens: Option<&lightcraft_develop::EmbeddedLens>, orientation: lightcraft_geom::Orientation) {
+    if lens.is_some_and(|l| l.vignette_render_only) {
+        return;
+    }
     let Some(vignette) = lens.and_then(|l| l.vignette) else { return };
     apply_vignetting(sensor, &vignette, ProxyFrame::new(orientation), 1.0);
 }

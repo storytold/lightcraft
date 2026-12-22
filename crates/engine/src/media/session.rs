@@ -128,16 +128,19 @@ impl crate::Session {
     fn snapshot_source(&mut self, p: &Photo, settings: &Arc<DevelopSettings>, level: SourceLevel, temporary: bool) -> (SourceRef, u64) {
         let mut q = p.clone();
         q.develop = settings.clone();
-        // (another model, or Remove Hot Pixels switched the other way, has a denoised picture of its own: #5650)
+        // (another model, or Remove Hot Pixels or a Sony file's own CA map switched the other way, has a denoised picture
+        // of its own: #5650)
         let other_model = settings.enhance.denoise_model != p.develop.enhance.denoise_model;
-        if settings.denoise_amount() > 0.0 && (other_model || settings.removes_hot_pixels() != p.develop.removes_hot_pixels()) {
+        let other_sensor = settings.removes_hot_pixels() != p.develop.removes_hot_pixels()
+            || crate::denoise::sony_ca(p, settings) != crate::denoise::sony_ca(p, &p.develop);
+        if settings.denoise_amount() > 0.0 && (other_model || other_sensor) {
             self.denoise_refresh_active(false);
             let make_missing = self.denoise_auto() && (other_model || !temporary);
             let wanted = self.denoise_for_settings(&q, settings, make_missing).ok().flatten();
             let salt = wanted.as_ref().map_or(0, |(s, _)| Hasher128::new().str(&s.key).finish().0 as u64 | 1);
             let mut source = self.media.source_ref_uncached(&q, level);
             if let SourceRef::File { denoise, .. } = &mut source {
-                *denoise = wanted;
+                *denoise = wanted.map(|(spec, loader)| (Box::new(spec), loader));
             }
             (source, salt)
         } else {
@@ -261,7 +264,8 @@ impl crate::Session {
     /// temporary preview while hovering a preset or profile; nothing is committed or cached).
     pub fn preview_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool, settings: &DevelopSettings) -> Option<RenderJob> {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
-        // the source as these settings develop it: another camera profile (or none) decodes anew
+        // Resolve all decode-affecting preview settings, including sensor CA and shading.
+        // source_ref still reuses a cached source when its actual decode settings match.
         let mut p = (**self.catalog.photo(id)?).clone();
         job.settings = Arc::new(settings.clone());
         let (source, denoise_salt) = self.snapshot_source(&p, &job.settings, job.level, true);
@@ -622,8 +626,22 @@ impl crate::Session {
     /// Only unedited raws answer `true`: any edit must be rendered, and `has_import_look` is what
     /// says the photo still looks the way it did at import. A photo the user edits re-renders
     /// through the ordinary path, because its thumbnail key (settings hash) changes.
+    ///
+    /// So does a Sony raw whose file leaves some shading to correct, which its camera JPEG still has: slightly darker
+    /// corners in a thumbnail are not worth reading 70 MB a photo. A render that is made anyway (the preview build, an
+    /// edit) is cached and replaces it, and the zoomed loupe never shows it ([`Self::embedded_full_is_final`]).
     pub fn embedded_thumb_is_final(&self, p: &Photo) -> bool {
         self.embedded_of(p).is_some()
+    }
+
+    /// Whether the zoomed loupe can show `p`'s full-size camera JPEG for its own render: as for a thumbnail, but not
+    /// where Sony's remaining optical shading is corrected, which that JPEG lacks even at import defaults.
+    pub fn embedded_full_is_final(&self, p: &Photo) -> bool {
+        let remaining_shading = p.embedded_lens.as_ref().is_some_and(|l| l.vignette_render_only)
+            && p.develop.optics.lens_profile
+            && p.develop.section_enabled("optics")
+            && p.develop.optics.profile_vignetting > 0.0;
+        !remaining_shading && self.embedded_thumb_is_final(p)
     }
 
     /// The camera's embedded preview of a raw file, for the face scan. Faces are read from the unedited picture, so the
@@ -768,25 +786,46 @@ impl crate::Session {
     }
 
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
-    /// has wrong is corrected too ([`Self::learn_as_shot_wb`]).
+    /// has wrong is corrected too ([`Self::learn_as_shot_wb`], [`Self::learn_file_lens`]).
     pub fn accept(&mut self, r: &RenderResult) {
         if let Some(info) = self.cache_source(r) {
             self.learn_as_shot_wb(r.photo, info);
+            if !r.loaded.as_ref().is_some_and(|src| src.from_proxy) {
+                self.learn_file_lens(r.photo, info);
+            }
+        } else if let Some(fact) = &r.file_lens
+            && r.loaded.is_none()
+            && r.rendered.is_ok()
+            && r.quick.is_none()
+            && r.source_key.is_some_and(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key))
+        {
+            // Remote workers retain their pixels. Only an identified, successful original
+            // decode can teach file facts; cached JPEGs and proxy/quick results cannot.
+            let (lens, sony_baked_shading) = match fact {
+                super::FileLensFact::Profile(lens) => (Some(**lens), false),
+                super::FileLensFact::SonyCaptureShading => (None, true),
+            };
+            self.learn_file_lens(r.photo, &SourceInfo { raw: true, lens, sony_baked_shading, ..Default::default() });
         }
     }
 
     /// For a read-only query: keep a finished job's loaded source as [`Self::accept`] would, without correcting the
-    /// catalog. A source that has something to teach the catalog ([`Self::learn_as_shot_wb`]) is not kept, so the
+    /// catalog. A source that has something to teach the catalog ([`Self::learn_as_shot_wb`], [`Self::learn_file_lens`]) is not kept, so the
     /// next ordinary render decodes the file again and its `accept` learns it.
     pub fn cache_source_read_only(&mut self, r: &RenderResult) {
-        let teaches = r.loaded.as_ref().and_then(|src| src.info.as_ref()).is_some_and(|info| self.as_shot_wb_to_learn(r.photo, info).is_some());
+        let teaches = r.loaded.as_ref().and_then(|src| src.info.as_ref()).is_some_and(|info| {
+            let proxy = r.loaded.as_ref().is_some_and(|src| src.from_proxy);
+            self.as_shot_wb_to_learn(r.photo, info).is_some() || (!proxy && self.file_lens_to_learn(r.photo, info).is_some())
+        });
         if !teaches {
             self.cache_source(r);
         }
     }
 
     /// Keep a finished job's loaded source in the cache (when it is still the photo's file and its denoise). What the
-    /// decode learnt about the file, for [`Self::accept`] to correct the catalog with.
+    /// decode learnt about the file, for [`Self::accept`] to correct the catalog with: also from a source whose denoised
+    /// picture is not the photo's current one (an export that found the file's own lens data makes another), since the
+    /// facts are the original's.
     fn cache_source<'r>(&mut self, r: &'r RenderResult) -> Option<&'r SourceInfo> {
         let src = r.loaded.as_ref()?;
         if !r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| super::quick::source_identity(p) == key)) {
@@ -795,10 +834,9 @@ impl crate::Session {
         if let Some(twin) = &src.denoised {
             self.denoise_note_product(&twin.product_key);
         }
-        if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
-            return None;
+        if src.denoised.as_ref().map(|t| &t.product_key) == self.media.denoise.spec(r.photo).map(|s| &s.key) {
+            self.media.insert_source(r.photo, r.level, src.clone());
         }
-        self.media.insert_source(r.photo, r.level, src.clone());
         src.info.as_ref()
     }
 
@@ -823,6 +861,41 @@ impl crate::Session {
         }
         let read = (info.as_shot_temp, info.as_shot_tint);
         (read.0.is_finite() && read.1.is_finite() && p.as_shot_wb != Some(read)).then_some(read)
+    }
+
+    /// The lens profile [`Self::learn_file_lens`] would record from `info` (`Some(None)`: none is left); `None` when the
+    /// catalog already has it or the decode has nothing to say.
+    fn file_lens_to_learn(&self, id: PhotoId, info: &SourceInfo) -> Option<Option<lightcraft_develop::EmbeddedLens>> {
+        use lightcraft_develop::LensSource;
+        let photo = self.catalog.photo(id)?;
+        let held = photo.embedded_lens.as_deref().copied();
+        if !info.raw || !photo.develops_raw() {
+            return None;
+        }
+        // a profile chosen by hand stays, with whether the file has a lateral-CA map of its own, which it goes with
+        if let Some(chosen) = held.filter(|l| l.source == LensSource::Chosen) {
+            let sensor_ca = info.sensor_ca_applied || info.lens.is_some_and(|l| l.sensor_ca);
+            return (chosen.sensor_ca != sensor_ca).then_some(Some(lightcraft_develop::EmbeddedLens { sensor_ca, ..chosen }));
+        }
+        let lens = if let Some(file) = info.lens.filter(|l| l.source.has_file()) {
+            Some(file)
+        } else {
+            let database = held.filter(|l| info.sony_baked_shading && l.source == LensSource::Database && l.vignette.is_some())?;
+            crate::lens_profiles::database_without_vignetting(database)
+        };
+        (held != lens).then_some(lens)
+    }
+
+    /// A newly supported file profile takes precedence over the catalog's older
+    /// import facts (including a database fallback). This is metadata, not an edit:
+    /// keep the user's profile switch, amounts and undo history unchanged.
+    /// A measured capture field also removes overlapping catalog database
+    /// vignetting. Missing decoder facts preserve the catalog profile, and so does a profile chosen by hand.
+    fn learn_file_lens(&mut self, id: PhotoId, info: &SourceInfo) {
+        let Some(lens) = self.file_lens_to_learn(id, info) else { return };
+        if let Err(e) = self.apply_system(Op::SetEmbeddedLens { id, lens: lens.map(Box::new) }) {
+            log::warn!("photo {}: decoded file lens profile not recorded: {e}", id.0);
+        }
     }
 
     /// Synchronous render (CLI, MCP, tests).
@@ -886,7 +959,7 @@ impl crate::Session {
             let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
             job.source = self.media.source_ref_uncached(&p, job.level);
             if let SourceRef::File { denoise, .. } = &mut job.source {
-                *denoise = Some(wanted);
+                *denoise = Some((Box::new(wanted.0), wanted.1));
             }
         }
         // …and with AI Defringe's correction, made when the job runs if it isn't yet
@@ -921,6 +994,9 @@ impl crate::Session {
         let image = r.image.clone();
         if let Some(info) = &r.info {
             self.learn_as_shot_wb(id, info);
+            if !r.from_proxy {
+                self.learn_file_lens(id, info);
+            }
         }
         self.media.insert_source(id, level, r);
         Ok(image)
@@ -950,6 +1026,9 @@ impl crate::Session {
                     let image = r.image.clone();
                     if learns && let Some(info) = &r.info {
                         self.learn_as_shot_wb(id, info);
+                        if !r.from_proxy {
+                            self.learn_file_lens(id, info);
+                        }
                     }
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour

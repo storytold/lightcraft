@@ -3,6 +3,12 @@
 /// The third field is the SHA-256 of the file as downloaded; `cargo xtask corpus --download` checks it.
 /// One per format / compression variant we decode or deliberately report as unsupported (preview only).
 pub(crate) const RAW_SAMPLES: &[(&str, &str, &str)] = &[
+    // Merged four-shot pixel shift (A7R III): every pixel checked against independent reference samples.
+    (
+        "arq-sony-a7rm3-pixel-shift.arq",
+        "https://raw.pixls.us/getfile.php/3255/nice/Sony%20-%20ILCE-7RM3%20-%2014bit%2014bit%20uncompressed%20%283%3A2%29.ARQ",
+        "67af1f9f4cff82bd182f3fc48e95d39ae7d8352595e3c72f3386c9dee114f27d",
+    ),
     // Camera-coverage sweep: CC0 files, sensor hashes and comparisons in docs/raw/coverage-sweep.tsv.
     (
         "coverage-915.dng",

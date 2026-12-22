@@ -271,6 +271,8 @@ impl AutoReader {
             camera_profile,
             outliers: r.info.kind == lightcraft_catalog::MediaKind::Raw,
             lens: None,
+            // (on as imported when the file has a CA map, `Photo::camera_defaults`; without one it asks for nothing)
+            sony_ca: r.info.kind == lightcraft_catalog::MediaKind::Raw,
             reduced: None,
         }
     }

@@ -1256,7 +1256,7 @@ fn request_camera_full(
         .get(&Slot::Main)
         .is_some_and(|t| t.photo == photo.id && t.quick.is_none_or(|q| q == lightcraft_engine::media::QuickSource::Cached));
     let altered = main_up && (app.ui.soft_proof || overlay != lightcraft_pipeline::Overlay::None);
-    let job = if zoomed && !altered && app.session.embedded_thumb_is_final(photo) {
+    let job = if zoomed && !altered && app.session.embedded_full_is_final(photo) {
         app.session.embedded_full_job(photo.id, edge, main_up.then_some(apply_crop))
     } else {
         None

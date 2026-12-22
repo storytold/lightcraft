@@ -26,6 +26,8 @@ miniz_oxide = { workspace = true }
 craft-image-codecs = { workspace = true }
 
 [dev-dependencies]
+# the Sony lens-correction tests read recorded headers
+serde_json = { workspace = true }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lightcraft-testkit = { workspace = true }
 proptest = { workspace = true }

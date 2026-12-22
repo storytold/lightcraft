@@ -18,6 +18,39 @@ fn corpus() -> PathBuf {
         .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
 }
 
+/// CC0 #3255, independently decoded with the rawpy 0.28 / LibRaw 0.22.2 binary.
+/// No external source code is used. Hash: R, rounded mean of G1/G2, B, u16 LE,
+/// including storage borders. This checks all pixels, not just the embedded preview.
+#[test]
+fn sony_a7riii_pixel_shift_matches_reference_samples() {
+    use sha2::{Digest, Sha256};
+    let hex = |digest: &[u8]| digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let path = corpus().join("raw/arq-sony-a7rm3-pixel-shift.arq");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            lightcraft_testkit::skip!(Corpus, "{} absent", path.display());
+            return;
+        }
+        Err(e) => panic!("{}: {e}", path.display()),
+    };
+    assert_eq!(hex(&Sha256::digest(&bytes)), "67af1f9f4cff82bd182f3fc48e95d39ae7d8352595e3c72f3386c9dee114f27d");
+    let raw = decode(&bytes).unwrap();
+    assert_eq!(raw.info(), probe_info(&bytes).unwrap());
+    assert_eq!((raw.width, raw.height, raw.cpp, raw.bits), (8000, 5320, 3, 14));
+    assert!(raw.cfa.is_none());
+    assert_eq!(raw.crop, lightcraft_raw::Rect::new(0, 8, 7952, 5304));
+    assert_eq!(raw.black.values, vec![512.0; 3]);
+    assert_eq!(raw.wb_multipliers, Some([2260.0 / 1024.0, 1.0, 2020.0 / 1024.0]));
+    let RawData::U16(pixels) = raw.data else { panic!("integer samples") };
+    let mut hash = Sha256::new();
+    // Feed rows to the digest to avoid a second whole-frame allocation.
+    for row in pixels.chunks_exact(raw.width * 3) {
+        hash.update(row.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    }
+    assert_eq!(hex(&hash.finalize()), "0137ae47e5f696180674c1e1d6566312aab39670a151501379f0e86fd56f512e");
+}
+
 /// Green of the decoded mosaic against the camera's embedded JPEG on a `gw × gh` grid of the active area.
 fn green_vs_camera_jpeg(raw: &lightcraft_raw::RawImage, jpeg: &[u8], gw: usize, gh: usize) -> f64 {
     let img = craft_image_codecs::decode_as_with(craft_image_codecs::Format::Jpeg, jpeg, &craft_image_codecs::DecodeOptions::default()).unwrap();

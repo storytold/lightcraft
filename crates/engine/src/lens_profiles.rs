@@ -2,17 +2,20 @@
 //!
 //! When a raw carries no lens correction of its own (DNG opcodes, or a camera correction a raw reader converts,
 //! [`crate::files::embedded_lens`]), the lens named in its EXIF is looked up in a lensfun-format database. The
+//! database also fills what a Sony file's own corrections lack ([`combine`]): distortion when the file records none,
+//! and vignetting when the file has none and its capture-gain record shows the camera applied none. A capture whose
+//! samples already carry the camera's shading gain never takes a database vignetting on top. The
 //! database is lensfun's `data/db` (CC BY-SA 3.0): never bundled with the app, it is downloaded at run time into the
 //! app's data folder ([`crate::lensfun_download`], which the desktop app offers on its first launch and Settings can start), or it is the
 //! directory in `LIGHTCRAFT_LENSFUN_DIR` (which wins). The profile is converted to the same
-//! [`lightcraft_develop::EmbeddedLens`] form (marked [`LensSource::Database`]), so "Enable Profile Corrections", its
-//! amount sliders, the GPU path and DNG export treat both alike. Without a database nothing changes.
+//! [`lightcraft_develop::EmbeddedLens`] form (its [`LensSource`] says which parts came from where), so "Enable Profile
+//! Corrections", its amount sliders, the GPU path and DNG export treat both alike. Without a database nothing changes.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use lightcraft_develop::{EmbeddedLens, LensSource};
-use lightcraft_lensdb::{LensDb, Shot};
+use lightcraft_lensdb::{Camera, LensDb, Profile, Shot};
 
 /// The environment variable naming the lens database directory.
 pub const ENV: &str = "LIGHTCRAFT_LENSFUN_DIR";
@@ -179,6 +182,20 @@ fn spec_of(lens: &str) -> Option<[f64; 4]> {
     (lightcraft_meta::lens_spec_name(spec).as_deref() == Some(lens)).then_some(spec)
 }
 
+/// Fixed lenses whose EXIF lacks a usable lens name. Select the standard
+/// profile when the database also has a separate near-focus calibration.
+fn sony_fixed_profile<'a>(db: &'a LensDb, camera: &Camera) -> Option<&'a Profile> {
+    if !camera.maker.eq_ignore_ascii_case("Sony") {
+        return None;
+    }
+    let name = match camera.model.as_str() {
+        "DSC-R1" => "DSC-R1 & compatibles (Standard)",
+        "DSC-RX1R" => "DSC-RX1R & compatibles",
+        _ => return None,
+    };
+    db.find_lens_named(None, name, Some(camera)).filter(|p| p.mounts.iter().any(|mount| mount.eq_ignore_ascii_case(&camera.mount)))
+}
+
 /// The database's name for the lens a photo's file calls `lens` (taken with `camera`, the make and model as the
 /// library shows them): "Canon EF 70-200mm f/2.8L IS II USM". For a file that names no lens, or only its
 /// specification, also the camera's built-in lens [`lookup`] takes ([`LensDb::find_built_in_lens`]), a profile named
@@ -192,6 +209,9 @@ pub fn profile_name(db: &LensDb, camera: &str, lens: &str) -> Option<String> {
 pub(crate) fn profile_for<'a>(db: &'a LensDb, camera: &str, lens_make: &str, lens: &str) -> Option<&'a lightcraft_lensdb::Profile> {
     let cam = camera_named(db, camera);
     let lens = lens.trim();
+    if let Some(p) = cam.and_then(|c| sony_fixed_profile(db, c)) {
+        return Some(p);
+    }
     let p = match (lens, spec_of(lens)) {
         ("", _) => db.find_built_in_lens("", cam?)?,
         // a compact's lens named by its specification: what `lookup` takes (a profile named exactly by it, else the
@@ -208,7 +228,7 @@ pub(crate) fn profile_for<'a>(db: &'a LensDb, camera: &str, lens_make: &str, len
 }
 
 /// Bump when a file could gain a missing profile or part of one. A different database also retries those files.
-const LOOKUP_RULES: u32 = 4;
+const LOOKUP_RULES: u32 = 5;
 
 /// Stamp for a file read against `db` that gave no profile or only a partial one
 /// ([`lightcraft_catalog::Photo::lens_checked`]): the hash of the database's contents ([`cache_key_for`]) and
@@ -299,12 +319,13 @@ fn cache_key_for(db: Option<&LensDb>) -> u64 {
 pub fn lookup(db: &LensDb, m: &lightcraft_meta::Metadata, w: f64, h: f64, orientation: lightcraft_geom::Orientation) -> Option<EmbeddedLens> {
     let focal = m.focal_length.filter(|f| f.is_finite() && *f > 0.0)?;
     let camera = db.find_camera(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default());
-    let lens = match m.lens_model.as_deref() {
-        Some(model) => db.find_lens(m.lens_make.as_deref(), model, camera)?,
+    let lens = match (camera.and_then(|c| sony_fixed_profile(db, c)), m.lens_model.as_deref()) {
+        (Some(fixed), _) => fixed,
+        (None, Some(model)) => db.find_lens(m.lens_make.as_deref(), model, camera)?,
         // Nikon DSLRs record only the lens specification ("24-70mm f/2.8"); a profile must be named exactly that
         // (a user's alias), since the specification fits other makers' lenses too. A compact's lens can't be changed,
         // so its camera's own mount narrows the choice to that lens's profiles (an RX100 II ARW).
-        None => match m.lens_spec {
+        (None, None) => match m.lens_spec {
             Some(spec) => {
                 let name = lightcraft_lensdb::spec_name(spec);
                 // a specification with an unknown value (EXIF writes 0 for an aperture it doesn't know) is no lens
@@ -334,13 +355,84 @@ fn frame_crop_factor(camera: Option<f64>, focal: f64, focal_35mm: Option<f64>) -
     }
 }
 
-/// [`crate::files::embedded_lens`], else the database profile ([`lookup`]) for a raw with metadata `meta`.
+/// [`crate::files::embedded_lens`], completed or replaced by the database profile ([`lookup`]) for a raw with
+/// metadata `meta` ([`combine`]).
 pub fn for_raw(raw: &lightcraft_raw::RawInfo, meta: impl FnOnce() -> lightcraft_meta::Metadata) -> Option<EmbeddedLens> {
-    crate::files::embedded_lens(raw).or_else(|| {
+    let lookup_database = || {
         let db = database()?;
         let (w, h) = raw.developed_size();
         lookup(&db, &meta(), w as f64, h as f64, raw.orientation)
-    })
+    };
+    combine(raw, lookup_database)
+}
+
+/// Whether the Sony capture field includes non-unity gain, when the file supplies one.
+pub(crate) fn sony_baked_shading(metadata: &lightcraft_raw::LensMetadata) -> Option<bool> {
+    let q16 = metadata.sony_capture_gains.as_ref().map(|g| g.gains_q16.iter().flatten().any(|&v| v != 65536));
+    let q12 = metadata.sony_capture_gains_q12.as_ref().map(|g| g.gains_q12.iter().flatten().any(|&v| v != 4096));
+    let q11 = metadata.sony_capture_gains_q11.as_ref().map(|g| g.gains_q11.iter().flatten().any(|&v| v != 2048));
+    if [q16, q12, q11].contains(&Some(true)) { Some(true) } else { q16.or(q12).or(q11) }
+}
+
+/// A database profile without its vignetting; `None` when nothing else is left of it.
+pub(crate) fn database_without_vignetting(mut lens: EmbeddedLens) -> Option<EmbeddedLens> {
+    lens.vignette = None;
+    lens.vignette_render_only = false;
+    (lens.warp.is_some() || lens.has_stages()).then_some(lens)
+}
+
+/// A database profile's geometry with every colour plane following green: for a file that corrects lateral CA on
+/// the sensor itself, where the database's colour offsets would repeat it.
+pub(crate) fn green_plane_geometry(mut database: EmbeddedLens) -> EmbeddedLens {
+    database.warp = database.warp.map(|warp| lightcraft_develop::EmbeddedWarp { planes: [warp.planes[1]; 3], ..warp });
+    database.stages = database.stages.map(|stage| stage.map(|stage| lightcraft_develop::EmbeddedWarpStage { planes: [stage.planes[1]; 3], ..stage }));
+    database
+}
+
+/// The file's own corrections first; the database (`lookup_database`, called at most once) for what they lack.
+pub(crate) fn combine(raw: &lightcraft_raw::RawInfo, lookup_database: impl FnOnce() -> Option<EmbeddedLens>) -> Option<EmbeddedLens> {
+    let metadata = &raw.lens_metadata;
+    let lookup = || {
+        let database = lookup_database()?;
+        if database.vignette.is_some() && sony_baked_shading(metadata) == Some(true) { database_without_vignetting(database) } else { Some(database) }
+    };
+    let Some(mut file) = crate::files::embedded_lens(raw) else {
+        return lookup();
+    };
+    // A Sony file that corrects lateral CA or vignetting but records no distortion (its table is empty, or one the
+    // general rule cannot read): Lensfun supplies the distortion, its green plane only when the file corrects CA
+    // (the database's colour offsets would repeat it), and vignetting when the file has none of its own.
+    let own_vignetting = file.vignette.is_some();
+    if metadata.sony.is_some() && file.warp.is_none() && !file.has_stages() && (file.sensor_ca || own_vignetting) {
+        let Some(mut database) = lookup().and_then(|p| if own_vignetting { database_without_vignetting(p) } else { Some(p) }) else {
+            return Some(file);
+        };
+        if file.sensor_ca {
+            database = green_plane_geometry(database);
+        }
+        let geometry = database.warp.is_some() || database.has_stages();
+        file.warp = database.warp;
+        file.stages = database.stages;
+        if !own_vignetting && sony_baked_shading(metadata) == Some(false) {
+            file.vignette = database.vignette;
+            file.vignette_render_only = file.vignette.is_some();
+        }
+        if geometry {
+            file.source = LensSource::FileWithDatabaseGeometry;
+        } else if file.vignette.is_some() && !own_vignetting {
+            file.source = LensSource::FileWithDatabaseShading;
+        }
+    } else if file.vignette.is_none()
+        && metadata.sony.is_some()
+        && sony_baked_shading(metadata) == Some(false)
+        && let Some(vignette) = lookup().and_then(|lens| lens.vignette)
+    {
+        file.vignette = Some(vignette);
+        // The database gain belongs to finishing, outside the camera JPEG fit.
+        file.vignette_render_only = true;
+        file.source = LensSource::FileWithDatabaseShading;
+    }
+    Some(file)
 }
 
 /// The name a profile is shown and chosen by: its maker, then its first model, unless the model already starts with
@@ -659,6 +751,31 @@ mod tests {
         assert!(lookup(&db, &lightcraft_meta::Metadata { focal_length: None, ..meta() }, 6000.0, 4000.0, Orientation::Normal).is_none());
         let other = lightcraft_meta::Metadata { lens_model: Some("70-200mm F4".into()), ..meta() };
         assert!(lookup(&db, &other, 6000.0, 4000.0, Orientation::Normal).is_none());
+    }
+
+    #[test]
+    fn sony_fixed_lens_uses_the_camera_and_reports_the_same_profile_name() {
+        let db = LensDb::parse(
+            r#"<lensdatabase>
+          <camera><maker>Sony</maker><model>DSC-RX1R</model><mount>sonyRX1</mount><cropfactor>1</cropfactor></camera>
+          <lens><maker>Carl Zeiss</maker><model>DSC-RX1R &amp; compatibles</model><mount>sonyRX1</mount><cropfactor>1</cropfactor>
+            <calibration><distortion model="poly3" focal="35" k1="-0.03" /></calibration>
+          </lens>
+        </lensdatabase>"#,
+        )
+        .unwrap();
+        let m = lightcraft_meta::Metadata {
+            make: Some("SONY".into()),
+            model: Some("DSC-RX1R".into()),
+            lens_spec: Some([35.0, 35.0, 2.0, 2.0]),
+            focal_length: Some(35.0),
+            ..Default::default()
+        };
+        let profile = lookup(&db, &m, 6000.0, 4000.0, Orientation::Normal).unwrap();
+        assert_eq!(profile.source, LensSource::Database);
+        assert!(profile.warp.is_some());
+        assert_eq!(profile_name(&db, "SONY DSC-RX1R", "").as_deref(), Some("Carl Zeiss DSC-RX1R & compatibles"));
+        assert!(lookup(&db, &lightcraft_meta::Metadata { model: Some("ILCE-7".into()), ..m }, 6000.0, 4000.0, Orientation::Normal).is_none());
     }
 
     /// A Nikon DSLR raw names no lens, only its specification (maker note `0x0084`): it is looked up by the name

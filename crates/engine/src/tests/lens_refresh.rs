@@ -10,6 +10,8 @@ use serde_json::json;
 
 use crate::Session;
 
+mod decoded;
+
 fn lens(k: f64) -> EmbeddedLens {
     EmbeddedLens {
         warp: Some(EmbeddedWarp { planes: [[1.0, k, 0.0, 0.0, 0.0, 0.0]; 3], radius: 0.6, ..Default::default() }),
@@ -1740,6 +1742,50 @@ fn explicit_agent_replacements_supersede_the_desktop_queue() {
     old.apply(&mut s, vec![(item, Ok(ProbeInfo::default()))]).unwrap();
     assert_eq!(lens_of(&s, id), Some(complete), "the superseded read cannot remove it");
     assert!(Plan::new(&mut s, &old_db, None, false).unwrap().is_empty());
+}
+
+#[test]
+fn sony_file_shading_fallback_is_refreshed_without_changing_edits() {
+    use crate::cmd::lens_refresh;
+    let mut p = raw(1, "50mm F1.8", true);
+    p.format = "ARW".into();
+    let id = p.id;
+    let original = EmbeddedLens { source: LensSource::File, ..lens(-0.04) };
+    let mixed = EmbeddedLens {
+        source: LensSource::FileWithDatabaseShading,
+        vignette: Some(lightcraft_develop::EmbeddedVignette { k: [0.2; 5].into(), radius: 0.6, ..Default::default() }),
+        vignette_render_only: true,
+        ..original
+    };
+    let mut s = Session::new();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(with_lens(p, Some(original), true)) }).unwrap();
+    let before = s.catalog.photo(id).unwrap().develop.clone();
+    let key = s.view_key(s.catalog.photo(id).unwrap(), true);
+    let db = lightcraft_lensdb::LensDb::parse(DB).unwrap();
+    let listed = lens_refresh::missing(&s.catalog, &db, None, false);
+    assert_eq!(listed.len(), 1);
+    let m = listed[0].clone();
+    let probe = |profile| crate::media::ProbeInfo { embedded_lens: Some(profile), ..Default::default() };
+    lens_refresh::apply(&mut s, vec![(m.clone(), Ok(probe(mixed)))]).unwrap();
+    assert_eq!(lens_of(&s, id), Some(mixed));
+    assert_ne!(s.view_key(s.catalog.photo(id).unwrap(), true), key);
+    assert!(lens_refresh::missing(&s.catalog, &db, None, false).is_empty());
+    // a replaced database looks the part it supplied up again
+    let again = lens_refresh::missing(&s.catalog, &db, None, true);
+    assert_eq!(again.iter().map(|m| m.id).collect::<Vec<_>>(), [id]);
+    lens_refresh::apply(&mut s, vec![(again[0].clone(), Ok(probe(original)))]).unwrap();
+    assert_eq!(lens_of(&s, id), Some(original));
+    let after = s.catalog.photo(id).unwrap();
+    assert_eq!(after.develop, before);
+    assert_eq!(s.view_key(after, true), key);
+    // a file the database can't complete (the camera baked its shading in) is read once, not at every start
+    let retry = lens_refresh::missing(&s.catalog, &db, None, false);
+    if let Some(m) = retry.first() {
+        lens_refresh::apply(&mut s, vec![(m.clone(), Ok(probe(original)))]).unwrap();
+    }
+    assert!(lens_refresh::missing(&s.catalog, &db, None, false).is_empty());
+    assert_eq!(lens_of(&s, id), Some(original));
+    assert!(s.undo.is_empty());
 }
 
 /// Every render of a photo uses the one database profile the catalog holds for it: a fresh decode that looked the lens
