@@ -183,7 +183,7 @@ fn import_choose_cache_persist_and_delete() {
     // renamed to the name it has: nothing to refuse (camera profiles of other bodies may share a name, presets
     // look names up among the LUT profiles only)
     s.execute("profile.renameImported", &json!({"id": dcp_id, "name": "My D750"})).unwrap();
-    // deleted: photos using it develop with their file's own colour, the library's copy goes
+    // deleted: photos using it move to Color, the library's copy goes
     let file = s.dcp_profiles[0].file.clone();
     s.execute("profile.deleteImported", &json!({"id": dcp_id})).unwrap();
     assert!(s.dcp_profiles.is_empty() && !std::path::Path::new(&file).exists());
@@ -278,6 +278,8 @@ fn render_keys(s: &mut Session, id: PhotoId) -> [lightcraft_preview::Hash128; 3]
 fn a_remembered_preset_preview_is_dropped_when_its_camera_profile_is_replaced() {
     let dir = temp_dir("preview-replace");
     let (mut s, id, dcp_id) = library_with_profile(&dir);
+    // (the photo itself doesn't use the profile: deleting it then leaves the catalog as it is, #6347)
+    s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
     s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
     let mut preset = s.presets[0].clone();
     preset.settings = json!({"negative": {"enabled": true}, "profile": {"id": dcp_id}});
@@ -308,8 +310,11 @@ fn a_deleted_or_replaced_camera_profile_never_reuses_renders_made_with_it() {
     let level = s.render_job(id, 48, 48, false, true).unwrap().level;
     let old_tag = s.media.camera_profile_of(s.catalog.photo(id).unwrap()).map(|c| c.0);
     assert!(old_tag.is_some());
-    // deleted: the photo keeps the id, renders without the profile, under other keys
-    s.execute("profile.deleteImported", &json!({"id": dcp_id})).unwrap();
+    // deleted: the photo moves to Color (#6347); back in History it has the id again, and renders without the
+    // profile, under other keys
+    let r = s.execute("profile.deleteImported", &json!({"id": dcp_id})).unwrap();
+    assert_eq!((r["photos"].as_u64(), s.catalog.photo(id).unwrap().develop.profile.id.as_str()), (Some(1), "lc.color"), "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.catalog.photo(id).unwrap().develop.profile.id, dcp_id);
     let without = render_keys(&mut s, id);
     for (a, b) in with.iter().zip(&without) {
@@ -569,6 +574,29 @@ fn a_profile_whose_copy_cannot_be_deleted_stays() {
     std::fs::remove_dir_all(&file).unwrap();
     s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
     assert!(s.dcp_profiles.iter().all(|p| p.id != dcp_id));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Preferences that can't be saved keep a camera profile whole, as they do a LUT profile (issue #6347): it stays listed
+/// with its copy, and the photo using it stays on it. Before, the copy and the entry were gone while the photo still
+/// named the profile, and deleting again found none. Saved again, deleting works.
+#[test]
+fn a_camera_profile_stays_whole_when_its_deletion_cannot_be_saved() {
+    let dir = temp_dir("delete-unsaved");
+    let (mut s, id, dcp_id) = library_with_profile(&dir);
+    let copy = s.dcp_profiles.iter().find(|p| p.id == dcp_id).map(|p| PathBuf::from(&p.file)).unwrap();
+    // a folder in the place of prefs.json: writing it fails (as on a full disk)
+    let prefs = dir.join("lib").join("prefs.json");
+    std::fs::remove_file(&prefs).unwrap();
+    std::fs::create_dir_all(prefs.join("in the way")).unwrap();
+    let r = s.execute("profile.deleteCamera", &json!({"id": dcp_id, "album": "Not made"}));
+    assert!(r.is_err(), "{r:?}");
+    assert!(copy.exists() && s.dcp_profiles.iter().any(|p| p.id == dcp_id), "the profile stayed, with its copy");
+    assert_eq!(s.catalog.photo(id).unwrap().develop.profile.id, dcp_id, "the photo stayed on it");
+    assert!(s.catalog.albums().all(|a| a.name != "Not made"));
+    std::fs::remove_dir_all(&prefs).unwrap();
+    s.execute("profile.deleteCamera", &json!({"id": dcp_id})).unwrap();
+    assert!(!copy.exists() && s.catalog.photo(id).unwrap().develop.profile.id == "lc.color", "deleted once it can be saved");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

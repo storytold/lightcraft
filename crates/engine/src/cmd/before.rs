@@ -1,5 +1,5 @@
 //! Before / After: what the "before" side shows. By default a photo's import state (camera
-//! defaults plus the import preset, see [`Photo::import_defaults`]); it can be set from the
+//! defaults plus the import preset, see [`Session::import_settings_of`]); it can be set from the
 //! current settings, a history step or a version, and copied or swapped with the current
 //! settings. The before side always uses the current crop and orientation so the two line up.
 
@@ -15,7 +15,7 @@ use crate::{Result, Session};
 impl Session {
     /// The settings the "before" side of photo `p` renders with.
     pub fn before_settings(&self, p: &Photo) -> DevelopSettings {
-        let base = self.before.get(&p.id).map(|b| (**b).clone()).unwrap_or_else(|| p.import_defaults());
+        let base = self.before.get(&p.id).map(|b| (**b).clone()).unwrap_or_else(|| self.import_settings_of(p));
         DevelopSettings { crop: p.develop.crop, orientation: p.develop.orientation, ..base }
     }
 }
@@ -61,7 +61,7 @@ fn before_to_after(s: &mut Session, swap: bool) -> Result<Value> {
     let id = active(s, c)?;
     let photo = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
     let after = photo.develop.clone();
-    let before = s.before.get(&id).map(|b| (**b).clone()).unwrap_or_else(|| photo.import_defaults());
+    let before = s.before.get(&id).map(|b| (**b).clone()).unwrap_or_else(|| s.import_settings_of(photo));
     // (the before side shows its own white balance, Auto numbers included: they are restored as they are)
     s.set_develop_keeping_wb(id, before, if swap { "Swap Before and After" } else { "Copy Before to After" })?;
     if swap {

@@ -25,6 +25,8 @@ pub enum ErrorKind {
     NotSaved,
     LibraryInUse,
     LightroomCatalog,
+    /// What the call `expect`ed isn't so any more: nothing was done.
+    Changed,
     /// The work was cancelled: not a failure.
     Cancelled,
     /// The feature needs this model, which is not installed (or still downloading).
@@ -43,6 +45,7 @@ impl EngineError {
             Self::NotSaved(_) => ErrorKind::NotSaved,
             Self::LibraryInUse(_) => ErrorKind::LibraryInUse,
             Self::LightroomCatalog { .. } => ErrorKind::LightroomCatalog,
+            Self::Changed(_) => ErrorKind::Changed,
             Self::Cancelled(_) => ErrorKind::Cancelled,
             Self::ModelMissing { model, .. } => ErrorKind::ModelMissing(*model),
             Self::Other(_) => ErrorKind::Other,

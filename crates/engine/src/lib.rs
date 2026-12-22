@@ -144,6 +144,9 @@ pub enum EngineError {
     /// to import with `library.importLightroom`, when one was found.
     #[error("{} is a Lightroom Classic catalog, not a LightCraft library; import it into a LightCraft library with File → Import Lightroom Catalog…{}", path.display(), catalog.as_ref().map_or(String::new(), |c| format!(" ({})", c.display())))]
     LightroomCatalog { path: std::path::PathBuf, catalog: Option<std::path::PathBuf> },
+    /// What the call `expect`ed (what the person was asked about) isn't so any more: nothing was done.
+    #[error("{0}")]
+    Changed(String),
     /// The work was cancelled (by the person, an agent or a newer request): not a failure.
     #[error("{0}")]
     Cancelled(String),
@@ -721,6 +724,8 @@ pub struct Session {
     pub crop_aspects: cmd::crop_aspects::CropAspects,
     /// Imported camera profiles (`.dcp`).
     pub dcp_profiles: Vec<cmd::dcp_profiles::DcpEntry>,
+    /// Ids of the imported profiles deleted from this library ([`Session::profile_was_deleted`]).
+    pub(crate) deleted_profiles: std::collections::BTreeSet<String>,
     /// Mask effect presets (the Masking panel's Effect menu).
     pub mask_effects: Vec<cmd::mask_effects::MaskEffect>,
     /// The effect a new mask of each kind (`brush`, `linear`…) starts with: the one last applied
@@ -944,6 +949,7 @@ impl Session {
             curve_presets: Vec::new(),
             crop_aspects: Default::default(),
             dcp_profiles: Vec::new(),
+            deleted_profiles: Default::default(),
             mask_effects: Vec::new(),
             mask_tool_effects: Default::default(),
             label_sets: Vec::new(),

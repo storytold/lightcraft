@@ -10,7 +10,9 @@
 //! profiles; its other built-in profiles can't be used here and the import says so.
 //!
 //! References are resolved again whenever profiles are imported, deleted, renamed or moved (to
-//! another group, or with their group renamed), so a pack works in either order. Only the user's own files are read; no profile content ships with LightCraft.
+//! another group, or with their group renamed), so a pack works in either order. A preset whose
+//! profile is deleted has moved to Color by then and dropped its reference ([`set_profile`], issue
+//! #6347). Only the user's own files are read; no profile content ships with LightCraft.
 
 use serde_json::{Value, json};
 
@@ -143,6 +145,16 @@ pub fn apply(settings: &mut Value, luts: &[LutProfile]) -> Option<(Resolved, boo
     }
     let changed = before != (profile.get("id").cloned(), profile.get("amount").cloned());
     Some((r, changed))
+}
+
+/// Give a preset's partial `settings` the profile `to` in place of the one it names: its reference to a profile read
+/// from XMP (`profile.look`) goes too, so it no longer follows that profile (a deleted one imported again).
+pub fn set_profile(settings: &mut Value, to: &lightcraft_develop::Profile) {
+    if let Some(profile) = settings.get_mut("profile").and_then(Value::as_object_mut) {
+        profile.remove("look");
+        profile.insert("id".into(), json!(to.id));
+        profile.insert("amount".into(), json!(to.amount));
+    }
 }
 
 /// How the import reports a reference it couldn't resolve, or a profile it resolved to that can't
