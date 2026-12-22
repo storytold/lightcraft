@@ -26,6 +26,30 @@ pub(crate) fn records_library(command: &str) -> bool {
     matches!(command, "preset.renameGroup" | "profile.renameGroup" | "profile.renameImported" | "profile.moveImported")
 }
 
+/// Keep the saved conditions the editor still shows when replacing the editable rule group.
+fn edited_album_rules(
+    catalog: &lightcraft_catalog::Catalog,
+    id: lightcraft_catalog::AlbumId,
+    rules: &lightcraft_catalog::RuleSet,
+    cleared: crate::state::ClearedAlbumFilters,
+) -> serde_json::Value {
+    let mut criteria = json!({"ruleSet": rules});
+    if cleared.missing {
+        criteria["missing"] = serde_json::Value::Null;
+    }
+    if cleared.jpeg {
+        criteria["jpegOnly"] = json!(false);
+    }
+    if cleared.kind {
+        criteria["kind"] = serde_json::Value::Null;
+    } else if let Some(kind) = catalog.album(id).and_then(|a| a.smart.as_ref()?.kind) {
+        // The visible checkbox belongs to the editor. A plain automation
+        // replacement can still drop a media kind by omitting it.
+        criteria["kind"] = json!(kind);
+    }
+    criteria
+}
+
 pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
     match dlg {
         Dialog::LightroomResult { first, .. } => {
@@ -253,20 +277,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             match id {
                 // the name and the rules together: one undo step, both or neither
                 Some(id) => {
-                    let mut criteria = json!({"ruleSet": rules});
-                    if cleared.missing {
-                        criteria["missing"] = serde_json::Value::Null;
-                    }
-                    if cleared.jpeg {
-                        criteria["jpegOnly"] = json!(false);
-                    }
-                    if cleared.kind {
-                        criteria["kind"] = serde_json::Value::Null;
-                    } else if let Some(kind) = app.session.catalog.album(lightcraft_catalog::AlbumId(*id)).and_then(|a| a.smart.as_ref()?.kind) {
-                        // The visible checkbox belongs to the editor. A plain automation
-                        // replacement can still drop a media kind by omitting it.
-                        criteria["kind"] = json!(kind);
-                    }
+                    let criteria = edited_album_rules(&app.session.catalog, lightcraft_catalog::AlbumId(*id), rules, *cleared);
                     app.run("album.setRules", json!({"id": id, "name": name, "replace": true, "rules": criteria}))
                 }
                 None => created_in(app, "album.createSmart", json!({"name": name, "rules": {"ruleSet": rules}, "parent": parent})),
