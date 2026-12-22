@@ -1102,6 +1102,15 @@ fn back_to_file_import_look(p: &mut Photo, untouched: bool) -> bool {
     untouched
 }
 
+/// [`back_to_file_import_look`] for a photo the library has as `stored`: the profile recorded when a sidecar was read goes
+/// back to the library's too, not the one an earlier row's packet recorded, as this row alone would leave it.
+fn back_to_library_import_look(p: &mut Photo, untouched: bool, stored: Option<&Arc<Photo>>) -> bool {
+    if untouched {
+        p.sidecar_read_profile = stored.and_then(|stored| stored.sidecar_read_profile.clone());
+    }
+    back_to_file_import_look(p, untouched)
+}
+
 /// Whether the library photo a catalogue row resolves to (`existing_id`) already kept its own profile before the row:
 /// as an earlier row of this import left it (`kept`), else as this import's file step left it (`files`).
 fn kept_before_row(existing_id: Option<PhotoId>, kept: &HashMap<PhotoId, bool>, files: &crate::import::ImportReport) -> bool {
@@ -1887,7 +1896,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // it: nothing this one carried, an earlier row's included, is left on it to have been kept.)
         // (not a record an earlier row of this import added: it is this import's own, put back to its start above)
         let reset = !staged_record && existing_id.is_some_and(|id| !just_imported.contains(&id)) && update_existing && src.untouched;
-        kept &= !back_to_file_import_look(&mut p, reset);
+        kept &= !back_to_library_import_look(&mut p, reset, existing_id.and_then(|id| s.catalog.photo(id)));
         let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
         let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
         let mut read_xmp = false;
