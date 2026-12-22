@@ -532,6 +532,9 @@ mod tests {
     #[test]
     fn a_checked_import_cannot_be_replayed_on_a_different_desktop() {
         let _serial = crate::serial_sockets_and_children();
+        // Discover the tool on another engine first. The remote still needs its own
+        // capability check, separate from the lookup used to repair tool arguments.
+        crate::tools::command_tools(&mut crate::Headless::demo()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -542,7 +545,9 @@ mod tests {
             let commands = json!([{"id":"library.import","params":"{event?: string}"}]);
             writeln!(writer, "{}", json!({"id":check["id"], "ok":true, "result":commands})).unwrap();
             let import = read_request(&mut reader);
+            assert_eq!(import["method"], "engine.execute");
             assert_eq!(import["params"]["command"], "library.import");
+            assert_eq!(import["params"]["params"]["event"], "Trip");
             // The import crossed an idle close. A different desktop now owns this address.
             writeln!(writer, "{}", idle_notice()).unwrap();
             drop((reader, writer));
