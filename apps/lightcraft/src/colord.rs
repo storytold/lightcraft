@@ -48,6 +48,10 @@ pub fn service(ctx: egui::Context) -> lightcraft_ui_egui::ScreenProfileWatch {
             worker = Worker::start(ctx.clone());
             retry_at = worker.is_none().then(|| Instant::now() + RETRY);
         }
+        // An idle window draws no frame on its own, so ask for the one that retries the start.
+        if let Some(at) = retry_at.filter(|_| worker.is_none()) {
+            ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+        }
         worker.as_ref().and_then(|worker| worker.profile.lock().unwrap_or_else(PoisonError::into_inner).clone())
     })
 }
@@ -165,7 +169,8 @@ fn proxy<'a>(conn: &Connection, path: &'a str, interface: &'static str) -> zbus:
 }
 
 /// The shared default profile (see the module notes for several displays). An empty or mixed
-/// set is a successful answer so the worker continues checking at the normal interval.
+/// set is a successful answer so the worker continues checking at the normal interval. A failed
+/// query of a device or its profile is an error, which the worker answers by asking again soon.
 fn profile_path(conn: &Connection, wake: &Wake) -> zbus::Result<Option<PathBuf>> {
     let manager = proxy(conn, "/org/freedesktop/ColorManager", SERVICE)?;
     let devices: Vec<OwnedObjectPath> = manager.call("GetDevicesByKind", &("display",))?;
@@ -174,17 +179,16 @@ fn profile_path(conn: &Connection, wake: &Wake) -> zbus::Result<Option<PathBuf>>
         if wake.strong_count() == 0 {
             break;
         }
-        let Ok(device) = proxy(conn, device.as_str(), DEVICE) else { continue };
-        let profiles: Vec<OwnedObjectPath> = device.get_property("Profiles").unwrap_or_default();
+        // A failed query is an error, not an empty answer, so the worker asks again after POLL.
+        let device = proxy(conn, device.as_str(), DEVICE)?;
+        let profiles: Vec<OwnedObjectPath> = device.get_property("Profiles")?;
         // colord lists a device's profiles default first
         let Some(first) = profiles.first() else { continue };
         if wake.strong_count() == 0 {
             break;
         }
-        let Ok(profile) = proxy(conn, first.as_str(), PROFILE) else { continue };
-        if let Ok(file) = profile.get_property::<String>("Filename") {
-            files.push(file);
-        }
+        let profile = proxy(conn, first.as_str(), PROFILE)?;
+        files.push(profile.get_property::<String>("Filename")?);
     }
     Ok(pick(&files).map(PathBuf::from))
 }

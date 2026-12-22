@@ -14,8 +14,8 @@ chosen by hand, asks colord (`org.freedesktop.ColorManager` on the system bus), 
 wakes on colord's signals, so a profile change in the desktop's settings shows at once, reads the device list again
 every 30 s as a check for missed signals (every 3 s when the signals can't be subscribed to), and checks the profile
 file's metadata every 3 s, so a calibrator that rewrites the file in place is followed too. When colord isn't there
-(not installed, no owner on the bus) it tries again after 30 s; after any other D-Bus error it keeps the last profile
-and asks again after 3 s. eframe doesn't say which monitor the window is on, so with several displays the profile is used only when all of them that
+(not installed, no owner on the bus) it tries again after 30 s; after any other D-Bus error it keeps checking the last
+profile file and asks again after 3 s. eframe doesn't say which monitor the window is on, so with several displays the profile is used only when all of them that
 have one share it; otherwise, and without colord, previews stay sRGB (choose a profile by hand then). A compositor
 that colour-manages windows itself with the same profile (KWin with an ICC profile set in Display Configuration)
 would correct twice; KWin keeps that profile in its own settings, not colord, so this only happens when both are set.
