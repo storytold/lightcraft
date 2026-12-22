@@ -466,6 +466,10 @@ fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
                 .to_string(),
         );
     }
+    // (a copy of the engine's choice: written here it would be put back at the next frame)
+    if asked.map_places_all != now.map_places_all {
+        return Some("ui.set: settings.mapPlacesAll is changed with map.placeSource {\"all\": true|false}".to_string());
+    }
     None
 }
 

@@ -642,7 +642,12 @@ fn place_source(s: &mut Session, p: &Value) -> Result<Value> {
         s.place_names.all = v.as_bool().ok_or_else(|| bad("map.placeSource", "`all` is true or false"))?;
         s.place_names.problem = None;
     }
-    // no `places_problem` here: Settings asks on every frame, and the file is only parsed when something searches
+    Ok(place_source_status(s, p))
+}
+
+/// What `map.placeSource` answers. Settings reads it here on every frame: no command, so none is recorded for it.
+pub fn place_source_status(s: &Session, p: &Value) -> Value {
+    // no `places_problem` here: the file is only parsed when something searches
     let dir = dataset_dir(p);
     let file = dir.as_ref().and_then(|d| stamp_of(&d.join(POI_FILE)));
     let bytes = file.as_ref().map(|f| f.1);
@@ -657,9 +662,7 @@ fn place_source(s: &mut Session, p: &Value) -> Result<Value> {
         }
         BuildState::Failed(e) => json!({"state": "failed", "error": e}),
     };
-    Ok(
-        json!({"all": s.place_names.all, "notice": notice, "placesFile": bytes.is_some(), "placesFileBytes": bytes, "sample": s.place_names.all && bytes.is_none() && !SAMPLE.is_empty(), "build": build, "attribution": GEONAMES_ATTRIBUTION}),
-    )
+    json!({"all": s.place_names.all, "notice": notice, "placesFile": bytes.is_some(), "placesFileBytes": bytes, "sample": s.place_names.all && bytes.is_none() && !SAMPLE.is_empty(), "build": build, "attribution": GEONAMES_ATTRIBUTION})
 }
 
 /// `map.search`: typed coordinates go straight back; anything else is looked up in the place names.

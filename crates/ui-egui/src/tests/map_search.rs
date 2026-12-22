@@ -309,6 +309,38 @@ fn the_place_names_choice_is_kept_with_the_settings() {
     h.app.run("map.placeSource", json!({"all": false})).unwrap();
     frames(&mut h, 2);
     assert!(!h.app.ui.settings.map_places_all, "a change by command is saved with the settings");
+    // the copy in the settings can't be changed on its own: the engine's choice would win at the next frame
+    let r = h.request("ui.set", json!({"settings": {"mapPlacesAll": true}}), T);
+    assert!(r["ok"] == false && r["error"].as_str().is_some_and(|e| e.contains("map.placeSource")), "{r}");
+}
+
+/// Settings ▸ Map shows the place names' state on every frame: looking records no command, choosing does.
+#[test]
+fn looking_at_the_place_names_setting_records_no_command() {
+    let mut h = demo();
+    h.app.run("app.settings", json!({"tab": "map"})).unwrap();
+    let recorded = |h: &Headless| h.app.session.journal.iter().filter(|(id, _)| id == "map.placeSource").count();
+    frames(&mut h, 10);
+    assert!(widget(&h, "settings:placeNames:all").is_some(), "the choice is drawn");
+    assert_eq!(recorded(&h), 0);
+    h.app.run("map.placeSource", json!({"all": true})).unwrap();
+    assert_eq!(recorded(&h), 1);
+}
+
+/// Given a place pinned, When another text is typed and the list closed without a choice, Then the box still names the
+/// place it would apply.
+#[test]
+fn the_box_names_the_pinned_place_after_another_text_is_typed() {
+    let mut h = demo();
+    h.view.ctx.enable_accesskit();
+    pin(&mut h, louvre());
+    h.app.ui.map.search = "1, 1".into();
+    frames(&mut h, 3);
+    assert!(widget(&h, "map:search:apply").is_some());
+    let label = h.app.ui.map.search_pin.as_ref().unwrap().label.clone();
+    let tree = h.view.accesskit.as_ref().expect("an accessibility tree");
+    let named = tree.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Label && n.label().or(n.value()) == Some(label.as_str()));
+    assert!(named, "{label}");
 }
 
 /// The longest question (text replaced for one photo, an area's centre given to another) fits in its box: the map's

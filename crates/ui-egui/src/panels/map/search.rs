@@ -182,15 +182,15 @@ fn list_rect(canvas: Rect, at: Pos2, m: &MapUi) -> Rect {
     Rect::from_min_size(pos2(at.x, at.y + 30.0), vec2(WIDTH, ROW_H * rows as f32 + 4.0))
 }
 
-/// The place the search pin shows, while the list is closed (the box under the field).
-fn pinned_place(m: &MapUi) -> Option<&FoundPlace> {
-    m.search_pin.as_ref().and_then(|h| h.place.as_ref()).filter(|_| !open(m) && !m.search.trim().is_empty())
+/// The place the search pin shows with its label, while the list is closed (the box under the field).
+fn pinned_place(m: &MapUi) -> Option<(&str, &FoundPlace)> {
+    m.search_pin.as_ref().and_then(|h| Some((h.label.as_str(), h.place.as_ref()?))).filter(|_| !open(m) && !m.search.trim().is_empty())
 }
 
-/// The box under the field for the pinned place: a question or the button, a note, the credit. As tall as what was
-/// last drawn in it (a long question or large text wraps to more lines), three rows at least.
+/// The box under the field for the pinned place: its name, a question or the button, a note, the credit. As tall as what was
+/// last drawn in it (a long question or large text wraps to more lines), four rows at least.
 fn card_rect(at: Pos2, m: &MapUi) -> Rect {
-    Rect::from_min_size(pos2(at.x, at.y + 30.0), vec2(WIDTH, m.search_card_h.max(ROW_H * 3.0 + 4.0)))
+    Rect::from_min_size(pos2(at.x, at.y + 30.0), vec2(WIDTH, m.search_card_h.max(ROW_H * 4.0 + 4.0)))
 }
 
 /// The field and its open list (or the pinned place's box), which photos carried over the map aren't
@@ -303,9 +303,9 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
         }
     }
     if picked.is_none()
-        && let Some(place) = pinned_place(m).cloned()
+        && let Some((label, place)) = pinned_place(m).map(|(l, p)| (l.to_string(), p.clone()))
     {
-        let height = pin_card(app, ui, &t, card_rect(at, m), &place);
+        let height = pin_card(app, ui, &t, card_rect(at, m), &label, &place);
         if height != m.search_card_h {
             m.search_card_h = height;
             ui.ctx().request_repaint();
@@ -318,14 +318,15 @@ pub fn field(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Rect, m: &mut M
     picked
 }
 
-/// The pinned place's box: Apply to Selected Photos (disabled, with why, when none is selected); a
+/// The pinned place's box: which place it is (the field may hold a later text by now); Apply to Selected Photos (disabled, with why, when none is selected); a
 /// question first when it would replace place text a photo has; the GeoNames credit. Returns the height it needs.
-fn pin_card(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, rect: Rect, place: &FoundPlace) -> f32 {
+fn pin_card(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, rect: Rect, label: &str, place: &FoundPlace) -> f32 {
     ui.painter().rect_filled(rect, 4.0, t.chrome);
     ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0, t.button_border), egui::StrokeKind::Inside);
     let mut card =
         ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(6.0, 2.0))).layout(egui::Layout::top_down_justified(egui::Align::Min)));
     card.spacing_mut().item_spacing.y = 0.0;
+    card.label(egui::RichText::new(label).strong());
     // the place the replace question is asked for (a later pin doesn't inherit it)
     let asking_key = crate::text_field::id("map:search").with("replace");
     // what the question is about; dropped once the place, the selection, the library or anything in

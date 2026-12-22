@@ -238,7 +238,7 @@ pub(super) fn map_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
 /// or more, peaks, museums, beaches and other sights).
 fn place_names(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     heading(ui, t, crate::i18n::tr("Place names"));
-    let state = app.session.execute("map.placeSource", &json!({})).unwrap_or_default();
+    let state = lightcraft_engine::cmd::geocode::place_source_status(&app.session, &json!({}));
     let all = state["all"].as_bool().unwrap_or(false);
     let mut chosen = None;
     row(ui, t, crate::i18n::tr("Search and Fill Location use"), |ui| {

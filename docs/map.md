@@ -68,7 +68,8 @@ The field at the map's top right (under the location filter bar) finds a place a
   it). Settings ▸ Map ▸ Place names ▸ GeoNames folder ▸ **Build Places File** (or `lightcraft-cli places build --input
   FOLDER`, or the command `map.buildPlaces`) reads that folder in about a minute, with progress in the activity list,
   and writes about 130 MB (`places.lcpoi`) to the place names folder. The dump is CC BY 4.0: "GeoNames, geonames.org".
-- A place picked from the list gets a box under the field: **Apply to Selected Photos** writes its City,
+- A place picked from the list gets a box under the field, headed by the place's name (another text typed since does
+  not change what the box applies): **Apply to Selected Photos** writes its City,
   State/Province, Country, ISO country code, its position (GPS) and, for a sight inside a town such as a museum
   or a street, its own name as Location, to the selected photos, in one undo step. Empty fields are filled; when
   a photo already has other text in one of them or another GPS position, the box asks **Replace** or **Cancel**
