@@ -815,11 +815,20 @@ impl crate::Session {
     }
 
     /// The White Balance Selector's preview-level source of photo `id` and its facts, loading it now when it isn't in
-    /// memory, and keeping it there so the loupe and the pick read the same pixels. `learn`: record what the decode
+    /// memory, and keeping it there so the loupe and the pick read the same pixels (the source the selector holds
+    /// for the loupe, when the preview slot refused it, is read as it is, not loaded again). `learn`: record what the decode
     /// read of the file in the catalog; without it (a read-only query) a source that would teach something is not
     /// kept, as in [`Self::cache_source_read_only`].
     pub(crate) fn wb_source_now(&mut self, id: PhotoId, learn: bool) -> Result<(Arc<Rgb32f>, SourceInfo), String> {
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
+        // The source the loupe shows from the selector's held fallback is the one a pick and a sample read.
+        if self.media.standing_source(&p, SourceLevel::Preview).is_none()
+            && let Some(key) = self.wb_source_key(id)
+            && let Some(src) = self.media.held_wb_source(&p, &key)
+        {
+            let facts = self.wb_facts(&p, &src);
+            return Ok((src.image, facts));
+        }
         let src = self.media.wb_source_ref(&p).load_source()?;
         let (image, facts) = (src.image.clone(), self.wb_facts(&p, &src));
         let teaches = src.info.as_ref().is_some_and(|info| self.as_shot_wb_to_learn(id, info).is_some());
@@ -838,7 +847,10 @@ impl crate::Session {
         let p = self.catalog.photo(id)?.clone();
         let src = match self.media.standing_source(&p, SourceLevel::Preview) {
             Some(src) => src,
-            None => self.media.held_wb_source(id, &self.wb_source_key(id)?)?,
+            None => {
+                let key = self.wb_source_key(id)?;
+                self.media.held_wb_source(&p, &key)?
+            }
         };
         let facts = self.wb_facts(&p, &src);
         Some((src.image, facts))
@@ -850,6 +862,7 @@ impl crate::Session {
         Some(WbSourceKey {
             identity: super::quick::source_identity(p),
             hot_pixels: p.develop.removes_hot_pixels(),
+            hot_limit: crate::files::hot_pixel_key(&p.develop),
             lens: super::cache::chosen_lens(p),
             camera_profile: self.media.camera_profile_of(p).map(|(tag, _)| tag),
             denoise: self.media.denoise.spec(id).map(|s| s.key.clone()),

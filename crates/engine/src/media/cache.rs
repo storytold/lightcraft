@@ -385,10 +385,16 @@ impl MediaCache {
         self.wb_held = Some((id, key, src));
     }
 
-    /// The source held by [`Self::hold_wb_source`] for photo `id`, when it was decoded for `key` (the photo's
-    /// decode now).
-    pub(crate) fn held_wb_source(&self, id: PhotoId, key: &crate::wb_sample::WbSourceKey) -> Option<DecodedSource> {
-        self.wb_held.as_ref().filter(|h| h.0 == id && h.1 == *key).map(|h| h.2.clone())
+    /// The source held by [`Self::hold_wb_source`] for photo `p`, when it was decoded for `key` (the photo's decode
+    /// now) and, for a smart preview's pixels, while the original is offline (as [`Self::standing_source`] asks). A
+    /// source held for `p` that no longer fits is released.
+    pub(crate) fn held_wb_source(&mut self, p: &Photo, key: &crate::wb_sample::WbSourceKey) -> Option<DecodedSource> {
+        let h = self.wb_held.as_ref().filter(|h| h.0 == p.id)?;
+        if h.1 != *key || (h.2.from_proxy && !self.original_offline(p)) {
+            self.wb_held = None;
+            return None;
+        }
+        self.wb_held.as_ref().map(|h| h.2.clone())
     }
 
     /// (decoded thumbnail sources, bytes).
@@ -408,7 +414,9 @@ impl MediaCache {
     /// Decoded sources held: (thumbnail level, preview level, full size).
     pub fn usage(&self) -> (crate::memory::Usage, crate::memory::Usage, crate::memory::Usage) {
         use crate::memory::Usage;
-        let previews = Usage::new(self.previews.len(), self.previews.iter().map(|e| e.1.bytes()).sum());
+        // The selector's held source is preview-sized pixels too (see `wb_held`); counted, never evicted by the budget.
+        let held = self.wb_held.iter().map(|h| h.2.bytes());
+        let previews = Usage::new(self.previews.len() + held.len(), self.previews.iter().map(|e| e.1.bytes()).chain(held).sum());
         let full = Usage::new(self.full.len(), self.full.iter().map(|e| e.1.bytes()).sum());
         (Usage::new(self.thumbs.len(), self.thumbs.cost()), previews, full)
     }

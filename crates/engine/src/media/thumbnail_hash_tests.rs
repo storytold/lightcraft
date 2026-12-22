@@ -320,6 +320,25 @@ fn the_selector_reads_a_loaded_source_the_preview_cache_refuses() {
     assert!(s.wb_source_cached(id).is_none());
 }
 
+/// A pick and a sample read the pixels the loupe shows from the held source (not another load), the held source is
+/// counted in the memory report, and it goes when the photo's decode changes.
+#[test]
+fn a_pick_reads_the_held_source_and_a_changed_decode_releases_it() {
+    let id = PhotoId(1);
+    let mut s = session();
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "k".into(), make: None });
+    let key = s.wb_source_key(id).unwrap();
+    let image = Arc::new(Rgb32f::new(64, 64));
+    let src = source::DecodedSource::new(image.clone(), Some(SourceInfo::default()));
+    s.wb_finish_load(crate::wb_sample::WbLoaded { id, key, result: Ok(src) }).unwrap();
+    assert!(s.media.usage().1.bytes > 0, "the held source is counted");
+    let (read, _) = s.wb_source_now(id, true).unwrap();
+    assert!(Arc::ptr_eq(&read, &image), "the pick reads the held pixels");
+    s.media.denoise.set(id, source::DenoiseSpec { product: "none.lcdn".into(), key: "other".into(), make: None });
+    assert!(s.wb_source_cached(id).is_none(), "another decode");
+    assert_eq!(s.media.usage().1.bytes, 0, "released");
+}
+
 /// The loupe's hover preview (a preset or profile under the pointer) is cached by its key, so a database lens
 /// profile looked up again gives it a new key and the hover renders afresh instead of showing the old correction.
 #[test]

@@ -229,6 +229,9 @@ impl Session {
 pub struct WbSourceKey {
     pub(crate) identity: Hash128,
     pub(crate) hot_pixels: bool,
+    /// What the Hot Pixel Limit adds to the keys of the photo's renders ([`crate::files::hot_pixel_key`]): a load that
+    /// began under another limit is not this decode.
+    pub(crate) hot_limit: u64,
     /// The lens profile chosen by hand, which the identity leaves out.
     pub(crate) lens: Option<Box<lightcraft_develop::EmbeddedLens>>,
     pub(crate) camera_profile: Option<String>,
