@@ -26,7 +26,29 @@ pub(crate) fn records_library(command: &str) -> bool {
     matches!(command, "preset.renameGroup" | "profile.renameGroup" | "profile.renameImported" | "profile.moveImported")
 }
 
+/// Whether a Rename Album or smart album dialog was opened in a library other than the open one: albums are
+/// numbered per library, so what it names is another album there.
+pub(crate) fn asked_in_another_library(app: &LightcraftApp, dlg: &Dialog) -> bool {
+    let (Dialog::RenameAlbum { library, .. } | Dialog::SmartRules { library, .. }) = dlg else { return false };
+    library.is_some_and(|asked| asked != app.session.library_generation())
+}
+
+/// The same for a one-line prompt whose command records its library ([`records_library`]).
+pub(super) fn prompted_in_another_library(app: &LightcraftApp, dlg: &Dialog) -> bool {
+    let Dialog::TextPrompt { command, params, .. } = dlg else { return false };
+    records_library(command) && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))
+}
+
 pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_json::Value, String> {
+    // another library opened meanwhile (from the menu bar, an agent): nothing is renamed or saved there
+    if asked_in_another_library(app, dlg) {
+        return Err(crate::i18n::tr(if matches!(dlg, Dialog::RenameAlbum { .. }) {
+            "Another library was opened since you were asked: nothing was renamed"
+        } else {
+            "Another library was opened while the dialog was up: nothing was done"
+        })
+        .to_string());
+    }
     match dlg {
         Dialog::LightroomResult { first, .. } => {
             if let Some(first) = first {
@@ -67,7 +89,7 @@ pub fn confirm_dialog(app: &mut LightcraftApp, dlg: &Dialog) -> Result<serde_jso
             }
             created_in(app, "album.create", params)
         }
-        Dialog::RenameAlbum { id, name } => app.run("album.rename", json!({"id": id, "name": name})),
+        Dialog::RenameAlbum { id, name, .. } => app.run("album.rename", json!({"id": id, "name": name})),
         Dialog::TextPrompt { value, command, params, key, .. } => {
             // Rename Folder opens with the folder's own name typed: confirming it unchanged renames nothing, as it always has
             // (the engine would refuse it as a name that "already exists"). A name with spaces at its ends is the same

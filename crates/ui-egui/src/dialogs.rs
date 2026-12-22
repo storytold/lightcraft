@@ -17,8 +17,8 @@ mod rename;
 mod sam_model;
 mod save_effect;
 
-pub(crate) use confirm::album_entries;
 pub use confirm::confirm_dialog;
+pub(crate) use confirm::{album_entries, asked_in_another_library};
 pub use cull::{MAX_BURST_GAP, clamp_cull_burst, cull_params, fmt_gap, parse_gap};
 use export::group_checklist;
 pub(crate) use export::preset_lzw_note;
@@ -1125,6 +1125,12 @@ pub(crate) fn toast_created_folder(app: &mut LightcraftApp, ctx: &egui::Context,
 fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> bool {
     let mut closed = false;
     match confirm_dialog(app, dlg) {
+        // an album dialog or a Rename Group (or profile rename / move) prompt asked in another library says so and
+        // closes: nothing typed there makes it go through
+        Err(e) if asked_in_another_library(app, dlg) || confirm::prompted_in_another_library(app, dlg) => {
+            app.toast_error(ctx, e);
+            closed = true;
+        }
         // the import review stays open on an error (e.g. an unusable folder template), and so
         // does Export (e.g. no folder chosen) so the choices aren't lost, and Edit Capture Time
         // (a time that isn't a date, or a shift it refuses), and the lens database offer (a download that can't
@@ -1158,15 +1164,6 @@ fn confirmed(app: &mut LightcraftApp, ctx: &egui::Context, dlg: &mut Dialog) -> 
             if let Dialog::SamModel { error, .. } = dlg {
                 *error = Some(e);
             }
-        }
-        // a Rename Group (or profile rename / move) prompt asked in another library closes: no other name makes it go through
-        Err(e)
-            if matches!(&dlg, Dialog::TextPrompt { command, params, .. }
-                if confirm::records_library(command)
-                    && params.get("library").is_some_and(|l| l.as_u64() != Some(app.session.library_generation()))) =>
-        {
-            app.toast_error(ctx, e);
-            closed = true;
         }
         // a one-line prompt that is refused stays open with its text, so the name can be fixed
         Err(e) if matches!(dlg, Dialog::TextPrompt { .. }) => app.toast_error(ctx, e),

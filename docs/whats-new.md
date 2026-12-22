@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Album dialogs keep to the library they were opened in
+- Rename Album and the smart album rules left open while another library opened (from the menu bar, or by an agent)
+  renamed or rewrote the album with the same number in that library. They now change nothing and say why, and a new
+  album, folder or smart album from the filter asked for inside a folder closes with the library it was asked in.
+
 ### A clearer selection in the filmstrip
 - A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
   cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
