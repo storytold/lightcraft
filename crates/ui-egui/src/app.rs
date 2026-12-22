@@ -952,14 +952,17 @@ impl LightcraftApp {
     }
 
     /// Says that a mask just added, copied or shown is past the active photo's limit: adjusting it will change nothing.
-    /// `before` is the toast from before the work that added the mask: a different one now was set by that same work
-    /// (an error, the once-a-session advice on basic detection) and stays, with this sentence after it.
+    /// `before` is the toast from before the work that added the mask. A toast on screen stays, with this sentence
+    /// after it: one different from `before` was set by that same work (an error, the once-a-session advice on basic
+    /// detection), and an unchanged one that has not expired is an earlier refusal (a refused paste to submit again)
+    /// that the add did not replace. Only an expired one is replaced.
     fn mask_limit_notice(&mut self, before: Option<&(String, f64, Option<lightcraft_catalog::ColorLabel>)>) {
         if let Some(max) = self.session.active().and_then(|id| self.session.max_masks(id)) {
-            let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
+            let now_secs = self.tick_now();
+            let until = now_secs + LEGACY_SKY_NOTICE_SECONDS;
             let text = crate::panels::masking::mask_limit_text(max);
             self.ui.toast = match self.ui.toast.take() {
-                Some(now) if before != Some(&now) => {
+                Some(now) if before != Some(&now) || now.1 >= now_secs => {
                     let joined = if now.0.contains(&text) { now.0 } else { format!("{} {text}", now.0) };
                     Some((joined, now.1.max(until), now.2))
                 }
