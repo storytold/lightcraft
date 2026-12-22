@@ -301,9 +301,66 @@ pub fn find_named_adapter<'a>(wanted: &str, adapters: impl IntoIterator<Item = (
     choose_named_adapter(wanted, &candidates).index
 }
 
-/// The wgpu instance for compute devices on `backends`: the options and flags every LightCraft
-/// instance uses (see [`backend_options`], [`instance_flags_from_env`]).
-pub(crate) fn compute_instance(backends: Backends) -> wgpu::Instance {
+/// Create an instance and select an adapter. On Windows, a probe that includes DX12 runs with a
+/// deadline: driver calls can hang even while wgpu drops an unused adapter (#6489). If the
+/// deadline passes, the worker can remain in the driver and this process skips further DX12
+/// probes. Device creation and pipeline compilation follow on the caller's thread.
+pub fn instance_and_adapter(
+    desc: wgpu::InstanceDescriptor,
+    select: impl FnOnce(&wgpu::Instance) -> Result<wgpu::Adapter, String> + Send + 'static,
+) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    #[cfg(windows)]
+    let uses_dx12 = desc.backends.contains(Backends::DX12);
+    let probe = move || {
+        let instance = wgpu::Instance::new(desc);
+        let adapter = select(&instance)?;
+        Ok((instance, adapter))
+    };
+    #[cfg(windows)]
+    if uses_dx12 {
+        static TIMED_OUT: Mutex<bool> = Mutex::new(false);
+        return probe_dx12(&TIMED_OUT, std::time::Duration::from_secs(30), probe);
+    }
+    probe()
+}
+
+#[cfg(any(windows, test))]
+fn probe_dx12<T: Send + 'static>(
+    timed_out: &Mutex<bool>,
+    timeout: std::time::Duration,
+    probe: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+
+    // Serialize DX12 lookups so a second caller cannot enter the driver beside a stalled probe.
+    let mut timed_out = timed_out.lock().unwrap_or_else(|e| e.into_inner());
+    if *timed_out {
+        return Err("a DX12 adapter probe already timed out, skipping DX12 for this process".into());
+    }
+
+    let work = crate::exit::enter().ok_or("LightCraft is closing")?;
+    // A rendezvous hands the result directly to a waiting caller. After a timeout the worker
+    // drops any late result itself, with its shutdown guard still held.
+    let (send, receive) = sync_channel(0);
+    std::thread::Builder::new()
+        .name("lc-dx12-adapter".into())
+        .spawn(move || {
+            let _work = work;
+            let _ = send.send(probe());
+        })
+        .map_err(|e| format!("could not start the DX12 adapter probe: {e}"))?;
+    match receive.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Disconnected) => Err("DX12 adapter probe worker exited without a result".into()),
+        Err(RecvTimeoutError::Timeout) => {
+            *timed_out = true;
+            Err(format!("DX12 adapter probe timed out after {timeout:?}"))
+        }
+    }
+}
+
+/// The wgpu instance options and flags shared by the compute devices.
+pub(crate) fn compute_instance_descriptor(backends: Backends) -> wgpu::InstanceDescriptor {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     // only these drivers are loaded (never Vulkan on Windows unless asked)
     desc.backends = backends;
@@ -311,7 +368,12 @@ pub(crate) fn compute_instance(backends: Backends) -> wgpu::Instance {
     desc.backend_options = backend_options();
     // no indirect-call validation pipeline: Intel Metal fails to compile it (#250)
     desc.flags = instance_flags_from_env(desc.flags);
-    wgpu::Instance::new(desc)
+    desc
+}
+
+/// The instance and preferred adapter for the render, denoise and face detection devices.
+pub(crate) fn compute_adapter(backends: Backends) -> Result<(wgpu::Instance, wgpu::Adapter), String> {
+    instance_and_adapter(compute_instance_descriptor(backends), move |instance| pick_adapter(instance, backends))
 }
 
 /// Whether the graphics card called `name` is an older AMD one (GCN, up to Polaris) that macOS
@@ -365,12 +427,7 @@ fn probe_older_amd() -> Option<String> {
     let backends = compute_backends()?;
     // (enumerating adapters loads the driver: under the crash marker like device creation)
     let name = with_marker("graphics card probe", || {
-        std::panic::catch_unwind(|| {
-            let instance = compute_instance(backends);
-            pick_adapter(&instance, backends).ok().map(|a| a.get_info().name)
-        })
-        .ok()
-        .flatten()
+        std::panic::catch_unwind(|| compute_adapter(backends).ok().map(|(_instance, adapter)| adapter.get_info().name)).ok().flatten()
     })?;
     is_older_amd(&name).then_some(name)
 }
@@ -758,6 +815,50 @@ pub fn window_renderer_order(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::sync::mpsc::{Sender, channel};
+    use std::thread::{self, ThreadId};
+    use std::time::Duration;
+
+    use super::*;
+
+    const PROBE_TEST_WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn adapter_probe_transfers_the_worker_result() {
+        let timed_out = Mutex::new(false);
+        let worker = probe_dx12(&timed_out, PROBE_TEST_WAIT, || Ok(thread::current().id())).unwrap();
+        assert_ne!(worker, thread::current().id());
+        let error = probe_dx12(&timed_out, PROBE_TEST_WAIT, || Err::<(), _>("driver refused the adapter".into()));
+        assert_eq!(error, Err("driver refused the adapter".into()));
+    }
+
+    #[test]
+    fn timed_out_adapter_probe_skips_retries_and_drops_its_late_result_on_the_worker() {
+        struct DropReport(Sender<ThreadId>);
+        impl Drop for DropReport {
+            fn drop(&mut self) {
+                let _ = self.0.send(thread::current().id());
+            }
+        }
+
+        let timed_out = Mutex::new(false);
+        let (entered, wait_entered) = channel();
+        let (release, wait_release) = channel();
+        let (dropped, wait_dropped) = channel();
+        // The worker cannot finish until the caller releases it after receiving the timeout.
+        let result = probe_dx12(&timed_out, Duration::ZERO, move || {
+            entered.send(thread::current().id()).unwrap();
+            wait_release.recv_timeout(PROBE_TEST_WAIT).unwrap();
+            Ok(DropReport(dropped))
+        });
+        assert!(result.is_err_and(|e| e.contains("timed out")));
+        let worker = wait_entered.recv_timeout(PROBE_TEST_WAIT).unwrap();
+
+        let retry = probe_dx12(&timed_out, PROBE_TEST_WAIT, || Ok(()));
+        assert!(retry.is_err_and(|e| e.contains("already timed out")));
+        release.send(()).unwrap();
+        assert_eq!(wait_dropped.recv_timeout(PROBE_TEST_WAIT).unwrap(), worker);
+    }
 
     /// #250: the indirect-call validation pipeline is off unless asked for; other flags are kept.
     #[test]
@@ -793,7 +894,6 @@ mod tests {
         assert!(flags.contains(F::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER), "{flags:?}");
         assert!(!flags.intersects(F::VALIDATION | F::VALIDATION_INDIRECT_CALL), "{flags:?}");
     }
-    use super::*;
 
     #[test]
     fn parses_backend_names() {

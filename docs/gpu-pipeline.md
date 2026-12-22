@@ -177,8 +177,15 @@ harmless: rendering is then on the CPU until the box is checked again. The senti
 device and every kernel build; a crash while the window's renderer starts is avoided by the backend defaults above
 or worked around with `LIGHTCRAFT_GPU_BACKEND`.
 
-**The window's renderer and its fallback (Windows).** Before the window opens, each renderer is probed in
-order: DX12, Vulkan, GL, then eframe's OpenGL renderer (glow). A probe creates a device and builds egui's
+**The window's renderer and its fallback (Windows).** The default probe order is DX12, GL (if
+compiled in), then eframe's OpenGL renderer (glow). Vulkan requires an explicit request.
+
+LightCraft runs DX12 probes one at a time. Each probe gets 30 seconds for instance creation and
+adapter selection (#6489). On timeout, renders can continue on the CPU and the window tries the
+next renderer. The process skips subsequent DX12 lookups. The deadline cannot cancel a call
+inside the driver and does not cover device creation or shader compilation.
+
+After selecting an adapter, the window probe creates a device and builds egui's
 pipeline inside wgpu error scopes, so a driver that cannot compile egui's shaders ("The parameter is
 incorrect. (0x80070057)" in `egui_pipeline`) is logged and skipped instead of killing the app; no pop-up
 unless that renderer was forced (#1624). The renderer
