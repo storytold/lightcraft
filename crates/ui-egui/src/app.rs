@@ -538,9 +538,14 @@ impl LightcraftApp {
         } else {
             None
         };
+        let redo_relink = id == "edit.redo" && self.session.redo_is_relink();
         let r = self.session.execute(id, &params).map_err(CommandError::from);
-        if r.is_ok() || r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved) {
+        let not_saved = r.as_ref().is_err_and(|e| e.kind == ErrorKind::NotSaved);
+        if r.is_ok() || not_saved {
             let library = self.session.library_generation();
+            if redo_relink {
+                self.recipes.forget_library(library);
+            }
             if let Some(photo) = relinked {
                 // A relink can replace bytes at a path shared by copies with other spellings or hashes.
                 // Invalidate the old path and every family path without probing the disk again.
@@ -554,13 +559,20 @@ impl LightcraftApp {
                     .collect();
                 self.recipes.forget_paths(library, &paths);
             }
-            // A queued read can still point to the missing file. Drop both paths,
-            // including entries cached under a different hash on an earlier visit.
-            if matches!(id, "library.findMissing" | "library.findMissingOnOtherDrives")
-                && let Some(found) = r.as_ref().unwrap_or(&params).get("found").and_then(Value::as_array)
-            {
-                let paths = found.iter().flat_map(|hit| ["from", "to"].map(|field| hit.get(field).and_then(Value::as_str))).flatten().collect();
-                self.recipes.forget_paths(library, &paths);
+            if matches!(id, "library.findMissing" | "library.findMissingOnOtherDrives") {
+                let found = r
+                    .as_ref()
+                    .ok()
+                    .or((id == "library.findMissing").then_some(&params))
+                    .and_then(|value| value.get("found"))
+                    .and_then(Value::as_array);
+                if let Some(found) = found {
+                    let paths = found.iter().flat_map(|hit| ["from", "to"].map(|field| hit.get(field).and_then(Value::as_str))).flatten().collect();
+                    self.recipes.forget_paths(library, &paths);
+                } else if not_saved {
+                    // A direct search applied the relinks in memory but lost the updated paths with the result.
+                    self.recipes.forget_library(library);
+                }
             }
         }
         self.after_command(id, &params, &r);

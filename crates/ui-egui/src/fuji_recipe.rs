@@ -78,12 +78,21 @@ pub(crate) struct Recipes {
 impl Recipes {
     /// A relink may replace a file cached under several paths or hashes.
     pub(crate) fn forget_paths(&mut self, library: u64, paths: &HashSet<&str>) {
-        let matches = |key: &RecipeKey| key.library == library && paths.contains(key.path.as_str());
+        self.forget_matching(|key| key.library == library && paths.contains(key.path.as_str()));
+    }
+
+    /// Relinks with unknown paths invalidate recipe reads across the affected library.
+    pub(crate) fn forget_library(&mut self, library: u64) {
+        self.forget_matching(|key| key.library == library);
+    }
+
+    fn forget_matching(&mut self, matches: impl Fn(&RecipeKey) -> bool) {
         self.entries.retain(|(key, _)| !matches(key));
-        if self.wanted.as_ref().is_some_and(matches) {
+        if self.wanted.as_ref().is_some_and(&matches) {
             self.wanted = None;
         }
         if self.inflight.as_ref().is_some_and(matches) {
+            // Keep the reservation until the worker finishes or is abandoned.
             self.discard_inflight = true;
         }
     }
@@ -435,6 +444,84 @@ mod tests {
         assert!(app.recipes.finish(&busy, Ok(None), library, 1.0).is_none());
         let found = app.session.catalog.photo(id).unwrap();
         assert!(matches!(app.recipes.plan(library, found, 1.0), Plan::Start(k) if k == destination));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_unsaved_direct_find_missing_discards_recipe_reads_for_the_open_library() {
+        use lightcraft_catalog::{Op, fault};
+        use lightcraft_engine::{ErrorKind, Session};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let library_dir = root.join("library");
+        let folder = root.join("found");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("photo.jpg");
+        std::fs::write(&path, b"replacement").unwrap();
+        let old = photo(1, root.join("photo.jpg").to_str().unwrap(), "JPEG");
+        let destination = photo(1, path.to_str().unwrap(), "JPEG");
+        let busy = photo(2, "busy.jpg", "JPEG");
+
+        fault::write_on_caller(&library_dir, true);
+        let mut session = Session::new();
+        session.open_library(&library_dir, false).unwrap();
+        session.commit("Import", Op::AddPhoto { photo: Box::new(old.clone()) }).unwrap();
+        session.persist().unwrap();
+        let mut app = crate::LightcraftApp::new(session, crate::Services::default());
+        let library = app.session.library_generation();
+        for generation in [library, library + 1] {
+            let k = key(generation, &destination);
+            assert!(app.recipes.reserve(&k));
+            app.recipes.finish(&k, Ok(Some(recipe("Acros"))), generation, 0.0);
+        }
+        let busy_key = key(library, &busy);
+        assert!(app.recipes.reserve(&busy_key));
+        assert_eq!(app.recipes.plan(library, &old, 0.0), Plan::Wait);
+
+        fault::install(&library_dir, std::sync::Arc::new(|_| Err(std::io::Error::other("disk full"))));
+        let result = app.run_typed("library.findMissing", serde_json::json!({"folder": folder}));
+        fault::remove(&library_dir);
+        fault::write_on_caller(&library_dir, false);
+
+        assert_eq!(result.unwrap_err().kind, ErrorKind::NotSaved);
+        let found = app.session.catalog.photo(old.id).unwrap();
+        assert_eq!(found.library_file(), path.to_str(), "the relink applied in memory");
+        assert_eq!(app.recipes.inflight.as_ref(), Some(&busy_key), "the worker still holds its reservation");
+        assert!(app.recipes.finish(&busy_key, Ok(Some(recipe("Eterna"))), library, 1.0).is_none(), "the old request is no longer queued");
+        assert_eq!(app.recipes.plan(library, &busy, 1.0), Plan::Start(busy_key));
+        assert_eq!(app.recipes.plan(library, found, 1.0), Plan::Start(key(library, &destination)));
+        assert!(matches!(app.recipes.plan(library + 1, &destination, 1.0), Plan::Show(_)));
+    }
+
+    #[test]
+    fn relink_redo_discards_a_recipe_read_after_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("destination.jpg");
+        std::fs::write(&path, b"replacement").unwrap();
+        let mut app = crate::LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+        let old = photo(1, "old.jpg", "JPEG");
+        app.session.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(old.clone()) }).unwrap();
+        let params = serde_json::json!({});
+        app.run("photo.relink", serde_json::json!({"id": old.id.0, "path": path})).unwrap();
+        let destination = app.session.catalog.photo(old.id).unwrap().clone();
+        app.run("edit.undo", params.clone()).unwrap();
+
+        let library = app.session.library_generation();
+        let k = key(library, &destination);
+        assert!(app.recipes.reserve(&k));
+        app.recipes.finish(&k, Ok(Some(recipe("Acros"))), library, 0.0);
+        app.run("edit.redo", params.clone()).unwrap();
+        let found = app.session.catalog.photo(old.id).unwrap();
+        assert_eq!(app.recipes.plan(library, found, 1.0), Plan::Start(k.clone()));
+
+        assert!(app.recipes.reserve(&k));
+        app.recipes.finish(&k, Ok(Some(recipe("Eterna"))), library, 1.0);
+        app.run("photo.rate", serde_json::json!({"ids": [old.id.0], "rating": 3})).unwrap();
+        app.run("edit.undo", params.clone()).unwrap();
+        app.run("edit.redo", params).unwrap();
+        let rated = app.session.catalog.photo(old.id).unwrap();
+        assert!(matches!(app.recipes.plan(library, rated, 2.0), Plan::Show(view) if view.text.contains("Eterna")));
     }
 
     #[test]
