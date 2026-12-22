@@ -59,22 +59,31 @@ impl XmpData {
         self.region_frame_hint().flatten()
     }
 
-    /// Which way to turn the regions of a photo whose pixels were turned a quarter turn after they were drawn
-    /// ([`crate::regions_onto_turned_pixels`]). Apple's face regions say how each face leans on the frame they were
-    /// drawn on (`apple-fi:AngleInfoRoll`, degrees): about 270 is a photo shot upright on a phone held the usual way
-    /// (Exif orientation 6), about 90 one held the other way (8). Without that, the usual way.
+    /// Which way to turn the regions of a photo whose pixels were turned after they were drawn
+    /// ([`crate::place_regions`]). Apple's face regions say how each face leans on the frame they were drawn on
+    /// (`apple-fi:AngleInfoRoll`, degrees): about 180 on most of them is a photo shot with the phone upside down
+    /// (Exif orientation 3); else by the first, about 270 is one shot upright on a phone held the usual way (6), about
+    /// 90 one held the other way (8). Without that, the usual way.
     pub fn regions_turn(&self) -> crate::Orientation {
         let rolls = self.values.get("mwg-rs:Regions").and_then(|r| r.field("mwg-rs:RegionList")).map_or(&[][..], XmpValue::items);
-        let roll = rolls.iter().find_map(|r| {
-            let XmpValue::Struct(ext) = r.field("mwg-rs:Extensions")? else { return None };
-            ext.iter()
-                .find(|(k, _)| k.ends_with(":AngleInfoRoll"))
-                .and_then(|(_, v)| v.text())
-                .and_then(|t| t.trim().parse::<f64>().ok())
-                .filter(|r| r.is_finite())
-        });
-        match roll.map(|r| r.rem_euclid(360.0)) {
-            Some(r) if (45.0..135.0).contains(&r) => crate::Orientation::Rotate270,
+        let rolls: Vec<f64> = rolls
+            .iter()
+            .filter_map(|r| {
+                let XmpValue::Struct(ext) = r.field("mwg-rs:Extensions")? else { return None };
+                ext.iter()
+                    .find(|(k, _)| k.ends_with(":AngleInfoRoll"))
+                    .and_then(|(_, v)| v.text())
+                    .and_then(|t| t.trim().parse::<f64>().ok())
+                    .filter(|r| r.is_finite())
+                    .map(|r| r.rem_euclid(360.0))
+            })
+            .collect();
+        // most of them, not one: a face can lie upside down, or be something Apple took for one
+        if rolls.iter().filter(|r| (135.0..225.0).contains(*r)).count() * 2 > rolls.len() {
+            return crate::Orientation::Rotate180;
+        }
+        match rolls.first() {
+            Some(r) if (45.0..135.0).contains(r) => crate::Orientation::Rotate270,
             _ => crate::Orientation::Rotate90,
         }
     }

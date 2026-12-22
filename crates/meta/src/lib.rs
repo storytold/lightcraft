@@ -460,7 +460,11 @@ pub fn upright_regions(
 /// the pixels themselves were turned (an app that saved the photo upright and dropped the Exif orientation, keeping
 /// the boxes as drawn), are turned onto the pixels by `turn` ([`XmpData::regions_turn`]) and then shown by what is
 /// left of `orientation` (a half turn or a mirror). `stored` is the photo's size before `orientation` turns it.
-/// Returns whether the boxes were moved.
+///
+/// A half turn leaves the shape as it was, so only `turn` can tell it: boxes whose faces are upside down
+/// ([`Orientation::Rotate180`]) are turned half round when `orientation` is the same half turn, or is `None` (the app
+/// that turned the pixels dropped it). A photo that states another orientation is shown as it says, its faces upside
+/// down in the picture itself. Returns whether the boxes were moved.
 pub fn place_regions(
     regions: &mut [Region],
     frame: RegionFrame,
@@ -470,15 +474,23 @@ pub fn place_regions(
     turn: Orientation,
 ) -> bool {
     let quarter = orientation.is_some_and(Orientation::swaps_axes);
+    // (a frame of the other shape was turned a quarter turn, whatever the faces' lean says)
+    let quarter_turn = if turn.swaps_axes() { turn } else { Orientation::Rotate90 };
     if !quarter
         && let (Some(drawn_on), Some(stored)) = (drawn_on, stored)
-        && regions_onto_turned_pixels(regions, drawn_on, stored, turn)
+        && regions_onto_turned_pixels(regions, drawn_on, stored, quarter_turn)
     {
         let shown = orientation.unwrap_or_default();
         for r in regions.iter_mut() {
             r.rect = shown.map_norm_rect(r.rect);
         }
         return true;
+    }
+    if turn == Orientation::Rotate180 && drawn_on.is_some() && orientation.is_none_or(|o| o == turn) {
+        for r in regions.iter_mut() {
+            r.rect = turn.map_norm_rect(r.rect);
+        }
+        return !regions.is_empty();
     }
     orientation.is_some_and(|o| upright_regions(regions, frame, drawn_on, o, stored))
 }

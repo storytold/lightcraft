@@ -271,7 +271,8 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     // regions another app drew on the photo as stored: `extract` could only tell by the size the metadata states, which
     // can be missing or wrong; the header's is the size as stored, so the boxes as written are turned by it (#2674),
     // and boxes drawn before the pixels themselves were turned (no quarter turn, opposite shape) are turned onto them.
-    // Always replaced: `extract` may have turned them by an Exif size the pixels don't have.
+    // Always replaced: `extract` may have turned them by an Exif size the pixels don't have. No orientation at all is
+    // told from Normal: an iPhone photo saved upright drops it, and its boxes can be upside down.
     let mut meta = meta;
     if !meta.regions.is_empty()
         && let Some(xmp) = lightcraft_meta::embedded(bytes).xmp.and_then(|x| lightcraft_meta::parse_xmp(&x).ok())
@@ -279,12 +280,19 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         && !xmp.metadata.regions.is_empty()
     {
         let turn = xmp.regions_turn();
+        // a HEIC's header is upright whatever its Exif says: a half turn stated there was made in the pixels, and
+        // leaves the shape; a quarter turn there shows in the shape, so `o` stays
+        let shown_by = match lightcraft_meta::exif_orientation(bytes) {
+            None if o == Orientation::Normal => None,
+            Some(Orientation::Rotate180) if o == Orientation::Normal => Some(Orientation::Rotate180),
+            _ => Some(o),
+        };
         meta.regions = xmp.metadata.regions;
         lightcraft_meta::place_regions(
             &mut meta.regions,
             lightcraft_meta::RegionFrame::Detect,
             Some(drawn_on),
-            Some(o),
+            shown_by,
             Some((header.width, header.height)),
             turn,
         );

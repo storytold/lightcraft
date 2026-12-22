@@ -3909,3 +3909,58 @@ fn faces_drawn_before_the_pixels_were_turned_follow_a_half_turn_or_mirror() {
     }
     let _ = std::fs::remove_dir_all(&src);
 }
+
+/// An iPhone photo shot with the phone upside down and saved upright (as iCloud's JPEG download is): the shape doesn't
+/// say so, but Apple's `AngleInfoRoll` near 180 on most faces does. The boxes are turned half round, once, when the
+/// file states no orientation or states that half turn; one that states Normal shows faces that are upside down in
+/// the picture, and one odd face doesn't turn the others. The same under both `regionFrame` settings.
+#[test]
+fn faces_drawn_upside_down_on_a_photo_saved_upright_land_on_the_faces() {
+    let src = temp_dir("regions-half-turned-pixels");
+    let img = lightcraft_raster::Rgba8::from_fn(32, 24, |x, y| [(x * 7) as u8, (y * 9) as u8, 90, 255]);
+    let (written, turned) = ([0.2, 0.325, 0.3, 0.475], [0.7, 0.525, 0.8, 0.675]);
+    let entry = |packet: &str| {
+        let (a, b) = (packet.find("<rdf:li>").unwrap(), packet.find("</rdf:li>").unwrap() + "</rdf:li>".len());
+        packet[a..b].to_string()
+    };
+    let upright = entry(&turned_face_packet(4));
+    let one_odd = turned_face_packet(172).replace("</rdf:Seq>", &format!("{upright}{upright}</rdf:Seq>"));
+    let cases = [
+        ("dropped", turned_face_packet(172), None, turned),
+        ("half-turn", turned_face_packet(189), Some(3), turned),
+        ("normal", turned_face_packet(172), Some(1), written),
+        ("upright", turned_face_packet(4), None, written),
+        ("one-odd", one_odd, None, written),
+    ];
+    for frame in ["detect", "stored"] {
+        for (name, xmp, orientation, want) in &cases {
+            let exif = orientation.map(|o| {
+                use craft_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t};
+                let mut ifd0 = IfdBuilder::new();
+                ifd0.set(t::ORIENTATION, Value::Short(vec![o]));
+                TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
+            });
+            let file = src.join(format!("{frame}-{name}.jpg"));
+            let meta = lightcraft_codecs::EncodeMeta { exif: exif.as_deref(), xmp: Some(xmp), ..Default::default() };
+            std::fs::write(
+                &file,
+                lightcraft_codecs::encode_jpeg(&lightcraft_codecs::EncodeImage::rgba8(&img), 90, Default::default(), &meta).unwrap(),
+            )
+            .unwrap();
+            let mut s = Session::new().with_fs();
+            s.execute("library.xmpPreferences", &json!({"regionFrame": frame})).unwrap();
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            let id = only(&s);
+            let check = |s: &Session, when: &str| {
+                let r = s.catalog.photo(id).unwrap().meta.regions[0].rect;
+                let got = [r.x0, r.y0, r.x1, r.y1];
+                assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{frame}, {name}, {when}: {got:?}");
+            };
+            check(&s, "imported");
+            let read = s.execute("photo.readMetadataFromFile", &json!({"ids": [id.0]})).unwrap();
+            assert_eq!(read["failed"], json!([]), "{read}");
+            check(&s, "read again");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&src);
+}
