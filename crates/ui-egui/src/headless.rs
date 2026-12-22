@@ -493,9 +493,9 @@ impl Headless {
     /// of the files, the sweep and what was asked meanwhile, the check under way included. A check
     /// of every file that could not be started is not done. When the last frame drew the sidebar,
     /// its count must also be of the open library and have taken in what was found. Not part of
-    /// [`Headless::busy`]: on a large library on a share the checks take minutes, and a snapshot
-    /// doesn't wait for them. A test that needs the Missing Photos row where it will be waits for
-    /// them.
+    /// [`Headless::busy`] (and so not waited for by [`Headless::settle`]): on a large library on a
+    /// share the checks take minutes. A test, or a host that needs the Missing Photos row where it will be, waits
+    /// for them ([`Headless::settle_with_file_checks`]).
     pub fn file_checks_done(&self) -> bool {
         let (session, caches) = (&self.app.session, &self.app.caches);
         let files = &session.media.availability;
@@ -564,6 +564,18 @@ impl Headless {
                 return false;
             }
         }
+    }
+
+    /// [`Self::settle`], then run frames until the background checks of the library's files are done
+    /// ([`Self::file_checks_done`]) and settle again, all within `timeout`: for a host that goes on to read
+    /// rows or take a picture (a script's `ui.settle`), where the Missing Photos row that the checks add moves
+    /// every row below it. Returns whether all of it ended in time; on a library whose files take longer to
+    /// check, the rows may still move after it.
+    pub fn settle_with_file_checks(&mut self, timeout: Duration) -> bool {
+        let t0 = Instant::now();
+        self.settle(timeout)
+            && self.step_until(timeout.saturating_sub(t0.elapsed()), Self::file_checks_done)
+            && self.settle(timeout.saturating_sub(t0.elapsed()))
     }
 
     /// Run frames until `done` holds or `timeout` passes (a render that finishes on a busy machine

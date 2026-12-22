@@ -392,3 +392,13 @@ fn an_idle_app_still_asks_for_a_frame_by_the_time_the_next_sweep_is_due() {
     assert!(h.view.repaint_after >= Duration::from_secs(10), "frames were still asked for every few seconds after {T:?}: {:?}", h.view.repaint_after);
     assert!(h.view.repaint_after <= Duration::from_secs(300), "no frame was asked for within the sweep interval: {:?}", h.view.repaint_after);
 }
+
+/// A host that settles before it reads rows or takes a picture (a snapshot script's `ui.settle`) gets the Missing
+/// Photos row where it will stay: the settle waits for the background checks of the files too.
+#[test]
+fn settling_with_the_file_checks_ends_with_the_missing_photos_row_in_place() {
+    let mut h = app(40, 3, Arc::new(there));
+    assert!(h.settle_with_file_checks(T));
+    assert!(h.file_checks_done());
+    assert!(h.app.widgets.iter().any(|(w, _)| w == "source:missing"), "the Missing Photos row is on screen");
+}
