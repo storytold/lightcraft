@@ -100,6 +100,42 @@ fn pet_eye_catchlight_command() {
 }
 
 #[test]
+fn targeted_adjustment_never_drives_a_point_past_its_neighbour() {
+    let mut s = demo();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 0})).unwrap();
+    let x0 = active_dev(&s).curve.master.iter().find(|q| q.x > 0.01 && q.x < 0.99).map(|q| q.x).unwrap();
+    // a point a little lighter than the sample, too far to be the one moved
+    s.execute("develop.reset", &json!({})).unwrap();
+    let n = x0 + 0.04;
+    s.execute("develop.curve", &json!({"channel": "master", "points": [[0.0, 0.0], [n, n], [1.0, 1.0]]})).unwrap();
+    for _ in 0..8 {
+        s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 10})).unwrap();
+    }
+    let m = active_dev(&s).curve.master;
+    assert_eq!(m.len(), 4, "{m:?}");
+    for w in m.windows(2) {
+        assert!(w[1].y >= w[0].y - 1e-9, "the tones turn round: {m:?}");
+    }
+}
+
+#[test]
+fn targeted_adjustment_leaves_a_point_already_past_its_neighbour_where_it_is() {
+    let mut s = demo();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 0})).unwrap();
+    let x0 = active_dev(&s).curve.master.iter().find(|q| q.x > 0.01 && q.x < 0.99).map(|q| q.x).unwrap();
+    // A wave drawn on purpose: the point at the sample sits above its lighter neighbour.
+    s.execute("develop.reset", &json!({})).unwrap();
+    let pts = [[0.0, 0.0], [x0, 0.9], [(x0 + 1.0) / 2.0, 0.4], [1.0, 1.0]];
+    s.execute("develop.curve", &json!({"channel": "master", "points": pts})).unwrap();
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": 1})).unwrap();
+    let m = active_dev(&s).curve.master;
+    // Up a little, not snapped down to its neighbour.
+    assert!((m[1].y - 0.9).abs() < 0.01, "{m:?}");
+    s.execute("develop.targeted", &json!({"target": "curve", "channel": "master", "x": 0.4, "y": 0.62, "delta": -60})).unwrap();
+    assert!((active_dev(&s).curve.master[1].y - (0.9 + 1.0 / 255.0 - 60.0 / 255.0)).abs() < 0.01);
+}
+
+#[test]
 fn targeted_adjustment_on_curve_and_mixer() {
     let mut s = demo();
     // the bright sky lies in the upper regions of the parametric curve

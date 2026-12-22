@@ -147,13 +147,23 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let curve = MonotoneCurve::new(&pts.iter().map(|q| (q.x, q.y)).collect::<Vec<_>>());
                 let dy = delta / 255.0;
-                match pts.iter().position(|q| (q.x - v).abs() < 0.03) {
-                    Some(i) => pts[i].y = (pts[i].y + dy).clamp(0.0, 1.0),
+                let (i, was) = match pts.iter().position(|q| (q.x - v).abs() < 0.03) {
+                    Some(i) => (i, pts[i].y),
                     None => {
                         let i = pts.iter().position(|q| q.x > v).unwrap_or(pts.len());
-                        pts.insert(i, Point::new(v, (curve.eval(v) + dy).clamp(0.0, 1.0)));
+                        let was = curve.eval(v);
+                        pts.insert(i, Point::new(v, was));
+                        (i, was)
                     }
-                }
+                };
+                // An inner point stops at its neighbours' outputs: going past one would reverse the tones between
+                // them. A point already past one (a wave drawn on purpose) is not pulled back, the drag only can't
+                // take it further. The ends move freely (a curve may be inverted).
+                let (lo, hi) = match (i.checked_sub(1).and_then(|j| pts.get(j)), pts.get(i + 1)) {
+                    (Some(a), Some(b)) => (a.y.min(b.y).min(was), a.y.max(b.y).max(was)),
+                    _ => (0.0, 1.0),
+                };
+                pts[i].y = (was + dy).clamp(lo, hi).clamp(0.0, 1.0);
                 changed.insert(format!("curve.{channel}"), json!(pts.iter().map(|q| [q.x, q.y]).collect::<Vec<_>>()));
             }
         }
