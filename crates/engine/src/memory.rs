@@ -274,7 +274,8 @@ pub fn export_share_for(budget: usize, ram: Option<usize>) -> usize {
 }
 
 /// Machines at or below this much RAM get a tighter export gate and a single export lane.
-/// Kept in `u64` so the threshold is correct on 32-bit targets too.
+/// Kept in `u64` so the threshold itself doesn't truncate on 32-bit; `total_ram` saturates a
+/// 32-bit host's RAM to `usize::MAX`, which then compares as small there.
 const SMALL_MACHINE: u64 = 8 << 30;
 
 /// Whether `ram` (bytes) is a small machine: at most 8 GiB. `None` (unknown, such as Windows)

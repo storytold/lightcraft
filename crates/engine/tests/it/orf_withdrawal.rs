@@ -84,6 +84,8 @@ fn mark_orf_preview_only(s: &mut Session) {
             content_hash: p.content_hash.clone(),
             preview_checked: p.preview_stamp(&preview_only),
             preview_only,
+            raw_active_size: None,
+            raw_denoise_supported: None,
         })
         .unwrap();
     s.media.forget(p.id);

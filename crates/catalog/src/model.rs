@@ -359,6 +359,18 @@ pub struct Photo {
     pub height: u32,
     #[serde(default)]
     pub file_size: u64,
+    /// Raw sensor active-area dimensions as last probed from the file (stored orientation, before
+    /// the default crop and pixel-aspect stretch). Export preparation uses this cached probe to
+    /// match a cached Denoise product's grid without reading the original again. `None` for
+    /// rendered images and for photos from catalogs written before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_active_size: Option<(u32, u32)>,
+    /// Whether the raw sensor layout and coding are ones Denoise can process, as last probed from
+    /// the file (single-plane checkerboard Bayer and a coding the raw decoder accepts). Export
+    /// preparation uses this without reading the original again; `None` when not a probed raw or
+    /// from an older catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_denoise_supported: Option<bool>,
     /// ISO 8601 local capture time.
     #[serde(default)]
     pub captured: Option<String>,
@@ -568,6 +580,8 @@ impl Photo {
             width,
             height,
             file_size: 0,
+            raw_active_size: None,
+            raw_denoise_supported: None,
             captured: None,
             imported: imported.to_string(),
             meta: Meta::default(),

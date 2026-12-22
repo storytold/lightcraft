@@ -684,8 +684,9 @@ impl Session {
     }
 
     /// What an export of photo `id` with `settings` needs for its Denoise amount: its denoised picture, made now when the
-    /// queue has not got to it. `Ok(None)` when denoise does not apply (amount 0, not a Bayer raw), `Err` when it should
-    /// have and cannot (no model chosen, nowhere to keep the picture, the model failing).
+    /// queue has not got to it. `Ok(None)` when denoise does not apply (zero effective amount, not a Bayer raw, or a raw
+    /// whose layout/coding the header check declines), `Err` when it should have and cannot (no model chosen, nowhere to
+    /// keep the picture, the model failing).
     pub(crate) fn denoise_for_export(&mut self, id: PhotoId, settings: &DevelopSettings) -> Result<Option<(DenoiseSpec, PairLoader)>, String> {
         if settings.denoise_amount() <= 0.0 {
             return Ok(None);
@@ -693,7 +694,16 @@ impl Session {
         let Some(p) = self.catalog.photo(id).cloned() else { return Ok(None) };
         self.denoise_refresh_active(false);
         self.denoise_check_photo(id);
-        self.denoise_for_settings(&p, settings, true)
+        let Some((spec, loader)) = self.denoise_for_settings(&p, settings, true)? else { return Ok(None) };
+        // A missing product for a sensor layout or coding the worker declines (X-Trans,
+        // demosaiced, another CFA cell, unsupported TIFF/JPEG coding) falls back to the plain
+        // source when the render loads it. Leave the source plain now, so preparation's weight
+        // and hard RAM check match that render. The import probe cached that answer; a legacy
+        // catalog without it keeps the pending plan (the worker still falls back plain).
+        if spec.make.is_some() && !product::is_current(&spec.product, &spec.key) && p.raw_denoise_supported == Some(false) {
+            return Ok(None);
+        }
+        Ok(Some((spec, loader)))
     }
 
     /// Resolve the settings supplied by a snapshot or an export, independently of the catalog's live edit.

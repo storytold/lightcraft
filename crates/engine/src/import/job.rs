@@ -1669,6 +1669,8 @@ impl Session {
         let mut p = Photo::new(id, Source::File { path: c.path.clone() }, &c.name, &c.format, c.width.max(1), c.height.max(1), "");
         p.kind = c.kind;
         if let Some(info) = self.import_probes.get(&c.path) {
+            p.raw_active_size = info.raw_active_size;
+            p.raw_denoise_supported = info.raw_denoise_supported;
             p.as_shot_wb = info.as_shot_wb;
             p.embedded_lens = info.embedded_lens.map(Box::new);
             p.proraw_local_tone = info.proraw_local_tone;

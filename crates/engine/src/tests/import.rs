@@ -1186,6 +1186,8 @@ fn find_missing_verified_hit_must_still_match_the_recorded_content() {
         content_hash: Some(lightcraft_preview::hash_bytes(b"different file").to_string()),
         preview_only: None,
         preview_checked: String::new(),
+        raw_active_size: None,
+        raw_denoise_supported: None,
     };
     s.commit("Reload", op).unwrap();
     let result = s.execute("library.findMissing", &plan.to_json()).unwrap();
@@ -6250,6 +6252,8 @@ fn review_relinked_reload_keeps_an_implicit_same_file_copy() {
             content_hash: p.content_hash.clone(),
             preview_only: Some("old unsupported source".into()),
             preview_checked: "old".into(),
+            raw_active_size: None,
+            raw_denoise_supported: None,
         })
         .unwrap();
     let items = reload::plan(&mut s, &json!({"ids": [id.0]})).unwrap();
@@ -7068,6 +7072,8 @@ fn legacy_copy_as_dng_restores_only_the_matching_converted_sensor() {
                 content_hash: raw_hash,
                 preview_only: None,
                 preview_checked: String::new(),
+                raw_active_size: None,
+                raw_denoise_supported: None,
             })
             .unwrap();
         s.catalog.apply(Op::SetDngOrigin { id, origin: None }).unwrap();

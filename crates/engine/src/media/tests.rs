@@ -5,8 +5,11 @@ use super::*;
 #[test]
 fn source_has_denoised_matches_the_loaded_twin() {
     let picture = || Arc::new(Rgb32f::new(8, 8));
-    let spec = DenoiseSpec { product: std::path::PathBuf::from("cached.lcdn"), key: "key".into(), make: None };
-    let pair: PairLoader = Arc::new(|_, _, _, _| Err("not decoded".into()));
+    let dir = crate::tests::TestDir::new("media-has-denoised");
+    let product_path = dir.join("cached.lcdn");
+    lightcraft_denoise::product::write(&product_path, &Rgb32f::new(8, 8), "key").unwrap();
+    let spec = DenoiseSpec { product: product_path, key: "key".into(), make: None };
+    let pair: PairLoader = Arc::new(|_, _, _, _| Ok((Rgb32f::new(8, 8), Some(Rgb32f::new(8, 8)), SourceInfo::default())));
     let file = |denoise| SourceRef::File {
         path: "shot.orf".into(),
         max_edge: 64,
@@ -19,28 +22,143 @@ fn source_has_denoised_matches_the_loaded_twin() {
         reduced: None,
     };
     assert!(!file(None).has_denoised(), "a plain file has no denoised twin");
-    assert!(file(Some((spec, pair))).has_denoised(), "a paired file loads its denoised twin");
+    let paired_file = file(Some((spec.clone(), pair)));
+    assert!(paired_file.has_denoised(), "a paired file with a current product loads its denoised twin");
+    assert_eq!(paired_file.has_denoised(), paired_file.load_source().unwrap().denoised.is_some(), "has_denoised matches the pair loader's twin");
+    let missing = DenoiseSpec { product: std::path::PathBuf::from("missing.lcdn"), key: "missing".into(), make: None };
+    let none_pair: PairLoader = Arc::new(|_, _, _, _| Ok((Rgb32f::new(8, 8), None, SourceInfo::default())));
+    let missing_file = file(Some((missing, none_pair.clone())));
+    assert!(!missing_file.has_denoised(), "a cached file plan whose product is missing pairs no twin");
+    assert_eq!(
+        missing_file.has_denoised(),
+        missing_file.load_source().unwrap().denoised.is_some(),
+        "has_denoised matches the pair loader's plain fallback"
+    );
+    let dir = crate::tests::TestDir::new("media-has-denoised-corrupt");
+    let corrupt_path = dir.join("corrupt.lcdn");
+    std::fs::write(&corrupt_path, b"not a denoised product").unwrap();
+    let corrupt = DenoiseSpec { product: corrupt_path, key: "corrupt".into(), make: None };
+    let corrupt_file = file(Some((corrupt, none_pair.clone())));
+    assert!(!corrupt_file.has_denoised(), "a cached file plan whose product is corrupt pairs no twin");
+    assert_eq!(
+        corrupt_file.has_denoised(),
+        corrupt_file.load_source().unwrap().denoised.is_some(),
+        "has_denoised matches the pair loader's plain fallback for a corrupt product"
+    );
+    // A valid header and declared length can hide a damaged body; the CRC check and the pair
+    // loader both reject it and render plain.
+    let damaged_path = dir.join("damaged.lcdn");
+    lightcraft_denoise::product::write(&damaged_path, &Rgb32f::new(8, 8), "damaged").unwrap();
+    let mut damaged_bytes = std::fs::read(&damaged_path).unwrap();
+    let last = damaged_bytes.len() - 1;
+    damaged_bytes[last] ^= 0xff;
+    std::fs::write(&damaged_path, damaged_bytes).unwrap();
+    let damaged = DenoiseSpec { product: damaged_path, key: "damaged".into(), make: None };
+    let damaged_file = file(Some((damaged, none_pair.clone())));
+    assert!(!damaged_file.has_denoised(), "a cached product with a damaged body pairs no twin");
+    assert_eq!(
+        damaged_file.has_denoised(),
+        damaged_file.load_source().unwrap().denoised.is_some(),
+        "has_denoised matches the pair loader's plain fallback for a damaged body"
+    );
+    // A product made for another grid size is dropped by the pair loader.
+    let wrong_dims_path = dir.join("wrong-dims.lcdn");
+    lightcraft_denoise::product::write(&wrong_dims_path, &Rgb32f::new(4, 4), "key").unwrap();
+    let wrong_dims = DenoiseSpec { product: wrong_dims_path, key: "key".into(), make: None };
+    let wrong_dims_file = file(Some((wrong_dims, none_pair.clone())));
+    assert!(!wrong_dims_file.has_denoised_for(Some((8, 8)), 0), "a product whose header grid disagrees with the photo pairs no twin");
+    // A pending make plan without a product is charged when it was attached.
+    let pending = DenoiseSpec { product: dir.join("pending.lcdn"), key: "pending".into(), make: Some(Arc::new(|| Ok(true))) };
+    let pending_file = file(Some((pending, none_pair.clone())));
+    assert!(pending_file.has_denoised(), "a pending make plan with no current product will pair a twin");
+    // A cached-only plan with a smart-preview fallback does not pair a twin when the original is
+    // missing and the proxy renders plain.
+    let proxy_photo = Photo::new(PhotoId(9_998), Source::File { path: "shot.orf".into() }, "shot.orf", "ORF", 8, 8, "");
+    let smart_dir = dir.join("smart");
+    let proxy = crate::smart::PreviewPath::new(&smart_dir, &proxy_photo);
+    let proxy_file = proxy.write_path().to_path_buf();
+    std::fs::create_dir_all(proxy_file.parent().unwrap()).unwrap();
+    std::fs::write(&proxy_file, crate::smart::encode(&Rgb32f::new(4, 4), None).unwrap()).unwrap();
+    let error_pair: PairLoader = Arc::new(|_, _, _, _| Err("original unreadable".into()));
+    let failed_original = SourceRef::File {
+        path: dir.join("missing.orf").to_string_lossy().into_owned(),
+        max_edge: 64,
+        loader: Some(Arc::new(|_, _, _| Err("original unreadable".into()))),
+        fallback: Some(proxy),
+        denoise: Some((spec.clone(), error_pair)),
+        camera_profile: None,
+        outliers: false,
+        lens: None,
+        reduced: None,
+    };
+    assert!(!failed_original.has_denoised_for(Some((8, 8)), 0), "an unreadable original with a smart-preview fallback pairs no twin");
+    let loaded = failed_original.load_source().unwrap();
+    assert!(loaded.denoised.is_none() && loaded.image.width == 4, "the fallback proxy has no denoised twin");
 
     let mut decoded = DecodedSource::new(picture(), None);
     let plain = SourceRef::Loaded(Box::new(decoded.clone()));
     assert!(!plain.has_denoised());
     assert_eq!(plain.has_denoised(), plain.load_source().unwrap().denoised.is_some());
     decoded.denoised = Some(Arc::new(Twin::new(picture())));
+    let loaded = decoded.clone();
     let paired = SourceRef::Loaded(Box::new(decoded));
     assert!(paired.has_denoised());
     assert_eq!(paired.has_denoised(), paired.load_source().unwrap().denoised.is_some());
 
-    let loaded = match &paired {
-        SourceRef::Loaded(source) => (**source).clone(),
-        _ => unreachable!(),
-    };
     let fitting = SourceRef::Fit { from: Box::new(loaded.clone()), max_edge: 8 };
     assert!(fitting.has_denoised(), "a Fit that is not resampled keeps the twin");
     assert_eq!(fitting.has_denoised(), fitting.load_source().unwrap().denoised.is_some());
     let resampled = SourceRef::Fit { from: Box::new(loaded), max_edge: 4 };
     assert!(!resampled.has_denoised(), "a resampled Fit drops the twin");
     assert_eq!(resampled.has_denoised(), resampled.load_source().unwrap().denoised.is_some());
-    assert!(!SourceRef::Smart { path: std::path::PathBuf::from("proxy.lcsp") }.has_denoised());
+    let smart_photo = Photo::new(PhotoId(9_999), Source::File { path: "proxy.orf".into() }, "proxy.orf", "ORF", 8, 8, "");
+    let smart = SourceRef::Smart { path: crate::smart::PreviewPath::new(std::path::Path::new("proxies"), &smart_photo), decoded: None };
+    assert!(!smart.has_denoised());
+}
+
+/// Certain denoise twin/mix bytes stay in the hard RAM refusal; legacy/unknown pending plans
+/// and header-only product trust are admission-only because the render can still fall back plain.
+#[test]
+fn denoise_charge_certainty_separates_deterministic_twins_from_uncertain_plans() {
+    let picture = || Arc::new(Rgb32f::new(8, 8));
+    let dir = crate::tests::TestDir::new("media-denoise-certainty");
+    let product_path = dir.join("cached.lcdn");
+    lightcraft_denoise::product::write(&product_path, &Rgb32f::new(8, 8), "key").unwrap();
+    let pair: PairLoader = Arc::new(|_, _, _, _| Ok((Rgb32f::new(8, 8), Some(Rgb32f::new(8, 8)), SourceInfo::default())));
+    let loader: FileLoader = Arc::new(|_, _, _| Err("test loader".into()));
+    let spec = DenoiseSpec { product: product_path, key: "key".into(), make: None };
+    let file = |denoise, loader, fallback| SourceRef::File {
+        path: "shot.orf".into(),
+        max_edge: 64,
+        loader,
+        fallback,
+        denoise,
+        camera_profile: None,
+        outliers: false,
+        lens: None,
+        reduced: None,
+    };
+    let cached = file(Some((spec.clone(), pair.clone())), Some(loader.clone()), None);
+    assert_eq!(cached.denoise_charge_for(Some((8, 8)), 0, Some(true)), DenoiseCharge::Certain);
+    assert_eq!(cached.denoise_charge_for(Some((8, 8)), 0, None), DenoiseCharge::Uncertain, "legacy support probe is uncertain");
+    assert_eq!(cached.denoise_charge_for(None, 0, Some(true)), DenoiseCharge::Uncertain, "header-only dims trust is uncertain");
+    assert_eq!(cached.denoise_charge_for(Some((8, 8)), 0, Some(false)), DenoiseCharge::None, "an unsupported raw pairs no twin");
+    let pending = DenoiseSpec { product: dir.join("pending.lcdn"), key: "pending".into(), make: Some(Arc::new(|| Ok(true))) };
+    let pending_file = file(Some((pending.clone(), pair.clone())), Some(loader), None);
+    assert_eq!(pending_file.denoise_charge_for(Some((8, 8)), 0, Some(true)), DenoiseCharge::Certain);
+    assert_eq!(pending_file.denoise_charge_for(Some((8, 8)), 0, None), DenoiseCharge::Uncertain, "legacy pending make may fall back plain");
+    let photo = Photo::new(PhotoId(9_997), Source::File { path: "shot.orf".into() }, "shot.orf", "ORF", 8, 8, "");
+    let fallback = Some(crate::smart::PreviewPath::new(std::path::Path::new("proxies"), &photo));
+    let pending_fallback = file(Some((pending, pair)), Some(Arc::new(|_, _, _| Err("test loader".into()))), fallback);
+    assert_eq!(
+        pending_fallback.denoise_charge_for(Some((8, 8)), 0, Some(true)),
+        DenoiseCharge::Certain,
+        "a pending make never uses the smart-preview fallback, so its twin and mix stay in the hard refusal"
+    );
+    let mut loaded = DecodedSource::new(picture(), None);
+    loaded.denoised = Some(Arc::new(Twin::new(picture())));
+    let in_memory = SourceRef::Loaded(Box::new(loaded));
+    assert_eq!(in_memory.denoise_charge_for(None, 0, None), DenoiseCharge::Certain);
 }
 
 /// An export carries the GPU policy its working memory was reserved for into the render job.

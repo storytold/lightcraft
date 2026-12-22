@@ -154,6 +154,8 @@ impl ScanReader {
         let name = std::path::Path::new(&r.stored).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| r.path.clone());
         let mut p = Photo::new(PhotoId(0), Source::File { path: r.stored.clone() }, &name, &info.format, info.width, info.height, &self.now);
         p.kind = info.kind;
+        p.raw_active_size = info.raw_active_size;
+        p.raw_denoise_supported = info.raw_denoise_supported;
         p.as_shot_wb = info.as_shot_wb;
         p.embedded_lens = info.embedded_lens.map(Box::new);
         p.proraw_local_tone = info.proraw_local_tone;

@@ -268,6 +268,8 @@ fn source_from_before_content_reload_is_not_accepted() {
             content_hash: Some("replacement".into()),
             preview_only: None,
             preview_checked: String::new(),
+            raw_active_size: None,
+            raw_denoise_supported: None,
         })
         .unwrap();
     s.media.forget(PhotoId(1));

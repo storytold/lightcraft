@@ -60,6 +60,10 @@ pub struct PreparedExport {
     /// Estimated working memory of [`Self::run`] (bytes), held from [`crate::memory::export_gate`]
     /// while it runs beside other photos of a batch.
     pub(super) weight: usize,
+    /// Deterministic CPU working memory checked by the hard RAM refusal, kept for tests of the
+    /// production preparation path.
+    #[cfg(test)]
+    pub(super) refusal_weight: usize,
 }
 
 struct RenderWork {
@@ -278,6 +282,12 @@ fn prepare_guarded(
         o
     };
     let (full_px, long) = ((p.width as usize).saturating_mul(p.height as usize), p.width.max(p.height) as usize);
+    let photo_dims = (p.width.max(1) as usize, p.height.max(1) as usize);
+    let raw_active_dims = p.raw_active_size.map(|(width, height)| (width as usize, height as usize));
+    let raw_denoise_supported = p.raw_denoise_supported;
+    let photo_file_size = p.file_size;
+    #[cfg(test)]
+    let refusal_weight;
     let (work, weight) = if o.format.is_rendered() {
         let (w, h) = output_size(p, o);
         let (nw, nh) = lightcraft_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
@@ -292,33 +302,60 @@ fn prepare_guarded(
         let mut job = session.export_job(id, w, h, o.effective_space(), o.effective_depth())?;
         job.request.exact_size = true;
         job.key ^= 0x86e2_fadc_0917_b435;
-        let denoise_images = if job.source.has_denoised() { session.catalog.photo(id).map_or(0, |p| denoise_extra_images(p, true)) } else { 0 };
+        let denoise_charge = job.source.denoise_charge_for(raw_active_dims, photo_file_size, raw_denoise_supported);
+        let denoise_images = if denoise_charge == crate::media::DenoiseCharge::None {
+            0
+        } else {
+            session.catalog.photo(id).map_or(0, |p| denoise_extra_images(p, true))
+        };
         let requested_gpu = charge_gpu_upload(o.effective_depth(), &job.settings.spots);
         let spot_copies = session.catalog.photo(id).map_or(0, |p| spot_snapshot_bytes(p, &job.settings, job.request.apply_crop, (w, h)));
         let out_px = w.saturating_mul(h);
         let src_px = source_px(full_px, long, job.level);
-        let defringe_bytes = defringe_weight(full_px, src_px, defringe_work(job.ai_defringe.as_ref()));
-        let extras = export_weight_extras(src_px, out_px, gain_map, o.effective_depth(), denoise_images, false);
-        let gpu_allowance = if requested_gpu { gpu_weight(src_px, out_px) } else { 0 };
+        // A make recipe already carries the source grid it was created from; only a ready
+        // correction needs a fresh dimensions check against the prepared source.
+        let source_dims = match job.ai_defringe.as_ref() {
+            Some(crate::aidefringe::ForRender::Make(..)) => job.ai_defringe.as_ref().map(|render| render.grid_dimensions()),
+            Some(crate::aidefringe::ForRender::Ready(..)) => job.source.expected_dimensions(photo_dims, photo_file_size),
+            None => None,
+        };
+        let defringe_bytes = defringe_weight(src_px, out_px, defringe_work(job.ai_defringe.as_ref(), source_dims));
+        let extras = export_weight_extras(src_px, out_px, gain_map, o.effective_depth(), denoise_images);
+        let denoise_bytes = if denoise_images > 0 { src_px.saturating_mul(12).saturating_mul(denoise_images) } else { 0 };
+        let admission_only = if denoise_charge == crate::media::DenoiseCharge::Uncertain { denoise_bytes } else { 0 };
+        let gpu_allowance = if requested_gpu {
+            let native_long = long.max(1) as f64;
+            let px_per_long = w.max(h) as f64;
+            gpu_weight(src_px, out_px, &job.settings, o.effective_depth(), px_per_long, native_long)
+        } else {
+            0
+        };
         // The hard RAM check counts the CPU path only: GPU buffers are best-effort and fall back
         // to the CPU on failure, while the export gate reserves the GPU allowance separately.
-        let weights = rendered_export_weights(render_weight(full_px, long, job.level, out_px), spot_copies, extras, defringe_bytes, gpu_allowance);
+        // Uncertain denoise bytes (legacy pending make with no cached support or active dims,
+        // or header-only product trust) are admission-only because that render can fall back
+        // plain; deterministic twin/mix bytes stay in the hard refusal.
+        let weights = rendered_export_weights(
+            render_weight(full_px, long, job.level, out_px),
+            spot_copies,
+            extras,
+            defringe_bytes,
+            gpu_allowance,
+            admission_only,
+        );
         let ram = crate::memory::total_ram();
-        if let Some(why) = too_big_for_memory((w, h), native_px, weights.cpu(), ram) {
+        if let Some(why) = too_big_for_memory((w, h), native_px, weights.refusal(), ram) {
             return Err(format!("{label}: {why}"));
         }
-        let gpu_policy = requested_gpu && gpu_within_ram(weights.cpu(), weights.reserved(), ram);
+        let actual_cpu = weights.refusal();
+        let gpu_policy = requested_gpu && gpu_within_ram(actual_cpu, actual_cpu.saturating_add(gpu_allowance), ram);
         job.gpu_policy = Some(gpu_policy);
         let weight = if gpu_policy { weights.reserved() } else { weights.cpu() };
-        let hdr_job = if gain_map {
-            let mut hdr = session.export_job(id, w, h, o.effective_space(), OutputDepth::F32Hdr)?;
-            hdr.request.exact_size = true;
-            hdr.key ^= 0x86e2_fadc_0917_b435;
-            hdr.gpu_policy = Some(gpu_policy);
-            Some(hdr)
-        } else {
-            None
-        };
+        #[cfg(test)]
+        {
+            refusal_weight = weights.refusal();
+        }
+        let hdr_job = if gain_map { Some(session.hdr_export_job(&job)) } else { None };
         (Work::Render(Box::new(RenderWork { job, hdr_job, meta, opts, locations_unknown })), weight)
     } else {
         let lightcraft_catalog::Source::File { path } = &p.source else {
@@ -345,9 +382,23 @@ fn prepare_guarded(
             label: p.file_name.clone(),
             size: (p.width as usize, p.height as usize),
         };
+        #[cfg(test)]
+        {
+            refusal_weight = weight;
+        }
         (work, weight)
     };
-    Ok(PreparedExport { photo: id, file_name, source_dir, subfolder, work, guard, weight })
+    Ok(PreparedExport {
+        photo: id,
+        file_name,
+        source_dir,
+        subfolder,
+        work,
+        guard,
+        weight,
+        #[cfg(test)]
+        refusal_weight,
+    })
 }
 
 /// The folder a photo's original is in, for [`DestinationMode::SameAsOriginal`]. None for a demo
@@ -365,9 +416,10 @@ fn original_folder(source: &lightcraft_catalog::Source) -> Option<String> {
 /// can't be made on a computer with `ram` bytes, given its CPU-path working memory `weight`: an
 /// export enlarged past the photo's size that needs more memory than the computer has would fail
 /// to allocate, which ends the process rather than the export. Full-size and smaller exports, and
-/// computers whose memory isn't known, are never refused. The provisional GPU allowance is not
-/// part of this check: the hard refusal covers the CPU path, while GPU buffers are best-effort
-/// and fall back to the CPU on failure.
+/// computers whose memory isn't known, are never refused. The provisional GPU allowance and
+/// uncertain denoise twin/mix bytes (which can still render plain) are not part of this check:
+/// the hard refusal covers the deterministic CPU path, while GPU buffers are best-effort and
+/// fall back to the CPU on failure.
 pub(super) fn too_big_for_memory(out: (usize, usize), native_px: usize, weight: usize, ram: Option<usize>) -> Option<String> {
     let ram = ram?;
     if out.0.saturating_mul(out.1) <= native_px || weight <= ram {
@@ -401,8 +453,9 @@ pub(super) fn render_weight(full_px: usize, long: usize, level: crate::media::So
 
 /// Source-sized pictures AI Denoise retains beside the plain source for a prepared export:
 /// none when `source_has_denoised` is false; otherwise the denoised twin alone, plus the lazy
-/// mix at a partial positive amount (`0 < amount < 1`). The twin is held whenever the prepared
-/// source pairs a cached product, even at amount 0 or with the Detail section hidden.
+/// mix at a partial positive amount (`0 < amount < 1`). The twin is charged whenever the
+/// prepared source holds one (a cached in-memory source can keep one with Detail hidden; a File
+/// source attaches a plan only at a positive effective amount).
 pub(super) fn denoise_extra_images(p: &lightcraft_catalog::Photo, source_has_denoised: bool) -> usize {
     if !source_has_denoised {
         0
@@ -412,41 +465,89 @@ pub(super) fn denoise_extra_images(p: &lightcraft_catalog::Photo, source_has_den
     }
 }
 
-/// How much work AI Defringe adds to an export: none, applying a ready correction, or making
-/// one from the full-size original while rendering.
+/// How much work AI Defringe adds to an export: none (including an empty ready correction that
+/// changes no pixels), applying a ready correction, or making one from its source picture while
+/// rendering. `grid_matches_source` selects the equal-grid clone path or the mismatched-grid path
+/// that also accumulates gains in a `HashMap`; `source_pixels` is the export source's actual pixel
+/// count when known (a smart preview can be smaller than the photo), and `changed_pixels` bounds
+/// the ready map; `grid_pixels` sizes the make from the correction's source grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DefringeWork {
     None,
-    Ready,
-    Make { bytes_per_tile: usize },
+    Ready { grid_matches_source: bool, changed_pixels: usize, source_pixels: Option<usize> },
+    Make { bytes_per_tile: usize, grid_matches_source: bool, source_pixels: Option<usize>, grid_pixels: usize },
 }
 
 /// Classify the export's AI Defringe work from the same `RenderJob::ai_defringe` the render uses.
-pub(super) fn defringe_work(ai_defringe: Option<&crate::aidefringe::ForRender>) -> DefringeWork {
+/// A ready correction with no changed pixels or a non-positive/NaN amount makes `Correction::apply`
+/// return the source unchanged, so it adds no copy or gain workspace.
+pub(super) fn defringe_work(ai_defringe: Option<&crate::aidefringe::ForRender>, source_dims: Option<(usize, usize)>) -> DefringeWork {
     match ai_defringe {
         None => DefringeWork::None,
-        Some(render) => match render {
-            crate::aidefringe::ForRender::Ready(..) => DefringeWork::Ready,
-            crate::aidefringe::ForRender::Make(..) => DefringeWork::Make { bytes_per_tile: render.make_tile_bytes().unwrap_or(0) },
-        },
+        Some(render) => {
+            let grid = render.grid_dimensions();
+            let grid_matches_source = source_dims == Some(grid);
+            let source_pixels = source_dims.map(|(w, h)| w.saturating_mul(h));
+            match render {
+                crate::aidefringe::ForRender::Ready(correction, amount) if correction.changed() == 0 || amount.is_nan() || *amount <= 0.0 => {
+                    DefringeWork::None
+                }
+                crate::aidefringe::ForRender::Ready(correction, _) => {
+                    DefringeWork::Ready { grid_matches_source, changed_pixels: correction.changed(), source_pixels }
+                }
+                crate::aidefringe::ForRender::Make(..) => DefringeWork::Make {
+                    bytes_per_tile: render.make_tile_bytes().unwrap_or(0),
+                    grid_matches_source,
+                    source_pixels,
+                    grid_pixels: grid.0.saturating_mul(grid.1),
+                },
+            }
+        }
     }
 }
 
-/// Working memory AI Defringe adds to an export: a ready correction clones the source-level RGB
-/// f32 picture (12 B/px) and, when the correction's grid is larger than the export source,
-/// accumulates its gains by source pixel (up to about 32 B/px more). Making one first decodes
-/// the full-size original, holds the Defringe-stage picture and working copies (about 96 B per
-/// full-size pixel) and 32 concurrent model tiles, beside the corrected source-level picture.
-pub(super) fn defringe_weight(full_px: usize, src_px: usize, work: DefringeWork) -> usize {
-    let corrected = if src_px == 0 { 0 } else { src_px.saturating_mul(48) };
+/// Working memory `Correction::apply` adds beside the source for a non-empty correction: it
+/// clones the source-level RGB f32 picture (12 B/px), and when its grid differs from the source
+/// size it also accumulates gains in a `HashMap` keyed by source pixel (up to about 32 B per
+/// changed correction pixel, bounded by the source pixel count). `changed_pixels` is `None` for a
+/// correction not made yet, which charges the worst case.
+fn defringe_apply_bytes(src_px: usize, grid_matches_source: bool, changed_pixels: Option<usize>) -> usize {
+    if src_px == 0 {
+        return 0;
+    }
+    let clone_bytes = src_px.saturating_mul(12);
+    if grid_matches_source {
+        return clone_bytes;
+    }
+    let workspace_pixels = match changed_pixels {
+        Some(changed_pixels) => changed_pixels.min(src_px),
+        None => src_px,
+    };
+    clone_bytes.saturating_add(workspace_pixels.saturating_mul(32))
+}
+
+/// Working memory AI Defringe adds to an export beyond [`render_weight`]: a ready correction
+/// clones the source-level picture and, only when its grid differs from the export source,
+/// accumulates gains by source pixel (up to about 32 B/px more). Making one first decodes its
+/// source picture (the full original, or the smart preview used offline/unreadable), holds the
+/// Defringe-stage picture and working copies (about 96 B per source pixel) and 32 concurrent model
+/// tiles; its buffers are dropped before the corrected source clone is made, and the pipeline's
+/// output-sized working set is not allocated during the make, so the return value raises the
+/// larger of the make phase and the apply phase to its peak.
+pub(super) fn defringe_weight(src_px: usize, out_px: usize, work: DefringeWork) -> usize {
     match work {
         DefringeWork::None => 0,
-        DefringeWork::Ready => corrected,
-        DefringeWork::Make { bytes_per_tile } => {
-            if full_px == 0 {
+        DefringeWork::Ready { grid_matches_source, changed_pixels, source_pixels } => {
+            defringe_apply_bytes(source_pixels.unwrap_or(src_px), grid_matches_source, Some(changed_pixels))
+        }
+        DefringeWork::Make { bytes_per_tile, grid_matches_source, source_pixels, grid_pixels } => {
+            if grid_pixels == 0 {
                 0
             } else {
-                full_px.saturating_mul(96).saturating_add(32usize.saturating_mul(bytes_per_tile)).saturating_add(corrected)
+                let make_bytes = grid_pixels.saturating_mul(96).saturating_add(32usize.saturating_mul(bytes_per_tile));
+                let apply_bytes = defringe_apply_bytes(source_pixels.unwrap_or(src_px), grid_matches_source, None);
+                let pipeline_out = out_px.saturating_mul(36);
+                make_bytes.saturating_sub(pipeline_out).max(apply_bytes)
             }
         }
     }
@@ -468,23 +569,66 @@ pub(super) fn charge_gpu_upload(depth: lightcraft_pipeline::OutputDepth, spots: 
         && !spots.iter().any(|sp| sp.mode == lightcraft_develop::SpotMode::Fill)
 }
 
-/// Working memory a GPU render adds: the source is uploaded as RGB f32 (12 B/px) beside the CPU
-/// buffers, plus about 12 B per output pixel for the retained spatial planes and combined
-/// texture/sharpen copy.
-pub(super) fn gpu_weight(src_px: usize, out_px: usize) -> usize {
-    src_px.saturating_mul(12).saturating_add(out_px.saturating_mul(12))
+/// Working memory a GPU render adds on top of the CPU estimate. The source upload keeps the
+/// GPU buffer and the host RGB-word copy (12 B/src each), while the output-sized buffers beyond
+/// the base sampler/linear/output set (which `render_weight`'s 36 B/out covers) include the
+/// active spatial planes, masks alpha/combine buffers (and chromaticity copied in), blur
+/// workspace, the texture+sharpen combined copy, deep-output readback, and the device buffer
+/// pool allowance (budget / 8).
+pub(super) fn gpu_weight(
+    src_px: usize,
+    out_px: usize,
+    settings: &lightcraft_develop::DevelopSettings,
+    depth: lightcraft_pipeline::OutputDepth,
+    px_per_long: f64,
+    native_long: f64,
+) -> usize {
+    if src_px == 0 || out_px == 0 {
+        return 0;
+    }
+    let sigmas = lightcraft_pipeline::local::plane_sigmas(settings, px_per_long, native_long, lightcraft_pipeline::Quality::Full, false);
+    let mut planes = 1usize; // log_l / base luminance plane
+    for active in [sigmas.base.is_some(), sigmas.clarity.is_some(), sigmas.texture.is_some(), sigmas.sharpen.is_some(), sigmas.dark.is_some()] {
+        if active {
+            planes += 1;
+        }
+    }
+    if sigmas.chroma.is_some() {
+        planes += 3; // blurred chromaticity keeps three channels
+    }
+    let mut bytes = src_px.saturating_mul(24);
+    bytes = bytes.saturating_add(out_px.saturating_mul(planes.saturating_mul(4)));
+    if sigmas.texture.is_some() && sigmas.sharpen.is_some() {
+        bytes = bytes.saturating_add(out_px.saturating_mul(8)); // combined texture+sharpen copy
+    }
+    let masks = settings.masks.iter().filter(|mask| mask.visible && !mask.components.is_empty()).count();
+    if masks > 0 {
+        // every visible mask's alpha plane plus the combine plane
+        bytes = bytes.saturating_add(out_px.saturating_mul(masks.saturating_add(1).saturating_mul(4)));
+        if sigmas.chroma.is_some() {
+            bytes = bytes.saturating_add(out_px.saturating_mul(12)); // chromaticity copied into the alpha buffer
+        }
+    }
+    bytes = bytes.saturating_add(out_px.saturating_mul(12)); // Gaussian/guided filter temporaries
+    if depth != lightcraft_pipeline::OutputDepth::U8 {
+        bytes = bytes.saturating_add(out_px.saturating_mul(16)); // deep output + readback
+    }
+    bytes.saturating_add(crate::memory::budget() / 8)
 }
 
-/// Working-memory figures of a rendered export: the CPU path checked against RAM during
-/// preparation, and the full reservation (CPU plus GPU allowance) held from the export gate.
+/// Working-memory figures of a rendered export: the CPU path plus uncertain denoise bytes
+/// reserved at the export gate, the full reservation (CPU plus GPU allowance) held from the
+/// export gate, and the deterministic CPU figure checked by the hard RAM refusal and GPU policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ExportWeights {
     cpu: usize,
     reserved: usize,
+    refusal: usize,
 }
 
 impl ExportWeights {
-    /// Working memory the CPU path allocates, for the hard RAM refusal.
+    /// Working memory the CPU path allocates for the export gate, including uncertain denoise
+    /// bytes reserved against queued batches.
     pub(super) fn cpu(&self) -> usize {
         self.cpu
     }
@@ -493,20 +637,30 @@ impl ExportWeights {
     pub(super) fn reserved(&self) -> usize {
         self.reserved
     }
+
+    /// Deterministic CPU working memory the hard RAM refusal and GPU-policy check use (excluding
+    /// uncertain denoise bytes that may render plain).
+    pub(super) fn refusal(&self) -> usize {
+        self.refusal
+    }
 }
 
-/// Combine a rendered export's CPU terms with the GPU allowance (0 when the GPU policy is off):
-/// the CPU path is checked against RAM and the full reservation is held from the export gate.
+/// Combine a rendered export's CPU terms with the GPU allowance (0 when the GPU policy is off).
+/// `admission_only` bytes stay in the export gate reservation but are left out of the
+/// deterministic CPU figure used by the hard RAM refusal and GPU-policy check, because an
+/// uncertain pending/legacy denoise twin can render plain.
 pub(super) fn rendered_export_weights(
     render_bytes: usize,
     spot_copies: usize,
     extras_without_gpu: usize,
     defringe_bytes: usize,
     gpu_allowance: usize,
+    admission_only: usize,
 ) -> ExportWeights {
     let cpu = render_bytes.saturating_add(spot_copies).saturating_add(extras_without_gpu).saturating_add(defringe_bytes);
     let reserved = cpu.saturating_add(gpu_allowance);
-    ExportWeights { cpu, reserved }
+    let refusal = cpu.saturating_sub(admission_only);
+    ExportWeights { cpu, reserved, refusal }
 }
 
 /// Whether the GPU may run an export that fits the CPU path but whose GPU allowance pushes the
@@ -521,25 +675,26 @@ pub(super) fn gpu_within_ram(cpu_weight: usize, reserved_weight: usize, ram: Opt
 }
 
 /// Working memory [`render_weight`] does not count for this export: a gain-map JPEG runs a
-/// second full HDR render while holding the SDR image, a high-bit-depth file keeps float/16-bit
-/// samples beside the 8-bit image, AI Denoise holds the denoised picture and, at a partial amount, its mix with the
-/// plain one at source size, and a GPU render uploads the source (shared with system RAM on an
-/// iGPU) and keeps output-sized spatial planes and a texture/sharpen copy beyond `render_weight`'s
-/// output allowance. Gain-map and depth terms are sized by `out_px`; denoise and GPU upload by
-/// `src_px`, and GPU output planes by `out_px` — only when [`denoise_extra_images`] /
-/// [`charge_gpu_upload`] say that path runs. AI Defringe is sized separately by [`defringe_weight`].
+/// second full HDR render after the SDR render released its working planes, keeping the SDR
+/// Rgba8 picture (4 B/out), the HDR render's own Rgba8 picture (4 B/out) and its float samples
+/// (12 B/out), a high-bit-depth file keeps float/16-bit samples beside the 8-bit image, and AI
+/// Denoise holds the denoised picture and, at a partial amount, its mix with the plain one at
+/// source size. Gain-map and depth terms are sized by `out_px`; denoise by `src_px` and only
+/// when [`denoise_extra_images`] says that path runs. GPU buffers are sized separately by
+/// [`gpu_weight`], and AI Defringe by [`defringe_weight`].
 pub(super) fn export_weight_extras(
     src_px: usize,
     out_px: usize,
     gain_map: bool,
     depth: lightcraft_pipeline::OutputDepth,
     denoise_images: usize,
-    gpu: bool,
 ) -> usize {
     let mut extra = 0usize;
     if gain_map {
-        // a second full-size render, measured the same way as the first, plus its float HDR samples
-        extra = extra.saturating_add(out_px.saturating_mul(48));
+        // The base render estimate covers one render's working set; the second HDR render
+        // reuses it, adding the retained SDR Rgba8 image (4 B/out), the HDR render's own
+        // Rgba8 image (4 B/out) and its float samples (12 B/out).
+        extra = extra.saturating_add(out_px.saturating_mul(20));
     }
     match depth {
         lightcraft_pipeline::OutputDepth::U8 => {}
@@ -549,9 +704,6 @@ pub(super) fn export_weight_extras(
     if denoise_images > 0 {
         // the denoised twin and, at partial strength, the lazy mix retained at source size
         extra = extra.saturating_add(src_px.saturating_mul(12).saturating_mul(denoise_images));
-    }
-    if gpu {
-        extra = extra.saturating_add(gpu_weight(src_px, out_px));
     }
     extra
 }
@@ -570,6 +722,17 @@ impl PreparedExport {
     /// Estimated working memory, for tests in other engine modules.
     pub(crate) fn weight_for_test(&self) -> usize {
         self.weight
+    }
+
+    /// Deterministic CPU working memory the hard refusal checks, for tests in other engine modules.
+    pub(crate) fn refusal_weight_for_test(&self) -> usize {
+        self.refusal_weight
+    }
+
+    /// Why an enlarged export would be refused for `ram`, using the hard-refusal weight this
+    /// production preparation computed, for tests in other engine modules.
+    pub(crate) fn hard_refusal_for_test(&self, out: (usize, usize), native_px: usize, ram: Option<usize>) -> Option<String> {
+        too_big_for_memory(out, native_px, self.refusal_weight, ram)
     }
 }
 

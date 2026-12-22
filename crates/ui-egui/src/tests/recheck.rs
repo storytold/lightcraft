@@ -54,6 +54,8 @@ fn app_with_stale_file(dir: &Path, raw: bool) -> (LightcraftApp, PhotoId) {
             content_hash: p.content_hash.clone(),
             preview_only: Some("Cr3 files are not decoded yet".into()),
             preview_checked: "0.5.0".into(),
+            raw_active_size: None,
+            raw_denoise_supported: None,
         })
         .unwrap();
     (LightcraftApp::new(session, Default::default()), id)
@@ -175,6 +177,8 @@ fn review_grouped_reload_reports_a_cleared_preview_only_copy() {
                 content_hash: p.content_hash.clone(),
                 preview_only: None,
                 preview_checked: String::new(),
+                raw_active_size: None,
+                raw_denoise_supported: None,
             })
             .unwrap();
         let ctx = egui::Context::default();
@@ -276,6 +280,8 @@ fn reload_of_a_selection_runs_in_the_background() {
             content_hash: p.content_hash.clone(),
             preview_only: Some("Cr3 files are not decoded yet".into()),
             preview_checked: "0.5.0".into(),
+            raw_active_size: None,
+            raw_denoise_supported: None,
         })
         .unwrap();
     let items = lightcraft_engine::cmd::reload::plan(&mut app.session, &json!({"ids": [id.0]})).unwrap();

@@ -317,6 +317,373 @@ fn gopro_vc5_dng_is_unsupported_with_a_clear_reason() {
     assert_eq!((info.width, info.height), (32, 16));
 }
 
+/// A Bayer DNG with the given compression, strips and optional predictor tag.
+fn coding_dng(compression: u16, rows_per_strip: u32, height: u32, strips: Vec<Vec<u8>>, predictor: Option<u16>) -> Vec<u8> {
+    let mut ifd = IfdBuilder::new();
+    ifd.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+    ifd.set(t::IMAGE_WIDTH, Value::Long(vec![8]));
+    ifd.set(t::IMAGE_LENGTH, Value::Long(vec![height]));
+    ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+    ifd.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+    ifd.set(t::PHOTOMETRIC, Value::Short(vec![32803]));
+    ifd.set(t::COMPRESSION, Value::Short(vec![compression]));
+    ifd.set(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
+    ifd.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+    ifd.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+    if let Some(predictor) = predictor {
+        ifd.set(t::PREDICTOR, Value::Short(vec![predictor]));
+    }
+    ifd.set_image(ImageData::Strips { rows_per_strip, strips });
+    write(&[ifd])
+}
+
+/// General TIFF compression codes the header probe accepts but the full decoder refuses
+/// (`decode_chunk`'s `other` arm) are reported as unsupported coding without decoding samples.
+#[test]
+fn coding_supported_rejects_tiff_compressions_the_header_probe_leaves_to_the_full_decoder() {
+    let plain = coding_dng(1, 6, 6, vec![vec![0u8; 8 * 6 * 2]], None);
+    let plain_info = probe_info(&plain).expect("an uncompressed DNG is probed");
+    assert!(crate::coding_supported(&plain, &plain_info), "uncompressed samples have a supported coding");
+    for compression in [5u16, 6] {
+        let bytes = coding_dng(compression, 6, 6, vec![vec![0u8; 400]], None);
+        let info = probe_info(&bytes).unwrap_or_else(|e| panic!("header probe should describe compression {compression}: {e}"));
+        assert_eq!(info.format, RawFormat::Dng);
+        assert!(!crate::coding_supported(&bytes, &info), "compression {compression} is refused by decode");
+        let Err(RawError::Unsupported(why)) = decode(&bytes) else { panic!("decode should refuse compression {compression}") };
+        assert!(why.contains(&format!("TIFF compression {compression}")), "{why}");
+    }
+}
+
+/// Deflate predictors the full decoder refuses (unknown values and a predictor used with the
+/// wrong sample type) are seen by the header-level coding check and the real decode.
+#[test]
+fn coding_supported_rejects_unsupported_deflate_predictors() {
+    let zeros = [0u8; 8 * 6 * 2];
+    let stream = miniz_oxide::deflate::compress_to_vec_zlib(&zeros, 6);
+    for (predictor, kind) in [(4u16, "unknown"), (3, "integer sample")] {
+        let bytes = coding_dng(8, 6, 6, vec![stream.clone()], Some(predictor));
+        let info = probe_info(&bytes).unwrap_or_else(|e| panic!("header probe should describe predictor {predictor}: {e}"));
+        assert!(!crate::coding_supported(&bytes, &info), "predictor {predictor} is refused by decode");
+        let Err(RawError::Unsupported(why)) = decode(&bytes) else { panic!("decode should refuse predictor {predictor}") };
+        assert!(kind == "unknown" && why.contains(&format!("predictor {predictor}")) || why.contains("floating-point predictor"), "{why}");
+    }
+}
+
+/// A lossless-JPEG DNG with a second strip whose header is unsupported passes the header probe
+/// (which checks only the first chunk) while the full decode and coding check reject it.
+#[test]
+fn coding_supported_checks_every_lossless_jpeg_chunk_header() {
+    let samples: Vec<u16> = (0..8 * 6).collect();
+    let valid = ljpeg::encode(&samples, 8, 6, 1, 16, 1, 0);
+    let single = coding_dng(7, 6, 6, vec![valid.clone()], None);
+    let info = probe_info(&single).expect("the single valid strip is probed");
+    assert!(crate::coding_supported(&single, &info), "a valid lossless-JPEG DNG has a supported coding");
+    let sof = valid.windows(2).position(|pair| pair == [0xff, 0xc3]).expect("lossless JPEG frame marker");
+    let mut bad = valid.clone();
+    bad[sof + 1] = 0xc0;
+    let bytes = coding_dng(7, 6, 12, vec![valid, bad], None);
+    let info = probe_info(&bytes).expect("header probe checks only the first chunk");
+    assert!(!crate::coding_supported(&bytes, &info), "the unsupported later strip is refused");
+    let Err(RawError::Unsupported(why)) = decode(&bytes) else { panic!("decode should refuse the later strip") };
+    assert!(why.contains("JPEG process SOF0"), "{why}");
+}
+
+/// Nikon maker-note linearization table for a 12-bit type-2 (0x44 0x40) lossy encoding with a
+/// split row at `split`; all curve points are zero so differences of zero decode to zero samples.
+fn nef_lossy_split_table(order: craft_tiff::ByteOrder, split: u16) -> Vec<u8> {
+    let put = |bytes: &mut Vec<u8>, value: u16| match order {
+        craft_tiff::ByteOrder::Little => bytes.extend_from_slice(&value.to_le_bytes()),
+        craft_tiff::ByteOrder::Big => bytes.extend_from_slice(&value.to_be_bytes()),
+    };
+    let mut table = vec![0x44, 0x40];
+    for _ in 0..4 {
+        put(&mut table, 0);
+    }
+    put(&mut table, 257);
+    for _ in 0..257 {
+        put(&mut table, 0);
+    }
+    table.resize(624, 0);
+    let split_bytes = match order {
+        craft_tiff::ByteOrder::Little => split.to_le_bytes(),
+        craft_tiff::ByteOrder::Big => split.to_be_bytes(),
+    };
+    table[562..564].copy_from_slice(&split_bytes);
+    table
+}
+
+/// Canonical raw code and length of `symbol` in the lossy 12-bit NEF Huffman table.
+fn nef_lossy12_code(symbol: u8) -> (u32, u32) {
+    let counts = [0u8, 1, 5, 1, 1, 1, 1, 1, 1];
+    let symbols = [5u8, 4, 3, 6, 2, 7, 1, 0, 8, 9, u8::MAX, 10];
+    let mut code = 0u32;
+    let mut symbols = symbols.iter();
+    for (index, &count) in counts.iter().enumerate() {
+        let length = index as u32 + 1;
+        for _ in 0..count {
+            if symbols.next() == Some(&symbol) {
+                return (code, length);
+            }
+            code += 1;
+        }
+        code <<= 1;
+    }
+    panic!("symbol {symbol} is in the lossy 12-bit table");
+}
+
+/// Canonical raw code and length of symbol 0 (difference 0) in the lossy 12-bit NEF table.
+fn nef_lossy12_zero_code() -> (u32, u32) {
+    nef_lossy12_code(0)
+}
+
+/// Append one lossy 12-bit NEF difference (Huffman code plus category extra bits) to `bits`.
+fn push_nef_lossy12(bits: &mut Vec<bool>, symbol: u8, extra: u32) {
+    let (code, length) = nef_lossy12_code(symbol);
+    for i in (0..length).rev() {
+        bits.push((code >> i) & 1 != 0);
+    }
+    for i in (0..u32::from(symbol)).rev() {
+        bits.push((extra >> i) & 1 != 0);
+    }
+}
+
+/// Bits packed MSB-first into bytes, zero padded at the end.
+fn pack_bits(bits: &[bool]) -> Vec<u8> {
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
+    for (i, &bit) in bits.iter().enumerate() {
+        if bit {
+            out[i / 8] |= 1 << (7 - i % 8);
+        }
+    }
+    out
+}
+
+/// A small Nikon compressed NEF at `w` × `h` with the given 12-bit strip and maker-note table.
+fn nef_with_table(strip: Vec<u8>, w: u32, h: u32, table: Vec<u8>, note_order: craft_tiff::ByteOrder) -> Vec<u8> {
+    use craft_tiff::ByteOrder;
+    use craft_tiff::tags::photometric;
+    let mut maker = IfdBuilder::new();
+    maker.set(0x0096, Value::Undefined(table));
+    let mut note = b"Nikon\0\x02\x10\0\0".to_vec();
+    note.extend(TiffWriter::new(note_order, false).write(&[maker]).unwrap());
+    let mut exif = IfdBuilder::new();
+    exif.set(t::MAKER_NOTE, Value::Undefined(note));
+    let mut raw = IfdBuilder::new();
+    raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+    raw.set(t::IMAGE_WIDTH, Value::Long(vec![w]));
+    raw.set(t::IMAGE_LENGTH, Value::Long(vec![h]));
+    raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![12]));
+    raw.set(t::COMPRESSION, Value::Short(vec![t::compression::NIKON]));
+    raw.set(t::PHOTOMETRIC, Value::Short(vec![photometric::CFA]));
+    raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+    raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+    raw.set_image(ImageData::Strips { rows_per_strip: h, strips: vec![strip] });
+    let mut ifd0 = IfdBuilder::new();
+    ifd0.set(t::MAKE, Value::Ascii("NIKON CORPORATION".into()));
+    ifd0.set(t::MODEL, Value::Ascii("NIKON TEST".into()));
+    ifd0.set_child(t::EXIF_IFD, exif);
+    ifd0.add_sub_ifd(raw);
+    TiffWriter::new(ByteOrder::Big, false).write(&[ifd0]).unwrap()
+}
+
+/// A Nikon "lossy after split" NEF taller than the header probe's 128 rows: a valid fixed-rate
+/// tail is supported, while a strip whose tail leaves more than four extra rows is refused only by
+/// the full decoder and must be reported by `coding_supported`.
+#[test]
+fn coding_supported_checks_the_nef_lossy_after_split_tail() {
+    // Header probe reads 128 rows; 130 rows reach the full-only tail check. Row 129 is the first
+    // fixed-rate row (8-bit words), so the Huffman section is 129 rows of zero differences.
+    let (width, height, split) = (4usize, 130usize, 129usize);
+    let (code, code_len) = nef_lossy12_zero_code();
+    let mut bits = Vec::new();
+    for _ in 0..split {
+        for _ in 0..width {
+            for i in (0..code_len).rev() {
+                bits.push((code >> i) & 1 != 0);
+            }
+        }
+    }
+    for _ in 0..(height - split) * width {
+        bits.extend([false; 8]);
+    }
+    let valid = pack_bits(&bits);
+    let table = nef_lossy_split_table(craft_tiff::ByteOrder::Little, split as u16);
+    let bytes = nef_with_table(valid.clone(), width as u32, height as u32, table.clone(), craft_tiff::ByteOrder::Little);
+    let info = probe_info(&bytes).expect("header probe reads only the first 128 rows");
+    assert!(crate::coding_supported(&bytes, &info), "a valid split tail is supported");
+    assert!(decode(&bytes).is_ok(), "the valid split NEF decodes");
+    // Three trailing bytes leave 24+ bits after the last fixed row: not a 0..7-bit pad within four
+    // extra rows of the declared strip, which the full decoder refuses as unsupported.
+    let mut longer = valid;
+    longer.extend_from_slice(&[0xff; 3]);
+    let bytes = nef_with_table(longer, width as u32, height as u32, table, craft_tiff::ByteOrder::Little);
+    let info = probe_info(&bytes).expect("header probe still accepts the first 128 rows");
+    assert!(!crate::coding_supported(&bytes, &info), "the bad split tail is unsupported");
+    let Err(RawError::Unsupported(why)) = decode(&bytes) else { panic!("decode should refuse the bad split tail") };
+    assert!(why.contains("lossy after split"), "{why}");
+}
+
+/// A NEF split tail whose Huffman row uses categories 10, 9 and 8 (code plus additional bits
+/// longer than the 12-bit lookahead) must not underflow the bit reader or panic, and its valid
+/// fixed-rate tail still passes `coding_supported`.
+#[test]
+fn coding_supported_scans_long_nef_lossy_huffman_entries_without_underflow() {
+    let (width, height, split) = (4usize, 130usize, 1usize);
+    let mut bits = Vec::new();
+    push_nef_lossy12(&mut bits, 10, 512);
+    push_nef_lossy12(&mut bits, 9, 256);
+    push_nef_lossy12(&mut bits, 8, 128);
+    push_nef_lossy12(&mut bits, 10, 512);
+    for _ in 0..(height - split) * width {
+        bits.extend([false; 8]);
+    }
+    let strip = pack_bits(&bits);
+    let table = nef_lossy_split_table(craft_tiff::ByteOrder::Little, split as u16);
+    let bytes = nef_with_table(strip, width as u32, height as u32, table, craft_tiff::ByteOrder::Little);
+    let info = probe_info(&bytes).expect("header probe reads only the first 128 rows");
+    assert!(crate::coding_supported(&bytes, &info), "a split NEF with long Huffman entries is supported");
+    assert!(decode(&bytes).is_ok(), "the split NEF with long Huffman entries decodes");
+}
+
+/// A synthetic ARW6 file with one 64 × 32 tile. The residual stream's first half is four zero
+/// bytes: a 32-wide zero VLD line consumes 4 bits, so `first_half_shift` decodes seven lines and
+/// gets shift 5, giving two transform units (`ntu = 2`). Group 0's stream indices carry the given
+/// X1/X2 nibbles for the first entry; a nonzero nibble in the remaining index padding is ignored.
+fn arw6_synthetic_file(ll3_x1: u8, ll3_x2: u8, padding_nonzero: bool) -> Vec<u8> {
+    use craft_tiff::tags::photometric;
+    let (tile_width, vertical_size, ntu) = (64usize, 16usize, 2usize);
+    let group_streams = [3usize, 3, 3, 3, 1];
+    let mut blobs: Vec<Vec<Vec<u8>>> = Vec::new();
+    for (group, &stream_count) in group_streams.iter().enumerate() {
+        let mut group_blobs = Vec::new();
+        for component in 0..stream_count {
+            let entry_size = if group == 0 || group == 4 { 5 } else { 7 };
+            let mut index = vec![0u8; (ntu * entry_size).div_ceil(16) * 16];
+            let mut data = Vec::new();
+            if group == 0 && component == 0 {
+                index[2] = (ll3_x1 & 15) << 4;
+                index[4] = (index[4] & 0xf0) | (ll3_x2 & 15);
+                if padding_nonzero {
+                    index[12] = 0x10; // third entry's X1 nibble in padding beyond ntu
+                }
+            }
+            if group == 4 {
+                index[0] = 0;
+                index[1] = 4; // first half length A = 4 bytes
+                data.resize(16, 0);
+            }
+            let mut blob = vec![0u8; 16];
+            let index_words = index.len() / 16;
+            let data_words = data.len() / 16;
+            blob[0..2].copy_from_slice(&(index_words as u16).to_be_bytes());
+            blob[2..5].copy_from_slice(&[(data_words >> 16) as u8, (data_words >> 8) as u8, data_words as u8]);
+            blob[5..16].copy_from_slice(&[0x40, 0x40, 0x01, 0x12, 0x10, 0, 0, 0, 0, 0, 0]);
+            blob.extend_from_slice(&index);
+            blob.extend_from_slice(&data);
+            group_blobs.push(blob);
+        }
+        blobs.push(group_blobs);
+    }
+    let mut tile = vec![0u8; 128];
+    let w0: u64 = ((tile_width as u64) << 48) | ((vertical_size as u64) << 32) | (16u64 << 20) | (3u64 << 13) | (3u64 << 10) | 0b10_0000_0000;
+    tile[8..16].copy_from_slice(&w0.to_be_bytes());
+    for (group, group_blobs) in blobs.iter().enumerate() {
+        let table = &mut tile[(3 + group) * 16..(4 + group) * 16];
+        table[0] = group_blobs.len() as u8;
+        let mut total_words = 0usize;
+        for (component, blob) in group_blobs.iter().enumerate() {
+            let words = blob.len() / 16;
+            total_words += words;
+            let at = 1 + 3 * component;
+            table[at..at + 3].copy_from_slice(&[(words >> 16) as u8, (words >> 8) as u8, words as u8]);
+        }
+        tile[16 + 3 * group..16 + 3 * group + 3].copy_from_slice(&[(total_words >> 16) as u8, (total_words >> 8) as u8, total_words as u8]);
+    }
+    for group_blobs in &blobs {
+        for blob in group_blobs {
+            tile.extend_from_slice(blob);
+        }
+    }
+    let mut strip = vec![0u8; 512];
+    strip[0..4].copy_from_slice(&1u32.to_le_bytes());
+    strip[8..16].copy_from_slice(&512u64.to_le_bytes());
+    strip[16..20].copy_from_slice(&0u32.to_le_bytes());
+    strip[20..24].copy_from_slice(&0u32.to_le_bytes());
+    strip[24..28].copy_from_slice(&(tile_width as u32).to_le_bytes());
+    strip[28..32].copy_from_slice(&((vertical_size * 2) as u32).to_le_bytes());
+    strip.extend_from_slice(&tile);
+    let mut raw = IfdBuilder::new();
+    raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+    raw.set(t::IMAGE_WIDTH, Value::Long(vec![tile_width as u32]));
+    raw.set(t::IMAGE_LENGTH, Value::Long(vec![(vertical_size * 2) as u32]));
+    raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![14]));
+    raw.set(t::COMPRESSION, Value::Short(vec![32766]));
+    raw.set(t::PHOTOMETRIC, Value::Short(vec![photometric::CFA]));
+    raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+    raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+    raw.set(0x7310, Value::Short(vec![512; 4]));
+    raw.set(t::WHITE_LEVEL, Value::Long(vec![15360]));
+    raw.set_image(ImageData::Strips { rows_per_strip: (vertical_size * 2) as u32, strips: vec![strip] });
+    let mut ifd0 = IfdBuilder::new();
+    ifd0.set(t::MAKE, Value::Ascii("SONY".into()));
+    ifd0.set(t::MODEL, Value::Ascii("ILCE-7RM6".into()));
+    ifd0.set(t::ORIENTATION, Value::Short(vec![1]));
+    ifd0.add_sub_ifd(raw);
+    TiffWriter::new(craft_tiff::ByteOrder::Little, false).write(&[ifd0]).unwrap()
+}
+
+/// An ARW6 file whose LL3 quantiser nibble is nonzero in X1 or X2 is rejected by
+/// `coding_supported` through the real stream parser; nonzero index padding beyond the actual
+/// transform-unit count is ignored.
+#[test]
+fn coding_supported_checks_arw6_ll3_quantiser_and_ignores_index_padding() {
+    let supported = arw6_synthetic_file(0, 0, true);
+    let info = probe_info(&supported).expect("the synthetic ARW6 header passes");
+    assert_eq!(info.format, RawFormat::Arw);
+    assert!(crate::coding_supported(&supported, &info), "zero LL3 nibbles are supported even with nonzero index padding");
+    for (x1, x2) in [(1u8, 0u8), (0, 1)] {
+        let unsupported = arw6_synthetic_file(x1, x2, false);
+        let info = probe_info(&unsupported).expect("the header probe leaves the LL3 check to the full decoder");
+        assert!(!crate::coding_supported(&unsupported, &info), "nonzero LL3 nibble X1={x1} X2={x2} is unsupported");
+    }
+}
+
+/// A DNG with two JPEG XL strips: the first lossless (supported), the second lossy PQ (XYB with
+/// an HDR transfer curve the reader refuses). The header probe checks only the first strip, while
+/// `coding_supported` and the full decode see the second strip's unsupported coding.
+#[test]
+fn coding_supported_checks_every_jpeg_xl_tile_header() {
+    use craft_jxl::{Effort, EncodeOptions, ImageRef, JxlColour, Layout as JxlLayout, Metadata, Samples, encode};
+    let pixels: Vec<u8> = (0..16 * 16).map(|i| (i % 251) as u8).collect();
+    let lossless = encode(
+        &ImageRef { width: 16, height: 16, layout: JxlLayout::Gray, samples: Samples::U8(&pixels) },
+        EncodeOptions { lossless: true, effort: Effort::Fast, ..Default::default() },
+        &Metadata::default(),
+    )
+    .expect("lossless JPEG XL encodes");
+    let lossy_pq = encode(
+        &ImageRef { width: 16, height: 16, layout: JxlLayout::Gray, samples: Samples::U8(&pixels) },
+        EncodeOptions { lossless: false, colour: JxlColour::Rec2020Pq, effort: Effort::Fast, ..Default::default() },
+        &Metadata::default(),
+    )
+    .expect("lossy PQ JPEG XL encodes");
+    let mut ifd = IfdBuilder::new();
+    ifd.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+    ifd.set(t::IMAGE_WIDTH, Value::Long(vec![16]));
+    ifd.set(t::IMAGE_LENGTH, Value::Long(vec![32]));
+    ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![8, 8, 8]));
+    ifd.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![3]));
+    ifd.set(t::PHOTOMETRIC, Value::Short(vec![34892]));
+    ifd.set(t::COMPRESSION, Value::Short(vec![52546]));
+    ifd.set(t::DNG_VERSION, Value::Byte(vec![1, 7, 0, 0]));
+    ifd.set_image(ImageData::Strips { rows_per_strip: 16, strips: vec![lossless, lossy_pq] });
+    let bytes = write(&[ifd]);
+    let info = probe_info(&bytes).expect("header probe checks only the first lossless JPEG XL strip");
+    assert!(!crate::coding_supported(&bytes, &info), "the later unsupported JPEG XL strip is rejected");
+    let Err(RawError::Unsupported(why)) = decode(&bytes) else { panic!("decode should refuse the later strip") };
+    assert!(why.contains("lossy JPEG XL tile"), "{why}");
+}
+
 /// A LinearRaw DNG in the layout of Lightroom's merges: a `w` × `h` main image (samples 1000) with a default
 /// crop, and reduced copies (samples 2000 + their width) of the given sizes beside it.
 fn linear_dng_with_copies(w: u32, h: u32, copies: &[(u32, u32)], main_tags: &[(u16, Value)]) -> Vec<u8> {

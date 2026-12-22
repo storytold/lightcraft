@@ -180,6 +180,28 @@ fn layout_of(cfa: &lightcraft_raw::Cfa) -> Option<Layout> {
     Layout::from_cell([cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)])
 }
 
+/// The bytes of `spec`'s raw file, holding the memory gate while reading from the local file
+/// system (a supplied reader does its own waiting).
+fn read_raw(spec: &JobSpec) -> Result<Vec<u8>, MakeError> {
+    match &spec.read {
+        Some(r) => r(&spec.path).map_err(MakeError::Failed),
+        None => {
+            // the file's size is held at the memory gate while it is read, as every decode does: a large file waits
+            // for the memory in use to drain before its bytes are allocated
+            let len = std::fs::metadata(&spec.path).map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
+            let _reading = crate::memory::work_gate().acquire(len);
+            lightcraft_catalog::safe_file::read_regular(&spec.path, MAX_RAW_BYTES).map_err(|e| MakeError::Failed(format!("{}: {e}", spec.path)))
+        }
+    }
+}
+
+/// Whether raw header `info` and its `bytes` describe a single-plane checkerboard Bayer raw whose
+/// coding the full decoder accepts, using the same header/coding checks as the denoise worker.
+pub(crate) fn raw_info_supports_denoise(info: &lightcraft_raw::RawInfo, bytes: &[u8]) -> bool {
+    let bayer_layout = info.cpp == 1 && info.cfa.as_ref().is_some_and(|cfa| cfa.is_bayer() && layout_of(cfa).is_some());
+    bayer_layout && lightcraft_raw::coding_supported(bytes, info)
+}
+
 /// Make the product of `spec` unless it is there: decode the photo, run the model over its mosaic, write the result.
 /// `Ok(true)` when it was made now, `Ok(false)` when it already existed.
 pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Result<bool, MakeError> {
@@ -192,16 +214,7 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     if cancelled() {
         return Err(MakeError::Cancelled);
     }
-    let bytes = match &spec.read {
-        Some(r) => r(&spec.path).map_err(MakeError::Failed)?,
-        None => {
-            // the file's size is held at the memory gate while it is read, as every decode does: a large file waits
-            // for the memory in use to drain before its bytes are allocated
-            let len = std::fs::metadata(&spec.path).map_or(0, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
-            let _reading = crate::memory::work_gate().acquire(len);
-            lightcraft_catalog::safe_file::read_regular(&spec.path, MAX_RAW_BYTES).map_err(|e| MakeError::Failed(format!("{}: {e}", spec.path)))?
-        }
-    };
+    let bytes = read_raw(spec)?;
     // the decode and the normalised mosaic wait their turn at the process-wide memory gate, as every decode does
     let (mosaic, layout) = {
         let _held = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));

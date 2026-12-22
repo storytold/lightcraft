@@ -290,6 +290,29 @@ pub fn is_current(path: &Path, key: &str) -> bool {
     check().unwrap_or(false)
 }
 
+/// Whether `path` holds a current product made from `key` whose compressed strips all pass their
+/// stored CRC, checked by streaming the file without inflating the strips. A damaged strip makes a
+/// pair loader drop the twin and render plain, so weight accounting checks this before reserving it.
+pub fn is_readable(path: &Path, key: &str) -> bool {
+    let check = || -> Result<bool, ProductError> {
+        let mut f = std::io::BufReader::new(std::fs::File::open(path)?);
+        let Start { header, table, expected_len } = read_start(&mut f)?;
+        if header.key != key || std::fs::metadata(path)?.len() != expected_len {
+            return Ok(false);
+        }
+        let mut buf = Vec::new();
+        for (len, expected_crc) in table {
+            buf.resize(len, 0);
+            f.read_exact(&mut buf)?;
+            if crc(&buf) != expected_crc {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    check().unwrap_or(false)
+}
+
 /// A rectangle of a product, in the product's pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {

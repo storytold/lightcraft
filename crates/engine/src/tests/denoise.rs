@@ -15,7 +15,7 @@ use web_time::Duration;
 use crate::Session;
 use crate::denoise::{Loader, Model, PhotoState, RunOn};
 use crate::export::{ExportOptions, export_photo, prepare_export};
-use crate::tests_xmp::{synthetic_dng_of, temp_dir};
+use crate::tests_xmp::{synthetic_dng_of, synthetic_dng_with_cfa, temp_dir};
 
 /// A model that makes every output pixel half of its cell's colour: a picture that is plainly not the plain one.
 struct Dim {
@@ -262,6 +262,80 @@ fn failed_model_replacement_preserves_the_installed_model() {
 fn ramp_dng(w: usize, h: usize, cfa: &str) -> Vec<u8> {
     let data: Vec<u16> = (0..w * h).map(|i| 600 + ((i % w) * 30 + (i / w) * 35) as u16).collect();
     synthetic_dng_of(w, h, cfa, data, None, Default::default())
+}
+
+/// An X-Trans DNG: the plain renderer supports it, while AI Denoise only handles Bayer raws.
+fn xtrans_dng(w: usize, h: usize) -> Vec<u8> {
+    let data: Vec<u16> = (0..w * h).map(|i| 600 + ((i % w) * 30 + (i / w) * 35) as u16).collect();
+    synthetic_dng_with_cfa(w, h, lightcraft_raw::Cfa::xtrans(), data, None, Default::default())
+}
+
+/// One-IFD Bayer DNG with the given compression and a 32×16 tile of filler bytes.
+fn tiled_coding_dng(compression: u16, pattern: [u8; 4]) -> Vec<u8> {
+    use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+    let mut ifd = IfdBuilder::new();
+    ifd.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+    ifd.set(t::IMAGE_WIDTH, Value::Long(vec![32]));
+    ifd.set(t::IMAGE_LENGTH, Value::Long(vec![16]));
+    ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+    ifd.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+    ifd.set(t::PHOTOMETRIC, Value::Short(vec![32803]));
+    ifd.set(t::COMPRESSION, Value::Short(vec![compression]));
+    ifd.set(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
+    ifd.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+    ifd.set(t::CFA_PATTERN_EP, Value::Byte(pattern.to_vec()));
+    ifd.set_image(ImageData::Tiles { tile_width: 32, tile_height: 16, tiles: vec![vec![0x5au8; 400]] });
+    TiffWriter::default().write(&[ifd]).unwrap()
+}
+
+/// A Bayer DNG whose active area is `w` × `h` while its default crop is `crop_w` × `crop_h`.
+fn cropped_active_dng(w: usize, h: usize, crop_w: usize, crop_h: usize) -> Vec<u8> {
+    use lightcraft_raw::*;
+    let data: Vec<u16> = (0..w * h).map(|i| 600 + ((i % w) * 30 + (i / w) * 35) as u16).collect();
+    let raw = RawImage {
+        format: RawFormat::Dng,
+        width: w,
+        height: h,
+        cpp: 1,
+        data: RawData::U16(data),
+        cfa: Some(Cfa::bayer("RGGB").unwrap()),
+        bits: 14,
+        black: BlackLevel::uniform(256.0),
+        white: vec![16000.0],
+        active_area: Rect::new(0, 0, w, h),
+        crop: Rect::new(0, 0, crop_w, crop_h),
+        orientation: Orientation::Normal,
+        color: ColorData {
+            illuminant: [17, 21],
+            color_matrix: [
+                Some(lightcraft_color::Mat3([[0.9, 0.2, -0.15], [-0.3, 1.25, 0.08], [0.02, -0.12, 0.85]])),
+                Some(lightcraft_color::Mat3([[0.7, 0.3, -0.1], [-0.35, 1.3, 0.1], [0.05, -0.2, 1.0]])),
+            ],
+            as_shot_neutral: Some([0.5, 1.0, 0.7]),
+            ..Default::default()
+        },
+        wb_multipliers: None,
+        linearized: false,
+        pixel_aspect: 1.0,
+        opcodes: OpcodeLists::default(),
+        metadata: Default::default(),
+        lens_metadata: Default::default(),
+    };
+    write_dng(&raw, &DngWriteOptions::default()).unwrap()
+}
+
+/// Write a small smart preview for photo `id` into the session's smart-preview folder.
+fn write_smart_preview(s: &Session, id: lightcraft_catalog::PhotoId, w: usize, h: usize) {
+    let p = s.catalog.photo(id).unwrap().clone();
+    let dir = s.media.smart_dir.clone().expect("smart previews folder");
+    let path = crate::smart::PreviewPath::new(&dir, &p);
+    let write = path.write_path().to_path_buf();
+    std::fs::create_dir_all(write.parent().unwrap()).unwrap();
+    let image = lightcraft_raster::Rgb32f::from_fn(w, h, |x, y| {
+        let v = 0.2 + 0.4 * ((x + y) % 17) as f32 / 17.0;
+        [v, v, v]
+    });
+    std::fs::write(write, crate::smart::encode(&image, Some(&crate::media::source_info(&p))).unwrap()).unwrap();
 }
 
 struct Setup {
@@ -893,8 +967,203 @@ fn an_export_makes_its_picture_when_the_queue_has_not_and_never_comes_out_withou
 }
 
 #[test]
-fn an_export_charges_the_denoise_twin_even_at_amount_zero() {
+fn an_export_charges_a_cached_denoise_twin_only_at_positive_amount() {
     let mut x = setup("export-weight-twin", true);
+    let id = photo(&x.s);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 160, "height": 160}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    set_amount(&mut x.s, 100.0);
+    let pending = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert!(pending > baseline, "a pending make plan reserves the twin it will create");
+    export_photo(&mut x.s, id, &o, 1).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    set_amount(&mut x.s, 100.0);
+    let full = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert!(full > baseline && full == pending, "a positive amount with a cached product reserves the same twin as a pending make");
+    set_amount(&mut x.s, 60.0);
+    let partial = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert!(partial > full, "a partial amount also reserves the lazy mix");
+    set_amount(&mut x.s, 0.0);
+    let at_zero = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert_eq!(at_zero, baseline, "amount 0 does not attach or reserve the cached twin");
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A pending export make on an on-disk library is deterministic even though the library attaches
+/// its smart-preview fallback to file sources: a plan with a make step never uses that fallback,
+/// so its twin and lazy mix stay in the hard RAM refusal.
+#[test]
+fn export_preparation_keeps_a_pending_denoise_make_in_the_hard_refusal() {
+    let mut x = setup("export-weight-pending-refusal", true);
+    let id = photo(&x.s);
+    let p = x.s.catalog.photo(id).unwrap().clone();
+    assert_eq!(p.raw_denoise_supported, Some(true), "the import probe cached that this raw can be denoised");
+    let raw_active_dims = p.raw_active_size.map(|(width, height)| (width as usize, height as usize));
+    assert!(raw_active_dims.is_some(), "the import probe cached the raw active area");
+    let options = ExportOptions::from_json(&json!({"format": "png", "width": 1000, "height": 800, "dontEnlarge": false}));
+    let plain = prepare_export(&mut x.s, id, &options, 1).unwrap();
+    set_amount(&mut x.s, 60.0);
+    let job = x.s.export_job(id, 1000, 800, lightcraft_pipeline::OutputSpace::Srgb, lightcraft_pipeline::OutputDepth::U8).unwrap();
+    match &job.source {
+        crate::media::SourceRef::File { fallback, denoise, .. } => {
+            assert!(fallback.is_some(), "an on-disk library attaches its smart-preview fallback to a file source");
+            assert!(denoise.as_ref().is_some_and(|(spec, _)| spec.make.is_some()), "the pending export plan carries a make step");
+        }
+        _ => panic!("an export is file-backed"),
+    }
+    assert_eq!(
+        job.source.denoise_charge_for(raw_active_dims, p.file_size, p.raw_denoise_supported),
+        crate::media::DenoiseCharge::Certain,
+        "a pending make with cached support and active dimensions is deterministic even with the fallback field set"
+    );
+    let pending = prepare_export(&mut x.s, id, &options, 1).unwrap();
+    let plain_refusal = plain.refusal_weight_for_test();
+    let pending_refusal = pending.refusal_weight_for_test();
+    assert!(pending_refusal > plain_refusal, "the pending make twin and lazy mix stay in the hard refusal");
+    let ram_between = plain_refusal + (pending_refusal - plain_refusal) / 2;
+    let (output_width, output_height) = crate::export::output_size(&p, &options);
+    let native_px = (p.width as usize).saturating_mul(p.height as usize);
+    assert_eq!(plain.hard_refusal_for_test((output_width, output_height), native_px, Some(ram_between)), None, "the plain CPU path fits");
+    assert!(
+        pending.hard_refusal_for_test((output_width, output_height), native_px, Some(ram_between)).is_some(),
+        "the pending make twin and lazy mix push the enlarged export over known RAM"
+    );
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A header-Bayer raw whose full coding the decoder rejects (GoPro VC-5 DNG and a general TIFF
+/// compression code) falls back to plain at the worker's make; preparation must not charge for a
+/// denoise twin it will not load.
+#[test]
+fn an_export_of_a_decode_unsupported_bayer_raw_does_not_charge_for_a_denoise_twin() {
+    for (tag, compression, pattern) in [("export-weight-vc5", 9u16, [0, 1, 1, 2]), ("export-weight-comp6", 6, [0, 1, 1, 2])] {
+        let mut x = setup_with(tag, true, tiled_coding_dng(compression, pattern));
+        let id = photo(&x.s);
+        let o = ExportOptions::from_json(&json!({"format": "png", "width": 16, "height": 16}));
+        let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+        set_amount(&mut x.s, 60.0);
+        let denoised = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+        assert_eq!(denoised, baseline, "a header-Bayer raw with unsupported coding {compression} exports plain, so no twin or mix is charged");
+        let _ = std::fs::remove_dir_all(x.dir);
+    }
+}
+
+/// A 2×2 CFA with one red, two greens and one blue that is not the Bayer checkerboard (red and blue
+/// on the same diagonal) still passes `Cfa::is_bayer`, but the denoise worker's layout rejects it;
+/// it must export plain and charge no twin.
+#[test]
+fn an_export_of_a_non_checkerboard_bayer_cfa_does_not_charge_for_a_denoise_twin() {
+    let (w, h) = (192, 160);
+    let data: Vec<u16> = (0..w * h).map(|i| 600 + ((i % w) * 30 + (i / w) * 35) as u16).collect();
+    let cfa = lightcraft_raw::Cfa { width: 2, height: 2, pattern: vec![0, 2, 1, 1], origin_x: 0, origin_y: 0 };
+    assert!(cfa.is_bayer(), "the header check sees red, two greens and blue");
+    let dng = synthetic_dng_with_cfa(w, h, cfa, data, None, Default::default());
+    let mut x = setup_with("export-weight-cfa-layout", true, dng);
+    let id = photo(&x.s);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 160, "height": 160}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    set_amount(&mut x.s, 60.0);
+    let denoised = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert_eq!(denoised, baseline, "a non-checkerboard CFA exports plain, so no denoise twin or mix is charged");
+    assert!(export_photo(&mut x.s, id, &o, 1).is_ok(), "the plain renderer still exports the photo");
+    assert_eq!(x.runs.load(Ordering::Relaxed), 0, "the model is never run on a layout it cannot denoise");
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn an_export_of_a_non_bayer_raw_does_not_charge_for_a_denoise_twin() {
+    let mut x = setup_with("export-weight-xtrans", true, xtrans_dng(192, 162));
+    let id = photo(&x.s);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 160, "height": 160}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    set_amount(&mut x.s, 60.0);
+    let denoised = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert_eq!(denoised, baseline, "a non-Bayer raw exports plain, so no denoise twin or mix is charged");
+    assert!(export_photo(&mut x.s, id, &o, 1).is_ok(), "the plain renderer still exports the photo");
+    assert_eq!(x.runs.load(Ordering::Relaxed), 0, "the model is never run on a layout it cannot denoise");
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A cached denoise product is written at the raw active-area dimensions; the catalog's photo
+/// dimensions come from the default crop (and pixel aspect/orientation). The export weight must
+/// still find and reserve that cached twin when the active area differs from the catalog crop.
+#[test]
+fn an_export_charges_a_cached_product_by_the_raw_active_area_not_the_catalog_crop() {
+    let mut x = setup_with("export-weight-crop", true, cropped_active_dng(192, 160, 180, 150));
+    let id = photo(&x.s);
+    let p = x.s.catalog.photo(id).unwrap();
+    assert_eq!((p.width, p.height), (180, 150), "catalog dimensions follow the default crop");
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 160, "height": 160}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    set_amount(&mut x.s, 100.0);
+    export_photo(&mut x.s, id, &o, 1).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    set_amount(&mut x.s, 60.0);
+    let partial = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert!(
+        partial > baseline,
+        "the cached product stores the 192×160 active area while the catalog crop is 180×150, and its twin and mix are charged"
+    );
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A render at zero effective Amount keeps the plain source without a denoise twin and still
+/// caches that source (and learns as-shot white balance); turning Amount positive reloads with
+/// the indexed plan instead of serving the plain cached source without its twin.
+#[test]
+fn a_zero_amount_render_caches_its_plain_source_and_turning_denoise_on_reloads_the_twin() {
+    let mut x = setup("denoise-zero-caches-plain", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    set_amount(&mut x.s, 0.0);
+    x.s.media.forget(id);
+    let plain_job = x.s.render_job(id, 160, 160, false, true).unwrap();
+    let level = plain_job.level;
+    let plain = plain_job.run();
+    assert!(plain.loaded.as_ref().unwrap().denoised.is_none(), "zero amount renders the plain source");
+    x.s.accept(&plain);
+    assert!(x.s.media.has_source(id, level), "the zero-amount plain source is cached");
+    set_amount(&mut x.s, 60.0);
+    let denoised_job = x.s.render_job(id, 160, 160, false, true).unwrap();
+    let denoised = denoised_job.run();
+    assert!(denoised.loaded.as_ref().unwrap().denoised.is_some(), "positive amount reloads the cached twin");
+    x.s.accept(&denoised);
+    assert!(x.s.media.has_source(id, level));
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// Export preparation matches a cached denoise product against the active-area dimensions the
+/// import probe stored with the photo; it must not read or probe the original raw again on the
+/// UI thread. An empty original after the product is cached proves the weight still charges the
+/// product grid from the cached probe.
+#[test]
+fn export_preparation_uses_the_probed_active_area_without_rereading_the_original() {
+    let mut x = setup_with("export-weight-cached-active", true, cropped_active_dng(192, 160, 180, 150));
+    let id = photo(&x.s);
+    let p = x.s.catalog.photo(id).unwrap();
+    assert_eq!(p.raw_active_size, Some((192, 160)), "import caches the raw active-area dimensions");
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 160, "height": 160}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    set_amount(&mut x.s, 100.0);
+    export_photo(&mut x.s, id, &o, 1).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    set_amount(&mut x.s, 60.0);
+    std::fs::write(x.dir.join("originals").join("ramp.dng"), b"").unwrap();
+    let partial = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert!(partial > baseline, "the cached active area matches the cached product grid without reading the empty original");
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// With a cached product but zero effective Amount (Amount 0 or Detail hidden) on a raw whose
+/// original is gone while a smart preview exists, the export renders the plain proxy and reserves
+/// no full-size denoise twin.
+#[test]
+fn a_cached_denoise_product_does_not_charge_when_the_unreadable_original_uses_the_smart_preview() {
+    let mut x = setup("export-weight-smart-fallback", true);
     let id = photo(&x.s);
     let o = ExportOptions::from_json(&json!({"format": "png", "width": 160, "height": 160}));
     let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
@@ -902,15 +1171,21 @@ fn an_export_charges_the_denoise_twin_even_at_amount_zero() {
     export_photo(&mut x.s, id, &o, 1).unwrap();
     x.s.denoise_pump(crate::denoise::Pace::Pause);
     assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    write_smart_preview(&x.s, id, 160, 134);
+    let original = match &x.s.catalog.photo(id).unwrap().source {
+        lightcraft_catalog::Source::File { path } => PathBuf::from(path),
+        other => panic!("expected a file source, got {other:?}"),
+    };
+    std::fs::remove_file(&original).unwrap();
     set_amount(&mut x.s, 0.0);
     let at_zero = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
-    assert!(at_zero > baseline, "the cached twin is loaded and held even at amount 0");
+    assert_eq!(at_zero, baseline, "amount 0 with a proxy fallback reserves no denoise twin");
+    assert!(export_photo(&mut x.s, id, &o, 1).is_ok(), "the plain proxy export succeeds");
     set_amount(&mut x.s, 60.0);
-    let partial = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
-    assert!(partial > at_zero, "a partial amount also reserves the lazy mix");
-    set_amount(&mut x.s, 100.0);
-    let full = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
-    assert_eq!(full, at_zero, "full strength reserves the twin but not the lazy mix");
+    x.s.execute("develop.sectionEnabled", &json!({"section": "detail", "enabled": false})).unwrap();
+    let detail_off = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert_eq!(detail_off, baseline, "Detail hidden with a proxy fallback reserves no denoise twin");
+    assert!(export_photo(&mut x.s, id, &o, 1).is_ok(), "the plain proxy export succeeds with Detail hidden");
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
@@ -1207,6 +1482,8 @@ fn a_photo_whose_file_changed_has_no_picture_until_it_is_made_again() {
             content_hash: Some("ffffffffffffffffffffffffffffffff".into()),
             preview_only: None,
             preview_checked: String::new(),
+            raw_active_size: None,
+            raw_denoise_supported: None,
         },
     )
     .unwrap();

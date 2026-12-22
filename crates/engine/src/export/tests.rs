@@ -1145,12 +1145,14 @@ fn gpu_policy_is_dropped_when_only_the_gpu_allowance_exceeds_ram() {
 #[test]
 fn gpu_allowance_does_not_refuse_an_enlarged_cpu_export() {
     use crate::media::SourceLevel;
+    use lightcraft_pipeline::OutputDepth;
     let (native_px, long) = (3000 * 2000, 3000);
     let out = (6000, 4000);
     let out_px = out.0 * out.1;
     let render_bytes = render_weight(native_px, long, SourceLevel::Full, out_px);
-    let gpu_allowance = gpu_weight(native_px, out_px);
-    let weights = rendered_export_weights(render_bytes, 0, 0, 0, gpu_allowance);
+    let settings = lightcraft_develop::DevelopSettings::default();
+    let gpu_allowance = gpu_weight(native_px, out_px, &settings, OutputDepth::U8, out.0.max(out.1) as f64, long as f64);
+    let weights = rendered_export_weights(render_bytes, 0, 0, 0, gpu_allowance, 0);
     let (cpu_weight, reserved_weight) = (weights.cpu(), weights.reserved());
     let ram = 1 << 30;
     assert_eq!(cpu_weight, render_bytes, "the CPU weight excludes the GPU allowance");
@@ -1158,8 +1160,19 @@ fn gpu_allowance_does_not_refuse_an_enlarged_cpu_export() {
     assert!(cpu_weight < ram && reserved_weight > ram, "test needs the GPU allowance to cross the RAM limit");
     assert_eq!(too_big_for_memory(out, native_px, cpu_weight, Some(ram)), None, "the CPU path fits");
     assert!(too_big_for_memory(out, native_px, reserved_weight, Some(ram)).is_some(), "including the GPU allowance would refuse");
-    let without_gpu = rendered_export_weights(render_bytes, 0, 0, 0, 0);
+    let without_gpu = rendered_export_weights(render_bytes, 0, 0, 0, 0, 0);
     assert_eq!(without_gpu.reserved(), without_gpu.cpu(), "a CPU-only export reserves its CPU weight");
+}
+
+/// Uncertain denoise bytes are admission-only: the gate reserves them, but they do not make
+/// the hard RAM refusal reject an enlarged export whose denoise path can still render plain.
+#[test]
+fn rendered_export_weights_keep_admission_only_bytes_out_of_the_hard_refusal() {
+    let (render, denoise, gpu) = (1_000usize, 2_000, 500);
+    let weights = rendered_export_weights(render, 0, denoise, 0, gpu, denoise);
+    assert_eq!(weights.cpu(), render + denoise);
+    assert_eq!(weights.reserved(), render + denoise + gpu);
+    assert_eq!(weights.refusal(), render, "denoise bytes are outside the hard refusal");
 }
 
 #[test]
@@ -1963,23 +1976,20 @@ fn export_weights_follow_the_source_and_output_sizes() {
 }
 
 #[test]
-fn export_weight_extras_are_relations_not_exact_bytes() {
+fn export_weight_extras_follow_the_output_and_source_paths() {
     use lightcraft_pipeline::OutputDepth;
     let out = 6000 * 4000;
     // two sizes: a smaller source value and a larger output value (also used as a large source)
     let small_src = 2048 * 1365;
-    let plain = export_weight_extras(small_src, out, false, OutputDepth::U8, 0, false);
-    let gain_map = export_weight_extras(small_src, out, true, OutputDepth::U8, 0, false);
-    let gain_map_small_out = export_weight_extras(small_src, small_src, true, OutputDepth::U8, 0, false);
-    let sixteen_bit = export_weight_extras(small_src, out, false, OutputDepth::U16, 0, false);
-    let deep = export_weight_extras(small_src, out, false, OutputDepth::F32Hdr, 0, false);
-    let deep_small_out = export_weight_extras(small_src, small_src, false, OutputDepth::F32Hdr, 0, false);
-    let denoise_full = export_weight_extras(small_src, out, false, OutputDepth::U8, 1, false);
-    let denoise_partial = export_weight_extras(small_src, out, false, OutputDepth::U8, 2, false);
-    let gpu = export_weight_extras(small_src, out, false, OutputDepth::U8, 0, true);
-    let denoise_full_src = export_weight_extras(out, out, false, OutputDepth::U8, 1, false);
-    let gpu_full_src = export_weight_extras(out, out, false, OutputDepth::U8, 0, true);
-    let gpu_small_out = export_weight_extras(out, small_src, false, OutputDepth::U8, 0, true);
+    let plain = export_weight_extras(small_src, out, false, OutputDepth::U8, 0);
+    let gain_map = export_weight_extras(small_src, out, true, OutputDepth::U8, 0);
+    let gain_map_small_out = export_weight_extras(small_src, small_src, true, OutputDepth::U8, 0);
+    let sixteen_bit = export_weight_extras(small_src, out, false, OutputDepth::U16, 0);
+    let deep = export_weight_extras(small_src, out, false, OutputDepth::F32Hdr, 0);
+    let deep_small_out = export_weight_extras(small_src, small_src, false, OutputDepth::F32Hdr, 0);
+    let denoise_full = export_weight_extras(small_src, out, false, OutputDepth::U8, 1);
+    let denoise_partial = export_weight_extras(small_src, out, false, OutputDepth::U8, 2);
+    let denoise_full_src = export_weight_extras(out, out, false, OutputDepth::U8, 1);
     assert_eq!(plain, 0, "an ordinary 8-bit CPU JPEG has no extras");
     assert!(gain_map > plain, "a gain-map JPEG holds a second render");
     assert!(gain_map > gain_map_small_out, "gain-map is sized by the output, not the source");
@@ -1988,12 +1998,40 @@ fn export_weight_extras_are_relations_not_exact_bytes() {
     assert!(deep > deep_small_out, "depth is sized by the output, not the source");
     assert!(denoise_full > plain, "a denoised source keeps the denoised twin beside the plain one");
     assert!(denoise_partial > denoise_full, "a partial amount also keeps the lazy mix beside the twin");
-    assert!(gpu > plain, "a GPU render holds device buffers");
     assert!(denoise_full_src > denoise_full, "denoise is sized by the source, not the output");
-    assert!(gpu_full_src > gpu, "the GPU upload is sized by the source, not the output");
-    assert!(gpu_full_src > gpu_small_out, "GPU output planes are sized by the output, not the source");
-    assert_eq!(export_weight_extras(0, 0, true, OutputDepth::U16, 2, true), 0, "no pixels, no extras");
-    assert!(export_weight_extras(usize::MAX, usize::MAX, true, OutputDepth::F32Hdr, 2, true) > 0, "no overflow");
+    assert_eq!(gain_map, out * 20, "the HDR gain map adds retained SDR and HDR Rgba8 images and HDR float samples");
+    assert_eq!(export_weight_extras(0, 0, true, OutputDepth::U16, 2), 0, "no pixels, no extras");
+    assert!(export_weight_extras(usize::MAX, usize::MAX, true, OutputDepth::F32Hdr, 2) > 0, "no overflow");
+}
+
+/// The GPU allowance covers the upload and host RGB copy, active spatial planes, visible mask
+/// alpha/combine buffers, combined texture+sharpen copy, Gaussian workspace, deep readback and
+/// the device buffer pool allowance.
+#[test]
+fn gpu_weight_covers_sources_planes_masks_and_deep_output() {
+    use lightcraft_develop::{DevelopSettings, Mask, MaskComponent, MaskShape};
+    use lightcraft_pipeline::OutputDepth;
+    let (src, out) = (6000 * 4000, 6000 * 4000);
+    let settings = DevelopSettings::default();
+    let plain = gpu_weight(src, out, &settings, OutputDepth::U8, 6000.0, 6000.0);
+    assert!(plain >= src.saturating_mul(24), "GPU upload and host RGB copy are both counted");
+    assert!(plain > src.saturating_mul(12).saturating_add(out.saturating_mul(12)), "more than the old upload/readback allowance");
+    let mut masked = settings.clone();
+    for id in 1..=3 {
+        masked.masks.push(Mask {
+            id,
+            visible: true,
+            components: vec![MaskComponent { name: None, op: Default::default(), invert: false, shape: MaskShape::Subject }],
+            ..Default::default()
+        });
+    }
+    let with_mask = gpu_weight(src, out, &masked, OutputDepth::U8, 6000.0, 6000.0);
+    assert!(with_mask >= plain.saturating_add(out.saturating_mul(12)), "three visible masks add their alpha and combine buffers");
+    let cpu = render_weight(src, 6000, crate::media::SourceLevel::Full, out);
+    assert!(cpu.saturating_add(with_mask) > (2usize << 30), "the 24 MP sharpening + three-mask GPU export's 2 GiB RAM case drops the GPU policy");
+    let deep = gpu_weight(src, out, &settings, OutputDepth::F32Hdr, 6000.0, 6000.0);
+    assert!(deep > plain, "deep output adds its output/readback buffers");
+    assert_eq!(gpu_weight(0, 0, &settings, OutputDepth::U8, 6000.0, 6000.0), 0, "no pixels, no GPU allowance");
 }
 
 /// Denoise weight follows the prepared source's twin plus the lazy mix only at a partial positive
@@ -2092,28 +2130,70 @@ fn prepared_export_fixes_the_gpu_policy_on_its_render_jobs() {
     assert_eq!(extra, vec![Some(expected)], "its HDR render job shares the same fixed policy");
 }
 
-/// AI Defringe adds a source-level clone and gain map for a ready correction, or the full-size
-/// decode and model tile scratch when the export makes the correction first.
+/// AI Defringe Ready charges only the source clone for an equal-grid correction and adds the
+/// gain workspace for a differing grid; Make charges the source-grid decode and model tiles, and
+/// its sequential post-make clone is not summed on top when the pipeline working set dominates.
+/// A smart-preview source uses its own pixel count rather than the photo's level estimate.
 #[test]
-fn export_defringe_weight_separates_ready_and_make_work() {
+fn export_defringe_weight_matches_correction_grid_and_sequences_make() {
     let small_src = 2048 * 1365;
     let full = 6000 * 4000;
+    let proxy_px = 300 * 240;
     let tile = 2 << 20;
-    let make = |bytes_per_tile| DefringeWork::Make { bytes_per_tile };
-    assert_eq!(defringe_work(None), DefringeWork::None);
-    assert_eq!(defringe_weight(full, small_src, DefringeWork::None), 0);
-    let ready_small = defringe_weight(full, small_src, DefringeWork::Ready);
-    let ready_full = defringe_weight(full, full, DefringeWork::Ready);
-    assert!(ready_small > 0);
-    assert!(ready_full > ready_small, "a ready correction scales with the export source");
-    assert_eq!(defringe_weight(1, small_src, DefringeWork::Ready), ready_small, "ready work ignores the native size");
-    let make_small = defringe_weight(full, small_src, make(tile));
-    assert!(make_small > ready_small, "making also decodes the full original and holds model scratch");
-    assert!(defringe_weight(full * 2, small_src, make(tile)) > make_small, "make work scales with the full size");
-    assert!(defringe_weight(full, small_src, make(tile * 2)) > make_small, "larger model tiles charge more");
-    assert_eq!(defringe_weight(0, small_src, make(tile)), 0, "no full-size pixels, no make charge");
-    assert!(defringe_weight(full, 0, DefringeWork::Ready) == 0, "no source pixels, no ready charge");
-    assert!(defringe_weight(usize::MAX, usize::MAX, make(usize::MAX)) > 0, "no overflow");
+    let ready = |grid_matches_source, changed_pixels, source_pixels| DefringeWork::Ready {
+        grid_matches_source,
+        changed_pixels,
+        source_pixels: Some(source_pixels),
+    };
+    let make = |bytes_per_tile, grid_matches_source, source_pixels, grid_pixels| DefringeWork::Make {
+        bytes_per_tile,
+        grid_matches_source,
+        source_pixels: Some(source_pixels),
+        grid_pixels,
+    };
+    assert_eq!(defringe_work(None, None), DefringeWork::None);
+    assert_eq!(defringe_weight(small_src, full, DefringeWork::None), 0);
+
+    let ready_equal = defringe_weight(small_src, full, ready(true, 10_000, small_src));
+    assert_eq!(ready_equal, small_src * 12, "an equal-grid correction only clones the source picture");
+    assert_eq!(defringe_weight(small_src, full, ready(true, 10, small_src)), ready_equal, "equal-grid work ignores changed pixels");
+    let ready_mismatch = defringe_weight(small_src, full, ready(false, 1_000, small_src));
+    assert!(ready_mismatch > ready_equal, "a differing grid accumulates gains for the changed pixels");
+    assert!(defringe_weight(small_src, full, ready(false, 2_000, small_src)) > ready_mismatch, "more changed pixels need more gain workspace");
+    assert_eq!(
+        defringe_weight(small_src, full, ready(false, small_src * 2, small_src)),
+        defringe_weight(small_src, full, ready(false, small_src, small_src)),
+        "gain workspace is bounded by the source pixels"
+    );
+    let smart_ready = defringe_weight(full, full, ready(true, 10, proxy_px));
+    assert_eq!(smart_ready, proxy_px * 12, "a smart-preview source clones its own pixels, not the level estimate");
+    assert!(smart_ready < ready_equal);
+
+    let make_at_zero_output = defringe_weight(full, 0, make(tile, true, full, full));
+    assert_eq!(make_at_zero_output, full * 96 + 32 * tile, "make charges the source decode and model tiles");
+    assert!(defringe_weight(full, 0, make(tile * 2, true, full, full)) > make_at_zero_output, "larger model tiles charge more");
+    assert!(defringe_weight(full, 0, make(tile, true, full, full * 2)) > make_at_zero_output, "make work scales with the source grid");
+    let smart_make = defringe_weight(full, 0, make(tile, true, proxy_px, proxy_px));
+    assert_eq!(smart_make, proxy_px * 96 + 32 * tile, "make on a smart preview sizes from the proxy grid");
+    let huge_out = full * 8;
+    let make_under_pipeline = defringe_weight(full, huge_out, make(tile, true, full, full));
+    assert_eq!(
+        make_under_pipeline,
+        full * 12,
+        "when the pipeline working set outweighs make buffers, only the sequential clone remains; make and apply are not summed"
+    );
+    assert!(
+        defringe_weight(full, huge_out, make(tile, false, full, full)) > make_under_pipeline,
+        "a differing make grid also charges the worst-case gain workspace"
+    );
+    assert_eq!(
+        defringe_weight(full, huge_out, make(tile, false, full, full)),
+        defringe_weight(full, huge_out, ready(false, full, full)),
+        "a pending make charges the worst-case changed-pixel workspace, equal to a full changed grid"
+    );
+    assert_eq!(defringe_weight(small_src, 0, make(tile, true, small_src, 0)), 0, "no source grid pixels, no make charge");
+    assert_eq!(defringe_weight(0, 0, ready(true, 10, 0)), 0, "no source pixels, no ready charge");
+    assert!(defringe_weight(usize::MAX, usize::MAX, make(usize::MAX, false, usize::MAX, usize::MAX)) > 0, "no overflow");
 }
 
 #[test]
@@ -2152,7 +2232,7 @@ fn export_share_follows_the_configured_policy() {
     let gb = |n: usize| n << 30;
     use crate::memory::export_share_for;
     // Keep policy cases representable on 32-bit targets.
-    assert_eq!(export_share_for(mb(768), Some(gb(2))), gb(1), "a small machine caps the export share at 1 GiB");
+    assert_eq!(export_share_for(mb(768), Some(gb(2))), gb(1), "a 2 GiB machine caps the share at RAM/2");
     assert_eq!(export_share_for(mb(256), Some(gb(2))), mb(512), "a small machine with room stays at 2×");
     assert_eq!(export_share_for(mb(256), Some(mb(512))), mb(256), "the share never exceeds half the machine's RAM");
     // unknown RAM: 2× budget
@@ -2161,8 +2241,8 @@ fn export_share_follows_the_configured_policy() {
     #[cfg(target_pointer_width = "64")]
     {
         // small machine (≤ 8 GiB): at most 1 GiB of export work, whatever the budget
-        assert_eq!(export_share_for(gb(2), Some(gb(8))), gb(1), "2 GiB budget on 8 GiB caps at 1 GiB");
-        assert_eq!(export_share_for(mb(512), Some(gb(8))), gb(1), "512 MiB budget on 8 GiB hits the 1 GiB cap");
+        assert_eq!(export_share_for(gb(2), Some(gb(8))), gb(1), "2 GiB budget on 8 GiB hits the 1 GiB small-machine cap");
+        assert_eq!(export_share_for(mb(512), Some(gb(8))), gb(1), "512 MiB budget on 8 GiB doubles to 1 GiB");
         assert_eq!(export_share_for(mb(256), Some(gb(4))), mb(512), "256 MiB budget on 4 GiB stays at 2×");
         // large machine: min(2 × budget, half of RAM) — half of RAM can win over twice the budget
         assert_eq!(export_share_for(gb(2), Some(gb(32))), gb(4), "2× budget when the machine has room");

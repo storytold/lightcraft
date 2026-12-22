@@ -65,7 +65,8 @@
 //! written: it goes on as it is, and its log gets this build's ops until a snapshot upgrades it,
 //! except that a snapshot must upgrade it before appending what its readers cannot replay:
 //! source facts before v18, measured lens shading before v20, missing-metadata smart album
-//! filters before v21, film fields (film notes, film rules and film search tokens) before v25 and DNG origins before v27.)
+//! filters before v21, film fields (film notes, film rules and film search tokens) before v25,
+//! DNG origins before v27 and raw probe facts before v28.)
 //!
 //! | Version | Written by | Adds |
 //! |---|---|---|
@@ -97,6 +98,7 @@
 //! | 25 | film stock, film camera and film lens (#5897) | `Meta.film_stock`, `Meta.film_camera`, `Meta.film_lens` |
 //! | 26 | Custom Order of an album's photos | `Op::SetAlbumPhotoOrder`, `Album.photo_order` |
 //! | 27 | raw duplicate detection after conversion | `Photo.dng_origin`, `Op::SetDngOrigin` |
+//! | 28 | cached raw probe facts for export preparation | `Photo.raw_active_size`, `Photo.raw_denoise_supported`, `Op::SetContent.raw_active_size`, `Op::SetContent.raw_denoise_supported` |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -168,9 +170,13 @@ const FILM_FORMAT_VERSION: u32 = 25;
 const ALBUM_ORDER_FORMAT_VERSION: u32 = 26;
 /// The format that journals the original raw hash with its converted DNG.
 const DNG_ORIGIN_FORMAT_VERSION: u32 = 27;
+/// The format that records and replays cached raw probe facts (`Photo.raw_active_size`,
+/// `Photo.raw_denoise_supported` and their `Op::SetContent` fields); an older reader drops them
+/// silently, losing the cached active grid and denoiseability answer.
+const RAW_PROBE_FORMAT_VERSION: u32 = 28;
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 27;
+pub const VERSION: u32 = 28;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 ///
@@ -1202,16 +1208,22 @@ impl Journal {
         self.behind.is_some_and(|version| version < DNG_ORIGIN_FORMAT_VERSION)
     }
 
+    /// Cached raw probe facts need format 28 before they can be journaled.
+    pub fn needs_snapshot_for_raw_probe(&self) -> bool {
+        self.behind.is_some_and(|version| version < RAW_PROBE_FORMAT_VERSION)
+    }
+
     /// Whether `ops` hold what a reader of the library's older format cannot replay, so a snapshot
     /// must upgrade it first: source facts before v18, measured lens shading before v20, smart album
-    /// filters on missing metadata before v21, film notes and film rules before v25 and DNG origins before v27. Always false when
-    /// the library is in this build's format. Other format changes need not block writes when an
-    /// upgrade is deferred.
+    /// filters on missing metadata before v21, film notes and film rules before v25, DNG origins
+    /// before v27 and cached raw probe facts before v28. Always false when the library is in this
+    /// build's format. Other format changes need not block writes when an upgrade is deferred.
     pub fn needs_snapshot_for(&self, ops: &[Op]) -> bool {
         let Some(behind) = self.behind else { return false };
         let facts = behind < SOURCE_FACTS_FORMAT_VERSION;
         let shading = behind < ATTENUATION_FORMAT_VERSION;
         let origin = self.needs_snapshot_for_dng_origin();
+        let raw_probe = self.needs_snapshot_for_raw_probe();
 
         let film = behind < FILM_FORMAT_VERSION;
         let mut pending: Vec<_> = ops.iter().collect();
@@ -1219,6 +1231,14 @@ impl Journal {
             match op {
                 Op::SetDngOrigin { .. } if origin => return true,
                 Op::AddPhoto { photo } if origin && photo.dng_origin.is_some() => return true,
+                Op::SetContent { raw_active_size, raw_denoise_supported, .. }
+                    if raw_probe && (raw_active_size.is_some() || raw_denoise_supported.is_some()) =>
+                {
+                    return true;
+                }
+                Op::AddPhoto { photo } if raw_probe && (photo.raw_active_size.is_some() || photo.raw_denoise_supported.is_some()) => {
+                    return true;
+                }
                 Op::Relink { kind: Some(_), .. } | Op::SetSourceWb { .. } if facts => return true,
                 Op::AddPhoto { photo } if (facts && photo.source_relative_wb.is_some()) || (film && has_film_notes(&photo.meta)) => return true,
                 Op::SetEmbeddedLens { lens: Some(lens), .. } if shading && has_attenuation(lens) => return true,
@@ -1244,7 +1264,7 @@ impl Journal {
         }
         if self.needs_snapshot_for(ops) {
             return Err(CatalogError::Io(format!(
-                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters, film fields or DNG origins"
+                "save a format v{VERSION} snapshot before journaling source facts, lens shading, missing-metadata filters, film fields, DNG origins or cached raw probe facts"
             )));
         }
         let t0 = web_time::Instant::now();

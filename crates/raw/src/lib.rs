@@ -30,6 +30,7 @@
 
 mod binned;
 mod bridge;
+mod coding;
 pub mod color;
 mod convert;
 pub mod dcp;
@@ -122,6 +123,16 @@ pub fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>>
 /// judged from (issue #708).
 pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
     decode_with(bytes, Mode::Header).map(RawImage::into_info)
+}
+
+/// Whether [`decode`] accepts the coding a raw describes once [`probe_info`] has described it,
+/// without decoding its samples. The header probe leaves a few coding checks to the full decoder
+/// (TIFF compression and predictors, every lossless-JPEG or JPEG XL tile header, DNG 1.7
+/// interleave factors, Sony ARW6 LL3 quantiser indices, Nikon lossy-after-split strip-end rules);
+/// this answers whether those checks would reject the file as [`RawError::Unsupported`].
+/// Corruption and size limits found after the header probe are left to the full decode.
+pub fn coding_supported(bytes: &[u8], info: &RawInfo) -> bool {
+    coding::supported(bytes, info)
 }
 
 /// How much of a file a decoder reads.

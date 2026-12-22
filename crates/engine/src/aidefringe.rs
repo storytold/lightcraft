@@ -341,6 +341,12 @@ impl Correction {
         self.index.len()
     }
 
+    /// Dimensions of the picture this correction's pixel grid was made from (the full source,
+    /// or the smart preview it was made from offline).
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.w, self.h)
+    }
+
     /// `src` with the correction applied at `amount` (0..1). A source smaller than the correction gets, for each of
     /// its pixels, the mean gain over the pixels of the correction it covers.
     pub fn apply(&self, src: &Arc<Rgb32f>, amount: f32) -> Arc<Rgb32f> {
@@ -528,6 +534,9 @@ pub struct Recipe {
     pub key: u64,
     source: SourceRef,
     info: SourceInfo,
+    /// Dimensions of the source picture the correction will be made from (full size, or the
+    /// smart preview the source loads offline or when the original is unreadable).
+    grid: (usize, usize),
     model: Arc<Model>,
     path: Option<PathBuf>,
     publish: Publish,
@@ -664,6 +673,15 @@ impl ForRender {
             ForRender::Make(recipe, _) => Some(recipe.model.bytes_per_tile().saturating_add(2 << 20)),
         }
     }
+
+    /// Dimensions of the correction's pixel grid: the ready correction's grid, or the source grid
+    /// a make recipe will load (full size, or a smart-preview proxy offline/unreadable).
+    pub(crate) fn grid_dimensions(&self) -> (usize, usize) {
+        match self {
+            ForRender::Ready(correction, _) => correction.dimensions(),
+            ForRender::Make(recipe, _) => recipe.grid,
+        }
+    }
 }
 
 struct Job {
@@ -776,8 +794,10 @@ impl Session {
         let key = key(&p, &sha);
         let path = self.aidefringe_dir().map(|d| d.join(format!("{key:016x}.lcadf")));
         let source = self.media.source_ref_uncached(&p, SourceLevel::Full);
+        let photo_dims = (p.width.max(1) as usize, p.height.max(1) as usize);
+        let grid = source.expected_dimensions(photo_dims, p.file_size).unwrap_or(photo_dims);
         let publish = Publish { epoch: self.aidefringe.epoch.clone(), at: self.aidefringe_epoch() };
-        Ok(Recipe { photo: id, key, source, info: self.source_info(id), model, path, publish })
+        Ok(Recipe { photo: id, key, source, info: self.source_info(id), grid, model, path, publish })
     }
 
     fn aidefringe_epoch(&self) -> u64 {

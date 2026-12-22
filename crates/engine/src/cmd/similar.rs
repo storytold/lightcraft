@@ -122,6 +122,7 @@ pub fn measure(reads: Reads, cancel: &AtomicBool, progress: &(dyn Fn(usize) + Sy
         done.store(1, Ordering::Relaxed);
         progress(1);
     }
+    // The shared lane count keeps photo reading single-lane on a small known-RAM machine.
     let lanes = crate::export::export_parallelism(reads.rest.len());
     let queue = Mutex::new(reads.rest.into_iter());
     let work = || {

@@ -6158,6 +6158,7 @@ dependencies = [
  "craft-tiff",
  "dhat",
  "jixel",
+ "jxl-oxide",
  "lightcraft-color",
  "lightcraft-geom",
  "lightcraft-meta",

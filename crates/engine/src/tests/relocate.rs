@@ -633,6 +633,8 @@ fn forget_sizes_and_contents(s: &mut Session) {
             content_hash: None,
             preview_only: None,
             preview_checked: String::new(),
+            raw_active_size: None,
+            raw_denoise_supported: None,
         })
         .collect();
     s.commit("Forget", Op::Batch { ops }).unwrap();

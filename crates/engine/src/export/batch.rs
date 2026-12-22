@@ -37,7 +37,9 @@ pub fn run_batch(
 /// One on wasm32 (no threads), and one on a small machine (≤ 8 GiB) whose RAM is known (Linux,
 /// macOS, FreeBSD): a batch's peak is then a large share of RAM and side-by-side lanes freeze
 /// the desktop (issue #1726). Windows reports no RAM without native calls, so it keeps the
-/// core-based lane count (see `crate::memory::total_ram`).
+/// core-based lane count (see `crate::memory::total_ram`). Foreground Build Previews and Find
+/// Similar share this lane count, so the small-machine cap applies to their photo workers too;
+/// background preview preparation uses its own `prep::background_lanes()` policy.
 pub fn export_parallelism(n: usize) -> usize {
     if cfg!(target_arch = "wasm32") {
         return 1;
