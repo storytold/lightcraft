@@ -333,12 +333,7 @@ impl LightcraftApp {
             state::ViewMode::Reference => keep.extend(self.ui.reference.map(PhotoId)),
             _ => {}
         }
-        if self.ui.second_window
-            && self.ui.second_view == state::SecondView::Compare
-            && let Some((a, b)) = self.ui.second_compare
-        {
-            keep.extend([a, b]);
-        }
+        keep.extend(crate::panels::second::photos_in_use(self));
         self.session.media.release_cold_sources(|id| keep.contains(&id));
         self.renderer.release_unused_thumbnail_textures(|id| keep.contains(id));
         lightcraft_engine::memory::release();

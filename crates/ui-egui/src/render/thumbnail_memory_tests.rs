@@ -380,8 +380,22 @@ fn a_hidden_desktop_reclaims_cold_caches_once_until_confirmed_visible() {
     minimized(&mut app);
     assert_eq!(held(&app, cold), (true, true), "the second window's compare pair is in use");
     tick(&mut app, Some(false), Some(false));
-    app.ui.second_window = false;
     app.ui.second_compare = None;
+
+    // A Loupe locked on, or pointing at, a photo other than the active one keeps that photo.
+    app.ui.second_view = crate::state::SecondView::Loupe;
+    app.ui.second_follow = crate::state::SecondFollow::Locked(cold);
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (true, true), "the second window's locked photo is in use");
+    tick(&mut app, Some(false), Some(false));
+    app.ui.second_follow = crate::state::SecondFollow::Live;
+    app.ui.second_hover = Some(cold);
+    minimized(&mut app);
+    assert_eq!(held(&app, cold), (true, true), "the second window's pointed-at photo is in use");
+    tick(&mut app, Some(false), Some(false));
+    app.ui.second_follow = crate::state::SecondFollow::Normal;
+    app.ui.second_hover = None;
+    app.ui.second_window = false;
 
     app.ui.view = ViewMode::Reference;
     app.ui.reference = Some(cold.0);
