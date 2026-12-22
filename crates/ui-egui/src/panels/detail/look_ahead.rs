@@ -34,6 +34,8 @@ pub struct LookAhead {
     costs: Vec<NeighbourCost>,
     plan: NeighbourPlan,
     room: u64,
+    /// What the renderer's look-ahead jobs held when the plan was made ([`crate::render::Renderer::ahead_held`]).
+    held: u64,
     /// Planned neighbours whose thumbnail was left to the view that has a request in flight for it:
     /// asked for here once that view lets go of it.
     held_back: Vec<PhotoId>,
@@ -171,49 +173,60 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
             }
         }
     }
-    // A stand-in, decode or thumbnail let go while its worker still runs goes on holding its
-    // memory: that is no room for new work until the worker is done (and the room then grows,
-    // which plans again).
-    let mut reserved = app.renderer.ahead_orphaned();
     // (a view that held a neighbour's thumbnail request no longer does: the plan stands, the request is made now)
     let released = app.look_ahead.held_back.iter().any(|&nid| !app.renderer.thumbnail_held_by_view(nid));
-    if !changed && !released && app.look_ahead.room == room.saturating_sub(reserved) {
+    // what the look-ahead's jobs hold changes when one is done: that frees room for new work
+    if !changed && !released && app.look_ahead.room == room && app.look_ahead.held == app.renderer.ahead_held() {
         return;
     }
-    let mut plan = NeighbourPlan::new(&app.look_ahead.costs, room.saturating_sub(reserved));
-    let mut replan = changed;
-    // (letting go of a running job lowers the room, so the plan is made again, each time with more
-    // jobs let go; what the passes leave is seen by the next frame, which compares the room)
+    // Settle the obsolete work of all three queues first: queued jobs are dropped, and running ones
+    // (which can't be stopped) go on holding their memory, as do kept ones that were asked for
+    // with more than the plan now charges. Only with that memory off the room is anything asked for.
+    let mut reserved = app.renderer.ahead_orphaned();
+    let mut plan = NeighbourPlan::default();
+    let mut jobs = Vec::new();
+    let mut settled = false;
+    // (each pass that finds more held plans again with less room, and there is little that runs at once)
     for _ in 0..PLAN_PASSES {
-        if replan || plan.quick != app.look_ahead.plan.quick {
-            let jobs = plan
-                .quick
-                .iter()
-                .filter_map(|&(i, fallback)| {
-                    let mut job = app.session.quick_view_job(app.look_ahead.targets[i].1, edge, crop)?;
-                    if !fallback {
-                        // An embedded preview is budgeted as a JPEG, so don't fall back to a raw decode.
-                        job.small = None;
-                    }
-                    Some((job, app.look_ahead.costs[i].quick(fallback)))
-                })
-                .collect();
-            app.renderer.look_ahead(jobs, AHEAD_PRIORITY);
-        }
-        // the thumbnails and decodes the plan drops: the queued ones go, the running ones are counted
-        let thumbnails: Vec<_> = plan.thumbnails.iter().map(|&i| app.look_ahead.targets[i].1).collect();
-        app.renderer.retain_ahead_thumbnails(&thumbnails);
+        plan = NeighbourPlan::new(&app.look_ahead.costs, room.saturating_sub(reserved));
+        jobs = plan
+            .quick
+            .iter()
+            .filter_map(|&(i, fallback)| {
+                let mut job = app.session.quick_view_job(app.look_ahead.targets[i].1, edge, crop)?;
+                if !fallback {
+                    // An embedded preview is budgeted as a JPEG, so don't fall back to a raw decode.
+                    job.small = None;
+                }
+                Some((job, app.look_ahead.costs[i].quick(fallback)))
+            })
+            .collect();
+        let mut excess = app.renderer.settle_ahead(&jobs);
+        let thumbnails: Vec<_> = plan
+            .thumbnails
+            .iter()
+            .map(|&i| (app.look_ahead.targets[i].1, app.look_ahead.costs[i].thumbnail_held(plan.thumbnail_fallback.contains(&i))))
+            .collect();
+        let photos: Vec<_> = thumbnails.iter().map(|&(id, _)| id).collect();
+        app.renderer.retain_ahead_thumbnails(&photos);
+        excess = excess.saturating_add(app.renderer.ahead_thumbnail_excess(&thumbnails));
         let decodes: Vec<_> = plan.decode.iter().map(|&i| (super::prefetch_slot(app.look_ahead.targets[i].0), app.look_ahead.targets[i].1)).collect();
         app.renderer.retain_prefetches(&decodes);
-        let held = app.renderer.ahead_orphaned();
+        let held = app.renderer.ahead_orphaned().saturating_add(excess);
         if held == reserved {
+            settled = true;
             break;
         }
         reserved = held;
-        plan = NeighbourPlan::new(&app.look_ahead.costs, room.saturating_sub(reserved));
-        replan = true;
     }
-    app.look_ahead.room = room.saturating_sub(reserved);
+    if !settled {
+        // (what is held is still growing: the next frame plans from the start, nothing is asked for now)
+        app.look_ahead.made_for = None;
+        return;
+    }
+    if changed || plan.quick != app.look_ahead.plan.quick {
+        app.renderer.submit_ahead(jobs, AHEAD_PRIORITY);
+    }
     if changed || released || plan.thumbnails != app.look_ahead.plan.thumbnails || plan.thumbnail_fallback != app.look_ahead.plan.thumbnail_fallback {
         app.look_ahead.held_back.clear();
         for &i in &plan.thumbnails {
@@ -223,14 +236,19 @@ pub(crate) fn update(app: &mut LightcraftApp, id: PhotoId, edge: usize, crop: bo
                 app.look_ahead.held_back.push(nid);
                 continue;
             }
+            let holds = app.renderer.ahead_thumbnail_holds(nid);
             let existing = app.renderer.existing_thumbnails(nid);
             // (the render behind an unreadable camera preview only where the plan set its room aside)
             let fallback = plan.thumbnail_fallback.contains(&i);
             crate::panels::grid::request_thumb_with(app, nid, AHEAD_THUMB_EDGE, AHEAD_PRIORITY + 2, fallback);
+            // (a running job keeps what it was asked for with: a later ask leaves out its render, the job still has it)
+            app.renderer.settle_ahead_thumbnails(nid, holds);
             app.renderer.remember_ahead_thumbnails(nid, existing, app.look_ahead.costs[i].thumbnail_held(fallback));
         }
     }
     app.look_ahead.plan = plan;
+    app.look_ahead.room = room;
+    app.look_ahead.held = app.renderer.ahead_held();
 }
 
 pub(super) fn clear(app: &mut LightcraftApp) {

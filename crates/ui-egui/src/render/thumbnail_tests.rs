@@ -2563,6 +2563,166 @@ fn an_unreadable_preview_without_the_fallback_is_no_failure_of_the_thumbnail() {
     assert!(app.renderer.is_pending(Slot::ThumbQuick(id)));
 }
 
+/// A loupe of unedited raws 1..=3 whose camera previews (and sources) are read only once the
+/// gate is let go, with the counts of the previews and sources started so far.
+struct Gated {
+    app: crate::LightcraftApp,
+    ctx: egui::Context,
+    gate: Arc<std::sync::Mutex<()>>,
+    previews: Arc<std::sync::atomic::AtomicUsize>,
+    sources: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn gated_loupe() -> Gated {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let gate = Arc::new(std::sync::Mutex::new(()));
+    let (previews, sources) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut s = Session::new();
+    let (g, n) = (gate.clone(), previews.clone());
+    s.media.preview_loader = Some(Arc::new(move |_: &str, _| {
+        n.fetch_add(1, Ordering::SeqCst);
+        drop(g.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        Some(lightcraft_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })
+    }));
+    let raw = |id: u64| {
+        let mut p = Photo::new(PhotoId(id), Source::File { path: format!("r{id}.cr3") }, &format!("r{id}.cr3"), "CR3", 6000, 4000, "2026-01-01");
+        p.kind = lightcraft_catalog::MediaKind::Raw;
+        p.develop = Arc::new(p.camera_defaults());
+        p
+    };
+    let (mut app, _, ctx) = fixture_with(s, raw(1));
+    for id in 2..=3 {
+        app.session.catalog.apply(Op::AddPhoto { photo: Box::new(raw(id)) }).unwrap();
+    }
+    app.session.sort.key = lightcraft_catalog::SortKey::FileName;
+    app.session.sort.ascending = true;
+    let (g, n) = (gate.clone(), sources.clone());
+    app.session.media.file_loader = Some(Arc::new(move |_, _, _| {
+        n.fetch_add(1, Ordering::SeqCst);
+        drop(g.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let mut image = lightcraft_raster::Rgb32f::new(8, 8);
+        image.data.fill([0.3, 0.2, 0.1]);
+        Ok((image, Default::default()))
+    }));
+    Gated { app, ctx, gate, previews, sources }
+}
+
+/// A running look-ahead thumbnail that was asked for with the render to fall back to keeps holding
+/// it when a later plan has no room for that render: nothing new is admitted over it.
+#[test]
+fn a_running_thumbnail_keeps_its_render_counted_when_a_later_plan_leaves_it_out() {
+    use crate::panels::detail::{Prepare, update_look_ahead};
+    use std::sync::atomic::Ordering;
+    let Gated { mut app, ctx, gate, previews, .. } = gated_loupe();
+    let prepare = Prepare::of(1, lightcraft_engine::prep::Scope::All);
+    let photo = app.session.catalog.photo(PhotoId(2)).unwrap();
+    let render = lightcraft_engine::prep::NeighbourCost::of(photo, true, None).thumbnail_held(true);
+    let held = gate.lock().unwrap();
+    // room for everything: the thumbnails are asked for with the render to fall back to (no crop: a stand-in has none)
+    update_look_ahead(&mut app, PhotoId(1), 64, false, prepare, 4 << 30);
+    let t0 = std::time::Instant::now();
+    while previews.load(Ordering::SeqCst) < 2 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the jobs never started");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+    // less room: the same photos are kept, now without that render; what runs still holds it
+    update_look_ahead(&mut app, PhotoId(1), 64, false, prepare, 100 << 20);
+    let held_by_running = app.renderer.ahead_orphaned() + app.renderer.ahead_thumbnail_excess(&[(PhotoId(2), 0)]);
+    assert!(held_by_running >= render, "the render the thumbnails can still run is counted: {held_by_running} < {render}");
+    drop(held);
+    let t0 = std::time::Instant::now();
+    while app.renderer.ahead_orphaned() > 0 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the jobs never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+}
+
+/// A prepared-ahead decode the plan drops while it runs is counted before the plan's stand-ins
+/// are asked for: the room it holds is not given to them.
+#[test]
+fn obsolete_running_work_is_counted_before_replacements_are_asked_for() {
+    use crate::panels::detail::{Prepare, update_look_ahead};
+    use std::sync::atomic::Ordering;
+    let Gated { mut app, ctx, gate, sources, .. } = gated_loupe();
+    let held = gate.lock().unwrap();
+    let job = app.session.neighbour_job(PhotoId(3), 64, 64, true, true).unwrap();
+    app.renderer.prefetch(Slot::Prefetch(0), job, 4);
+    app.renderer.note_ahead_cost(Slot::Prefetch(0), 3 << 20);
+    let t0 = std::time::Instant::now();
+    while sources.load(Ordering::SeqCst) == 0 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the decode never started");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+    // room for one stand-in, and not for that and the decode the plan has no place for
+    update_look_ahead(&mut app, PhotoId(1), 64, true, Prepare::of(1, lightcraft_engine::prep::Scope::All), 4 << 20);
+    assert_eq!(app.renderer.ahead_orphaned(), 3 << 20, "the running decode is counted");
+    assert!(!app.renderer.decisions.iter().any(|line| line.contains("QuickAhead") && line.contains("requested")), "no stand-in was asked for");
+    drop(held);
+    let t0 = std::time::Instant::now();
+    while app.renderer.ahead_orphaned() > 0 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the decode never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+    // its room is free again: the stand-in is asked for
+    update_look_ahead(&mut app, PhotoId(1), 64, true, Prepare::of(1, lightcraft_engine::prep::Scope::All), 4 << 20);
+    assert!(app.renderer.quick_tried.keys().any(|s| matches!(s, Slot::QuickAhead(_))));
+}
+
+/// A stand-in kept after the loupe got smaller still holds what its larger size asked for.
+#[test]
+fn a_kept_running_stand_in_is_charged_at_what_it_holds() {
+    use std::sync::atomic::Ordering;
+    let Gated { mut app, ctx, gate, previews, .. } = gated_loupe();
+    let held = gate.lock().unwrap();
+    let job = quick(&mut app, 2, 256);
+    let key = job.key;
+    app.renderer.look_ahead(vec![(job, 100)], 96);
+    let t0 = std::time::Instant::now();
+    while previews.load(Ordering::SeqCst) == 0 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the stand-in never started");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+    // the same stand-in asked for at a smaller size, which costs less
+    let job = quick(&mut app, 2, 64);
+    assert_eq!(job.key, key, "the same job");
+    assert_eq!(app.renderer.settle_ahead(&[(job, 10)]), 90);
+    drop(held);
+}
+
+/// A running look-ahead thumbnail that a view's ask replaces keeps its memory counted (the
+/// look-ahead's own ask notes the photo as shown too, which forgets what its old request held).
+#[test]
+fn a_replaced_running_thumbnail_worker_stays_counted() {
+    use std::sync::atomic::Ordering;
+    let Gated { mut app, ctx, gate, previews, .. } = gated_loupe();
+    let held = gate.lock().unwrap();
+    let id = PhotoId(2);
+    let holds = app.renderer.ahead_thumbnail_holds(id);
+    let existing = app.renderer.existing_thumbnails(id);
+    crate::panels::grid::request_thumb_with(&mut app, id, 256, 88, true);
+    app.renderer.settle_ahead_thumbnails(id, holds);
+    app.renderer.remember_ahead_thumbnails(id, existing, 1000);
+    let t0 = std::time::Instant::now();
+    while previews.load(Ordering::SeqCst) == 0 {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(20), "the thumbnail never started");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.renderer.poll(&ctx, &mut app.session);
+    }
+    // asked for again at another size (an edit moved its key): the new request replaces the one that runs
+    let holds = app.renderer.ahead_thumbnail_holds(id);
+    let existing = app.renderer.existing_thumbnails(id);
+    crate::panels::grid::request_thumb_with(&mut app, id, 1024, 200, true);
+    app.renderer.settle_ahead_thumbnails(id, holds);
+    app.renderer.remember_ahead_thumbnails(id, existing, 400);
+    assert_eq!(app.renderer.ahead_orphaned(), 1000, "the running worker's memory is counted");
+    drop(held);
+}
+
 /// A prepared-ahead decode and a look-ahead thumbnail that a replan drops while they run keep their
 /// memory counted, as a stand-in does, until their workers are done; a queued one holds nothing.
 #[test]

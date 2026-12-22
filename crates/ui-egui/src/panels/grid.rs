@@ -884,6 +884,11 @@ pub(crate) fn request_thumb_with(app: &mut LightcraftApp, id: PhotoId, size: usi
         app.renderer.thumb_jobs_built += 1;
     }
     let mut quick = if app.renderer.textures.contains_key(&Slot::Thumb(id)) { None } else { app.session.quick_thumb_job(&job) };
+    // (a thumbnail left behind by an edit undone suppresses the preview request, and the direct render
+    // below would develop the original: not for a request made without room for that)
+    if !fallback && quick.is_none() && app.session.catalog.photo(id).is_some_and(|p| app.session.embedded_thumb_is_final(p)) {
+        return;
+    }
     // A cached render is a stand-in for whatever comes next; an embedded camera preview of an
     // unedited raw is the picture itself, so no sensor decode is scheduled behind it.
     let embedded_is_final =
