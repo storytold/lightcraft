@@ -83,7 +83,7 @@ fn grid_of(scope: &Waveform, mode: WaveformChannels) -> &ColumnGrid {
 
 /// Lines and text drawn over the (dark) plot: lighter than its graticule.
 fn plot_ink(t: &Tokens) -> Color32 {
-    t.scope_grid.lerp_to_gamma(Color32::WHITE, 0.5)
+    t.scope_grid.lerp_to_gamma(t.photo_mark, 0.5)
 }
 
 pub(super) fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {

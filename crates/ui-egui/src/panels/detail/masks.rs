@@ -518,6 +518,7 @@ fn layout_labels(
     // the labels, placed in the regions' order (so they don't move with the pointer), each clear of those before it
     // and of every box's × (so a click on a label or its ✓ never reaches another box's ×)
     let mut placed: Vec<Rect> = boxes.iter().filter(|(_, b)| b.intersects(clip)).map(|(_, b)| remove_button(*b, clip).expand(2.0)).collect();
+    let t = Tokens::get(p.ctx());
     let mut labels: Vec<Option<Label>> = regions
         .photo
         .meta
@@ -529,9 +530,9 @@ fn layout_labels(
             let is_face = r.kind == lightcraft_meta::RegionKind::Face;
             let hint = regions.hints.and_then(|h| h.by_index.get(&index));
             let (text, color, fill_alpha, invitation) = match (&r.name, hint.and_then(|h| h.suggestion.as_ref())) {
-                (Some(n), _) => (n.clone(), Color32::from_gray(225), 235, false),
-                (None, Some((n, _))) if is_face => (format!("{n}?"), Color32::from_gray(185), 200, false),
-                (None, None) if is_face && !dragging => (crate::i18n::tr("Add name").to_string(), Color32::from_gray(150), 190, true),
+                (Some(n), _) => (n.clone(), t.photo_text, 235, false),
+                (None, Some((n, _))) if is_face => (format!("{n}?"), t.photo_text_dim, 200, false),
+                (None, None) if is_face && !dragging => (crate::i18n::tr("Add name").to_string(), t.photo_text_dim, 190, true),
                 _ => return None,
             };
             let galley = p.layout_no_wrap(text.clone(), Tokens::role_ctx(p.ctx(), TypeRole::Body), color);
@@ -624,6 +625,7 @@ pub(super) fn region_overlay(
     editing: &mut Option<crate::state::NameEdit>,
 ) -> Option<RegionEdit> {
     let RegionContext { photo, orient, hints, people, setup, movable } = *regions;
+    let t = Tokens::get(ui.ctx());
     let all = &photo.meta.regions;
     let clip = p.clip_rect();
     let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -664,8 +666,8 @@ pub(super) fn region_overlay(
         let (norm, rect) = boxes[index];
         let on_top = hot == Some(index);
         // white with a black keyline just outside it, so the box shows on any background
-        p.rect_stroke(rect.expand(1.0), 0.0, Stroke::new(1.0, Color32::from_black_alpha(190)), StrokeKind::Outside);
-        p.rect_stroke(rect, 0.0, Stroke::new(1.0, Color32::WHITE), StrokeKind::Outside);
+        p.rect_stroke(rect.expand(1.0), 0.0, Stroke::new(1.0, t.shade(190)), StrokeKind::Outside);
+        p.rect_stroke(rect, 0.0, Stroke::new(1.0, t.photo_mark), StrokeKind::Outside);
         if movable && let Some(moved) = region_body_drag(ui, map, rect, (index, norm), regions, drag_key) {
             edit = Some(moved);
         }
@@ -680,8 +682,8 @@ pub(super) fn region_overlay(
                     ui.ctx().set_cursor_icon(*cursor);
                 }
                 let sq = Rect::from_center_size(c, vec2(HANDLE_SQUARE, HANDLE_SQUARE));
-                p.rect_filled(sq, 0.0, if resp.hovered() || resp.dragged() { Color32::from_rgb(120, 190, 255) } else { Color32::WHITE });
-                p.rect_stroke(sq, 0.0, Stroke::new(1.0, Color32::from_black_alpha(220)), StrokeKind::Outside);
+                p.rect_filled(sq, 0.0, if resp.hovered() || resp.dragged() { t.photo_accent } else { t.photo_mark });
+                p.rect_stroke(sq, 0.0, Stroke::new(1.0, t.shade(220)), StrokeKind::Outside);
                 if !(resp.drag_started() || resp.dragged() || resp.drag_ended()) || !owns_drag(ui, drag_key, photo, index, resp.drag_started()) {
                     continue;
                 }
@@ -724,11 +726,11 @@ pub(super) fn region_overlay(
             let xr = remove_button(rect, clip);
             // the framework owns this button's press, focus and activation; the cross is painted over it
             let resp = Hit::new(&format!("regionRemove:{index}"), crate::i18n::tr("Remove region")).show_at(ui, xr);
-            let fill = Color32::from_black_alpha(if resp.hovered() { 235 } else { 190 });
+            let fill = t.shade(if resp.hovered() { 235 } else { 190 });
             p.rect_filled(xr, 2.0, fill);
-            p.rect_stroke(xr, 2.0, Stroke::new(1.0, Color32::from_white_alpha(120)), StrokeKind::Inside);
+            p.rect_stroke(xr, 2.0, Stroke::new(1.0, t.mark(120)), StrokeKind::Inside);
             let (c, m) = (xr.center(), 3.5);
-            let cross = Stroke::new(1.4, if resp.hovered() { Color32::WHITE } else { Color32::from_gray(210) });
+            let cross = Stroke::new(1.4, if resp.hovered() { t.photo_mark } else { t.photo_text });
             p.line_segment([c - vec2(m, m), c + vec2(m, m)], cross);
             p.line_segment([c - vec2(m, -m), c + vec2(m, -m)], cross);
             if resp.on_hover_text(crate::i18n::tr("Remove this face box (undo with Edit → Undo)")).clicked() {
@@ -747,9 +749,9 @@ pub(super) fn region_overlay(
         if invitation && !(focused || editing_this || invitation_shown(rect, label, pointer)) {
             continue;
         }
-        let fill = Color32::from_rgba_unmultiplied(56, 56, 56, fill_alpha);
+        let fill = t.photo_plate.gamma_multiply_u8(fill_alpha);
         p.rect_filled(label, 3.0, fill);
-        p.rect_stroke(label, 3.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Inside);
+        p.rect_stroke(label, 3.0, Stroke::new(1.0, t.shade(160)), StrokeKind::Inside);
         if let Some((tip, base)) = tip {
             let cx = rect.center().x.clamp(label.left() + caret + 4.0, label.right() - caret - 4.0);
             p.add(egui::Shape::convex_polygon(vec![pos2(cx - caret, base), pos2(cx + caret, base), pos2(cx, tip)], fill, Stroke::NONE));
@@ -1056,11 +1058,12 @@ fn component_outline(
     handles: &mut Vec<MaskHandle>,
 ) {
     let (mask, ci) = at;
+    let t = Tokens::get(ui.ctx());
     let stroke_a: u8 = if sel { 230 } else { 170 };
     match shape {
         MaskShape::Radial { center, rx, ry, angle, .. } => {
             for run in radial_outline(map, *center, *rx, *ry, *angle) {
-                p.add(egui::Shape::line(run, Stroke::new(1.5, Color32::from_white_alpha(stroke_a))));
+                p.add(egui::Shape::line(run, Stroke::new(1.5, t.mark(stroke_a))));
             }
 
             if sel {
@@ -1070,7 +1073,7 @@ fn component_outline(
                     let n = ellipse_point(map, *center, *rx, *ry, *angle, a_deg.to_radians());
                     let q = on_pane(n);
                     if let Some(q) = q {
-                        p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                        p.circle_stroke(q, 5.0, Stroke::new(1.5, t.photo_mark));
                         register(ui, format!("maskHandle:{}:{ci}:{}", mask, i + 1), Rect::from_center_size(q, vec2(14.0, 14.0)));
                     }
                     handles.push(MaskHandle { mask, comp: ci, handle: i as u8 + 1, at: n, on_pane: q });
@@ -1084,9 +1087,9 @@ fn component_outline(
                 let h1_q = on_pane(Point::new(center.x + (rx * co) * l.0, center.y + (rx * s) * l.1));
                 if let Some(rot_q) = rot_q {
                     if let Some(h1_q) = h1_q {
-                        p.line_segment([h1_q, rot_q], Stroke::new(1.0, Color32::from_white_alpha(200)));
+                        p.line_segment([h1_q, rot_q], Stroke::new(1.0, t.mark(200)));
                     }
-                    p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, Color32::WHITE));
+                    p.circle_stroke(rot_q, 4.0, Stroke::new(1.5, t.photo_mark));
                     register(ui, format!("maskHandle:{}:{ci}:5", mask), Rect::from_center_size(rot_q, vec2(14.0, 14.0)));
                 }
                 handles.push(MaskHandle { mask, comp: ci, handle: 5, at: rot_n, on_pane: rot_q });
@@ -1097,14 +1100,14 @@ fn component_outline(
             let (a1, a2): (u8, u8) = if sel { (230, 110) } else { (170, 80) };
             for (at, alpha) in [(*start, a1), (*end, a2)] {
                 for run in linear_guide(map, *start, *end, at) {
-                    p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(alpha))));
+                    p.add(egui::Shape::line(run, Stroke::new(1.0, t.mark(alpha))));
                 }
             }
             if sel {
                 for (i, (n, q)) in [(*start, a), (*end, b)].into_iter().enumerate() {
                     let q = p.clip_rect().contains(q).then_some(q);
                     if let Some(q) = q {
-                        p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                        p.circle_stroke(q, 5.0, Stroke::new(1.5, t.photo_mark));
                         register(ui, format!("maskHandle:{}:{ci}:{i}", mask), Rect::from_center_size(q, vec2(14.0, 14.0)));
                     }
                     handles.push(MaskHandle { mask, comp: ci, handle: i as u8 + 1, at: n, on_pane: q });
@@ -1265,6 +1268,7 @@ pub(super) fn runs(samples: impl IntoIterator<Item = Option<Pos2>>) -> Vec<Vec<P
 /// (clicks still on their way to the model included).
 fn object_marks(app: &LightcraftApp, p: &egui::Painter, map: &CanvasMap, d: &DevelopSettings, active: Option<u32>) {
     let pending = app.session.segmenter.pending_clicks().cloned();
+    let t = Tokens::get(p.ctx());
     for m in d.masks.iter().filter(|m| Some(m.id) == active) {
         let map = &map.for_mask(m.on_photo);
         for (k, c) in m.components.iter().enumerate() {
@@ -1273,11 +1277,11 @@ fn object_marks(app: &LightcraftApp, p: &egui::Painter, map: &CanvasMap, d: &Dev
                     Some(q) => (&q.hint, &q.exclude),
                     None => (hint, exclude),
                 };
-                for (pts, col) in [(hint, Color32::from_rgb(40, 200, 90)), (exclude, Color32::from_rgb(230, 60, 60))] {
+                for (pts, col) in [(hint, t.photo_include), (exclude, t.photo_exclude)] {
                     for q in pts {
                         let q = map.screen(*q);
                         p.circle_filled(q, 5.0, col);
-                        p.circle_stroke(q, 5.0, Stroke::new(1.5, Color32::WHITE));
+                        p.circle_stroke(q, 5.0, Stroke::new(1.5, t.photo_mark));
                     }
                 }
             }
@@ -1382,8 +1386,9 @@ fn brush_tool(
             canvas.set_invisible();
         }
         let p = &canvas;
-        p.circle_stroke(h, r, Stroke::new(1.0, Color32::WHITE));
-        p.circle_stroke(h, r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), Stroke::new(1.0, Color32::from_white_alpha(120)));
+        let t = Tokens::get(ui.ctx());
+        p.circle_stroke(h, r, Stroke::new(1.0, t.photo_mark));
+        p.circle_stroke(h, r * (1.0 - app.ui.brush_feather / 100.0).max(0.05), Stroke::new(1.0, t.mark(120)));
     }
     if let Some(q) = resp.interact_pointer_pos()
         && (resp.drag_started() || resp.dragged() || resp.clicked())
@@ -1912,8 +1917,9 @@ pub(super) fn pins_live(app: &LightcraftApp, resp: &egui::Response, map: &Canvas
 }
 
 pub(super) fn pin(p: &egui::Painter, c: Pos2, sel: bool) {
-    p.circle_filled(c, 6.0, if sel { Color32::from_rgb(1, 101, 221) } else { Color32::from_gray(200) });
-    p.circle_stroke(c, 6.0, Stroke::new(1.5, Color32::WHITE));
+    let t = Tokens::get(p.ctx());
+    p.circle_filled(c, 6.0, if sel { t.photo_accent_fill } else { t.photo_text_dim });
+    p.circle_stroke(c, 6.0, Stroke::new(1.5, t.photo_mark));
 }
 
 /// The pen pressure (0..1) reported this frame: the force of the latest touch or pen event that carries one (winit

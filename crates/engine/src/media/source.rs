@@ -477,6 +477,9 @@ pub struct ProbeInfo {
     /// An Apple ProRAW carrying its local tone map (`ProfileGainTableMap`): its import turns Camera
     /// local tone mapping on.
     pub proraw_local_tone: bool,
+    /// The sharpening, noise reduction, clarity and texture a raw's camera recorded in it (`crd:` XMP,
+    /// [`crate::camera_detail`]): its import look starts from them when the Import setting asks.
+    pub camera_detail: Option<lightcraft_develop::CameraDetail>,
     /// The file's embedded XMP packet, or one made from its Exif rating, for any format: its rating, label and
     /// keywords, and a raw's develop settings stored inside the file.
     pub xmp: Option<String>,

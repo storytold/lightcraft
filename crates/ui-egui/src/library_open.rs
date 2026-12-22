@@ -115,7 +115,7 @@ pub fn show(app: &mut LightcraftApp, ctx: &egui::Context) {
             node.set_live(egui::accesskit::Live::Polite);
         });
         let p = ui.painter();
-        p.rect_filled(all, 0.0, egui::Color32::from_black_alpha(120));
+        p.rect_filled(all, 0.0, t.shade(120));
         let galley = p.layout(
             pending.message.clone(),
             crate::theme::Tokens::role(ui, craft::theme::TypeRole::Heading),

@@ -18,10 +18,11 @@ pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, (canvas, are
     let tex = app.renderer.thumb(id).or_else(|| app.renderer.main_for_fit(id, [w * ppp, h * ppp]));
     let frame = Rect::from_min_size(pos2(canvas.right() - w - 16.0, canvas.bottom() - h - 16.0), vec2(w, h));
     let p = ui.painter_at(canvas);
-    p.rect_filled(frame.expand(5.0), 4.0, Color32::from_black_alpha(190));
+    let t = Tokens::get(ui.ctx());
+    p.rect_filled(frame.expand(5.0), 4.0, t.shade(190));
     match tex {
-        Some(t) => p.image(t.id(), frame, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE),
-        None => p.rect_filled(frame, 0.0, Tokens::get(ui.ctx()).skeleton),
+        Some(thumb) => p.image(thumb.id(), frame, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE),
+        None => p.rect_filled(frame, 0.0, t.skeleton),
     };
     // the visible part of the photo, in normalized image coordinates
     let vis = canvas.intersect(img);
@@ -29,8 +30,8 @@ pub(super) fn navigator(app: &mut LightcraftApp, ui: &mut egui::Ui, (canvas, are
     let (a, b) = (n(vis.min), n(vis.max));
     let to_nav = |q: Pos2| pos2(frame.left() + q.x * frame.width(), frame.top() + q.y * frame.height());
     let view = Rect::from_min_max(to_nav(a), to_nav(b));
-    p.rect_stroke(view, 0.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Inside);
-    p.rect_stroke(view.expand(1.5), 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
+    p.rect_stroke(view, 0.0, Stroke::new(1.5, t.photo_mark), StrokeKind::Inside);
+    p.rect_stroke(view.expand(1.5), 0.0, Stroke::new(1.0, t.shade(160)), StrokeKind::Outside);
     register(ui, "canvas:navigator", frame);
     let resp = ui.interact(frame.expand(5.0), egui::Id::unique("navigator"), Sense::click_and_drag());
     crate::widgets::announce(&resp, crate::i18n::tr("Navigator"));
@@ -200,13 +201,7 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             }
             let p = ui.painter();
             let label = app.session.catalog.photo(*id).and_then(|ph| ph.label);
-            let base = if selected {
-                t.cell_selected
-            } else if resp.hovered() {
-                t.cell_selected.gamma_multiply(0.6)
-            } else {
-                t.canvas
-            };
+            let base = if resp.hovered() { t.cell_selected.gamma_multiply(0.6) } else { t.canvas };
             p.rect_filled(cr, 0.0, crate::theme::label_background(base, label, selected));
             // contains_pointer, not hovered: the stack badge and failure mark sit on the cell and take its
             // hover, and the labels must not blink off there
@@ -230,12 +225,12 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
                     let s = (img_area.width() / tw as f32).min(img_area.height() / th as f32);
                     let fr = Rect::from_center_size(img_area.center(), vec2(tw as f32 * s, th as f32 * s));
                     p.image(tex.id(), fr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                    crate::panels::grid::selection_ring(p, &t, fr, state);
+                    film_ring(p, &t, fr, state);
                     (fr, None)
                 } else {
                     let ph = crate::thumb::placeholder_rect(img_area, crate::panels::grid::photo_aspect(Some(&*photo)));
                     crate::thumb::paint_placeholder(p, ph, &t);
-                    crate::panels::grid::selection_ring(p, &t, ph, state);
+                    film_ring(p, &t, ph, state);
                     let failure = app.renderer.thumb_failure(*id).map(str::to_owned);
                     if failure.is_none() && crate::panels::grid::thumb_may_arrive(app, *id) {
                         crate::panels::grid::paint_loading_cue(p, &t, img_area, ph, "film:badge:loading:", id.0);
@@ -298,6 +293,22 @@ pub(crate) fn filmstrip(app: &mut LightcraftApp, ui: &mut egui::Ui, r: Rect, vie
             });
         }
     });
+}
+
+/// Gap between a filmstrip picture and its selection ring (points).
+const FILM_RING_GAP: f32 = 2.0;
+
+/// The ring round a selected filmstrip picture, set off from `photo` by a gap that shows the strip.
+/// The active photo's is 2 pt in [`Tokens::ring_active`], the others' 1 pt in
+/// [`Tokens::ring_selected`], so they are told apart by weight, not by lightness alone.
+fn film_ring(p: &egui::Painter, t: &Tokens, photo: Rect, state: lightcraft_engine::SelectionState) {
+    use lightcraft_engine::SelectionState;
+    let stroke = match state {
+        SelectionState::Active => Stroke::new(2.0, t.ring_active),
+        SelectionState::Selected => Stroke::new(1.0, t.ring_selected),
+        SelectionState::NotSelected => return,
+    };
+    p.rect_stroke(photo.expand(FILM_RING_GAP), 0.0, stroke, StrokeKind::Outside);
 }
 
 /// The filmstrip's top edge to a screen reader: a splitter named "Filmstrip height" whose value is the strip's

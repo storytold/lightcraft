@@ -585,6 +585,12 @@ scissor clipping as egui's GPU backends, so the image matches the window (minus 
 - **In the running app:** `{"method": "ui.screenshot", "params": {"path": "a.png", "headless": true}}`.
   The UI is drawn into an offscreen context from the app's logic tick, which keeps running when the
   window is occluded or the display sleeps/locks. Windowed screenshots fall back to this after 2 s.
+  With `--control` or the desktop agent link's `AI-MCP` flag, the renderer keeps CPU pixels from
+  the first upload so a later capture can show photos that have not changed. In `ui.inspect`,
+  `memory.textures.cpuCopyBytes` counts these retained pixels. Opaque thumbnails use three bytes
+  per pixel. Transparent thumbnails and other CPU uploads share the original four-byte pixels.
+  A capture expands only the thumbnails its meshes use and reads GPU-resident views on demand.
+  The counter excludes temporary capture buffers and GPU storage.
 - **Without any app window:** `lightcraft-cli snapshot` runs a whole app session headlessly.
   Photo development also defaults to the CPU, so the initial frames do not discover a GPU adapter
   or load a graphics driver. `LIGHTCRAFT_GPU=1` does not opt snapshots back into GPU rendering.

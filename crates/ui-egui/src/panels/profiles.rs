@@ -495,8 +495,8 @@ fn cell_ui(
     painter.galley(pos2(cell.left() + 2.0, thumb.bottom() + 12.0 - g.size().y / 2.0), g, name_color);
     // favourite star (always shown when set, on hover otherwise)
     if fav || hovered || controls.star_focus_visible {
-        painter.circle_filled(star.center(), 10.0, Color32::from_black_alpha(110));
-        crate::rating::paint_star(painter, star.shrink(4.0), fav, if fav || over_star { t.star } else { Color32::WHITE });
+        painter.circle_filled(star.center(), 10.0, t.shade(110));
+        crate::rating::paint_star(painter, star.shrink(4.0), fav, if fav || over_star { t.star } else { t.photo_mark });
     }
     if real && hovered && !applied && !over_star {
         app.hover_preview =

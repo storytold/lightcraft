@@ -252,7 +252,7 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
         super::grid::request_thumb(app, id, px, 12);
     }
     let p = ui.painter();
-    p.rect_filled(r, 3.0, Color32::from_gray(30));
+    p.rect_filled(r, 3.0, t.skeleton);
     let shown = match app.renderer.thumb(id) {
         Some(tex) => {
             let fit = super::detail::fit_texture_rect(r, tex.size);
@@ -262,19 +262,19 @@ fn photo_cell(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, r: Rect) 
         None => r,
     };
     if photo.flag == Flag::Reject {
-        p.rect_filled(shown, 0.0, Color32::from_black_alpha(110));
+        p.rect_filled(shown, 0.0, t.shade(110));
     }
     let state = app.session.selection.state_of(id);
     if state == lightcraft_engine::SelectionState::Active {
-        p.rect_stroke(shown, 0.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Outside);
+        p.rect_stroke(shown, 0.0, Stroke::new(2.0, t.ring_active), StrokeKind::Outside);
     } else if state != lightcraft_engine::SelectionState::NotSelected {
-        p.rect_stroke(shown, 0.0, Stroke::new(2.0, Color32::from_gray(170)), StrokeKind::Outside);
+        p.rect_stroke(shown, 0.0, Stroke::new(2.0, t.ring_selected), StrokeKind::Outside);
     }
     let badge = pick.then(|| {
-        let g = p.layout_no_wrap(crate::i18n::tr("Pick").into(), Tokens::role(ui, TypeRole::Caption), Color32::WHITE);
+        let g = p.layout_no_wrap(crate::i18n::tr("Pick").into(), Tokens::role(ui, TypeRole::Caption), t.on_accent);
         let badge = Rect::from_min_size(r.min + vec2(3.0, 3.0), vec2(g.size().x + 10.0, 14.0));
         p.rect_filled(badge, 7.0, t.accent);
-        p.galley(pos2(badge.left() + 5.0, badge.center().y - g.size().y / 2.0), g, Color32::WHITE);
+        p.galley(pos2(badge.left() + 5.0, badge.center().y - g.size().y / 2.0), g, t.on_accent);
         badge
     });
     if photo.flag == Flag::Pick {
