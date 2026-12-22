@@ -5005,3 +5005,60 @@ fn the_overlay_options_hold_every_overlay_control_and_escape_closes_them() {
         assert_eq!(on_screen(&h, id), 0, "Escape closes the options: {id}");
     }
 }
+
+/// Issue #6206: a mask past the number the photo can use looked like any other in the list.
+#[test]
+fn a_mask_the_photo_cannot_use_is_marked_in_the_list_and_said_when_added() {
+    let library = SyntheticLibrary::new("mask-limit");
+    let mut app = library.app();
+    let photo = app.session.active().unwrap();
+    // (a catalog size with room for few masks; the file itself is small)
+    app.session
+        .catalog
+        .apply(lightcraft_catalog::Op::SetContent {
+            id: photo,
+            width: 16_000,
+            height: 9_000,
+            file_size: 1,
+            content_hash: None,
+            preview_only: None,
+            preview_checked: String::new(),
+        })
+        .unwrap();
+    let max = app.session.max_masks(photo).unwrap();
+    let mut h = detail_with_app(app, "panel.masking");
+    h.view.ctx.enable_accesskit();
+    let toast = |h: &Headless| h.app.ui.toast.as_ref().map(|t| t.0.clone());
+    let why = crate::panels::masking::mask_limit_text(max);
+    // the labels of the masks' rows that say the mask is not applied, and whether the panel says why
+    let marked = |h: &mut Headless| {
+        h.app.ui.toast = None;
+        h.step();
+        h.step();
+        let tree = h.view.accesskit.as_ref().unwrap();
+        let labels: Vec<String> = tree.nodes.iter().filter_map(|(_, n)| n.label().map(str::to_string)).collect();
+        let said = tree.nodes.iter().any(|(_, n)| n.value() == Some(why.as_str()) || n.label() == Some(why.as_str()));
+        (labels.into_iter().filter(|l| l.ends_with("(not applied)")).collect::<Vec<_>>(), said)
+    };
+    for _ in 0..max {
+        exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    }
+    assert_ne!(toast(&h), Some(why.clone()));
+    assert_eq!(marked(&mut h), (vec![], false));
+
+    // one more, by the tile whose own hint must not replace the notice
+    click(&mut h, "maskNew:colorRange");
+    assert_eq!(toast(&h), Some(why.clone()));
+    let extra = develop(&h).masks.last().unwrap().clone();
+    assert_eq!(marked(&mut h), (vec![format!("{} (not applied)", extra.name)], true));
+
+    // a hidden mask is off, not past the limit, and hiding an earlier one makes room
+    exec(&mut h, "mask.visible", json!({"id": extra.id}));
+    assert_eq!(marked(&mut h), (vec![], false));
+    exec(&mut h, "mask.visible", json!({"id": extra.id}));
+    assert_eq!(toast(&h), Some(why.clone()));
+    assert_eq!(marked(&mut h).0.len(), 1);
+    let first = develop(&h).masks[0].id;
+    exec(&mut h, "mask.visible", json!({"id": first}));
+    assert_eq!(marked(&mut h), (vec![], false));
+}

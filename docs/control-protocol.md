@@ -517,6 +517,12 @@ Replies use `{id, ok, result}` or `{id, ok: false, error}`. In the photo snapsho
 (6500 = as shot) elsewhere, as described above. Re-read values after edits to reflect the stored result.
 Local mask adjustments are in the photo snapshot's `develop.masks`; use the mask commands from the
 registry (e.g. `mask.adjust`) for those, rather than treating global control values as mask values.
+A photo's renders apply only its first `maxMasks` visible masks that have components: fewer the larger the
+photo, about 22 at 24 MP and 5 at 100 MP. `photo.inspect` and the mask edits that reply with `activeMask`
+return `maxMasks` (`null` while the photo's size is unknown) and `appliedMasks`, the ids of the masks that are
+applied, in order. A visible mask missing from `appliedMasks` is past the limit and changes nothing in the
+preview or the export; hide, delete or combine others to make room. Hidden and empty masks are not applied
+either, but take no room. An export enlarged past the photo's own size can apply fewer.
 
 Feedback uses polling: the channel sends replies to requests, with no unsolicited change events.
 Compare successive `photo.inspect` snapshots for photo-id or develop-setting changes, including GUI

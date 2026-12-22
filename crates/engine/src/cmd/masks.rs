@@ -263,7 +263,18 @@ fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mas
     s.active_mask = active;
     // (a deleted mask's Find Subject request must not fill a later mask that takes its id)
     s.forget_stale_subject_requests();
-    Ok(json!({"activeMask": active}))
+    Ok(with_mask_limit(s, id, json!({"activeMask": active})))
+}
+
+/// `out` with which of photo `id`'s masks its renders apply (`appliedMasks`, ids in order) and how many a photo of its
+/// size can use (`maxMasks`, null while its size is unknown): a mask past that changes nothing in the photo.
+pub(super) fn with_mask_limit(s: &Session, id: crate::PhotoId, mut out: Value) -> Value {
+    let max = s.max_masks(id);
+    let d = s.develop_of(id).unwrap_or_default();
+    let applied: Vec<u32> = lightcraft_pipeline::masks::evaluated_up_to(&d.masks, max.unwrap_or(usize::MAX)).map(|m| m.id).collect();
+    out["appliedMasks"] = json!(applied);
+    out["maxMasks"] = json!(max);
+    out
 }
 
 /// Most pieces a tapered ⇧-click segment is cut into.
@@ -350,7 +361,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create New Mask",
             [],
             None,
-            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt, ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; sky/object/prompt: seg? a stored segmentation, no model needed), name?, interaction?: number} — sky uses SAM 3 when installed or configured remotely, otherwise legacy sky detection and the result has legacySky: true; subject / background (the same selection, inverted) find the photo's subject with SAM 3 as lensBlur.findSubject does (→ {pending, subject: camera|photo}), otherwise the legacy estimate and legacySubject: true; object/prompt need the model; in the app a text selection returns {pending} and the mask appears when found",
+            "{kind: brush|linear|radial|sky|subject|background|luminanceRange|colorRange|object|prompt, ...shape params (start/end, center/rx/ry/angle/feather, lo/hi…; object: points/exclude [[x,y],…]; prompt: text; sky/object/prompt: seg? a stored segmentation, no model needed), name?, interaction?: number} — sky uses SAM 3 when installed or configured remotely, otherwise legacy sky detection and the result has legacySky: true; subject / background (the same selection, inverted) find the photo's subject with SAM 3 as lensBlur.findSubject does (→ {pending, subject: camera|photo}), otherwise the legacy estimate and legacySubject: true; object/prompt need the model; in the app a text selection returns {pending} and the mask appears when found. → {activeMask, appliedMasks: [id], maxMasks}, as every mask edit that replies with activeMask: a photo's renders apply only its first maxMasks visible masks with components (fewer the larger the photo), listed in appliedMasks",
             has_active,
             |s, p| {
                 let kind = str_param(p, "kind").unwrap_or("radial").to_string();
@@ -430,7 +441,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Brush Stroke",
             [],
             None,
-            "{id?: maskId, points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?, flow?, density?, erase?: bool, autoMask?: bool, pressure?: [p,…] pen pressure 0..1 per point (scales each dab's size and flow; omitted: full), connect?: bool — start from the last point of the mask's last stroke (⇧-click), size / feather / flow tapering from that stroke's to these, continue?: bool — the stroke being painted, sent again as it grows: it replaces the mask's last stroke, so its effect shows while painting, interaction?: number} → {activeMask, connected}",
+            "{id?: maskId, points: [[x,y],…] normalized, size?: fraction of long edge (0.03), feather?, flow?, density?, erase?: bool, autoMask?: bool, pressure?: [p,…] pen pressure 0..1 per point (scales each dab's size and flow; omitted: full), connect?: bool — start from the last point of the mask's last stroke (⇧-click), size / feather / flow tapering from that stroke's to these, continue?: bool — the stroke being painted, sent again as it grows: it replaces the mask's last stroke, so its effect shows while painting, interaction?: number} → {activeMask, connected, appliedMasks, maxMasks} (as mask.add)",
             has_active,
             |s, p| {
                 let pts: Vec<Point> = p
@@ -932,7 +943,8 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("mask.move", "Move Mask", [], None, "{id?, to?: index (0 = top), delta?: ±n} — reorder the masks list", has_active, |s, p| {
             let mid = mask_id(p, s.active_mask, "mask.move")?;
-            let mut masks = s.active().and_then(|id| s.develop_of(id)).map(|d| d.masks.clone()).unwrap_or_default();
+            let id = s.active().ok_or_else(|| bad("mask.move", "no active photo"))?;
+            let mut masks = s.develop_of(id).map(|d| d.masks.clone()).unwrap_or_default();
             let i = find(&mut masks, mid, "mask.move")?;
             let to = match (p.get("to").and_then(Value::as_i64), p.get("delta").and_then(Value::as_i64)) {
                 (Some(t), _) => t,
@@ -942,7 +954,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             .clamp(0, masks.len() as i64 - 1) as usize;
             if to == i {
-                return Ok(json!({"activeMask": s.active_mask}));
+                return Ok(with_mask_limit(s, id, json!({"activeMask": s.active_mask})));
             }
             masks_edit(s, "mask.move", "Reorder Masks", |masks, _| {
                 let i = find(masks, mid, "mask.move")?;

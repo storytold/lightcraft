@@ -361,7 +361,12 @@ impl LightcraftApp {
         self.selection_changes();
         self.check_face_editor();
         let mask = self.session.active_mask;
+        let (photo, left_out) = self.masks_left_out();
         let r = self.run_command(id, params);
+        // (the commands that add or show a mask: Lens Blur's Find Subject adds one too)
+        if ["mask.", "tool.", "lensBlur."].iter().any(|family| id.starts_with(family)) {
+            self.mask_limit_notice(photo, left_out);
+        }
         self.check_face_editor();
         // A fixed perspective shortcut can leave Guided while its drawing tool is still open.
         if self.ui.tool == "guidedUpright"
@@ -936,6 +941,25 @@ impl LightcraftApp {
         self.toast_for(ctx, text, TOAST_SECONDS);
     }
 
+    /// The active photo and how many of its masks its renders leave out ([`lightcraft_engine::Session::masks_past_limit`]).
+    fn masks_left_out(&self) -> (Option<lightcraft_catalog::PhotoId>, usize) {
+        let photo = self.session.active();
+        (photo, photo.map_or(0, |id| self.session.masks_past_limit(id).len()))
+    }
+
+    /// Says so when `photo` has more masks past its limit than `before`: a mask was just added, copied or shown that the
+    /// photo can't use, and nothing on the photo changes to tell.
+    fn mask_limit_notice(&mut self, photo: Option<lightcraft_catalog::PhotoId>, before: usize) {
+        let (now, left_out) = self.masks_left_out();
+        if now == photo
+            && left_out > before
+            && let Some(max) = photo.and_then(|id| self.session.max_masks(id))
+        {
+            let until = self.tick_now() + LEGACY_SKY_NOTICE_SECONDS;
+            self.ui.toast = Some((crate::panels::masking::mask_limit_text(max), until, None));
+        }
+    }
+
     /// Says once per session when a mask selection fell back to legacy detection.
     fn legacy_mask_notice(&mut self, id: &str, r: &Result<Value, CommandError>) {
         if !matches!(id, "mask.add" | "mask.addComponent") {
@@ -1111,8 +1135,11 @@ impl LightcraftApp {
     /// show their errors; start a zoomed-in detail pass once the clicking stops
     /// (`ui.detail_due`); watch the model download. Never waits for the model.
     fn ai_mask_detail(&mut self, ctx: &egui::Context, now: f64) {
+        let (photo, left_out) = self.masks_left_out();
         let polled = self.session.segment_poll();
         self.apply_ai_mask_results(ctx, now, polled);
+        // (a Describe mask is added here, when it is found)
+        self.mask_limit_notice(photo, left_out);
         let seg = &self.session.segmenter;
         if seg.busy() || seg.pending_clicks().is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
