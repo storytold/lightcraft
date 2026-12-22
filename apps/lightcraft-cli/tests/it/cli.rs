@@ -703,7 +703,7 @@ fn snapshot_defaults_to_cpu_without_gpu_environment_overrides() {
     assert_eq!((decoded.width, decoded.height), (480, 320));
 }
 
-/// Issue #136: `app.gpu {enabled: true, wait: false}` (what the UI sends on its first frame) answers
+/// Issue #136: `app.gpu {enabled: true, wait: false}` answers
 /// at once while the device is still being created: enabled, and nothing known yet (`null`), instead
 /// of waiting for the driver. It starts creating the device (off the calling thread), so this test
 /// touches the GPU driver and skips when the environment turns the GPU off.

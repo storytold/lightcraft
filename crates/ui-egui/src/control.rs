@@ -469,8 +469,8 @@ fn ui_set_refusal(app: &LightcraftApp, u: &crate::UiState) -> Option<String> {
     None
 }
 
-/// Engine commands that look at every photo's file or the other drives run on a worker thread and are answered when
-/// done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
+/// Engine commands that look at every photo's file or the other drives, or wait for the GPU device (`app.gpu`), run on
+/// a worker thread and are answered when done, not by holding this thread: `None` when `id` is not one of them (or is asked in a way that runs inline).
 fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Value, req: &ControlRequest) -> Option<Outcome> {
     if id == "library.missing" {
         // looks at every photo's file: on a worker thread, answered when it is done
@@ -499,6 +499,25 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
         let started = crate::lightroom_import::ask(app, id, params, req.reply.clone());
         ctx.request_repaint();
         return Some(started);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == "app.gpu" && params.get("wait").and_then(Value::as_bool) != Some(false) {
+        // a device that is not there yet is waited for (up to 15 s) off this thread: the request is
+        // answered when the wait ends, not by holding the window
+        if let Some(on) = params.get("enabled").and_then(Value::as_bool) {
+            lightcraft_engine::gpu::set_enabled(on);
+        }
+        if lightcraft_engine::gpu::enabled() && !lightcraft_engine::gpu::ready() {
+            lightcraft_engine::gpu::warm_up();
+            let reply = req.reply.clone();
+            let spawned = std::thread::Builder::new().name("lc-gpu-status".into()).spawn(move || {
+                // (a caller that gave up has no one to send to)
+                let _ = reply.send(success(lightcraft_engine::cmd::gpu_status(true)));
+            });
+            if spawned.is_ok() {
+                return Some(Outcome::Later);
+            }
+        }
     }
     if id == "library.findSimilar" {
         // reads every photo: on a worker thread, answered when it is done

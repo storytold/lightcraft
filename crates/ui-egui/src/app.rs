@@ -1356,7 +1356,7 @@ impl LightcraftApp {
     }
 }
 
-/// The app's first frame starts the GPU device warm-up (`app.gpu`), on a thread that loads the
+/// Photo work or an explicit GPU request can start warming up the GPU on a thread that loads the
 /// driver. A process that ends while it does crashes inside the driver (issue #620; in CI, tests
 /// killed by SIGSEGV after they had passed). The window ends through [`LightcraftApp::shutdown`],
 /// which decides that itself; any other end (a test returning, a headless run) passes through here

@@ -162,7 +162,7 @@ impl NightlyExit {
 }
 
 /// Draws renders that stayed on the GPU: registers their textures with the window's egui-wgpu
-/// renderer (the GPU renderer runs on the window's device, see [`adopt_window_device`]).
+/// renderer (the GPU renderer runs on the window's device, see [`offer_window_device`]).
 struct WindowTextures {
     device: eframe::wgpu::Device,
     queue: eframe::wgpu::Queue,
@@ -219,26 +219,11 @@ impl lightcraft_ui_egui::render::ScreenTextures for WindowTextures {
     }
 }
 
-/// Render on the window's device (off the UI thread: building the kernels takes a moment), so the
-/// loupe's drafts are drawn straight from the GPU; the textures they leave are shown through
-/// [`WindowTextures`] once that worked. Otherwise the GPU renderer makes a device of its own, as
-/// before, and every render comes back as pixels.
-fn adopt_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context) -> WindowTextures {
-    let (device, queue, info) = (rs.device.clone(), rs.queue.clone(), rs.adapter.get_info());
+/// Offer the window's device for the first photo GPU request, so the loupe can draw renders that
+/// stay on it through [`WindowTextures`].
+fn offer_window_device(rs: &eframe::egui_wgpu::RenderState, ctx: &egui::Context) -> WindowTextures {
     let ctx = ctx.clone();
-    // before the first frame's GPU warm-up can start a device of its own
-    lightcraft_engine::gpu::set_window_device_pending(true);
-    let spawned = std::thread::Builder::new().name("lc-gpu-window".into()).spawn(move || {
-        match lightcraft_engine::gpu::adopt_window_device(device, queue, info) {
-            Ok(()) => log::info!("gpu: rendering on the window's device"),
-            Err(e) => log::info!("gpu: renders come back as pixels: {e}"),
-        }
-        ctx.request_repaint();
-    });
-    if let Err(e) = spawned {
-        log::warn!("gpu: {e}");
-        lightcraft_engine::gpu::set_window_device_pending(false);
-    }
+    lightcraft_engine::gpu::offer_window_device(rs.device.clone(), rs.queue.clone(), rs.adapter.get_info(), move || ctx.request_repaint());
     WindowTextures { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() }
 }
 
@@ -733,6 +718,14 @@ fn main() -> eframe::Result {
                 // the window's renderer is up (eframe calls this after creating it)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);
+                // Register the window device before opening the session or starting any workers.
+                // LIGHTCRAFT_GPU_WINDOW=0 keeps photo compute on a device of its own.
+                let window_device = std::env::var_os("LIGHTCRAFT_GPU_WINDOW").is_none_or(|v| v != "0");
+                let window_textures = cc
+                    .wgpu_render_state
+                    .as_ref()
+                    .filter(|_| window_device && lightcraft_engine::gpu::enabled())
+                    .map(|rs| offer_window_device(rs, &cc.egui_ctx));
                 let (mut session, mut problem) = open_session(in_memory, &launch, seed_demo && files.is_empty());
                 // AI masks: the SAM 3 checkpoint (facebook/sam3) in <config>/models/sam3, or LIGHTCRAFT_SAM3_DIR
                 // (never required: without it, AI masks offer to download it; see docs/ai-masks.md)
@@ -849,18 +842,13 @@ fn main() -> eframe::Result {
                     // listed and read on the import worker once the window shows (issue #374: never
                     // here, before the first frame, where a large folder kept the window from
                     // appearing)
+                    lightcraft_engine::gpu::warm_up();
                     start_launch_files(&mut app, files);
                 }
                 // native menu bar generated from the command registry (macOS; elsewhere the menus are
                 // drawn in the window's top bar). LIGHTCRAFT_NO_NATIVE_MENU=1 keeps the in-window menus.
                 #[cfg(target_os = "macos")]
                 let menu = app.native_menu.then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx));
-                // the GPU renderer on the window's device, when GPU rendering is on
-                // (LIGHTCRAFT_GPU_WINDOW=0: a device of its own, renders read back - for comparison or a driver
-                // that misbehaves with compute and drawing on one device)
-                let window_device = std::env::var_os("LIGHTCRAFT_GPU_WINDOW").is_none_or(|v| v != "0");
-                let window_textures =
-                    cc.wgpu_render_state.as_ref().filter(|_| gpu_on && window_device).map(|rs| adopt_window_device(rs, &cc.egui_ctx));
                 Ok(Box::new(App(
                     app,
                     writer,

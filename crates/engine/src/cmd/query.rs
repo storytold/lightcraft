@@ -301,6 +301,46 @@ fn pagination_usize(value: u64) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }
 
+/// The answer of `app.gpu`. A device still being created is started in the background (once). With
+/// `wait` the answer waits for it, up to 15 s; without it, or when the device is not there by then, the
+/// answer says nothing is known yet (`available`, `adapter` and `reason` null), and no status read goes
+/// on to create the device or wait for the thread that is creating it. With GPU rendering off the answer
+/// is known at once.
+pub fn gpu_status(wait: bool) -> Value {
+    let on = lightcraft_gpu::enabled();
+    if !wait && !on && !lightcraft_gpu::ready() {
+        // off (preference, environment): known at once, and asking the adapter would create the device
+        return json!({
+            "enabled": false,
+            "available": false,
+            "adapter": null,
+            "reason": lightcraft_gpu::unavailable_reason(),
+            "lastFallback": lightcraft_gpu::last_fallback(),
+        });
+    }
+    if on && !lightcraft_gpu::ready() {
+        // the window's device may only be offered, and nothing has asked for it yet
+        lightcraft_gpu::warm_up();
+        let settled = wait && lightcraft_gpu::wait_warm_up(std::time::Duration::from_secs(15));
+        if !settled && !lightcraft_gpu::ready() {
+            return json!({
+                "enabled": on,
+                "available": null,
+                "adapter": null,
+                "reason": null,
+                "lastFallback": lightcraft_gpu::last_fallback(),
+            });
+        }
+    }
+    json!({
+        "enabled": lightcraft_gpu::enabled(),
+        "available": lightcraft_gpu::available(),
+        "adapter": lightcraft_gpu::adapter_name(),
+        "reason": lightcraft_gpu::unavailable_reason(),
+        "lastFallback": lightcraft_gpu::last_fallback(),
+    })
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(read "catalog.query", "Query Photos", [], None, "{filter?: Filter, sort?: Sort, offset?, limit?} — omit filter to list the current view; omit sort to use the current library.sort", always, |s, p| {
@@ -502,36 +542,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 "versions": ph.versions.iter().map(|v| json!({"name": v.name, "created": v.created})).collect::<Vec<_>>(),
             }))
         }),
-        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once)", always, |_, p| {
+        cmd!(query "app.gpu", "GPU Rendering", [], None, "{enabled?: bool, wait?: bool} — allow/forbid GPU rendering (CPU fallback; LIGHTCRAFT_GPU=0 forbids it for the process); returns {enabled, available, adapter, reason (why the GPU is off), lastFallback (latest render redone on the CPU, and why)}. wait: false never waits for a device still being created (available, adapter and reason are then null and the device is created in the background; with GPU rendering off they say so at once). Otherwise it starts the device when none exists yet and waits for it (up to 15 s; a device not there by then is answered like wait: false)", always, |_, p| {
             if let Some(on) = p.get("enabled").and_then(Value::as_bool) {
                 lightcraft_gpu::set_enabled(on);
             }
-            // the UI applies the setting on its first frame: it must not wait seconds for the
-            // device there (issue #136; `warm_up` creates it off the UI thread)
-            if p.get("wait").and_then(Value::as_bool) == Some(false) && !lightcraft_gpu::ready() {
-                // off (preference, environment): known at once, and asking the adapter would
-                // create the device; on: still being created, so nothing is known yet
-                let on = lightcraft_gpu::enabled();
-                if on {
-                    // a caller that never waits still gets an answer later (off the UI thread;
-                    // starts at most once)
-                    lightcraft_gpu::warm_up();
-                }
-                return Ok(json!({
-                    "enabled": on,
-                    "available": if on { Value::Null } else { Value::Bool(false) },
-                    "adapter": null,
-                    "reason": if on { None } else { lightcraft_gpu::unavailable_reason() },
-                    "lastFallback": lightcraft_gpu::last_fallback(),
-                }));
-            }
-            Ok(json!({
-                "enabled": lightcraft_gpu::enabled(),
-                "available": lightcraft_gpu::available(),
-                "adapter": lightcraft_gpu::adapter_name(),
-                "reason": lightcraft_gpu::unavailable_reason(),
-                "lastFallback": lightcraft_gpu::last_fallback(),
-            }))
+            Ok(gpu_status(p.get("wait").and_then(Value::as_bool) != Some(false)))
         }),
         cmd!(read "library.memory", "Memory Usage", [], None, "{} — bytes held by each cache (decoded sources, rendered previews, GPU buffers; heap when instrumented), and the catalog's photo records beside them", always, |s, _| {
             Ok(serde_json::to_value(s.memory_report()).unwrap_or_default())

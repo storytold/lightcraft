@@ -62,14 +62,15 @@ impl LightcraftApp {
 
     /// Apply settings that act outside the UI state: GPU rendering and window full screen.
     pub(super) fn apply_settings(&mut self, ctx: &egui::Context) {
+        use lightcraft_engine::gpu;
         if self.gpu_applied != Some(self.ui.settings.gpu) {
             self.gpu_applied = Some(self.ui.settings.gpu);
-            let _ = self.session.execute("app.gpu", &serde_json::json!({"enabled": self.ui.settings.gpu, "wait": false}));
-            // GPU device + kernels off the UI thread, once the window is up and only when GPU
-            // rendering is on: a broken driver must not keep the window from appearing (issue #136)
-            if self.ui.settings.gpu {
-                lightcraft_engine::gpu::warm_up();
-            }
+            gpu::set_enabled(self.ui.settings.gpu);
+        }
+        // Apply the preference even in an empty window. Warm up off the UI thread once a library
+        // has photos to render, including photos added after startup.
+        if !self.session.catalog.is_empty() && !gpu::ready() {
+            gpu::warm_up();
         }
         let mb = self.ui.settings.memory_mb;
         // automatic at startup: leave the engine's default alone
