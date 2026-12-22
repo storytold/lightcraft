@@ -1,12 +1,5 @@
 # What's new in LightCraft
 
-## 2026-12-02
-
-### Lightroom catalogs with undated photos import again
-- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
-  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
-  each one under its warnings (issue #5001).
-
 ## Unreleased
 
 ### Photos are known by their SHA-256
@@ -16,8 +9,582 @@
   is upgraded in the background, a few files at a time, with a row in the activity stack that can be stopped; it
   goes on from where it was the next time. Thumbnails, Smart Previews and AI Denoise results are renamed, not made
   again. File ▸ Upgrade Content Hashes does it now. Photos whose originals can't be read stay as they are until
-  their files are back. Opening a library upgrades its catalog format; the older files are kept beside it (issue #5232).
+  their files are back.
+- **Older versions cannot open a library upgraded to catalog format 28.** The older files are kept beside it
+  (issue #5232). See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
 
+### A clearer selection in the filmstrip
+- A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
+  cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
+
+### Raws can start from the camera's sharpening and noise reduction
+- Nikon Z cameras record their Picture Control's sharpening (and, on the Z 8, Z 9 and Z f, its clarity and mid-range
+  sharpening) and their noise reduction in every NEF. Turn on Settings → Import → **Use the sharpening and noise
+  reduction the camera recorded** and new raws start from the values their file records instead of LightCraft's
+  generic ones. A raw that records none, or is shown only from its embedded preview, keeps the usual defaults, and so
+  does any single value a file doesn't record. A default preset still goes on top, and Reset returns to that import
+  look (the camera's values with the default preset over them). Off by default; photos already in the library don't
+  change. Agents: `library.preferences {"import": {"cameraDetail": true}}` (issue #6397).
+
+### Language: Sync with System
+- Settings ▸ General ▸ Language has a new first choice, Sync with System. Choosing it switches to the system's
+  preferred language right away (the browser's in the web build) and keeps following it each time LightCraft starts.
+  Before, a language chosen once was kept for good and nothing went back. A new installation starts with it chosen,
+  and choosing any language turns it off.
+
+### The desktop app starts in the system's language
+- On macOS, Windows and Linux, a library with no saved settings now opens in the first of the system's preferred
+  languages that LightCraft has a catalog for (Russian for `ru-SK`, German for `de-AT`), as the web build follows the
+  browser's languages. Before, it opened in English unless `LIGHTCRAFT_LANGUAGE` was set. A language chosen in
+  Settings ▸ General ▸ Language is kept as before.
+
+### Rating, flag and colour label changes confirm what happened
+- Rating, flag and colour label changes show the same bottom toast from shortcuts, menus and buttons. This includes
+  `Shift+X`, `Shift+Z`, `Shift+U`, grid `Shift+P` and `[` / `]`. When Shift or Auto Advance moves on, the toast reports
+  what was applied to the photo you just worked on. A refused shortcut shows no toast and leaves the photo unchanged.
+- For a batch, the toast counts distinct photos the command acted on, including any that already had the value
+  ("Rated ★★★ · 12 photos"). A bracket or backtick step that leaves mixed values says "Rating changed · 12 photos"
+  or "Flag changed · 12 photos".
+
+### Undo after the first Custom Order move
+- Dragging photos in an album while another sort is on switches the view to Custom Order. Undoing that move now also
+  brings back the sort that was shown before it, so the album looks as it did before the drag; redo switches to Custom
+  Order again. A sort chosen after the move stays (issue #6373).
+
+### Lightroom catalog imports clear stale edits
+
+- When the import applies an edited photo's catalog develop settings, omitted sliders, masks and crop return to
+  their defaults. This clears stale values from cached XMP, file sidecars and existing records. If the catalog
+  supplies an invalid or deferred crop, the import keeps the crop it already has and applies the remaining
+  settings. Cached XMP still supplies metadata and heal and clone spots. For edited photos without readable
+  develop settings, the import continues to use the cached XMP when available.
+
+### Leaving a text field saves your edit
+- Edits to Info, Copyright, Creator, the Auto Import album, slideshow text and template names, and effect preset
+  names now save even when you hide the field, switch libraries, close the window or quit. Press Esc to cancel.
+- If an edit can't be saved, LightCraft stops the close, quit or library switch and shows the error. Correct the
+  text to save it, or repeat the action without changing the text to discard it.
+
+### Develop compressed Olympus and OM System ORFs
+- Supported lossless ORFs now open with their sensor data. To update a photo previously marked **Preview only**,
+  connect the original and open its library or revisit its folder in Local. LightCraft keeps your edits and history
+  and updates existing Smart Previews. See [ORF support and recovery](orf-compression.md).
+
+### The grid's thumbnails follow the memory budget, and unreadable files stop filling the log
+- The thumbnails the grid and the filmstrip kept off screen were capped at 600 pictures whatever Settings ▸ Performance ▸
+  Memory for caches said: a small budget still gave them up to about 400 MB, and a large one never used its room. Those
+  off screen are now kept up to a quarter of the budget (the ones on screen stay, over it if need be), so a smaller
+  budget keeps fewer pictures off screen and a larger one more.
+- A folder whose files can't be read (a drive that went to sleep, a card of damaged files) wrote a warning, with the
+  file's path, for every photo the grid asked about, and kept a note of each one for as long as the app ran. The log
+  now has the first 20 such warnings and then one a second, saying how many it left out (in a line of its own once
+  the failures stop); `LIGHTCRAFT_LOG=debug` still lists every one. The notes, which keep the grid from asking for
+  the same file every frame, are kept for the photos on screen, and for 1,024 others at most.
+- `ui.inspect` reports the grid's thumbnails and the budget past which the ones off screen are dropped, and
+  `library.memory` the photo records of the catalog, which the memory budget doesn't limit (`docs/control-protocol.md`,
+  `docs/gpu-pipeline.md`).
+
+### Loading thumbnails look different from unreadable ones
+- A grid cell or filmstrip tile whose thumbnail hasn't arrived yet now shows three small dots on its gray placeholder.
+  One whose file can't be read still shows its warning icon. The dots stand still (so a Reduce motion setting has
+  nothing to stop), and they are left off tiles too small to hold them. A video's placeholder stays plain.
+
+### Custom Order in albums
+- Put an album's photos in the order of your story: View → Sort → Custom Order (or the sort menu in the bottom
+  bar), then drag photos in the grid; a line shows where they land. Dragging while another sort is on switches to
+  Custom Order, as in Lightroom Classic. Without dragging, View → Sort → Move Earlier in Album (⌘⇧←, Ctrl+Shift+← on Windows and Linux) and Move Later in
+  Album (⌘⇧→) move the selected photos one place. A stack moves as one, wherever its photos are. The order is saved with the album; photos added later go at
+  the end. Rename `{seq}` and export number a selection in this order. Agents: `album.orderPhotos`,
+  `album.setPhotoOrder`, `album.moveEarlier`, `album.moveLater`, `library.sort {"key": "custom"}`. Duplicate Album
+  (`album.duplicate`) keeps the order, so the copy can be arranged independently. Libraries saved with it can't
+  be opened by older versions (catalog format 26).
+
+### Catalog format 27 remembers which raw a DNG came from
+- LightCraft now saves a content hash for both the original raw and the converted DNG. This lets Import recognise
+  the raw after you reopen the library and lets Restore check that the DNG still matches.
+- **Older versions cannot open a library upgraded to format 27**, even if you never convert a photo. On desktop,
+  LightCraft backs up the old catalog files in the library folder before upgrading. If it has to defer the upgrade,
+  compatible changes can still be saved. Saving a DNG’s origin requires a successful upgrade first.
+  See [how to go back to an older version](catalog-persistence.md#going-back-to-an-older-version).
+
+### A key for Constrain Crop
+- In Help ▸ Keyboard Shortcuts, enable **Show commands without a shortcut** to assign a key to Constrain Crop.
+  The key toggles the setting and announces its new state even with the Geometry panel closed. Scripts can run
+  `geometry.constrainCrop` (issue #4874).
+
+### Previews are built once
+- Background preparation now builds previews at the same size as File ▸ Previews ▸ Build Standard-Sized Previews
+  (the Settings → Performance size, else at least 2560 px), so that build skips them instead of rendering every one
+  again (issue #3947).
+- A library whose photos were prepared in the background before this change is prepared once more, at the new size,
+  the first time it is opened.
+
+### Naming faces no longer makes the window wait
+- In People, the unnamed faces are put in order in the background. Naming a face takes it off the list at once and the
+  others stay where they are until the new order is ready. The comparisons with the other named people are reused.
+- While the scan is finding faces, the list is refreshed at most every ten seconds instead of at every photo.
+
+### Views that follow the library
+- The grid goes back to All Photos whenever the album or smart album it shows goes away, by whatever way:
+  deleting it did already; undoing its creation, redoing its deletion or opening a library whose last view was of an
+  album since removed left an empty grid titled "Album". A filter that names such an album lets go of it (and does not
+  take it up again if the album comes back), a saved filter naming an album since deleted applies without it, and
+  `library.filter` refuses an album that doesn't exist. Opening another library starts with no filter, no target
+  album and no "previous photo", as after a restart: they named albums and photos of the library before.
+- When an undo takes selected photos away, commands on the selection act on the photos that are left; when none is
+  left they are not available, so nothing is recorded and redo still brings the photos back. Rating the selection
+  used to fail for all of it when one photo was gone.
+- A smart album saved from the view of an album is marked ⚠ when that album is deleted, instead of being
+  quietly empty. OK in Edit Smart Album, or Update Rules from Current Filter, saves its rules without the album that
+  is gone and clears the mark.
+
+### Smart album dialogs count their photos in the background
+- With the New Smart Album, Edit Smart Album or Create Smart Album dialog open while photos are imported or synchronized,
+  the dialog no longer counts the whole library on the main thread for each change the library makes. How many photos
+  match is counted in the background: the dialog shows "Counting…" until the first count is made, keeps showing the
+  last count with an "updating…" mark under it while the library changes, and shows the new count once it is made. If
+  a count fails, the dialog says "Couldn't count the photos". This holds for the desktop app whenever it can start a
+  background thread; the web version, and a desktop app that can't start one, still count on the main thread. The
+  Edit Smart Album view of an album saved to match nothing ("Allow saved rules to match photos") also still counts on
+  the main thread.
+
+### Adding a curve point no longer bends the curve toward the pointer
+- Clicking the Tone Curve graph to add a point now puts it on the curve at the clicked spot's input value, as in
+  Lightroom Classic, so a click no longer bends the curve toward the pointer (LightCraft Classic issue #340). The point
+  used to land at the pointer's height, so a click a pixel off the line already bent the curve.
+
+### Sorting a big library by file name is faster
+- Every comparison of two file names went through the Unicode lower-casing tables, even for a plain camera name such
+  as `IMG_1234.CR3`. The start that two names share in plain ASCII characters is now skipped byte by byte, and the
+  rest is compared in ASCII lower case too; only a rest with a non-ASCII character goes through the tables. Numbers in
+  names still sort by value, and the order is the same for every name. In a library of 1.66 million photos, measured
+  before numbers sorted by value, sorting every photo by file name took about 3.8 s and then about 0.9 s (a view's sort
+  of its own photos: 3.9 s and 1.6 s); a sort by capture date, which reaches the names only for photos that tie, went
+  from 0.83 s to 0.76 s.
+
+### Auto Fix: light and colour in one click
+- Photo ▸ Auto Fix (Alt+Shift+A, also in the grid's right-click menu) does what Auto Settings does and also removes a
+  clear colour cast with the automatic white balance, in one undo step, on every selected photo it can read: a photo
+  that can't be read (offline, no decoder) is left out and reported. A photo that is already neutral keeps its white
+  balance, and a second Auto Fix changes nothing. Auto Settings is unchanged
+  (`develop.autoFix`, issue #4856).
+
+### An empty Folders section offers the import
+- The sidebar's Folders section, when it has no imported folders yet, now offers Import Photos… and (in the desktop
+  app) Import from Folder… as rows under "No imported folders yet", instead of only saying it is empty. Folders' header
+  also has a + like Albums' and Keywords', with the same two items, so the import is there when Folders is not empty
+  either. Hovering Local's header now says what it is: "Folders on this computer, browsed without adding them".
+
+### Find missing photos on another drive
+- File ▸ Find Missing Photos on Other Drives looks for each missing photo at the same path on the other drives: another
+  drive letter on Windows, or another disk under /Volumes, /media or /mnt. A library whose drive letter changed, or whose
+  photos are on a copy of the disk, finds them again without searching folder by folder. A file is relinked only when
+  something proves it is the photo: its content matches (the whole-file comparison, on by default, when the library
+  knows it), or both its size and the capture time in its header match. A content match wins over a capture time edited
+  since. A file that only has the right name or another capture time, and look-alikes on several drives, are reported
+  as not sure and left for you to confirm, never guessed. The relink is one undo step.
+- After a Lightroom catalog import, the originals it couldn't find are looked for this way automatically. Both are
+  in Settings ▸ General ▸ Missing photos. A catalog gives no file size or content for an original the import couldn't
+  read, so a file found for one of those is reported as not confirmed, for you to check with Locate, not relinked.
+
+### Large libraries
+- Saving follows what changed, not the size of the library: the catalog file is rewritten once there are at least 2000
+  changes since the last rewrite and they have grown to a quarter of its size, where it used to be rewritten every
+  2000 changes. Importing 100,000 photos rewrote it 50 times (9.4 GB written); it is now 15 times (2.1 GB). Quitting no
+  longer rewrites a large catalog for a handful of changes. In the browser, where every save rewrites the whole log,
+  the catalog is still rewritten every 2000 changes. Numbers and the measurements behind them: `docs/catalog-persistence.md`.
+  A session that ends without a quit can leave up to 256 MB of log to replay at the next open.
+
+### Moving a folder says where it went
+- After Move Folder To…, the message now says where the folder went in plain words, for example Moved “Trip” into
+  “Archive”. Edit → Undo moves it back. When library photos went with the folder, it adds “Photos: 12”. The Folders
+  tree and Local show the same message, which replaces “Moved; 12 photo(s) relinked” in both. The new message is
+  English until its translations are added.
+
+### Save or read the metadata of a whole folder from a script
+- `folder.saveMetadata {path}` and `folder.readMetadata {path}` (CLI and MCP) do what Save Metadata to File and Read
+  Metadata from File do for the selection, for every library photo imported from a folder and the folders inside it.
+  Each run shows a row in the activity stack. With `background: true` the work only advances while the caller runs
+  `folder.metadataPump` again and again (the app doesn't yet), and then the row's ✕ stops it between photos: a stopped
+  save keeps the sidecars it wrote, a stopped read commits what it read as one undo step. A photo whose file can't be
+  written or read is listed in `failed` and the rest go on. The Folders menu items that use them come later.
+
+### Lens profile for photos browsed under Local
+- A lens profile can now be chosen by hand for raws you are only browsing under Local, not just those in the library.
+- When a lens profile can't be applied, a message now says why.
+
+### Stacks added to albums keep all their photos
+- A collapsed stack added to an album now brings every photo in the stack: dragged onto an album, with Add to Album,
+  with B (Add to Target Album, the Quick Collection unless another album is the target) and with New Album's Include
+  selected photos. B on a collapsed stack that's all in the album takes the whole stack out. This holds when a filter
+  hides the stack's top photo too. Before, only one photo went in, and the album still showed the stack badge until
+  the stack was ungrouped (issue #4977).
+
+### Automatic sources for spots near a photo's edge
+- A Clone, Heal or Remove spot placed near the edge of a photo, or a stroke brushed into an edge, could pick a source
+  that reached past the photo and left stripes. The automatic source now stays inside the photo where it can
+  (issue #5622). Spots already saved without a source look as they did.
+- A Heal or Remove stroke brushed along a long thin feature, such as a cable, could pick a source further along the same
+  feature and copy it back. The automatic source now keeps off the stroke's own path and is matched along the whole
+  stroke (issue #5832).
+
+### Saturated colours keep their depth with imported camera profiles (process 23)
+- A camera profile you import (a `.dcp` file) that brings its own tone curve now applies that curve to each colour
+  channel instead of to brightness alone, the way the profile was made to be applied. Saturated colours under a
+  contrasty profile, such as red fruit in flash light, no longer come out paler and lighter than intended. This is
+  rendering process 23: photos you already edited keep their look until you choose Photo ▸ Update to Current Process.
+
+### Older Nikon raws open with their own white balance
+- A Nikon D70 raw could open nearly colourless with a green cast, because the white balance it records was not read
+  (issue #6035). It is now read, so the photo opens close to the camera's JPEG; thumbnails and smart previews are
+  redrawn.
+
+### Colour edits and floating-point DNGs
+- A black-and-white photo no longer changes with Color Mixer settings left over from when it was in colour.
+- A floating-point DNG that LightCraft writes stores its white level as a whole number, as the DNG format requires,
+  so strict readers accept it.
+
+### One Enter Full Screen row in the macOS View menu
+- On macOS the View menu showed two "Enter Full Screen" rows: LightCraft's and the one macOS adds itself (not with
+  LightCraft in German). Now there is one, LightCraft's. It reads "Exit Full Screen" while the window is full screen
+  and uses the system's key, ⌃⌘F, instead of ⇧⌘F. Windows and Linux are unchanged (⇧Ctrl+F). (A `--memory` session
+  doesn't change the setting that switches macOS's row off, so on a Mac where LightCraft only ever ran that way,
+  macOS's row stays. When a launch argument or an installed profile keeps macOS's row on, LightCraft says so at
+  start.)
+
+### Captions from a Lightroom catalog
+- A Lightroom catalog import now also reads captions from Lightroom's own IPTC table, so a photo whose cached XMP
+  lacks the caption Lightroom shows gets it. Before, captions came only from the XMP Lightroom caches inside the
+  catalog, which often doesn't have them (issue #4043).
+
+### The Before view no longer shows your edits while it renders
+- Switching to an edited photo with Before showing (the Before view, Side by Side, Top/Bottom and both wipes) no
+  longer shows the edited photo on the Before side until the Before render arrives. Only a thumbnail rendered from
+  the photo as it is, while that is its Before state, stands in for it; otherwise the Before side says it is
+  rendering, or shows why its render failed and how to try again (Reload from Disk, or Locate Missing File when the
+  original is offline). In the wipes the edited view stays on its side of the line (issue #2248).
+
+### Your own crop aspect ratios
+- The Crop panel's aspect menu keeps ratios you save under a name: type the width, height and a name in the Custom
+  rows and press Save. Edit List at the bottom of the menu reorders and deletes them and hides built-in ratios you
+  don't use (Free and Original always show). The list is the same in every library. Picking a saved ratio puts its
+  name on the aspect button. Agents driving the app reach the same list with `crop.aspects`,
+  `crop.customAspect.save`, `crop.customAspect.delete`, `crop.customAspect.move` and `crop.builtinAspect.hide`; a
+  `lightcraft-cli` or MCP session keeps its own list only while it runs (issue #1854).
+
+### Only you choose the program Edit In starts
+- A control-channel or MCP client can no longer make LightCraft start a program of its choosing (issue #2551). Edit In
+  and Open Original in Other Editor accept an editor named by automation only when it is the one set in
+  Settings ▸ External Editing, or PhotoCraft. Automation can't change those two settings either: `ui.set` refuses
+  them, and nothing it types or pastes into their fields stays. Type your editor there yourself, as before.
+
+### Library files are never read or locked through a link
+- Opening or checking a library no longer reads or locks a file through a symbolic link at a catalog file's name
+  (issues #2552, #2122). Links at `catalog.snap`, `catalog.log` and the settings files such as `prefs.json` are no
+  longer read, so a private file can't be copied into the library as a damaged settings file, and a link at
+  `catalog.lock` is no longer locked or, when dangling, created. Appending to `catalog.log` and cutting it back, which
+  already refused a link, now also refuse one put there while the file is being opened. A link, or anything else that
+  isn't a regular file, at a catalog file's name keeps the library from opening, with a message naming it, until it is
+  removed. At a settings file's name it is left alone: the defaults are used with a warning, and that file isn't
+  overwritten until the link is removed. At `catalog.lock` the library still opens, but without its lock, so a
+  second program could open it too until the entry is removed; a warning names the file and says to remove it. A hard
+  link is a regular file and is used as before.
+
+### Go back to where a photo's History starts
+- A photo's first edit in History now also lists an **Import** step at the bottom: the photo's settings before that
+  edit. Click it to go back to them; the later steps stay listed until the next edit, as with any History step. Photos
+  that already have History keep their list as it is (issue #4203).
+
+### Preset groups of your own
+- ⋯ → New Group… makes a group without moving a preset: it stays listed while empty, and is saved with the library.
+- A group of your own has Rename… and Delete Group… on its header. A group with built-in presets offers neither.
+- Add to Favorites on any group's header, built-in ones included, stars it and lists it above the other groups.
+
+### Exposure no longer burns out JPEGs (process 22)
+- Raising Exposure on a JPEG, PNG or TIFF used to turn every tone it lifted past white flat white, so a small
+  move could ruin the highlights. It now brightens the shadows and midtones by the full amount and eases the
+  highlights towards white, keeping their detail. Raws and darkening are unchanged. This is rendering process 22:
+  photos you already edited keep their look until you choose Photo ▸ Update to Current Process.
+
+### Quieter date headings in the photo grid
+- With Group by Date set to Automatic, days with only one or two photos that sit next to each other in the same month
+  now share one heading instead of each getting their own, such as "September 2026" or "September 2026, 1–18". Days
+  with more photos keep their own heading, and choosing Day, Month or Year yourself works as before.
+
+### A few consistent text sizes
+- Text in the Edit and Info panels now comes in a few consistent sizes, and small text is slightly larger.
+- Menus, buttons and other controls across the app follow.
+- The About dialog's font credit names the embedded craft-fonts as one group instead of listing every family, so
+  the dialog fits a short window at the larger text size (issue #5114).
+
+### `library.groups` follows the grid in Recently Added and Recently Deleted
+- In Recently Added the command now returns import-date headings, as the grid shows, and in Recently Deleted it
+  returns none (issue #5926).
+
+### Lens profile corrections for strongly distorting zooms
+- Raws from the Sony E PZ 18-105mm F4 G OSS between about 19 and 24 mm showed "No lens profile found" because the
+  barrel distortion could not be fitted closely enough. A strong distortion now accepts a slightly looser fit, and
+  raws remembered as having no profile are read again when a library opens (#4208).
+
+### Canon RF 24–240mm lens profile corrections at 24 mm
+- A raw taken at 24 mm with the Canon RF24-240mm F4-6.3 IS USM could show "No lens profile found" even with the
+  matching lens database installed, because the distortion and the shading did not fit the correction's error limits
+  at f/4 and f/8. The distortion fit now tries a second fit weighted toward the largest errors (the same fit for all
+  three colour planes), and strong shading that a gain curve cannot follow is kept as the measured attenuation
+  instead. LightCraft retries missed profiles when the original is available. If an automatic profile has only
+  distortion or only shading and the database offers both, it also checks for the missing correction (part of #329).
+- Catalog format 20 stores strong lens shading as attenuation. Older versions can no longer open a library after
+  it has been upgraded to format 20. If LightCraft cannot make the backup, it defers the upgrade and older
+  versions can still open the unchanged library. While the upgrade is deferred, strong shading found automatically
+  waits for it, so the library stays readable by the previous version as far as lens shading goes.
+
+### Highlights adapts to each photo's tonal range (process 18)
+- Highlights now adapts to the photo: on a photo with a wide range from its darkest to its brightest tones it
+  recovers more and reaches further into the upper midtones, and on a flat photo it acts more gently. A zoomed-in
+  view, a preview and an export of the same photo get the same result. A black border or backdrop no longer makes it
+  overreach.
+- Shadows takes its full amount again: process 13 eased it off at large amounts, which on process 18's Lightroom
+  base curve left Shadows +50 and +100 too weak.
+- This is part of rendering process 18: photos you already edited keep their look until you choose Photo ▸ Update to
+  Current Process. See [Highlights relative to the frame's range](hs-range.md).
+
+### A default base curve for camera profiles without one (process 18)
+- A raw developed with an imported camera profile that has no tone curve of its own, such as Adobe Standard, now gets
+  a default base tone curve, applied hue preserving, instead of the tone of the camera's JPEG. Panasonic Lumix S9,
+  S5, S5 II and S5 IIX raws (RW2) have a measured exposure offset; other cameras get the same curve without one, so
+  they can come out a little lighter or darker. This is part of rendering process 18: photos you already edited keep
+  their look until you choose Photo ▸ Update to Current Process. See [The default base curve](default-tone.md).
+
+### Colour Grading wheels reach different tones and spare colours already leaning their way (process 18)
+- The colour grading wheels now tint with a strength and direction that depend on the wheel's hue, reach different
+  tones (the shadows wheel spares the deepest blacks and reaches into the midtones, the global wheel acts most on the
+  midtones), and give less tint to colours that already lean its way, so a warm grade no longer oversaturates warm
+  colours. Blending, Balance and Luminance change with them. This is part of rendering process 18: photos you
+  already edited keep their look until you choose Photo ▸ Update to Current Process. See
+  [Colour Grading](grading-stage.md).
+
+### Colour mixer bands in new places, stronger at large amounts (process 18)
+- Each band of the colour mixer now covers different colours (a red-orange such as skin answers to Orange, Blue
+  reaches further towards aqua and purple), and Hue, Saturation and Luminance act more strongly at large amounts
+  than at small ones. The mixer now works before Whites, as in Lightroom, where it used to come after it. This is part
+  of rendering process 18: photos you already edited keep their look until you choose Photo ▸ Update to Current
+  Process. See [The colour mixer](mixer-stage.md).
+
+### The mouse's Back and Forward buttons go to the previous and next photo
+- The side buttons of a mouse now run Previous Photo and Next Photo, the commands ← and → run by default: Back shows
+  the previous photo and Forward the next one, in Loupe and Develop as in the grids, slideshows and the map. Before,
+  LightCraft ignored them. They keep these commands when the arrow keys are reassigned. Like the arrow keys, they do
+  nothing while a dialog or a text field has the keyboard, and they also do nothing while a menu is open or a drag is
+  under way. Pressed over a slider or another control, they only change the photo: the control under the pointer is
+  left as it was.
+
+### The update prompt's What's new link opens the release notes
+- In the window that offers a new version, the What's new link (and Download, where the update can't install itself)
+  did nothing on the desktop app: they asked egui to open the page, which this build of the app can't do on its own.
+  They now open in your browser, as LightCraft's other links do (issue #3689).
+
+### The People view follows the folder or album you are in
+- People lists the named people and unnamed faces of the photos the view shows: the folder, album, Picks or Recently
+  Added chosen in the sidebar, narrowed by the filter bar (issue #2516). The source's name follows the Named People
+  title. Before, the cards only followed the filter bar and Unnamed faces listed the whole library, so naming the faces
+  of one shoot meant scrolling past everyone else, and Show photos for someone from another shoot gave an empty grid.
+  All Photos, Missing Photos and Recently Deleted list everyone in the library, narrowed by the filter bar, which now
+  narrows Unnamed faces too.
+
+### Convert Negative
+- Photo ▸ Convert Negative renders a scan of a film negative as a positive, with a Simple and an Advanced panel, film
+  presets, film base and gray point selectors, and a choice of whether the measurement balances the scene to grey or keeps its colour. The conversion is part of the photo's edit, so it can be copied
+  to the other frames of a roll, synced, saved in a preset and undone. See [Convert Negative](convert-negative.md).
+- Crop to Frame in the Convert Negative panel finds the exposed frame of the scan, crops to it (turned by up to 10°)
+  and measures the scan again in the same step. The Film holder method reads the holder, the sprocket holes and the
+  standard frame sizes of 35 mm and 120 film (the Film format choice states the format, or Auto detects it) and
+  declines when unsure; the Picture method reads the picture against the film base, for scans with no film structure
+  such as a flatbed scan of one frame. Auto tries the holder first.
+- Convert Negative acts on the selection: every selected frame that is not yet converted, shown and measured is converted and measured on its own scan, in one undo step, and the app says how many frames could not be measured. A frame already converted, shown and measured is left as it is.
+- Copy Settings, Sync and Create Preset list **Negative Measurement** apart from **Convert Negative**, both ticked by default. Pasting the conversion alone keeps each frame's own measurement and measures a frame that has none.
+- **Measure Selection as a Roll** measures the selected frames together and gives every frame that gave pixels that one measurement (`develop.negativeRoll`).
+- The Advanced panel adds Border (how much of each edge the measurement leaves out, measured again when you release the slider), Color Separation, highlight, shadow and mid-tone tints (Hue, Amount and, for highlights and shadows, Reach) and Highlight and Shadow Roll-off. Border is `develop.negative`'s `border`; the others are `negative.*` controls. All are part of the photo's edit, and at their defaults the picture does not change.
+- The catalog format is now version 24 (the new Convert Negative controls). Once this version has opened a library,
+  older versions refuse it, as with every format change.
+- An import that converts a negative (an import preset, a default preset, Auto Import or a sidecar) measures each scan that has no measurement of its own, on the import's worker, and an Auto white balance is worked out on the measured positive. A frame with no tonal range imports converted without a measurement, and the import says so (`notMeasured`).
+
+### Close or group panels from their tool icons
+- Right-click Presets or a tool icon to close its panel or move it into the other panel's tab group.
+  Click the icon to reopen its panel at its saved place.
+
+### Film stock, film camera and film lens
+- Scanned film can record the stock it was shot on, the camera that exposed it and that camera's lens: three fields
+  in the Info panel's new Film group, also for several selected photos at once, with the values already in the library
+  a click away. They are kept in the XMP sidecar, copied with the other metadata, and found by the filter bar, text
+  search and smart album rules.
+- Exports carry the film fields in their XMP, as far as the metadata setting allows: All writes the three, All except
+  camera writes the film stock only, and Copyright and None write none. AVIF files hold no XMP, so they carry no film
+  fields. The export dialog's **Film camera and lens in Exif** option, off by default, writes the film camera and lens
+  as the file's camera model and lens, keeping the scanner's own in the XMP so importing the file again restores it. It
+  works only with the All setting and not for AVIF.
+
+### Lightroom catalogs import into libraries on exFAT drives
+- Importing a Lightroom catalog into a library on an exFAT or FAT drive (or a network share without hard links) no
+  longer fails with "cannot atomically publish archive: Operation not supported": the recovery archive in the
+  library's `Interop` folder is saved another way that still never replaces an existing archive. When the archive
+  can't be saved at all, the import goes on and warns, naming the folder, as documented. An `Interop` folder that can't
+  be written to at all (or is a link) is refused before any photo is imported, naming it, since the import index must
+  be saved there; a failed import-index write now names the file instead of reporting "invalid parameters".
+
+### Background previews wait for the face scan
+- While faces are being found, the background preparation (Settings ▸ Performance) no longer builds the previews of
+  every photo in view at the same time: both decode and develop each photo, and side by side they slowed the scan and
+  the window. A preparation already under way pauses, and the previews are built once the scan is done, also when you
+  are back in the grid by then (issue #5466).
+
+### Show in Folders lands on the photo
+- Photo ▸ Show in Folders, and the same item in a photo's right-click menu, now make that photo the active one in its
+  folder. From a multi-selection that is the photo you right-clicked, and the selected photos in that folder stay
+  selected (issue #3455).
+- The grid and the filmstrip scroll back to the photo, also when its folder was already shown and you had scrolled away
+  (issue #3456).
+- A photo hidden under the top of a collapsed stack is shown: its stack opens (issue #3457).
+- When the filter bar hides the photo in its folder, Show in Folders says so and asks you to clear or change the
+  filter, instead of showing the folder without a word. In the Map view, when its Location Filter hides the photo,
+  the message says so and asks you to set it to None.
+
+### A taller filmstrip
+- Drag the filmstrip's top edge up to make it taller, with bigger thumbnails and easier-to-read stars, as in
+  Lightroom; double-click the edge for the usual height. From the keyboard, Tab to the edge and use Up and Down,
+  Home for the usual height and End for the tallest. LightCraft remembers the height (issue #4110).
+
+### Exports wait their turn
+- Starting an export while another is still running no longer fails with "an export is already running": the new
+  one waits as a "Waiting to export" row in the activity stack and starts as soon as the one before it ends.
+  One that adds to Apple Photos also waits while another import holds Photos. ✕ on a waiting export drops it. Each
+  export uses the photos as they were when you asked for it (issue #2965).
+
+### Report a Bug
+- Help ▸ Report a Bug… (issue #1015), next to Send Feedback…: describe what happened and LightCraft saves a report
+  file with the system info and the logs (up to the last 4 MB of each), shows it in Finder or Explorer, and opens a
+  new GitHub issue in your browser filled in with what happened, the system info and the end of this run's log, for
+  you to check, attach the file to and submit. Your home folder and photo file names are hidden unless you untick the
+  box, and the dialog previews the issue and lists the logs the file takes. LightCraft uploads nothing itself; the
+  issue's text reaches GitHub when its page opens.
+
+### Opening a library says so
+- Choosing a library in File ▸ Open Recent Library, or in the Open Library dialog, now closes the menu and says
+  which library is opening until it is open (issue #2718). A large library used to open with the menu still on
+  screen and no sign of what was happening, so the app looked hung. An error opening it shows as a message.
+
+### Colour labels from a Lightroom in another language
+- Import Lightroom Catalog… and XMP sidecars now keep the colour labels of a Lightroom Classic used in German, French,
+  Spanish or Italian, whose default label set names the colours in that language (`Rot`, `Jaune`, `Verde`, `Viola`…).
+  Before, those photos came in with no label (issue #4560).
+
+### A new sort order or a reshuffle keeps your place
+- Choosing another sort, flipping its direction, pressing Reshuffle or changing the date grouping no longer leaves the
+  grid scrolled to where the photos used to be. If the active photo was on screen, the grid scrolls to wherever it
+  landed (the filmstrip follows it too); if you had scrolled away from it, the grid starts at the top of the new
+  arrangement. Rating or editing a photo under a sort it affects still never moves the scroll position.
+
+## 0.23.0 (2026-12-13)
+
+### Profile XMP files import as profiles
+- A creative profile shipped as an XMP file (`crs:PresetType="Look"`) is now imported as a profile, from Import
+  Profiles and from Import Presets, alone, in a folder or inside a zip pack, instead of becoming a preset that
+  listed its colour table as "not carried over". Its own settings apply at the profile's Amount, and presets of the
+  same pack that name it (by UUID, else by name and group) pick it up in either order. Its colour table applies
+  too, in the table's own colour space and within the Amount range the file allows; a table that is damaged or of a
+  kind not known leaves the profile with its settings, and the import says why in one line (issue #1001).
+- A profile file that also carries local adjustment fields stays a profile; a zip's damaged entry is reported next to
+  what the zip gave; a profile made for one camera is offered for that camera's photos only (and for photos whose
+  camera isn't recorded, which keep the profile they name), Sync, Paste, Auto Sync,
+  presets, importing with a preset and reading a sidecar leave other cameras' photos their own profile and Amount and
+  say how many, and Apply Settings JSON refuses it for another camera's photo as Set Profile does; a photo using such a
+  profile names it in its XMP sidecar; and an export under way keeps its profiles when another library opens.
+- A profile whose file can't be read when the library opens (an offline drive) says so once, in its menu entry and
+  in the profile browser, and gets its colour table back on a later open; colour tables take less memory and no
+  longer make first renders wait on one another.
+
+### The loupe stays smooth in a big library
+- Opening the loupe and stepping through photos no longer freezes the window for seconds in a library of many photos
+  (about 2.4 s at 100,000 photos). The filmstrip and the photos prepared ahead used to copy and search the whole
+  view on every frame, and the first steps started the background preparation (Settings ▸ Performance), which planned
+  every photo in view in one go. They now work on what the filmstrip shows, and the preparation plans a few hundred
+  photos per frame (LRC-PERF-PREP). The "Preparing photos in the background" row shows while they are planned, with no
+  count until the photos are planned and the build starts, and its ✕ stops the planning.
+
+### Broader Whites and parametric curve, hue-preserving tone curves (process 18)
+- Whites now reaches into the upper midtones, and the Highlights, Lights, Darks and Shadows regions of the
+  parametric curve are broader, overlap and add up when several are set. A contrast curve no longer turns orange
+  towards red: the point curve keeps colours' hue, and the red, green and blue curves act on their channel after it.
+  This is rendering process 18: new photos (and Reset) get it, photos you already edited keep their look until you
+  choose Photo ▸ Update to Current Process. See [Whites and the tone curves](curve-stage.md).
+
+### Folders sits right under Albums
+- The sidebar now lists Albums, Folders, Local, By Date and Keywords: the folders your photos were imported from come
+  right after Albums, ahead of Local, which stays the way to browse any folder on this computer. A sidebar still in
+  the previous usual order is moved once, the first time this version opens it, keeping what you hid or folded; one
+  you arranged yourself is left as it is, and a Folders you drag back below Local stays there. Reset Sidebar Sections
+  gives the new order.
+
+### Zoom to 1600 %
+- The detail view now zooms to 1600 % instead of stopping at 800 %: zoom in, pinch, the wheel, the bottom bar's zoom
+  menu (which now offers 800 % and 1600 %) and `view.navigate` all reach it, so you can check single pixels
+  (issue #2652).
+
+### Untouched raws keep their camera's preview
+- A raw you haven't edited that was imported before its camera's white balance moved to Kelvin shows the camera's
+  preview again, as its thumbnail and as the loupe's first picture, instead of a render of the whole raw
+  (issue #4259).
+- A raw whose as-shot white balance LightCraft hasn't read from its file yet no longer counts as edited, and Reset
+  Edits gives it a raw's sharpening, colour noise reduction and Remove Hot Pixels.
+
+### The tool strip's buttons no longer overlap in a short window
+- In a short window or at a large interface zoom, Keywords and Info on the right-hand tool strip were drawn over More
+  and History & Activity, and More could disappear under the Keywords icon. When there isn't room for both groups,
+  Keywords and Info now follow More and the strip scrolls, so every button stays whole and clickable (issue #4711).
+
+### Synchronize Folder after resizing or removing a face box
+- Resizing or removing a face box the detector found, or undoing that, no longer lets Synchronize Folder act on an
+  older scan of the folder: what it does now matches what a fresh scan shows (issue #5160). A manual Detect Faces on
+  a photo of the folder also makes the saved scan out of date, so Synchronize Folder scans the folder again; faces
+  found in the background still leave it current.
+
+### Show in File Manager selects the photos on Linux
+- On Linux, **Show in File Manager** now selects the photo, or every selected photo, in a file manager that offers
+  the freedesktop `FileManager1` service, instead of opening only its folder. Without that service the active photo's
+  folder opens, as before; when the selected photos are in several folders, a message says how many of them that
+  folder doesn't show.
+- The window no longer freezes while the file manager starts or stays open: Show in File Manager, Help ▸ Open Log
+  Folder and **Show in File Manager** on a sidebar folder now run in the background. A sidebar folder now opens itself,
+  not the folder above it. When the folder opener fails within a moment of starting, an error says so; a failure
+  after that is not reported (issue #4652, #4658).
+
+### Setting for how face regions in files are drawn
+- Settings ▸ Import has a new "Face regions in files are drawn on" choice. Some applications draw their face boxes on
+  the photo as stored, before its orientation turns it, but don't say so in a way LightCraft can tell from the box
+  size, so the faces landed beside the people on rotated photos. Choose "The photo as stored, before it is turned"
+  to turn those boxes by the file's orientation; the default still tells from the region size. It applies to photos
+  imported or read again with Read Metadata from File afterwards (`library.xmpPreferences` `regionFrame`, issue #4935).
+
+### Export warns when {album} has no album
+- A Subfolder with `{album}` is left empty while the library isn't showing an album, or when the album's name has
+  nothing usable in a folder name. When `{album}` is all there is, the files go straight into the export folder (with
+  Same folder as original photo, into each original's folder); with other parts (`deliveries/{album}`) the rest of the
+  subfolder still applies. The Export dialog now says so under the field, Export with Previous and Export with Preset
+  say so when the export ends, and `app.export` returns a `warning` (issue #5182).
+
+### Apple ProRAW no longer opens far too dark
+- Apple ProRAW photos you add now start with Profile ▸ Camera local tone mapping on, so they open looking as the
+  iPhone shows them. Apple's tone curve in these files is made to work together with the camera's local tone map;
+  with the map off, the curve alone closed the shadows and midtones, and recent iPhones' ProRAW (JPEG XL compressed)
+  opened about 1.5 stops too dark. Lightroom's default look for ProRAW applies the map as well. Photos already in
+  your library keep their settings: turn the option on in the Profile panel.
+
+### Gradients go where you drag
+- Picking Linear or Radial with the pointer, under Create New Mask or in a mask's Add, Subtract and Intersect menus,
+  no longer drops a gradient at a fixed spot (issue #2311). You drag on the photo, as in Lightroom: a linear gradient
+  runs from the press to the release, a radial one is centred on the press. ⇧ keeps a linear gradient horizontal or
+  vertical and makes a radial one a circle, and ⌥ (Alt) draws a linear one out both ways or a radial one from a
+  corner. Esc puts the tool down, and one Undo removes the drawn gradient. By keyboard, and with L and R, a gradient
+  is still placed at once.
 ### Rights metadata per export
 - Exports from the command line, automation and saved presets can set the creator, copyright notice and status, usage
   terms and copyright URL written into the files, for a client delivery or a publication's credit, without changing the
@@ -63,6 +630,29 @@
   or a neutral starting colour for a camera without one. The ILCE-7M3 frames that showed it now render smooth, though
   darker and cooler than their camera JPEG. Thumbnails and smart previews of affected raws are redrawn.
 
+### Lens profiles are no longer looked up again at every start
+- Opening a library ran "Looking up lens profiles" over the same raws every time, reading every file again (minutes
+  on a large library on a network share), for photos it had already looked up (issue #3767). The quick check that
+  picks the photos only asks whether the lens database knows the lens by name, while the lookup itself is stricter:
+  a Nikon DSLR raw names only its lens's range ("50.0 mm f/1.8"), which matches some maker's profile by name, but its
+  file gets only a profile named exactly by that range. Such a photo found nothing and was picked again at the next
+  start. A lookup that found nothing is now remembered with the database it used, so the photo is read again only
+  when the database changes (a download or update), when Enable Lens Corrections is ticked on it, when an agent asks
+  for every photo (`library.refreshLensProfiles` with `all`), or when its file changed or was replaced (Reload from
+  Disk, relinking, Find Missing Photos, Locate Folder, Convert to DNG).
+- The catalog format is now version 16 (`Photo.lens_checked`, `Op::SetLensChecked`). Once this version has opened a
+  library, older versions refuse it, as with every format change.
+
+### Reload and Locate keep a photo's file facts current
+- Reload from Disk and Locate Missing File now update what the catalog knows about a photo's file from the file
+  itself: whether it is a raw or a rendered image, its file type, its lens data and the As Shot white balance. A raw
+  replaced by a JPEG (or the other way round) no longer keeps the old type, and a photo whose camera was read wrongly
+  at import edits white balance on the right scale. Your edits survive, a lens profile you chose is kept, and
+  locating the same file at a new place keeps a camera or lens name you corrected. Undo restores the facts the photo
+  had before.
+- The catalog format is now version 18 (the file kind of a relink, the stored white balance scale). Once this version
+  has opened a library, older versions refuse it, as with every format change.
+
 ### Renaming one photo of a pair no longer gives it the other's metadata
 - When two photos in the library share a name apart from the extension (a raw and its JPEG, or `IMG_0001.jpg` and
   `IMG_0001.tif`), Rename Photos and Move to Folder now move the shared `IMG_0001.xmp` only with the photo it belongs
@@ -72,6 +662,9 @@
   (issue #4713). Renaming a photo to a name whose shared sidecar another photo in the library comes first for (a raw
   of that name, or else the file whose name sorts first) keeps its edits under its own `<file>.xmp` name rather than
   in that photo's sidecar.
+
+### macOS: the traffic lights are centred on the top bar
+- The red, yellow and green window buttons now sit in the middle of the top bar's height, in line with its buttons and search field. Before, they kept macOS's own title-bar position and sat about 4 points higher. They stay centred when the window is resized, leaves full screen or changes appearance.
 
 ### Skip the update check at startup
 - In Stable, turn off **Check for updates at start** under Settings ▸ General ▸ Startup. Use
@@ -94,6 +687,21 @@
   Photo ▸ Update to Current Process.
 - A source without the curve, including an older offline smart preview, keeps V16 rendering.
 
+### File names sort by their numbers
+- Sorting by File Name now reads the numbers in a name as numbers, so `IMG_2.jpg` comes before `IMG_10.jpg`
+  instead of after it. Letters still ignore case. The import list, Recently Added and Auto-Stack use the same
+  order (#4881).
+
+### JPEG brackets merge in linear light
+- Photo ▸ Photo Merge ▸ HDR… now works out the tone curve the camera applied to JPEG brackets, from the bracket
+  itself, and undoes it before merging, so the frames agree more closely about each part of the scene. It needs
+  the photos' exposure times and a bracket with a range of tones; when the curve can't be worked out, the bracket
+  merges as before and the dialog says why. An HDR panorama's brackets share one curve (#4853).
+
+### Second Window from the toolbar
+- The monitor icon marked **2** in the bottom toolbar opens or closes the second window. It shows whether the
+  window is open and stays in sync with Window ▸ Second Window, its shortcut and the window’s close button.
+
 ### Brush Feather works on strokes (process 16)
 - A brush stroke's edge now fades over the Feather you set. Overlapping dabs used to pile their soft edges up into an
   almost hard one: at Feather 100 and Flow 100, halfway out from a stroke's centre line was 90 % covered, and is
@@ -106,10 +714,82 @@
   three quarters, where it used to cover 90 % and more, and a slow stroke covers the same as a fast one (issue #4045).
   New photos (and Reset) get it; photos you already edited keep their brushes until Photo ▸ Update to Current Process.
 
+### The rating and label keys can be remapped
+- The rating keys 0–5 and the color-label keys 6–9 are now rows of Help ▸ Keyboard Shortcuts: Clear rating, Rate ★ to
+  Rate ★★★★★, and the Red, Yellow, Green and Blue labels. Each starts on its digit and can be given another key like any
+  command, and Photo ▸ Set Rating and Set Color Label show the key each row has. A rating or label moved to another key
+  answers to that key alone; a digit given to another command is taken from its rating or label, and ↺ gives it back.
+  The new key does what the digit did: it rates or labels the selected photos (the active photo in Compare and Survey)
+  and moves on with Auto Advance. Shift with a digit still rates or labels and moves on, and stays a fixed key, listed
+  under Fixed keys.
+
+### The digit row of French AZERTY keyboards
+- On a French AZERTY keyboard the 4 key types `'` (the 8 key of the macOS French layout types `!`), and pressing it
+  without Shift did nothing: the digit shortcuts only knew the digit. These keys now rate and label like the digits,
+  without Shift and without moving on. `-` (the 6 key of a French PC keyboard) stays Decrease Grid Thumbnail Size and
+  `+` (the 1 key of Czech and Slovak keyboards) stays Increase Grid Thumbnail Size; on those layouts give the label or
+  rating another key in Help ▸ Keyboard Shortcuts.
+
 ### The White Balance Selector picks the spot you click on a corrected photo
 - With lens or perspective correction on, the White Balance Selector read the photo's colour at another spot than the
   one under the pointer: the correction moves pixels, and the click wasn't moved back with them. Near the edges of a
   strongly corrected photo that was often the colour next to the one you clicked. It now samples the pixel you click.
+
+### A slow render says so even with the loading message off
+- With View Options' Show message when loading or rendering photos turned off, the loupe now still says "Rendering…"
+  once a render has been on its way for 3 seconds, so the old picture on screen doesn't look like a frozen app. A render
+  that finishes sooner stays quiet, as the setting asks. The same goes for a photo with nothing on screen yet: its
+  centred "Rendering…" appears after 3 seconds. With the message on, nothing changes: it still appears after half a
+  second (at once over an empty canvas).
+
+### Screen readers name filmstrip thumbnails like the grid's and read thumbnails as selectable items
+- A thumbnail in the filmstrip is now named as the grid's cell for the same photo is: the file name, then its rating,
+  flag and color label ("LC01207.JPG, rating 3 of 5, picked"), and it says whether it is selected. It was named with
+  the file name only, so VoiceOver told you less in Detail than in the grid.
+- A thumbnail, in the grid and in the filmstrip, is also a selectable item now, not a check box: on macOS VoiceOver
+  used to say "checked" or "unchecked" for it; it now reports the photos you have selected as selected and the
+  others as not selected.
+
+### Rating and flagging from the right-click menu, and P / U in the Crop panel, follow the culling rules
+- In Compare and Survey, choosing Set Rating or Set Flag from a photo's right-click menu changed every selected
+  photo, and Set Color Label the active photo, which was not always the one you clicked. All three now change only the
+  photo you right-clicked, in the pane or tile and in the filmstrip: choosing one of them on a selected photo there
+  makes it the active one and keeps the selection (opening and closing the menu changes nothing), as the keys,
+  the bottom bar and the Info panel judge the active photo. The three rows now go the way the Photo menu's rows do,
+  so Auto Advance moves on after them, once, as it does after a key; in the grid they still change every selected
+  photo.
+- With the Crop panel open, P (Pick) and U (Unflag) skipped the culling rules in Detail: Auto Advance did
+  not move on. They now behave as with the panel closed. X still swaps the crop's aspect there.
+
+### Lens profiles for compact cameras that name no lens
+- Raws from compact cameras that record no lens name, such as the Canon PowerShot G7 X or the Sony RX100 II, now get
+  their lens profile when the lens database has one for that camera (issue #3855). The lens is built in, so the camera
+  tells which lens it is. Photos already in the library pick it up the next time the library is opened with the lens
+  database installed, when the database is downloaded, or when Enable Lens Corrections is ticked: untouched photos get
+  the correction switched on, edited photos keep their settings. A camera with interchangeable lenses whose file
+  records neither a lens name nor a lens specification still gets no profile, since any lens could have been on it.
+
+### Choose a lens profile by hand
+- When LightCraft finds no lens profile for a raw (the file names no lens, or names it in a way the lens database
+  doesn't know), pick it yourself: Optics ▸ Lens Profile lists the lenses that fit your camera's mount, and typing
+  narrows the list. The photo's Lens field takes the profile's name, and the choice stays when the file is read
+  again (issue #1049).
+
+### Truer colour for hard-to-match raws from cameras with measured colour
+- Some raws, often night shots under coloured LED or neon light, are too hard for LightCraft to match to the camera's
+  own JPEG. Until now they opened with generic colour and could look washed out and shifted in hue: on a Canon EOS
+  R50, a wall lit magenta came out blue-violet. When the camera model has measured colour matrices and no camera profile
+  (the EOS R50 and dozens of other Canon, Nikon, Sony and Fujifilm bodies), these photos can now start from that
+  measured colour, with the brightness and contrast matched to the camera's JPEG when that fit succeeds. Photos whose
+  full colour match to the camera's JPEG already worked are unchanged. Thumbnails and smart previews of affected raws
+  are redrawn.
+
+## 2026-12-02
+
+### Lightroom catalogs with undated photos import again
+- A Lightroom Classic catalog with photos of unknown date (stored as `0000-00-00T00:00:00`) no longer stops the whole
+  import with "not a date". Those photos keep the capture time their file gives them, and the import report lists
+  each one under its warnings (issue #5001).
 
 ## 2026-12-01
 
@@ -151,6 +831,10 @@
   could only select three stars and up (#3311).
 
 ## 0.22.0 (2026-11-28)
+
+### ISO for Panasonic and Leica raws
+- Panasonic and Leica raws (RW2, RWL and the older RAW files) now import with their ISO. Many bodies used to show
+  none (issue #3508). Photos imported earlier get it with Photo ▸ Reload from Disk.
 
 ### Brush Density
 - The brush has a Density slider beside Size, Feather and Flow, as in Lightroom: the most a stroke covers, however
@@ -250,6 +934,12 @@
   (`thumbs/`, `Originals/`, `Smart Previews/`, `Profiles/`, `Interop/`, `denoise/`) are still never read as photos,
   nor is the library reached through a link to it.
 
+### Shorter names in Open Recent Library
+- File ▸ Open Recent Library lists each library by its name instead of its whole folder path, so the menu stays
+  narrow. Two libraries with the same name show just the folders that tell them apart, written like the grid's
+  folder titles (`2025/work`, `2026/work`; `~` for your home folder). The full path is still shown in the launch
+  window's list of recent libraries (issue #4000).
+
 ### Flatpak updates
 - Help ▸ Check for Updates can now reach the release service and update standalone Flatpak bundles.
   This permissions repair must first arrive through your existing host-side update method. Flatpaks
@@ -260,6 +950,21 @@
 - Export Effect Presets… (`mask.exportEffects`) now refuses a path that is a photo's original or its XMP sidecar, as
   the other exports do, and writes the file atomically. It used to write the presets over whatever file it was given,
   and a failed write (a full disk) could leave a cut-off file where an earlier export was.
+
+### A Channel Mixer in the Edit panel
+- The Edit panel has a new Channel Mixer section, above Calibration: three output rows — Red, Green and Blue — each with
+  three sliders saying in per cent how much of each colour goes into it (−200 to +200). It starts neutral, each row taking
+  only its own colour, so existing photos render exactly as before until you move a slider. It is mainly for infrared
+  photography: swap red and blue, or pull down a channel that white balance can't reach (issue #2158). For the usual
+  infrared workflow, click the section's eyedropper and then click foliage — the photo turns neutral there — and press
+  Swap Red and Blue beside it for the classic false-colour look. The spot you click keeps the brightness it has with no
+  mix, whatever mix you start from, and the eyedropper never changes Exposure: when a mix has to be scaled down to fit
+  the sliders, it tells you how much darker the photo came out instead. A spot it can't use (too dark or too
+  saturated) leaves the eyedropper on, so you can click another one straight away. Lightroom has no
+  channel mixer, so these settings travel only with LightCraft.
+- Channel Mixer is its own entry in Copy Settings, Sync Settings and Create Preset, separate from Color Mixer: copying
+  the Color Mixer onto an infrared photo leaves its swap alone. With Auto Sync on, the other selected photos get the
+  whole mixer, never a part of it.
 
 ### Film grain that looks like film (process V7)
 - Grain now comes from a simulated emulsion of crystal layers (after Aurélien Pierre's model): dense, soft and cloudy
@@ -366,6 +1071,23 @@
   process 5: new photos (and Reset) get it, photos you already edited keep their look until you choose Photo ▸ Update
   to Current Process. See [process versions](process-versions.md).
 
+### On macOS, a long job keeps the Mac awake
+- While an export, import, preview build, merge or other job you started is running, the Mac no longer goes to sleep
+  on its own and macOS no longer slows the app down when its window is hidden or minimized. Both end as soon as the
+  last job finishes or is canceled.
+
+### A synchronize canceled at the very end says it finished
+- Canceling Synchronize Folder when it had already handed over its last piece of work still showed "Stopped · Imported N",
+  although every photo had come in. "Stopped" now appears only when something was left undone; a Cancel that
+  arrives too late to stop anything shows the normal result.
+
+### No point added on top of another on the point curve
+- Clicking the point curve's graph level with a point, but away from it, added a second point at the same spot in the
+  input range, and the curve fell off a cliff between the two. A drag already kept a point at least 1 % of the graph
+  from its neighbours (neighbours less than 2 % apart, as in a curve stored before this change or read from a file,
+  leave no room: the dragged point stays midway between them); adding a point now keeps the same distance from every
+  point, so a click or a drag that begins that close to a point adds nothing.
+
 ### The targeted-adjustment button is a plain ring with a dot
 - The Tone Curve's targeted-adjustment button (and the label before the Color Mixer's Hue / Saturation / Luminance
   tabs) drew a ring with a pair of arrows jammed against it, which looked like one blob and sat off-centre in its
@@ -442,6 +1164,13 @@
 - In Survey (N) and Compare (C), ↑ and ↓ now step through the photos on screen, as → and ← do. Before, they ran the
   grid's Photo Below and Photo Above, which selected a single photo, so the survey shrank to that one photo
   (issue #3640).
+
+### The web version no longer offers a Lightroom catalog import it can't do
+- In LightCraft in the browser, File ▸ Import Lightroom Catalog… did nothing when chosen: the browser build can't read a
+  Lightroom catalog and has no dialog to pick one. The item is now greyed out there, as Import from Folder… already
+  is without a folder dialog (the empty library already left the button out). Run any other way (a key you gave it,
+  the command palette, an agent) without a path, it and the folder and tracklog imports and Find Missing Photos… say
+  there is no file or folder dialog instead of doing nothing (issue #3655). The desktop app is unchanged.
 
 ### Lightroom catalogs with a print inside a collection import their collections
 - Lightroom Classic can keep a saved print, book, slideshow or web gallery inside a plain collection, but a
@@ -1062,7 +1791,6 @@
   in a flat area the noise alone decided which. Where neither guess is clearly better it now blends the two, so the
   noise looks like grain. Edges are as sharp as before. Thumbnails and previews that LightCraft rendered from a raw
   are redrawn; the camera's own embedded preview, shown for an unedited raw until its render is ready, is unchanged.
-
 
 ### Tab leaves the name field in New Album, New Smart Album and the name prompts
 - In New Album, New Smart Album, Save Metadata Preset and the other dialogs with one name field, the field has the

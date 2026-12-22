@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use craft::behavior::Proposal;
+use craft::theme::TypeRole;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Shade, Text};
@@ -107,6 +108,9 @@ pub struct MergeTask {
 pub struct MergeState {
     pub preview_task: Option<MergeTask>,
     pub final_task: Option<MergeTask>,
+    /// A cancelled preview whose thread has not ended yet. No new preview starts until it has, so a slider drag never
+    /// has several full-size decodes running at once.
+    pub retiring: Option<MergeTask>,
     /// The latest preview (texture, size, its options, stats) and the latest error.
     pub preview: Option<(egui::TextureHandle, [usize; 2], MergeDialog, Value)>,
     pub preview_pixels: Option<Arc<egui::ColorImage>>,
@@ -130,7 +134,16 @@ pub struct MergeState {
 impl MergeState {
     /// A preview or a merge is running.
     pub fn busy(&self) -> bool {
-        self.preview_task.is_some() || self.final_task.is_some()
+        self.preview_task.is_some() || self.final_task.is_some() || self.retiring.is_some()
+    }
+
+    /// Cancel a preview. It is kept in `retiring` until its thread ends, if that is free; otherwise it is dropped (it
+    /// still stops at its next photo).
+    fn retire(&mut self, t: MergeTask) {
+        t.cancel.store(true, Ordering::Relaxed);
+        if self.retiring.is_none() {
+            self.retiring = Some(t);
+        }
     }
 }
 
@@ -177,7 +190,7 @@ fn set_ids(app: &mut LightcraftApp, ids: Vec<PhotoId>) {
     app.merge.preview_pixels = None;
     app.merge.zoom = None;
     if let Some(t) = app.merge.preview_task.take() {
-        t.cancel.store(true, Ordering::Relaxed);
+        app.merge.retire(t);
     }
 }
 
@@ -201,7 +214,7 @@ pub fn start_final(app: &mut LightcraftApp, opts: &MergeDialog) -> Result<Value,
         return Err("a merge is already running".into());
     }
     if let Some(t) = app.merge.preview_task.take() {
-        t.cancel.store(true, Ordering::Relaxed);
+        app.merge.retire(t);
     }
     let ids = app.merge.ids.clone();
     let mut task = spawn(app, opts, &ids, false)?;
@@ -256,6 +269,13 @@ fn next_in_batch(app: &mut LightcraftApp) -> Result<(), String> {
 
 /// Per frame: keep the preview in sync with the dialog's options, collect finished jobs.
 pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
+    // a cancelled preview is done once its thread has sent its result or gone
+    if let Some(t) = &app.merge.retiring {
+        match t.rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
+            _ => app.merge.retiring = None,
+        }
+    }
     // preview for the open dialog
     let dialog_opts = match &app.ui.dialog {
         Some(crate::state::Dialog::Merge { opts }) => Some(opts.clone()),
@@ -267,24 +287,27 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
             let stale = current != Some(opts) && !last_failed_matches(app, opts);
             if stale {
                 if let Some(t) = app.merge.preview_task.take() {
-                    t.cancel.store(true, Ordering::Relaxed);
+                    app.merge.retire(t);
                 }
-                let ids = app.merge.ids.clone();
-                match spawn(app, opts, &ids, true) {
-                    Ok(t) => {
-                        app.merge.error = None;
-                        app.merge.preview_task = Some(t);
-                    }
-                    Err(e) => {
-                        app.merge.error = Some(e);
-                        app.merge.failed_options = Some((ids, opts.clone()));
+                // the new preview waits for the old one to end, then uses the options the dialog has by then
+                if app.merge.retiring.is_none() {
+                    let ids = app.merge.ids.clone();
+                    match spawn(app, opts, &ids, true) {
+                        Ok(t) => {
+                            app.merge.error = None;
+                            app.merge.preview_task = Some(t);
+                        }
+                        Err(e) => {
+                            app.merge.error = Some(e);
+                            app.merge.failed_options = Some((ids, opts.clone()));
+                        }
                     }
                 }
             }
         }
         None => {
             if let Some(t) = app.merge.preview_task.take() {
-                t.cancel.store(true, Ordering::Relaxed);
+                app.merge.retire(t);
             }
         }
     }
@@ -531,12 +554,21 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                     rect.center_bottom() - egui::vec2(0.0, 14.0),
                     egui::Align2::CENTER_CENTER,
                     crate::i18n::tr_format!("{stage}… {:.0}%", f * 100.0, stage = stage),
-                    t.font(12.0),
+                    crate::theme::Tokens::role(ui, TypeRole::Body),
                     t.text,
                 );
+            } else if app.merge.retiring.is_some() {
+                // A real label, so screen readers hear it; `place` leaves the layout below the preview alone.
+                let at = egui::Rect::from_center_size(rect.center_bottom() - egui::vec2(0.0, 14.0), egui::vec2(rect.width(), 20.0));
+                let text =
+                    egui::RichText::new(crate::i18n::tr("Updating preview…")).font(crate::theme::Tokens::role(ui, TypeRole::Body)).color(t.text);
+                let status = ui.place(at, egui::Label::new(text).selectable(false));
+                if target.is_some() {
+                    crate::widgets::announce_live(&status);
+                }
             }
             if let Some(e) = &app.merge.error {
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, t.font(13.0), t.text);
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, e, crate::theme::Tokens::role(ui, TypeRole::Body), t.text);
             }
             // A previous preview may stay visible while the options change. Only describe
             // inclusions once this preview is current and its replacement has finished.
@@ -556,18 +588,36 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, opts: &mut MergeDialog) 
                     crate::i18n::tr_format!("{} photos · exposures {} EV", ev.len(), ev.join(" / "))
                 };
                 ui.label(egui::RichText::new(txt).color(t.text_dim));
+                if let Some(why) = info["linearReason"].as_str().and_then(linear_notice) {
+                    ui.add(egui::Label::new(egui::RichText::new(why).color(t.caution)).wrap());
+                }
                 if opts.is_pano() {
                     omitted_photos(ui, info);
                 }
             }
         });
-        ui.add_space(12.0);
+        ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.section);
         // Options edit only the dialog draft. Preview invalidation and final merge remain in poll/start_final.
         ui.vertical(|ui| {
             ui.set_width(220.0);
             options(ui, opts, app.merge.ids.len());
         });
     });
+}
+
+/// What the dialog says when JPEG (or other display-encoded) brackets are merged without undoing the camera's tone
+/// curve: `code` is the merge's `linearReason` (`lightcraft_merge::response::Linear::code`).
+fn linear_notice(code: &str) -> Option<&'static str> {
+    Some(crate::i18n::tr(match code {
+        "noExposureTimes" => "Merged without undoing the camera's tone curve: a photo has no exposure time to measure it with.",
+        "sameExposure" => "Merged without undoing the camera's tone curve: the photos have the same exposure, so it can't be measured.",
+        "tooFewSamples" => "Merged without undoing the camera's tone curve: the photos have too few smooth areas to measure it.",
+        "tooFewLevels" => "Merged without undoing the camera's tone curve: the photos cover too few tones to measure it.",
+        "noFit" => "Merged without undoing the camera's tone curve: it could not be measured.",
+        "noGain" => "Merged without undoing the camera's tone curve: the photos show no clear curve to undo.",
+        "mixed" => "Merged without undoing the camera's tone curve: only some positions are JPEG brackets, and one curve can't serve them all.",
+        _ => return None,
+    }))
 }
 
 /// Both layout systems can measure speculatively. Never publish automation hits or draft edits then.
@@ -620,6 +670,7 @@ fn choices(ui: &mut egui::Ui, id: &str, label: &str, options: &[(&str, &str)], v
 
 /// Only the draft is written here: no preference save, merge job, selection or file operation.
 fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, photo_count: usize) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let mut draft = opts.clone();
     if draft.is_pano() {
         choices(
@@ -630,14 +681,14 @@ fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, photo_count: usize) {
             &mut draft.projection,
             false,
         );
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         let mut warp = draft.boundary_warp;
         if num(ui, &BOUNDARY_WARP, &mut warp) {
             draft.boundary_warp = warp.round();
         }
         check(ui, "check:merge.fillEdges", "Fill Edges", &mut draft.fill_edges, true);
         check(ui, "check:merge.autoCrop", "Auto Crop", &mut draft.auto_crop, true);
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
     }
     if draft.is_hdr() {
         check(ui, "check:merge.align", "Auto Align", &mut draft.align, true);
@@ -659,11 +710,11 @@ fn options(ui: &mut egui::Ui, opts: &mut MergeDialog, photo_count: usize) {
                 draft.bracket = bracket.round() as u32;
             }
         }
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
     }
     check(ui, "check:merge.autoSettings", "Auto Settings", &mut draft.auto_settings, true);
     check(ui, "check:merge.stack", "Create Stack", &mut draft.stack, true);
-    ui.add_space(8.0);
+    ui.add_space(gap.item);
     Text::new(crate::i18n::tr_format!("{} photos", photo_count)).shade(Shade::Muted).show(ui);
     if !measuring(ui) {
         *opts = draft;

@@ -43,7 +43,16 @@ pub struct QuickJob {
     /// The original's path and the check of whether it is online only: then only kept pictures answer (the cached
     /// renders and a kept embedded preview) and the file is never read ([`RenderJob::cache_only`]).
     pub cache_only: Option<(super::render::CacheOnly, String)>,
+    /// LightCraft's own view render to match an embedded preview's tone and colour to (the loupe's
+    /// full-size camera JPEG, issue #5629): (cache, key, the original's key when that one is salted
+    /// for an offline Smart Preview). Applied to the picture shown, never to a copy kept in
+    /// [`Self::embedded_cache`].
+    pub tone_reference: Option<(Arc<PreviewCache>, Hash128, Option<Hash128>)>,
 }
+
+/// A [`QuickJob::tone_reference`] job's failure: the render to match the camera JPEG to is not
+/// kept (or is of another shape), so nothing is shown rather than the camera's own look.
+const NO_TONE_REFERENCE: &str = "no render to match the camera preview to";
 
 impl QuickJob {
     /// The stand-in, from the first source that has one. A panic inside is this job's failure
@@ -123,6 +132,17 @@ impl QuickJob {
             };
             if let Some(image) = image {
                 if self.minimum_embedded_edge.is_none_or(|minimum| image.width.max(image.height) >= minimum) {
+                    let mut image = image;
+                    // asked to match LightCraft's render: without one to match (or of another
+                    // shape) the camera's own look must not show over it (issue #5629)
+                    if let Some((cache, key, original)) = &self.tone_reference {
+                        // (the original's render first, as the loupe's cached view takes it)
+                        let reference = original.and_then(|k| cache.get(k)).or_else(|| cache.get(*key));
+                        let matched = reference.is_some_and(|reference| super::tone_match::match_tone(&mut image, &reference));
+                        if !matched {
+                            return done(Err(NO_TONE_REFERENCE.into()), None);
+                        }
+                    }
                     return done(rendered(image), Some(QuickSource::Embedded));
                 }
                 embedded_fallback = Some(image);
@@ -146,17 +166,17 @@ pub(super) fn embedded_thumb_key(k: Hash128) -> Hash128 {
     Hasher128::new().str("embedded-thumb").u64((k.0 >> 64) as u64).u64(k.0 as u64).finish()
 }
 
-/// ORF decoding changed when compressed sensor support was withdrawn. Keep its old renders
-/// out even before catalog rechecking finishes, and distinguish sensor from preview-only
-/// pixels after Reload. Other formats keep their existing keys. This is deliberately not
-/// part of `content_key`: smart previews and denoise products identify the original file.
-pub(super) fn decoder_key(p: &Photo) -> u64 {
+/// ORF sensor decoding now comes from the shared implementation. Exclude older renders even
+/// before catalog rechecking finishes, and distinguish sensor from preview-only pixels after
+/// Reload. Other formats keep their existing keys. This is deliberately not
+/// part of `content_key`: source-file and denoise identities stay stable across decoder changes.
+pub(crate) fn decoder_key(p: &Photo) -> u64 {
     if !p.format.eq_ignore_ascii_case("ORF") {
         return 0;
     }
     // Spread the status bit: this salt is XORed with frontend dimensions, so adjacent
     // integers could cancel a small resize occurring at the same time as a recheck.
-    let h = Hasher128::new().str("orf-withdrawal-v1").u64(u64::from(p.preview_only.is_some())).finish();
+    let h = Hasher128::new().str(lightcraft_raw::ORF_DECODER_VERSION).u64(u64::from(p.preview_only.is_some())).finish();
     ((h.0 as u64) ^ ((h.0 >> 64) as u64)) | 1
 }
 
@@ -170,6 +190,9 @@ pub fn source_identity(p: &Photo) -> Hash128 {
     let decoder = decoder_key(p);
     if decoder != 0 {
         k.str("decoder").u64(decoder);
+    }
+    if let Some(raw) = crate::smart::raw_interpretation(p) {
+        k.str("raw-interpretation").u64(u64::from(raw));
     }
     let lens = lens_key(p);
     if lens != 0 {
@@ -197,7 +220,7 @@ pub fn content_key(p: &Photo) -> String {
 /// key covers, so it adds nothing and existing thumbnails stay valid.)
 pub fn lens_key(p: &Photo) -> u64 {
     match &p.embedded_lens {
-        Some(l) if l.source == lightcraft_develop::LensSource::Database => {
+        Some(l) if l.source.from_database() => {
             let k = Hasher128::new().str("lens").str(&format!("{l:?}")).finish();
             (k.0 as u64) ^ ((k.0 >> 64) as u64) | 1
         }
@@ -213,7 +236,8 @@ pub fn source_info(p: &Photo) -> SourceInfo {
     }
     // the thumbnail and preview levels are smaller copies: noise reduction works in the original's pixels (#960)
     let native_long = Some(p.width.max(p.height) as usize).filter(|&n| n > 0);
-    SourceInfo { native_long, ..header_info(p) }
+    let native_size = (p.width > 0 && p.height > 0).then_some((p.width as usize, p.height as usize));
+    SourceInfo { native_long, native_size, ..header_info(p) }
 }
 
 fn header_info(p: &Photo) -> SourceInfo {

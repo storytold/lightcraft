@@ -15,6 +15,7 @@ pub mod histogram;
 pub mod morph;
 pub mod resample;
 pub mod sample;
+pub mod scope;
 
 pub use histogram::{HdrBins, Histogram};
 

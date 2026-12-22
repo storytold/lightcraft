@@ -9,7 +9,47 @@
 
 /// The content an older hash stands for: a Duplicate's own hash is the original's plus `:dup<id>`.
 pub(crate) fn base_hash(h: &str) -> &str {
-    h.split(':').next().unwrap_or(h)
+    // (at the suffix, not at any ':': a probe may give a Windows path as a hash, and no two of those are alike)
+    h.split_once(":dup").map_or(h, |(hash, _)| hash)
+}
+
+/// Whether a recorded content string is a SHA-256 (64 hex digits) rather than the older hash (32). Restore, the DNG
+/// conversions and their aliases ([`lightcraft_catalog::Photo::dng_origin`]) keep a content as one string of either
+/// kind.
+pub(crate) fn is_sha256(key: &str) -> bool {
+    lightcraft_catalog::is_sha256(key)
+}
+
+/// The one string photo `p`'s content is recorded as: its SHA-256, else its older hash.
+pub(crate) fn recorded(p: &lightcraft_catalog::Photo) -> Option<&str> {
+    p.sha256.as_deref().or_else(|| p.content_hash.as_deref().map(base_hash).filter(|h| !h.is_empty()))
+}
+
+/// The string photo `p` is indexed under for matching files: [`recorded`], but with the older hash as it is stored, so
+/// that a Duplicate's `:dup<id>` one matches no file.
+pub(crate) fn indexed(p: &lightcraft_catalog::Photo) -> Option<&str> {
+    p.sha256.as_deref().or(p.content_hash.as_deref())
+}
+
+/// The one string to record for a file just read.
+pub(crate) fn key_of(info: &crate::media::ProbeInfo) -> Option<&str> {
+    info.sha256.as_deref().or(info.content_hash.as_deref())
+}
+
+/// Every string a file just read may be found under.
+pub(crate) fn keys_of(info: &crate::media::ProbeInfo) -> impl Iterator<Item = &str> {
+    [info.sha256.as_deref(), info.content_hash.as_deref()].into_iter().flatten()
+}
+
+/// Whether the file read as `info` has the content recorded as `key`.
+pub(crate) fn file_is(info: &crate::media::ProbeInfo, key: &str) -> bool {
+    Id::of_key(key).same(Id::of_file(info))
+}
+
+/// Whether the file read as `info` is the content on record for `p`; `None` when nothing is known of one of them.
+pub(crate) fn same_content(p: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> Option<bool> {
+    let (was, now) = (Id::of(p), Id::of_file(info));
+    (was.is_known() && now.is_known()).then(|| was.same(now))
 }
 
 /// What a content is known by: its SHA-256, the older hash, or both.
@@ -22,6 +62,10 @@ pub(crate) struct Id<'a> {
 impl<'a> Id<'a> {
     pub fn new(hash: Option<&'a str>, sha256: Option<&'a str>) -> Self {
         Id { sha256, hash: hash.map(base_hash) }
+    }
+    /// The content one recorded string stands for ([`is_sha256`]).
+    pub fn of_key(key: &'a str) -> Self {
+        if is_sha256(key) { Id::new(None, Some(key)) } else { Id::new(Some(key), None) }
     }
     pub fn of(p: &'a lightcraft_catalog::Photo) -> Self {
         Id::new(p.content_hash.as_deref(), p.sha256.as_deref())
@@ -44,55 +88,6 @@ impl<'a> Id<'a> {
     }
 }
 
-/// Who has each content ([`Id::same`]).
-#[derive(Debug)]
-pub(crate) struct Known<V> {
-    by_sha256: std::collections::HashMap<String, V>,
-    /// (who, whether a SHA-256 is known for it too: such a content is found by this hash only by one that has none)
-    by_hash: std::collections::HashMap<String, Vec<(V, bool)>>,
-}
-
-impl<V> Default for Known<V> {
-    fn default() -> Self {
-        Known { by_sha256: Default::default(), by_hash: Default::default() }
-    }
-}
-
-impl<V: Copy> Known<V> {
-    /// Who has the content `id`.
-    pub fn get(&self, id: Id<'_>) -> Option<V> {
-        if let Some(who) = id.sha256.and_then(|s| self.by_sha256.get(s)) {
-            return Some(*who);
-        }
-        let with_hash = self.by_hash.get(id.hash?)?;
-        with_hash.iter().find(|(_, has_sha256)| !(*has_sha256 && id.sha256.is_some())).map(|(who, _)| *who)
-    }
-    /// `who` has the content `id` now (in place of who had it).
-    pub fn insert(&mut self, id: Id<'_>, who: V) {
-        if let Some(s) = id.sha256 {
-            self.by_sha256.insert(s.to_string(), who);
-        }
-        if let Some(h) = id.hash {
-            let entry = (who, id.sha256.is_some());
-            let with_hash = self.by_hash.entry(h.to_string()).or_default();
-            // (contents with one older hash and a SHA-256 each are told apart by `by_sha256`; here, the last stands)
-            match with_hash.iter_mut().find(|(_, has_sha256)| *has_sha256 == entry.1) {
-                Some(had) => *had = entry,
-                None => with_hash.push(entry),
-            }
-        }
-    }
-    /// How many contents are known.
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.by_sha256.len() + self.by_hash.values().flatten().filter(|(_, has_sha256)| !has_sha256).count()
-    }
-    #[cfg(test)]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,21 +103,12 @@ mod tests {
         assert!(id(None, Some(&a)).same(id(None, Some(&a))) && !id(None, Some(&a)).same(id(None, Some(&b))));
         // a file made to have the older hash of another is another content
         assert!(!id(Some("11"), Some(&a)).same(id(Some("11"), Some(&b))));
-        let c = "c".repeat(64);
         assert!(id(Some("22"), Some(&a)).same(id(Some("11"), Some(&a))), "the SHA-256 decides where both have one");
+        // only the `:dup<id>` suffix is set aside: a ':' elsewhere tells two hashes apart
+        assert!(!id(Some(r"C:\a"), None).same(id(Some(r"C:\b"), None)));
         // a photo catalogued before the SHA-256 was kept: by the older hash, a Duplicate's `:dup<id>` aside
         assert!(id(Some("11:dup7"), None).same(id(Some("11"), Some(&a))) && !id(Some("11"), None).same(id(Some("22"), None)));
         assert!(!id(Some("11"), None).same(id(None, Some(&a))), "never across the two");
         assert!(!id(None, None).same(id(None, None)));
-
-        let mut known: Known<u64> = Known::default();
-        known.insert(id(Some("11"), None), 1);
-        known.insert(id(None, Some(&a)), 2);
-        assert_eq!((known.get(id(Some("11"), Some(&b))), known.get(id(None, Some(&a))), known.get(id(None, Some(&b)))), (Some(1), Some(2), None));
-        assert_eq!(known.get(id(Some("11"), None)), Some(1));
-        // a content known by both is found by either, but by the older hash only by a content with no SHA-256
-        known.insert(id(Some("33"), Some(&b)), 3);
-        assert_eq!((known.get(id(Some("33"), None)), known.get(id(None, Some(&b))), known.get(id(Some("33"), Some(&c)))), (Some(3), Some(3), None));
-        assert_eq!(known.len(), 3);
     }
 }

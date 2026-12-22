@@ -469,6 +469,13 @@ fn finish(s: &mut Session, ids: &[PhotoId]) -> u64 {
             Ok(n) => {
                 named.push(n);
                 clears.push(Op::SetHashes { id: old.id, content_hash: None, sha256: old.sha256.clone() });
+                // a converted DNG's record of its raw names the DNG too: by the SHA-256 now, or the raw would no
+                // longer be known as imported (the raw keeps the hash it was recorded under: it isn't read)
+                if let (Some(origin), Some(older), Some(sha256)) = (&old.dng_origin, &old.content_hash, &old.sha256)
+                    && origin.1 == *older
+                {
+                    clears.push(Op::SetDngOrigin { id: old.id, origin: Some(Box::new((origin.0.clone(), sha256.clone()))) });
+                }
             }
             // (it keeps both hashes, and the next run takes it up here)
             Err(e) => log::warn!("content hashes: {} stays on its older hash: {e}", old.file_name),

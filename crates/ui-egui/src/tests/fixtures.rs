@@ -47,6 +47,11 @@ impl SyntheticLibrary {
         SyntheticLibrary { dir, photos, size }
     }
 
+    /// The fixture's photo files, in name order.
+    pub(crate) fn paths(&self) -> &[PathBuf] {
+        &self.photos
+    }
+
     /// A fresh folder for `tag` whose one photo, `a.png` (64×48), has `pixel(x, y)` at `(x, y)`.
     pub(crate) fn with_image(tag: &str, pixel: impl Fn(usize, usize) -> [u8; 4]) -> SyntheticLibrary {
         let lib = SyntheticLibrary::new(tag);
@@ -79,6 +84,17 @@ impl SyntheticLibrary {
         if let Some(first) = ids.first() {
             session.selection = lightcraft_engine::Selection::single(*first);
         }
+        LightcraftApp::new(session, Services { png: None, ..Default::default() })
+    }
+
+    /// The app of a library on disk (`lib` in the fixture's folder) with the fixture photos
+    /// imported: for what only a library on disk does (previews built into its cache, preferences
+    /// saved with it). Stop what it started in the background before the fixture is dropped.
+    pub(crate) fn on_disk_app(&self) -> LightcraftApp {
+        let mut session = lightcraft_engine::Session::new().with_fs();
+        session.open_library(self.dir.join("lib"), false).unwrap();
+        let paths: Vec<String> = self.photos.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        session.execute("library.import", &serde_json::json!({"paths": paths})).unwrap();
         LightcraftApp::new(session, Services { png: None, ..Default::default() })
     }
 }

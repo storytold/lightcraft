@@ -77,6 +77,19 @@ impl FakeFs {
             if self.ci { folded_path(&f) == folded_path(&p) } else { f == p }
         })
     }
+    fn rename_entry(&self, a: &Path, b: &Path, respell: bool) -> std::io::Result<()> {
+        let nth = self.renames.get();
+        self.renames.set(nth + 1);
+        if self.fail_renames.borrow().contains(&nth) || self.fail.borrow().iter().any(|f| Self::norm(a).contains(&f.replace('\\', "/"))) {
+            return Err(std::io::Error::other("injected failure"));
+        }
+        if self.exists(b) && !(respell && self.same_file(a, b)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists"));
+        }
+        let i = self.idx(a).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))?;
+        self.files.borrow_mut()[i].0 = Self::norm(b);
+        Ok(())
+    }
     /// The listing: (exact path, contents), sorted.
     pub fn listing(&self) -> Vec<(String, String)> {
         let mut v: Vec<_> = self.files.borrow().iter().map(|(p, c)| (p.replace('\\', "/"), String::from_utf8_lossy(c).to_string())).collect();
@@ -100,17 +113,10 @@ impl MoveFs for FakeFs {
         self.idx(a).is_some() && self.idx(a) == self.idx(b)
     }
     fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
-        let nth = self.renames.get();
-        self.renames.set(nth + 1);
-        if self.fail_renames.borrow().contains(&nth) || self.fail.borrow().iter().any(|f| Self::norm(a).contains(&f.replace('\\', "/"))) {
-            return Err(std::io::Error::other("injected failure"));
-        }
-        if self.exists(b) {
-            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists"));
-        }
-        let i = self.idx(a).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))?;
-        self.files.borrow_mut()[i].0 = Self::norm(b);
-        Ok(())
+        self.rename_entry(a, b, false)
+    }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        self.rename_entry(a, b, true)
     }
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         if self.fail.borrow().iter().any(|f| Self::norm(a).contains(&f.replace('\\', "/"))) {
@@ -319,7 +325,7 @@ fn case_only_renames_never_replace_another_file() {
     move_file_with(&fs, "/p/IMG_2.JPG", "/p/img_2.JPG").unwrap();
     assert_eq!(fs.listing(), vec![("/p/img_2.JPG".into(), "x".into())]);
 
-    // case-insensitive: the "existing" target is the photo itself → renamed via a temp name
+    // case-insensitive: the "existing" target is the photo itself → renamed in one step
     let fs = FakeFs::new(true, &[("/p/IMG_1.JPG", "first"), ("/p/IMG_1.xmp", "sc1")]);
     let mut s = Session::new();
     s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/IMG_1.JPG")) }).unwrap();
@@ -1141,6 +1147,12 @@ impl MoveFs for Refuse {
         }
         RealFs.rename_no_replace(a, b)
     }
+    fn respell(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+        if self.renames.iter().any(|p| p == a) {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "injected failure"));
+        }
+        RealFs.respell(a, b)
+    }
     fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
         RealFs.copy_no_replace(a, b)
     }
@@ -1370,62 +1382,10 @@ fn case_only_rename_on_disk() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The automation help and the command descriptions list every token, with the examples
+/// craft-naming computes (the token engine's own tests are in craft-naming).
 #[test]
-fn folder_templates_stay_inside_the_destination() {
-    let mut p = sample_photo();
-    assert_eq!(expand_folder("{date:%Y}/{date:%Y%m%d}", &p, 1), vec!["2026", "20260114"]);
-    assert_eq!(expand_folder("{date:%Y}\\{date:%Y-%m}", &p, 1), vec!["2026", "2026-01"], "backslash separates too");
-    assert_eq!(expand_folder("{date:%Y}/{date:%B}", &p, 1), vec!["2026", "January"]);
-    assert_eq!(expand_folder("{date:%Y}/{date:%m %b}", &p, 1), vec!["2026", "01 Jan"]);
-    // metadata can't add levels or climb out
-    p.meta.camera = "../../etc/x".into();
-    p.meta.title = "..".into();
-    assert_eq!(expand_folder("{camera}/{title}/{date:%Y}", &p, 1), vec!["-..-etc-x", "unknown", "2026"]);
-    p.meta.camera = "C:\\Windows".into();
-    assert_eq!(expand_folder("{camera}", &p, 1), vec!["C--Windows"]);
-    // missing metadata → `unknown`; missing capture time → the import time
-    p.meta.camera.clear();
-    p.captured = None;
-    assert_eq!(expand_folder("{camera}//{date:%Y%m%d}", &p, 1), vec!["unknown", "20260120"]);
-    for bad in ["", "  ", "/abs/{date}", "\\\\server\\x", "C:/x", "c:x", "~/x", "../{date}", "{date}/../x", "a/./b", "{date:%Y}/.."] {
-        assert!(folder_template_error(bad).is_some(), "{bad:?} should be rejected");
-    }
-    for ok in ["{date:%Y}/{date:%Y%m%d}", "Trips/{camera}", "{date}", "a//b"] {
-        assert_eq!(folder_template_error(ok), None, "{ok:?}");
-    }
-    // even unchecked, rejected levels are skipped rather than followed
-    assert_eq!(expand_folder("/../{date:%Y}/./x", &p, 1), vec!["2026", "x"]);
-}
-
-/// The help lists exactly what `expand_tokens` understands: every listed tag (and alias) is
-/// replaced, never left literal, and the help's examples match the documented behaviour.
-#[test]
-fn token_help_matches_the_implementation() {
-    let p = sample_photo();
-    for t in TOKENS {
-        for tag in std::iter::once(&t.tag).chain(t.aliases) {
-            let v = expand_tokens(tag, &p, 1, 1);
-            assert!(!v.contains('{'), "{tag} is not a known token (expanded to {v:?})");
-            assert!(!v.is_empty(), "{tag}: the sample photo should give an example");
-        }
-    }
-    assert_eq!(token_example("{seq:3}"), "001");
-    assert_eq!(token_example("{date}"), "20260114");
-    assert_eq!(token_example("{date:%Y%m%d_%H%M%S}"), "20260114_055848");
-    assert_eq!(token_example("{ext}"), "CR3");
-    assert_eq!(expand("{date:%Y%m%d_%H%M%S}_{seq:3}", &p, 1), "20260114_055848_001.CR3");
-    for (d, _) in DATE_DIRECTIVES {
-        let v = format_date("2026-01-14T05:58:48", d);
-        assert!(!v.contains('%') || *d == "%%", "{d} is not a known directive");
-    }
-    assert_eq!(format_date("2026-09-30T14:05:00", "%B %b"), "September Sep");
-    assert_eq!(format_date("2026-12-01T00:00:00", "%d %B %Y"), "01 December 2026");
-    // a month that isn't 01–12 gives no name instead of panicking
-    for bad in ["2026-00-01", "2026-13-01", "2026-x", "", "2026-é1-01"] {
-        assert_eq!(format_date(bad, "%B|%b"), "|", "{bad:?}");
-    }
-    assert_eq!(unknown_tokens("{date}_{camra}-{seq:2}{x}{camra}"), vec!["{camra}".to_string(), "{x}".to_string()]);
-    assert!(unknown_tokens("{name}{ext}{date:%Y}").is_empty());
+fn token_help_json_and_command_descriptions_list_every_token() {
     let json = token_help_json();
     assert_eq!(json["tokens"].as_array().unwrap().len(), TOKENS.len());
     assert_eq!(json["tokens"][0]["example"], "IMG_0042");
@@ -1438,38 +1398,28 @@ fn token_help_matches_the_implementation() {
     }
 }
 
+/// Each photo field reaches its token: the folder of a file source (none for a demo photo), the
+/// capture time with the import time as fallback, the metadata and the rating.
 #[test]
-fn templates() {
-    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "IMG_0042.CR2", "CR2", 1, 1, "2026-01-01T00:00:00");
-    p.captured = Some("2026-09-30T14:05:09".into());
-    p.meta.camera = "Model X/2".into();
-    p.meta.title = "Sunset: beach".into();
-    assert_eq!(expand("{name}", &p, 1), "IMG_0042.CR2");
-    assert_eq!(expand("Trip-{seq:3}", &p, 7), "Trip-007.CR2");
-    assert_eq!(expand("{date}_{name}", &p, 1), "20260930_IMG_0042.CR2");
-    assert_eq!(expand("{date:%Y-%m-%d %H.%M.%S}", &p, 1), "2026-09-30 14.05.09.CR2");
-    assert_eq!(expand("{camera} {title}", &p, 1), "Model X-2 Sunset- beach.CR2");
-    assert_eq!(expand("{unknown}-{seq}", &p, 12), "{unknown}-12.CR2");
-    assert_eq!(expand("  ", &p, 1), "IMG_0042.CR2", "empty template keeps the name");
-    assert_eq!(expand("../{name}", &p, 1), "-IMG_0042.CR2", "no path components");
-}
-
-#[test]
-fn number_folder_and_metadata_tokens() {
+fn photo_fields_reach_their_tokens() {
     let path = std::path::Path::new("shoots").join("2026-09 Coast").join("DSC_0815.NEF");
     let mut p = Photo::new(PhotoId(1), Source::File { path: path.to_string_lossy().into() }, "DSC_0815.NEF", "NEF", 1, 1, "2026-01-01T00:00:00");
+    p.captured = Some("2026-09-30T14:05:09".into());
+    p.meta.camera = "Model X/2".into();
     p.meta.lens = "24-70mm F2.8".into();
     p.meta.iso = Some(400);
+    p.meta.title = "Sunset: beach".into();
     p.meta.creator = "A. Person".into();
     p.rating = 4;
-    assert_eq!(expand("{folder}_{num}", &p, 1), "2026-09 Coast_0815.NEF");
+    assert_eq!(expand("{folder}_{num}_{date}", &p, 1), "2026-09 Coast_0815_20260930.NEF");
+    assert_eq!(expand("{camera} {title}", &p, 1), "Model X-2 Sunset- beach.NEF");
     assert_eq!(expand("{rating}star-{iso}-{lens}-{creator}", &p, 1), "4star-400-24-70mm F2.8-A. Person.NEF");
-    // no number at the end of the name / no folder: empty
-    p.file_name = "beach.NEF".into();
+    assert_eq!(expand_folder("{date:%Y}/{camera}", &p, 1), vec!["2026", "Model X-2"]);
+    // no capture time: the import time; a demo photo has no folder
+    p.captured = None;
     p.source = Source::Demo { scene: 0 };
-    assert_eq!(expand("{folder}{name}{num}", &p, 1), "beach.NEF");
-    // a bare {seq} is padded to the caller's width
-    assert_eq!(expand_tokens("{seq}|{seq:2}", &p, 7, 3), "007|07");
+    assert_eq!(expand_tokens("{folder}{date}", &p, 7, 3), "20260101");
+    assert_eq!(expand_tokens("{seq}", &p, 7, 3), "007", "a bare {{seq}} is padded to the caller's width");
 }
 
 /// Many photos wanting one name take its suffixes in order without each starting over at the bare name.
@@ -1506,13 +1456,294 @@ fn photos_sharing_a_target_name_do_not_rescan_the_suffixes_already_claimed() {
     assert!(checks.get() <= 3 * 300, "{} disk checks", checks.get());
 }
 
-/// A token repeated many times with a long value is cut at the expansion cap, not multiplied into gigabytes.
 #[test]
-fn token_expansion_stops_at_the_output_cap() {
-    let mut p = sample_photo();
-    p.meta.title = "é".repeat(100_000);
-    let out = expand_tokens(&"{title}".repeat(10_000), &p, 1, 1);
-    assert!(out.len() <= tokens::MAX_EXPANDED_BYTES && out.len() > tokens::MAX_EXPANDED_BYTES - 2, "{}", out.len());
-    p.meta.title = "Harbour".into();
-    assert_eq!(expand_tokens("a-{title}-b", &p, 1, 1), "a-Harbour-b", "ordinary templates are unchanged");
+fn arriving_raw_cannot_take_a_jpegs_existing_stem_packet() {
+    let root = crate::tests_xmp::temp_dir("arriving-raw-stem");
+    for (name, bytes) in [("a.dng", "raw"), ("b.jpg", "jpeg"), ("b.xmp", "jpeg edits")] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    let mut s = Session::new();
+    for (id, name) in [(1, "a.dng"), (2, "b.jpg")] {
+        let mut photo = file_photo(id, &root.join(name).to_string_lossy());
+        if id == 1 {
+            photo.kind = lightcraft_catalog::MediaKind::Raw;
+        }
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    let before = files_under(&root);
+    s.execute("library.select", &serde_json::json!({"ids":[1],"active":1})).unwrap();
+    let error = s.execute("photo.rename", &serde_json::json!({"ids": [1], "template": "b"})).unwrap_err();
+    assert!(error.to_string().contains("another photo's XMP sidecar"), "{error}");
+    assert_eq!(files_under(&root), before);
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().file_name, "a.dng");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn tiff_renamed_beside_a_jpeg_keeps_its_packet_across_undo_and_redo() {
+    for existing in [false, true] {
+        let root = crate::tests_xmp::temp_dir(if existing { "tiff-beside-edited-jpeg" } else { "tiff-beside-jpeg" });
+        for (name, bytes) in [("a.tif", "tiff"), ("a.xmp", "tiff edits"), ("b.jpg", "jpeg")] {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        if existing {
+            std::fs::write(root.join("b.xmp"), "jpeg edits").unwrap();
+        }
+        let mut s = Session::new();
+        for (id, name) in [(1, "a.tif"), (2, "b.jpg")] {
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(id, &root.join(name).to_string_lossy())) }).unwrap();
+        }
+        let before = files_under(&root);
+        s.execute("library.select", &serde_json::json!({"ids":[1],"active":1})).unwrap();
+        s.execute("photo.rename", &serde_json::json!({"ids":[1],"template":"b"})).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("b.tif.xmp")).unwrap(), "tiff edits");
+        assert_eq!(std::fs::read_to_string(root.join("b.xmp")).ok().as_deref(), existing.then_some("jpeg edits"));
+        assert!(!root.join("a.xmp").exists());
+        let after = files_under(&root);
+        s.execute("edit.undo", &serde_json::json!({})).unwrap();
+        assert_eq!(files_under(&root), before);
+        s.execute("edit.redo", &serde_json::json!({})).unwrap();
+        assert_eq!(files_under(&root), after);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn an_arriving_raw_can_follow_a_departing_stem_owner_in_a_batch() {
+    for blocked in [false, true] {
+        let root = crate::tests_xmp::temp_dir(if blocked { "departing-stem-blocked" } else { "departing-stem-free" });
+        let mut s = Session::new();
+        for (id, name, title) in [(1, "b.dng", "c"), (2, "a.cr3", "b"), (3, "b.jpg", "")] {
+            std::fs::write(root.join(name), name).unwrap();
+            let mut p = file_photo(id, &root.join(name).to_string_lossy());
+            if id != 3 {
+                p.kind = lightcraft_catalog::MediaKind::Raw;
+            }
+            p.meta.title = title.into();
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        }
+        std::fs::write(root.join("b.xmp"), "DNG edits").unwrap();
+        if blocked {
+            std::fs::write(root.join("c.xmp"), "existing packet").unwrap();
+        }
+        let before = files_under(&root);
+        s.execute("library.select", &serde_json::json!({"ids":[1,2],"active":1})).unwrap();
+        let result = s.execute("photo.rename", &serde_json::json!({"ids":[1,2],"template":"{title}"}));
+        if blocked {
+            assert!(result.unwrap_err().to_string().contains("another photo's XMP sidecar"));
+            assert_eq!(files_under(&root), before);
+        } else {
+            result.unwrap();
+            assert!(root.join("c.dng").is_file() && root.join("b.cr3").is_file());
+            assert!(!root.join("b.xmp").exists());
+            assert_eq!(std::fs::read(root.join("c.xmp")).unwrap(), b"DNG edits");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[test]
+fn rejected_batch_leaves_unrelated_destination_packets_alone() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        "rename-unrelated-rollback",
+        &[
+            ("x.jpg", "X", Some(Image)),
+            ("a.dng", "A", Some(Raw)),
+            ("b.jpg", "B", Some(Image)),
+            ("b.xmp", "B edits", None),
+            ("y.xmp", "unrelated stem", None),
+            ("y.jpg.xmp", "unrelated full name", None),
+        ],
+    );
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(path(from)), to_path: Some(path(to)) };
+    let before = files_under(&root);
+    let error = s.apply_rename_with(&RealFs, &[plan(1, "x.jpg", "y.jpg"), plan(2, "a.dng", "b.dng")]).unwrap_err();
+    assert!(error.to_string().contains("another photo's XMP sidecar"), "{error}");
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_departing_raw_never_takes_a_packet_delivered_earlier_in_the_batch() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        "rename-delivered-stem",
+        &[("a.cr3", "A", Some(Raw)), ("b.dng", "B", Some(Raw)), ("b.jpg", "J", Some(Image)), ("z.jpg", "Z", Some(Image)), ("a.xmp", "A edits", None)],
+    );
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(path(from)), to_path: Some(path(to)) };
+    let plans = [plan(1, "a.cr3", "b.cr3"), plan(2, "b.dng", "c.dng"), plan(4, "z.jpg", "last.jpg")];
+    let before = files_under(&root);
+    for refused_packet in ["c.xmp", "b.xmp"] {
+        let fs = Refuse { renames: vec![root.join("z.jpg"), root.join(refused_packet)], removes: Vec::new() };
+        assert!(s.apply_rename_with(&fs, &plans).is_err());
+        if refused_packet == "b.xmp" {
+            assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), b"A edits");
+            assert!(!root.join("a.xmp").exists());
+        }
+        s.repair_sidecars_with(&RealFs).unwrap();
+        assert_eq!(files_under(&root), before);
+    }
+    s.apply_rename_with(&RealFs, &plans).unwrap();
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), b"A edits");
+    assert!(!root.join("c.xmp").exists());
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(files_under(&root), before);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_batch_without_a_delivery_keeps_the_raws_new_packet_on_undo() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        "rename-no-packet-delivered",
+        &[("x.dng", "X raw", Some(Raw)), ("x.jpg", "X jpeg", Some(Image)), ("b.cr3", "B raw", Some(Raw))],
+    );
+    let path = |name: &str| root.join(name).to_string_lossy().into_owned();
+    let plan = |id, from: &str, to: &str| RenamePlan { id, from: from.into(), to: to.into(), from_path: Some(path(from)), to_path: Some(path(to)) };
+    s.apply_rename_with(&RealFs, &[plan(2, "x.jpg", "b.jpg"), plan(3, "b.cr3", "c.cr3")]).unwrap();
+    std::fs::write(root.join("c.xmp"), "external RAW edits").unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), b"external RAW edits");
+    assert!(!root.join("c.xmp").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn undo_names_the_new_jpeg_sidecar_and_retries_after_it_is_renamed() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library("undo-new-packet", &[("a.dng", "raw", Some(Raw)), ("a.jpg", "jpeg", Some(Image))]);
+    rename_one(&mut s, 1, "c");
+    s.execute("photo.saveMetadataToFile", &serde_json::json!({"ids": [2]})).unwrap();
+    let stem = root.join("a.xmp");
+    let full = root.join("a.jpg.xmp");
+    let edits = std::fs::read(&stem).unwrap();
+    let before = files_under(&root);
+
+    let error = s.execute("edit.undo", &serde_json::json!({})).unwrap_err().to_string();
+    assert!(error.contains("a.xmp") && error.contains("a.jpg.xmp"), "{error}");
+    assert_eq!(files_under(&root), before);
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().file_name, "c.dng");
+
+    std::fs::rename(&stem, &full).unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().file_name, "a.dng");
+    assert_eq!(std::fs::read(root.join("a.dng")).unwrap(), b"raw");
+    assert_eq!(std::fs::read(&full).unwrap(), edits);
+    assert_eq!(s.sidecar_lookup(PhotoId(2)).find(&root.join("a.jpg").to_string_lossy()), Some(full));
+    assert!(!stem.exists() && !root.join("c.dng").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn redo_checks_for_a_new_packet_at_a_shared_destination() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library("redo-new-packet", &[("a.dng", "raw", Some(Raw)), ("b.jpg", "jpeg", Some(Image))]);
+    rename_one(&mut s, 1, "b");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    std::fs::write(root.join("b.XMP"), b"new JPEG edits").unwrap();
+    std::fs::write(root.join("b.jpg.xmp"), b"earlier JPEG edits").unwrap();
+    let before = files_under(&root);
+    let error = s.execute("edit.redo", &serde_json::json!({})).unwrap_err().to_string();
+    assert!(error.contains("another photo's XMP sidecar"), "{error}");
+    assert!(error.contains("b.XMP") && error.contains("outside this folder"), "{error}");
+    assert_eq!(files_under(&root), before);
+    std::fs::rename(root.join("b.XMP"), root.join("saved.xmp")).unwrap();
+    s.execute("edit.redo", &serde_json::json!({})).unwrap();
+    assert!(root.join("b.dng").is_file());
+    assert_eq!(std::fs::read(root.join("b.jpg.xmp")).unwrap(), b"earlier JPEG edits");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn redo_takes_the_raws_own_packet_saved_after_it_arrived_beside_a_jpeg() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library("redo-own-packet", &[("a.dng", "raw", Some(Raw)), ("b.jpg", "jpeg", Some(Image))]);
+    rename_one(&mut s, 1, "b");
+    // The RAW owns the stem sidecar at its new name: this is its own packet, written after the rename.
+    s.execute("photo.saveMetadataToFile", &serde_json::json!({"ids": [1]})).unwrap();
+    let edits = std::fs::read(root.join("b.xmp")).unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert_eq!(std::fs::read(root.join("a.xmp")).unwrap(), edits);
+    assert!(!root.join("b.xmp").exists(), "the packet must not stay behind at the JPEG's name");
+    s.execute("edit.redo", &serde_json::json!({})).unwrap();
+    assert!(root.join("b.dng").is_file());
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), edits);
+    assert!(!root.join("b.jpg.xmp").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn redo_accepts_the_raws_own_copied_packet_left_at_the_jpegs_name_beside_an_uncatalogued_file() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library(
+        "redo-copied-packet",
+        &[("a.dng", "raw", Some(Raw)), ("b.jpg", "jpeg", Some(Image)), ("a.jpg", "other", None), ("a.xmp", "raw edits", None)],
+    );
+    rename_one(&mut s, 1, "b");
+    // The uncatalogued JPEG still reads `a.xmp`, so the packet was copied and the copy stays at `b` after Undo.
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), b"raw edits");
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert!(root.join("a.dng").is_file());
+    s.execute("edit.redo", &serde_json::json!({})).unwrap();
+    assert!(root.join("b.dng").is_file());
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), b"raw edits");
+    assert!(!root.join("b.jpg.xmp").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn undo_leaves_the_packet_of_a_file_that_now_ranks_first_at_the_raws_new_name() {
+    use lightcraft_catalog::MediaKind::{Image, Raw};
+    let (root, mut s) = generated_library("undo-higher-ranked", &[("a.dng", "raw", Some(Raw)), ("b.jpg", "jpeg", Some(Image))]);
+    rename_one(&mut s, 1, "b");
+    // Another RAW whose name sorts first joins the stem and saves its own packet while the step is on the stack.
+    let mut other = file_photo(3, &root.join("b.cr3").to_string_lossy());
+    other.kind = Raw;
+    std::fs::write(root.join("b.cr3"), "cr3").unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(other) }).unwrap();
+    s.execute("photo.saveMetadataToFile", &serde_json::json!({"ids": [3]})).unwrap();
+    let edits = std::fs::read(root.join("b.xmp")).unwrap();
+    s.execute("edit.undo", &serde_json::json!({})).unwrap();
+    assert!(root.join("a.dng").is_file());
+    assert_eq!(std::fs::read(root.join("b.xmp")).unwrap(), edits);
+    assert!(!root.join("a.xmp").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn rolling_back_a_move_onto_the_same_path_is_not_a_stuck_file() {
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/b.jpg", "B"), ("/p/c.jpg", "C")]);
+    fs.fail.borrow_mut().push("/p/c.jpg".into());
+    let moves = [("/p/a.jpg".into(), "/p/a.jpg".into()), ("/p/b.jpg".into(), "/p/b.jpg".into()), ("/p/c.jpg".into(), "/p/y.jpg".into())];
+    let error = move_all(&fs, &moves).unwrap_err();
+    assert!(error.stuck.is_empty(), "{error:?}");
+    assert!(!error.message.contains("could not be moved back"), "{}", error.message);
+}
+
+#[test]
+fn a_sidecar_repair_checks_only_its_own_photos_packets_after_a_batch_gets_stuck() {
+    let fs =
+        FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/a.xmp", "A edits"), ("/p/b.jpg", "B"), ("/p/b.xmp", "B stem"), ("/p/b.jpg.xmp", "B edits")]);
+    let moves = [("/p/a.jpg".into(), "/p/x.jpg".into()), ("/p/b.jpg".into(), "/p/y.jpg".into())];
+    // Both photos stay at the new paths. Only B's full-name sidecar still needs to move.
+    fs.fail.borrow_mut().extend(["/p/b.jpg.xmp".into(), "/p/y.jpg".into(), "/p/x.jpg".into()]);
+    let mut error = move_all(&fs, &moves).unwrap_err();
+    assert!(moves.iter().all(|m| error.stuck.contains(m)));
+    fs.fail.borrow_mut().clear();
+    let a = fs.idx(Path::new("/p/x.xmp")).unwrap();
+    let b = fs.idx(Path::new("/p/y.xmp")).unwrap();
+    fs.files.borrow_mut()[a].1 = b"A edited later".to_vec();
+    fs.files.borrow_mut()[b].1 = b"B edited later".to_vec();
+    let before = fs.listing();
+    assert!(retry_sidecars(&fs, &mut error.pending_sidecars).is_err());
+    assert_eq!(fs.listing(), before);
+    fs.files.borrow_mut()[b].1 = b"B stem".to_vec();
+    retry_sidecars(&fs, &mut error.pending_sidecars).unwrap();
+    assert!(error.pending_sidecars.is_empty());
+    assert!(!fs.exists(Path::new("/p/b.jpg.xmp")));
+    assert_eq!(fs.packet_version(Path::new("/p/y.jpg.xmp")).unwrap(), PacketVersion::of(b"B edits"));
+    assert_eq!(fs.packet_version(Path::new("/p/x.xmp")).unwrap(), PacketVersion::of(b"A edited later"));
 }

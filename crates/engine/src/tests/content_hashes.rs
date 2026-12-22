@@ -111,6 +111,25 @@ fn photos_are_upgraded_to_the_sha256_of_their_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Given a DNG converted from a raw while the library was on the older hash, so the raw is on record by that hash,
+/// when the library is upgraded, then the record still says the DNG came from the raw, and files that come in are
+/// still read for the older hash so that the raw is recognised.
+#[test]
+fn an_upgrade_keeps_the_record_of_the_raw_a_dng_was_converted_from() {
+    let dir = temp_dir("dng-origin");
+    let mut s = older_library(&dir, 1);
+    let id = at(&s, &dir.join("000.png"));
+    let raw = lightcraft_preview::hash_bytes(b"the raw that was converted").to_string();
+    let output = known(&s, id).0.unwrap();
+    s.catalog.apply(Op::SetDngOrigin { id, origin: Some(Box::new((raw.clone(), output))) }).unwrap();
+    assert_eq!(s.catalog.photo(id).unwrap().imported_raw_hash(), Some(raw.as_str()));
+
+    assert_eq!(counts(&run(&mut s)), (Some(1), Some(0), 0, Some(0)));
+    assert_eq!(s.catalog.photo(id).unwrap().imported_raw_hash(), Some(raw.as_str()));
+    assert!(s.older_hash_wanted(), "the raw is known by nothing else");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Given photos whose files were edited since they were catalogued (one to another size, one to the same size), when
 /// the library is upgraded, then they stay as they are and are said to have changed, a later run does not read them
 /// again unless asked for by name, and Reload from Disk gives them the new content, known by its SHA-256.
@@ -312,8 +331,8 @@ fn an_upgrade_renames_the_thumbnails_a_photo_has() {
 fn an_upgrade_renames_what_a_photo_has_and_makes_nothing_again() {
     let dir = temp_dir("disk");
     let (mut s, made) = library_with_products(&dir, 20);
-    std::fs::write(dir.join("pics/007.png"), b"edited since").unwrap();
-    let changed = at(&s, &dir.join("pics/007.png"));
+    std::fs::write(dir.join("pics").join("007.png"), b"edited since").unwrap();
+    let changed = at(&s, &dir.join("pics").join("007.png"));
     let written = |s: &Session| s.library.as_ref().unwrap().journal().seq();
     let (before, files) = (written(&s), smart_previews_on_disk(&s));
     let r = run(&mut s);

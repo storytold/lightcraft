@@ -264,7 +264,7 @@ fn selected_plate_and_keyboard_focus_remain_visible_in_every_theme() {
         let t = Tokens::get(&frames.ctx);
         let plate = Rect::from_center_size(frames.rect("icon:selected").center(), vec2(32.0, 32.0));
         assert!(rects.iter().any(|r| r.rect == plate && r.fill == t.tool_active), "selected plate in {kind:?}");
-        assert!(rects.iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.accent), "keyboard focus in {kind:?}");
+        assert!(rects.iter().any(|r| r.stroke.width == 2.0 && r.stroke.color == t.focus), "keyboard focus in {kind:?}");
         assert_eq!(frames.nodes.get("Edit").unwrap().toggled(), Some(egui::accesskit::Toggled::True), "the current tool reports pressed");
         assert_eq!(frames.nodes.get("Edit").unwrap().description(), Some("E"));
     }
@@ -289,7 +289,7 @@ fn real_tool_strip_changes_panel_by_pointer_enter_and_space() {
         frames.frame(vec![], &mut draw);
         drop(draw);
         assert_eq!(app.ui.right, crate::state::RightPanel::Crop, "{activation:?}");
-        assert_eq!(frames.nodes.get("Crop & Rotate").unwrap().toggled(), Some(egui::accesskit::Toggled::True), "the current tool reports pressed");
+        assert_eq!(frames.nodes.get("Crop & Geometry").unwrap().toggled(), Some(egui::accesskit::Toggled::True), "the current tool reports pressed");
     }
 }
 
@@ -307,7 +307,7 @@ fn real_tool_strip_unavailable_photo_controls_do_not_activate() {
     frames.frame(key(Key::Enter, false), &mut draw);
     drop(draw);
     assert_eq!(app.ui.right, crate::state::RightPanel::Info);
-    assert!(frames.nodes.get("Crop & Rotate").unwrap().is_disabled());
+    assert!(frames.nodes.get("Crop & Geometry").unwrap().is_disabled());
 }
 
 #[test]
@@ -428,7 +428,7 @@ fn focused_leaf_does_not_consume_letter_shortcuts_or_add_duplicate_tab_stops() {
     let mut draw = |ui: &mut Ui| {
         ui.horizontal(|ui| {
             clicked |= icon_button(ui, "first", Icon::Sliders, vec2(30.0, 30.0), true, true, "Edit (E)").clicked();
-            clicked |= icon_button(ui, "second", Icon::Crop, vec2(30.0, 30.0), false, true, "Crop & Rotate (C)").clicked();
+            clicked |= icon_button(ui, "second", Icon::Crop, vec2(30.0, 30.0), false, true, "Crop & Geometry (C)").clicked();
         });
         saw_letter |= ui.input(|i| i.key_pressed(Key::E));
     };

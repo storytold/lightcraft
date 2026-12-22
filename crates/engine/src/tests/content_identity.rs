@@ -207,7 +207,7 @@ fn a_file_with_the_hash_on_record_and_another_sha256_has_changed() {
         sha256,
         ..Default::default()
     };
-    let op = |info: ProbeInfo| crate::cmd::convert::content_op(p.id, &p, info);
+    let op = |info: ProbeInfo| crate::cmd::convert::content_op(p.id, &p, &info);
     assert_eq!(op(probe("h1", Some(digest('a')), 8)), None, "the file on record");
     assert_eq!(op(probe("h1", None, 8)), None, "no digest taken: by the hash, as before");
     assert!(
@@ -218,7 +218,7 @@ fn a_file_with_the_hash_on_record_and_another_sha256_has_changed() {
     assert!(matches!(op(probe("h2", None, 8)), Some(Op::SetContent { sha256: None, .. })), "never another content's digest");
     // a photo known by its SHA-256 alone and a file read without one: nothing says they differ but the size
     p.content_hash = None;
-    let op = |info: ProbeInfo| crate::cmd::convert::content_op(p.id, &p, info);
+    let op = |info: ProbeInfo| crate::cmd::convert::content_op(p.id, &p, &info);
     assert!(op(probe("h9", Some(digest('a')), 8)).is_none(), "by the SHA-256, whatever older hash the file has");
     assert!(op(probe("h9", Some(digest('b')), 8)).is_some());
 }
@@ -228,7 +228,7 @@ fn a_file_with_the_hash_on_record_and_another_sha256_has_changed() {
 /// another file's), and by its hash where the library has none.
 #[test]
 fn find_missing_takes_the_sha256_on_record_over_the_hash() {
-    use crate::cmd::missing::{FindCandidate, plan_find_missing};
+    use crate::cmd::missing::{FindCandidate, FindSnapshot, plan_find_missing};
     let dir = temp_dir("missing");
     let renamed = dir.join("found").join("renamed.png");
     write_png(&renamed, 3);
@@ -240,9 +240,11 @@ fn find_missing_takes_the_sha256_on_record_over_the_hash() {
         size: std::fs::metadata(&renamed).unwrap().len(),
         hash: older(&read).filter(|_| with_older),
         sha256,
+        captured: None,
     };
     let lost = |sha256: Option<String>| lost_as(sha256, true);
-    let found = |c: FindCandidate| plan_find_missing(&[c], &folder).unwrap().found.into_iter().map(|f| f.to).collect::<Vec<_>>();
+    let found =
+        |c: FindCandidate| plan_find_missing(&FindSnapshot::of(vec![c]), &folder).unwrap().found.into_iter().map(|f| f.to).collect::<Vec<_>>();
     let it = vec![renamed.to_string_lossy().to_string()];
     assert_eq!(found(lost(Some(read.sha256.clone()))), it);
     assert_eq!(found(lost(None)), it, "no digest on record: by the hash, as before");
