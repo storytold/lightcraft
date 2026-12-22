@@ -416,9 +416,10 @@ fn check_model(app: &mut LightcraftApp, path: String) {
 /// The picked file's terms open only where the user still waits for them: Settings ▸ AI Denoise, in the `library` the
 /// file was picked in. Anywhere else a toast says how the check ended.
 fn model_checked(app: &mut LightcraftApp, ctx: &egui::Context, library: u64, checked: Result<Value, String>) {
-    let waiting = matches!(&app.ui.dialog, Some(crate::state::Dialog::Settings { tab }) if tab == "denoise");
+    let waiting =
+        matches!(&app.ui.dialog, Some(crate::state::Dialog::Settings { tab }) if tab == "denoise") && app.session.library_generation() == library;
     match checked {
-        Ok(info) if waiting && app.session.library_generation() == library => {
+        Ok(info) if waiting => {
             app.ui.dialog = Some(crate::state::Dialog::DenoiseModel { info, accepted: false });
         }
         Ok(_) => app.toast(ctx, tr("The model file is checked but not installed. To install it, choose it again in Settings → AI Denoise.")),

@@ -155,7 +155,7 @@ fn a_picked_model_file_is_checked_without_holding_the_window() {
     assert!(matches!(&h.app.ui.dialog, Some(Dialog::DenoiseModel { info, .. }) if info["model"]["id"] == "mine"), "{:?}", h.app.ui.dialog);
 
     // Settings left for another dialog during the check: that one stays
-    h.app.ui.dialog = settings;
+    h.app.ui.dialog = settings.clone();
     h.settle(SETTLE);
     let (release, hold) = std::sync::mpsc::channel();
     h.app.caches.denoise.hold_check = Some(hold);
@@ -166,6 +166,20 @@ fn a_picked_model_file_is_checked_without_holding_the_window() {
     assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
     assert_eq!(h.app.ui.dialog, Some(Dialog::About));
     assert!(h.app.ui.toast.is_some(), "how the check ended is said");
+
+    // another library opened during a check that refuses the file: a toast says so there too
+    std::fs::write(&onnx, b"other weights").unwrap();
+    h.app.ui.dialog = settings.clone();
+    h.settle(SETTLE);
+    let (release, hold) = std::sync::mpsc::channel();
+    h.app.caches.denoise.hold_check = Some(hold);
+    click(&mut h);
+    h.app.session.open_library(dir.path().join("Other"), false).unwrap();
+    h.app.ui.toast = None;
+    release.send(()).unwrap();
+    assert!(h.step_until(SETTLE, |h| h.app.tasks.is_empty()));
+    assert_eq!(h.app.ui.dialog, settings);
+    assert!(h.app.ui.toast.is_some(), "the refusal is said in the library open now");
 }
 
 use super::*;
