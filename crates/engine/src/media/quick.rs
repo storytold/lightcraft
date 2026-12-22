@@ -166,9 +166,10 @@ pub(super) fn embedded_thumb_key(k: Hash128) -> Hash128 {
     Hasher128::new().str("embedded-thumb").u64((k.0 >> 64) as u64).u64(k.0 as u64).finish()
 }
 
-/// Whether these settings request an infrared camera look from the photo's raw decoder.
+/// Whether these settings request an infrared camera look from the photo's raw decoder. An imported camera profile
+/// replaces the fitted look, so the setting stays stored but is not in use while one is chosen.
 pub(crate) fn uses_infrared(p: &Photo, settings: &super::DevelopSettings) -> bool {
-    p.fitted_look() && settings.infrared
+    p.fitted_look() && settings.infrared && !crate::cmd::dcp_profiles::is_dcp_id(&settings.profile.id)
 }
 
 pub(crate) fn decoder_key(p: &Photo) -> u64 {

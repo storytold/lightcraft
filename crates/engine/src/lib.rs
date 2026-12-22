@@ -1360,7 +1360,7 @@ impl Session {
     ) {
         // A different fit also selects a different smart preview. Forgetting the source
         // clears its failed measurements too.
-        if p.fitted_look() && p.develop.infrared != settings.infrared {
+        if media::uses_infrared(p, &p.develop) != media::uses_infrared(p, settings) {
             invalidated.push((p.id, true));
             return;
         }

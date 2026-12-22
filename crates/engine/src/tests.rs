@@ -277,6 +277,24 @@ fn infrared_is_an_undoable_choice_for_one_fitted_raw_even_with_auto_sync() {
 }
 
 #[test]
+fn an_imported_camera_profile_turns_the_stored_infrared_choice_off_everywhere() {
+    use lightcraft_catalog::{MediaKind, Photo, PhotoId, Source};
+    let mut photo = Photo::new(PhotoId(1), Source::File { path: "frame.arw".into() }, "frame.arw", "ARW", 16, 16, "");
+    photo.kind = MediaKind::Raw;
+    std::sync::Arc::make_mut(&mut photo.develop).infrared = true;
+    assert!(crate::media::uses_infrared(&photo, &photo.develop));
+    let key = crate::media::decoder_key(&photo);
+    assert_ne!(key, 0);
+    std::sync::Arc::make_mut(&mut photo.develop).profile.id = "dcp:imported".into();
+    assert!(photo.develop.infrared, "the choice stays stored");
+    assert!(!crate::media::uses_infrared(&photo, &photo.develop));
+    assert_eq!(crate::media::decoder_key(&photo), 0);
+    std::sync::Arc::make_mut(&mut photo.develop).profile.id = String::new();
+    assert!(crate::media::uses_infrared(&photo, &photo.develop));
+    assert_eq!(crate::media::decoder_key(&photo), key);
+}
+
+#[test]
 fn changing_infrared_remeasures_auto_white_balance() {
     use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
     use lightcraft_develop::WbMode;

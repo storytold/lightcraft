@@ -41,7 +41,7 @@ impl ScanInputs {
             neutral: d.negative.measure_neutral,
             profile: Some(d.profile.id.clone()).filter(|id| crate::cmd::dcp_profiles::is_dcp_id(id)),
             outliers: d.removes_hot_pixels(),
-            infrared: d.infrared,
+            infrared: d.infrared && !crate::cmd::dcp_profiles::is_dcp_id(&d.profile.id),
         }
     }
 }

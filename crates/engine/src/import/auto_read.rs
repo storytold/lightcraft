@@ -237,8 +237,10 @@ impl AutoReader {
             return None;
         }
         let look = self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned();
-        let infrared = self.infrared_of(r, false);
-        (infrared != self.infrared_of(r, true) || look.as_ref().map(|p| &p.0) != self.profile_of(r).as_ref().map(|p| &p.0))
+        // (an imported camera profile replaces the fitted look: the decode leaves infrared off under one)
+        let infrared = self.infrared_of(r, false) && look.is_none();
+        let settings = self.profile_of(r);
+        (infrared != (self.infrared_of(r, true) && settings.is_none()) || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0))
             .then(|| self.source_of(r, look, infrared))
     }
 
@@ -295,7 +297,8 @@ impl AutoReader {
             return None;
         }
         let profile = if settings { self.profile_of(r) } else { self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned() };
-        Some(self.source_of(r, profile, self.infrared_of(r, settings)))
+        let infrared = self.infrared_of(r, settings) && profile.is_none();
+        Some(self.source_of(r, profile, infrared))
     }
 
     /// Whether a preset or sidecar may give this photo a negative conversion, sending it to the scan reader.
