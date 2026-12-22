@@ -217,12 +217,24 @@ impl AutoReader {
     /// The imported camera profile the settings of the new photo `r` develop with: the import's own preset's, else its
     /// sidecar's, else its default preset's (the order the commit applies them in).
     fn profile_of(&self, r: &super::job::ReadyFile) -> Option<(String, Arc<DcpProfile>)> {
+        self.profiles.get(self.profile_id_of(r)?).cloned()
+    }
+
+    /// The id of the camera profile the settings of the new photo `r` select, imported or not, in the order
+    /// [`Self::profile_of`] uses.
+    fn profile_id_of<'a>(&'a self, r: &'a super::job::ReadyFile) -> Option<&'a str> {
         let sidecar = r.sidecar.as_ref().and_then(|sc| match sc.develop.as_ref()? {
             crate::sidecar::DevelopPatch::Full(d) => Some(d.profile.id.as_str()),
             crate::sidecar::DevelopPatch::Partial(v) => v.get("profile")?.get("id")?.as_str(),
         });
-        let id = self.own_profile.as_deref().or(sidecar).or_else(|| self.default_profile_of(r))?;
-        self.profiles.get(id).cloned()
+        self.own_profile.as_deref().or(sidecar).or_else(|| self.default_profile_of(r))
+    }
+
+    /// Whether the settings (`settings`) or the import look of `r` select an imported camera profile, available or not:
+    /// it replaces the fitted look, and the decode leaves infrared off under one.
+    fn selects_dcp(&self, r: &super::job::ReadyFile, settings: bool) -> bool {
+        let id = if settings { self.profile_id_of(r) } else { self.default_profile_of(r) };
+        id.is_some_and(crate::cmd::dcp_profiles::is_dcp_id)
     }
 
     /// The imported camera profile the default preset that applies to `r` names: the one its import look develops with.
@@ -237,10 +249,11 @@ impl AutoReader {
             return None;
         }
         let look = self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned();
-        // (an imported camera profile replaces the fitted look: the decode leaves infrared off under one)
-        let infrared = self.infrared_of(r, false) && look.is_none();
+        // (an imported camera profile replaces the fitted look: the decode leaves infrared off under one, also when
+        // the profile is no longer imported)
+        let infrared = self.infrared_of(r, false) && !self.selects_dcp(r, false);
         let settings = self.profile_of(r);
-        (infrared != (self.infrared_of(r, true) && settings.is_none()) || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0))
+        (infrared != (self.infrared_of(r, true) && !self.selects_dcp(r, true)) || look.as_ref().map(|p| &p.0) != settings.as_ref().map(|p| &p.0))
             .then(|| self.source_of(r, look, infrared))
     }
 
@@ -297,7 +310,7 @@ impl AutoReader {
             return None;
         }
         let profile = if settings { self.profile_of(r) } else { self.default_profile_of(r).and_then(|id| self.profiles.get(id)).cloned() };
-        let infrared = self.infrared_of(r, settings) && profile.is_none();
+        let infrared = self.infrared_of(r, settings) && !self.selects_dcp(r, settings);
         Some(self.source_of(r, profile, infrared))
     }
 
@@ -530,5 +543,31 @@ mod tests {
         assert_eq!(mode(reader(Some(true)).ask(&raw_file(Some("unsupported variant")))), Some(false));
         file.info.format = "DNG".into();
         assert_eq!(mode(reader(Some(true)).ask(&file)), Some(false));
+    }
+
+    /// An imported camera profile that is no longer imported still replaces the fitted look in the decode.
+    #[test]
+    fn an_unavailable_camera_profile_still_turns_infrared_off() {
+        use serde_json::json;
+
+        let mut s = crate::Session::new();
+        let mut default = auto_preset("raw-default");
+        default.settings["infrared"] = json!(true);
+        default.settings["profile"] = json!({"id": "dcp:gone"});
+        s.presets.push(default);
+        s.import_defaults.raw_preset = Some("raw-default".into());
+        let mode = |reader: &AutoReader, file: &super::super::job::ReadyFile| match reader.ask(file) {
+            Some(SourceRef::File { infrared, camera_profile, .. }) => Some((infrared, camera_profile.is_some())),
+            _ => None,
+        };
+        let file = raw_file(None);
+        assert_eq!(mode(&AutoReader::new(&s, &super::super::ImportOptions::default()), &file), Some((false, false)));
+
+        let mut own = auto_preset("own-preset");
+        own.settings["infrared"] = json!(true);
+        own.settings["profile"] = json!({"id": "dcp:gone"});
+        let reader = AutoReader::new(&s, &super::super::ImportOptions { preset: Some(own), ..Default::default() });
+        assert_eq!(mode(&reader, &file), Some((false, false)));
+        assert!(reader.ask_look(&file).is_none());
     }
 }
