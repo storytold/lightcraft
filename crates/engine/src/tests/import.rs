@@ -1417,6 +1417,23 @@ fn locating_a_never_read_photo_keeps_what_its_record_holds() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A position removed by hand does not come back from the file: only what nobody touched is filled.
+#[test]
+fn locating_a_never_read_photo_keeps_its_removed_position() {
+    let (dir, mut s, imported) = never_read_photo("relink-never-read-position", None);
+    let id = imported.id.0;
+    s.execute("photo.setGps", &json!({"ids": [id], "lat": 10.0, "lon": 20.0})).unwrap();
+    s.execute("photo.removeGps", &json!({"ids": [id]})).unwrap();
+    let found = dir.join("found/test.png");
+    write_png_with_exposure(&found, 7, None);
+    assert!(read_at_import(&found).meta.gps.is_some());
+    s.execute("photo.relink", &json!({"id": id, "path": found.to_string_lossy()})).unwrap();
+    let after = s.catalog.photo(imported.id).unwrap();
+    assert_eq!(after.meta.gps, None);
+    assert!(after.meta.aperture.is_some(), "the empty fields are filled");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A scan dated by its year alone: the catalog takes no such capture time, so the photo is located without one
 /// instead of the relink being refused.
 #[test]

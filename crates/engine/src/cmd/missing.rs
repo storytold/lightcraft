@@ -163,6 +163,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         let never_read = stored_hash(ph).is_none() && ph.copy_of.is_none();
         if never_read {
             crate::cmd::convert::fill_empty_meta(&mut meta, &info.meta);
+            // a position set or removed by hand stays as it is: the file's does not come back
+            if s.gps_edited.contains(&id) {
+                meta.gps = ph.meta.gps;
+            }
         }
         if meta != ph.meta {
             ops.push(Op::SetMeta { id, meta: Box::new(meta) });
