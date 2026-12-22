@@ -44,8 +44,14 @@ fn detail_offers_ai_denoise_for_raw_photos_without_any_set_up() {
     h.app.ui.dialog = Some(Dialog::Settings { tab: "denoise".into() });
     h.settle(SETTLE);
     let listed = h.app.session.execute("denoise.models.list", &json!({})).unwrap();
-    assert_eq!(listed["models"].as_array().unwrap().len(), lightcraft_denoise::known::all().len(), "{listed}");
-    assert!(widgets(&mut h).contains("\"denoise:installFile\""));
+    let shown = listed["models"].as_array().unwrap();
+    let offers: Vec<_> = lightcraft_denoise::known::all().into_iter().filter(|model| model.download.is_some()).collect();
+    assert_eq!(shown.len(), offers.len(), "{listed}");
+    let w = widgets(&mut h);
+    for model in offers {
+        assert!(w.contains(&format!("\"denoise:download:{}\"", model.manifest.id)), "{w}");
+    }
+    assert!(w.contains("\"denoise:installFile\""));
     h.app.ui.dialog = None;
     // a photo that is not raw: no offer
     h.request(
@@ -81,7 +87,7 @@ fn a_rejected_model_file_says_why_in_settings() {
     std::fs::write(&onnx, b"not a model").unwrap();
     std::fs::write(dir.join("model.json"), br#"{"name": "rawdenoise", "scale": 2}"#).unwrap();
     let picked = onnx.to_string_lossy().into_owned();
-    h.app.services.pick_denoise_model = Some(Box::new(move || vec![picked.clone()]));
+    h.app.services.pick_denoise_model = Some(Box::new(move |_| vec![picked.clone()]));
     h.app.ui.dialog = Some(Dialog::Settings { tab: "denoise".into() });
     h.settle(SETTLE);
     let r = h.request("ui.clickWidget", json!({"id": "denoise:installFile"}), t);
@@ -3201,6 +3207,61 @@ fn drag_photos_onto_an_album() {
     let members = h.app.session.catalog.album(lightcraft_catalog::AlbumId(album)).unwrap().photos.clone();
     assert_eq!(members, vec![lightcraft_catalog::PhotoId(first)]);
     assert!(h.app.ui.dragging_photos.is_none(), "the drag ended");
+}
+
+/// Custom Order: dragging a thumbnail onto the left half of another one in a regular album
+/// moves it there, and the sort becomes Custom Order (Lightroom Classic's drag to reorder).
+#[test]
+fn drag_photos_to_reorder_an_album() {
+    let mut h = demo([1300.0, 900.0]);
+    let t = Duration::from_secs(10);
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(4).map(|p| p.0).collect();
+    let r = h.request("engine.execute", json!({"command": "album.create", "params": {"name": "Story"}}), t);
+    let album = r["result"]["id"].as_u64().unwrap_or_else(|| panic!("{r}"));
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]]}}), t);
+    h.request("engine.execute", json!({"command": "album.addPhotos", "params": {"id": album, "ids": ids}}), t);
+    h.request("engine.execute", json!({"command": "library.source", "params": {"kind": "album", "id": album}}), t);
+    h.request("engine.execute", json!({"command": "library.sort", "params": {"key": "fileName", "ascending": true}}), t);
+    h.settle(SETTLE);
+    let shown: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    let rect = |h: &mut Headless, id: &str| {
+        let w = h.request("ui.widgets", json!({"filter": id}), t);
+        let r =
+            w["result"].as_array().and_then(|a| a.iter().find(|x| x["id"] == id)).map(|x| x["rect"].clone()).unwrap_or_else(|| panic!("{id}: {w}"));
+        let f = |i: usize| r[i].as_f64().unwrap();
+        (f(0), f(1), f(2), f(3))
+    };
+    let (x, y, w, hh) = rect(&mut h, &format!("thumb:{}", shown[3]));
+    let (tx, ty, _, th) = rect(&mut h, &format!("thumb:{}", shown[1]));
+    let r = h.request("ui.drag", json!({"x": x + w / 2.0, "y": y + hh / 2.0, "toX": tx + 6.0, "toY": ty + th / 2.0, "steps": 12}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.sort.key, lightcraft_catalog::SortKey::Custom);
+    let now: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    assert_eq!(now, vec![shown[0], shown[3], shown[1], shown[2]]);
+    assert!(h.app.ui.dragging_photos.is_none(), "the drag ended");
+    // exporting the selection numbers it in Custom Order, however it was selected
+    let out = std::env::temp_dir().join(format!("lc-ui-custom-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&out);
+    h.app.services.write_shared = Some(Arc::new(|p: &str, bytes: &[u8]| lightcraft_engine::export::write_file(p, bytes)));
+    let picked: Vec<u64> = now.iter().rev().copied().collect();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": picked}}), t);
+    let p = json!({"dir": out.to_string_lossy(), "longEdge": 32, "naming": "{seq}_{name}", "background": true});
+    let r = h.request("engine.execute", json!({"command": "app.export", "params": p}), t);
+    assert_eq!(r["ok"], true, "{r}");
+    let t0 = Instant::now();
+    while h.app.export.is_some() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the export finishes");
+        h.step();
+    }
+    for (i, id) in now.iter().enumerate() {
+        let name = h.app.session.catalog.photo(lightcraft_catalog::PhotoId(*id)).unwrap().file_name.clone();
+        let stem = name.rsplit_once('.').map_or(name.as_str(), |(s, _)| s).to_string();
+        let want = format!("{:03}_{stem}", i + 1);
+        let found = std::fs::read_dir(&out).unwrap().filter_map(|e| e.ok()).any(|e| e.file_name().to_string_lossy().starts_with(&want));
+        assert!(found, "{want} in {:?}", std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>());
+    }
+    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// Issue #10: a raw shown from its embedded JPEG (an undecodable raw variant) says so — a badge
@@ -6335,6 +6396,52 @@ fn trackpad_pinch_anchors_fractional_zoom_and_scroll_pans() {
     h.request("ui.scroll", json!({"dx": 100, "dy": 100}), t);
     assert_eq!(h.app.ui.zoom, Zoom::Fit);
     assert_eq!(h.app.ui.pan, (0.5, 0.5));
+}
+
+#[test]
+fn primary_pan_keeps_its_region_until_motion_settles() {
+    use crate::region::{HOLD_SECS, SNAP};
+    use crate::render::Slot;
+
+    let mut h = demo([1100.0, 650.0]);
+    let setup = h.request("ui.set", json!({"view": "detail", "right": "none", "leftPanel": false, "filmstrip": false}), Duration::from_secs(10));
+    assert_eq!(setup["ok"], true, "{setup}");
+    h.app.run("view.navigate", json!({"zoom": {"percent": 100.0}, "pan": [0.5, 0.5]})).unwrap();
+    assert!(h.step_until(SETTLE, |h| h.app.region_view.is_some() && !h.app.renderer.is_pending(Slot::Region)));
+    let first = h.app.region_view.unwrap();
+    assert_eq!(h.app.renderer.textures.get(&Slot::Region).map(|tex| tex.key), Some(first.key));
+
+    let canvas = h.app.canvas_rect.unwrap();
+    let start = canvas.center() - egui::vec2(canvas.width() * 0.28, 0.0);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.events.push(egui::Event::PointerMoved(start));
+    h.step();
+    h.events.push(button(start, true));
+    h.step();
+    let start_left = h.app.image_rect.unwrap().left();
+    let mut at = start;
+    for _ in 0..6 {
+        at.x += canvas.width() * 0.56 / 6.0;
+        h.time += HOLD_SECS / 4.0;
+        h.events.push(egui::Event::PointerMoved(at));
+        h.step();
+        h.step();
+        assert_eq!(h.app.renderer.wanted(Slot::Region), Some(first.key), "a moving pan requested an intermediate region");
+    }
+    assert!(h.app.image_rect.unwrap().left() - start_left > (2 * SNAP) as f32, "the drag must cross region grid boundaries");
+    h.events.push(button(at, false));
+    h.step();
+    assert_eq!(h.app.renderer.wanted(Slot::Region), Some(first.key));
+
+    h.time += HOLD_SECS;
+    assert!(
+        h.step_until(SETTLE, |h| {
+            h.app.region_view.is_some_and(|view| {
+                view.window.x < first.window.x && h.app.renderer.textures.get(&Slot::Region).is_some_and(|tex| tex.key == view.key)
+            })
+        }),
+        "the sharp region did not follow the settled pan"
+    );
 }
 
 #[test]

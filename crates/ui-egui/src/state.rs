@@ -1,5 +1,7 @@
 //! UI state (serde: saved as preferences, readable/settable through the control channel).
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 
 mod dialog;
@@ -402,6 +404,9 @@ pub struct UiState {
     #[serde(skip)]
     pub crop_pan_photo: Option<(u64, u64)>,
     pub view: ViewMode,
+    /// The grid last on show (Photo Grid or Square Grid): where Esc and G from a photo, and the
+    /// paths that bring up the grid, go back to (see [`UiState::grid`]).
+    pub last_grid: ViewMode,
     pub left_panel: bool,
     pub right: RightPanel,
     /// The right panel F8 (`view.rightPanel`) hid, which the next F8 shows again.
@@ -886,6 +891,15 @@ pub struct UiState {
     /// Photos to look up for a lens profile on the next frame (Enable Lens Corrections ticked without one).
     #[serde(skip)]
     pub lens_lookup_ids: Vec<lightcraft_catalog::PhotoId>,
+    /// Local database profiles already saved by an explicit lookup waiting to resume.
+    #[serde(skip)]
+    pub lens_lookup_committed_local: HashSet<lightcraft_catalog::PhotoId>,
+    /// Local photos whose database profiles need replacing after an interrupted explicit lookup.
+    #[serde(skip)]
+    pub lens_replacement_ids: Vec<lightcraft_catalog::PhotoId>,
+    /// Library generation that owns the queued photo IDs.
+    #[serde(skip)]
+    pub lens_lookup_library: Option<u64>,
     #[serde(skip)]
     pub status: String,
     #[serde(skip)]
@@ -908,6 +922,28 @@ pub struct UiState {
 pub const TOGGLE_HISTORY: usize = 16;
 
 impl UiState {
+    pub(crate) fn lens_lookup_queue(&mut self, library: u64) -> &mut Vec<lightcraft_catalog::PhotoId> {
+        if self.lens_lookup_library != Some(library) {
+            self.lens_lookup_ids.clear();
+            self.lens_lookup_committed_local.clear();
+            self.lens_replacement_ids.clear();
+            self.lens_lookup_library = Some(library);
+        }
+        &mut self.lens_lookup_ids
+    }
+
+    /// The grid to go to: the one on show, or else the one last on show.
+    pub fn grid(&self) -> ViewMode {
+        if self.view.is_grid() { self.view } else { self.last_grid }
+    }
+
+    /// Notes the grid on show, for [`UiState::grid`].
+    pub fn note_grid(&mut self) {
+        if self.view.is_grid() {
+            self.last_grid = self.view;
+        }
+    }
+
     /// Notes the panel on show: a tool panel opened from another panel (or from none) remembers
     /// that one, to put it back when the tool closes; any other panel forgets it.
     pub fn note_right(&mut self) {
@@ -1044,6 +1080,7 @@ impl Default for UiState {
             crop_pan_photo: None,
             luminance_map_restore: None,
             view: ViewMode::Detail,
+            last_grid: ViewMode::PhotoGrid,
             left_panel: false,
             left_width: LEFT_WIDTH.default,
             right_width: RIGHT_WIDTH.default,
@@ -1223,6 +1260,9 @@ impl Default for UiState {
             lens_download_checked: false,
             lens_refreshed: None,
             lens_lookup_ids: Vec::new(),
+            lens_lookup_committed_local: HashSet::new(),
+            lens_replacement_ids: Vec::new(),
+            lens_lookup_library: None,
             status: String::new(),
             dialog: None,
             print: Default::default(),
@@ -1422,9 +1462,13 @@ impl UiState {
         if !crate::state::PREVIEW_LIMITS.contains(&self.settings.preview_limit) {
             self.settings.preview_limit = AppSettings::default().preview_limit;
         }
+        if !self.last_grid.is_grid() {
+            self.last_grid = ViewMode::PhotoGrid;
+        }
+        self.note_grid();
         match self.settings.startup_view {
             StartupView::Last => {}
-            StartupView::Grid => self.view = ViewMode::PhotoGrid,
+            StartupView::Grid => self.view = self.last_grid,
             StartupView::Detail => self.view = ViewMode::Detail,
         }
         self

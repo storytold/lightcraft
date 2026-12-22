@@ -591,6 +591,8 @@ fn a_partly_applied_step_whose_files_cannot_be_moved_back_keeps_what_is_left_of_
             retry_sidecars: Vec::new(),
             stem_shares: Default::default(),
             album_selection: None,
+            sort: None,
+            preserve_faces: None,
         };
         if redo {
             s.redo.push(entry);
@@ -647,6 +649,8 @@ fn what_is_left_of_a_rollback_moves_no_file_that_is_already_back() {
             retry_sidecars: Vec::new(),
             stem_shares: Default::default(),
             album_selection: None,
+            sort: None,
+            preserve_faces: None,
         };
         if redo {
             s.redo.push(entry);
@@ -754,6 +758,8 @@ fn three_photos_whose_old_names_are_empty(redo: bool, through_rename: bool) {
             retry_sidecars: Vec::new(),
             stem_shares: Default::default(),
             album_selection: None,
+            sort: None,
+            preserve_faces: None,
         };
         if redo {
             s.redo.push(entry);
@@ -871,6 +877,8 @@ fn partial_rollback_follows_a_stranded_original_and_recovers_it() {
                 retry_sidecars: vec![],
                 stem_shares: Default::default(),
                 album_selection: None,
+                sort: None,
+                preserve_faces: None,
             };
             if command == "undo" {
                 s.undo.push(entry);
@@ -921,6 +929,8 @@ fn refused_catalog_rename_with_stranded_file_can_be_undone() {
                 retry_sidecars: vec![],
                 stem_shares: Default::default(),
                 album_selection: None,
+                sort: None,
+                preserve_faces: None,
             };
             if command == "undo" {
                 s.undo.push(entry)

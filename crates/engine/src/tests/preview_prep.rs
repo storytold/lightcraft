@@ -56,6 +56,11 @@ fn reopen(root: &Path) -> Session {
     s
 }
 
+fn saved_unfinished(root: &Path) -> bool {
+    let prefs = std::fs::read(root.join("lib/prefs.json")).unwrap();
+    serde_json::from_slice::<serde_json::Value>(&prefs).unwrap()["prepUnfinished"].as_bool().unwrap_or(false)
+}
+
 fn ids_json(ids: &[PhotoId]) -> Vec<u64> {
     ids.iter().map(|i| i.0).collect()
 }
@@ -183,6 +188,430 @@ fn the_disk_cache_default_grows_with_the_library() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A source wider than the loupe and its next build step.
+fn import_wide(s: &mut Session, root: &Path, seed: u8) -> PhotoId {
+    let name = format!("wide-{seed}.png");
+    let path = root.join("shoot").join(&name);
+    let wide = lightcraft_raster::Rgba8::from_fn(4400, 128, |x, y| [(x % 251) as u8, y as u8, seed, 255]);
+    let png = crate::export::ExportOptions { format: crate::export::ExportFormat::Png, ..Default::default() };
+    std::fs::write(&path, crate::export::encode_image(&wide, &png).unwrap()).unwrap();
+    s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    s.catalog.photos().find(|p| p.file_name == name).unwrap().id
+}
+
+fn large_library(tag: &str) -> (Session, PathBuf, PhotoId) {
+    use lightcraft_catalog::{Op, Photo, Source};
+    let (mut s, root, _) = library(tag, 1);
+    let wide = import_wide(&mut s, &root, 120);
+    for i in 3..=1600 {
+        let photo = Photo::new(PhotoId(i), Source::Demo { scene: 0 }, &format!("{i}.jpg"), "JPEG", 6000, 4000, "");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    s.close_library().unwrap();
+    drop(s);
+    (reopen(&root), root, wide)
+}
+
+#[test]
+fn an_automatic_build_keeps_an_existing_view_that_already_fits_the_loupe() {
+    let (mut s, root, ids) = library("prep-between-steps", 3);
+    let id = import_wide(&mut s, &root, 120);
+    let build = |s: &mut Session, edge: Option<usize>| {
+        let options = json!({"ids": [id.0], "edge": edge, "wait": true});
+        s.execute("library.buildPreviews", &options).unwrap()
+    };
+    assert_eq!(build(&mut s, Some(3008))["failed"], 0);
+    s.note_loupe_edge(3000);
+    let before = s.media.rendered.disk().unwrap().writes.load(Ordering::Relaxed);
+    assert_eq!(build(&mut s, None)["skipped"], 1, "the menu should accept an existing loupe preview");
+    assert_eq!(s.media.rendered.disk().unwrap().writes.load(Ordering::Relaxed), before);
+    let b = prepare_view(&mut s, &ids);
+    assert!(b.skipped.load(Ordering::Relaxed) > 0, "preparation also keeps the existing view");
+    assert!(s.prep.prepared[0].edge >= s.loupe_edge);
+    drop(s);
+    let mut s = reopen(&root);
+    s.note_loupe_edge(3060);
+    assert!(s.prep.prepared[0].edge < s.loupe_edge, "only the smaller view is ready");
+    let b = prepare_view(&mut s, &ids);
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    assert!(b.skipped.load(Ordering::Relaxed) < b.total, "the photo now actually needs a larger preview");
+    assert_eq!(s.loupe_job(id, s.loupe_edge, s.loupe_edge, true).unwrap().run().quick, Some(QuickSource::Cached));
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_unwritable_size_hint_is_kept_until_preferences_can_be_saved() {
+    let (mut s, root, id) = large_library("diskroom-prefs");
+    let small = s.cache_bytes();
+    let prefs = root.join("lib/prefs.json");
+    let _ = std::fs::remove_file(&prefs);
+    std::fs::create_dir_all(prefs.join("blocked")).unwrap();
+    let built = s.execute("library.buildPreviews", &json!({"edge": 3840, "ids": [id.0], "wait": true})).unwrap();
+    assert_eq!(built["failed"], 0);
+    s.finish_preview_budget();
+    assert!(s.cache_bytes() > small, "keep room even though the hint could not be saved");
+    assert_eq!(s.unsaved(), None);
+    std::fs::remove_dir_all(&prefs).unwrap();
+    s.save_prefs().unwrap();
+    drop(s);
+    let s = reopen(&root);
+    assert!(s.cache_bytes() > small, "the next successful save included the size");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn clearing_previews_with_unwritable_preferences_does_not_hold_a_library_open() {
+    let (mut s, root, id) = large_library("diskroom-clear");
+    let small = s.cache_bytes();
+    let built = s.execute("library.buildPreviews", &json!({"edge": 3840, "ids": [id.0], "wait": true})).unwrap();
+    assert_eq!(built["failed"], 0);
+    s.finish_preview_budget();
+    assert!(s.media.rendered.disk().unwrap().size() > 0);
+    let prefs = root.join("lib/prefs.json");
+    std::fs::remove_file(&prefs).unwrap();
+    std::fs::create_dir_all(prefs.join("blocked")).unwrap();
+    s.execute("library.clearPreviews", &json!({})).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().size(), 0);
+    assert_eq!(s.cache_bytes(), small);
+    assert_eq!(s.unsaved(), None, "the discarded cache is not an unsaved user edit");
+    s.open_library(root.join("other"), false).unwrap();
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_partial_build_keeps_room_for_only_the_previews_it_made() {
+    let (mut s, root, id) = large_library("diskroom-partial");
+    let small = s.cache_bytes();
+    let little = s.catalog.photos().find(|p| p.file_name == "p00.png").unwrap().id;
+    std::fs::remove_file(root.join("shoot/p00.png")).unwrap();
+    let r = s.execute("library.buildPreviews", &json!({"edge": 8192, "ids": [id.0, little.0], "wait": true, "force": true})).unwrap();
+    assert_eq!(r["failed"], 1);
+    assert_eq!(r["done"], 2);
+    drop(s);
+    let mut s = reopen(&root);
+    let retained = s.cache_bytes();
+    assert!(retained > small, "the successful photo still needs room");
+    assert!(retained < 2 * small, "one large photo must not multiply the allowance for every photo");
+    s.note_loupe_edge(3840);
+    let large = s.cache_bytes();
+    assert!(large > retained);
+    s.note_loupe_edge(1440);
+    assert_eq!(s.cache_bytes(), large, "the previews left by browsing still need room");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn separate_builds_make_room_for_both_selections_without_double_counting_rewrites() {
+    let (mut s, root, a) = large_library("diskroom-selections");
+    let b = import_wide(&mut s, &root, 121);
+    let build = |s: &mut Session, id: PhotoId| {
+        let r = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [id.0], "wait": true, "force": true})).unwrap();
+        assert_eq!(r["failed"], 0);
+        s.cache_bytes()
+    };
+    let one = build(&mut s, a);
+    assert_eq!(build(&mut s, a), one);
+    let both = build(&mut s, b);
+    assert!(both > one);
+    drop(s);
+    let mut s = reopen(&root);
+    assert_eq!(build(&mut s, a), both);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_oversized_request_for_a_small_photo_does_not_grow_the_library_budget() {
+    let (mut s, root, _) = large_library("diskroom-native");
+    let small = s.cache_bytes();
+    let id = s.catalog.photos().find(|p| p.file_name == "p00.png").unwrap().id;
+    let build = json!({"edge": 8192, "ids": [id.0], "wait": true});
+    s.execute("library.buildPreviews", &build).unwrap();
+    let r = s.execute("library.buildPreviews", &build).unwrap();
+    assert_eq!(r["skipped"], 1);
+    assert_eq!(s.cache_bytes(), small, "the original is smaller than the standard preview");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// #5905: the first grid thumbnail written on reopening must not trim a 4K build to the small-screen budget.
+#[test]
+fn the_automatic_cache_keeps_room_for_prepared_views_before_the_loupe_opens() {
+    let (mut s, root, _) = large_library("diskroom-large");
+    let small = s.cache_bytes();
+    s.note_loupe_edge(3840);
+    let large = s.cache_bytes();
+    assert!(large > 2 * small, "room for the larger JPEGs as well as thumbnails");
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "ordinary browsing without a build");
+    s.set_cache_mb(512).unwrap();
+    s.note_loupe_edge(0);
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), 512 << 20, "a resized loupe respects the manual limit");
+    s.set_cache_mb(0).unwrap();
+    s.prep.remember(crate::prep::Prepared { view: 1, edge: 3840 });
+    assert_eq!(s.cache_bytes(), large, "the saved size protects the previews at startup");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A menu or CLI build has no background-prepared view, and its status can be replaced at any time.
+#[test]
+fn an_explicit_build_keeps_its_cache_space_after_a_no_op_and_restart() {
+    let (mut s, root, id) = large_library("diskroom-explicit");
+    let small = s.cache_bytes();
+    let build = json!({"edge": 3840, "ids": [id.0], "wait": true});
+    let r = s.execute("library.buildPreviews", &build).unwrap();
+    assert_eq!(r["failed"], 0, "{r}");
+    let large = s.media.rendered.disk().unwrap().budget();
+    assert!(large > small, "an explicit build size before opening the loupe");
+    s.execute("library.buildPreviews", &json!({"ids": [], "edge": 8192, "wait": true})).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "an empty build should leave the files alone");
+    drop(s);
+    let mut s = reopen(&root);
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "room before the first new thumbnail");
+    s.set_cache_mb(512).unwrap();
+    assert_eq!(s.cache_bytes(), 512 << 20, "an explicit limit still wins");
+    s.set_cache_mb(0).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large);
+    s.execute("library.clearPreviews", &json!({})).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), small, "the discarded previews no longer need space");
+    drop(s);
+    let s = reopen(&root);
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), small);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn automatic_space_follows_the_large_views_left_after_pruning() {
+    let (mut s, root, a) = large_library("diskroom-pruned");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    let build = |s: &mut Session, id: PhotoId| {
+        let r = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [id.0], "wait": true})).unwrap();
+        assert_eq!(r["failed"], 0, "{r}");
+        s.cache_bytes()
+    };
+    let one = build(&mut s, a);
+    let both = build(&mut s, b);
+    assert!(both > one && one > small);
+    s.set_cache_mb(1).unwrap();
+    drop(s);
+    let mut s = reopen(&root);
+    let a_key = s.view_key(s.catalog.photo(a).unwrap(), true);
+    let b_key = s.view_key(s.catalog.photo(b).unwrap(), true);
+    let disk = s.media.rendered.disk().unwrap();
+    // Keep only the recently used view. The amount of space depends on the encoded image.
+    assert!(disk.get(b_key).is_some());
+    let hex = b_key.to_string();
+    let bytes = std::fs::metadata(disk.dir().join(&hex[..2]).join(format!("{hex}.lcthumb"))).unwrap().len();
+    disk.set_budget(bytes + bytes / 2);
+    disk.prune();
+    assert!(disk.dims(a_key).is_none());
+    assert!(disk.dims(b_key).is_some());
+    s.set_cache_mb(0).unwrap();
+    assert_eq!(s.cache_bytes(), one, "only the surviving preview still needs space");
+    drop(s);
+    let mut s = reopen(&root);
+    assert_eq!(s.cache_bytes(), one);
+    assert_eq!(build(&mut s, a), both, "the rebuilt view needs space again");
+    for clean_close in [true, false] {
+        if !clean_close {
+            assert_eq!(build(&mut s, b), one);
+        }
+        s.set_cache_mb(1).unwrap();
+        let disk = s.media.rendered.disk().unwrap();
+        disk.set_budget(1);
+        disk.prune();
+        assert_eq!(disk.size(), 0);
+        if clean_close {
+            s.close_library().unwrap();
+        }
+        drop(s);
+        s = reopen(&root);
+        s.set_cache_mb(0).unwrap();
+        assert_eq!(s.cache_bytes(), small, "an empty cache must not restore the old allowance (clean close: {clean_close})");
+    }
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn returning_to_automatic_counts_a_view_restored_after_a_manual_limit_pruned_it() {
+    let (mut s, root, a) = large_library("diskroom-deferred");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    let result = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a.0, b.0], "wait": true})).unwrap();
+    assert_eq!(result["failed"], 0, "{result}");
+    let both = s.cache_bytes();
+    s.set_cache_mb(64).unwrap();
+    let manual = s.cache_bytes();
+    let key = s.view_key(s.catalog.photo(b).unwrap(), true);
+    let disk = s.media.rendered.disk().unwrap();
+    let image = disk.get(key).unwrap();
+    disk.set_budget(1);
+    disk.prune();
+    assert_eq!(disk.size(), 0);
+    disk.set_budget(manual);
+
+    // One build ends while both large views are gone. A later loupe write restores just b.
+    let result = s.execute("library.buildPreviews", &json!({"edge": 512, "ids": [a.0], "force": true, "wait": true})).unwrap();
+    assert_eq!(result["failed"], 0, "{result}");
+    assert_eq!(s.cache_bytes(), manual);
+    assert!(s.media.rendered.disk().unwrap().put(key, &image));
+    s.set_cache_mb(0).unwrap();
+    let room = s.cache_bytes();
+    assert!(small < room && room < both, "the manual build must not discard the restored view's allowance");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_interrupted_return_to_automatic_recovers_the_views_left_by_the_last_writer() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, a) = large_library("diskroom-interrupted");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    let result = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a.0, b.0], "wait": true})).unwrap();
+    assert_eq!(result["failed"], 0, "{result}");
+    let both = s.cache_bytes();
+    s.set_cache_mb(1).unwrap();
+    let disk = s.media.rendered.disk().unwrap();
+    disk.set_budget(1);
+    disk.prune();
+    assert_eq!(disk.size(), 0);
+
+    let gate = PreviewGate::new();
+    let release = ReleaseOnDrop(gate.clone());
+    test_gate::install(gate.clone());
+    s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a.0], "force": true})).unwrap();
+    assert!(gate.wait_entered(1));
+    s.set_cache_mb(0).unwrap();
+    drop(release);
+    let build = s.preview_build.as_ref().unwrap();
+    assert!(wait_finished(build));
+    assert_eq!(build.failed.load(Ordering::Relaxed), 0);
+    drop(s); // no tick or clean close to save the finished build
+
+    let s = reopen(&root);
+    let room = s.media.rendered.disk().unwrap().budget();
+    assert!(small < room && room < both, "only the rebuilt view needs space after reopening");
+    assert_eq!(s.cache_bytes(), room);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_all_hit_build_recovers_the_allowance_for_previews_without_a_saved_hint() {
+    let (mut s, root, id) = large_library("diskroom-hits");
+    let small = s.cache_bytes();
+    // Populate the old cache without a build or a prepared-view marker.
+    let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(4096));
+    assert!(crate::cmd::previews::run_photo(jobs));
+    drop(s);
+    let mut s = reopen(&root);
+    assert_eq!(s.cache_bytes(), small);
+    let r = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [id], "wait": true})).unwrap();
+    assert_eq!(r["skipped"], 1);
+    assert!(s.media.rendered.disk().unwrap().budget() > small);
+    drop(s);
+    let s = reopen(&root);
+    assert!(s.cache_bytes() > small);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn disjoint_cache_hits_add_space_only_for_new_photos_even_across_restarts() {
+    let (mut s, root, a) = large_library("diskroom-overlap");
+    let b = import_wide(&mut s, &root, 121);
+    let c = import_wide(&mut s, &root, 122);
+    for id in [a, b, c] {
+        let jobs = crate::cmd::previews::jobs_for(&mut s, id, Some(4096));
+        assert!(crate::cmd::previews::run_photo(jobs));
+    }
+    drop(s);
+    let hit = |s: &mut Session, ids: &[PhotoId]| {
+        let r = s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": ids, "wait": true})).unwrap();
+        assert_eq!(r["skipped"], ids.len());
+        s.cache_bytes()
+    };
+    let mut s = reopen(&root);
+    let one = hit(&mut s, &[a]);
+    let two = hit(&mut s, &[b]);
+    assert!(two > one);
+    assert_eq!(hit(&mut s, &[a, b]), two);
+    drop(s);
+    let mut s = reopen(&root);
+    let three = hit(&mut s, &[c, b]);
+    assert!(three > two);
+    assert_eq!(hit(&mut s, &[b, a, c]), three);
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn switching_libraries_during_a_build_keeps_only_the_finished_views() {
+    let (mut s, root, a) = large_library("diskroom-switch");
+    let b = import_wide(&mut s, &root, 121);
+    let small = s.cache_bytes();
+    // The second photo is held by another render until after the switch.
+    let jobs = crate::cmd::previews::jobs_for(&mut s, b, Some(4096));
+    let held = crate::cmd::previews::hold_building(b.0, &jobs).unwrap();
+    s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [a, b]})).unwrap();
+    let build = s.preview_build.clone().unwrap();
+    for _ in 0..1500 {
+        if build.done.load(Ordering::Relaxed) > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(build.done.load(Ordering::Relaxed), 1);
+    assert_eq!(build.failed.load(Ordering::Relaxed), 0);
+    let reserved = s.cache_bytes();
+    let damaged = root.join("damaged");
+    std::fs::create_dir(&damaged).unwrap();
+    std::fs::write(damaged.join("catalog.snap"), b"{").unwrap();
+    assert!(s.switch_library(&damaged).is_err());
+    assert!(!build.cancel.load(Ordering::Relaxed), "a failed switch leaves the build running");
+    assert_eq!(s.cache_bytes(), reserved);
+    s.open_library(root.join("other"), false).unwrap();
+    assert_eq!(s.cache_bytes(), crate::media::DISK_CACHE_BYTES);
+    drop(held);
+    assert!(wait_finished(&build));
+    s.open_library(root.join("lib"), false).unwrap();
+    let kept = s.media.rendered.disk().unwrap().budget();
+    assert!(kept > small, "the first preview still needs space");
+    assert!(kept < reserved, "the second preview was never written");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_finished_async_preview_build_keeps_space_only_in_its_library() {
+    let (mut s, root, id) = large_library("diskroom-async");
+    let small = s.cache_bytes();
+    s.execute("library.buildPreviews", &json!({"edge": 4096, "ids": [id.0]})).unwrap();
+    let b = s.preview_build.clone().unwrap();
+    assert!(wait_finished(&b));
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    let large = s.cache_bytes();
+    assert!(large > small);
+    s.open_library(root.join("other"), false).unwrap();
+    assert_eq!(s.cache_bytes(), crate::media::DISK_CACHE_BYTES, "another library has its own budget");
+    s.open_library(root.join("lib"), false).unwrap();
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large);
+    std::fs::remove_file(root.join("shoot/wide-120.png")).unwrap();
+    let r = s.execute("library.buildPreviews", &json!({"edge": 8192, "ids": [id.0], "force": true, "wait": true})).unwrap();
+    assert_eq!(r["failed"], 1, "{r}");
+    assert_eq!(s.media.rendered.disk().unwrap().budget(), large, "a failed rebuild releases its extra reservation");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Notes 47 and 49: a build skips photos whose previews are there (built before, or by the loupe),
 /// renders those whose preview is too small, and its previews are on disk when it is done (they
 /// were left to a writer that skips writes when it falls behind).
@@ -256,26 +685,27 @@ fn standard_previews_are_as_big_as_the_loupe() {
 /// follows them when they jump.
 #[test]
 fn the_background_build_starts_where_the_user_is() {
+    use std::collections::BTreeMap;
+
     use crate::cmd::previews::PreviewBuild;
     let b = PreviewBuild { order: (10..20).collect(), ..Default::default() };
-    let mut queue: Vec<Option<u64>> = (10..20).map(Some).collect();
+    let mut queue: BTreeMap<_, u64> = (10..20).enumerate().collect();
     b.focus_on(PhotoId(14), false);
     let mut took = Vec::new();
     for _ in 0..3 {
         let i = b.next_index(&queue).unwrap();
-        took.push(queue[i].take().unwrap());
+        took.push(queue.remove(&i).unwrap());
     }
     assert_eq!(took, vec![14, 15, 16], "forward from the photo on screen");
     b.focus_on(PhotoId(12), true);
     let i = b.next_index(&queue).unwrap();
-    assert_eq!(queue[i], Some(12), "jumped back: from there, backwards");
-    queue[i] = None;
-    assert_eq!(b.next_index(&queue).map(|i| queue[i]), Some(Some(11)));
+    assert_eq!(queue.remove(&i), Some(12), "jumped back: from there, backwards");
+    assert_eq!(b.next_index(&queue).map(|i| queue[&i]), Some(11));
     // the end reached: the rest the other way
     b.focus_on(PhotoId(19), false);
-    for _ in 0..6 {
+    for expected in [19, 18, 17, 13, 11, 10] {
         let i = b.next_index(&queue).unwrap();
-        queue[i] = None;
+        assert_eq!(queue.remove(&i), Some(expected));
     }
     assert!(b.next_index(&queue).is_none(), "all taken");
 }
@@ -605,6 +1035,29 @@ pub(super) fn prepare_view(s: &mut Session, ids: &[PhotoId]) -> std::sync::Arc<c
     b
 }
 
+/// #5905: an extra strip of canvas after a restart should cost neither a plan nor a render.
+#[test]
+fn a_slightly_wider_loupe_reuses_the_finished_build_after_reopening() {
+    let (mut s, root, ids) = library("prep-resize", 3);
+    // Include a photo wider than either loupe so a source-size cap cannot hide an undersized preview.
+    let id = import_wide(&mut s, &root, 120);
+    s.loupe_edge = 3000;
+    let b = prepare_view(&mut s, &ids);
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    drop(s);
+
+    let mut s = reopen(&root);
+    s.loupe_edge = 3060;
+    for &photo in &ids {
+        s.prep_tick(crate::prep::Mode::Library, Some(photo), false);
+    }
+    assert!(s.preview_build.is_none() && s.prep.planned == 0, "the saved view is still prepared");
+    let r = s.loupe_job(id, s.loupe_edge, s.loupe_edge, true).unwrap().run();
+    assert_eq!(r.quick, Some(QuickSource::Cached), "the file on disk fits the wider loupe");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A photo edited after its view was prepared, where the spot check on reopen doesn't look, is
 /// prepared again: the view's previews are made from what the photos are now, not taken as made.
 #[test]
@@ -646,18 +1099,73 @@ fn a_photo_edited_after_its_view_was_prepared_is_prepared_again_on_reopen() {
 /// library closes, where a preference the user changed would hold it open.
 #[test]
 fn a_prepared_view_that_cant_be_saved_leaves_nothing_unsaved() {
-    let (mut s, root, ids) = library("prep-marker-unsaved", 4);
-    // prefs.json can't be written: a folder stands in its place
-    let prefs = root.join("lib").join("prefs.json");
-    let _ = std::fs::remove_file(&prefs);
+    for recover in [false, true] {
+        let (mut s, root, ids) = library("prep-marker-unsaved", 4);
+        let mode = crate::prep::Mode::Library;
+        step_through(&mut s, &ids, mode);
+        let b = s.preview_build.clone().expect("preparation started");
+        assert!(wait_finished(&b) && b.failed.load(Ordering::Relaxed) == 0, "the build ran to the end");
+        assert!(saved_unfinished(&root));
+        let prefs = root.join("lib/prefs.json");
+        let backup = prefs.with_extension("bak");
+        std::fs::rename(&prefs, &backup).unwrap();
+        std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+        s.prep_tick(mode, None, false);
+        assert!(s.prep.prepared.is_empty(), "the prepared view was discarded after the failed save");
+        assert_eq!(s.unsaved(), None);
+        let deadline = s.prep.unfinished_save_at.expect("the failed completion write scheduled a retry");
+        s.prep.unfinished_save_at = Some(deadline + std::time::Duration::from_secs(3600));
+        if recover {
+            std::fs::remove_dir_all(&prefs).unwrap();
+            std::fs::rename(&backup, &prefs).unwrap();
+        }
+        s.close_library().unwrap();
+        assert!(s.prep.unfinished_save_at.is_none());
+        if recover {
+            assert!(!saved_unfinished(&root), "close retried the completed build's resume flag");
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn an_automatic_resume_save_retries_after_backoff() {
+    let (mut s, root, ids) = library("prep-launch-save-retry", 4);
+    s.save_prefs().unwrap();
+    let prefs = root.join("lib/prefs.json");
+    let backup = prefs.with_extension("bak");
+    std::fs::rename(&prefs, &backup).unwrap();
     std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
-    let b = prepare_view(&mut s, &ids);
-    assert!(b.finished.load(Ordering::Relaxed) && b.failed.load(Ordering::Relaxed) == 0, "the build ran to the end");
-    assert!(s.prep.prepared.is_empty(), "not saved, so not remembered");
-    assert_eq!(s.unsaved(), None, "nothing the user changed is waiting to be saved");
-    assert!(s.close_library().is_ok(), "the library closes");
+    let mode = crate::prep::Mode::Library;
+    step_through(&mut s, &ids, mode);
+    let b = s.preview_build.clone().expect("preparation started");
+    assert!(s.prep.unfinished);
+    assert_eq!(s.unsaved(), None);
+
+    let deadline = s.prep.unfinished_save_at.expect("the failed launch write scheduled a retry");
+    assert_eq!(s.prep_retry_in_at(deadline), Some(std::time::Duration::ZERO), "an idle window wakes for the save");
+    let due = web_time::Instant::now();
+    s.prep.unfinished_save_at = Some(due);
+    s.persist().unwrap();
+    let deadline = s.prep.unfinished_save_at.expect("a retry that still fails schedules another");
+    assert!(deadline > due);
+    assert_eq!(s.unsaved(), None);
+
+    std::fs::remove_dir_all(&prefs).unwrap();
+    std::fs::rename(backup, prefs).unwrap();
+    s.prep.unfinished_save_at = Some(deadline + std::time::Duration::from_secs(3600));
+    s.persist().unwrap();
+    s.persist_if_dirty();
+    assert!(!saved_unfinished(&root), "commands and frames wait out the backoff");
+
+    s.prep.unfinished_save_at = Some(web_time::Instant::now());
+    s.persist_if_dirty();
+    assert!(saved_unfinished(&root), "an idle frame retries the launch write when due");
+    assert!(s.prep.unfinished_save_at.is_none());
+    assert!(wait_finished(&b));
     drop(s);
-    let _ = std::fs::remove_dir_all(root);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// While editing, the whole view's build follows the Library row (its switch and "which photos");
@@ -718,7 +1226,7 @@ fn marking_a_photo_prepares_it_in_the_marked_scope() {
 /// Waits (up to 30 s) for a build's workers to finish.
 fn wait_finished(b: &crate::cmd::previews::PreviewBuild) -> bool {
     for _ in 0..1500 {
-        if b.finished.load(Ordering::Relaxed) {
+        if b.finished.load(Ordering::Acquire) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -733,6 +1241,7 @@ fn wait_finished(b: &crate::cmd::previews::PreviewBuild) -> bool {
 fn a_view_change_stops_the_background_build_for_the_old_view() {
     let (mut s, root, ids) = library("prep-view", 6);
     let mode = crate::prep::Mode::Library;
+    s.prep.settle = Some(std::time::Duration::from_secs(3600));
     // the build's lanes wait at their foreground check until released below
     let hold = crate::prep::TestHold::new();
     for id in &ids[..3] {
@@ -745,17 +1254,24 @@ fn a_view_change_stops_the_background_build_for_the_old_view() {
     let stopped = b.cancel.load(Ordering::Relaxed);
     drop(hold);
     assert!(stopped, "the old view's build is stopped");
-    // the user steps on in the view now shown
-    for k in 0..600 {
-        s.prep_tick(mode, Some(ids[k % 3]), false);
-        if s.preview_build.as_ref().is_some_and(|p| !std::sync::Arc::ptr_eq(p, &b)) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    assert!(wait_finished(&b));
+    s.prep_tick(mode, None, false);
+    assert!(same_build(&s, &b) && s.prep_retry_in().is_some(), "the new view is still settling");
+    let deadline = s.prep.not_before.unwrap();
+    let expired = deadline + std::time::Duration::from_millis(1);
+    assert_eq!(s.prep_retry_in_at(expired), Some(std::time::Duration::ZERO), "the deadline passed after the tick observed the wait");
+    s.defer_prep(mode);
+    assert_eq!(s.prep_retry_in_at(expired), None, "a tick that did not wait clears the wake");
+    s.prep.not_before = Some(web_time::Instant::now());
+    s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id: ids[4] }).unwrap();
+    s.prep_tick(mode, None, false);
+    assert!(same_build(&s, &b) && s.prep_retry_in().is_some(), "another change restarts the wait");
+    // Resume for the latest view without opening a photo.
+    s.prep.not_before = Some(web_time::Instant::now());
+    s.prep_tick(mode, None, false);
     let next = s.preview_build.clone().expect("a build for the view now shown");
     assert!(!std::sync::Arc::ptr_eq(&next, &b));
-    assert_eq!(next.total, 5);
+    assert_eq!(next.total, 4);
     next.cancel.store(true, Ordering::Relaxed);
     // both builds' workers stop before their library is removed under them
     for b in [&b, &next] {
@@ -763,6 +1279,112 @@ fn a_view_change_stops_the_background_build_for_the_old_view() {
     }
     drop(s);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_unfinished_build_reopens_in_the_grid_and_skips_cached_previews() {
+    let (mut s, root, ids) = library("prep-restart", 7);
+    let mode = crate::prep::Mode::Library;
+    s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids_json(&ids[..3]), "rating": 3})).unwrap();
+    let prepared = prepare_view(&mut s, &ids);
+    assert_eq!(prepared.failed.load(Ordering::Relaxed), 0);
+    assert!(!s.prep.prepared.is_empty());
+
+    // Leave the next build unfinished after preparing part of the library.
+    s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "all"}}})).unwrap();
+    let hold = crate::prep::TestHold::new();
+    step_through(&mut s, &ids, mode);
+    let interrupted = s.preview_build.clone().filter(|b| !std::sync::Arc::ptr_eq(b, &prepared) && b.running()).expect("a build of the full view");
+    assert!(saved_unfinished(&root), "the resume flag is saved at launch");
+    s.cancel_tasks_for_quit();
+    assert!(interrupted.cancel.load(Ordering::Relaxed), "quit stops the background worker");
+    drop(hold);
+    assert!(wait_finished(&interrupted));
+    s.close_library().unwrap();
+    assert!(saved_unfinished(&root), "a stopped worker with work remaining still resumes after close");
+    drop(s);
+
+    let mut s = Session::new().with_fs();
+    s.open_library(root.join("lib"), false).unwrap();
+    s.prep.slice = Some(2);
+    s.prep_tick(mode, None, false);
+    assert!(s.prep_waits_for_denoise_index() && s.prep_retry_in().is_some());
+    assert_eq!(s.prep.planned, 0, "no preview keys are planned before denoise indexing");
+    let expired = s.prep.index_retry_at.unwrap() + std::time::Duration::from_millis(1);
+    assert_eq!(s.prep_retry_in_at(expired), Some(std::time::Duration::ZERO), "an expired index wait still wakes the next tick");
+    // This host only ticks prep. Let the fallback index denoised pictures.
+    s.prep.index_retry_at = Some(web_time::Instant::now());
+    s.prep_tick(mode, None, false);
+    assert!(!s.denoise_index_pending() && !s.prep_waits_for_denoise_index());
+    assert_eq!(s.prep_retry_in_at(expired), None, "indexing clears the wake");
+    assert!(s.prep_planning() && s.preview_build.is_none(), "the grid only plans a slice");
+    assert_eq!(s.prep.markers, 0, "no synchronous marker pass, even with prior prepared views");
+    for _ in 0..ids.len() {
+        s.prep_tick(mode, None, false);
+    }
+    let resumed = s.preview_build.clone().expect("the grid launched the plan");
+    assert!(wait_finished(&resumed));
+    assert_eq!(resumed.skipped.load(Ordering::Relaxed), prepared.total, "the previously prepared photos are reused");
+    assert!(all_built(&mut s, &ids));
+    s.prep_tick(mode, None, false);
+    assert!(!saved_unfinished(&root), "the completed queue clears the saved flag");
+    drop(s);
+
+    let mut s = reopen(&root);
+    s.prep_tick(mode, None, false);
+    assert!(s.preview_build.is_none() && !s.prep_planning(), "the completed library stays idle in the grid");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn an_empty_grid_clears_the_resume_flag_only_after_settling() {
+    let (mut s, root, _) = library("prep-empty-grid", 4);
+    let mode = crate::prep::Mode::Library;
+    s.prep.unfinished = true;
+    s.save_prefs().unwrap();
+    s.prep.settle = Some(std::time::Duration::from_secs(3600));
+    s.filter.text = "no matching photos".into();
+    assert!(s.visible().is_empty());
+    s.prep_tick(mode, None, false);
+    assert!(saved_unfinished(&root), "a transient empty view preserves the interrupted pass");
+
+    s.prep.not_before = Some(web_time::Instant::now());
+    s.prep_tick(mode, None, false);
+    assert!(!saved_unfinished(&root));
+    assert!(s.prep.prepared.is_empty() && s.prep_retry_in().is_none());
+    s.filter.text.clear();
+    assert!(!s.visible().is_empty());
+    s.prep_tick(mode, None, false);
+    assert!(s.preview_build.is_none() && !s.prep_planning() && s.prep_retry_in().is_none());
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resuming_a_marked_view_without_marks_clears_the_saved_flag() {
+    let (mut s, root, ids) = library("prep-restart-unmarked", 4);
+    let mode = crate::prep::Mode::Library;
+    s.execute("prefs.setBackgroundPrep", &json!({"library": true, "settings": {"library": {"scope": "marked"}}})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids_json(&ids), "rating": 3})).unwrap();
+    let hold = crate::prep::TestHold::new();
+    step_through(&mut s, &ids, mode);
+    let build = s.preview_build.clone().expect("preparation started");
+    s.execute("photo.rate", &json!({"ids": ids_json(&ids), "rating": 0})).unwrap();
+    s.cancel_tasks_for_quit();
+    drop(hold);
+    assert!(wait_finished(&build));
+    s.close_library().unwrap();
+    assert!(saved_unfinished(&root));
+    drop(s);
+
+    let mut s = reopen(&root);
+    s.prep_tick(mode, None, false);
+    assert!(!saved_unfinished(&root), "an empty plan clears the resume flag");
+    assert!(s.preview_build.is_none() && !s.prep_planning() && s.prep.prepared.is_empty());
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn same_build(s: &Session, b: &std::sync::Arc<crate::cmd::previews::PreviewBuild>) -> bool {
@@ -1116,6 +1738,413 @@ fn start_planning(s: &mut Session, ids: &[PhotoId], mode: crate::prep::Mode) {
     assert!(s.preview_build.is_none() && s.prep_planning(), "still planning");
 }
 
+#[test]
+fn a_hidden_plan_waits_for_the_same_view_to_be_shown_again() {
+    let (mut s, root, ids) = library("prep-hidden-plan", 5);
+    let mode = crate::prep::Mode::Library;
+    start_planning(&mut s, &ids, mode);
+    let planned = s.prep.planned;
+
+    for _ in 0..3 {
+        s.defer_prep(mode);
+        assert!(!s.prep_planning() && prep_rows(&s).is_empty());
+    }
+    assert_eq!(s.prep.planned, planned);
+    s.prep_tick(mode, None, false);
+    assert!(s.prep_planning() && s.prep.planned > planned, "restoring into the grid resumes the view");
+
+    s.defer_prep(mode);
+    let planned = s.prep.planned;
+    s.filter.text = "p01".into();
+    s.defer_prep(mode);
+    s.prep_tick(mode, None, false);
+    assert_eq!(s.prep.planned, planned, "the new view does not inherit the old view's preparation");
+    assert!(s.preview_build.is_none() && prep_rows(&s).is_empty());
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hiding_an_active_build_stops_it_and_honors_cancellation_while_it_drains() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for cancel in [false, true] {
+        let (mut s, root, ids) = library("prep-hidden-build", 4);
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1), "a photo was admitted before hiding");
+        s.defer_prep(mode);
+        // The viewport can come back before the admitted photo returns.
+        s.prep_tick(mode, None, false);
+        assert!(build.deferred_for_visibility() && !build.cancel.load(Ordering::Relaxed));
+        if cancel {
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+            assert!(build.cancel.load(Ordering::Relaxed));
+        }
+        s.defer_prep(mode);
+        drop(gate);
+        assert!(wait_finished(&build), "the worker exits without another preparation tick");
+        assert!(build.done.load(Ordering::Relaxed) < build.total, "the hidden build stopped admitting photos");
+        assert_eq!(build.json()["deferred"], !cancel, "only interrupted work can resume");
+
+        s.defer_prep(mode);
+        assert!(s.prep.prepared.is_empty(), "an interrupted build did not prepare the whole view");
+        s.prep_tick(mode, None, false);
+        if cancel {
+            step_through(&mut s, &ids, mode);
+            assert!(same_build(&s, &build), "a user-cancelled view stays stopped");
+        } else {
+            let resumed = s.preview_build.clone().expect("restoring to the grid resumes work");
+            assert!(!same_build(&s, &build) && wait_finished(&resumed));
+            assert!(all_built(&mut s, &ids));
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn restoring_cancels_obsolete_work_in_a_draining_build() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for (change_view, start_edge, restore_edge, user_stop) in
+        [(false, 300, 500, false), (true, 300, 300, false), (false, 0, 0, false), (false, 300, 500, true)]
+    {
+        let (mut s, root, mut ids) = library("prep-hidden-obsolete", 4);
+        s.prep.edge = start_edge;
+        s.loupe_edge = 2048;
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1), "an admitted photo keeps the worker draining");
+        s.defer_prep(mode);
+        if change_view {
+            let id = ids.pop().unwrap();
+            s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+        }
+        s.prep.edge = restore_edge;
+        s.loupe_edge = 3000;
+
+        s.prep_tick(mode, None, false);
+        assert!(build.cancel.load(Ordering::Relaxed), "restoring cancels the obsolete jobs");
+        assert!(build.deferred_for_visibility() && same_build(&s, &build), "the old worker is still draining");
+        if user_stop {
+            let row = prep_rows(&s).pop().expect("the old worker's row");
+            s.execute("activity.cancel", &json!({"id": row.id})).unwrap();
+        }
+        drop(gate);
+        assert!(wait_finished(&build));
+        assert_eq!(build.done.load(Ordering::Relaxed), 0, "the stopped worker skips its next render job");
+
+        s.prep_tick(mode, None, false);
+        if user_stop {
+            step_through(&mut s, &ids, mode);
+            assert!(same_build(&s, &build) && !s.prep_planning(), "the Activity stop survives size revalidation");
+        } else {
+            let resumed = s.preview_build.as_ref().filter(|b| !std::sync::Arc::ptr_eq(b, &build)).expect("the grid resumes with current jobs");
+            assert!(wait_finished(resumed));
+            assert_eq!(resumed.done.load(Ordering::Relaxed), ids.len());
+            assert_eq!(resumed.failed.load(Ordering::Relaxed), 0);
+            let photo = s.catalog.photo(ids[0]).unwrap().clone();
+            let key = s.view_key(&photo, true);
+            let (w, h) = s.media.rendered.disk().unwrap().dims(key).unwrap();
+            assert_eq!(w.max(h), if restore_edge == 0 { 600 } else { restore_edge });
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disabling_preparation_restarts_the_settle_wait_unless_the_user_stopped_it() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for (defer_first, cancel_before_settings, cancel_after_settings, settings) in [
+        (false, false, false, json!({"previews": false})),
+        (true, false, false, json!({"scope": "onScreen"})),
+        (true, true, false, json!({"previews": false})),
+        (false, false, true, json!({"previews": false})),
+        (true, false, true, json!({"scope": "onScreen"})),
+    ] {
+        let (mut s, root, ids) = library("prep-hidden-disabled", 4);
+        let original = s.prep_settings();
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1), "an admitted photo keeps the build running");
+        // An elapsed deadline from before the interruption must be discarded.
+        s.prep.not_before = Some(web_time::Instant::now());
+        s.prep.settle = Some(std::time::Duration::from_secs(3600));
+        if defer_first {
+            s.defer_prep(mode);
+            assert!(build.deferred_for_visibility() && !build.cancel.load(Ordering::Relaxed));
+        }
+        if cancel_before_settings {
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+        }
+
+        s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": settings}})).unwrap();
+        if defer_first {
+            s.prep_tick(mode, None, false);
+        } else {
+            s.defer_prep(mode);
+        }
+        assert!(build.cancel.load(Ordering::Relaxed), "the settings change cancels on the next tick");
+        if cancel_after_settings {
+            assert!(build.running(), "the settings-stopped build is still draining");
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+        }
+        let user_stop = cancel_before_settings || cancel_after_settings;
+        assert_eq!(saved_unfinished(&root), !user_stop);
+        drop(gate);
+        assert!(wait_finished(&build));
+        s.prep_tick(mode, None, false);
+
+        s.set_prep_settings(original, false).unwrap();
+        s.prep_tick(mode, None, false);
+        assert!(same_build(&s, &build) && !s.prep_planning(), "re-enabling in the grid never resumes immediately");
+        if user_stop {
+            step_through(&mut s, &ids, mode);
+            assert!(same_build(&s, &build), "the user stop still holds after re-enabling");
+        } else {
+            assert!(s.prep_retry_in().is_some(), "re-enabling schedules a fresh settle wait");
+            s.prep.not_before = Some(web_time::Instant::now());
+            s.prep_tick(mode, None, false);
+            let next = s.preview_build.as_ref().filter(|next| !std::sync::Arc::ptr_eq(next, &build)).expect("preparation restarts in the grid");
+            assert!(wait_finished(next));
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn activity_cancel_preserves_a_user_stop_after_settings_stop_preparation() {
+    use crate::activity::Cancel;
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    enum Target {
+        Build,
+        All,
+        Unrelated,
+    }
+
+    let mode = crate::prep::Mode::Library;
+    for target in [Target::Build, Target::All, Target::Unrelated] {
+        let (mut s, root, ids) = library("prep-disabled-activity-cancel", 4);
+        let original = s.prep_settings();
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1), "an admitted photo keeps the build running");
+        let row = s.activity.list().into_iter().find(|row| row.kind == "previews").expect("the automatic build's row");
+        let other = s.activity.start("previews", "Building Previews", Cancel::Yes);
+
+        s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"previews": false}}})).unwrap();
+        s.prep_tick(mode, None, false);
+        assert!(build.cancel.load(Ordering::Relaxed) && build.running(), "settings stopped the build and it is still draining");
+
+        if matches!(target, Target::Build) {
+            s.execute("activity.cancel", &json!({"id": row.id})).unwrap();
+        }
+        s.set_prep_settings(original, false).unwrap();
+        s.prep_tick(mode, Some(ids[0]), false);
+        assert!(same_build(&s, &build) && build.running(), "preparation was re-enabled while the build was draining");
+        match target {
+            Target::Build => {}
+            Target::All => {
+                let result = s.execute("activity.cancel", &json!({"all": true})).unwrap();
+                assert_eq!(result["cancelled"], 2);
+            }
+            Target::Unrelated => {
+                s.execute("activity.cancel", &json!({"id": other.id()})).unwrap();
+            }
+        }
+        assert_eq!(saved_unfinished(&root), matches!(target, Target::Unrelated), "the stop is saved while the worker is still draining");
+        drop(other);
+        drop(gate);
+        assert!(wait_finished(&build));
+
+        step_through(&mut s, &ids, mode);
+        if matches!(target, Target::Unrelated) {
+            let next = s.preview_build.as_ref().filter(|next| !std::sync::Arc::ptr_eq(next, &build)).expect("preparation restarts in the loupe");
+            assert!(wait_finished(next));
+        } else {
+            assert!(same_build(&s, &build) && !s.prep_planning(), "the Activity stop still holds after re-enabling");
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancelling_an_explicit_build_leaves_settings_stopped_preparation_eligible() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, ids) = library("prep-disabled-explicit-cancel", 4);
+    let mode = crate::prep::Mode::Library;
+    s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+    s.execute("photo.rate", &json!({"ids": ids_json(&ids[..3]), "rating": 3})).unwrap();
+    let original = s.prep_settings();
+    let auto_gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(auto_gate.0.clone());
+    step_through(&mut s, &ids, mode);
+    let auto = s.preview_build.clone().expect("preparation started");
+    assert!(auto_gate.0.wait_entered(1));
+    s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"previews": false}}})).unwrap();
+    s.defer_prep(mode);
+    assert!(auto.cancel.load(Ordering::Relaxed));
+
+    let explicit_gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(explicit_gate.0.clone());
+    s.execute("library.buildPreviews", &json!({"ids": [ids[3].0]})).unwrap();
+    let explicit = s.preview_build.clone().expect("the requested build started");
+    assert!(!same_build(&s, &auto) && explicit_gate.0.wait_entered(1));
+    s.execute("library.cancelPreviews", &json!({})).unwrap();
+    assert!(explicit.cancel.load(Ordering::Relaxed));
+    drop(explicit_gate);
+    drop(auto_gate);
+    assert!(wait_finished(&auto) && wait_finished(&explicit));
+
+    s.set_prep_settings(original, false).unwrap();
+    step_through(&mut s, &ids, mode);
+    let resumed = s.preview_build.as_ref().filter(|b| b.background).expect("automatic preparation is still eligible");
+    assert!(wait_finished(resumed) && all_built(&mut s, &ids[..3]));
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn explicit_takeover_preserves_grid_resume_and_user_stops() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    enum Stop {
+        None,
+        BeforeTakeover,
+        OldRow,
+        AllRows,
+        ReplacementRow,
+        PreviewCommand,
+    }
+
+    let mode = crate::prep::Mode::Library;
+    for (hide_first, stop) in [
+        (false, Stop::None),
+        (true, Stop::None),
+        (false, Stop::BeforeTakeover),
+        (true, Stop::BeforeTakeover),
+        (true, Stop::OldRow),
+        (false, Stop::AllRows),
+        (true, Stop::ReplacementRow),
+        (true, Stop::PreviewCommand),
+    ] {
+        let (mut s, root, ids) = library("prep-hidden-takeover", 4);
+        s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids_json(&ids[..3]), "rating": 3})).unwrap();
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1), "an admitted photo keeps the worker running through takeover");
+        let old_row = prep_rows(&s).pop().expect("the automatic worker's row");
+
+        let scan = if hide_first {
+            s.defer_prep(mode);
+            assert!(build.deferred_for_visibility() && !build.cancel.load(Ordering::Relaxed));
+            None
+        } else {
+            let scan = s.activity.start("faces", "Finding faces", crate::activity::Cancel::No);
+            s.prep_tick(mode, None, false);
+            assert!(build.scan_hold_requested());
+            Some(scan)
+        };
+        if matches!(stop, Stop::BeforeTakeover) {
+            s.execute("library.cancelPreviews", &json!({})).unwrap();
+            assert!(build.cancel.load(Ordering::Relaxed));
+        }
+        let explicit_gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(explicit_gate.0.clone());
+        s.execute("library.buildPreviews", &json!({"ids": [ids[3].0], "edge": 256})).unwrap();
+        let explicit = s.preview_build.clone().expect("the requested build started");
+        assert!(!same_build(&s, &build) && !explicit.background);
+        assert!(explicit_gate.0.wait_entered(1), "the replacement is running alongside the draining worker");
+        assert!(build.cancel.load(Ordering::Relaxed), "takeover interrupts admitted renders");
+        match stop {
+            Stop::OldRow => {
+                s.execute("activity.cancel", &json!({"id": old_row.id})).unwrap();
+            }
+            Stop::AllRows => {
+                assert_eq!(s.execute("activity.cancel", &json!({"all": true})).unwrap()["cancelled"], 2);
+            }
+            Stop::ReplacementRow => {
+                let row = prep_rows(&s).into_iter().find(|row| row.id != old_row.id).expect("the replacement worker's row");
+                s.execute("activity.cancel", &json!({"id": row.id})).unwrap();
+            }
+            Stop::PreviewCommand => {
+                s.execute("library.cancelPreviews", &json!({})).unwrap();
+            }
+            Stop::None | Stop::BeforeTakeover => {}
+        }
+        assert_eq!(explicit.cancel.load(Ordering::Relaxed), matches!(stop, Stop::AllRows | Stop::ReplacementRow | Stop::PreviewCommand));
+        let automatic_stopped = matches!(stop, Stop::BeforeTakeover | Stop::OldRow | Stop::AllRows);
+        assert_eq!(saved_unfinished(&root), !automatic_stopped);
+        if !hide_first {
+            s.defer_prep(mode);
+            assert!(!build.deferred_for_visibility(), "hiding leaves a displaced build's stop in place");
+        }
+
+        drop(scan);
+        drop(gate);
+        drop(explicit_gate);
+        assert!(wait_finished(&build) && wait_finished(&explicit));
+        assert_eq!(build.done.load(Ordering::Relaxed), 0, "the displaced worker left its admitted photos unfinished");
+        s.defer_prep(mode);
+        s.prep_tick(mode, None, false);
+        if automatic_stopped {
+            step_through(&mut s, &ids, mode);
+            assert!(same_build(&s, &explicit) && !s.prep_planning(), "stopping the automatic worker declines its view");
+        } else {
+            let resumed = s.preview_build.clone().filter(|b| b.background).expect("the grid resumes interrupted preparation");
+            assert!(wait_finished(&resumed) && all_built(&mut s, &ids[..3]));
+        }
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_explicit_background_build_keeps_running_while_hidden() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let (mut s, root, ids) = library("prep-hidden-explicit", 4);
+    let gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(gate.0.clone());
+    s.execute("library.buildPreviews", &json!({"ids": ids_json(&ids), "background": true})).unwrap();
+    let build = s.preview_build.clone().expect("the explicit request started");
+    assert!(gate.0.wait_entered(1), "the explicit build is running");
+    s.defer_prep(crate::prep::Mode::Library);
+    assert!(!build.deferred_for_visibility() && !build.cancel.load(Ordering::Relaxed));
+    drop(gate);
+    assert!(wait_finished(&build) && all_built(&mut s, &ids));
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// Ticks on (the user at the third photo) until the plan is done and the build starts.
 fn finish_planning(s: &mut Session, ids: &[PhotoId], mode: crate::prep::Mode) -> std::sync::Arc<crate::cmd::previews::PreviewBuild> {
     for _ in 0..30 {
@@ -1223,6 +2252,123 @@ fn a_library_just_opened_is_planned_through_to_its_build() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[test]
+fn close_and_switch_save_a_build_that_finished_since_the_last_tick() {
+    for (switch, replace) in [(false, false), (true, false), (true, true)] {
+        let (mut s, root, ids) = library("prep-finished-handoff", 4);
+        step_through(&mut s, &ids, crate::prep::Mode::Library);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(wait_finished(&build) && build.done.load(Ordering::Relaxed) == build.total);
+        assert!(saved_unfinished(&root) && s.prep.prepared.is_empty(), "no tick has recorded completion");
+
+        if replace {
+            s.execute("library.buildPreviews", &json!({"ids": [ids[0].0], "wait": true})).unwrap();
+            assert!(!same_build(&s, &build), "the manual build took the preview slot");
+        }
+        if switch {
+            s.open_library(root.join("other"), false).unwrap();
+        } else {
+            s.close_library().unwrap();
+        }
+        assert!(!saved_unfinished(&root), "handoff records completion in the previous library");
+        drop(s);
+
+        let s = reopen(&root);
+        assert!(!s.prep.prepared.is_empty(), "the prepared view is remembered on reopen");
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn quit_records_final_preview_progress_even_while_the_worker_is_draining() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for (published, user_stop) in [(true, false), (false, false), (true, true)] {
+        let (mut s, root, ids) = library("prep-last-progress", 4);
+        s.execute("prefs.setBackgroundPrep", &json!({"settings": {"library": {"scope": "marked"}}})).unwrap();
+        s.execute("photo.rate", &json!({"ids": [ids[0].0], "rating": 3})).unwrap();
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1));
+        // Hold the worker open and simulate publication of the final count before it exits.
+        if published {
+            build.done.store(build.total, Ordering::Relaxed);
+        }
+        if user_stop {
+            let row = prep_rows(&s).pop().expect("the automatic worker's row");
+            s.activity.cancel(row.id).unwrap();
+        }
+
+        s.cancel_tasks_for_quit();
+        assert!(build.running());
+        assert_eq!(build.cancel.load(Ordering::Relaxed), !published || user_stop);
+        assert_eq!(saved_unfinished(&root), !published);
+        assert_eq!(s.prep.prepared.is_empty(), !published || user_stop);
+
+        // If quit is abandoned, a last count published during cancellation still gets recorded.
+        build.done.store(build.total, Ordering::Relaxed);
+        build.cancel.store(true, Ordering::Relaxed);
+        drop(gate);
+        assert!(wait_finished(&build));
+        s.defer_prep(mode);
+        assert!(!saved_unfinished(&root));
+        assert_eq!(s.prep.prepared.is_empty(), user_stop);
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn quit_interrupts_preparation_and_honors_a_row_stop_already_accepted() {
+    use crate::activity::Cancel;
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
+    let mode = crate::prep::Mode::Library;
+    for user_stop in [false, true] {
+        let (mut s, root, ids) = library("prep-quit", 4);
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, mode);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1));
+        let row = prep_rows(&s).pop().expect("the automatic worker's row");
+        let export = s.activity.start("export", "Exporting", Cancel::Yes);
+        if user_stop {
+            s.activity.cancel(row.id).unwrap();
+        }
+        assert!(saved_unfinished(&root), "the next session operation has yet to record any stop");
+
+        s.cancel_tasks_for_quit();
+        assert!(build.cancel.load(Ordering::Relaxed) && export.is_cancelled());
+        assert!(s.activity.cancel(row.id).is_err(), "the draining row no longer accepts stops");
+        s.defer_prep(mode);
+        assert_eq!(saved_unfinished(&root), !user_stop);
+        drop(gate);
+        assert!(wait_finished(&build));
+        s.defer_prep(mode);
+        assert_eq!(saved_unfinished(&root), !user_stop, "a tick after the worker drains preserves the stop decision");
+
+        // The user can abandon quit after a save prompt.
+        s.prep_tick(mode, None, false);
+        if user_stop {
+            step_through(&mut s, &ids, mode);
+            assert!(same_build(&s, &build) && !s.prep_planning());
+        } else {
+            let resumed = s.preview_build.as_ref().filter(|b| !std::sync::Arc::ptr_eq(b, &build)).expect("the grid resumes interrupted work");
+            assert!(wait_finished(resumed));
+        }
+        drop(export);
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// CodeRabbit on #3936: opening another library that shows the same photo ids (and as many photos) stops the
 /// background build of the library before, which renders for a cache that is gone, and prepares the new one.
 #[test]
@@ -1256,32 +2402,126 @@ fn a_library_opened_while_its_build_runs_stops_it_and_prepares_the_new_one() {
     std::fs::remove_dir_all(&other).unwrap();
 }
 
-/// CodeRabbit on #3936: a build the user stopped declines its view for that library only: another library that
-/// shows the same photo ids (and as many photos) is prepared.
+/// A row stop accepted before a switch is saved to the old library while its worker drains.
+/// The next library can still prepare its view even when its photo IDs match.
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_library_opened_after_a_stopped_build_is_prepared() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+
     let (mut s, root, ids) = library("prep-declined-a", 7);
     let mode = crate::prep::Mode::Library;
-    let hold = crate::prep::TestHold::new();
+    let gate = ReleaseOnDrop(PreviewGate::new());
+    test_gate::install(gate.0.clone());
     step_through(&mut s, &ids, mode);
     let stopped = s.preview_build.clone().expect("the first library's build");
-    s.execute("library.cancelPreviews", &json!({})).unwrap();
-    assert!(wait_finished(&stopped), "a cancelled build stops");
-    for _ in 0..5 {
-        s.prep_tick(mode, Some(ids[2]), false);
-    }
-    assert!(s.preview_build.as_ref().is_some_and(|p| std::sync::Arc::ptr_eq(p, &stopped)), "not built again for the view the user stopped");
+    assert!(gate.0.wait_entered(1));
+    let row = prep_rows(&s).pop().expect("the automatic worker's row");
+    s.execute("activity.cancel", &json!({"id": row.id})).unwrap();
+    assert!(stopped.running() && !saved_unfinished(&root));
     let (other, now) = open_other_library(&mut s, "prep-declined-b");
     assert_eq!(now, ids);
+    assert!(!saved_unfinished(&root), "switching libraries keeps the stop in the previous library");
+    drop(gate);
+    assert!(wait_finished(&stopped));
     step_through(&mut s, &now, mode);
     let next = finish_planning(&mut s, &now, mode);
     assert!(!std::sync::Arc::ptr_eq(&next, &stopped), "a build for the library now open");
-    drop(hold);
     assert!(wait_finished(&next), "the build ends");
     assert_eq!((next.total, next.failed.load(Ordering::Relaxed)), (7, 0));
     drop(s);
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(&other).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_stop_save_still_allows_close_and_switch() {
+    use crate::cmd::previews::test_gate::{self, PreviewGate, ReleaseOnDrop};
+    use crate::library::LibraryWarningKind;
+
+    for (switch, recover, command, all) in [
+        (false, false, "library.cancelPreviews", false),
+        (false, true, "activity.cancel", false),
+        (true, false, "activity.cancel", true),
+        (true, true, "activity.cancel", false),
+    ] {
+        let (mut s, root, ids) = library("prep-stop-save-retry", 4);
+        let gate = ReleaseOnDrop(PreviewGate::new());
+        test_gate::install(gate.0.clone());
+        step_through(&mut s, &ids, crate::prep::Mode::Library);
+        let build = s.preview_build.clone().expect("preparation started");
+        assert!(gate.0.wait_entered(1));
+        let row = prep_rows(&s).pop().expect("the automatic worker's row");
+        assert!(saved_unfinished(&root));
+        let _ = s.take_library_notices();
+
+        let prefs = root.join("lib/prefs.json");
+        let backup = prefs.with_extension("bak");
+        std::fs::rename(&prefs, &backup).unwrap();
+        std::fs::create_dir_all(prefs.join("in-the-way")).unwrap();
+        let export = s.activity.start("export", "Exporting", crate::activity::Cancel::Yes);
+        let unrelated = s.execute("activity.cancel", &json!({"id": export.id()})).unwrap();
+        assert!(unrelated.get("warnings").is_none() && s.prep.unfinished, "an unrelated stop leaves preparation alone");
+        assert!(s.take_library_notices().is_empty());
+        drop(export);
+        let prefs_error = !switch && recover;
+        if prefs_error {
+            s.save_prefs().unwrap_err();
+        }
+        let params = if command == "library.cancelPreviews" {
+            json!({})
+        } else if all {
+            json!({"all": true})
+        } else {
+            json!({"id": row.id})
+        };
+        let stopped = s.execute(command, &params).unwrap();
+        assert!(build.cancel.load(Ordering::Relaxed), "the worker received the stop");
+        assert_eq!(stopped["warnings"], json!([crate::prep::PREP_STOP_WARNING]));
+        let check_warning = |s: &mut Session| {
+            let notices = s.take_library_notices();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].kind, LibraryWarningKind::SettingsNotSaved);
+            assert_eq!(notices[0].text, crate::prep::PREP_STOP_WARNING);
+        };
+        if !switch {
+            check_warning(&mut s);
+        }
+        let repeated = s.execute("library.cancelPreviews", &json!({})).unwrap();
+        assert!(repeated.get("warnings").is_none(), "a pending retry does not warn again");
+        assert!(!s.prep.unfinished);
+        if prefs_error {
+            assert!(s.unsaved().is_some(), "stopping the worker preserves an earlier preferences error");
+            assert!(matches!(s.close_library(), Err(crate::EngineError::NotSaved(_))));
+        } else {
+            assert_eq!(s.unsaved(), None);
+        }
+        if recover {
+            std::fs::remove_dir_all(&prefs).unwrap();
+            std::fs::rename(backup, prefs).unwrap();
+        }
+
+        if switch {
+            s.open_library(root.join("other"), false).unwrap();
+        } else {
+            s.close_library().unwrap();
+        }
+        if switch && !recover {
+            check_warning(&mut s);
+        }
+        assert!(s.take_library_notices().is_empty(), "the stop warning is delivered only once");
+        assert!(s.prep.unfinished_save_at.is_none());
+        if recover {
+            assert!(!saved_unfinished(&root), "handoff retried saving the stop");
+        }
+        assert!(build.running());
+        assert!(s.activity.cancel(row.id).is_err(), "the draining row can no longer accept stops");
+        drop(gate);
+        assert!(wait_finished(&build));
+        drop(s);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// CodeRabbit on #3936: `library.cancelPreviews` while the photos are still being planned (no build runs yet) ends
@@ -1634,6 +2874,24 @@ fn a_retry_due_in_the_grid_does_not_start_another_view() {
     assert!(s.preview_build.is_none() && !s.prep_planning(), "no plan from the grid for another view");
     drop(s);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// #5905: a window resize within one preview size keeps the slices already planned.
+#[test]
+fn a_resize_during_planning_keeps_jobs_that_still_fit() {
+    let (mut s, root, ids) = library("prep-slice-resize", 7);
+    let mode = crate::prep::Mode::Library;
+    let hold = crate::prep::TestHold::new();
+    s.loupe_edge = 3750;
+    start_planning(&mut s, &ids, mode);
+    s.loupe_edge = 3840;
+    let b = finish_planning(&mut s, &ids, mode);
+    drop(hold);
+    b.cancel.store(true, Ordering::Relaxed);
+    assert!(wait_finished(&b));
+    assert_eq!(s.prep.planned, ids.len(), "no slice planned twice");
+    drop(s);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// CodeRabbit on #3936: the loupe's size changes while the photos are planned (the standard edge grows from 2048 to

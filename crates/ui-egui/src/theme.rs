@@ -346,13 +346,21 @@ impl Tokens {
     /// The font of a type role. Text with a job takes its role here; `font` and `semibold` stay
     /// for panels not yet moved and for drawn surfaces that compute a size.
     pub fn role(ui: &egui::Ui, role: craft::theme::TypeRole) -> FontId {
-        let style = craft::ui::runtime::env::Env::of(ui).tokens.typography.get(role);
+        Self::role_font(role, craft::ui::runtime::env::Env::of(ui).tokens.typography.get(role))
+    }
+    /// [`Self::role`] where only the context is at hand (an area, a tooltip or a painter outside a `Ui`): the role as
+    /// the app's root sets it.
+    pub fn role_ctx(ctx: &egui::Context, role: craft::theme::TypeRole) -> FontId {
+        Self::role_font(role, craft::ui::runtime::env::Env::of_root(ctx).tokens.typography.get(role))
+    }
+    /// The role's face from the framework, at the size LightCraft sets for it ([`crate::app::role_size`]).
+    fn role_font(role: craft::theme::TypeRole, style: craft::theme::TypeStyle) -> FontId {
         let family = match style.font {
             craft::theme::FontSlot::Ui => FontFamily::Proportional,
             craft::theme::FontSlot::Mono => FontFamily::Monospace,
             craft::theme::FontSlot::UiSemibold | craft::theme::FontSlot::UiCondensed => FontFamily::Name(FONT_SEMIBOLD.into()),
         };
-        FontId::new(style.size, family)
+        FontId::new(crate::app::role_size(role).unwrap_or(style.size), family)
     }
 }
 
@@ -685,6 +693,8 @@ pub fn apply_kind(ctx: &egui::Context, kind: ThemeKind) {
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(8.0, 3.0);
         s.spacing.interact_size.y = 22.0;
+        // egui's own text styles, for the egui widgets that read them: exact sizes, not LightCraft text (that takes
+        // its size from the type roles)
         s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(13.0));
         s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(13.0));
         s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(11.0));

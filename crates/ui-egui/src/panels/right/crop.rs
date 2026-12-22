@@ -1,5 +1,6 @@
 use super::{LightcraftApp, PhotoId, Tokens, divider, header, json, padded, slider, text_button, text_button_quiet};
 use crate::widgets::text_button_named;
+use craft::theme::TypeRole;
 
 use crate::icons::Icon;
 use craft::ui::choice::Checkbox;
@@ -604,7 +605,7 @@ fn ratio_caption(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
     if !one_line && let Some(text) = &size {
-        ui.add_space(2.0);
+        ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight);
         ui.horizontal(|ui| show_size(ui, text));
     }
 }
@@ -619,9 +620,10 @@ fn ratio_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: &ligh
         ratio_caption(app, ui, id);
         ui.add_space(GAP);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
+            let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+            ui.spacing_mut().item_spacing.x = gap.inline;
             let enabled = app.session.active() == Some(id);
-            let menu = ui.available_width() - 2.0 * SMALL_ICON.x - 2.0 * 4.0;
+            let menu = ui.available_width() - 2.0 * SMALL_ICON.x - 2.0 * gap.inline;
             aspect_picker(app, ui, id, original, menu);
             let locked = app.crop_tool_aspect().is_some();
             let icon = if locked { Icon::LockClosed } else { Icon::LockOpen };
@@ -671,7 +673,7 @@ fn straighten_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId, d: 
     if stopped || cancelled {
         app.ui.crop_angle_from = None;
     }
-    ui.add_space(8.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
     block(ui, |ui| {
         let on = app.ui.tool == "straighten";
         let items = [
@@ -721,12 +723,13 @@ fn transform_row(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_deve
 /// control gets the width that is left, on a line of its own.
 fn labeled_row<R>(ui: &mut egui::Ui, label: &str, col: f32, stacked: bool, control: impl FnOnce(&mut egui::Ui, f32) -> R) -> R {
     let t = Tokens::get(ui.ctx());
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     if stacked {
         caption(ui, label);
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         return ui
             .horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().item_spacing.x = gap.inline;
                 let width = ui.available_width();
                 control(ui, width)
             })
@@ -734,11 +737,11 @@ fn labeled_row<R>(ui: &mut egui::Ui, label: &str, col: f32, stacked: bool, contr
     }
     let name = crate::i18n::tr(label);
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = gap.inline;
         let (rect, response) = ui.allocate_exact_size(egui::vec2(col, 24.0), egui::Sense::hover());
         ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, name, t.font(12.0), t.text_label);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, name));
-        ui.add_space(4.0);
+        ui.add_space(gap.inline);
         let width = ui.available_width();
         control(ui, width)
     })
@@ -808,7 +811,7 @@ fn overlay_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         if flip && interactive {
             let _ = app.run("view.cropOverlayOrientation", json!({}));
         }
-        ui.add_space(8.0);
+        ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
         // Photo: the frame stays put and the photo pans / rotates under it; Frame: the box moves over a still photo
         let items: [(&str, &str); 2] = [("Photo", "lightroom"), ("Frame", "photoshop")];
         let active = if app.ui.settings.crop_lightroom() { Some(0) } else { Some(1) };
@@ -824,6 +827,7 @@ fn overlay_block(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 /// The Geometry panel's top: the Perspective Correction menu with its Update or guide buttons, and Constrain Crop.
 fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_develop::DevelopSettings) {
     use lightcraft_develop::Upright;
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     header(ui, "Geometry");
     block(ui, |ui| {
         let modes = [
@@ -864,7 +868,7 @@ fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_dev
             upright_note(app, ui.ctx(), r.as_ref().ok());
         }
         if guided {
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             let drawing = app.ui.tool == "guidedUpright";
             let mut items = vec![Btn { id: "uprightDraw", label: "Draw Guides", active: drawing, hint: None }];
             if !d.geometry.guides.is_empty() {
@@ -883,14 +887,14 @@ fn geometry_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_dev
                     "{} of 4 guides — drag along lines that should be vertical or horizontal.",
                     d.geometry.guides.len()
                 ))
-                .size(11.0)
+                .font(Tokens::role(ui, TypeRole::Caption))
                 .color(Tokens::get(ui.ctx()).text_dim),
             );
         }
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         let mut c = d.geometry.constrain_crop;
         if crop_checkbox(ui, "check:crop.constrain", "Constrain Crop", &mut c) {
-            let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
+            let _ = app.run("geometry.constrainCrop", json!({"enabled": c}));
         }
     });
 }
@@ -972,15 +976,15 @@ fn manual_block(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &lightcraft_devel
 pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
     heading(app, ui);
-    ui.add_space(2.0);
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight);
     ratio_block(app, ui, id, &d);
-    ui.add_space(16.0);
+    ui.add_space(craft::theme::Space::S16.px());
     straighten_block(app, ui, id, &d);
-    ui.add_space(16.0);
+    ui.add_space(craft::theme::Space::S16.px());
     transform_row(app, ui, &d);
-    ui.add_space(16.0);
+    ui.add_space(craft::theme::Space::S16.px());
     overlay_block(app, ui, id);
-    ui.add_space(16.0);
+    ui.add_space(craft::theme::Space::S16.px());
     divider(ui);
     padded(ui, |ui| crate::crop_suggestions::show(app, ui, id));
     divider(ui);
@@ -992,6 +996,7 @@ pub(super) fn crop(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
 /// lets spots be selected and moved without painting new ones, Find Dust Spots, the brush settings
 /// (which edit the selected spot too) and the Tool Overlay choice.
 pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
     let interactive = real && ui.is_enabled() && app.session.active() == Some(id);
     let gesture_key = egui::Id::unique("remove-brush-interaction-owner");
@@ -1032,9 +1037,9 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             {
                 app.ui.tool = tool.into();
             }
-            ui.add_space(8.0);
+            ui.add_space(gap.item);
             ui.label(crate::i18n::tr_format!("{} spot(s) on this photo", d.spots.len()));
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
             if text_button(ui, "findDust", crate::i18n::tr("Find Dust Spots"), false)
                 .on_hover_text(crate::i18n::tr("Heal the small, soft dark spots sensor dust leaves on smooth areas"))
                 .clicked()
@@ -1055,7 +1060,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                     Err(e) => app.toast(ui.ctx(), e),
                 }
             }
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
             ui.label(
                 egui::RichText::new(crate::i18n::tr("Paint over a distraction on the photo to remove it.")).color(Tokens::get(ui.ctx()).text_dim),
             );
@@ -1160,7 +1165,7 @@ pub(super) fn remove(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     }
     padded(ui, |ui| {
         tool_overlay_options(app, ui);
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         ui.push_id(("remove-clear", id), |ui| {
             if !d.spots.is_empty() && text_button(ui, "removeClear", crate::i18n::tr("Delete all spots"), false).clicked() && interactive {
                 // Preserve the original reverse indexed commands and their Undo steps.
@@ -1352,6 +1357,7 @@ fn red_eye_epoch(app: &mut LightcraftApp, ui: &mut egui::Ui, selected: Option<Re
 }
 
 pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let d = app.session.develop_of(id).unwrap_or_default();
     // Numeric ownership belongs to the actual bound interaction. The earlier
     // mode/delete controls and commands only gain real-pass action eligibility.
@@ -1368,7 +1374,7 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
                 }
             }
         });
-        ui.add_space(8.0);
+        ui.add_space(gap.item);
         ui.label(
             egui::RichText::new(crate::i18n::tr("Drag over an eye on the photo; the pupil inside is found automatically."))
                 .color(Tokens::get(ui.ctx()).text_dim),
@@ -1443,7 +1449,7 @@ pub(super) fn red_eye(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             if crop_checkbox(ui, "check:redeye.catchlight", "Add Catchlight", &mut on) {
                 let _ = app.run("redeye.catchlight", json!({"index": i, "on": on}));
             }
-            ui.add_space(4.0);
+            ui.add_space(gap.row);
         }
         ui.horizontal(|ui| {
             if text_button(ui, "eyeDelete", crate::i18n::tr("Delete"), false).clicked() && interactive {

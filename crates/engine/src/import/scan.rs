@@ -2,7 +2,7 @@ use super::files::{
     BrowsedFile, Expansion, Seen, browsed_files_changed, expand_report, expand_report_knowing, is_supported, probe_all, reusable_probes,
 };
 use super::types::ImportCandidate;
-use super::{HashMap, ListedFolders, Path, PathBuf, PhotoId, ProbeInfo, Session, Source};
+use super::{HashMap, ListedFolders, Path, PathBuf, Photo, PhotoId, ProbeInfo, Session, Source};
 
 /// What a [`scan`] needs from the session, so it can run on another thread (a folder on a network
 /// share can take minutes to read).
@@ -53,16 +53,23 @@ pub(super) fn library_files(library: &lightcraft_catalog::Catalog, files: &[Stri
 }
 
 /// Which photo of the library has each of the contents `hashes` (the later one where several
-/// have it; a copy that was only browsed in Local isn't in the library). One pass over the library, and an entry only for a content that was asked about.
-pub(super) fn library_hashes<'a>(library: &lightcraft_catalog::Catalog, hashes: impl Iterator<Item = &'a str>) -> HashMap<String, PhotoId> {
+/// have it). One pass over the library, and an entry only for a content that was asked about.
+pub(super) fn library_hashes<'a>(
+    photos: impl Iterator<Item = &'a std::sync::Arc<Photo>>,
+    hashes: impl Iterator<Item = &'a str>,
+) -> HashMap<String, PhotoId> {
     let wanted: std::collections::HashSet<&str> = hashes.collect();
     let mut by_hash = HashMap::new();
     if wanted.is_empty() {
         return by_hash;
     }
-    for p in library.photos() {
-        if !p.local
-            && let Some(h) = &p.content_hash
+    for p in photos {
+        if let Some(raw) = p.imported_raw_hash()
+            && wanted.contains(raw)
+        {
+            by_hash.entry(raw.to_owned()).or_insert(p.id);
+        }
+        if let Some(h) = &p.content_hash
             && wanted.contains(h.as_str())
         {
             by_hash.insert(h.clone(), p.id);
@@ -303,7 +310,8 @@ fn browse_order_until(files: &mut [String], sort: &lightcraft_catalog::Sort, can
         true
     };
     match sort.key {
-        SortKey::CaptureDate => by_key(files, &|f| {
+        // files on disk have no Custom Order: like the catalog, it falls back to capture date
+        SortKey::CaptureDate | SortKey::Custom => by_key(files, &|f| {
             let t = std::fs::metadata(f).and_then(|m| m.modified()).ok()?;
             // (nanoseconds since the epoch fit a u64 until 2554; earlier times count as the epoch)
             Some(t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)))
@@ -420,15 +428,33 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         // (and the browsed files the library has by path: they are offered unless it has the content too)
         .chain(by_path.values().filter(|(_, c, _)| c.local).filter_map(|(_, _, h)| h.as_deref()));
     let mut seen_hash: HashMap<String, Option<u64>> =
-        library_hashes(&input.library, probed_hashes).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
+        library_hashes(input.library.photos().filter(|p| !p.local), probed_hashes).into_iter().map(|(h, id)| (h, Some(id.0))).collect();
     let mut out = Vec::with_capacity(files.len());
     let mut kept = HashMap::new();
     // (a content's browsed first copy: its path, until the first file of its own with that content stands in for it)
     let mut browsed_first: HashMap<String, String> = HashMap::new();
     for f in files {
-        if let Some((_, c, hash)) = by_path.get(Path::new(&f)) {
+        if let Some((id, c, hash)) = by_path.get(Path::new(&f)) {
             let mut c = c.clone();
             c.name = Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
+            if let Some(photo) = input.library.photo(*id)
+                && photo.deleted
+                && !photo.local
+                && !c.local
+                && let Some(recorded) = crate::cmd::missing::stored_hash(photo)
+            {
+                c.restore_refused = match probes.get(&f) {
+                    Some(Ok(info)) if info.content_hash.as_deref() == Some(recorded) => None,
+                    Some(Ok(info)) if photo.format.eq_ignore_ascii_case("DNG") && info.format.eq_ignore_ascii_case("DNG") => {
+                        Some("this DNG could not be verified as the deleted photo's original".into())
+                    }
+                    Some(Err(e)) => Some(e.clone()),
+                    _ => Some("the file at this deleted photo's path has changed".into()),
+                };
+                if c.restore_refused.is_some() {
+                    c.duplicate = None;
+                }
+            }
             // A stored capture time can be the file date. Read its provenance
             // for the layout example, without preventing a restore on error.
             if let Some(Ok(info)) = probes.remove(&f) {

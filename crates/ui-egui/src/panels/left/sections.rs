@@ -120,7 +120,7 @@ fn empty_hint(app: &mut LightcraftApp, ui: &mut egui::Ui, section: SidebarSectio
     let (_, r) = ui.allocate_space(vec2(ui.available_width(), ROW_HEIGHT));
     register(ui, format!("sidebarEmpty:{}", section.id()), r);
     let text = crate::i18n::tr(section.empty_hint());
-    let galley = ui.painter().layout_no_wrap(text.to_string(), t.font(12.5), t.text_dim);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Body), t.text_dim);
     ui.painter().galley(pos2(r.left() + tree_label_lead(ui.ctx()), r.center().y - galley.size().y / 2.0), galley, t.text_dim);
     if section == SidebarSection::Folders {
         folders_import_rows(app, ui);

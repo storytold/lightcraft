@@ -60,6 +60,11 @@ pub struct ImportTask {
     /// The user chose another photo or view while the import ran.
     moved_on: bool,
     run: Option<ImportRun>,
+    cleanup: lightcraft_engine::import::ImportCleanup,
+    cleanup_started: bool,
+    cleanup_warning: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    cleanup_result: Option<std::sync::mpsc::Receiver<usize>>,
     /// The import's row in the activity stack (its ✕ and `activity.cancel` set the run's cancel flag).
     guard: Option<lightcraft_engine::activity::TaskGuard>,
 }
@@ -128,6 +133,49 @@ impl AutoRetries {
 }
 
 impl ImportTask {
+    // Keep this import in the activity stack while the worker checks the
+    // retained files and removes unused copies. No network reads on tick.
+    fn cleanup_done(&mut self, session: &mut lightcraft_engine::Session) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(rx) = &self.cleanup_result {
+            match rx.try_recv() {
+                Ok(failed) => self.cleanup_warning = failed != 0,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    log::warn!("import cleanup worker stopped before reporting");
+                    self.cleanup_warning = true;
+                }
+            }
+            return true;
+        }
+        let Some(job) = std::mem::take(&mut self.cleanup).job(session) else { return true };
+        let work = move || {
+            let failures = job();
+            for (path, reason) in &failures {
+                log::warn!("import: kept {path}: {reason}");
+            }
+            failures.len()
+        };
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.cleanup_warning = work() != 0;
+            true
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if let Err(e) = std::thread::Builder::new().name("lc-import-cleanup".into()).spawn(move || {
+                let _ = tx.send(work());
+            }) {
+                log::warn!("import: could not start duplicate cleanup: {e}");
+                self.cleanup_warning = true;
+                return true;
+            }
+            self.cleanup_result = Some(rx);
+            false
+        }
+    }
+
     /// Whether it has its row in the activity list yet (it gets one on its first tick).
     pub fn listed(&self) -> bool {
         self.guard.is_some()
@@ -445,7 +493,16 @@ pub fn tick(app: &mut LightcraftApp, ctx: &egui::Context) {
             task.cancelled = true;
         }
     }
-    if !finished {
+    if finished && !task.cleanup_started {
+        // Close the import undo group before the user can edit during cleanup.
+        let steps = app.session.undo.len().saturating_sub(task.undo0);
+        app.session.merge_undo(steps, &undo_label(&task));
+        task.cleanup_started = true;
+        if let Some(guard) = &task.guard {
+            guard.set_cancellable(false);
+        }
+    }
+    if !finished || !task.cleanup_done(&mut app.session) {
         app.import = Some(task);
         return;
     }
@@ -458,7 +515,7 @@ fn commit_batch(app: &mut LightcraftApp, task: &mut ImportTask, prepared: lightc
     let n = prepared.len();
     let (opts, now, album, album_name) = (&run.opts, run.now.as_str(), run.album, run.album_name.clone());
     let r = app.session.execute_fn("library.import", |s| {
-        let report = lightcraft_engine::import::commit_prepared(s, opts, now, prepared)?;
+        let report = lightcraft_engine::import::commit_batch(s, opts, now, prepared, &mut task.cleanup)?;
         lightcraft_engine::cmd::library::import_batch_done(s, report, album, album_name.as_deref())
     });
     match r {
@@ -700,8 +757,6 @@ fn undo_label(task: &ImportTask) -> String {
 /// user chose another meanwhile), say what happened.
 fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     let unfinished = app.session.finish_auto_import(task.params["watchBatch"].as_u64());
-    let steps = app.session.undo.len().saturating_sub(task.undo0);
-    app.session.merge_undo(steps, &undo_label(&task));
     if task.auto || task.browse {
         if task.auto && !task.cancelled && task.placement_failed > 0 {
             let other_failures = task.placement_failed > unfinished.len();
@@ -726,6 +781,7 @@ fn finish(app: &mut LightcraftApp, ctx: &egui::Context, task: ImportTask) {
     if task.imported == 0
         && task.restored == 0
         && task.failed == 0
+        && !task.cleanup_warning
         && task.warnings.is_empty()
         && !task.cancelled
         && show_existing(app, ctx, &task.existing)
@@ -767,6 +823,9 @@ fn not_measured_text(reasons: &[String]) -> Option<String> {
 /// Photos that kept their own profile (a sidecar or preset named one made for another camera) are such a thing for
 /// both: they didn't get all they were given.
 fn quiet_finish(app: &mut LightcraftApp, ctx: &egui::Context, task: &ImportTask) {
+    if task.cleanup_warning {
+        app.toast_error(ctx, crate::i18n::tr("Duplicate cleanup was incomplete. See the log for details."));
+    }
     let notes = import_notes(task);
     if task.auto && task.placement_failed > 0 {
         let mut msg = crate::i18n::tr_format!("Auto Import: {} added, {} failed", task.imported, task.placement_failed);
@@ -835,6 +894,10 @@ fn import_summary(app: &LightcraftApp, task: &ImportTask) -> String {
     if task.failed > 0 {
         msg.push_str(&crate::i18n::tr_format!(" · {} not readable", task.failed));
     }
+    if task.cleanup_warning {
+        msg.push_str(crate::i18n::tr(" · Duplicate cleanup was incomplete. See the log for details."));
+    }
+
     msg.push_str(&kept_own_profile_text(task));
     msg
 }

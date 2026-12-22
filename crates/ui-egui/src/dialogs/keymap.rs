@@ -5,6 +5,7 @@
 //! [`crate::shortcuts::assign`] into [`crate::state::AppSettings::keymap`] (saved in `ui.json`),
 //! the same path as the `app.setShortcut` command.
 
+use craft::theme::TypeRole;
 use egui::RichText;
 
 use crate::LightcraftApp;
@@ -80,8 +81,12 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             d.insert_temp(all_id, show_all);
         });
     }
-    ui.label(RichText::new(crate::i18n::tr("Click a shortcut, then press the new keys (Esc cancels).")).size(11.0).color(t.text_dim));
-    ui.add_space(4.0);
+    ui.label(
+        RichText::new(crate::i18n::tr("Click a shortcut, then press the new keys (Esc cancels)."))
+            .font(Tokens::role(ui, TypeRole::Caption))
+            .color(t.text_dim),
+    );
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
 
     let needle = search.trim().to_lowercase();
     let mut rows: Vec<(&'static Bindable, Option<String>)> = shortcuts::bindable()
@@ -153,7 +158,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc:
         }
     }
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.spacing_mut().item_spacing.x = craft::ui::runtime::env::Env::of(ui).tokens.space.gap.tight;
         let shown =
             Button::new(crate::i18n::tr("Remove shortcut").to_owned()).painted("×").id_salt(("shortcutClear", b.id)).enabled(sc.is_some()).show(ui);
         let clicked = !measuring(ui) && shown.clicked();
@@ -180,7 +185,7 @@ fn row(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc:
             apply(app, ui.ctx(), serde_json::json!({"id": b.id, "reset": true}));
         }
     });
-    ui.label(RichText::new(b.id).size(10.5).color(t.text_dim));
+    ui.label(RichText::new(b.id).font(Tokens::role(ui, TypeRole::Caption)).color(t.text_dim));
     ui.end_row();
 }
 
@@ -247,8 +252,8 @@ fn fixed_keys(app: &LightcraftApp, ui: &mut egui::Ui, t: &Tokens, mac: bool, nee
     if fixed.is_empty() {
         return;
     }
-    ui.add_space(8.0);
-    ui.label(RichText::new(crate::i18n::tr("Fixed keys")).font(t.semibold(12.5)).color(t.text));
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.item);
+    ui.label(RichText::new(crate::i18n::tr("Fixed keys")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
     // keys saved for commands this build knows: an entry for an unknown command takes no key
     let taken: Vec<_> = shortcuts::saved_keys(&app.ui.settings.keymap).map(|(_, k)| k).collect();
     egui::Grid::new("shortcuts-fixed").striped(true).num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {

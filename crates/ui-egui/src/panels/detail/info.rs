@@ -1,5 +1,6 @@
 use super::geometry::focus_box;
 use super::{Color32, LightcraftApp, PhotoId, Pos2, Rect, Stroke, Tokens, json, pos2, register, register_geometry, vec2};
+use craft::theme::TypeRole;
 
 /// Draw the camera's focus box over a photo drawn in `img` (View ▸ Loupe Overlay ▸ Focus Point): green corner
 /// brackets with a dark keyline, the way cameras show their AF frame, never smaller than 14 pt.
@@ -62,7 +63,7 @@ pub(super) fn info_overlay(app: &LightcraftApp, p: &egui::Painter, canvas: Rect,
     for (i, l) in lines.iter().enumerate() {
         // laid out uncoloured: `galley` only fills placeholder text with its colour, so a white
         // layout made the shadow a second white copy (#1690)
-        let g = p.layout_no_wrap(l.clone(), info_overlay_font(&t, i), Color32::PLACEHOLDER);
+        let g = p.layout_no_wrap(l.clone(), info_overlay_font(p.ctx(), i), Color32::PLACEHOLDER);
         let at = pos2(canvas.left() + 14.0, y);
         // a soft shadow keeps the text readable on bright photos
         p.galley(at + vec2(1.0, 1.0), g.clone(), Color32::from_black_alpha(200));
@@ -80,8 +81,8 @@ const INFO_OVERLAY_TOP: f32 = 12.0;
 const INFO_OVERLAY_GAP: f32 = 3.0;
 
 /// The info overlay's font for line `i` (the file name is the first, larger line).
-fn info_overlay_font(t: &Tokens, i: usize) -> egui::FontId {
-    if i == 0 { t.semibold(15.0) } else { t.font(12.5) }
+fn info_overlay_font(ctx: &egui::Context, i: usize) -> egui::FontId {
+    Tokens::role_ctx(ctx, if i == 0 { TypeRole::Title } else { TypeRole::Body })
 }
 
 /// How far below the canvas' top the info overlay's text and badges reach (0 when it is off), so a
@@ -90,7 +91,7 @@ pub(super) fn info_overlay_extent(app: &LightcraftApp, p: &egui::Painter, photo:
     let Some(lines) = info_overlay_lines(app, photo) else { return 0.0 };
     let t = Tokens::get(p.ctx());
     let text = lines.iter().enumerate().fold(info_overlay_top(app, &t), |y, (i, l)| {
-        y + p.layout_no_wrap(l.clone(), info_overlay_font(&t, i), Color32::PLACEHOLDER).size().y + INFO_OVERLAY_GAP
+        y + p.layout_no_wrap(l.clone(), info_overlay_font(p.ctx(), i), Color32::PLACEHOLDER).size().y + INFO_OVERLAY_GAP
     });
     text + if has_overlay_badges(photo) { OVERLAY_BADGES_H } else { 0.0 }
 }
@@ -189,11 +190,10 @@ pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Re
     if chips.is_empty() {
         return;
     }
-    let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
     let label =
         chips.iter().map(|c| crate::panels::chips::display_label(c, &app.session.filter, &app.session.catalog)).collect::<Vec<_>>().join("  ·  ");
-    let g = p.layout_no_wrap(crate::i18n::tr_format!("Filtered: {label}", label = label), t.font(12.0), Color32::from_gray(225));
+    let g = p.layout_no_wrap(crate::i18n::tr_format!("Filtered: {label}", label = label), Tokens::role(ui, TypeRole::Label), Color32::from_gray(225));
     let inset = FILTER_PILL_INSET;
     let w = (g.size().x + 40.0).min((canvas.width() - 2.0 * inset).max(60.0));
     let r = Rect::from_min_size(canvas.min + vec2(inset, inset), vec2(w, FILTER_PILL_HEIGHT));
@@ -221,10 +221,9 @@ pub(super) fn filter_pill(app: &mut LightcraftApp, ui: &mut egui::Ui, canvas: Re
 /// A small "Camera preview" label at the top right of the photo while the loupe shows the camera's
 /// embedded JPEG (widget `loupe:cameraPreview`), with what that means on hover.
 pub(super) fn camera_preview_badge(ui: &mut egui::Ui, canvas: Rect, over: Rect) {
-    let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
     let text = crate::i18n::tr("Camera preview");
-    let g = p.layout_no_wrap(text.to_string(), t.font(11.5), Color32::from_gray(225));
+    let g = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Label), Color32::from_gray(225));
     let size = vec2(g.size().x + 16.0, 18.0);
     let over = if over.is_positive() { over } else { canvas };
     let r = Rect::from_min_size(pos2(over.right() - size.x - 8.0, over.top() + 8.0), size);
@@ -241,7 +240,7 @@ pub(super) fn preview_only_pill(ui: &mut egui::Ui, canvas: Rect, reason: &str) {
     let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
     let text = crate::i18n::tr_format!("Preview only — editing the camera's embedded JPEG ({})", crate::widgets::preview_only_variant(reason));
-    let g = p.layout_no_wrap(text, t.font(12.0), Color32::WHITE);
+    let g = p.layout_no_wrap(text, Tokens::role(ui, TypeRole::Label), Color32::WHITE);
     let size = vec2(g.size().x + 40.0, 26.0);
     let r = Rect::from_min_size(pos2(canvas.center().x - size.x / 2.0, canvas.top() + 12.0), size);
     p.rect_filled(r, 13.0, Color32::from_black_alpha(185));
@@ -353,7 +352,7 @@ pub(crate) fn rendering_overdue_for(
 pub(crate) fn loupe_pill(ui: &egui::Ui, canvas: Rect, over: Rect, navigator: Option<Rect>, id: &str, text: &str, caution: bool) -> Rect {
     let t = Tokens::get(ui.ctx());
     let p = ui.painter_at(canvas);
-    let g = p.layout_no_wrap(text.to_string(), t.font(12.0), Color32::from_gray(225));
+    let g = p.layout_no_wrap(text.to_string(), Tokens::role(ui, TypeRole::Label), Color32::from_gray(225));
     let inset = if caution { 29.0 } else { 10.0 };
     let size = vec2(g.size().x + inset + 10.0, 20.0);
     let mut r = Rect::from_center_size(pos2(over.center().x, over.bottom() - 12.0 - size.y / 2.0), size);

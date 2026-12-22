@@ -577,11 +577,7 @@ pub(crate) fn offline_original(app: &LightcraftApp, photo: &Photo) -> Option<boo
     if !avail.is_offline(path) {
         return None;
     }
-    Some(app.session.media.smart_dir.as_ref().is_some_and(|d| {
-        let shard = lightcraft_engine::smart::sharded_file_path(d, photo);
-        let legacy = d.join(lightcraft_engine::smart::file_name(photo));
-        avail.exists(&shard.to_string_lossy()) == Some(true) || avail.exists(&legacy.to_string_lossy()) == Some(true)
-    }))
+    Some(app.session.media.smart_dir.as_ref().is_some_and(|dir| app.session.media.smart_availability.exists(dir, photo)))
 }
 
 /// What the offline mark and the loupe say: the original is offline, and whether edits go to a smart preview.
