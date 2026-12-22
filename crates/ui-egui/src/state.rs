@@ -541,7 +541,9 @@ pub struct UiState {
     /// The last person page left: the People view offers a way back to it next to its title.
     #[serde(skip)]
     pub last_person: Option<String>,
-    /// How the Named People cards are sorted (`people.sort`). Saved.
+    /// How the Named People cards are sorted (`people.sort`). Saved. Read leniently: an order this build doesn't know is
+    /// the default, never the other settings lost.
+    #[serde(deserialize_with = "settings::lenient")]
     pub people_sort: PeopleSort,
     /// Assisted Culling's burst settings last confirmed (gap in seconds, similarity), for this
     /// session; `None` until the dialog is first confirmed (then 10 s, 0.93).

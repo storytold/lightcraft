@@ -107,6 +107,14 @@ fn the_sort_menu_puts_the_cards_by_name_and_back_and_is_saved() {
     assert_eq!(h.app.ui.people_sort, PeopleSort::Photos, "and changes nothing");
 }
 
+#[test]
+fn a_saved_order_this_build_does_not_know_costs_no_other_setting() {
+    let mut saved = serde_json::to_value(crate::UiState { thumb_size: 210.0, people_sort: PeopleSort::Name, ..Default::default() }).unwrap();
+    saved["peopleSort"] = json!("age");
+    let read: crate::UiState = serde_json::from_value(saved).unwrap();
+    assert_eq!((read.people_sort, read.thumb_size), (PeopleSort::Photos, 210.0));
+}
+
 /// In a narrow window the source's name and the way back to a person give way to the menu, never run under it.
 #[test]
 fn the_source_and_the_way_back_end_before_the_sort_menu() {
