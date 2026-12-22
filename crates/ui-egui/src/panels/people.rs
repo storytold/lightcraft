@@ -134,13 +134,13 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let tiles: &[super::unnamed::UnnamedFace] = if unnamed.is_waiting() { &[] } else { &unnamed.faces };
     if people.is_empty() && unnamed.faces.is_empty() {
         let (title, body) = if !chips.is_empty() && narrowed {
-            ("No named people in these photos", "Remove a filter above, or choose All Photos in the sidebar")
+            (crate::i18n::tr("No named people in these photos"), crate::i18n::tr("Remove a filter above, or choose All Photos in the sidebar"))
         } else if !chips.is_empty() {
-            ("No named people in these photos", "Remove a filter above, or choose Clear all")
+            (crate::i18n::tr("No named people in these photos"), crate::i18n::tr("Remove a filter above, or choose Clear all"))
         } else if narrowed {
-            ("No people in these photos", "Choose All Photos in the sidebar to see everyone")
+            (crate::i18n::tr("No people in these photos"), crate::i18n::tr("Choose All Photos in the sidebar to see everyone"))
         } else {
-            ("No people yet", "Face names written to XMP by Lightroom and other apps show up here, and faces found in your photos can be named.")
+            (crate::i18n::tr("No people yet"), crate::i18n::tr("Face names written to XMP by Lightroom and other apps show up here, and faces found in your photos can be named."))
         };
         super::empty_message(ui, ui.available_rect_before_wrap(), title, body);
         return;
