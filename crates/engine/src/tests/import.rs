@@ -1434,8 +1434,8 @@ fn locating_a_never_read_photo_keeps_its_removed_position() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// With automatic XMP writing on, the sidecar beside the located file is left alone: it was never read, so a write
-/// would take out what the catalog does not know.
+/// With automatic XMP writing on, the sidecar beside the located file is left alone, also by undo and redo: it was
+/// never read, so a write would take out what the catalog does not know.
 #[test]
 fn locating_a_never_read_photo_leaves_its_unread_sidecar() {
     let (dir, mut s, imported) = never_read_photo("relink-never-read-sidecar", None);
@@ -1447,7 +1447,13 @@ fn locating_a_never_read_photo_leaves_its_unread_sidecar() {
     std::fs::write(&sidecar, xmp).unwrap();
     s.execute("photo.relink", &json!({"id": imported.id.0, "path": found.to_string_lossy()})).unwrap();
     assert!(s.catalog.photo(imported.id).unwrap().meta.aperture.is_some(), "the empty fields are filled");
-    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), xmp);
+    let unread = || std::fs::read_to_string(&sidecar).unwrap() == xmp;
+    assert!(unread(), "after the relink");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(unread(), "after undo");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(s.catalog.photo(imported.id).unwrap().meta.aperture.is_some(), "filled again");
+    assert!(unread(), "after redo");
     let _ = std::fs::remove_dir_all(dir);
 }
 

@@ -200,8 +200,12 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.commit("Relink Photo", op)?;
     if never_read {
-        // the sidecar beside the file was never read either: a write now would drop what it says (its title)
+        // the sidecar beside the file was never read either: a write now, or by undo and redo, would drop what it
+        // says (its title)
         s.skip_auto_write = true;
+        if let Some(step) = s.undo.last_mut() {
+            step.leave_sidecars = true;
+        }
     }
     s.media.forget(id);
     Ok(json!({"id": id.0, "path": abs}))

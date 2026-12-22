@@ -292,6 +292,9 @@ pub struct UndoEntry {
     pub(crate) sort: Option<SortSwap>,
     /// The file bytes changed in a verified lossless DNG conversion, but its sensor data was kept.
     pub(crate) preserve_faces: Option<Arc<ConversionHashes>>,
+    /// The step brought in what a photo's file says beside a sidecar that was never read (Locate Missing File):
+    /// undoing or redoing it writes no sidecar either ([`Session::skip_auto_write`]).
+    pub(crate) leave_sidecars: bool,
 }
 
 /// An undo or redo step's label, with what could not be done about its files.
@@ -1310,6 +1313,7 @@ impl Session {
             album_selection,
             sort: None,
             preserve_faces,
+            leave_sidecars: false,
         });
         self.commits = self.commits.wrapping_add(1);
         if self.undo.len() > UNDO_LIMIT {
@@ -1643,6 +1647,7 @@ impl Session {
             return;
         }
         let Some(stem_shares) = self.merged_stem_shares(&rename::RealFs, entries) else { return };
+        let leave_sidecars = entries.iter().all(|e| e.leave_sidecars);
         let tail = self.undo.split_off(self.undo.len() - n);
         let ops = tail.into_iter().rev().map(|e| e.op).collect();
         self.undo.push(UndoEntry {
@@ -1656,6 +1661,7 @@ impl Session {
             album_selection: None,
             sort: None,
             preserve_faces: None,
+            leave_sidecars,
         });
     }
 
@@ -1894,6 +1900,8 @@ impl Session {
         self.show_undone(&e.op);
         self.reconcile_view();
         self.forget_stale_subject_requests();
+        // (consumed when the command ends: a call outside one must not hold back a later command's write)
+        self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
         self.pending_log.push(e.op);
         self.redo.push(UndoEntry {
             label: e.label.clone(),
@@ -1906,6 +1914,7 @@ impl Session {
             album_selection,
             sort,
             preserve_faces: e.preserve_faces.clone(),
+            leave_sidecars: e.leave_sidecars,
         });
         Ok(noted(e.label, note))
     }
@@ -1940,6 +1949,7 @@ impl Session {
             trash: None,
             sort: None,
             preserve_faces: e.preserve_faces.clone(),
+            leave_sidecars: e.leave_sidecars,
         })
     }
 
@@ -2013,6 +2023,8 @@ impl Session {
         self.show_undone(&e.op);
         self.reconcile_view();
         self.forget_stale_subject_requests();
+        // (consumed when the command ends: a call outside one must not hold back a later command's write)
+        self.skip_auto_write |= e.leave_sidecars && self.depth > 0;
         self.pending_log.push(e.op);
         self.undo.push(UndoEntry {
             label: e.label.clone(),
@@ -2025,6 +2037,7 @@ impl Session {
             album_selection,
             sort,
             preserve_faces: e.preserve_faces.clone(),
+            leave_sidecars: e.leave_sidecars,
         });
         Ok(noted(e.label, note))
     }
