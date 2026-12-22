@@ -291,15 +291,16 @@ fn frame_of(photo: &lightcraft_catalog::Photo) -> lightcraft_pipeline::geometry:
 /// Pinch, scroll or drag a Compare or Reference pane's photo (`img`, in `area`). While that moves the view, and for
 /// [`crate::region::HOLD_SECS`] after, no new windows are asked for ([`request_window`]). Returns whether a pinch or
 /// scroll moved the photo in this frame; a drag shows in the next.
-fn navigate_tile(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, area: Rect, img: Rect, native: [usize; 2]) -> bool {
+fn navigate_tile(app: &mut LightcraftApp, ui: &mut egui::Ui, resp: &egui::Response, area: Rect, img: Rect, aspect: f32, native: [usize; 2]) -> bool {
     let now = ui.input(|i| i.time);
     let gesture = super::detail::navigate_gesture(app, ui, resp, area, img, native);
     let mut moved = gesture;
     if !gesture && resp.dragged() {
-        let (pan, delta) = (app.ui.pan, resp.drag_delta());
-        super::detail::pan_image(app, area, img, delta);
-        // a button held still can shift the pan by a rounding error: that is no motion
-        moved = delta != egui::Vec2::ZERO && app.ui.pan != pan;
+        super::detail::pan_image(app, area, img, resp.drag_delta());
+        // Motion is what is drawn: the pan itself also changes by a rounding error under a button held still, and
+        // from past the photo's edge to the edge the photo is already drawn at.
+        let next = super::detail::fit_rect(area, aspect, app.ui.zoom, native, ui.ctx().pixels_per_point(), app.ui.pan);
+        moved = next.min.distance(img.min) > 0.01;
     }
     if moved {
         app.compare_hold_until = now + crate::region::HOLD_SECS;
@@ -340,7 +341,7 @@ fn photo_tile(
     let aspect = frame.aspect() as f32;
     let native = super::detail::output_px(&frame);
     let mut img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, app.ui.pan);
-    if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) && navigate_tile(app, ui, &resp, img_area, img, native) {
+    if matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference) && navigate_tile(app, ui, &resp, img_area, img, aspect, native) {
         img = super::detail::fit_rect(img_area, aspect, app.ui.zoom, native, ppp, app.ui.pan);
     }
     let zoom = tile_texture_zoom(app, slot, zoom);

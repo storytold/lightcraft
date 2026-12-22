@@ -340,7 +340,8 @@ fn dragging_a_zoomed_pane_keeps_its_windows_until_motion_settles() {
     let kept = |h: &Headless| (0..2u8).all(|i| h.app.renderer.wanted(Slot::CompareRegion(i)) == Some(first[i as usize].key));
 
     let start_left = h.app.image_rect.unwrap().left();
-    let mut at = h.app.image_rect.unwrap().center();
+    let start = h.app.image_rect.unwrap().center();
+    let mut at = start;
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.events.push(egui::Event::PointerMoved(at));
     h.step();
@@ -375,6 +376,22 @@ fn dragging_a_zoomed_pane_keeps_its_windows_until_motion_settles() {
         h.step_until(SETTLE, |h| (0..2u8).all(|i| sharp(h, i) && h.app.compare_windows[i as usize].unwrap().window.x > first[i as usize].window.x)),
         "the sharp windows did not follow the settled drag"
     );
+
+    // Past the photo's right edge the view stops at it: a drag further out moves nothing, so it holds nothing.
+    h.app.ui.pan = (1.0, 0.5);
+    assert!(h.settle(SETTLE));
+    let left = h.app.image_rect.unwrap().left();
+    at = start;
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    h.events.push(button(at, true));
+    h.step();
+    at.x -= 100.0;
+    h.events.push(egui::Event::PointerMoved(at));
+    h.step();
+    assert_ne!(h.app.ui.pan.0, 1.0, "the drag reached the pane");
+    assert_eq!(h.app.image_rect.unwrap().left(), left, "the photo is at its edge");
+    assert!(h.app.compare_hold_until <= h.time, "a drag that moves nothing set the hold");
 }
 
 /// The zoom window is checked against the reference frame the request was made for: a window is a
