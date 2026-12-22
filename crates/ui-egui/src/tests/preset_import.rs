@@ -135,14 +135,14 @@ fn a_failed_mask_effect_save_is_said_with_its_reason() {
     session.open_library(&lib, false).unwrap();
     let mut h = Headless::new(LightcraftApp::new(session, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
     assert!(h.settle(SETTLE), "the empty library settles before importing presets");
-    // the first failed save is also announced by the library's own notice, which takes the toast's place: once only
-    import(&mut h, &[&effect]);
-    assert!(h.app.ui.unsaved_seen, "the unsaved preferences are announced");
+    // the first failed save: after the frame, the toast still has the import's result next to the save warning
     let r = import(&mut h, &[&preset, &effect]);
     assert_eq!(r["ok"], true, "{r}");
+    h.step();
     let t = toast(&h);
     assert!(t.contains("Imported 1 preset") && t.contains("mask effects: ") && t.contains("prefs.json"), "{t}");
-    assert!(!t.contains("not readable"), "{t}");
+    assert!(t.contains("will retry") && !t.contains("not readable"), "{t}");
+    assert!(h.app.ui.unsaved_seen, "the unsaved preferences are announced once");
     // the effects alone: the failure is all there is to say
     import(&mut h, &[&effect]);
     let t = toast(&h);

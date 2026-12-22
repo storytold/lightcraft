@@ -3319,20 +3319,28 @@ fn import_preset_files(app: &mut LightcraftApp, preset_paths: &[&String], news: 
 /// Show what an import did: errors if any file failed, else the parts.
 fn toast_import_news(app: &mut LightcraftApp, ctx: &egui::Context, news: &ImportNews) {
     let mut msg = news.parts.join(" · ");
-    if news.problems.is_empty() {
-        if !msg.is_empty() {
-            app.toast(ctx, msg);
+    if !news.problems.is_empty() {
+        let more = if news.problems.len() > 2 { "…" } else { "" };
+        let detail = format!("{}{more}", news.problems.iter().take(2).cloned().collect::<Vec<_>>().join("; "));
+        if msg.is_empty() {
+            msg = crate::i18n::tr_format!("Import failed: {e}", e = detail);
+        } else {
+            msg += &crate::i18n::tr_format!(" · {} failed: {}", news.problems.len(), detail);
         }
+    }
+    if msg.is_empty() {
         return;
     }
-    let more = if news.problems.len() > 2 { "…" } else { "" };
-    let detail = format!("{}{more}", news.problems.iter().take(2).cloned().collect::<Vec<_>>().join("; "));
-    if msg.is_empty() {
-        msg = crate::i18n::tr_format!("Import failed: {e}", e = detail);
-    } else {
-        msg += &crate::i18n::tr_format!(" · {} failed: {}", news.problems.len(), detail);
+    // the first failed save of the library is said here too, or its own notice would replace this toast (#6072)
+    let notice = app.take_unsaved_notice();
+    if let Some(notice) = &notice {
+        msg += &format!(" · {notice}");
     }
-    app.toast_error(ctx, msg);
+    if news.problems.is_empty() && notice.is_none() {
+        app.toast(ctx, msg);
+    } else {
+        app.toast_error(ctx, msg);
+    }
 }
 
 /// The `file.importPresets` command. Its dialog is titled after the menu item: File ▸ Import
