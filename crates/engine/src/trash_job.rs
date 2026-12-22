@@ -1538,6 +1538,7 @@ impl TrashRecovery {
                 if retry && group.original.verified_at_destination() {
                     // The original was restored manually while the retry was pending.
                     back.push(original.from.clone());
+                    back.extend(group.aliases.iter().filter(|alias| crate::walk::same_link(&original.from, alias)).cloned());
                     group.original_pending = false;
                 } else {
                     let restored = undone.put(original, self.bin.as_ref(), &group.aliases, &mut back);

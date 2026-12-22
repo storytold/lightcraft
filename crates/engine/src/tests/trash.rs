@@ -2531,7 +2531,6 @@ fn trash_files_rejects_unreported_ids_and_invalid_retry_tokens() {
         json!({"id": a, "retryOf": token}),
         json!({"id": a, "noTrash": "delete", "retryOf": "unknown"}),
         json!({"id": a, "noTrash": "delete", "retryOf": ""}),
-        json!({"id": a, "noTrash": "delete", "retryOf": null}),
         json!({"id": a, "noTrash": "delete", "retryOf": 1}),
     ] {
         let error = s.execute(C, &params).unwrap_err().to_string();
@@ -2556,6 +2555,22 @@ fn trash_files_rejects_unreported_ids_and_invalid_retry_tokens() {
     assert!(!has(&s, a) && !exists(&far));
     assert!(s.execute(C, &accepted).unwrap_err().to_string().contains("retryOf"));
     assert!(has(&s, b) && exists(&near));
+}
+
+#[test]
+fn a_null_retry_of_is_the_same_as_none() {
+    let dir = Scratch::new("null-retry-of");
+    let far = dir.file("nas/a.jpg", "A");
+    let mut s = session(&dir);
+    let a = add(&mut s, &far);
+    let first = s.execute("photo.trashFiles", &json!({"id": a, "retryOf": null})).unwrap();
+    assert_eq!(first["noTrash"], json!([a]), "{first}");
+    assert!(has(&s, a) && exists(&far));
+    let bulk = json!({"files": "trash", "retryOf": null, "noTrash": null});
+    run(&mut s, "photo.delete", &[a], json!({})).unwrap();
+    let r = s.execute("library.emptyRecentlyDeleted", &bulk).unwrap();
+    assert_eq!(r["noTrash"], json!([a]), "{r}");
+    assert!(exists(&far));
 }
 
 #[test]

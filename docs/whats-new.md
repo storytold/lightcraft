@@ -11,7 +11,9 @@
   the photo ID in `noTrash`. A file shared with a photo that stays in the library stays on disk, so the
   selected photo's record can be removed without appearing in `noTrash`. Passing `"noTrash": "delete"`
   explicitly allows permanent erasure on those disks. Undo can restore the library records and recover
-  files still available in the Trash. It cannot recover erased files.
+  files still available in the Trash. It cannot recover erased files. Where the system cannot tell in
+  advance that a disk has no Trash (as on Linux), the first `"noTrash": "delete"` call erases nothing: it
+  returns the photo in `noTrash` with a `retryOf`, and erasing needs a second call with that report.
 - To retry `photo.trashFiles`, pass the approved photo IDs in `ids` together with the report's
   `retryOf` value and `"noTrash": "delete"`. The report does not select the photos for you.
 - For Empty Recently Deleted, pass `retryOf` with `"files": "trash"` and `"noTrash": "delete"` to
