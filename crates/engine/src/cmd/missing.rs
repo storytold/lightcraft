@@ -135,6 +135,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     // its size, dimensions and preview-only state follow it
     let mut ops = vec![relink_op(id, &abs)];
     let mut confirmed = false;
+    let mut never_read = false;
     if s.media.file_probe.is_some()
         && let (Some(Ok(info)), Some(ph)) = (crate::import::probe_paths(s, std::slice::from_ref(&abs)).pop(), s.catalog.photo(id))
     {
@@ -160,7 +161,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         meta.lens_make = lens_make.to_string();
         // a record that was never read (a catalog import whose file was absent) has no content hash: this is
         // the first read of its file, so its other empty fields (exposure, capture time) are filled as Reload does
-        let never_read = stored_hash(ph).is_none() && ph.copy_of.is_none();
+        never_read = stored_hash(ph).is_none() && ph.copy_of.is_none();
         if never_read {
             crate::cmd::convert::fill_empty_meta(&mut meta, &info.meta);
             // a position set or removed by hand stays as it is: the file's does not come back
@@ -198,6 +199,10 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         Err(ops) => Op::Batch { ops },
     };
     s.commit("Relink Photo", op)?;
+    if never_read {
+        // the sidecar beside the file was never read either: a write now would drop what it says (its title)
+        s.skip_auto_write = true;
+    }
     s.media.forget(id);
     Ok(json!({"id": id.0, "path": abs}))
 }

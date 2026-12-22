@@ -1434,6 +1434,23 @@ fn locating_a_never_read_photo_keeps_its_removed_position() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// With automatic XMP writing on, the sidecar beside the located file is left alone: it was never read, so a write
+/// would take out what the catalog does not know.
+#[test]
+fn locating_a_never_read_photo_leaves_its_unread_sidecar() {
+    let (dir, mut s, imported) = never_read_photo("relink-never-read-sidecar", None);
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let found = dir.join("found/test.png");
+    write_png_with_exposure(&found, 8, None);
+    let sidecar = found.with_extension("xmp");
+    let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">Teton dawn</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(&sidecar, xmp).unwrap();
+    s.execute("photo.relink", &json!({"id": imported.id.0, "path": found.to_string_lossy()})).unwrap();
+    assert!(s.catalog.photo(imported.id).unwrap().meta.aperture.is_some(), "the empty fields are filled");
+    assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), xmp);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A scan dated by its year alone: the catalog takes no such capture time, so the photo is located without one
 /// instead of the relink being refused.
 #[test]
