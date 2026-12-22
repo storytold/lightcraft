@@ -618,9 +618,18 @@ impl Session {
         let here = self.active().and_then(|a| self.catalog.photo(a)).map(|p| crate::camera_looks::for_photo(p)).unwrap_or_default();
         let look_item = |id: &str| {
             here.iter().find(|l| l.id == id).map(|l| {
-                json!({"id": l.id, "name": l.name, "group": l.group, "favorite": self.profile_favorites.iter().any(|f| f == id), "camera": l.model})
+                json!({
+                    "id": l.id,
+                    "name": l.name,
+                    "group": l.group,
+                    "description": l.description,
+                    "favorite": self.profile_favorites.iter().any(|f| f == id),
+                    "camera": l.model,
+                })
             })
         };
+        // (why the active photo shows its starting look instead of the measured look it has set)
+        let notice = self.active().and_then(|a| self.missing_look(a));
         let list =
             |ids: &[String]| ids.iter().filter_map(|id| profile(id).map(item).or_else(|| look_item(id)).or_else(|| lut_item(id))).collect::<Vec<_>>();
         let mut groups: Vec<Value> = profile_groups()
@@ -647,11 +656,15 @@ impl Session {
             let profiles: Vec<Value> = imported.iter().filter(|p| p.2 == g).map(imported_item).collect();
             groups.push(json!({"name": g, "profiles": profiles, "imported": true}));
         }
-        json!({
+        let mut menu = json!({
             "favorites": list(&self.profile_favorites),
             "recent": list(&self.profile_recent),
             "groups": groups,
-        })
+        });
+        if let Some(why) = notice {
+            menu["notice"] = json!(why.to_string());
+        }
+        menu
     }
 }
 

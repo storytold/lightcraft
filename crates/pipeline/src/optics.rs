@@ -676,7 +676,13 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
                 continue;
             }
             let f = 1.0 - k.min(1.0);
-            *px = oklab_to_2020([ll, a * f, b * f]).map(|v| v.max(0.0));
+            // a colour with a channel below 0 (a source decoded for a look) fades to grey from where it is
+            *px = if px.iter().any(|v| *v < 0.0) {
+                let [ll, a, b] = oklab_from_2020(*px);
+                oklab_to_2020([ll, a * f, b * f])
+            } else {
+                oklab_to_2020([ll, a * f, b * f]).map(|v| v.max(0.0))
+            };
         }
     });
 }

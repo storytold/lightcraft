@@ -173,9 +173,11 @@ pub struct FinishParams {
     pub lut: Option<(std::sync::Arc<crate::lut::Lut3d>, f32)>,
     /// A measured camera look, which replaces the tone map (CPU only: the GPU path isn't tried for one).
     pub look: Option<crate::looks::LookParams>,
-    /// The starting colour's hue/saturation table, when the source was decoded for a look and this render has none
-    /// (CPU only, like the look).
-    pub deferred: Option<std::sync::Arc<lightcraft_raw::profile::HsvTable>>,
+    /// The camera colour of a source decoded for a look, whose starting colour this stage completes where it is
+    /// rendered ([`crate::looks::Starting`]; CPU only, like the look).
+    pub deferred: Option<std::sync::Arc<crate::looks::CameraRgb>>,
+    /// The white balance applied before this stage, which the starting colour's table belongs before.
+    pub rebalance: Option<crate::looks::Rebalance>,
     pub tone: ToneMap,
     /// Process V4's calibrated Contrast and Blacks on the camera-look path, applied after
     /// the tone map (`None`: another process or path, or both at 0; see [`crate::light_v3`]).
@@ -273,7 +275,8 @@ impl FinishParams {
             light: crate::light_v3::LightOps::new(s, info),
             lut: crate::lut::get(&s.profile.id).map(|l| (l, (s.profile.amount / 100.0).clamp(0.0, 2.0) as f32)),
             look: crate::looks::LookParams::new(s, info),
-            deferred: crate::looks::deferred_table(s, info),
+            deferred: info.camera_rgb.clone().filter(|c| c.deferred),
+            rebalance: info.camera_rgb.as_ref().and_then(|_| crate::looks::Rebalance::new(s, info)),
             ops: ColorOps::new(s),
             curves: curve_luts(&s.curve),
             refine_sat: (s.curve.refine_saturation / 100.0).clamp(0.0, 1.0) as f32,
@@ -469,46 +472,51 @@ pub(crate) fn finish_with<T: Copy + Default + Send>(
         }
         d
     };
-    let look = fp.look.as_ref().and_then(|l| crate::looks::LookRun::new(l, fp.gain));
-    // a source decoded for a look gets its starting colour's table back when no look runs (`looks::deferred_table`;
-    // also when the look's camera colour can't be inverted)
-    let fallback_table = fp.look.as_ref().filter(|_| look.is_none()).and_then(|l| l.camera.hue_sat.as_deref().filter(|_| l.camera.deferred));
-    let deferred = fp.deferred.as_deref().or(fallback_table).and_then(crate::hue_sat::HueSat::new);
+    let look = fp.look.as_ref().and_then(|l| crate::looks::LookRun::new(l, fp.gain, fp.rebalance));
+    // a source decoded for a look: the starting colour is completed before any edit, where it is what renders (no look,
+    // one whose camera colour can't be inverted, or the starting side of a look's amount)
+    let starting = fp.deferred.as_deref().and_then(|c| crate::looks::Starting::new(c, fp.rebalance));
     let mut out = vec![T::default(); w * h];
     for_rows(&mut out, w, |y, row| {
         // the crystal grain of the whole row at once when its pixels are axis-aligned
         let crystal_row = crystal_row(fp, y, row.len());
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
-            let raw = match &deferred {
-                Some(t) => t.apply(p.img.data[i]).map(|v| v.max(0.0)),
-                None => p.img.data[i],
-            };
+            let raw = p.img.data[i];
             let local = pixel_local_terms(p, &terms, i);
             let l_sat = local.values[11];
             let l_hue = local.values[12];
             let l_pre = p.log_l.data[i];
             let l0 = l_pre + fp.ev;
-            let (mut c, l1) = adjust_scene_pixel(p, fp, i, raw, &local);
+            // the scene-linear edits of a pixel, up to the tone map (`signed`: channels may lie below 0)
+            let scene = |raw: [f32; 3], signed: bool| {
+                let (mut c, l1) = adjust_scene_pixel(p, fp, i, raw, &local, signed);
 
-            // --- local tone in log luminance
-            let shift = l1 - l0;
-            let base = p.base.data[i] + fp.ev + shift;
-            let delta = local_tone_delta(p, fp, i, base, l1, &local);
-            if delta != 0.0 {
-                let g = delta.exp2();
-                c = c.map(|v| v * g);
-            }
+                // --- local tone in log luminance
+                let shift = l1 - l0;
+                let base = p.base.data[i] + fp.ev + shift;
+                let delta = local_tone_delta(p, fp, i, base, l1, &local);
+                if delta != 0.0 {
+                    let g = delta.exp2();
+                    c = c.map(|v| v * g);
+                }
 
-            // --- calibration (scene linear, before the tone map)
-            if fp.calib.is_some() || fp.shadow_tint != 0.0 {
-                c = crate::colorops::calibrate(c, fp.calib.as_ref(), fp.shadow_tint);
-            }
+                // --- calibration (scene linear, before the tone map)
+                if fp.calib.is_some() || fp.shadow_tint != 0.0 {
+                    c = crate::colorops::calibrate(c, fp.calib.as_ref(), fp.shadow_tint, signed);
+                }
+                c
+            };
 
             // --- tone map on luminance, highlight desaturation; a measured look is the whole rendering instead
-            let mut d = match &look {
-                Some(run) => run.apply(c, base_render),
-                None => base_render(c),
+            let mut d = match (&look, &starting) {
+                (Some(run), Some(start)) => run.apply(scene(raw, true), || base_render(scene(start.apply(raw), false))),
+                (Some(run), None) => {
+                    let c = scene(raw, false);
+                    run.apply(c, || base_render(c))
+                }
+                (None, Some(start)) => base_render(scene(start.apply(raw), false)),
+                (None, None) => base_render(scene(raw, false)),
             };
 
             // --- process V4: calibrated Contrast, Blacks (ProPhoto with the sRGB transfer)
@@ -692,7 +700,10 @@ fn pixel_local_terms(p: &Prepared, terms: &[[f32; MASK_TERMS]], index: usize) ->
     PixelLocalTerms { values, tint }
 }
 
-fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 3], local: &PixelLocalTerms) -> ([f32; 3], f32) {
+/// Noise, haze, exposure and white balance edits of scene colour `raw`, and its log luminance after them. `signed`: a
+/// source decoded for a look, whose channels may lie below 0 and stay there.
+fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 3], local: &PixelLocalTerms, signed: bool) -> ([f32; 3], f32) {
+    let clip = |v: f32| if signed { v } else { v.max(0.0) };
     let [l_exp, l_temp, l_tint, _, _, _, _, _, _, _, l_dehaze, _, _, _, l_noise, l_moire, l_defringe] = local.values;
     let mut color = if fp.gain == 1.0 { raw } else { raw.map(|value| value * fp.gain) };
 
@@ -701,7 +712,7 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
         && let Some(blur) = &p.chroma_blur
     {
         let (luminance, original, blurred) = (luminance_2020(color), crate::masks::chromaticity(raw), blur.data[index]);
-        color = std::array::from_fn(|channel| ((original[channel] + (blurred[channel] - original[channel]) * moire) * luminance).max(0.0));
+        color = std::array::from_fn(|channel| clip((original[channel] + (blurred[channel] - original[channel]) * moire) * luminance));
     }
     let defringe = l_defringe.clamp(0.0, 1.0);
     if defringe > 0.0
@@ -726,7 +737,7 @@ fn adjust_scene_pixel(p: &Prepared, fp: &FinishParams, index: usize, raw: [f32; 
             .clamp(0.0, 1.0);
         if dehaze > 0.0 {
             let transmission = (1.0 - 0.95 * dehaze.min(1.0) * veil).max(0.12);
-            color = color.map(|value| ((value - fp.air * (1.0 - transmission)) / transmission).max(0.0));
+            color = color.map(|value| clip((value - fp.air * (1.0 - transmission)) / transmission));
         } else {
             let amount = (-dehaze).min(1.0) * 0.7 * (0.35 + 0.65 * veil);
             color = color.map(|value| value + (fp.air * 0.9 - value) * amount);

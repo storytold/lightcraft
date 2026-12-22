@@ -795,7 +795,7 @@ pub fn specs() -> Vec<CommandSpec> {
             if let Some(look) = crate::camera_looks::find(&id) {
                 let fits = s.active().and_then(|a| s.catalog.photo(a)).is_some_and(|p| crate::camera_looks::renders(p, &id));
                 if !fits {
-                    return Err(bad("develop.profile", format!("“{}” renders {} raws only", look.name, look.model)));
+                    return Err(bad("develop.profile", format!("“{}” renders {} raws only, not DNG files made from them", look.name, look.model)));
                 }
             }
             edit(s, "develop.profile", "Profile", |d| {

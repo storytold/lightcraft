@@ -285,7 +285,8 @@ pub fn commit_prepared(s: &mut Session, opts: &ImportOptions, now: &str, prepare
                     }
                 }
                 if let Some(preset) = &opts.preset {
-                    let d = std::sync::Arc::new(preset.apply(&p.develop, 1.0));
+                    let d = preset.apply(&p.develop, 1.0);
+                    let d = std::sync::Arc::new(crate::camera_looks::with_renderable_look(&p, &p.develop.profile, d));
                     let label = format!("Preset: {}", preset.name);
                     p.develop = d.clone();
                     p.edited = Some(now.clone());

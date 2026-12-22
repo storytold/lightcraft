@@ -361,6 +361,8 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
         }
         None => return false,
     };
+    // (a sidecar can hold a measured look the photo can't render: one written for the raw this DNG was made from)
+    let develop = crate::camera_looks::with_renderable_look(p, &p.develop.profile, develop);
     if develop == *p.develop {
         return false;
     }

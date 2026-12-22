@@ -79,7 +79,12 @@ fn profile_menu_rows(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &DevelopSett
     // (clicked, hovered)
     let mut pick: (Option<String>, Option<String>) = (None, None);
     let item = |ui: &mut egui::Ui, key: &str, id: &str, name: &str, pick: &mut (Option<String>, Option<String>)| {
-        let r = ui.selectable_label(id == cur, crate::i18n::profile_label(id, name));
+        // (favourites and recent ones stand apart from their group)
+        let label = if key == "group" { crate::i18n::profile_label(id, name).into() } else { crate::i18n::profile_label_alone(id, name) };
+        let mut r = ui.selectable_label(id == cur, label);
+        if let Some(look) = lightcraft_engine::camera_looks::find(id) {
+            r = r.on_hover_text(crate::i18n::tr(&look.description));
+        }
         register(ui, format!("profileMenu:{key}:{id}"), r.rect);
         if r.clicked() {
             pick.0 = Some(id.to_string());

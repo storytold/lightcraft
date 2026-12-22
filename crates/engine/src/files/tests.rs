@@ -971,7 +971,7 @@ fn camera_look_in_lanes_matches_pixel_by_pixel() {
     let data = (0..72 * 5 * 5).map(|i| [((i * 37) % 61) as f32 - 30.0, 0.6 + ((i * 11) % 13) as f32 / 13.0, 1.0]).collect();
     let table = lightcraft_raw::profile::HsvTable { hue_divisions: 72, sat_divisions: 5, val_divisions: 5, data, srgb_value: true };
     let hue_sat = crate::camera_preview::HueSat::new(&table).unwrap();
-    let colour = CameraColourModel { wb: [2.1, 1.0, 1.5], matrix: yellowing_look(), gain: 1.3, tables: None, hue_sat: Some(&hue_sat) };
+    let colour = CameraColourModel { wb: [2.1, 1.0, 1.5], matrix: yellowing_look(), gain: 1.3, tables: None, hue_sat: Some(&hue_sat), signed: false };
     let special = [0.0, -0.0, -0.01, 1e-30, 0.3, 1.0, 5.0, 1e30, f32::INFINITY, f32::NAN];
     let img = Rgb32f::from_fn(37, 5, |x, y| {
         let k = y * 37 + x;
@@ -986,6 +986,30 @@ fn camera_look_in_lanes_matches_pixel_by_pixel() {
     let m = colour.matrix.to_f32();
     for (p, got) in img.data.iter().zip(&lanes.data) {
         assert_eq!(got.map(f32::to_bits), colour.pixel(&m, *p).map(f32::to_bits), "{p:?}");
+    }
+}
+
+/// A decode for a measured look keeps the channel a saturated colour has below 0, so the camera colour comes back out of
+/// the pixels; the plain decode clips it, and gives another colour.
+#[test]
+fn a_decode_for_a_look_gives_back_saturated_camera_colours() {
+    let matrix = crate::camera_profiles::get("X-T4").expect("the bundled X-T4 profile").matrix();
+    let wb = [1.9, 1.0, 1.6];
+    let camera =
+        lightcraft_pipeline::looks::CameraRgb { model: "X-T4".into(), matrix: matrix.to_f32(), hue_sat: None, deferred: true, exposure: 1.0 };
+    let inverse = camera.inverse().unwrap();
+    let saturated = [[0.10f32, 0.35, 0.08], [0.50, 0.30, 0.05], [0.02, 0.30, 0.35]];
+    let decode = |signed: bool| {
+        let mut img = Rgb32f::from_fn(3, 1, |x, _| std::array::from_fn(|k| saturated[x][k] / wb[k]));
+        CameraColourModel { wb, matrix, gain: 1.0, tables: None, hue_sat: None, signed }.apply(&mut img);
+        img
+    };
+    let error = |img: &Rgb32f, x: usize| (0..3).map(|k| (inverse.camera_rgb(img.data[x])[k] - saturated[x][k]).abs()).fold(0.0f32, f32::max);
+    let (kept, clipped) = (decode(true), decode(false));
+    for x in 0..3 {
+        assert!(kept.data[x].iter().any(|v| *v < 0.0), "outside Rec.2020: {:?}", kept.data[x]);
+        assert!(error(&kept, x) < 1e-5, "{:?} comes back {:?}", saturated[x], inverse.camera_rgb(kept.data[x]));
+        assert!(clipped.data[x].iter().all(|v| *v >= 0.0) && error(&clipped, x) > 0.01, "clipped, it doesn't");
     }
 }
 
@@ -1012,7 +1036,7 @@ fn clipped_white_renders_neutral_through_the_colour_model() {
         let m = model.to_f32();
         let out: [f32; 3] = std::array::from_fn(|i| m[i][0] * w[0] + m[i][1] * w[1] + m[i][2] * w[2]);
         assert!(out.iter().all(|v| (v - out[1]).abs() <= 1e-3 * out[1]), "{w:?} renders {out:?}");
-        let colour = CameraColourModel { wb: [2.5, 1.0, 1.6], matrix: model, gain: 1.0, tables: None, hue_sat: None };
+        let colour = CameraColourModel { wb: [2.5, 1.0, 1.6], matrix: model, gain: 1.0, tables: None, hue_sat: None, signed: false };
         let mut img = Rgb32f::filled(4, 4, [1.0; 3]);
         colour.rebuild_highlights(&mut img);
         colour.apply(&mut img);
@@ -1027,7 +1051,7 @@ fn clipped_white_renders_neutral_through_the_colour_model() {
 fn clipped_highlights_stay_neutral_when_darkened() {
     use lightcraft_pipeline::{RenderRequest, render};
     let wb = [2.4f32, 1.0, 1.6];
-    let colour = CameraColourModel { wb, matrix: yellowing_look(), gain: 1.0, tables: None, hue_sat: None };
+    let colour = CameraColourModel { wb, matrix: yellowing_look(), gain: 1.0, tables: None, hue_sat: None, signed: false };
     // a grey wall (camera neutral) with a fully clipped light and a light clipped in green only
     let mut img = Rgb32f::from_fn(96, 64, |x, y| {
         let d = |cx: f32| ((x as f32 - cx).powi(2) + (y as f32 - 32.0).powi(2)).sqrt();
@@ -1063,7 +1087,7 @@ fn clipped_highlights_stay_neutral_when_darkened() {
 fn darkened_ramp(rows: std::ops::Range<usize>, height: usize) -> ([[u8; 4]; 3], u8) {
     use lightcraft_pipeline::{RenderRequest, render};
     let wb = [2.5f32, 1.0, 1.6];
-    let colour = CameraColourModel { wb, matrix: lightcraft_color::Mat3::IDENTITY, gain: 1.0, tables: None, hue_sat: None };
+    let colour = CameraColourModel { wb, matrix: lightcraft_color::Mat3::IDENTITY, gain: 1.0, tables: None, hue_sat: None, signed: false };
     let w = 1600usize;
     let k = |x: usize| 0.8 + 0.55 * x as f32 / (w - 1) as f32;
     let sensor = Rgb32f::from_fn(w, height, |x, y| if rows.contains(&y) { [0.9 * k(x), k(x), 0.8 * k(x)].map(|v| v.min(1.0)) } else { [0.01; 3] });
@@ -1120,7 +1144,7 @@ fn rendered_thin_line_is_continuous_where_the_first_channel_clips() {
 fn second_clip(top: usize, strip: usize, band: usize) -> ([[u8; 4]; 2], u8) {
     use lightcraft_pipeline::{RenderRequest, render};
     let wb = [2.5f32, 1.0, 1.6];
-    let colour = CameraColourModel { wb, matrix: lightcraft_color::Mat3::IDENTITY, gain: 1.0, tables: None, hue_sat: None };
+    let colour = CameraColourModel { wb, matrix: lightcraft_color::Mat3::IDENTITY, gain: 1.0, tables: None, hue_sat: None, signed: false };
     let (w, h) = (320usize, top + strip + band);
     let sensor = Rgb32f::from_fn(w, h, |x, y| {
         if y < top {

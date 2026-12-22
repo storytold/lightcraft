@@ -515,6 +515,7 @@ impl Session {
             view_cache: None,
             display: None,
             on_screen: false,
+            needs_look: false,
             slide: None,
             preview_cut: None,
             display_fit: None,

@@ -229,6 +229,13 @@ impl MediaCache {
         }
     }
 
+    /// Whether the decoded source of photo `id` in memory is its smart preview, and what it says of itself (`header`:
+    /// the catalog's facts, for a proxy that has none); `None` with nothing decoded.
+    pub(super) fn decoded_facts(&self, id: PhotoId, header: SourceInfo) -> Option<(SourceInfo, bool)> {
+        let s = self.full.iter().chain(&self.previews).find(|e| e.0 == id).map(|e| &e.1).or_else(|| self.thumbs.peek(&id))?;
+        Some((s.info_or(header), s.from_proxy))
+    }
+
     pub fn insert(&mut self, id: PhotoId, level: SourceLevel, img: Arc<Rgb32f>) {
         self.insert_source(id, level, DecodedSource::new(img, None));
     }
@@ -357,6 +364,15 @@ impl MediaCache {
         self.look_loader.is_some() && lightcraft_pipeline::looks::is_look_profile(&p.develop.profile.id) && self.denoise.get(p.id).is_none()
     }
 
+    /// Whether the decoded source `s` of photo `p` was decoded the way the photo needs, for a measured look or not. A smart
+    /// preview is only ever decoded one way, and stands in for a look while the original is offline.
+    fn is_decoded_for(&self, p: &Photo, s: &DecodedSource, for_look: bool) -> bool {
+        if s.from_proxy {
+            return !for_look || self.original_offline(p);
+        }
+        s.info.as_ref().and_then(|i| i.camera_rgb.as_ref()).is_none_or(|c| c.deferred == for_look)
+    }
+
     /// How to load photo `p` at `level` ([`Self::source_ref_for`] without the denoised picture), decoded for its measured
     /// look when `for_look`.
     fn source_ref_plain(
@@ -386,14 +402,12 @@ impl MediaCache {
         for_look: bool,
     ) -> SourceRef {
         let outliers = p.develop.removes_hot_pixels();
-        // a decoded source serves when it was decoded the way the photo needs (for a measured look or not)
-        let fits =
-            |s: &DecodedSource| s.info.as_ref().and_then(|i| i.camera_rgb.as_ref()).is_none_or(|c| c.hue_sat.is_none() || c.deferred == for_look);
         // (a source developed with another camera profile, or none, doesn't stand in; a smart preview
         // has no camera profile, and decoding it again gives the same picture, so it stands in while the
         // original is offline)
         if cached
-            && let Some(a) = self.get_source(p.id, level).filter(|a| a.fits_outliers(outliers) && fits(a))
+            && let Some(a) = self.get_source(p.id, level).filter(|a| a.fits_outliers(outliers))
+            && self.is_decoded_for(p, &a, for_look)
             && (a.camera_profile == wanted.as_ref().map(|(id, _)| id.clone()) || (a.from_proxy && self.original_offline(p)))
         {
             return SourceRef::Loaded(Box::new(a));
@@ -406,7 +420,7 @@ impl MediaCache {
             && let Some(big) = [SourceLevel::Preview, SourceLevel::Full].into_iter().find_map(|level| {
                 self.get_source(p.id, level).filter(|b| {
                     b.fits_outliers(outliers)
-                        && fits(b)
+                        && self.is_decoded_for(p, b, for_look)
                         && (b.camera_profile.as_deref() == wanted.as_ref().map(|(tag, _)| tag.as_str()) || (b.from_proxy && self.original_offline(p)))
                 })
             })

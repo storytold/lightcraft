@@ -357,10 +357,37 @@ pub fn builtin_label(source: &str, builtin: bool) -> &str {
     if builtin { tr(source) } else { source }
 }
 
+/// Whether profile `id` ships with the app (a measured camera look does too), so its texts can be translated.
+pub fn is_builtin_profile(id: &str) -> bool {
+    lightcraft_engine::presets::profile(id).is_some() || lightcraft_engine::camera_looks::find(id).is_some()
+}
+
 /// A profile's name for display: a built-in profile's is translated, an imported LUT's is shown as
 /// its file named it (it may happen to match a message, like "Vivid").
 pub fn profile_label<'a>(id: &str, name: &'a str) -> &'a str {
-    builtin_label(name, lightcraft_engine::presets::profile(id).is_some())
+    builtin_label(name, is_builtin_profile(id))
+}
+
+/// [`profile_label`] where a profile stands apart from its group (the applied profile, favourites, recent ones): a
+/// measured camera look says its camera there, since a built-in profile can have the same plain name ("Vivid").
+pub fn profile_label_alone<'a>(id: &str, name: &'a str) -> std::borrow::Cow<'a, str> {
+    match lightcraft_engine::camera_looks::find(id) {
+        Some(look) => format!("{} ({})", tr(&look.name), look.model).into(),
+        None => profile_label(id, name).into(),
+    }
+}
+
+/// Why a photo shows its starting look instead of the measured look its settings name, in the UI language.
+pub fn missing_look_text(missing: &lightcraft_engine::camera_looks::MissingLook) -> String {
+    let name = tr(&missing.look.name);
+    if missing.smart_preview {
+        tr_format!(
+            "The profile “{name}” needs the original file, which is offline: its smart preview was made by an older version and can't render it. Reconnect the original or choose another profile.",
+            name = name
+        )
+    } else {
+        tr_format!("The profile “{name}” can't be rendered from this file. Choose another profile.", name = name)
+    }
 }
 
 /// An Activity (history) step for display. The step's stored label stays English; generated steps

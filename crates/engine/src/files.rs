@@ -51,6 +51,9 @@ pub(crate) struct CameraColourModel<'a> {
     pub tables: Option<&'a lightcraft_raw::profile::ProfileTables>,
     /// A fitted camera look's hue/saturation table.
     pub hue_sat: Option<&'a crate::camera_preview::HueSat<'a>>,
+    /// Keep channels below 0, which a saturated camera colour outside Rec.2020 has: a decode for a measured look, whose
+    /// camera colour is recovered from the pixels ([`lightcraft_pipeline::looks`]). Any other decode clips them.
+    pub signed: bool,
 }
 
 impl CameraColourModel<'_> {
@@ -83,7 +86,7 @@ impl CameraColourModel<'_> {
                     }
                     let out = hue_sat.apply_lanes(rgb);
                     for (l, p) in chunk.iter_mut().enumerate() {
-                        *p = [out[0][l], out[1][l], out[2][l]].map(|v| v.max(0.0));
+                        *p = self.clip([out[0][l], out[1][l], out[2][l]]);
                     }
                 }
             });
@@ -105,7 +108,12 @@ impl CameraColourModel<'_> {
             Some(tables) => tables.apply(rgb, gain),
             None => rgb.map(|v| v * gain),
         };
-        self.hue_sat.map_or(rgb, |h| h.apply(rgb)).map(|v| v.max(0.0))
+        self.clip(self.hue_sat.map_or(rgb, |h| h.apply(rgb)))
+    }
+
+    #[inline]
+    fn clip(&self, rgb: [f32; 3]) -> [f32; 3] {
+        if self.signed { rgb } else { rgb.map(|v| v.max(0.0)) }
     }
 }
 

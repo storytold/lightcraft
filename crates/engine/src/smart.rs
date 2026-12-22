@@ -4,7 +4,8 @@
 //! 0..1 by a stored factor, sRGB-encoded and saved as a JPEG after a one-line header. The header
 //! also keeps the decoder's file-local camera tone curve (Sony ARW camera look), which is applied
 //! at render time and is not baked into the pixels, and the file's other decoder facts (its colour
-//! model, gain table map and semantic mattes) ride in a tail after the JPEG, so offline edits
+//! model, gain table map, semantic mattes and, for a camera with measured looks, how the pixels
+//! relate to the camera's own colour) ride in a tail after the JPEG, so offline edits
 //! interpret the stored pixels the same way the online source did.
 
 use std::path::{Path, PathBuf};
@@ -78,10 +79,12 @@ const ENC_FIELD: &str = "enc";
 /// settings or stored facts change, so proxies an older build wrote are rebuilt: a missing field
 /// reads as 0, which makes every proxy from before this version stale. Version 2 is the first to
 /// record the field at all (a version 1 proxy is stored at JPEG quality 92, which this build
-/// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail. A
-/// stale proxy whose original is offline is kept as it is (see [`is_stale`]).
+/// raises to [`JPEG_QUALITY`]); version 3 is the first to store the decoder facts in the tail;
+/// version 5 adds the camera colour a measured look renders from (version 4 is a change on `main`
+/// this branch doesn't have). A stale proxy whose original is offline is kept as it is (see
+/// [`is_stale`]).
 /// Crate-visible so the look-marker test pins the marker format to it instead of to a literal.
-pub(crate) const ENCODE_VERSION: u64 = 3;
+pub(crate) const ENCODE_VERSION: u64 = 5;
 
 /// The decoder facts a render interprets its settings against, stored with the proxy's pixels so
 /// an offline original edits like it did online (the catalog's header facts cannot carry them).
@@ -97,6 +100,9 @@ struct SmartFacts {
     lens: Option<lightcraft_develop::EmbeddedLens>,
     camera_color: Option<lightcraft_pipeline::CameraColor>,
     local_tone: Option<lightcraft_pipeline::local_tone::LocalTone>,
+    /// How the pixels relate to the camera's own colour, for a camera with measured looks.
+    #[serde(default)]
+    camera_rgb: Option<lightcraft_pipeline::looks::CameraRgb>,
     /// The semantic mattes whose bytes follow the facts, in this order.
     #[serde(default)]
     mattes: Vec<StoredMatte>,
@@ -140,7 +146,16 @@ fn stored_facts(head: &serde_json::Value, bytes: &[u8]) -> Option<(SmartFacts, M
 
 /// Encode a source image and its decoder facts (the camera tone curve and the [`SourceInfo`] the
 /// render interprets settings against, if given) as a smart preview.
+///
+/// The pixels are the plain decode's whatever the photo's profile is: a source decoded for a measured look has its
+/// starting colour completed first, so the preview serves every profile and every copy of the photo.
 pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String> {
+    let camera = info.and_then(|i| i.camera_rgb.as_deref());
+    let mut plain = None;
+    if let Some(c) = camera.filter(|c| c.deferred) {
+        c.apply_starting_colour(plain.insert(img.clone()));
+    }
+    let img = plain.as_ref().unwrap_or(img);
     // scale so all but the brightest 0.05 % fit into 0..1
     let mut lum: Vec<f32> = img.data.iter().map(|c| c[0].max(c[1]).max(c[2])).filter(|v| v.is_finite()).collect();
     let scale = if lum.is_empty() {
@@ -197,6 +212,7 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
             lens: i.lens,
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
+            camera_rgb: camera.map(|c| lightcraft_pipeline::looks::CameraRgb { deferred: false, ..c.clone() }),
             mattes: matte_list,
         };
         let facts = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
@@ -244,8 +260,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
         lens: f.lens,
         camera_color: f.camera_color.map(Arc::new),
         camera_tone: tone,
-        // (a smart preview keeps no camera RGB, so a measured look renders the starting look from it)
-        camera_rgb: None,
+        // (missing from a preview made before version 5: a measured look can't render from it, `camera_looks::missing`)
+        camera_rgb: f.camera_rgb.filter(|c| !c.deferred && c.is_usable()).map(Arc::new),
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
         native_long: None,

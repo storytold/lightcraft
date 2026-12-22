@@ -12,6 +12,13 @@ use lightcraft_raster::{Plane, Rgb32f, par_join};
 use crate::geometry::Frame;
 use crate::{Prepared, Quality, SourceInfo, for_rows, masks, timed};
 
+/// `v`, clipped at 0 or at the lower of `a` and `b`, the colours it is made from. In a source decoded for a look those
+/// can lie below 0 ([`crate::looks::keeps_negatives`]); in any other they don't, and this is a clip at 0.
+#[inline]
+pub(crate) fn no_lower(v: f32, a: f32, b: f32) -> f32 {
+    v.max(a.min(b).min(0.0))
+}
+
 /// White balance (relative to the source's as-shot white) and exposure, in place.
 pub fn scene_linear_pre(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings) {
     wb_gain(img, info, s, 2f32.powf(s.light.exposure as f32));
@@ -48,6 +55,7 @@ pub fn wb_matrix_for(info: &SourceInfo, s: &DevelopSettings) -> Option<[[f32; 3]
 
 fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) {
     let m = wb_matrix_for(info, s);
+    let signed = crate::looks::keeps_negatives(info);
     let w = img.width;
     for_rows(&mut img.data, w, |_, row| {
         for p in row.iter_mut() {
@@ -59,7 +67,8 @@ fn wb_gain(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings, gain: f32) 
                     m[2][0] * c[0] + m[2][1] * c[1] + m[2][2] * c[2],
                 ];
             }
-            *p = [(c[0] * gain).max(0.0), (c[1] * gain).max(0.0), (c[2] * gain).max(0.0)];
+            let c = c.map(|v| v * gain);
+            *p = if signed { c.map(|v| if v.is_finite() { v } else { 0.0 }) } else { c.map(|v| v.max(0.0)) };
         }
     });
 }
@@ -563,7 +572,7 @@ pub fn apply_nr(img: &mut Rgb32f, lum: Option<NrLum>, col: Option<NrColor>) {
                 let yl = luminance_2020(*p);
                 let c0 = chroma.data[i];
                 let cb = b.data[i];
-                *p = [0, 1, 2].map(|k| ((c0[k] + (cb[k] - c0[k]) * nr.t) * yl).max(0.0));
+                *p = [0, 1, 2].map(|k| no_lower((c0[k] + (cb[k] - c0[k]) * nr.t) * yl, p[k], cb[k] * yl));
             }
         });
         if let Some(t) = _t {

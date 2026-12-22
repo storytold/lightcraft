@@ -8,8 +8,9 @@
 //! its decoder recorded how its pixels relate to the camera's colour ([`CameraRgb`] in [`crate::SourceInfo`]): the
 //! finishing stage undoes the starting colour, so exposure, white balance and the tonal edits made before the tone
 //! map reach the look as they would reach the camera. A photo whose profile is a look is decoded with the starting
-//! colour's matrix alone, which undoes exactly; the hue/saturation table a camera profile adds can map two camera
-//! colours to one (the bundled X-T4 profile does, in yellow greens), so it is left to this stage ([`deferred`]).
+//! colour's matrix alone, its channels kept below 0 (a saturated camera colour can lie outside Rec.2020), which undoes
+//! exactly; the hue/saturation table a camera profile adds can map two camera colours to one (the bundled X-T4 profile
+//! does, in yellow greens), so the table and the clip at 0 are left to this stage ([`deferred`]).
 //! A look rendered from a photo decoded with its table (the profile browser's previews, a photo with an AI-denoised
 //! picture, and every photo in a build without a separate decode for looks, such as the web build) undoes the table
 //! approximately.
@@ -213,10 +214,10 @@ pub fn for_model(model: &str) -> Vec<Arc<Look>> {
 }
 
 /// How a raw's decoded pixels relate to its white-balanced camera RGB, recorded by the decoder for a camera that
-/// has measured looks: decoded = `hue_sat`(`matrix` · camera RGB), or `matrix` · camera RGB when the table is
-/// [`deferred`](Self::deferred). Camera RGB here is white-balanced with the as-shot multipliers (green 1) and scaled
+/// has measured looks: decoded = `hue_sat`(`matrix` · camera RGB) clipped at 0, or `matrix` · camera RGB when the
+/// photo was decoded for a look ([`deferred`](Self::deferred)). Camera RGB here is white-balanced with the as-shot multipliers (green 1) and scaled
 /// so 1 is the sensor's full range, as the looks were measured.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CameraRgb {
     /// The camera model as the file reports it.
     pub model: String,
@@ -224,8 +225,8 @@ pub struct CameraRgb {
     pub matrix: [[f32; 3]; 3],
     /// The hue/saturation table of the starting colour, applied after `matrix` ([`HueSat`]).
     pub hue_sat: Option<Arc<HsvTable>>,
-    /// The decode left `hue_sat` out (the photo was decoded for a look): the finishing stage applies it to a render
-    /// without one, and a look undoes `matrix` alone.
+    /// The photo was decoded for a look: the decode left `hue_sat` out and kept channels below 0. A look undoes
+    /// `matrix` alone; the finishing stage applies the table and the clip to a render without one ([`Starting`]).
     pub deferred: bool,
     /// The gain the camera applies to this raw before its look: 2 for a DR200 raw, which it exposed a stop darker
     /// and brightens back, 1 for DR100.
@@ -243,6 +244,28 @@ pub struct Inverse<'a> {
 }
 
 impl CameraRgb {
+    /// Whether the numbers can be used: finite, and a table that holds an entry for each of its divisions (one read back
+    /// from a smart preview may not).
+    pub fn is_usable(&self) -> bool {
+        let table = |t: &HsvTable| {
+            let entries = t.hue_divisions.checked_mul(t.sat_divisions).and_then(|n| n.checked_mul(t.val_divisions));
+            t.hue_divisions >= 1
+                && t.sat_divisions >= 2
+                && t.val_divisions >= 1
+                && entries == Some(t.data.len())
+                && t.data.iter().flatten().all(|v| v.is_finite())
+        };
+        self.matrix.iter().flatten().all(|v| v.is_finite()) && self.hue_sat.as_deref().is_none_or(table)
+    }
+
+    /// `img`, decoded for a look, as the plain decode of the photo has it: the table applied and channels clipped at 0.
+    /// Any other picture is left as it is.
+    pub fn apply_starting_colour(&self, img: &mut lightcraft_raster::Rgb32f) {
+        if let Some(starting) = Starting::new(self, None) {
+            img.map_in_place(|p| starting.apply(p));
+        }
+    }
+
     /// The per-pixel inverse; `None` when the matrix can't be inverted.
     pub fn inverse(&self) -> Option<Inverse<'_>> {
         let m = Mat3(self.matrix.map(|r| r.map(f64::from)));
@@ -265,6 +288,12 @@ impl Inverse<'_> {
     /// colours to one, that may not be the camera's (an approximation, for previews only).
     #[inline]
     pub fn camera_rgb(&self, c: [f32; 3]) -> [f32; 3] {
+        mul(&self.from, self.before_table(c))
+    }
+
+    /// The colour a table applied at decode maps to `c`; `c` itself where the decode applied none.
+    #[inline]
+    fn before_table(&self, c: [f32; 3]) -> [f32; 3] {
         let mut y = c;
         if let Some(h) = &self.hue_sat {
             for _ in 0..INVERSE_STEPS {
@@ -272,25 +301,72 @@ impl Inverse<'_> {
                 y = std::array::from_fn(|k| y[k] + (c[k] - r[k]));
             }
         }
-        let m = &self.from;
-        std::array::from_fn(|i| m[i][0] * y[0] + m[i][1] * y[1] + m[i][2] * y[2])
+        y
     }
 }
 
-/// The starting colour's table a render without a look applies itself, when the decode deferred it: every render of
-/// such a source but one that renders its look ([`LookParams::new`]).
-pub fn deferred_table(s: &DevelopSettings, info: &crate::SourceInfo) -> Option<Arc<HsvTable>> {
-    let c = info.camera_rgb.as_ref().filter(|c| c.deferred)?;
-    if LookParams::new(s, info).is_some() {
-        return None;
-    }
-    c.hue_sat.clone()
+#[inline]
+fn mul(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2])
 }
 
-/// Whether rendering `s` against `info` needs the CPU: a measured look, or a source decoded for one, whose deferred
-/// table only the CPU's finishing stage applies. The GPU path is not tried for these.
+/// The white balance a render applied to the decoded pixels ([`crate::local::wb_matrix_for`]) and its inverse. The
+/// starting colour's table belongs before it, as in a plain decode, but runs after it here.
+#[derive(Clone, Copy, Debug)]
+pub struct Rebalance {
+    apply: [[f32; 3]; 3],
+    undo: [[f32; 3]; 3],
+}
+
+impl Rebalance {
+    /// The white balance `s` gives a source; `None` when it keeps the as-shot white.
+    pub fn new(s: &DevelopSettings, info: &crate::SourceInfo) -> Option<Rebalance> {
+        let apply = crate::local::wb_matrix_for(info, s)?;
+        let undo = Mat3(apply.map(|r| r.map(f64::from))).inverse()?;
+        undo.0.iter().flatten().all(|v| v.is_finite()).then(|| Rebalance { apply, undo: undo.to_f32() })
+    }
+
+    /// `f` of the colour `c` had before the white balance, balanced again.
+    #[inline]
+    fn before(this: Option<&Rebalance>, c: [f32; 3], f: impl Fn([f32; 3]) -> [f32; 3]) -> [f32; 3] {
+        match this {
+            Some(wb) => mul(&wb.apply, f(mul(&wb.undo, c))),
+            None => f(c),
+        }
+    }
+}
+
+/// What a decode for a look left out of the starting colour: its hue/saturation table and the clip at 0. A render of
+/// such a source without a look applies them, and so does the starting side of a look at an amount other than 100 %.
+pub struct Starting<'a> {
+    table: Option<HueSat<'a>>,
+    wb: Option<Rebalance>,
+}
+
+impl<'a> Starting<'a> {
+    /// For a source of `camera` whose pixels were white-balanced with `wb`; `None` when its decode left nothing out.
+    pub fn new(camera: &'a CameraRgb, wb: Option<Rebalance>) -> Option<Starting<'a>> {
+        camera.deferred.then(|| Starting { table: camera.hue_sat.as_deref().and_then(HueSat::new), wb })
+    }
+
+    /// White-balanced pixel `c` (before exposure) as the plain decode has it at the same white balance.
+    #[inline]
+    pub fn apply(&self, c: [f32; 3]) -> [f32; 3] {
+        let clip = |c: [f32; 3]| c.map(|v| v.max(0.0));
+        clip(Rebalance::before(self.wb.as_ref(), c, |c| clip(self.table.as_ref().map_or(c, |t| t.apply(c)))))
+    }
+}
+
+/// Whether `info`'s pixels were decoded for a look, so their channels can lie below 0. The stages up to the look keep
+/// them there: clipping one changes the camera colour the look recovers.
+pub fn keeps_negatives(info: &crate::SourceInfo) -> bool {
+    info.camera_rgb.as_ref().is_some_and(|c| c.deferred)
+}
+
+/// Whether rendering `s` against `info` needs the CPU: a measured look, or a source decoded for one, whose starting
+/// colour only the CPU's finishing stage completes ([`Starting`]). The GPU path is not tried for these.
 pub fn needs_cpu(s: &DevelopSettings, info: &crate::SourceInfo) -> bool {
-    info.camera_rgb.as_ref().is_some_and(|c| c.deferred) || LookParams::new(s, info).is_some()
+    keeps_negatives(info) || LookParams::new(s, info).is_some()
 }
 
 /// A look as the finishing stage renders it for one photo.
@@ -322,37 +398,36 @@ impl LookParams {
 pub struct LookRun<'a> {
     params: &'a LookParams,
     inverse: Inverse<'a>,
-    /// The deferred starting-colour table, which the photo's starting look (an amount below 100 %) needs.
-    table: Option<HueSat<'a>>,
-    /// The render's exposure gain: the deferred table applies to the decoded colour, before exposure.
+    /// The render's exposure gain and white balance: a table applied at decode is undone before both.
     gain: f32,
+    wb: Option<Rebalance>,
 }
 
 impl<'a> LookRun<'a> {
-    /// `params` with the camera colour's inverse built, for a render at exposure gain `gain`; `None` when it can't be
-    /// inverted (the render keeps its starting look).
-    pub fn new(params: &'a LookParams, gain: f32) -> Option<LookRun<'a>> {
-        let c = &params.camera;
-        let table = match &c.hue_sat {
-            Some(t) if c.deferred => Some(HueSat::new(t)?),
-            _ => None,
-        };
+    /// `params` with the camera colour's inverse built, for a render at exposure gain `gain` and white balance `wb`;
+    /// `None` when it can't be inverted (the render keeps its starting look).
+    pub fn new(params: &'a LookParams, gain: f32, wb: Option<Rebalance>) -> Option<LookRun<'a>> {
         let gain = if gain.is_finite() && gain > 0.0 { gain } else { 1.0 };
-        Some(LookRun { params, inverse: c.inverse()?, table, gain })
+        Some(LookRun { params, inverse: params.camera.inverse()?, gain, wb })
     }
 
-    /// The camera RGB (times the look's exposure) of scene colour `c`. Exposure scales the decoded colour after a
-    /// plain decode's table, which can depend on brightness, so the table is undone at the decoded level.
+    /// The camera RGB (times the look's exposure) of scene colour `c`. White balance and exposure change the decoded
+    /// colour after a plain decode's table, which can depend on brightness, so the table is undone before both.
     #[inline]
     fn camera_rgb(&self, c: [f32; 3]) -> [f32; 3] {
         let g = self.gain;
-        self.inverse.camera_rgb(c.map(|v| v / g)).map(|v| v * g)
+        let y = if self.inverse.hue_sat.is_some() {
+            Rebalance::before(self.wb.as_ref(), c.map(|v| v / g), |c| self.inverse.before_table(c)).map(|v| v * g)
+        } else {
+            c
+        };
+        mul(&self.inverse.from, y)
     }
 
-    /// The display colour (linear Rec.2020) of scene colour `c`; `base` renders the photo's starting look, for an
-    /// amount other than 100 %.
+    /// The display colour (linear Rec.2020) of scene colour `c`; `base` renders the photo's starting look for the same
+    /// pixel, for an amount other than 100 %.
     #[inline]
-    pub fn apply(&self, c: [f32; 3], base: impl Fn([f32; 3]) -> [f32; 3]) -> [f32; 3] {
+    pub fn apply(&self, c: [f32; 3], base: impl FnOnce() -> [f32; 3]) -> [f32; 3] {
         let p = self.params;
         let mut m = p.look.apply(self.camera_rgb(c));
         if let Some(t) = &p.tone {
@@ -363,12 +438,7 @@ impl<'a> LookRun<'a> {
         if p.amount == 1.0 {
             return m;
         }
-        // the starting look's colour: a deferred table applied to the colour before exposure, as the decode would have
-        let g = self.gain;
-        let b = base(match &self.table {
-            Some(t) => t.apply(c.map(|v| v / g)).map(|v| v.max(0.0) * g),
-            None => c,
-        });
+        let b = base();
         std::array::from_fn(|k| b[k] + (m[k] - b[k]) * p.amount)
     }
 }
@@ -563,8 +633,8 @@ mod tests {
         let params = LookParams { look: Arc::new(look_of("look:test/exposure", |lab| lab)), camera: Arc::new(camera), amount: 1.0, tone: None };
         let cam = [0.20, 0.12, 0.06];
         let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 2e-3);
-        let at_0 = LookRun::new(&params, 1.0).unwrap().camera_rgb(decoded(cam));
-        let at_1 = LookRun::new(&params, 2.0).unwrap().camera_rgb(decoded(cam).map(|v| v * 2.0));
+        let at_0 = LookRun::new(&params, 1.0, None).unwrap().camera_rgb(decoded(cam));
+        let at_1 = LookRun::new(&params, 2.0, None).unwrap().camera_rgb(decoded(cam).map(|v| v * 2.0));
         assert!(close(at_0, cam), "{at_0:?}");
         assert!(close(at_1, cam.map(|v| v * 2.0)), "{at_1:?}");
     }
@@ -653,6 +723,158 @@ mod tests {
         unregister("look:test/deferred");
     }
 
+    /// Camera RGB of an X-T4 (its D65 forward matrix) to linear Rec.2020. Saturated camera colours come out with a
+    /// channel below 0.
+    fn x_t4_matrix() -> [[f32; 3]; 3] {
+        REC2020.from_xyz().mul(&lightcraft_color::bradford(lightcraft_color::D50, lightcraft_color::D65)).mul(&Mat3(FORWARD)).to_f32()
+    }
+
+    /// A picture in camera RGB: greys and saturated colours of rising brightness.
+    fn camera_picture() -> lightcraft_raster::Rgb32f {
+        lightcraft_raster::Rgb32f::from_fn(24, 16, |x, y| {
+            let t = (x as f32 + 0.5) / 24.0;
+            match y / 4 {
+                0 => [t, t, t],
+                1 => [0.10 * t, 0.35 * t, 0.08 * t],
+                2 => [0.55 * t, 0.06 * t, 0.02 * t],
+                _ => [0.02 * t, 0.12 * t, 0.60 * t],
+            }
+        })
+    }
+
+    /// `picture` (camera RGB) as an X-T4 raw decoded for a look, and what its decoder records.
+    fn decoded_for_a_look(picture: &lightcraft_raster::Rgb32f, hue_sat: Option<Arc<HsvTable>>) -> (lightcraft_raster::Rgb32f, CameraRgb) {
+        let m = x_t4_matrix();
+        let decoded = picture.map(|c| std::array::from_fn(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2]));
+        (decoded, CameraRgb { matrix: m, hue_sat, deferred: true, ..camera("X-T4") })
+    }
+
+    /// A look whose output tells every camera colour apart.
+    fn telling_look(id: &str) -> Look {
+        look_of(id, |lab| [lab[0] / 100.0, (lab[1] + 168.0) / 336.0, (lab[2] + 168.0) / 336.0])
+    }
+
+    /// Profile `id` at `amount`, without the sharpening and noise reduction that start on.
+    fn bare(id: &str, amount: f64) -> DevelopSettings {
+        let mut s = settings(id, amount);
+        s.detail.sharpen_amount = 0.0;
+        s.detail.nr_luminance = 0.0;
+        s.detail.nr_color = 0.0;
+        s
+    }
+
+    /// `adjust` through a mask that covers the whole picture.
+    fn masked(adjust: lightcraft_develop::LocalAdjustments) -> lightcraft_develop::Mask {
+        use lightcraft_develop::{Mask, MaskComponent, MaskOp, MaskShape};
+        let shape = MaskShape::LuminanceRange { lo: 0.0, hi: 1.0, lo_feather: 0.1, hi_feather: 0.1 };
+        Mask { components: vec![MaskComponent { name: None, op: MaskOp::Add, invert: false, shape }], adjust, ..Default::default() }
+    }
+
+    fn worst(a: &[u8], b: &[u8]) -> u8 {
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+    }
+
+    /// A look sees the camera's colour whatever the starting colour's matrix does to it: a saturated colour outside
+    /// Rec.2020 renders as it does from pixels that hold the camera colour itself, at any exposure.
+    #[test]
+    fn a_look_sees_camera_colours_outside_the_working_space() {
+        register(telling_look("look:test/outside"));
+        let picture = camera_picture();
+        let (decoded, facts) = decoded_for_a_look(&picture, None);
+        assert!(decoded.data.iter().any(|p| p.iter().any(|v| *v < -0.05)), "colours outside Rec.2020");
+        let mut brighter = bare("look:test/outside", 100.0);
+        brighter.light.exposure = 1.0;
+        let mut local = bare("look:test/outside", 100.0);
+        local.masks.push(masked(lightcraft_develop::LocalAdjustments { exposure: -1.0, ..Default::default() }));
+        for (what, s) in [("as shot", bare("look:test/outside", 100.0)), ("+1 EV", brighter), ("masked −1 EV", local)] {
+            let want = rgba(&picture, &raw_info(Some(camera("X-T4"))), &s);
+            let got = rgba(&decoded, &raw_info(Some(facts.clone())), &s);
+            assert!(worst(&got, &want) <= 1, "{what}: {} levels apart", worst(&got, &want));
+        }
+        unregister("look:test/outside");
+    }
+
+    /// Edits that leave a flat picture as it is leave a look's rendering of it alone too, for a colour outside
+    /// Rec.2020: none of them clips the colour on its way to the look.
+    #[test]
+    fn edits_before_a_look_keep_colours_outside_the_working_space() {
+        use lightcraft_develop::{LocalAdjustments, Process};
+        type Edit = fn(&mut DevelopSettings);
+        register(telling_look("look:test/kept"));
+        let flat = lightcraft_raster::Rgb32f::from_fn(48, 32, |_, _| [0.10, 0.35, 0.08]);
+        let (decoded, facts) = decoded_for_a_look(&flat, None);
+        let info = raw_info(Some(facts));
+        let edits: [(&str, Edit); 6] = [
+            ("colour noise reduction", |s| s.detail.nr_color = 50.0),
+            ("colour noise reduction, process V3", |s| {
+                s.process = Process::V3.version();
+                s.detail.nr_color = 50.0;
+            }),
+            ("luminance noise reduction", |s| s.detail.nr_luminance = 50.0),
+            ("dehaze", |s| s.effects.dehaze = 60.0),
+            ("moiré", |s| s.masks.push(masked(LocalAdjustments { moire: 80.0, ..Default::default() }))),
+            ("a healed spot", |s| {
+                let (points, source_offset) = (vec![lightcraft_geom::Point::new(0.5, 0.5)], Some(lightcraft_geom::Point::new(-0.3, 0.0)));
+                s.spots.push(lightcraft_develop::Spot {
+                    mode: lightcraft_develop::SpotMode::Heal,
+                    points,
+                    size: 0.1,
+                    source_offset,
+                    ..Default::default()
+                });
+            }),
+        ];
+        for (what, edit) in edits {
+            let mut s = bare("look:test/kept", 100.0);
+            let mut plain = s.clone();
+            edit(&mut s);
+            plain.process = s.process;
+            let (got, want) = (rgba(&decoded, &info, &s), rgba(&decoded, &info, &plain));
+            assert!(worst(&got, &want) <= 1, "{what}: {} levels apart", worst(&got, &want));
+        }
+        unregister("look:test/kept");
+    }
+
+    /// The starting look of a photo decoded for a look, at amount 0 or with no look, is what the plain decode renders,
+    /// under a mask and at another white balance too, and for colours outside Rec.2020.
+    #[test]
+    fn the_starting_look_matches_the_plain_decode_under_edits() {
+        use lightcraft_develop::{LocalAdjustments, WbMode};
+        // dark colours turn one way and bright ones the other, so what the table does depends on the level it sees
+        let data = (0..2 * 4 * 3).map(|i| [if i < 12 { 14.0 } else { -14.0 }, if i < 12 { 1.2 } else { 0.8 }, 1.0]).collect();
+        let table = Arc::new(HsvTable { hue_divisions: 4, sat_divisions: 3, val_divisions: 2, data, srgb_value: true });
+        let (decoded, facts) = decoded_for_a_look(&camera_picture(), Some(table.clone()));
+        let hue_sat = HueSat::new(&table).unwrap();
+        let plain = decoded.map(|c| hue_sat.apply(c).map(|v| v.max(0.0)));
+        let plain_info = raw_info(Some(CameraRgb { deferred: false, ..facts.clone() }));
+        let look_info = raw_info(Some(facts));
+        register(look_of("look:test/start", |_| [0.5; 3]));
+        type Edit = fn(&mut DevelopSettings);
+        let edits: [(&str, Edit); 4] = [
+            ("masked +1 EV", |s| s.masks.push(masked(LocalAdjustments { exposure: 1.0, ..Default::default() }))),
+            ("masked −2 EV and warmer", |s| s.masks.push(masked(LocalAdjustments { exposure: -2.0, temp: 40.0, ..Default::default() }))),
+            ("+1 EV and masked −1 EV", |s| {
+                s.light.exposure = 1.0;
+                s.masks.push(masked(LocalAdjustments { exposure: -1.0, ..Default::default() }));
+            }),
+            ("another white balance", |s| {
+                s.wb.mode = WbMode::Custom;
+                s.wb.temp = 4300.0;
+                s.wb.tint = 10.0;
+            }),
+        ];
+        for (what, edit) in edits {
+            let (mut start, mut zero) = (bare("lc.color", 100.0), bare("look:test/start", 0.0));
+            edit(&mut start);
+            edit(&mut zero);
+            let want = rgba(&plain, &plain_info, &start);
+            let (none, at_zero) = (rgba(&decoded, &look_info, &start), rgba(&decoded, &look_info, &zero));
+            assert!(worst(&none, &want) <= 1, "{what}, no look: {} levels apart", worst(&none, &want));
+            assert!(worst(&at_zero, &want) <= 1, "{what}, amount 0: {} levels apart", worst(&at_zero, &want));
+        }
+        unregister("look:test/start");
+    }
+
     /// Default settings with profile `id` at `amount` and exposure `ev`.
     fn settings_with(id: &str, amount: f64, ev: f64) -> DevelopSettings {
         let mut s = settings(id, amount);
@@ -670,11 +892,9 @@ mod tests {
         let deferred = raw_info(Some(CameraRgb { hue_sat: Some(table), deferred: true, ..camera("X-T4") }));
         assert!(needs_cpu(&settings("look:test/cpu", 100.0), &plain));
         assert!(!needs_cpu(&settings("lc.color", 100.0), &plain));
-        assert!(needs_cpu(&settings("lc.color", 100.0), &deferred), "the deferred table");
+        assert!(needs_cpu(&settings("lc.color", 100.0), &deferred), "the starting colour the decode left out");
         assert!(!needs_cpu(&settings("look:test/cpu", 100.0), &raw_info(Some(camera("X-T3")))), "another camera's look");
         assert!(!needs_cpu(&settings("look:test/cpu", 100.0), &raw_info(None)));
-        assert!(deferred_table(&settings("look:test/cpu", 100.0), &deferred).is_none(), "the look undoes the matrix alone");
-        assert!(deferred_table(&settings("lc.color", 100.0), &deferred).is_some());
         unregister("look:test/cpu");
     }
 }

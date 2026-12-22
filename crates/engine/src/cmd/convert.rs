@@ -82,6 +82,13 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
             ]));
             continue;
         }
+        // a measured look renders from the camera's own raw only: converted, the photo (or a virtual copy, which follows
+        // it) would lose the look without a word
+        let mut looks = s.catalog.photos().filter(|c| c.id == id || c.copy_of == Some(id));
+        if let Some(look) = looks.find_map(|c| crate::camera_looks::find(&c.develop.profile.id)) {
+            skipped.push(json!([id.0, format!("the profile “{}” doesn't render on a DNG: choose another profile first", look.name)]));
+            continue;
+        }
         let packet = crate::sidecar::sidecar_packet(&ph, &s.catalog);
         match write_dng_for(s, path, packet) {
             Ok(out) => {

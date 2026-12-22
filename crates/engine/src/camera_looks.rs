@@ -147,9 +147,10 @@ pub fn for_camera(camera: &str) -> Vec<&'static Look> {
         .collect()
 }
 
-/// The built-in looks photo `p` can render: none unless it is a raw developed from its sensor data.
+/// The built-in looks photo `p` can render: none unless it is a raw developed from its sensor data, and none for a DNG,
+/// which its decoder develops with the file's own colour (a camera raw converted to DNG too).
 pub fn for_photo(p: &lightcraft_catalog::Photo) -> Vec<&'static Look> {
-    if !p.develops_raw() {
+    if !p.develops_raw() || p.format.eq_ignore_ascii_case("DNG") {
         return Vec::new();
     }
     for_camera(&p.meta.camera)
@@ -158,6 +159,54 @@ pub fn for_photo(p: &lightcraft_catalog::Photo) -> Vec<&'static Look> {
 /// Whether photo `p` can render the built-in look with profile id `id`.
 pub fn renders(p: &lightcraft_catalog::Photo, id: &str) -> bool {
     for_photo(p).iter().any(|l| l.id == id)
+}
+
+/// `settings` for photo `p`, with the profile `own` where they would give it a camera look it can't render (another
+/// camera's, or on a photo that isn't a camera raw). The other settings are kept, so a preset, a sidecar or a paste that
+/// holds a look still reaches a mixed set of photos.
+pub fn with_renderable_look(
+    p: &lightcraft_catalog::Photo,
+    own: &lightcraft_develop::Profile,
+    mut settings: lightcraft_develop::DevelopSettings,
+) -> lightcraft_develop::DevelopSettings {
+    if settings.profile.id != own.id && looks::is_look_profile(&settings.profile.id) && !renders(p, &settings.profile.id) {
+        settings.profile = own.clone();
+    }
+    settings
+}
+
+/// Why a render has the starting look instead of the built-in look its settings name ([`missing`]). Displays as the
+/// English message; the UI translates it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MissingLook {
+    pub look: &'static Look,
+    /// The source is a smart preview standing in for an offline original.
+    pub smart_preview: bool,
+}
+
+impl std::fmt::Display for MissingLook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = &self.look.name;
+        if self.smart_preview {
+            write!(
+                f,
+                "The profile “{name}” needs the original file, which is offline: its smart preview was made by an older version and can't render it. Reconnect the original or choose another profile."
+            )
+        } else {
+            write!(f, "The profile “{name}” can't be rendered from this file. Choose another profile.")
+        }
+    }
+}
+
+/// What keeps a render of `settings` from a source with the facts `info` from having the built-in look they name; `None`
+/// when it has the look, or none is asked for. `smart_preview`: the source is a smart preview standing in for an offline
+/// original.
+pub fn missing(settings: &lightcraft_develop::DevelopSettings, info: &lightcraft_pipeline::SourceInfo, smart_preview: bool) -> Option<MissingLook> {
+    let look = find(&settings.profile.id).filter(|_| settings.profile.amount > 0.0)?;
+    if looks::LookParams::new(settings, info).is_some() {
+        return None;
+    }
+    Some(MissingLook { look, smart_preview })
 }
 
 /// The built-in look with profile id `id`.
@@ -180,6 +229,10 @@ mod tests {
         let mut ids = std::collections::HashSet::new();
         for l in &list {
             assert!(ids.insert(l.id.clone()), "{} twice", l.id);
+            // the names are plain words; which of the camera's film simulations was measured is in the description
+            let names_a_film = ["velvia", "provia", "astia", "chrome", "neg.", "eterna", "fuji"].iter().any(|w| l.name.to_lowercase().contains(w));
+            assert!(!names_a_film && !l.name.contains('('), "“{}” is a plain name", l.name);
+            assert!(l.description.contains("film simulation") && l.description.contains("X-T4"), "{}: {}", l.name, l.description);
             assert!(l.id.starts_with("look:x-t4/"), "{}", l.id);
             assert!(lightcraft_pipeline::looks::get(&l.id).is_some(), "{} registered", l.id);
             assert!(find(&l.id).is_some());
@@ -189,7 +242,7 @@ mod tests {
             let g = l.apply([0.18, 0.18, 0.18]);
             assert!(g.iter().all(|v| (0.1..=0.6).contains(v)), "{}: grey {g:?}", l.id);
         }
-        assert_eq!(find("look:x-t4/velvia").map(|l| l.name.as_str()), Some("Vivid (Velvia)"));
+        assert_eq!(find("look:x-t4/velvia").map(|l| l.name.as_str()), Some("Vivid"));
         assert!(for_model("X-T3").is_empty());
         assert_eq!(for_camera("FUJIFILM X-T4").len(), 9);
         assert_eq!(for_camera("X-T4").len(), 9);
@@ -237,6 +290,7 @@ mod tests {
             (1, "a.RAF", "RAF", MediaKind::Raw, "FUJIFILM X-T4"),
             (2, "b.JPG", "JPEG", MediaKind::Image, "FUJIFILM X-T4"),
             (3, "c.RAF", "RAF", MediaKind::Raw, "FUJIFILM X-T3"),
+            (4, "d.DNG", "DNG", MediaKind::Raw, "FUJIFILM X-T4"),
         ] {
             let mut p = Photo::new(PhotoId(id), Source::File { path: file.into() }, file, format, 6240, 4160, "2026-10-21");
             p.kind = kind;
@@ -252,6 +306,9 @@ mod tests {
         let e = set(&mut s, 2).unwrap_err().to_string();
         assert!(e.contains("X-T4 raws only"), "{e}");
         assert!(set(&mut s, 3).is_err(), "another camera");
+        let e = set(&mut s, 4).unwrap_err().to_string();
+        assert!(e.contains("X-T4 raws only, not DNG files"), "an X-T4 raw converted to DNG: {e}");
+        assert_eq!(s.develop_of(PhotoId(4)).unwrap().profile.id, "lc.color");
         assert_eq!(for_photo(s.catalog.photo(PhotoId(1)).unwrap()).len(), 9);
         assert!(for_photo(s.catalog.photo(PhotoId(2)).unwrap()).is_empty());
     }
@@ -268,6 +325,7 @@ mod tests {
             (2, "b.RAF", "RAF", MediaKind::Raw, "FUJIFILM X-T4"),
             (3, "c.RAF", "RAF", MediaKind::Raw, "FUJIFILM X-T3"),
             (4, "d.JPG", "JPEG", MediaKind::Image, "FUJIFILM X-T4"),
+            (5, "e.DNG", "DNG", MediaKind::Raw, "FUJIFILM X-T4"),
         ] {
             let mut p = Photo::new(PhotoId(id), Source::File { path: file.into() }, file, format, 6240, 4160, "2026-10-21");
             p.kind = kind;
@@ -285,6 +343,7 @@ mod tests {
         s.execute("develop.profile", &json!({"id": "look:x-t4/velvia"})).unwrap();
         s.execute("develop.set", &json!({"values": {"light.exposure": 0.5}})).unwrap();
         let jpeg_profile = s.develop_of(PhotoId(4)).unwrap().profile.id.clone();
+        let dng_profile = s.develop_of(PhotoId(5)).unwrap().profile.id.clone();
         let check = |s: &crate::Session, path: &str, ev: f64| {
             let got = |id| {
                 let d = s.develop_of(PhotoId(id)).unwrap();
@@ -293,26 +352,27 @@ mod tests {
             assert_eq!(got(2), ("look:x-t4/velvia".to_string(), ev), "{path}: an X-T4 raw takes the look");
             assert_eq!(got(3), ("lc.vivid".to_string(), ev), "{path}: another camera's raw keeps its profile");
             assert_eq!(got(4), (jpeg_profile.clone(), ev), "{path}: a JPEG keeps its profile");
+            assert_eq!(got(5), (dng_profile.clone(), ev), "{path}: a DNG keeps its profile");
         };
 
         s.execute("develop.copy", &json!({})).unwrap();
-        s.execute("develop.paste", &json!({"ids": [2, 3, 4]})).unwrap();
+        s.execute("develop.paste", &json!({"ids": [2, 3, 4, 5]})).unwrap();
         check(&s, "paste", 0.5);
         s.execute("edit.undo", &json!({})).unwrap();
 
-        select(&mut s, &[2, 3, 4]);
-        assert_eq!(s.execute("develop.pastePrevious", &json!({"ids": [2, 3, 4]})).unwrap()["from"], 1);
+        select(&mut s, &[2, 3, 4, 5]);
+        assert_eq!(s.execute("develop.pastePrevious", &json!({"ids": [2, 3, 4, 5]})).unwrap()["from"], 1);
         check(&s, "paste from previous", 0.5);
         s.execute("edit.undo", &json!({})).unwrap();
 
-        select(&mut s, &[1, 2, 3, 4]);
+        select(&mut s, &[1, 2, 3, 4, 5]);
         s.execute("develop.sync", &json!({})).unwrap();
         check(&s, "sync", 0.5);
         s.execute("edit.undo", &json!({})).unwrap();
 
         select(&mut s, &[1]);
         let preset = s.execute("preset.create", &json!({"name": "Velvia", "groups": ["profile", "light"]})).unwrap()["id"].clone();
-        select(&mut s, &[2, 3, 4]);
+        select(&mut s, &[2, 3, 4, 5]);
         s.execute("preset.apply", &json!({"id": preset, "amount": 100})).unwrap();
         check(&s, "preset", 0.5);
         s.execute("edit.undo", &json!({})).unwrap();
@@ -320,7 +380,7 @@ mod tests {
         // Auto Sync carries only the change, the look, and leaves the photos it doesn't reach without a history step
         select(&mut s, &[1]);
         s.execute("develop.profile", &json!({"id": "lc.color"})).unwrap();
-        select(&mut s, &[1, 2, 3, 4]);
+        select(&mut s, &[1, 2, 3, 4, 5]);
         let steps = |s: &crate::Session, id| s.catalog.photo(PhotoId(id)).unwrap().history.len();
         let before = (steps(&s, 3), steps(&s, 4));
         s.execute("develop.autoSync", &json!({"on": true})).unwrap();
@@ -359,8 +419,10 @@ mod tests {
         use lightcraft_catalog::{MediaKind, Op, Photo, PhotoId, Source};
         use serde_json::{Value, json};
         let mut s = crate::Session::new();
-        for (id, file, camera) in [(1, "a.RAF", "FUJIFILM X-T4"), (2, "b.RAF", "FUJIFILM X-T3")] {
-            let mut p = Photo::new(PhotoId(id), Source::File { path: file.into() }, file, "RAF", 6240, 4160, "2026-10-21");
+        for (id, file, format, camera) in
+            [(1, "a.RAF", "RAF", "FUJIFILM X-T4"), (2, "b.RAF", "RAF", "FUJIFILM X-T3"), (3, "c.DNG", "DNG", "FUJIFILM X-T4")]
+        {
+            let mut p = Photo::new(PhotoId(id), Source::File { path: file.into() }, file, format, 6240, 4160, "2026-10-21");
             p.kind = MediaKind::Raw;
             p.meta.camera = camera.into();
             s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
@@ -378,10 +440,12 @@ mod tests {
         assert_eq!(group["profiles"].as_array().unwrap().len(), 9);
         assert!(has(&group["profiles"]));
 
-        s.execute("library.select", &json!({"ids": [2]})).unwrap();
-        let m = s.execute("profiles.menu", &json!({})).unwrap();
-        assert!(!has(&m["favorites"]) && !has(&m["recent"]), "another camera's raw: {m}");
-        assert!(looks_group(&m).is_none());
+        for (id, what) in [(2, "another camera's raw"), (3, "an X-T4 raw converted to DNG")] {
+            s.execute("library.select", &json!({"ids": [id]})).unwrap();
+            let m = s.execute("profiles.menu", &json!({})).unwrap();
+            assert!(!has(&m["favorites"]) && !has(&m["recent"]), "{what}: {m}");
+            assert!(looks_group(&m).is_none(), "{what}");
+        }
     }
 
     /// A newer format, a node short, a non-hexadecimal node or no step is refused.

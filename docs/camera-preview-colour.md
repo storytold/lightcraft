@@ -212,9 +212,9 @@ from white-balanced camera RGB to the colour the camera writes, and a profile of
 (`develop.profile` refuses one for any other photo, Paste, Sync, Auto Sync and presets leave such a photo its own
 profile while carrying the other settings, and the profile menu (and `profiles.menu`) lists a look, in its favourites,
 recent and groups, only where it renders; `crates/pipeline/src/looks.rs`, `crates/engine/src/camera_looks.rs`,
-`assets/camera-looks/X-T4.json`). The names put a plain word first and the film simulation in brackets ("Vivid
-(Velvia)"), and each look's description says it was
-measured from the camera and is not made or endorsed by Fujifilm.
+`assets/camera-looks/X-T4.json`). The names are plain words ("Vivid", "Muted"); each look's description, shown as its
+tooltip, says which of the camera's film simulations it was measured from and that it is not made or endorsed by
+Fujifilm. A DNG made from an X-T4 raw has no looks: its decoder develops it with the file's own colour.
 
 **How they were measured.** The X-T4's USB raw conversion mode renders a raw in a chosen film simulation, so the camera
 is the measuring instrument. Copies of the CC0 raw.pixls.us X-T4 file 3913 had their sensor data replaced by patches of
@@ -241,11 +241,14 @@ look (0 %) to the measured look (100 %). Looks render on the CPU, as LUT profile
   bundled profile's matrix and hue/saturation table, and the table can map two camera colours to one: on a grid of
   object colours up to chroma 90, the worst 1 % come back from the decoded pixel more than 2.9 ΔE76 from the camera
   colour that produced it, up to 24, mostly yellow greens near hue 120 to 150, because another camera colour decodes to
-  the same pixel. So a photo whose profile is a look is decoded with the matrix alone
-  (`files::load_vec_for_look`; the media cache keeps that decode apart from the plain one, so switching to or from a look
-  decodes the photo again), and the finishing stage applies the table itself to any render of it without a look (the
-  other profiles' thumbnails, before and after). Its smart preview is built from the plain decode, which keeps the
-  file's own colour. A look previewed on a photo decoded plainly, as in the profile browser's thumbnails while another
+  the same pixel. The plain decode also clips the channel a saturated colour has below 0 in Rec.2020. So a photo whose
+  profile is a look is decoded with the matrix alone and keeps such channels (`files::load_vec_for_look`; the media cache
+  keeps that decode apart from the plain one, so switching to or from a look decodes the photo again). Everything before
+  the look, white balance and healing included, keeps them too, and a look renders on the CPU, so they reach it. For any
+  render of that decode without a look (the other profiles' thumbnails, before and after, and the starting look that Amount
+  blends with), the finishing stage first completes the starting colour as the plain decode has it: the table at the
+  as-shot white balance, then the clip, then the edits (`looks::Starting`). At Amount 0 a photo so renders like the plain
+  decode, whatever its white balance and local adjustments are. A look previewed on a photo decoded plainly, as in the profile browser's thumbnails while another
   profile is applied, undoes the table by a few fixed-point steps, which is close except in those colours.
 - **Dynamic range.** At DR200 and DR400 the camera exposes the sensor one or two stops darker and brightens its rendering
   back, whatever dynamic range a conversion asks for. Unscaled, DR200 photos came out a stop dark through a look (a
@@ -264,17 +267,17 @@ whose lightness varies by less than 1 L* (standard deviation), with blocks touch
 left out, against the camera's conversion of the same raw. By this measure the camera's conversion and its original JPEG
 differ by a median of 0.14.
 
-| Look | Held-out charts, mean | Validation photos (489), median / 95th percentile | Sealed test photos (292), median / 95th percentile | Public raws (3), median | Starting look, validation photos, median |
-|---|---:|---:|---:|---:|---:|
-| Standard (PROVIA) | 0.45 | 0.60 / 1.05 | 0.61 / 1.16 | 0.63 | 2.10 |
-| Vivid (Velvia) | 0.43 | 0.54 / 1.02 | 0.58 / 1.30 | 0.49 | 3.63 |
-| Soft (ASTIA) | 0.48 | 0.58 / 1.06 | 0.60 / 1.54 | 0.65 | 2.70 |
-| Portrait Hi (PRO Neg. Hi) | 0.42 | 0.55 / 1.08 | 0.59 / 1.04 | 0.59 | 2.96 |
-| Portrait (PRO Neg. Std) | 0.43 | 0.58 / 1.16 | 0.60 / 1.73 | 0.62 | 2.85 |
-| Muted (Classic Chrome) | 0.40 | 0.51 / 0.90 | 0.55 / 1.13 | 0.60 | 3.01 |
-| Cinema (ETERNA) | 0.44 | 0.62 / 1.30 | 0.64 / 1.49 | 0.70 | 3.38 |
-| Negative (Classic Neg.) | 0.43 | 0.51 / 0.90 | 0.53 / 1.10 | 0.62 | 5.42 |
-| Bleach Bypass (ETERNA Bleach Bypass) | 0.44 | 0.55 / 0.94 | 0.57 / 0.96 | 0.56 | 6.53 |
+| Look | Film simulation measured | Held-out charts, mean | Validation photos (489), median / 95th percentile | Sealed test photos (292), median / 95th percentile | Public raws (3), median | Starting look, validation photos, median |
+|---|---|---:|---:|---:|---:|---:|
+| Standard | PROVIA | 0.45 | 0.57 / 0.97 | 0.57 / 1.02 | 0.41 | 2.10 |
+| Vivid | Velvia | 0.43 | 0.54 / 1.02 | 0.58 / 1.26 | 0.34 | 3.63 |
+| Soft | ASTIA | 0.48 | 0.56 / 1.03 | 0.58 / 1.15 | 0.44 | 2.70 |
+| Portrait Hi | PRO Neg. Hi | 0.42 | 0.53 / 0.95 | 0.56 / 0.98 | 0.41 | 2.96 |
+| Portrait | PRO Neg. Std | 0.43 | 0.56 / 1.04 | 0.57 / 1.40 | 0.42 | 2.85 |
+| Muted | Classic Chrome | 0.40 | 0.48 / 0.83 | 0.52 / 1.00 | 0.36 | 3.01 |
+| Cinema | ETERNA | 0.44 | 0.59 / 1.07 | 0.60 / 1.28 | 0.48 | 3.38 |
+| Negative | Classic Neg. | 0.43 | 0.50 / 0.89 | 0.51 / 0.92 | 0.37 | 5.42 |
+| Bleach Bypass | ETERNA Bleach Bypass | 0.44 | 0.53 / 0.88 | 0.55 / 0.87 | 0.40 | 6.53 |
 
 The held-out charts are six charts the fit never saw, with other colours and layouts, including charts of only dark
 and only bright colours. The photos are the contributor's own X-T4 raws with enough flat area, chosen by script from
@@ -283,19 +286,24 @@ split into a validation set and a test set before any look was measured on them,
 this form was final. Only these aggregate figures are shared. Photo and public-raw figures
 are this implementation: `lightcraft-cli` exporting each raw through each look in Adobe RGB at a 1,200-pixel long edge,
 with the embedded lens corrections on, clipped into sRGB as the camera clips (the camera's own sRGB JPEG is the
-reference). They sit a median of 0.15 from the lookup applied straight to camera RGB read from the sensor and
-framed through the camera's own lens correction, on every lens (XF16-55, XF70-300 and a 13 mm lens, 0.14 to 0.19). On 96 to 100 % of the photos where the camera's
-two looks differ by at least 0.4, each look is nearer the camera's render of it than of its nearest other look.
+reference). They sit a median of 0.14 from the lookup applied straight to camera RGB read from the sensor and
+framed through the camera's own lens correction, with 0.13 to 0.17 on each lens (XF16-55, XF70-300 and a 13 mm lens).
+On 96 to 100 % of the photos where the camera's two looks differ by at least 0.4, each look is nearer the camera's
+render of it than of its nearest other look.
 Exported into sRGB directly, LightCraft maps colours outside sRGB in by desaturating them, where the camera clips them;
-on the public raws that costs Velvia most (median 0.49 → 1.96) and leaves ETERNA (0.70) and Bleach Bypass (0.56)
-unchanged.
+on the public raws that costs Velvia most (median 0.34 → 1.79) and barely changes ETERNA (0.48 → 0.47) and Bleach
+Bypass (0.40).
 
-Against the limits (PROVIA and PRO Neg. Std 0.61, ASTIA 0.64, PRO Neg. Hi and Classic Chrome 0.72, ETERNA 0.85, the rest 1.0): every look passes on both photo sets, and every 95th percentile in both sets is within 2.0. On the public raws PROVIA, ASTIA and PRO Neg. Std are each over on two of the three (PROVIA 0.63 and 0.66, ASTIA 0.65 and 0.65, PRO Neg. Std 0.62 and 0.64). The lookup alone, without LightCraft's pipeline, passes on both photo sets (medians 0.45 to 0.54).
+Against the limits (PROVIA and PRO Neg. Std 0.61, ASTIA 0.64, PRO Neg. Hi and Classic Chrome 0.72, ETERNA 0.85, the rest 1.0): every look passes on both photo sets and on each of the public raws, and every 95th percentile in both sets is within 2.0. The lookup alone, without LightCraft's pipeline, passes on both photo sets (medians 0.45 to 0.54).
 
 **Limits.** The X-T4 only: other bodies sharing its sensor may render alike but are not measured. The monochrome film
 simulations, Grain, Color Chrome Effect, Color Chrome FX Blue and the camera's highlight, shadow, colour and sharpness
-settings are not part of the looks (each is the camera's default). A photo shown from its smart preview while its
-original is offline renders its starting look instead of a look. One with an AI-denoised picture is decoded plainly,
+settings are not part of the looks (each is the camera's default). A smart preview holds the plain decode, and since
+encoding version 5 also the matrix and table it was made with, so while the original is offline a look is shown and
+exported from it approximately. A smart preview from an older version has neither: the photo is shown with its starting
+look, the Edit and Profiles panels say so (`profiles.menu` as `notice`), and an export fails until the original is back or
+another profile is chosen. Convert to DNG skips a photo with a look, which would lose it. A colour or luminance range mask
+selects on the look's decode, whose saturated colours differ a little from the plain one's. A photo with an AI-denoised picture is decoded plainly,
 and so is every photo in the web build, which has no separate decode for looks: their looks undo the table
 approximately. So does a look previewed on a photo without one, in the loupe while it is hovered and in the profile
 browser's thumbnails: a preview renders from the photo's own decode, so moving over a look doesn't replace

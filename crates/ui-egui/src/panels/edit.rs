@@ -116,7 +116,11 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             // a long name is cut short before Browse Profiles: a wider row would widen the whole panel's
             // content, and the sliders below would run past its edge
             let max = ui.available_width() - 28.0 - ui.spacing().item_spacing.x;
-            let r = crate::widgets::dropdown_within(ui, "profile", crate::i18n::profile_label(&d.profile.id, name), t.font(15.0), t.text_label, max);
+            let label = crate::i18n::profile_label_alone(&d.profile.id, name);
+            let mut r = crate::widgets::dropdown_within(ui, "profile", &label, t.font(15.0), t.text_label, max);
+            if let Some(look) = lightcraft_engine::camera_looks::find(&d.profile.id) {
+                r = r.on_hover_text(crate::i18n::tr(&look.description));
+            }
             let below = r.rect.bottom();
             egui::Popup::menu(&r).show(|ui| profile_menu(app, ui, &d, below));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -136,6 +140,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
             });
         });
     });
+    super::profiles::missing_look_notice(app, ui, id);
     if d.profile.id != "lc.color" {
         control(app, ui, &d, "profile.amount", true);
         ui.add_space(6.0);

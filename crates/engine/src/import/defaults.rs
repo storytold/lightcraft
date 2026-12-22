@@ -87,7 +87,8 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) {
     let preset = s.import_defaults.preset_for(raw, &p.meta.camera).and_then(|id| s.presets.iter().find(|x| x.id == id));
     match preset {
         Some(pr) => {
-            let look = std::sync::Arc::new(pr.apply(&base, 1.0));
+            // (a measured look only where the photo can render it; the rest of the preset applies either way)
+            let look = std::sync::Arc::new(crate::camera_looks::with_renderable_look(p, &base.profile, pr.apply(&base, 1.0)));
             p.develop = look.clone();
             p.import_look = (*look != base).then_some(look);
         }

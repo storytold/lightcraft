@@ -35,6 +35,9 @@ pub struct RenderJob {
     /// Shown on screen at once and not kept: the result may stay on the GPU as a texture
     /// ([`Self::on_screen`]).
     pub on_screen: bool,
+    /// An export: it fails when its source can't render the measured look its settings name, rather than come out with
+    /// the starting look ([`crate::camera_looks::missing`]).
+    pub needs_look: bool,
     /// Compose the render into a slideshow slide ([`Self::with_slide`]).
     pub slide: Option<Arc<crate::slide::SlideCompose>>,
     /// A face tile that can be cut from the raw's embedded preview, tried before `source`
@@ -346,6 +349,22 @@ impl RenderJob {
                 // the plain picture, or (Denoise amount above 0 and a denoised picture cached) the mix the amount asks for
                 let src = &source.image_for(self.settings.denoise_amount());
                 let info = source.info_or(self.info);
+                let missing_look = crate::camera_looks::missing(&self.settings, &info, source.from_proxy);
+                if let Some(why) = missing_look.as_ref().filter(|_| self.needs_look) {
+                    return RenderResult {
+                        request_id: self.request_id,
+                        source_key: self.source_key,
+                        photo: self.photo,
+                        level: self.level,
+                        key: self.key,
+                        rendered: Err(why.to_string()),
+                        gpu_fallback: None,
+                        loaded: None,
+                        quick: None,
+                        display: None,
+                        frame: None,
+                    };
+                }
                 // Views and exports use the GPU when there is one (waiting for the device if it is
                 // still being created). Thumbnails (grid, filmstrip, preset and profile previews)
                 // use it once it is ready - ~20-30 % faster than the CPU at 256 px with six jobs
@@ -423,10 +442,14 @@ impl RenderJob {
                     }
                     _ => None,
                 };
-                if let Some((cache, key)) = &self.cache {
+                // (a render without the look its settings name is shown, never kept as the photo's)
+                if let Some((cache, key)) = &self.cache
+                    && missing_look.is_none()
+                {
                     cache.put_at(self.cache_generation, *key, Arc::new(rendered.image.clone()));
                 }
                 if let Some((cache, key)) = &self.view_cache
+                    && missing_look.is_none()
                     && self.request.quality == Quality::Full
                     && (display.is_none() || srgb.is_some())
                 {

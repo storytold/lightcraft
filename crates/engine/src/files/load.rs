@@ -86,8 +86,8 @@ fn denoised_camera_rgb(raw: &lightcraft_raw::RawImage, spec: &DenoiseSpec, facto
 /// colour's matrix and the baseline exposure. The looks were measured on camera RGB white-balanced with the file's
 /// own multipliers (green 1) and scaled so 1 is the sensor's full range (the white level is the top of the data when
 /// the frame is clipped, a little below full range), so the matrix recorded here takes that camera RGB to the decoded
-/// pixels. `for_look`: the decode leaves the starting colour's hue/saturation table out. `None` without the file's
-/// multipliers.
+/// pixels. `for_look`: the decode leaves the starting colour's hue/saturation table out and keeps channels below 0.
+/// `None` without the file's multipliers.
 fn look_camera_rgb(
     raw: &lightcraft_raw::RawImage,
     t: &lightcraft_raw::color::CameraTransform,
@@ -112,7 +112,7 @@ fn look_camera_rgb(
     Some(lightcraft_pipeline::looks::CameraRgb {
         model,
         matrix,
-        deferred: for_look && hue_sat.is_some(),
+        deferred: for_look,
         hue_sat,
         exposure: dynamic_range.map_or(1.0, |dr| dr as f32 / 100.0),
     })
@@ -252,6 +252,7 @@ fn load_bytes_now(
             gain: 2f32.powf(t.baseline_exposure as f32),
             tables: tables.as_ref(),
             hue_sat: hue_sat.as_ref(),
+            signed: deferred,
         };
         // camera RGB → what the pipeline takes: clipped highlights rebuilt, white balance and the colour model applied,
         // fitted to `max_edge` and upright (the same for the plain and the denoised picture)

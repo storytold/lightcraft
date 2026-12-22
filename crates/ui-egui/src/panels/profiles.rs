@@ -20,6 +20,17 @@ const THUMB_EDGE: usize = 256;
 /// Thumbnail columns.
 const COLUMNS: usize = 2;
 
+/// Says so when photo `id` shows its starting look instead of the measured look its settings name
+/// ([`lightcraft_engine::Session::missing_look`]).
+pub(super) fn missing_look_notice(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    let Some(why) = app.session.missing_look(id) else { return };
+    let t = Tokens::get(ui.ctx());
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 0, bottom: 12 }).show(ui, |ui| {
+        let r = ui.add(egui::Label::new(egui::RichText::new(crate::i18n::missing_look_text(&why)).font(t.font(12.0)).color(t.accent)).wrap());
+        register(ui, "profileNotice", r.rect);
+    });
+}
+
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let d = (*app.session.develop_of(id).unwrap_or_default()).clone();
@@ -36,8 +47,10 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
     let name = app.session.profile_info(&d.profile.id).map(|(name, _)| name).unwrap_or("Color");
     ui.painter().text(pos2(cr.left() + 24.0, cr.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Profile"), t.font(13.0), t.text_dim);
     // a long name is cut short (with …) at the panel's edge
-    let g = one_line(ui.painter(), crate::i18n::profile_label(&d.profile.id, name), t.font(14.0), t.text_label, cr.width() - 84.0 - 24.0);
+    let label = crate::i18n::profile_label_alone(&d.profile.id, name);
+    let g = one_line(ui.painter(), &label, t.font(14.0), t.text_label, cr.width() - 84.0 - 24.0);
     ui.painter().galley(pos2(cr.left() + 84.0, cr.center().y - g.size().y / 2.0), g, t.text_label);
+    missing_look_notice(app, ui, id);
     if d.profile.id != "lc.color" {
         super::edit::control(app, ui, &d, "profile.amount", true);
         ui.add_space(6.0);
@@ -184,7 +197,9 @@ fn cell_ui(
     }
     let name_color = if applied { t.text } else { t.text_label };
     // cut short (with …) to the cell, so it never runs into its neighbour; the full name on hover
-    let g = one_line(painter, crate::i18n::profile_label(p_id, p_name), t.font(12.0), name_color, cell.width() - 2.0);
+    // (favourites stand apart from their group)
+    let label = if tag.is_empty() { crate::i18n::profile_label(p_id, p_name).into() } else { crate::i18n::profile_label_alone(p_id, p_name) };
+    let g = one_line(painter, &label, t.font(12.0), name_color, cell.width() - 2.0);
     painter.galley(pos2(cell.left() + 2.0, thumb.bottom() + 12.0 - g.size().y / 2.0), g, name_color);
     // favourite star (always shown when set, on hover otherwise)
     let fav = app.session.profile_favorites.iter().any(|f| f == p_id);
@@ -203,11 +218,12 @@ fn cell_ui(
         // resting on the applied profile shows it (no preview), not the last other profile hovered
         ui.data_mut(|m| m.remove::<(PhotoId, String)>(egui::Id::unique("last-profile-hover")));
     }
-    let resp = resp.on_hover_text(format!(
-        "{} ({})",
-        crate::i18n::profile_label(p_id, p_name),
-        crate::i18n::builtin_label(p_group, lightcraft_engine::presets::profile(p_id).is_some())
-    ));
+    let mut tip =
+        format!("{} ({})", crate::i18n::profile_label(p_id, p_name), crate::i18n::builtin_label(p_group, crate::i18n::is_builtin_profile(p_id)));
+    if let Some(look) = lightcraft_engine::camera_looks::find(p_id) {
+        tip = format!("{tip}\n{}", crate::i18n::tr(&look.description));
+    }
+    let resp = resp.on_hover_text(tip);
     if resp.clicked() {
         if resp.interact_pointer_pos().is_some_and(|q| star.contains(q)) {
             let _ = app.run("profile.favorite", json!({"id": p_id}));

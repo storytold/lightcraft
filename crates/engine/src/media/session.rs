@@ -117,6 +117,7 @@ impl crate::Session {
             view_cache: None,
             display: None,
             on_screen: false,
+            needs_look: false,
             slide: None,
             preview_cut: None,
             display_fit: None,
@@ -211,6 +212,7 @@ impl crate::Session {
             view_cache: None,
             display: None,
             on_screen: false,
+            needs_look: false,
             slide: None,
             preview_cut: None,
             display_fit: None,
@@ -267,6 +269,7 @@ impl crate::Session {
             view_cache: None,
             display: None,
             on_screen: false,
+            needs_look: false,
             slide: None,
             preview_cut,
             display_fit: None,
@@ -607,10 +610,21 @@ impl crate::Session {
                 *denoise = Some(wanted);
             }
         }
+        job.needs_look = true;
         job.request.space = space;
         job.request.depth = depth;
         job.key ^= (space as u64 + 1).wrapping_mul(0xa076_1d64_78bd_642f) ^ (depth as u64 + 1).wrapping_mul(0xe703_7ed1_a0b4_28db);
         Ok(job)
+    }
+
+    /// Why photo `id` shows its starting look instead of the measured look its settings name: its original is offline
+    /// and its smart preview, the source decoded now, can't render one. `None` when the look renders, or before anything
+    /// is decoded.
+    pub fn missing_look(&self, id: PhotoId) -> Option<crate::camera_looks::MissingLook> {
+        let p = self.catalog.photo(id)?;
+        crate::camera_looks::find(&p.develop.profile.id)?;
+        let (info, from_proxy) = self.media.decoded_facts(id, source_info(p))?;
+        crate::camera_looks::missing(&p.develop, &info, from_proxy)
     }
 
     /// Prefer decoder facts to header-only metadata for pixel-statistics commands.

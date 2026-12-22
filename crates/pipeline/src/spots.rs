@@ -449,7 +449,7 @@ pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64) {
                     v = [v[0] + d[0], v[1] + d[1], v[2] + d[2]];
                 }
                 let t = tgt[i];
-                img.set(bx0 + x, by0 + y, [t[0] + (v[0] - t[0]) * a, t[1] + (v[1] - t[1]) * a, t[2] + (v[2] - t[2]) * a].map(|c| c.max(0.0)));
+                img.set(bx0 + x, by0 + y, std::array::from_fn(|k| crate::local::no_lower(t[k] + (v[k] - t[k]) * a, t[k], src[i][k])));
             }
         }
     }

@@ -302,10 +302,13 @@ pub const SHADOW_TINT: f32 = 0.3;
 /// Calibration in scene-linear light (before tone mapping): the primaries matrix, then the shadows
 /// tint (green ↔ magenta, weighted towards dark tones, luminance kept).
 #[inline]
-pub fn calibrate(c: [f32; 3], m: Option<&[[f32; 3]; 3]>, shadow_tint: f32) -> [f32; 3] {
+pub fn calibrate(c: [f32; 3], m: Option<&[[f32; 3]; 3]>, shadow_tint: f32, signed: bool) -> [f32; 3] {
     let mut c = c;
     if let Some(m) = m {
-        c = std::array::from_fn(|r| (m[r][0] * c[0] + m[r][1] * c[1] + m[r][2] * c[2]).max(0.0));
+        c = std::array::from_fn(|r| m[r][0] * c[0] + m[r][1] * c[1] + m[r][2] * c[2]);
+        if !signed {
+            c = c.map(|v| v.max(0.0));
+        }
     }
     if shadow_tint != 0.0 {
         let y0 = lightcraft_color::luminance_2020(c);
@@ -383,28 +386,28 @@ mod tests {
         assert!(calibration_matrix(&Calibration::default()).is_none());
         let cal = Calibration { red_hue: 60.0, blue_sat: -50.0, ..Default::default() };
         let m = calibration_matrix(&cal).unwrap();
-        let grey = calibrate([0.3, 0.3, 0.3], Some(&m), 0.0);
+        let grey = calibrate([0.3, 0.3, 0.3], Some(&m), 0.0, false);
         assert!(grey.iter().all(|v| (v - 0.3).abs() < 1e-4), "{grey:?}");
         // red rotates in hue, blue loses chroma
         let red = [0.4, 0.05, 0.03];
         let h0 = lab_to_lch(oklab_from_2020(red))[2];
-        let h1 = lab_to_lch(oklab_from_2020(calibrate(red, Some(&m), 0.0)))[2];
+        let h1 = lab_to_lch(oklab_from_2020(calibrate(red, Some(&m), 0.0, false)))[2];
         assert!(h1 - h0 > 0.05, "{h0} -> {h1}");
         let blue = [0.03, 0.05, 0.4];
         let c0 = lab_to_lch(oklab_from_2020(blue))[1];
-        let c1 = lab_to_lch(oklab_from_2020(calibrate(blue, Some(&m), 0.0)))[1];
+        let c1 = lab_to_lch(oklab_from_2020(calibrate(blue, Some(&m), 0.0, false)))[1];
         assert!(c1 < c0 * 0.97, "{c0} -> {c1}");
     }
 
     #[test]
     fn shadow_tint_targets_shadows() {
-        let dark = calibrate([0.01, 0.01, 0.01], None, 1.0);
-        let bright = calibrate([0.8, 0.8, 0.8], None, 1.0);
+        let dark = calibrate([0.01, 0.01, 0.01], None, 1.0, false);
+        let bright = calibrate([0.8, 0.8, 0.8], None, 1.0, false);
         assert!(dark[1] < dark[0] * 0.85, "magenta shadows: {dark:?}");
         assert!((bright[1] - bright[0]).abs() < 1e-3, "{bright:?}");
         let y = |c: [f32; 3]| lightcraft_color::luminance_2020(c);
         assert!((y(dark) - 0.01).abs() < 1e-5);
-        let green = calibrate([0.01, 0.01, 0.01], None, -1.0);
+        let green = calibrate([0.01, 0.01, 0.01], None, -1.0, false);
         assert!(green[1] > green[0]);
     }
 

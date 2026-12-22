@@ -1072,15 +1072,11 @@ impl Session {
     /// `settings` for photo `id`, keeping the photo's own profile where `settings` would give it a camera look
     /// it can't render (another camera's, or on a photo that isn't a raw), so Paste, Sync, Auto Sync and presets
     /// carry the other settings to a mixed selection (`camera_looks`).
-    fn with_renderable_look(&self, id: PhotoId, mut settings: DevelopSettings) -> DevelopSettings {
-        if let Some(photo) = self.catalog.photo(id)
-            && settings.profile.id != photo.develop.profile.id
-            && lightcraft_pipeline::looks::is_look_profile(&settings.profile.id)
-            && !crate::camera_looks::renders(photo, &settings.profile.id)
-        {
-            settings.profile = photo.develop.profile.clone();
+    fn with_renderable_look(&self, id: PhotoId, settings: DevelopSettings) -> DevelopSettings {
+        match self.catalog.photo(id) {
+            Some(photo) => crate::camera_looks::with_renderable_look(photo, &photo.develop.profile, settings),
+            None => settings,
         }
-        settings
     }
 
     /// The op that sets a photo's develop settings and appends a History entry (for batches). A camera look
