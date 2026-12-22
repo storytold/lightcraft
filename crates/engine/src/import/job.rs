@@ -1342,8 +1342,9 @@ impl ImportJob {
                 }));
                 continue;
             }
+            let mut kept_in_place: Option<&'static str> = None;
             let stored = match (mode, &self.copy_root) {
-                (ImportMode::Copy | ImportMode::Move, Some(root)) if self.can_transfer(&path) => {
+                (ImportMode::Copy | ImportMode::Move, Some(root)) => {
                     // the templates see the photo as it will be catalogued (undated: the import time)
                     let own = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                     let mut q = Photo::new(PhotoId(0), Source::File { path: path.clone() }, &own, &info.format, 0, 0, &self.now);
@@ -1371,56 +1372,63 @@ impl ImportJob {
                     let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
                     let root = root.to_path_buf();
                     let backup = self.backup_root.clone();
-                    // the name this file gets depends on what a pending transfer of a like-named file
-                    // into the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
-                    let family = (dir.to_string_lossy().to_lowercase(), name_family(as_named));
-                    if plan.pending_families.contains(&family) {
-                        self.run_plan(&mut plan, &mut out, cancel);
-                        if cancel.load(Relaxed) {
-                            out.cut_short = true;
-                            break;
-                        }
-                    }
-                    let how = if let Some(watch) = &opts.watch {
-                        // The earlier copy can also have been added manually.
-                        let previous = watch.previous(&path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
-                        let calendar = matches!(opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
-                        How::Watched { previous, calendar }
-                    } else if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
-                        How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
-                    } else {
+                    // a file already at its own destination is added where it is: copying or moving it
+                    // onto itself would only make a second name. A photo in a folder under the library
+                    // (a library made in a folder of photos) that the chosen folders place elsewhere
+                    // is copied or moved like any other.
+                    if !own.is_empty() && crate::import_move::compare_key(Path::new(&path)) == crate::import_move::compare_key(&dir.join(as_named)) {
                         if mode == ImportMode::Move {
-                            let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
-                            plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
+                            kept_in_place = Some("already at the destination: added where it is");
                         }
-                        How::Copy { name }
-                    };
-                    // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
-                    let dng = opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
-                    plan.slots.push(Slot::Transfer);
-                    // (transfers of one folder and name family can take each other's names, so they never run together)
-                    plan.pending_families.insert(family);
-                    plan.pending_hashes.extend(info.content_hash.clone());
-                    plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
-                    continue;
-                }
-                (ImportMode::Move, _) => {
-                    let reason = "already inside the destination or the library: added where it is";
-                    plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
-                    path.clone()
+                        path.clone()
+                    } else {
+                        // the name this file gets depends on what a pending transfer of a like-named file
+                        // into the same folder ends up with: that one goes first
+                        let family = (dir.to_string_lossy().to_lowercase(), name_family(as_named));
+                        if plan.pending_families.contains(&family) {
+                            self.run_plan(&mut plan, &mut out, cancel);
+                            if cancel.load(Relaxed) {
+                                out.cut_short = true;
+                                break;
+                            }
+                        }
+                        let how = if let Some(watch) = &opts.watch {
+                            // The earlier copy can also have been added manually.
+                            let previous = watch.previous(&path).filter(|old| !matches!(self.by_path.get(&old.stored), Some((_, false, _))));
+                            let calendar = matches!(opts.organize, super::Organize::ByDay | super::Organize::ByMonth | super::Organize::YearMonth);
+                            How::Watched { previous, calendar }
+                        } else if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
+                            How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
+                        } else {
+                            if mode == ImportMode::Move {
+                                let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
+                                plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
+                            }
+                            How::Copy { name }
+                        };
+                        // Copy as DNG: the copied raw becomes a DNG (the copy is ours to replace)
+                        let dng =
+                            opts.convert_dng && mode == ImportMode::Copy && info.kind == MediaKind::Raw && !info.format.eq_ignore_ascii_case("DNG");
+                        plan.slots.push(Slot::Transfer);
+                        // (transfers of one folder and name family can take each other's names, so they never run together)
+                        plan.pending_families.insert(family);
+                        plan.pending_hashes.extend(info.content_hash.clone());
+                        plan.transfers.push(Transfer { path, info, sidecar, root, dir, how, dng, backup });
+                        continue;
+                    }
                 }
                 _ => path.clone(),
             };
+            if let Some(reason) = kept_in_place {
+                plan.slots.push(Slot::Item(PreparedItem::Kept(Kept { path: path.clone(), reason: reason.into() })));
+            }
             if let Some(h) = &info.content_hash {
                 self.by_hash.insert(h.clone(), None);
             }
             self.done.fetch_add(1, Relaxed);
-            // (a file already inside the destination or the library is added where it is: nothing was copied to back up)
-            let backup = self
-                .backup_root
-                .as_ref()
-                .map(|_| Err("already inside the destination or the library: added where it is, so no backup copy was made".into()));
+            // (a file already at its destination is added where it is: nothing was copied to back up)
+            let backup = self.backup_root.as_ref().map(|_| Err("already at the destination: added where it is, so no backup copy was made".into()));
             plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile {
                 path,
                 stored,

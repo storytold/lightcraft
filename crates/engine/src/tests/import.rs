@@ -917,6 +917,34 @@ fn browsing_a_folder_of_photos_inside_the_library_lists_its_photos() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A library made in a folder of photos: moving a photo that sits in one of its folders files it
+/// under `Originals/` (or the chosen destination) by date, instead of leaving it where it is.
+#[test]
+fn moving_a_photo_inside_the_library_folder_still_files_it_by_date() {
+    let dir = temp_dir("move-in-lib");
+    let pictures = dir.join("Pictures");
+    std::fs::create_dir_all(&pictures).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(pictures.clone(), false).unwrap();
+    s.clock = Box::new(|| CLOCK.to_string());
+    let src = pictures.join("trip").join("a.png");
+    write_png(&src, 1);
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()], "mode": "move", "organize": "date"})).unwrap();
+    assert_eq!((r["imported"].as_array().map(Vec::len), r["kept"].as_array().map(Vec::len)), (Some(1), None), "{r}");
+    let day = pictures.join("Originals").join("2026").join("2026-01-14");
+    assert!(day.join("a.png").is_file(), "filed under Originals by date");
+    assert!(!src.exists(), "moved off the source folder");
+    // the library folder chosen itself as the destination: the same, under its date folders
+    let src = pictures.join("trip").join("b.png");
+    write_png(&src, 2);
+    let dest = pictures.to_string_lossy();
+    let r = s.execute("library.import", &json!({"paths": [src.to_string_lossy()], "mode": "move", "destination": dest, "organize": "date"})).unwrap();
+    assert_eq!((r["imported"].as_array().map(Vec::len), r["kept"].as_array().map(Vec::len)), (Some(1), None), "{r}");
+    assert!(pictures.join("2026").join("2026-01-14").join("b.png").is_file());
+    assert!(!src.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Browsing's queue breaks ties the way the catalog does (by name, in the view's direction), and
 /// the import- and edit-date sorts, where new photos tie, go by name rather than file time.
 #[test]
