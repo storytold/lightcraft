@@ -579,6 +579,8 @@ pub struct Caches {
     files_gathering: Option<caches::FileList>,
     /// Whether the list of every file is being made from them for the checks.
     files_listing: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the checks took the list of the check last started ([`Caches::check_failed`]).
+    files_taken: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The Missing Photos count.
     pub missing: missing_count::MissingCount,
     filter_values: Option<(u64, std::sync::Arc<FilterValues>)>,

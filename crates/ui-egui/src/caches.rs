@@ -12,6 +12,10 @@ pub struct LibraryCounts {
 /// after whatever the panels ask: a library on a share is not checked over and over).
 pub(crate) const SWEEP_SECONDS: f64 = 300.0;
 
+/// How long after a check of every file that could not be started (no thread for it) it is tried
+/// again: not on every frame, and without waiting for the next round.
+const RETRY_SECONDS: f64 = 10.0;
+
 /// The most photos a frame gathers for a check of every file.
 const FILE_LIST_STEP: usize = 1_024;
 
@@ -258,8 +262,9 @@ impl Caches {
         }
     }
     /// Hand every library photo's file to the background checks (one at a time, after what is
-    /// asked) when the library is new here, files came in that no check was asked for, or
-    /// [`SWEEP_SECONDS`] passed since the last check ended; `now` is egui's time. The sidebar calls
+    /// asked) when the library is new here, files came in that no check was asked for,
+    /// [`SWEEP_SECONDS`] passed since the last check ended, or [`RETRY_SECONDS`] since one that
+    /// could not be started ([`Caches::check_failed`]); `now` is egui's time. The sidebar calls
     /// this, so checks start only while it is drawn. The photos are gathered a step at a time (the
     /// first here, the rest by [`Caches::step_file_list`]) and the list of their files is made on
     /// a worker thread. Returns whether a check is going on: the caller keeps asking for frames
@@ -279,12 +284,14 @@ impl Caches {
                 *at = now;
             }
         }
-        let due = self.files_unchecked || self.files_swept.is_none_or(|(_, _, at)| now - at >= SWEEP_SECONDS);
+        let wait = if self.check_failed() { RETRY_SECONDS } else { SWEEP_SECONDS };
+        let due = self.files_unchecked || self.files_swept.is_none_or(|(_, _, at)| now - at >= wait);
         if !due || !files.is_background() || checking {
             return checking;
         }
         self.files_swept = Some((library, cat.revision, now));
         self.files_unchecked = false;
+        self.files_taken = std::sync::Arc::default();
         self.files_gathering = Some(FileList { epoch: files.restart_sweeps(), after: None, photos: Vec::new() });
         self.step_file_list(cat, files);
         true
@@ -303,18 +310,27 @@ impl Caches {
             return true;
         }
         let (FileList { epoch, photos, .. }, files) = (list, files.clone());
+        let taken = self.files_taken.clone();
         let sweep = move || {
-            files.sweep_in(epoch, photos.iter().filter_map(|p| p.library_file().map(str::to_string)).collect());
+            if files.sweep_in(epoch, photos.iter().filter_map(|p| p.library_file().map(str::to_string)).collect()) {
+                taken.store(true, std::sync::atomic::Ordering::Release);
+            }
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Err(e) = run_listing(&self.files_listing, sweep) {
-            // tried again at the next check
+            // the list was not taken, so the check is due again soon
             log::warn!("missing photos: no thread to list the library's files: {e}");
         }
         // (no threads there; the checks never run in the background, so none is started here)
         #[cfg(target_arch = "wasm32")]
         sweep();
         false
+    }
+    /// Whether the check of every file last started never reached the checks (no thread to list
+    /// the files or to check them): it is due again, and nothing of it is done.
+    pub(crate) fn check_failed(&self) -> bool {
+        // (the list first: its thread says the list was taken before it says it is done)
+        self.files_swept.is_some() && !self.listing_files() && !self.files_taken.load(std::sync::atomic::Ordering::Acquire)
     }
     /// Whether photos are still being gathered for a check of every file.
     pub(crate) fn gathering_files(&self) -> bool {

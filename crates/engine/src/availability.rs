@@ -175,6 +175,9 @@ impl Availability {
         if cached.is_none_or(|(_, at)| now.saturating_duration_since(at) >= RECHECK) && !st.queued.contains(path) {
             st.queued.insert(path.to_string());
             st.queue.push_back(path.to_string());
+        }
+        // (an earlier question may still wait, if no thread could be started for it)
+        if !st.queue.is_empty() {
             self.start_asking(st, wake);
         }
         cached.map(|c| c.0)
@@ -211,8 +214,8 @@ impl Availability {
 
     /// Check `paths` too, in the background and after whatever is asked meanwhile, skipping those
     /// checked less than [`RECHECK`] ago. One sweep at a time: `false` (and nothing queued) while
-    /// one is under way, or in synchronous mode. A sweep's answers wake only when a file is found
-    /// gone or back.
+    /// one is under way, in synchronous mode, or when no thread could be started for it. A sweep's
+    /// answers wake only when a file is found gone or back.
     pub fn sweep(&self, paths: Vec<String>) -> bool {
         self.sweep_checked(None, paths)
     }
@@ -224,8 +227,7 @@ impl Availability {
             return false;
         }
         st.sweep = paths.into();
-        self.start_sweeping(st, wake);
-        true
+        self.start_sweeping(&mut st, wake)
     }
 
     /// Drop what the sweep under way has left (another library was opened: its files are not the
@@ -287,13 +289,21 @@ impl Availability {
         }
     }
 
-    /// Start the worker for the sweeps, unless it runs.
-    fn start_sweeping(&self, mut st: MutexGuard<'_, State>, wake: &Waker) {
+    /// Start the worker for the sweeps, unless it runs. `false` when no thread could be started:
+    /// what was to be swept is dropped then (a sweep nobody works on would refuse every new one).
+    /// The caller holds the lock throughout, so no other sweep is taken on for a worker that never
+    /// started (the new thread waits for the lock).
+    fn start_sweeping(&self, st: &mut State, wake: &Waker) -> bool {
         if !st.sweep_worker {
-            st.sweep_worker = true;
-            drop(st);
-            self.spawn_sweep_worker(wake.clone());
+            match self.spawn_sweep_worker(wake.clone()) {
+                Ok(()) => st.sweep_worker = true,
+                Err(e) => {
+                    log::warn!("missing photos: no thread to check the library's files: {e}");
+                    st.sweep.clear();
+                }
+            }
         }
+        st.sweep_worker
     }
 
     fn spawn_ask_worker(&self, wake: Waker) {
@@ -327,12 +337,12 @@ impl Availability {
         }
     }
 
-    fn spawn_sweep_worker(&self, wake: Waker) {
+    fn spawn_sweep_worker(&self, wake: Waker) -> std::io::Result<()> {
         let (state, probe, asked_done) = (self.state.clone(), self.probe.clone(), self.asked_done.clone());
         let started = std::thread::Builder::new().name("lc-availability-sweep".into()).spawn(move || {
             loop {
-                // the sweep's next file, when nothing asked waits or is being checked (unless it is
-                // asked about too, or was checked a moment ago)
+                // the sweep's next file, when nothing asked waits or is being checked (unless it was
+                // checked a moment ago)
                 let (path, epoch) = {
                     let mut st = lock(&state);
                     while st.ask_worker {
@@ -355,7 +365,8 @@ impl Availability {
                             return;
                         };
                         let fresh = st.known.get(&p).is_some_and(|(_, at)| at.elapsed() < RECHECK);
-                        if !fresh && !st.queued.contains(&p) {
+                        // (one still queued here has no thread to check it: the sweep does)
+                        if !fresh {
                             break (p, st.sweep_epoch);
                         }
                     }
@@ -374,12 +385,7 @@ impl Availability {
                 }
             }
         });
-        if started.is_err() {
-            // a sweep nobody works on would refuse every new one
-            let mut st = lock(&self.state);
-            st.sweep_worker = false;
-            st.sweep.clear();
-        }
+        started.map(drop)
     }
 }
 

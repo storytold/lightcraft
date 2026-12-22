@@ -391,8 +391,9 @@ pub(super) fn missing_count(app: &mut LightcraftApp, ui: &mut egui::Ui) -> usize
     let checking = app.caches.check_files(&s.catalog, library, &s.media.availability, now);
     if app.caches.missing_walking() || app.caches.gathering_files() {
         ui.ctx().request_repaint();
-    } else if checking {
-        // (a check that ends wakes nobody when every file is there: a frame now and then notes when it ended)
+    } else if checking || app.caches.check_failed() {
+        // (a check that ends wakes nobody when every file is there: a frame now and then notes when it ended,
+        // or starts again one that could not be started)
         ui.ctx().request_repaint_after(std::time::Duration::from_secs(2));
     } else {
         // idle: the next sweep is due after this long, and nothing else need ask for the frame that starts it

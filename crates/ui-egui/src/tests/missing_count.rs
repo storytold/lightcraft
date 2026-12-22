@@ -282,6 +282,39 @@ fn a_check_of_every_file_gathers_a_large_library_over_several_frames() {
 }
 
 #[test]
+fn a_check_whose_list_was_not_taken_is_tried_again_soon_but_not_on_the_next_frame() {
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let l = log.clone();
+    let mut files = lightcraft_engine::availability::Availability::default();
+    files.set_probe(Arc::new(move |p: &str| {
+        l.lock().unwrap_or_else(PoisonError::into_inner).push(p.to_string());
+        true
+    }));
+    files.run_in_background(Arc::new(|| {}));
+    let mut cat = lightcraft_catalog::Catalog::new();
+    let ops: Vec<Op> = (0..2500).map(|i| Op::AddPhoto { photo: Box::new(photo(cat.alloc_photo_id(), "Z", &format!("IMG_{i:04}.jpg"))) }).collect();
+    cat.apply(Op::Batch { ops }).unwrap();
+    let mut caches = crate::Caches::default();
+    let finish = |caches: &mut crate::Caches| {
+        let t0 = std::time::Instant::now();
+        while (caches.step_file_list(&cat, &files) || caches.listing_files() || !files.idle()) && t0.elapsed() < T {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    assert!(caches.check_files(&cat, 1, &files, 0.0));
+    // the list being gathered will be refused, as it is when no thread can be started to check it
+    files.restart_sweeps();
+    finish(&mut caches);
+    assert_eq!(checked(&log), 0);
+    assert!(caches.check_failed(), "told apart from a check that was made");
+    assert!(!caches.check_files(&cat, 1, &files, 0.1), "not again on the next frame");
+    assert!(caches.check_files(&cat, 1, &files, 60.0), "but long before the next round");
+    finish(&mut caches);
+    assert!(!caches.check_failed());
+    assert_eq!(checked(&log), 2500);
+}
+
+#[test]
 fn another_library_opened_with_the_sidebar_hidden_drops_the_check_of_the_first() {
     let mut s = lightcraft_engine::Session::new();
     let ops: Vec<Op> =
