@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### A clearer selection in the filmstrip
+- A selected thumbnail in the filmstrip now has a ring set a little apart from the picture, in place of the grey
+  cell behind it. The active photo's ring is the heavier one. The grid, Compare and Survey are unchanged.
+
 ### Language: Sync with System
 - Settings ▸ General ▸ Language has a new first choice, Sync with System. Choosing it switches to the system's
   preferred language right away (the browser's in the web build) and keeps following it each time LightCraft starts.

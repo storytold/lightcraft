@@ -722,7 +722,8 @@ mod tests {
 
     /// The selection ring is a mark on the grid: 3:1 or more against what it is drawn over, in
     /// every theme. The active photo's ring reads on the grid and on a selected or unselected
-    /// square-grid cell; the other selected photos' ring on the grid.
+    /// square-grid cell; the other selected photos' ring on the grid. Both also read on the
+    /// filmstrip, whose cells have no selected fill.
     #[test]
     fn selection_rings_stand_out_from_the_grid_in_every_theme() {
         for kind in ThemeKind::ALL {
@@ -730,7 +731,18 @@ mod tests {
             for (what, surface) in [("grid", t.grid_bg), ("cell", t.cell), ("selected cell", t.cell_selected)] {
                 assert!(contrast(t.ring_active, surface) >= 3.0, "{kind:?}: active ring on the {what}: {:.2}", contrast(t.ring_active, surface));
             }
-            // the selected ring also sits on a selected cell (square grid, filmstrip), label-tinted or not
+            // the filmstrip's rings sit on the strip: plain, label-tinted or hovered
+            let hovered = t.canvas.blend(t.cell_selected.gamma_multiply(0.6));
+            let mut strip = vec![("strip", t.canvas), ("hovered strip cell", hovered)];
+            for label in lightcraft_catalog::ColorLabel::ALL {
+                strip.push(("labelled strip cell", label_background(t.canvas, Some(label), true)));
+            }
+            for (what, surface) in strip {
+                for (ring, color) in [("active", t.ring_active), ("selected", t.ring_selected)] {
+                    assert!(contrast(color, surface) >= 3.0, "{kind:?}: {ring} ring on the {what}: {:.2}", contrast(color, surface));
+                }
+            }
+            // the selected ring also sits on a selected square-grid cell, label-tinted or not
             let mut selected_cells = vec![("grid", t.grid_bg), ("selected cell", t.cell_selected)];
             for label in lightcraft_catalog::ColorLabel::ALL {
                 selected_cells.push(("labelled selected cell", label_background(t.cell_selected, Some(label), true)));
