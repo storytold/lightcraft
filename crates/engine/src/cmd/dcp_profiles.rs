@@ -78,14 +78,22 @@ pub(super) fn library_copy(dir: &Path, file: &str) -> Option<PathBuf> {
     (here != saved && here.is_file()).then_some(here)
 }
 
-/// `.dcp` files under `paths` (folders searched), each once, as first given.
-pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
+/// `.dcp` files under `paths` (folders searched), each once, as first given; and the folders whose walk did not see
+/// everything, as (folder, why): subfolders that could not be listed, or a walk stopped at its limits.
+pub fn dcp_files(paths: &[String]) -> (Vec<PathBuf>, Vec<(String, String)>) {
     let is_dcp = |f: &Path| f.extension().is_some_and(|x| x.eq_ignore_ascii_case("dcp"));
-    let mut out = Vec::new();
+    let (mut out, mut failed) = (Vec::new(), Vec::new());
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
-            out.extend(crate::walk::files_in(path, None, crate::walk::Limits::default(), is_dcp).files);
+            let walked = crate::walk::files_in(path, None, crate::walk::Limits::default(), is_dcp);
+            if walked.unreadable > 0 {
+                failed.push((p.clone(), format!("{} folders in it could not be read", walked.unreadable)));
+            }
+            if walked.truncated {
+                failed.push((p.clone(), "the search stopped at its limits: there may be more camera profiles in it".to_string()));
+            }
+            out.extend(walked.files);
         } else if is_dcp(path) {
             out.push(path.to_path_buf());
         }
@@ -93,7 +101,7 @@ pub fn dcp_files(paths: &[String]) -> Vec<PathBuf> {
     // a folder and a file in it, overlapping folders or two spellings of one file: list it once
     let mut seen = std::collections::HashSet::new();
     out.retain(|f| seen.insert(std::fs::canonicalize(f).unwrap_or_else(|_| f.clone())));
-    out
+    (out, failed)
 }
 
 /// Import the `.dcp` files under `paths` → (imported `[{id, name, cameraModel}]`, failed `[[file, error]]`).
@@ -105,7 +113,9 @@ pub fn import_files(s: &mut Session, paths: &[String]) -> Result<(Vec<Value>, Ve
     let (mut imported, mut failed) = (Vec::new(), Vec::new());
     let mut taken: std::collections::HashSet<String> = s.dcp_profiles.iter().map(|x| x.id.clone()).collect();
     let mut next = std::collections::HashMap::new();
-    for f in dcp_files(paths) {
+    let (files, walk_failed) = dcp_files(paths);
+    failed.extend(walk_failed.into_iter().map(|(folder, why)| json!([folder, why])));
+    for f in files {
         let shown = f.display().to_string();
         let bytes = match lightcraft_raw::dcp::read_dcp(&f) {
             Ok(b) => b,
@@ -168,7 +178,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "profile.deleteCamera";
     let Some(ids) = p.get("ids").and_then(Value::as_array) else {
         let id = str_param(p, "id").ok_or_else(|| bad(C, "missing id or ids"))?.to_string();
-        if id.starts_with(crate::dcp_folders::ID_PREFIX) {
+        if is_folder_id(s, &id) {
             if s.media.dcp_folders.snapshot.by_id(&id).is_none() {
                 return Err(bad(C, format!("no camera profile `{id}` in the camera profile folders")));
             }
@@ -181,7 +191,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (mut deleted, mut failed, mut hide) = (Vec::new(), Vec::new(), Vec::new());
     for id in ids.iter().filter_map(Value::as_str) {
-        if id.starts_with(crate::dcp_folders::ID_PREFIX) {
+        if is_folder_id(s, id) {
             if s.media.dcp_folders.snapshot.by_id(id).is_some() {
                 hide.push(id.to_string());
             } else {
@@ -204,6 +214,13 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"deleted": deleted, "failed": failed}))
+}
+
+/// Does `id` name a profile of the camera profile folders (or one that was), not an imported one? An imported
+/// profile's id can start like a folder's (`dcp:dir-x` for a profile made for a camera named "Dir"): the imported
+/// ones are looked up first.
+fn is_folder_id(s: &Session, id: &str) -> bool {
+    !s.dcp_profiles.iter().any(|x| x.id == id) && id.starts_with(crate::dcp_folders::ID_PREFIX)
 }
 
 /// `{ids?}`: profiles of the camera profile folders taken out of LightCraft listed again (all of them without `ids`).
@@ -298,8 +315,11 @@ fn by_camera(s: &Session, camera: Option<&str>, folders: bool) -> Vec<CameraGrou
     let mut out: Vec<CameraGroup> = groups
         .into_iter()
         .map(|(_, model, mut list, _)| {
-            let first = f.snapshot.default_for(&model, &f.settings.default_name).map(crate::dcp_folders::Entry::id);
-            list.sort_by_cached_key(|(id, name)| (Some(id) != first.as_ref(), name.to_lowercase()));
+            // the default entry, or the imported profile of its name that took its place in the list (the folder's
+            // copy is left out then)
+            let first = f.snapshot.default_for(&model, &f.settings.default_name).map(|e| (e.id(), e.name.trim().to_lowercase()));
+            let is_first = |id: &String, name: &str| first.as_ref().is_some_and(|(fid, fname)| id == fid || name.trim().to_lowercase() == *fname);
+            list.sort_by_cached_key(|(id, name)| (!is_first(id, name), name.to_lowercase()));
             let mine = camera.is_some_and(|c| crate::dcp_folders::same_camera(c, &model));
             (model, mine, list)
         })

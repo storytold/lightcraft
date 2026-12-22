@@ -1631,6 +1631,7 @@ fn merge_catalog_xmp(
     frame: lightcraft_meta::RegionFrame,
     shape: XmpShape,
     luts: &[crate::cmd::lut_profiles::LutProfile],
+    folders: &crate::dcp_folders::Snapshot,
     now: &str,
 ) -> Result<crate::sidecar::Merged, String> {
     let XmpShape { orientation, stored_aspect, offline, untouched } = shape;
@@ -1655,7 +1656,7 @@ fn merge_catalog_xmp(
         strip_xmp_sentinels(partial);
         catalog_xmp_masks(partial, in_photo_frame(orientation, p.develop.orientation), stored_aspect, p);
     }
-    let merged = crate::sidecar::merge_into(p, &sc, luts, now);
+    let merged = crate::sidecar::merge_into_with(p, &sc, luts, folders, now);
     if upright {
         std::mem::swap(&mut p.width, &mut p.height);
     }
@@ -1901,7 +1902,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     && (i64::from(p.width), i64::from(p.height)) == (number(&src.image, "fileWidth"), number(&src.image, "fileHeight")));
             let shape = XmpShape { orientation, stored_aspect, offline: stored_sized, untouched: src.untouched };
             let before = p.develop.profile.clone();
-            match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &now) {
+            match merge_catalog_xmp(&mut p, &src.xmp, stored_frame, shape, &s.lut_profiles, &s.media.dcp_folders.snapshot, &now) {
                 Ok(merged) => {
                     read_xmp = true;
                     kept = crate::presets::still_kept(kept, &before, &p.develop.profile, merged.kept_own_profile);
@@ -1942,7 +1943,8 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                     // camera defaults after applying XMP, which also carries metadata and spots.
                     let base = at_text_defaults(&p, preserve_crop).inspect_err(|e| warnings.push(format!("image {} settings: {e}", src.source_id)));
                     let mut next = lightcraft_develop::apply_partial(base.as_ref().unwrap_or(&p.develop), &partial, 1.0);
-                    let fitted = crate::presets::fit_profile(&s.lut_profiles, crate::presets::photo_camera(&p.meta), &p.develop.profile, &mut next);
+                    let fits = |id: &str| s.profile_fits_camera(id, crate::presets::photo_camera(&p.meta));
+                    let fitted = crate::presets::fit_profile_with(&fits, &p.develop.profile, &mut next);
                     kept = crate::presets::still_kept(kept, &p.develop.profile, &next.profile, fitted);
                     p.develop = Arc::new(next);
                     p.edited = Some(now.clone());

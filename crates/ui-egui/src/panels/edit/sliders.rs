@@ -141,6 +141,8 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     let cur = d.profile.id.as_str();
     // (clicked, hovered)
     let mut pick: (Option<String>, Option<String>) = (None, None);
+    // the photo a profile picked here goes on (`develop.profile`): the lists offer what it can take
+    let photo = app.session.active();
     let notes: Vec<(String, String)> = app
         .session
         .lut_profiles
@@ -167,7 +169,7 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     // (the profiles this photo can take: an imported one made for another camera is left out of every list, its
     // favourite kept for a photo from its camera)
     for (title, key, ids) in [("Favorites", "fav", app.session.profile_favorites.clone()), ("Recent", "recent", app.session.profile_recent.clone())] {
-        let list = app.session.offered_shortcuts(&ids);
+        let list = app.session.offered_shortcuts(&ids, photo);
         if list.is_empty() {
             continue;
         }
@@ -192,7 +194,7 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     }
     // imported profile groups: LUT folders, then camera profiles
     // (those made for another camera than this photo's are left out)
-    let imported = app.session.offered_profiles();
+    let imported = app.session.offered_profiles(photo);
     let mut lut_groups: Vec<String> = Vec::new();
     for (_, _, g) in &imported {
         if !lut_groups.contains(g) {
@@ -200,7 +202,7 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
         }
     }
     // the active raw's camera: its camera profiles come first
-    let camera = app.session.active().and_then(|id| app.session.catalog.photo(id)).filter(|p| p.develops_raw()).map(|p| p.meta.camera.clone());
+    let camera = photo.and_then(|id| app.session.catalog.photo(id)).filter(|p| p.develops_raw()).map(|p| p.meta.camera.clone());
     // the imported camera profiles and the camera profile folders' ones, of every camera
     let by_brand = lightcraft_engine::cmd::dcp_profiles::all_by_brand(&app.session, camera.as_deref());
     let dcp_group = lightcraft_engine::cmd::dcp_profiles::DCP_GROUP;
@@ -315,6 +317,7 @@ pub(super) fn profile_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, d: &Devel
     // resting on a profile previews it in the loupe
     if let Some(hovered_id) = &pick.1
         && hovered_id != cur
+        && photo.is_some_and(|a| app.session.profile_fits_photo(hovered_id, a))
         && let Some((name, _)) = app.session.profile_info(hovered_id)
     {
         let mut s = d.clone();

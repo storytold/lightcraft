@@ -642,6 +642,8 @@ impl DcpFolders {
             self.gone.lock().unwrap_or_else(PoisonError::into_inner).insert(entry.fingerprint);
             return None;
         };
+        // (a file that came back as it was indexed is usable again: its renders key with it once more)
+        self.gone.lock().unwrap_or_else(PoisonError::into_inner).remove(&entry.fingerprint);
         if loaded.len() >= LOADED {
             loaded.remove(0);
         }

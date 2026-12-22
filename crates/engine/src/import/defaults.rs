@@ -98,15 +98,16 @@ pub fn apply_import_defaults(s: &Session, p: &mut Photo) -> bool {
 /// remembered as the photo's import look. The photo's metadata is left as it is. Returns whether the photo kept its
 /// own profile because the preset's is made for another camera, as [`apply_import_defaults`] does.
 pub fn apply_import_look(s: &Session, p: &mut Photo) -> bool {
-    apply_default_look(&s.import_defaults, &s.presets, &s.lut_profiles, p)
+    apply_default_look(&s.import_defaults, &s.presets, &s.lut_profiles, &s.media.dcp_folders.snapshot, p)
 }
 
-/// [`apply_import_look`] from the defaults, presets and imported profiles as they were when an import started (an
-/// import's worker predicts the settings a photo will end with from them).
+/// [`apply_import_look`] from the defaults, presets, imported profiles and camera profile folders' index as they were
+/// when an import started (an import's worker predicts the settings a photo will end with from them).
 pub(crate) fn apply_default_look(
     defaults: &ImportDefaults,
     presets: &[lightcraft_develop::Preset],
     luts: &[crate::cmd::lut_profiles::LutProfile],
+    folders: &crate::dcp_folders::Snapshot,
     p: &mut Photo,
 ) -> bool {
     let base = p.camera_defaults();
@@ -114,7 +115,7 @@ pub(crate) fn apply_default_look(
     let preset = default_preset_in(defaults, presets, &p.meta.camera, p.develops_raw());
     match preset {
         Some(pr) => {
-            let fits = |id: &str| crate::presets::profile_fits(luts, id, crate::presets::photo_camera(&p.meta));
+            let fits = |id: &str| crate::presets::profile_fits_in(luts, folders, id, crate::presets::photo_camera(&p.meta));
             let (look, kept) = crate::presets::apply_preset_to_photo(pr, &base, None, 1.0, &crate::media::source_info(p), &fits);
             let look = std::sync::Arc::new(look);
             p.develop = look.clone();

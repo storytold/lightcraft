@@ -501,13 +501,8 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| {
                 s.poll_camera_profile_folders();
-                let camera = p
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .and_then(|id| s.catalog.photo(lightcraft_catalog::PhotoId(id)))
-                    .filter(|p| p.develops_raw())
-                    .map(|p| p.meta.camera.clone());
-                Ok(s.profile_menu_for(camera.as_deref()))
+                let photo = p.get("id").and_then(Value::as_u64).map(lightcraft_catalog::PhotoId).filter(|id| s.catalog.photo(*id).is_some());
+                Ok(s.profile_menu_for(photo))
             }
         ),
         cmd!(read "history.list", "List History", [], None, "{id?} — returns {history: labels oldest first, cursor: index of the step the settings are at (later steps can be returned to), versions}", has_active, |s, p| {

@@ -47,6 +47,8 @@ fn grid_rows_id() -> egui::Id {
 fn grid_key(app: &LightcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    // (another library can hold profiles of the same ids, in other files)
+    app.session.library.as_ref().map(|l| &l.dir).hash(&mut h);
     for p in &app.session.dcp_profiles {
         p.id.hash(&mut h);
     }
@@ -151,8 +153,13 @@ pub(crate) fn import_camera_profiles_command(
         return Ok(Value::Null);
     }
     // only the camera profiles of a folder (`profile.import` would take its LUTs too)
-    let files: Vec<String> = lightcraft_engine::cmd::dcp_profiles::dcp_files(&paths).iter().map(|f| f.to_string_lossy().to_string()).collect();
-    let r = if files.is_empty() { json!({"imported": [], "failed": []}) } else { app.run("profile.import", json!({"paths": files}))? };
+    let (files, walk_failed) = lightcraft_engine::cmd::dcp_profiles::dcp_files(&paths);
+    let files: Vec<String> = files.iter().map(|f| f.to_string_lossy().to_string()).collect();
+    let mut r = if files.is_empty() { json!({"imported": [], "failed": []}) } else { app.run("profile.import", json!({"paths": files}))? };
+    // folders the search did not see all of are said too, beside the files that could not be read
+    if let Some(failed) = r.get_mut("failed").and_then(Value::as_array_mut) {
+        failed.extend(walk_failed.into_iter().map(|(folder, why)| json!([folder, why])));
+    }
     let list = r.get("imported").and_then(Value::as_array).cloned().unwrap_or_default();
     let imported = list.len();
     let existing = list.iter().filter(|v| v.get("existing").and_then(Value::as_bool) == Some(true)).count();
@@ -443,7 +450,8 @@ fn folders_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             run_or_toast(app, ui, "profiles.setAutomaticCameraProfile", json!({"on": on}));
         }
     });
-    // the default profiles' names: saved when the edit ends (Return or leaving the field)
+    // the default profiles' names: saved whenever the edit ends but by Esc (Return, leaving the field, or the box no
+    // longer drawn: another tab, a command, the window closing)
     let saved = report["defaultName"].as_str().unwrap_or_default().to_string();
     let name_id = egui::Id::unique("settings:defaultCameraProfileName");
     let mut name: String = ui.data_mut(|d| d.get_temp::<String>(name_id)).unwrap_or_else(|| saved.clone());
@@ -452,10 +460,14 @@ fn folders_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             ui,
             crate::text_field::TextField::singleline("field:defaultCameraProfile", &mut name)
                 .hint(crate::i18n::tr("Profile names, separated by commas"))
-                .width(300.0),
+                .width(300.0)
+                .saves_with(|typed| {
+                    let typed = typed.trim();
+                    (typed != saved).then(|| crate::text_field::Save::new("profiles.setDefaultCameraProfile", json!({"name": typed})))
+                }),
         );
-        if r.committed() && name.trim() != saved {
-            run_or_toast(app, ui, "profiles.setDefaultCameraProfile", json!({"name": name.trim()}));
+        if let Some(save) = r.save {
+            run_or_toast(app, ui, save.command, save.params);
         }
         if r.editing {
             ui.data_mut(|d| d.insert_temp(name_id, name.clone()));

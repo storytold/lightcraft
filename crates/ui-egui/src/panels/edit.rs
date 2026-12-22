@@ -245,7 +245,13 @@ fn camera_line(app: &LightcraftApp, ui: &mut egui::Ui, id: PhotoId, t: &Tokens) 
 /// a camera profile automatically shows that profile, said to be automatic.
 pub(crate) fn profile_shown(app: &LightcraftApp, id: PhotoId, d: &DevelopSettings) -> (String, Option<String>) {
     let title = lightcraft_engine::dcp_folders::camera_title;
-    let auto = if d.profile.id == "lc.color" { app.session.catalog.photo(id).and_then(|p| app.session.media.auto_camera_profile(p)) } else { None };
+    // (only while its file can be used: a profile whose file changed or went renders as the camera's own colour)
+    let folders = &app.session.media.dcp_folders;
+    let auto = if d.profile.id == "lc.color" {
+        app.session.catalog.photo(id).and_then(|p| app.session.media.auto_camera_profile(p)).filter(|e| folders.usable_fingerprint(e) != 0)
+    } else {
+        None
+    };
     if let Some(e) = auto {
         return (e.name.clone(), Some(crate::i18n::tr_format!("{camera} (automatic)", camera = title(&e.camera_model))));
     }
@@ -408,6 +414,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
         && !lightcraft_engine::cmd::dcp_profiles::is_dcp_id(&d.profile.id)
         && let Some(p) = app.session.catalog.photo(id)
         && let Some(e) = app.session.media.auto_camera_profile(p)
+        && app.session.media.dcp_folders.usable_fingerprint(e) != 0
     {
         let text = crate::i18n::tr_format!(
             "Camera profile: {name} · {camera} (automatic)",

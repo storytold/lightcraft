@@ -232,9 +232,9 @@ fn deleting_imported_profiles_removes_the_librarys_copies_and_never_the_files_th
     let dir = temp_dir("delete");
     let (lib, source) = (dir.join("lib"), dir.join("source"));
     fill(&source);
-    let originals: Vec<PathBuf> = crate::cmd::dcp_profiles::dcp_files(&[source.to_string_lossy().to_string()]);
+    let originals: Vec<PathBuf> = crate::cmd::dcp_profiles::dcp_files(&[source.to_string_lossy().to_string()]).0;
     let mut s = Session::new().with_fs();
-    s.open_library(&lib, false).unwrap();
+    s.open_library(&*lib, false).unwrap();
     s.execute("profile.import", &json!({"paths": [source.to_string_lossy()]})).unwrap();
     let copies: Vec<PathBuf> = s.dcp_profiles.iter().map(|p| PathBuf::from(&p.file)).collect();
     assert_eq!(copies.len(), 3);
@@ -465,4 +465,175 @@ fn a_hidden_folder_profile_leaves_the_favourites_and_recent_lists() {
     s.execute("profile.deleteCamera", &json!({"id": id})).unwrap();
     assert!(!listed(&s, "favorites") && !listed(&s, "recent"));
     assert!(s.media.dcp_folders.snapshot.by_id(&id).is_some(), "a photo developed with it keeps it");
+}
+
+/// The menu's camera group puts the default profile first also when the folder's copy of it was left out for an
+/// imported profile of the same name: the imported one stands in its place. Before, neither row was the default's id,
+/// so the group was sorted by name alone.
+#[test]
+fn an_imported_profile_standing_in_for_the_default_one_comes_first() {
+    let (imported, folder) = (temp_dir("first-imported"), temp_dir("first-folder"));
+    std::fs::write(folder.join("zeta.dcp"), profile("Sony ILCE-7M4", "Zeta", 1.1)).unwrap();
+    std::fs::write(folder.join("alpha.dcp"), profile("Sony ILCE-7M4", "Alpha", 1.2)).unwrap();
+    std::fs::write(imported.join("zeta.dcp"), profile("Sony ILCE-7M4", "Zeta", 1.1)).unwrap();
+    let mut s = Session::new();
+    s.execute("profile.import", &json!({"paths": [imported.to_string_lossy()]})).unwrap();
+    let mut f = DcpFolders::new(vec![folder.to_path_buf()], None);
+    f.settings.default_name = "Zeta".into();
+    f.rescan_now(false);
+    s.media.dcp_folders = f;
+    let all = crate::cmd::dcp_profiles::all_by_camera(&s, None);
+    let sony = all.iter().find(|g| g.0 == "Sony ILCE-7M4").unwrap();
+    assert_eq!(sony.2.len(), 2, "{sony:?}");
+    assert_eq!(sony.2[0].1, "Zeta", "the default one first, though another name comes before it: {sony:?}");
+    assert!(!sony.2[0].0.starts_with(crate::dcp_folders::ID_PREFIX), "the imported copy: {sony:?}");
+}
+
+/// A profile file that went and came back as it was indexed is usable again once it loads: its renders key with it.
+/// Before, the failed load kept it out of the render keys until the next scan, though it rendered with it.
+#[test]
+fn a_profile_file_that_comes_back_is_usable_again_once_it_loads() {
+    let root = temp_dir("back");
+    fill(&root);
+    let f = folders(&root);
+    let e = f.snapshot.for_camera("SONY ILCE-7M4", DEFAULT)[0].clone();
+    let bytes = std::fs::read(&e.path).unwrap();
+    std::fs::remove_file(&e.path).unwrap();
+    assert!(f.load(&e).is_none());
+    assert_eq!(f.usable_fingerprint(&e), 0);
+    std::fs::write(&e.path, bytes).unwrap();
+    assert!(f.load(&e).is_some(), "the same bytes again");
+    assert_ne!(f.usable_fingerprint(&e), 0, "back in the render keys");
+}
+
+/// A remembered preset preview of a raw is worked out again when the default camera profile names change: the photo's
+/// automatic camera profile can change with them, the catalog staying as it was. Before, only the imported camera
+/// profiles were in what the memo is checked against.
+#[test]
+fn a_remembered_preset_preview_is_dropped_when_the_default_profile_names_change() {
+    let root = temp_dir("memo");
+    let lib = temp_dir("memo-lib");
+    fill(&root);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, false).unwrap();
+    s.media.dcp_folders = folders(&root);
+    let raw = root.join("IMG_0004.dng");
+    std::fs::write(&raw, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = PhotoId(r["imported"][0].as_u64().unwrap());
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("develop.wb", &json!({"mode": "auto"})).unwrap();
+    let mut preset = s.presets[0].clone();
+    preset.settings = json!({"negative": {"enabled": true}});
+    s.preset_applied(id, &preset, 1.0).unwrap();
+    assert_eq!(s.auto_wb_memo.len(), 1, "worked out and remembered");
+    s.auto_wb_memo[0].2.light.exposure = 3.0;
+    assert_eq!(s.preset_applied(id, &preset, 1.0).unwrap().light.exposure, 3.0, "remembered while nothing changes");
+    s.execute("profiles.setDefaultCameraProfile", &json!({"name": "Neutral"})).unwrap();
+    assert_eq!(s.auto_wb_memo_at, s.catalog.revision, "the catalog did not change, so only the profiles can drop the memo");
+    assert_ne!(s.preset_applied(id, &preset, 1.0).unwrap().light.exposure, 3.0, "worked out again");
+}
+
+/// An imported camera profile whose id starts like a folder's (`dcp:dir-…`, made for a camera named "Dir") is deleted
+/// as an imported one. Before, its id sent it to the folders, which refused it.
+#[test]
+fn an_imported_profile_whose_id_looks_like_a_folders_is_deleted() {
+    let dir = temp_dir("dir-id");
+    std::fs::write(dir.join("x.dcp"), profile("Dir", "Mine", 1.0)).unwrap();
+    let mut s = Session::new();
+    s.execute("profile.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let id = s.dcp_profiles[0].id.clone();
+    assert!(id.starts_with(crate::dcp_folders::ID_PREFIX), "{id}");
+    s.execute("profile.deleteCamera", &json!({"id": id})).unwrap();
+    assert!(s.dcp_profiles.is_empty());
+}
+
+/// Importing a folder whose search stopped at its limits says so beside the files it could not read, and still imports
+/// the profiles it found. Before, the folder's other files were dropped without a word.
+#[test]
+fn an_import_says_when_a_folders_search_stopped_short() {
+    let root = temp_dir("deep");
+    std::fs::write(root.join("top.dcp"), profile("Sony ILCE-7M4", "Top", 1.0)).unwrap();
+    let mut deep = root.to_path_buf();
+    for _ in 0..=crate::walk::MAX_DEPTH {
+        deep.push("d");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::write(deep.join("deep.dcp"), profile("Sony ILCE-7M4", "Deep", 1.1)).unwrap();
+    let (files, failed) = crate::cmd::dcp_profiles::dcp_files(&[root.to_string_lossy().to_string()]);
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    let mut s = Session::new();
+    let r = s.execute("profile.import", &json!({"paths": [root.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(r["failed"].as_array().is_some_and(|f| f.iter().any(|x| x[0] == root.to_string_lossy().as_ref())), "{r}");
+}
+
+/// A default preset naming a folder profile made for another camera, on an import: the photo keeps its own profile,
+/// takes the rest of the preset, and the import says so. Before, the camera rule saw only imported LUT profiles, so
+/// the photo got a profile it renders without.
+#[test]
+fn a_default_preset_with_another_cameras_folder_profile_leaves_the_photo_its_own() {
+    let (root, src, lib) = (temp_dir("import-folder"), temp_dir("import-folder-src"), temp_dir("import-folder-lib"));
+    fill(&root);
+    let mut s = Session::new().with_fs();
+    s.open_library(&*lib, true).unwrap();
+    s.media.dcp_folders = folders(&root);
+    let sony = s.media.dcp_folders.snapshot.for_camera("SONY ILCE-7M4", DEFAULT)[0].id();
+    let preset = lightcraft_develop::Preset {
+        id: "user.folder-default".into(),
+        name: "Folder default".into(),
+        group: "User Presets".into(),
+        settings: json!({"profile": {"id": sony, "amount": 70}, "light": {"exposure": 0.5}}),
+        favorite: false,
+        builtin: false,
+    };
+    let pid = s.add_presets(vec![preset]).into_iter().next().unwrap();
+    s.import_defaults.other_preset = Some(pid);
+    // (a photo from another camera: the Testmaker Synthetic X2)
+    let file = super::look_profiles::png_at(&src.join("photo.png"));
+    let r = s.execute("library.import", &json!({"paths": [file]})).unwrap();
+    assert_eq!(r["keptOwnProfile"], 1, "{r}");
+    let d = s.develop_of(PhotoId(r["imported"][0].as_u64().unwrap())).unwrap();
+    assert_ne!(d.profile.id, sony, "keeps its own profile");
+    assert!(d.light.exposure > 0.0, "takes the rest of the preset");
+}
+
+/// A folder profile kept as a favourite is offered (menu, browser, `profiles.menu {id}`) for the photo asked about
+/// while it fits that photo's camera, and stays a favourite while it doesn't. Before, the menu listed it for any photo,
+/// the browser's lists never, and `profiles.menu {id}` judged by the active photo, not the one asked about.
+#[test]
+fn a_folder_favourite_is_offered_for_the_photo_asked_about_when_it_fits_its_camera() {
+    let root = temp_dir("offered");
+    fill(&root);
+    let mut s = Session::new();
+    s.media.dcp_folders = folders(&root);
+    let photo = |s: &mut Session, make: &str, camera: &str| {
+        let id = s.catalog.alloc_photo_id();
+        let mut p = lightcraft_catalog::Photo::new(
+            id,
+            lightcraft_catalog::Source::File { path: format!("{camera}.raw") },
+            "a.raw",
+            "ARW",
+            8,
+            8,
+            "2026-01-01T00:00:00",
+        );
+        p.meta.make = make.into();
+        p.meta.camera = camera.into();
+        s.commit("Add", lightcraft_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let (sony, nikon) = (photo(&mut s, "SONY", "ILCE-7M4"), photo(&mut s, "NIKON CORPORATION", "NIKON Z 8"));
+    let id = s.media.dcp_folders.snapshot.for_camera("SONY ILCE-7M4", DEFAULT)[0].id();
+    s.profile_favorites.push(id.clone());
+    let ids = |list: Vec<(String, String, String)>| list.into_iter().map(|p| p.0).collect::<Vec<_>>();
+    assert!(ids(s.offered_shortcuts(&s.profile_favorites, Some(sony))).contains(&id), "its camera's photo");
+    assert!(!ids(s.offered_shortcuts(&s.profile_favorites, Some(nikon))).contains(&id), "another camera's photo");
+    // the menu for a photo asked about, whatever photo is active
+    s.execute("library.select", &json!({"ids": [sony.0], "active": sony.0})).unwrap();
+    let favourite = |menu: &serde_json::Value| menu["favorites"].as_array().is_some_and(|l| l.iter().any(|p| p["id"] == id.as_str()));
+    assert!(favourite(&s.execute("profiles.menu", &json!({"id": sony.0})).unwrap()));
+    assert!(!favourite(&s.execute("profiles.menu", &json!({"id": nikon.0})).unwrap()), "judged by the photo asked about");
+    assert!(s.profile_favorites.contains(&id), "still a favourite");
 }

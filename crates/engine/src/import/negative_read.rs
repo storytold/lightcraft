@@ -110,6 +110,8 @@ pub(super) struct ScanReader {
     presets: Vec<Preset>,
     /// The imported LUT profiles (a preset's profile made for another camera stays off the photo).
     luts: Vec<crate::cmd::lut_profiles::LutProfile>,
+    /// The camera profile folders' index (one of their profiles made for another camera stays off the photo too).
+    folders: Arc<crate::dcp_folders::Snapshot>,
     /// The imported camera profiles, as a decode takes them.
     profiles: HashMap<String, (String, Arc<DcpProfile>)>,
     loader: Option<FileLoader>,
@@ -130,6 +132,7 @@ impl ScanReader {
             defaults: d.clone(),
             presets,
             luts: s.lut_profiles.clone(),
+            folders: s.media.dcp_folders.snapshot.clone(),
             profiles: s.media.camera_profiles_by_id(),
             loader: s.media.file_loader.clone(),
             now: (s.clock)(),
@@ -159,13 +162,13 @@ impl ScanReader {
         p.proraw_local_tone = info.proraw_local_tone;
         p.set_preview_only(info.preview_only.clone());
         p.meta = info.meta.clone();
-        super::defaults::apply_default_look(&self.defaults, &self.presets, &self.luts, &mut p);
+        super::defaults::apply_default_look(&self.defaults, &self.presets, &self.luts, &self.folders, &mut p);
         if let Some(sc) = &r.sidecar {
             let develop = crate::sidecar::SidecarData { develop: sc.develop.clone(), ..Default::default() };
-            crate::sidecar::merge_into(&mut p, &develop, &self.luts, &self.now);
+            crate::sidecar::merge_into_with(&mut p, &develop, &self.luts, &self.folders, &self.now);
         }
         if let Some(preset) = &self.preset {
-            let fits = |id: &str| crate::presets::profile_fits(&self.luts, id, crate::presets::photo_camera(&p.meta));
+            let fits = |id: &str| crate::presets::profile_fits_in(&self.luts, &self.folders, id, crate::presets::photo_camera(&p.meta));
             let (d, _) = crate::presets::apply_preset_to_photo(preset, &p.develop, None, 1.0, &crate::media::source_info(&p), &fits);
             p.develop = Arc::new(d);
         }
