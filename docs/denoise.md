@@ -321,7 +321,7 @@ model is rewritten on this computer (`lightcraft_denoise::coreml`, pure Rust, no
    16 bits, so `coreml::fp16_report` counts the ones below its normal range: on RawNIND 9,849 of 7.76 million
    before the rescale, 16,217 after (9 round to zero).
 3. The network is written as a Core ML `NeuralNetwork` model, compiled by Core ML and kept in
-   `<model folder>/coreml/<model hash>-t<tile>-v<writer>/` (`net.mlmodelc` and `scale`). A kept model that does not
+   `<model folder>/coreml/<first 16 hex characters of the model's SHA-256>-t<tile>-v<writer>/` (`net.mlmodelc` and `scale`). A kept model that does not
    load is made again.
 
 Setting it up works like the graphics card's (first photo that may use it, own thread, 60 s limit that includes
@@ -333,7 +333,7 @@ accepted without a CPU comparison, so an inaccurate one does not count as a fail
 is faster than the processor's at the pace the photo runs at, and than the card's when that was measured; **Neural
 Engine** uses it whenever it can (and otherwise behaves as Automatic); choosing where denoise runs again lets a
 failed set-up or a crash be tried again. `LIGHTCRAFT_GPU=0` and `LIGHTCRAFT_GPU_BACKEND=off` keep it off too, like the
-graphics card. `denoise.status` → `device` says `ane` with `aneMs` and `cpuMs`; when the Neural Engine was chosen (or Automatic tried it) and its set-up failed or it got too many tiles wrong, `neuralEngineReason` says why, `neuralEngineRetry` whether trying again may help, and `retry` is offered where the processor runs the photo; kept models of an older model file, tile or writer are removed when a new one is made;
+graphics card. `denoise.status` → `device` says `ane` with `aneMs` and `cpuMs`; when the Neural Engine was chosen (or Automatic tried it) and its set-up failed or it got too many tiles wrong, `neuralEngineReason` says why, `neuralEngineRetry` whether trying again may help, and `retry` is offered only when the Neural Engine failure is retryable and the processor runs the photo; kept models of an older model file, tile or writer are removed when a new one is made;
 `denoise.models.list` → `neuralEngine` says whether this computer can have one.
 
 Measured on an Apple A18 Pro (8 GB, macOS 26.7), RawNIND UtNet2 (Bayer), one 512-cell tile, warm
