@@ -1111,8 +1111,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     if n == 0 {
                         return Ok(json!({"changed": 0}));
                     }
-                    s.exempt_library_only_from_auto_write(&ops, &owned);
+                    let library_only = s.library_only_changes(&ops, &owned);
                     s.commit("Edit Info", Op::Batch { ops })?;
+                    s.exempt_from_auto_write(library_only);
                     // marked once the commit landed (a refused one marks nothing)
                     s.own_gps(owned);
                     // keywords just added become the Recent Keywords set
