@@ -704,17 +704,30 @@ pub(crate) fn fill_missing_meta(
     fill_missing_meta_for(id, ph, info, refresh_recipe, is_generated_dng(ph, info))
 }
 
-/// Whether `info` probed the DNG whose conversion `ph` records ([`lightcraft_catalog::Photo::dng_origin`]),
-/// byte for byte: LightCraft wrote that file and it holds no MakerNote. A DNG replaced since, or any other
-/// file, is not.
+/// Whether `info` probed a DNG LightCraft wrote, byte for byte as `ph` has it: the file holds no MakerNote.
+/// Either the photo records that conversion ([`lightcraft_catalog::Photo::dng_origin`]), or the file says
+/// so itself ([`crate::media::ProbeInfo::generated_dng`]) and is the one the photo stored (a converted
+/// physical Duplicate records no origin). A DNG replaced since, or any other file, is not.
 pub(crate) fn is_generated_dng(ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
     let hash = info.content_hash.as_deref().map(|h| h.split(':').next().unwrap_or(h));
-    ph.dng_origin.as_deref().is_some_and(|(_, output)| hash == Some(output.as_str()))
+    let origin = ph.dng_origin.as_deref().is_some_and(|(_, output)| hash == Some(output.as_str()));
+    origin || (info.generated_dng && hash.is_some() && hash == super::missing::stored_hash(ph))
 }
 
 /// [`is_generated_dng`] for a photo that may be a virtual copy: the conversion is recorded on its original.
 pub(crate) fn shares_generated_dng(cat: &lightcraft_catalog::Catalog, ph: &lightcraft_catalog::Photo, info: &crate::media::ProbeInfo) -> bool {
     is_generated_dng(ph, info) || ph.copy_of.and_then(|id| cat.photo(id)).is_some_and(|root| is_generated_dng(root, info))
+}
+
+/// Whether the catalog records `ph` (or the original it is a copy of) as the DNG a conversion wrote, as it
+/// stands now. Without a probe of the file nothing else can tell: that file holds no MakerNote, so no
+/// later read gives the recipe stored from the raw back, and the paths that cannot probe keep it.
+pub(crate) fn converted_dng(cat: &lightcraft_catalog::Catalog, ph: &lightcraft_catalog::Photo) -> bool {
+    let hash = super::missing::stored_hash(ph);
+    hash.is_some()
+        && std::iter::once(ph)
+            .chain(ph.copy_of.and_then(|id| cat.photo(id)).map(|root| root.as_ref()))
+            .any(|p| p.dng_origin.as_deref().is_some_and(|(_, output)| Some(output.as_str()) == hash))
 }
 
 fn fill_missing_meta_for(
@@ -1373,6 +1386,45 @@ mod tests {
         let ops = fill_missing_meta(id, &original, &info, true);
         let Some(Op::SetMeta { meta, .. }) = ops.first() else { panic!("{ops:?}") };
         assert!(meta.fuji_recipe_known && meta.fuji_recipe.is_none());
+    }
+
+    /// A converted physical Duplicate records no origin, and Find Missing and Redo have no probe: Reload
+    /// knows the DNG by its Software tag while the bytes are the stored ones, and the paths without a probe
+    /// keep the recipe of a photo the catalog records as a conversion's output.
+    #[test]
+    fn a_generated_dng_keeps_its_recipe_without_an_origin_or_a_probe() {
+        let mut cat = lightcraft_catalog::Catalog::new();
+        let id = cat.alloc_photo_id();
+        let mut dup = Photo::new(id, Source::File { path: "/dup.dng".into() }, "dup.dng", "DNG", 100, 80, "t");
+        dup.content_hash = Some("dng".into());
+        dup.meta.fuji_recipe_known = true;
+        dup.meta.fuji_recipe = Some(eterna());
+        cat.apply(Op::AddPhoto { photo: Box::new(dup.clone()) }).unwrap();
+        let mut info = crate::media::ProbeInfo { content_hash: Some("dng".into()), generated_dng: true, ..Default::default() };
+        info.meta.fuji_recipe_known = true;
+        assert!(fill_missing_meta(id, &dup, &info, true).is_empty(), "the Software tag and the stored bytes keep the recipe");
+        info.content_hash = Some("replaced".into());
+        assert!(!fill_missing_meta(id, &dup, &info, true).is_empty(), "another file at the path is read as any file");
+        info.content_hash = Some("dng".into());
+        info.generated_dng = false;
+        assert!(!fill_missing_meta(id, &dup, &info, true).is_empty(), "a DNG not written by LightCraft says what it holds");
+
+        assert!(!converted_dng(&cat, &dup), "no origin recorded");
+        let mut converted = dup.clone();
+        converted.dng_origin = Some(Box::new(("raw".into(), "dng".into())));
+        assert!(converted_dng(&cat, &converted));
+        converted.content_hash = Some("replaced".into());
+        assert!(!converted_dng(&cat, &converted), "the file is not the recorded output any more");
+        let mut op = Op::Batch {
+            ops: vec![Op::Relink { id, file_name: "dup.dng".into(), source: Source::File { path: "/b.dng".into() }, format: None, kind: None }],
+        };
+        let mut origin = (*cat.photo(id).unwrap().clone()).clone();
+        origin.dng_origin = Some(Box::new(("raw".into(), "dng".into())));
+        let mut cat = lightcraft_catalog::Catalog::new();
+        cat.apply(Op::AddPhoto { photo: Box::new(origin) }).unwrap();
+        crate::cmd::missing::redo_find(&cat, &mut op);
+        let Op::Batch { ops } = &op else { panic!() };
+        assert_eq!(ops.len(), 1, "Redo of Find Missing adds no SetMeta that clears the recipe: {ops:?}");
     }
 
     /// Reload from Disk repairs a shutter speed an older import rounded (0.4 s stored as `1/2`, with no

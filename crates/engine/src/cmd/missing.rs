@@ -154,6 +154,7 @@ pub(crate) fn redo_find(cat: &Catalog, op: &mut Op) {
             Op::SetMeta { id, meta } => {
                 if let Some(name) = targets.remove(id)
                     && let Some(photo) = cat.photo(*id)
+                    && !convert::converted_dng(cat, photo)
                 {
                     invalidate_recipe(meta, &photo.format, name);
                 }
@@ -163,7 +164,7 @@ pub(crate) fn redo_find(cat: &Catalog, op: &mut Op) {
     }
     let mut extra = Vec::new();
     for (id, name) in targets {
-        if let Some(photo) = cat.photo(id) {
+        if let Some(photo) = cat.photo(id).filter(|photo| !convert::converted_dng(cat, photo)) {
             let mut meta = photo.meta.clone();
             if invalidate_recipe(&mut meta, &photo.format, name) {
                 extra.push(Op::SetMeta { id, meta: Box::new(meta) });
@@ -205,7 +206,8 @@ pub(crate) fn redo_relink(cat: &Catalog, op: Op) -> Op {
     for op in rest {
         if let Op::SetMeta { id, meta } = op {
             targets.remove(id);
-            if needs_read(meta) {
+            // a DNG a conversion wrote has no MakerNote: the recorded recipe cannot be read back
+            if needs_read(meta) && !cat.photo(*id).is_some_and(|p| convert::converted_dng(cat, p)) {
                 invalidate_recipe(meta, format, file_name);
             }
         }
@@ -214,7 +216,7 @@ pub(crate) fn redo_relink(cat: &Catalog, op: Op) -> Op {
     let extra: Vec<_> = targets
         .into_iter()
         .filter_map(|id| cat.photo(id))
-        .filter(|p| needs_read(&p.meta))
+        .filter(|p| needs_read(&p.meta) && !convert::converted_dng(cat, p))
         .filter_map(|p| {
             let mut meta = p.meta.clone();
             invalidate_recipe(&mut meta, format, file_name).then(|| Op::SetMeta { id: p.id, meta: Box::new(meta) })
@@ -1087,8 +1089,10 @@ fn commit_find(s: &mut Session, plan: FindPlan, verify_recipes: bool) -> Result<
             ops.push(relink_op(f.id, &f.to));
             // A submitted plan's verified flag is only a planning hint, not proof of current contents.
             // The Info panel reads invalidated recipes on its worker, and undo restores them.
+            // A DNG a conversion wrote has no MakerNote to read the recipe back from: that one is kept.
             if (!verify_recipes || !f.verified)
                 && let Some(ph) = s.catalog.photo(f.id)
+                && !convert::converted_dng(&s.catalog, ph)
             {
                 ops.extend(crate::cmd::convert::forget_fuji_recipe_op(ph));
             }

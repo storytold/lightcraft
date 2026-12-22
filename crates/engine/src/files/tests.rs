@@ -2371,6 +2371,19 @@ fn existing_photo_settings_are_not_rewritten() {
 }
 
 #[test]
+fn a_probe_knows_a_dng_lightcraft_wrote_by_its_software_tag() {
+    let raw = lightcraft_raw::decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    let ours = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(super::probe_bytes("a.dng", &ours).unwrap().generated_dng);
+    // the same file, as another program's Software tag says it was written
+    let tag = lightcraft_raw::dngwrite::SOFTWARE.as_bytes();
+    let at = ours.windows(tag.len()).position(|w| w == tag).expect("the Software tag is stored as text");
+    let mut other = ours.clone();
+    other[at..at + 5].copy_from_slice(b"Other");
+    assert!(!super::probe_bytes("a.dng", &other).unwrap().generated_dng, "a DNG made by something else");
+}
+
+#[test]
 fn a_probe_keeps_the_fuji_recipe_it_already_parsed() {
     let recipe =
         lightcraft_meta::FujiRecipe { rows: vec![lightcraft_meta::FujiRow { tag: 0x1401, label: "Film simulation".into(), value: "Eterna".into() }] };
