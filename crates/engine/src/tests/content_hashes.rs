@@ -475,3 +475,22 @@ fn asking_for_other_photos_than_the_running_job_has_upgrades_them() {
     assert_eq!(known(&s, b), (None, sha256_of(&dir.join("001.png"))));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Given a photo whose Smart Preview's new name is taken by an empty file (a write cut short), when the library is
+/// upgraded, then the photo's preview is the one it had: the old one is not removed in favour of the empty file.
+#[test]
+fn an_upgrade_does_not_trust_a_broken_preview_at_the_new_name() {
+    let dir = temp_dir("broken-preview");
+    let (mut s, made) = library_with_products(&dir, 1);
+    let (id, holds) = &made[0];
+    let mut upgraded = (**s.catalog.photo(*id).unwrap()).clone();
+    (upgraded.content_hash, upgraded.sha256) = (None, sha256_of(&dir.join("pics").join("000.png")));
+    let new = crate::smart::sharded_file_path(&s.media.smart_dir.clone().unwrap(), &upgraded);
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    std::fs::write(&new, b"").unwrap();
+
+    assert_eq!(counts(&run(&mut s)).0, Some(1));
+    assert_eq!(smart_preview(&s, *id).as_ref(), Some(holds));
+    s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -244,7 +244,11 @@ pub(crate) fn also_named(dir: &Path, old: &Photo, new: &Photo) -> std::io::Resul
         return Ok(None);
     }
     if is_real_file(&to) {
-        return Ok(Some(from));
+        if is_valid(&to) {
+            return Ok(Some(from));
+        }
+        // (cut short, or empty: the proxy there is goes under this name instead)
+        std::fs::remove_file(&to)?;
     }
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)?;
