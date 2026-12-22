@@ -176,7 +176,7 @@ fn gpu_status_never_moves_the_performance_controls() {
     assert_eq!(r["ok"], true, "{r}");
     let mut seen = vec![];
     for gpu in [true, false, true] {
-        // the setting is applied process-wide at the next frame (`app.gpu`), as other tests do
+        // the setting is applied process-wide at the next frame, as other tests do
         h.app.ui.settings.gpu = gpu;
         h.step();
         h.step();

@@ -133,8 +133,9 @@ kernels (`wgsl/bm3d_*.wgsl`) keep their working arrays at module scope (`var<pri
 generated per array, `bm3d_transform.wgsl`) and accumulate in `array<f32, 4>` instead. A GPU test that only records a
 skip when the device cannot build the kernels hides this, so read the skip note (`cargo test … -- --nocapture`).
 
-**Off the startup path.** The compute device is created on a background thread once the window is
-up (`gpu::warm_up` from the first frame's settings), and never while GPU rendering is off: with
+**Off the startup path.** The compute device is created on a background thread (`gpu::warm_up`),
+started when the library has photos, launch files are opened, a render needs it or `app.gpu` asks for
+it; an empty window starts none. It is never created while GPU rendering is off: with
 Settings ▸ Performance ▸ *Use the GPU for rendering* unchecked (applied before the window opens),
 `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off`, no GPU driver is loaded for rendering at all.
 
@@ -517,7 +518,7 @@ passes on a 24 MP plane.
 
 GPU timings include the readback of the 8-bit result and the histogram. Device creation + kernel
 compilation: ~0.4 s once per process — the desktop app starts it on a background thread at launch
-(`lightcraft_gpu::warm_up`), so the first loupe render doesn't wait for it; other processes create
+(`lightcraft_gpu::warm_up`, started when photos, launch files or an explicit GPU request first need it; an empty window starts none), so the first loupe render doesn't wait for it; other processes create
 the device on their first GPU render. `lightcraft_gpu::ready()` asks without blocking.
 
 On Windows / DX12 the kernels cost more: FXC compiles each pipeline single-threaded inside
@@ -530,8 +531,10 @@ and build time.
 
 ## Drawing renders straight from the GPU
 The desktop app creates the window's wgpu device with the adapter's limits and hands it to the GPU
-renderer (`lightcraft_gpu::adopt_window_device`, on a background thread at startup: the kernels
-build there; the crash sentinel covers it), so rendering and drawing share one device. A slider
+renderer (the app offers it at window creation with `lightcraft_gpu::offer_window_device`; the
+`gpu::warm_up` thread takes it up with `lightcraft_gpu::adopt_window_device` when photos, launch files,
+a render or an explicit GPU request first need the GPU: the kernels build there; the crash sentinel
+covers it), so rendering and drawing share one device. A slider
 drag's drafts of the views (Detail, Before, the zoomed window, hover, Compare, the second window)
 are then marked `RenderJob::on_screen`: the render ends in an `Rgba8Unorm` texture
 (`lightcraft_gpu::render_display` → `Output::Display`) that egui-wgpu draws as a native texture

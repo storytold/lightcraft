@@ -324,9 +324,16 @@ pub fn system_rows(app: &mut LightcraftApp) -> Vec<(String, String)> {
         ("CPU threads".to_string(), std::thread::available_parallelism().map(|n| n.get().to_string()).unwrap_or_else(|_| "?".into())),
         (
             "GPU".to_string(),
-            gpu.unwrap_or_else(|| match lightcraft_engine::gpu::unavailable_reason() {
-                Some(why) => crate::i18n::tr_format!("none (CPU rendering): {why}", why = why),
-                None => "none (CPU rendering)".into(),
+            gpu.unwrap_or_else(|| {
+                if lightcraft_engine::gpu::enabled() && !lightcraft_engine::gpu::ready() {
+                    // an empty window starts no device: start it, as the Performance page does
+                    lightcraft_engine::gpu::warm_up();
+                    return crate::i18n::tr("starting…").to_string();
+                }
+                match lightcraft_engine::gpu::unavailable_reason() {
+                    Some(why) => crate::i18n::tr_format!("none (CPU rendering): {why}", why = why),
+                    None => "none (CPU rendering)".into(),
+                }
             }),
         ),
         ("GPU rendering".to_string(), if app.ui.settings.gpu { "on".into() } else { "off".into() }),

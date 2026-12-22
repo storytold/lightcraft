@@ -385,8 +385,28 @@ static WARM_UP: exit::Gate = exit::Gate::new();
 #[cfg(not(target_arch = "wasm32"))]
 static WINDOW_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Announce (before spawning it) that [`adopt_window_device`] will run, or withdraw that when it
-/// can't (`false`). Until it has finished, renders take the CPU path and [`warm_up`] does nothing.
+#[cfg(not(target_arch = "wasm32"))]
+static WINDOW_OFFER: Mutex<Option<WindowDevice>> = Mutex::new(None);
+
+#[cfg(not(target_arch = "wasm32"))]
+struct WindowDevice {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    info: wgpu::AdapterInfo,
+    repaint: Box<dyn FnOnce() + Send>,
+}
+
+/// Offer the window's device before the first render or warm-up request. The warm-up thread tries
+/// this device first and wakes the window when the attempt finishes.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn offer_window_device(device: wgpu::Device, queue: wgpu::Queue, info: wgpu::AdapterInfo, repaint: impl FnOnce() + Send + 'static) {
+    *WINDOW_OFFER.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowDevice { device, queue, info, repaint: Box::new(repaint) });
+}
+
+/// Announce that [`adopt_window_device`] is about to run, or withdraw that (`false`). Until it has
+/// finished, renders take the CPU path and [`warm_up`] does nothing. The warm-up thread sets it,
+/// under the offer lock, when it takes the window's device ([`offer_window_device`]); a host that
+/// calls [`adopt_window_device`] itself announces it first.
 pub fn set_window_device_pending(pending: bool) {
     #[cfg(not(target_arch = "wasm32"))]
     WINDOW_PENDING.store(pending, Ordering::Release);
@@ -402,6 +422,10 @@ pub(crate) fn device() -> Option<&'static ctx::Gpu> {
     }
     if let Some(g) = GPU.get() {
         return g.as_ref().ok();
+    }
+    if WINDOW_OFFER.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+        warm_up();
+        return None;
     }
     // the window's device is being adopted: render on the CPU until it is, rather than create a
     // device of our own first (which would leave the window's unused)
@@ -488,9 +512,12 @@ pub fn shared_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     g.map(|g| (g.device.clone(), g.queue.clone()))
 }
 
-/// Create the device and compile the kernels on a background thread now (once the window is up),
-/// so the first render doesn't wait ~0.3–0.4 s for it and the UI thread never does. Does nothing
-/// while GPU rendering is turned off. Repeated calls start one thread at most.
+/// Create the device and compile the kernels on a background thread now, so the first render
+/// doesn't wait ~0.3–0.4 s for it and the UI thread never does. When the window's device was
+/// offered ([`offer_window_device`]), that thread takes it up first (it is the one place that
+/// does) and only creates a device of its own when the window's doesn't suit. Does nothing while
+/// GPU rendering is turned off. Repeated calls start one thread at most. A failed spawn is logged
+/// and withdraws the offer, so renders create a device of their own.
 pub fn warm_up() {
     #[cfg(not(target_arch = "wasm32"))]
     if ENABLED.load(Ordering::SeqCst) && !gated_off() && GPU.get().is_none() && !WINDOW_PENDING.load(Ordering::Acquire) {
@@ -506,6 +533,24 @@ pub fn warm_up() {
         let spawned = std::thread::Builder::new().name("lc-gpu-init".into()).spawn(move || {
             let _in_flight = in_flight;
             loop {
+                let window = {
+                    let mut offer = WINDOW_OFFER.lock().unwrap_or_else(|e| e.into_inner());
+                    if offer.is_some() && ENABLED.load(Ordering::SeqCst) && !shutting_down() {
+                        // A render that sees the offer gone must see the adoption pending, or see
+                        // its finished outcome. Only the adoption may create a device in between.
+                        set_window_device_pending(true);
+                        offer.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(WindowDevice { device, queue, info, repaint }) = window {
+                    match adopt_window_device(device, queue, info) {
+                        Ok(()) => log::info!("gpu: rendering on the window's device"),
+                        Err(e) => log::info!("gpu: renders come back as pixels: {e}"),
+                    }
+                    repaint();
+                }
                 let _ = device();
                 if GPU.get().is_some() || shutting_down() || env_disabled() {
                     break;
@@ -526,8 +571,11 @@ pub fn warm_up() {
                 }
             }
         });
-        if spawned.is_err() {
+        if let Err(e) = spawned {
             STARTED.store(false, Ordering::SeqCst);
+            // nothing will adopt the offer: withdraw it, so `device` creates a device of its own
+            log::warn!("gpu: {e}");
+            WINDOW_OFFER.lock().unwrap_or_else(|e| e.into_inner()).take();
         }
     }
 }
@@ -786,7 +834,8 @@ pub fn window_device_lost() -> bool {
 
 /// Render on the window's device (eframe's) instead of a device of its own, so finished views can
 /// be drawn without reading them back ([`render_display`]). Builds the kernels on it (~0.4–2 s:
-/// call it off the UI thread), in place of [`warm_up`]. When that fails, or the window's device
+/// call it off the UI thread); the [`warm_up`] thread calls it for the device offered with
+/// [`offer_window_device`]. When that fails, or the window's device
 /// doesn't suit (a software adapter, too few storage buffers), a device of its own is created as
 /// before; `Err` says why the window's wasn't used. Does nothing once a device exists.
 #[cfg(not(target_arch = "wasm32"))]
