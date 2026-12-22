@@ -275,7 +275,8 @@ fn requested_editor(p: &Value, configured: String, settings: &crate::state::AppS
 /// PhotoCraft. The editor is checked first, so a refused or missing one leaves no copy behind.
 /// Once the copies exist, an editor that won't open them is reported in the result's `failed`
 /// (and a toast), not as an error. Photos the engine made no copy of (`notMade`: one failed after
-/// others got theirs) are in every toast: the copies made still open.
+/// others got theirs) and a catalog that could not be saved (`notSaved`) are in every toast: the copies
+/// made still open.
 pub(super) fn edit_in(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photocraft: bool) -> Result<Value, String> {
     // every way in (menu, shortcut, context menu, the control channel) says why nothing opened
     edit_in_inner(app, ctx, p, photocraft).inspect_err(|e| app.toast(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e)))
@@ -306,6 +307,12 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         let why = n.iter().find_map(|photo| photo["error"].as_str()).unwrap_or_default();
         crate::i18n::tr_format!("{missing} of {total} photos got no copy: {e}", missing = n.len(), total = copies.len() + n.len(), e = why)
     });
+    let mut problems: Vec<String> = shortfall.into_iter().collect();
+    if let Some(e) = r["notSaved"].as_str() {
+        problems.push(e.to_string());
+        // told with the rest here: the app's own notice of it would replace this toast
+        app.ui.unsaved_seen = true;
+    }
     let mut failed = None;
     for (path, id) in &copies {
         if let Some(id) = id {
@@ -330,9 +337,10 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         // the copies are in the library already (one undo step): an error would invite a retry
         // that makes another set, so the result says what failed and the toast says why
         let text = crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e);
-        match shortfall {
-            Some(shortfall) => app.toast_error(ctx, format!("{text} · {shortfall}")),
-            None => app.toast(ctx, text),
+        if problems.is_empty() {
+            app.toast(ctx, text);
+        } else {
+            app.toast_error(ctx, format!("{text} · {}", problems.join(" · ")));
         }
         return Ok(r);
     }
@@ -350,10 +358,12 @@ fn edit_in_inner(app: &mut LightcraftApp, ctx: &egui::Context, p: &Value, photoc
         _ if stacked => crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len()),
         _ => crate::i18n::tr_format!("{n} photos opened for editing, but not all are stacked with their originals", n = copies.len()),
     };
-    match shortfall {
-        Some(shortfall) => app.toast_error(ctx, format!("{text} · {shortfall}")),
-        None if stacked => app.toast(ctx, text),
-        None => app.toast_error(ctx, text),
+    if !problems.is_empty() {
+        app.toast_error(ctx, format!("{text} · {}", problems.join(" · ")));
+    } else if stacked {
+        app.toast(ctx, text);
+    } else {
+        app.toast_error(ctx, text);
     }
     Ok(r)
 }

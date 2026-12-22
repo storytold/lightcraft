@@ -582,6 +582,8 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     if !not_made.is_empty() {
         result["notMade"] = Value::Array(not_made);
     }
+    // a full disk can fail a render and then the catalog save: the copies on disk are still told
+    s.not_saved_in_result = true;
     Ok(result)
 }
 
@@ -1061,7 +1063,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?}], notMade?: [{id, error?}]}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked); the first photo that fails ends it: with no copy made that is the error, otherwise the result is of the copies made, and `notMade` names in order the photo that failed (with its `error`) and those not tried after it (the app then opens the copies in the external editor)",
+            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?} — render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), stacked, warning?, copies: [{path, id, original, stacked, warning?}], notMade?: [{id, error?}], notSaved?}; `stacked` is false, with a `warning`, when a copy was added but could not be stacked with its original (the top-level `stacked` is true only when every copy is stacked); the first photo that fails ends it: with no copy made that is the error, otherwise the result is of the copies made, and `notMade` names in order the photo that failed (with its `error`) and those not tried after it; `notSaved` is the error when the catalog could not be saved (the copies stay in the library and the save is retried) (the app then opens the copies in the external editor)",
             has_active,
             edit_external
         ),

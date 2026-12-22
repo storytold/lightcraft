@@ -1760,7 +1760,16 @@ fn edit_in_opens_the_copies_made_and_says_which_photos_got_none() {
         })),
         ..Default::default()
     };
-    let app = LightcraftApp::new(lightcraft_engine::Session::with_demo().with_fs(), services);
+    let store = super::unsaved::Flaky::default();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    let stores = lightcraft_engine::library::LibraryStores {
+        dir: "flaky".into(),
+        catalog: Box::new(store.clone()),
+        files: Box::new(lightcraft_catalog::MemStore::new()),
+        on_disk: false,
+    };
+    session.open_library_in(stores, true).unwrap();
+    let app = LightcraftApp::new(session, services);
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     h.app.ui.settings.external_editor = "PhotoCraft".into();
     let demo = h.app.session.catalog.photos().next().expect("a demo photo").id.0;
@@ -1774,6 +1783,16 @@ fn edit_in_opens_the_copies_made_and_says_which_photos_got_none() {
     let (text, until, _) = h.app.ui.toast.clone().expect("a toast");
     assert!(text.contains(&why), "{text}");
     assert!(until - h.app.tick_now() > crate::TOAST_SECONDS, "an error toast: it stays to be read ({})", until - h.app.tick_now());
+
+    // the library can't be saved either: the new copy is still opened, and the toast says both
+    store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = exec(&mut h, "photo.editInExternal", json!({"ids": [file, demo], "bitDepth": 8}));
+    let calls = opened.lock().unwrap().clone();
+    assert!(calls.len() == 2 && calls[1] != calls[0] && std::path::Path::new(&calls[1]).exists(), "{calls:?}");
+    let (why, unsaved) = (r["notMade"][0]["error"].as_str().unwrap(), r["notSaved"].as_str().expect("the save's error"));
+    let (text, ..) = h.app.ui.toast.clone().expect("a toast");
+    assert!(text.contains(why) && text.contains(unsaved), "{text}");
+    store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
     h.settle(SETTLE);
 }
