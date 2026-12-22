@@ -376,7 +376,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         none_message(app, ui, &p, canvas, id, Slot::Before, shown);
         // on the photo itself, so it gets the hover label's dark pill to stay readable over light
         // pictures; painted after the window renders below, which would cover it zoomed in
-        let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), Tokens::role_ctx(p.ctx(), TypeRole::Label), Color32::WHITE);
+        let g = p.layout_no_wrap(crate::i18n::tr("Before").to_string(), Tokens::role_ctx(p.ctx(), TypeRole::Label), t.photo_mark);
         before_badge = Some((label_badge_rect(img_rect, canvas, g.size(), badge_top_inset), g));
     } else if let Some((_key, label)) = &hover_key
         && let Some(tex) = app.renderer.textures.get(&Slot::Hover).filter(|t| t.photo == id)
@@ -384,7 +384,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         // the hovered look is the edits with it, so a wipe keeps it on the After side too (#2248), with its label
         let after_side = wipe.after_clip(app.ui.before_after);
         (_, painted) = draw(Slot::Hover, img_rect, after_side);
-        let g = p.layout_no_wrap(label.to_string(), Tokens::role_ctx(p.ctx(), TypeRole::Label), Color32::WHITE);
+        let g = p.layout_no_wrap(label.to_string(), Tokens::role_ctx(p.ctx(), TypeRole::Label), t.photo_mark);
         let bg = label_badge_rect(fit_texture_rect(img_rect, tex.size), after_side, g.size(), badge_top_inset);
         paint_badge(&p, bg, g);
         shown = "hover";
@@ -561,7 +561,7 @@ pub(super) fn composition_grid(p: &egui::Painter, t: &Tokens, img: Option<Rect>)
 fn transform_grid(app: &LightcraftApp, p: &egui::Painter, img_rect: Rect) {
     if app.ui.dragging_control.as_deref().is_some_and(|c| c.starts_with("geometry.")) {
         let n = 12;
-        let stroke = Stroke::new(1.0, Color32::from_white_alpha(70));
+        let stroke = Stroke::new(1.0, Tokens::get(p.ctx()).mark(70));
         for i in 1..n {
             let fx = img_rect.left() + img_rect.width() * i as f32 / n as f32;
             p.line_segment([pos2(fx, img_rect.top()), pos2(fx, img_rect.bottom())], stroke);
@@ -980,15 +980,10 @@ fn status_pill(
 
 /// Soft proofing: a paper-white surround and the proof's name, as Lightroom shows it.
 fn proof_surround(app: &LightcraftApp, p: &egui::Painter, canvas: Rect) {
-    p.rect_filled(canvas, 0.0, Color32::from_gray(238));
+    let t = Tokens::get(p.ctx());
+    p.rect_filled(canvas, 0.0, t.proof_surround);
     let label = crate::i18n::tr_format!("Proof Preview · {}", app.ui.proof.space.label());
-    p.text(
-        pos2(canvas.right() - 16.0, canvas.top() + 14.0),
-        Align2::RIGHT_CENTER,
-        label,
-        Tokens::role_ctx(p.ctx(), TypeRole::Body),
-        Color32::from_gray(60),
-    );
+    p.text(pos2(canvas.right() - 16.0, canvas.top() + 14.0), Align2::RIGHT_CENTER, label, Tokens::role_ctx(p.ctx(), TypeRole::Body), t.proof_text);
 }
 
 /// Request the window renders, remember which sides have one, and release the slot of a side without.
@@ -1062,7 +1057,7 @@ fn gpu_draws_view(app: &LightcraftApp, overlay: lightcraft_pipeline::Overlay) ->
 /// The line of a wipe, over the photo as it is seen: `photo` is its (possibly turned) outline.
 fn draw_wipe_line(mode: BeforeAfter, p: &egui::Painter, photo: [Pos2; 4], line: Pos2) {
     if let Some(segment) = wipe_segment(mode, &photo, line) {
-        p.line_segment(segment, Stroke::new(1.5, Color32::WHITE));
+        p.line_segment(segment, Stroke::new(1.5, Tokens::get(p.ctx()).photo_mark));
     }
 }
 
@@ -1620,8 +1615,9 @@ fn turned_bounds(r: Rect, turn: Option<(egui::Vec2, f64)>) -> Rect {
 
 /// A label on a dark pill.
 fn paint_badge(p: &egui::Painter, bg: Rect, g: std::sync::Arc<egui::Galley>) {
-    p.rect_filled(bg, 4.0, Color32::from_black_alpha(160));
-    p.galley(bg.min + vec2(8.0, 4.0), g, Color32::WHITE);
+    let t = Tokens::get(p.ctx());
+    p.rect_filled(bg, 4.0, t.shade(160));
+    p.galley(bg.min + vec2(8.0, 4.0), g, t.photo_mark);
 }
 
 /// No photo is active: the empty-library message if the library is empty, else "No photo selected".

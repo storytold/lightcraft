@@ -92,8 +92,11 @@ pub struct Tokens {
     pub star: Color32,
     pub pick: Color32,
     pub reject: Color32,
-    /// Cautionary notices (e.g. a raw shown from its embedded preview): a muted amber.
+    /// Cautionary notices (e.g. a raw shown from its embedded preview): a muted amber; 4.5:1 or more
+    /// as text on the chrome, canvas and field.
     pub caution: Color32,
+    /// Error text and notices: 4.5:1 or more as text on the chrome, canvas and field.
+    pub error: Color32,
     pub mask_overlay: Color32,
     // The Map view's marks. They are drawn on map tiles, which are pictures no theme changes, so every
     // theme starts from the same colours, picked to stand out on light streets, green parks and blue
@@ -122,6 +125,84 @@ pub struct Tokens {
     /// A track log, and the casing that lifts it off the tiles.
     pub map_track: Color32,
     pub map_track_casing: Color32,
+    // Marks drawn over a photo (a thumbnail, a face crop, the canvas, the grading wheel) or on a dark
+    // plate over one. No theme changes the picture under them, so every theme starts from the same
+    // colours, picked to read on light and dark pictures alike; a theme that needs others sets them here.
+    /// Lines, handles, ticks and strong text over a photo.
+    pub photo_mark: Color32,
+    /// The dark casing, plate or veil under a mark over a photo; translucent through [`Tokens::shade`].
+    pub photo_shade: Color32,
+    /// Text on a dark plate: 4.5:1 or more on [`Tokens::photo_plate`].
+    pub photo_text: Color32,
+    /// Quieter text on a dark plate, and a mark at rest: 4.5:1 or more on [`Tokens::photo_plate`].
+    pub photo_text_dim: Color32,
+    /// The plate behind a face's name.
+    pub photo_plate: Color32,
+    /// A selection outline, a hovered handle and a guide: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_accent: Color32,
+    /// A fill under a white mark (a selected pin, a check disc): 4.5:1 or more for [`Tokens::photo_mark`].
+    pub photo_accent_fill: Color32,
+    /// The straighten and upright guide: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_guide: Color32,
+    /// A focus point and "include" strokes: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_include: Color32,
+    /// "Exclude" strokes: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_exclude: Color32,
+    /// A caution glyph over a photo or a dark plate: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_caution: Color32,
+    /// A reject flag over a photo or a dark plate: 3:1 or more on [`Tokens::photo_shade`].
+    pub photo_reject: Color32,
+    /// A badge's fill under [`Tokens::photo_mark`] text: 4.5:1 or more for the text.
+    pub photo_error: Color32,
+    /// Text and marks on the accent: 4.5:1 or more on it.
+    pub on_accent: Color32,
+    // Graphs drawn on the panel: the curve graph on the canvas, the histogram on the field, the channel
+    // rings on the chrome.
+    /// A neutral line: 3:1 or more on the canvas, field and chrome.
+    pub plot_line: Color32,
+    /// A division that carries meaning (a stop line, SDR white): 3:1 or more on the canvas and field.
+    pub plot_mark: Color32,
+    /// The area under a curve, decorative; the caller sets its translucency.
+    pub plot_fill: Color32,
+    /// A decorative grid line.
+    pub plot_grid: Color32,
+    /// The red channel: 3:1 or more on the canvas, field and chrome.
+    pub plot_red: Color32,
+    /// The green channel: 3:1 or more on the canvas, field and chrome.
+    pub plot_green: Color32,
+    /// The blue channel: 3:1 or more on the canvas, field and chrome.
+    pub plot_blue: Color32,
+    // Paper, swatches and the blank map, the same in every theme: the print page and the proof surround
+    // are paper.
+    /// The print page's margin guides.
+    pub page_guide: Color32,
+    /// The outline of a cell on the print page.
+    pub page_cell: Color32,
+    /// The print page's grid.
+    pub page_grid: Color32,
+    /// The fill where a photo on the print page is still to come.
+    pub page_photo: Color32,
+    /// The fill of a place with no photo on the print page.
+    pub page_empty: Color32,
+    /// The surround of a proof.
+    pub proof_surround: Color32,
+    /// Text on [`Tokens::proof_surround`].
+    pub proof_text: Color32,
+    /// The border of a colour swatch, which shows a user's colour whatever the theme.
+    pub swatch_border: Color32,
+    /// The map where no tile is drawn.
+    pub map_blank: Color32,
+    /// Text on [`Tokens::map_blank`].
+    pub map_blank_text: Color32,
+    // The frame-rate HUD's graph, always drawn on a dark plate: a bar per frame and two reference lines.
+    /// The waiting part of a frame within 60 fps, and the 60 fps line.
+    pub hud_good: Color32,
+    /// The waiting part of a frame slower than 60 fps but within 30.
+    pub hud_slow: Color32,
+    /// The waiting part of a frame slower than 30 fps, and the 30 fps line.
+    pub hud_late: Color32,
+    /// The UI thread's CPU part of a frame.
+    pub hud_busy: Color32,
     // metrics (points)
     pub top_bar_h: f32,
     pub bottom_bar_h: f32,
@@ -209,6 +290,7 @@ impl Default for Tokens {
             pick: Color32::from_rgb(0xf0, 0xf0, 0xf0),
             reject: Color32::from_rgb(0xe0, 0x4a, 0x4a),
             caution: Color32::from_rgb(0xe3, 0xa8, 0x3c),
+            error: Color32::from_rgb(0xe8, 0x65, 0x5a),
             mask_overlay: Color32::from_rgba_unmultiplied(0xe0, 0x20, 0x30, 110),
             map_pin: Color32::from_rgb(255, 115, 0),
             map_pin_selected: Color32::from_rgb(255, 204, 0),
@@ -225,6 +307,41 @@ impl Default for Tokens {
             map_location_label: Color32::from_gray(20),
             map_track: Color32::from_rgb(0xff, 0x3d, 0x8b),
             map_track_casing: Color32::from_rgba_premultiplied(0x10, 0x10, 0x18, 0xb0),
+            photo_mark: Color32::WHITE,
+            photo_shade: Color32::BLACK,
+            photo_text: Color32::from_rgb(0xe2, 0xe2, 0xe2),
+            photo_text_dim: Color32::from_gray(190),
+            photo_plate: Color32::from_gray(56),
+            photo_accent: Color32::from_rgb(110, 160, 255),
+            photo_accent_fill: Color32::from_rgb(1, 101, 221),
+            photo_guide: Color32::from_rgb(255, 196, 40),
+            photo_include: Color32::from_rgb(90, 230, 110),
+            photo_exclude: Color32::from_rgb(230, 60, 60),
+            photo_caution: Color32::from_rgb(0xe3, 0xa8, 0x3c),
+            photo_reject: Color32::from_rgb(0xe0, 0x4a, 0x4a),
+            photo_error: Color32::from_rgb(170, 60, 50),
+            on_accent: Color32::WHITE,
+            plot_line: Color32::from_rgb(0xe1, 0xe1, 0xe1),
+            plot_mark: Color32::from_rgb(0x96, 0x96, 0x96),
+            plot_fill: Color32::from_rgb(0x78, 0x78, 0x78),
+            plot_grid: Color32::from_rgb(0x34, 0x34, 0x34),
+            plot_red: Color32::from_rgb(0xdd, 0x33, 0x33),
+            plot_green: Color32::from_rgb(0x33, 0xbb, 0x55),
+            plot_blue: Color32::from_rgb(0x33, 0x77, 0xee),
+            page_guide: Color32::from_rgb(90, 160, 240),
+            page_cell: Color32::from_rgba_unmultiplied(120, 150, 190, 150),
+            page_grid: Color32::from_rgba_unmultiplied(120, 120, 120, 70),
+            page_photo: Color32::from_gray(52),
+            page_empty: Color32::from_gray(200),
+            proof_surround: Color32::from_gray(238),
+            proof_text: Color32::from_gray(60),
+            swatch_border: Color32::from_gray(128),
+            map_blank: Color32::from_rgb(214, 218, 222),
+            map_blank_text: Color32::from_rgb(90, 96, 104),
+            hud_good: Color32::from_rgb(110, 190, 110),
+            hud_slow: Color32::from_rgb(235, 160, 60),
+            hud_late: Color32::from_rgb(230, 80, 70),
+            hud_busy: Color32::from_rgb(90, 150, 240),
             top_bar_h: 42.0,
             bottom_bar_h: 48.0,
             panel_w: 270.0,
@@ -293,7 +410,14 @@ impl Tokens {
                 star: rgb(0x3a3a3a),
                 pick: rgb(0x2a2a2a),
                 reject: rgb(0xc83434),
-                caution: rgb(0xb0761a),
+                caution: rgb(0x7a4f08),
+                error: rgb(0xa42424),
+                plot_line: rgb(0x262626),
+                plot_mark: rgb(0x5a5a5a),
+                plot_grid: rgb(0xb4b4b4),
+                plot_red: rgb(0xb82020),
+                plot_green: rgb(0x1c7034),
+                plot_blue: rgb(0x1f5bc4),
                 ..base
             },
             ThemeKind::Paper => Tokens {
@@ -328,10 +452,26 @@ impl Tokens {
                 star: rgb(0x3a3a3a),
                 pick: rgb(0x2a2a2a),
                 reject: rgb(0xc83434),
-                caution: rgb(0xb0761a),
+                caution: rgb(0x7a4f08),
+                error: rgb(0xa42424),
+                plot_line: rgb(0x262626),
+                plot_mark: rgb(0x5a5a5a),
+                plot_grid: rgb(0xb4b4b4),
+                plot_red: rgb(0xb82020),
+                plot_green: rgb(0x1c7034),
+                plot_blue: rgb(0x1f5bc4),
                 ..base
             },
         }
+    }
+
+    /// [`Tokens::photo_mark`] at `alpha` (what `Color32::from_white_alpha` gave).
+    pub fn mark(&self, alpha: u8) -> Color32 {
+        self.photo_mark.gamma_multiply_u8(alpha)
+    }
+    /// [`Tokens::photo_shade`] at `alpha` (what `Color32::from_black_alpha` gave).
+    pub fn shade(&self, alpha: u8) -> Color32 {
+        self.photo_shade.gamma_multiply_u8(alpha)
     }
 
     pub fn get(ctx: &egui::Context) -> Tokens {
@@ -778,6 +918,78 @@ mod tests {
             for (name, ink) in [("text", t.text), ("text_label", t.text_label)] {
                 let ratio = contrast(ink, t.pressed);
                 assert!(ratio >= 4.5, "{kind:?}: {name} on pressed: {ratio:.2}");
+            }
+        }
+    }
+
+    /// #5666: caution and error notices read as text on the chrome, canvas and field, and white on the
+    /// accent reads, in every theme.
+    #[test]
+    fn status_text_and_text_on_accent_are_legible_in_every_theme() {
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            for (name, ink) in [("caution", t.caution), ("error", t.error)] {
+                for (what, surface) in [("chrome", t.chrome), ("canvas", t.canvas), ("field", t.field)] {
+                    let ratio = contrast(ink, surface);
+                    assert!(ratio >= 4.5, "{kind:?}: {name} on {what}: {ratio:.2}");
+                }
+            }
+            let ratio = contrast(t.on_accent, t.accent);
+            assert!(ratio >= 4.5, "{kind:?}: on_accent on accent: {ratio:.2}");
+        }
+    }
+
+    /// #5666: the graph colours are 3:1 or more on the surfaces graphs are drawn on (the curve graph on the
+    /// canvas, the histogram on the field; the channel lines and the neutral line also on the chrome, where
+    /// the channel rings sit), in every theme.
+    #[test]
+    fn graph_colours_read_on_the_panel_in_every_theme() {
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            for (name, ink) in [
+                ("plot_line", t.plot_line),
+                ("plot_mark", t.plot_mark),
+                ("plot_red", t.plot_red),
+                ("plot_green", t.plot_green),
+                ("plot_blue", t.plot_blue),
+            ] {
+                for (what, surface) in [("canvas", t.canvas), ("field", t.field)] {
+                    let ratio = contrast(ink, surface);
+                    assert!(ratio >= 3.0, "{kind:?}: {name} on {what}: {ratio:.2}");
+                }
+            }
+            for (name, ink) in [("plot_line", t.plot_line), ("plot_red", t.plot_red), ("plot_green", t.plot_green), ("plot_blue", t.plot_blue)] {
+                let ratio = contrast(ink, t.chrome);
+                assert!(ratio >= 3.0, "{kind:?}: {name} on chrome: {ratio:.2}");
+            }
+        }
+    }
+
+    /// #5666: the marks drawn over a photo read on the plates and veils they sit on, in every theme: text on
+    /// the face-name plate, white on the accent fill and the badge fill, and the coloured marks on the veil.
+    #[test]
+    fn marks_over_a_photo_read_on_their_plates_in_every_theme() {
+        for kind in ThemeKind::ALL {
+            let t = Tokens::for_kind(kind);
+            for (name, ink) in [("photo_text", t.photo_text), ("photo_text_dim", t.photo_text_dim)] {
+                let ratio = contrast(ink, t.photo_plate);
+                assert!(ratio >= 4.5, "{kind:?}: {name} on photo_plate: {ratio:.2}");
+            }
+            for (what, fill) in [("photo_accent_fill", t.photo_accent_fill), ("photo_error", t.photo_error)] {
+                let ratio = contrast(t.photo_mark, fill);
+                assert!(ratio >= 4.5, "{kind:?}: photo_mark on {what}: {ratio:.2}");
+            }
+            let marks = [
+                ("photo_accent", t.photo_accent),
+                ("photo_guide", t.photo_guide),
+                ("photo_include", t.photo_include),
+                ("photo_exclude", t.photo_exclude),
+                ("photo_caution", t.photo_caution),
+                ("photo_reject", t.photo_reject),
+            ];
+            for (name, ink) in marks {
+                let ratio = contrast(ink, t.photo_shade);
+                assert!(ratio >= 3.0, "{kind:?}: {name} on photo_shade: {ratio:.2}");
             }
         }
     }

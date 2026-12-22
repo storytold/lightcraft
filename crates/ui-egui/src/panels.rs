@@ -281,9 +281,7 @@ fn toast_layout(
     // long messages (a save warning, the web build's notices) wrap within the canvas
     let wrap = (canvas.width() - TOAST_WRAP_MARGIN - TOAST_CLOSE - TOAST_CLOSE_GAP).clamp(TOAST_WRAP_MIN, TOAST_WRAP_MAX);
     // A neutral toast always sits on a dark photo overlay, even when the surrounding chrome uses dark ink.
-    let (background, foreground) = label
-        .map(crate::theme::label_toast_colors)
-        .unwrap_or_else(|| (egui::Color32::from_black_alpha(TOAST_BACKGROUND_ALPHA), Tokens::default().text));
+    let (background, foreground) = label.map(crate::theme::label_toast_colors).unwrap_or_else(|| (t.shade(TOAST_BACKGROUND_ALPHA), t.photo_text));
     let foreground = foreground.gamma_multiply(fade);
     let background = background.gamma_multiply(fade);
     let galley = ctx.fonts_mut(|f| {

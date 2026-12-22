@@ -279,6 +279,7 @@ fn theme_preview(ui: &mut egui::Ui, kind: crate::theme::ThemeKind, width: f32) {
         let selected = i == 1;
         painter.rect_filled(cell, 0.0, if selected { p.cell_selected } else { p.cell });
         let thumb = cell.shrink(2.5);
+        // a photo's own colours, as above
         painter.rect_filled(thumb, 0.0, Color32::from_rgb(0x6f + 8 * i as u8, 0x80, 0x8f));
         if selected {
             crate::panels::grid::selection_ring(&painter, &p, thumb, lightcraft_engine::SelectionState::Active);

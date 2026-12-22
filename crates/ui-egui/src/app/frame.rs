@@ -345,7 +345,7 @@ impl LightcraftApp {
         }
         let screen = ctx.content_rect();
         let keep = if self.ui.view == state::ViewMode::Detail { self.image_rect.or(self.canvas_rect) } else { self.canvas_rect };
-        let veil = egui::Color32::from_black_alpha((a.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let veil = crate::theme::Tokens::get(ctx).shade((a.clamp(0.0, 1.0) * 255.0).round() as u8);
         let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("lights-out")));
         let k = keep.unwrap_or(egui::Rect::NOTHING).intersect(screen);
         if !k.is_positive() {
@@ -631,7 +631,7 @@ impl LightcraftApp {
             let pointer_active = Self::fullscreen_pointer_active(&ctx);
             // full-screen preview: the photo alone on black
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+                .frame(egui::Frame::NONE.fill(crate::theme::Tokens::get(&ctx).photo_shade))
                 .show(background, |ui| if self.ui.slideshow.is_some() { panels::slideshow::show(self, ui) } else { panels::detail::show(self, ui) });
             panels::second::show(self, &ctx);
             updates_ui::show(self, &ctx);
