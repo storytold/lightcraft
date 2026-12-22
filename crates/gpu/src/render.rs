@@ -13,7 +13,7 @@ use lightcraft_pipeline::geometry::SampleMode;
 use lightcraft_pipeline::local::plane_at;
 use lightcraft_pipeline::masks::{self as cpu_masks, BrushDabs};
 use lightcraft_pipeline::nrc_joint::JointNoise;
-use lightcraft_pipeline::{Plan, RenderRequest, Rendered, SourceInfo, local};
+use lightcraft_pipeline::{DeepImage, DeepSamples, OutputDepth, Plan, RenderRequest, Rendered, SourceInfo, local};
 use lightcraft_raster::resample::Filter;
 use lightcraft_raster::{Histogram, Plane, Rgb32f, Rgba8};
 
@@ -980,7 +980,13 @@ pub fn render(
     };
     let out = finish.dispatch(&mut cx, &inputs, 0..h, fault)?;
     if finish.deep {
-        let rendered = deep_output(read_samples(&mut cx, &out, n, None)?, &plan, req);
+        let words = read_sample_words(&mut cx, &out, n, None)?;
+        let samples = if req.depth == OutputDepth::U16 {
+            DeepSamples::U16(words.map(|v| v as u16).collect())
+        } else {
+            DeepSamples::F32(words.map(f32::from_bits).collect())
+        };
+        let rendered = deep_output(samples, &plan, req);
         lap("finish + readback (deep)", &mut t, &mut cx);
         return rendered.map(Output::Image).map(verified);
     }
@@ -1052,11 +1058,11 @@ fn read_pixels(cx: &mut Cx<'_>, out: &Buf, n: usize, band: Option<Band>) -> Opti
     Some(pixels)
 }
 
-fn read_samples(cx: &mut Cx<'_>, out: &Buf, n: usize, band: Option<Band>) -> Option<Vec<f32>> {
+fn read_sample_words(cx: &mut Cx<'_>, out: &Buf, n: usize, band: Option<Band>) -> Option<impl Iterator<Item = u32> + use<>> {
     let words = cx.read::<u32>(out, n * 3);
     let missing = words.as_chunks::<3>().0.iter().filter(|p| p.iter().any(|v| v & DEEP_WRITTEN == 0)).count();
     written(missing, n, band)?;
-    Some(words.into_iter().map(|v| f32::from_bits(v & !DEEP_WRITTEN)).collect())
+    Some(words.into_iter().map(|v| v & !DEEP_WRITTEN))
 }
 
 /// The rows of a `width`×`height` frame that one banded readback covers.
@@ -1137,12 +1143,12 @@ impl Finish {
         });
         // soft proofing as the CPU's `finish` sets it up (an output-device table never gets here: see `render`)
         fp.proof = req.proof.map(|pr| pr.params(req.space));
-        // a float render is `finish_deep`: its samples are the output space's, whatever the display
-        let deep = req.depth != lightcraft_pipeline::OutputDepth::U8;
+        // `finish_deep` uses the requested output space regardless of the monitor profile.
+        let deep = req.depth != OutputDepth::U8;
         if let Some(d) = req.display.as_ref().filter(|_| !deep) {
             fp.for_display(d, req.proof);
         }
-        let (p, aux) = finish_block(&fp, terms, present, deep, cx.grid_groups);
+        let (p, aux) = finish_block(&fp, terms, present, req.depth, cx.grid_groups);
         if crate::ctx::failed() {
             return None; // a malformed parameter block failed the render: the CPU fallback redoes it
         }
@@ -1270,13 +1276,12 @@ fn banded(
         dark: dark.as_ref(),
         masks: masks.as_ref(),
     };
-    let mut pixels = Vec::new();
-    let mut samples = Vec::new();
-    if finish.deep {
-        samples.reserve_exact(3 * w * h);
-    } else {
-        pixels.reserve_exact(w * h);
-    }
+    let mut samples = match req.depth {
+        OutputDepth::U8 => None,
+        OutputDepth::U16 => Some(DeepSamples::U16(Vec::with_capacity(3 * w * h))),
+        OutputDepth::F32Linear | OutputDepth::F32Hdr => Some(DeepSamples::F32(Vec::with_capacity(3 * w * h))),
+    };
+    let mut pixels = Vec::with_capacity(if samples.is_none() { w * h } else { 0 });
     for y in (0..h).step_by(rows) {
         let height = rows.min(h - y);
         let range = y * w..(y + height) * w;
@@ -1311,14 +1316,14 @@ fn banded(
         let last_fault = fault.filter(|_| y + height == h);
         let out = finish.dispatch(&mut cx, &inputs, y..y + height, last_fault)?;
         let band = Some(Band { y, rows: height, width: w, height: h });
-        if finish.deep {
-            samples.extend(read_samples(&mut cx, &out, n, band)?);
-        } else {
-            pixels.extend(read_pixels(&mut cx, &out, n, band)?);
+        match &mut samples {
+            Some(DeepSamples::U16(samples)) => samples.extend(read_sample_words(&mut cx, &out, n, band)?.map(|v| v as u16)),
+            Some(DeepSamples::F32(samples)) => samples.extend(read_sample_words(&mut cx, &out, n, band)?.map(f32::from_bits)),
+            None => pixels.extend(read_pixels(&mut cx, &out, n, band)?),
         }
     }
     drop(p);
-    if finish.deep {
+    if let Some(samples) = samples {
         return deep_output(samples, plan, req);
     }
     let image = Rgba8 { width: w, height: h, data: pixels };
@@ -1331,20 +1336,21 @@ fn banded(
     Some(Rendered { image, histogram, deep: None })
 }
 
-/// Assemble the validated float samples in output space, then check the
-/// whole image for black (a single all-black band is perfectly valid).
-fn deep_output(samples: Vec<f32>, plan: &Plan<'_>, req: &RenderRequest) -> Option<Rendered> {
-    use lightcraft_pipeline::{DeepImage, DeepSamples};
+/// Assemble the validated samples in the requested output space.
+fn deep_output(samples: DeepSamples, plan: &Plan<'_>, req: &RenderRequest) -> Option<Rendered> {
     let (w, h) = (plan.w, plan.h);
-    let n = w * h;
-    let deep = DeepImage { width: w, height: h, space: req.space, samples: DeepSamples::F32(samples) };
+    let deep = DeepImage { width: w, height: h, space: req.space, samples };
     let deep = match plan.keep {
         Some(k) => deep.crop(k.x, k.y, k.w, k.h),
         None => deep,
     };
     let image = deep.to_rgba8();
     let histogram = Histogram::of_srgb8(&image);
-    nonblank(&histogram, n)?;
+    // Keep the HDR safety check. For SDR exports, even a nonzero shadow can round to
+    // black in the preview. Check the write markers at native depth instead.
+    if req.depth == OutputDepth::F32Hdr {
+        nonblank(&histogram, w * h)?;
+    }
     Some(Rendered { image, histogram, deep: Some(deep) })
 }
 
@@ -2380,20 +2386,26 @@ mod tests {
         // 1 MiB fits 170 RGB rows. Two complete bands precede the last three rows.
         let _limit = crate::ctx::LimitOverride::new(1 << 20);
         let src = Arc::new(Rgb32f::from_fn(512, 343, |_, _| [0.2; 3]));
+        let black = Arc::new(Rgb32f::filled(512, 343, [0.0; 3]));
         let info = SourceInfo::default();
         let s = DevelopSettings::default();
         let mut req = RenderRequest::fit(512, 343);
-        for depth in [lightcraft_pipeline::OutputDepth::U8, lightcraft_pipeline::OutputDepth::F32Hdr] {
+        for depth in [OutputDepth::U8, OutputDepth::U16, OutputDepth::F32Linear, OutputDepth::F32Hdr] {
             req.depth = depth;
+            let sdr_deep = matches!(depth, OutputDepth::U16 | OutputDepth::F32Linear);
+            let src = if sdr_deep { &black } else { &src };
             crate::inject_fault(crate::Fault::DropWork);
-            let result = crate::try_render(&src, &info, &s, &req, None);
+            let result = crate::try_render(src, &info, &s, &req, None);
             crate::reset_failures();
             assert!(
                 matches!(result, Err(crate::Fallback::Failed(ref why)) if why.contains("1536 of 1536 pixels unwritten in rows 340..343 of the 512×343 image")),
                 "{:?}",
                 result.err()
             );
-            assert!(crate::try_render(&src, &info, &s, &req, None).is_ok());
+            let rendered = crate::try_render(src, &info, &s, &req, None).expect("complete bands are accepted");
+            if sdr_deep {
+                assert!(rendered.image.data.iter().all(|&px| px == [0, 0, 0, 255]), "written black pixels at {depth:?}");
+            }
         }
     }
 

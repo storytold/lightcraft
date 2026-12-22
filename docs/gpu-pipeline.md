@@ -259,13 +259,14 @@ walks the drive.
   `aux` buffer, trilinear like `Lut3d::apply`, after grain), masks with Refine Edges (the cross
   guided filter of Auto Mask, blended by √refine before the mask's invert and amount) and soft
   proofs into a colour space (proof-space gamut mapping and both gamut warnings, into an output
-  space or a display). The float HDR render (`OutputDepth::F32Hdr`) takes the GPU path too: the
-  `finish` kernel keeps values up to the edit's peak, encodes with the exact sRGB curve and writes
-  three linear floats per pixel into `out` (within 1 step of 8 on the sRGB curve of the CPU's float
-  render, 0.02 on average: `hdr_float_render_matches`). These render on the CPU: 16-bit and linear float exports,
-  Visualize HDR (it draws the float render over the 8-bit one), soft proofs to an output device's
+  space or a display).
+- High-bit-depth exports use the exact sRGB curve before curves and grain. For 16-bit SDR
+  (`U16`), the finish kernel applies the output space's transfer curve and rounds to the nearest
+  16-bit value without dithering. Linear float (`F32Linear`) stays in 0–1. HDR float (`F32Hdr`)
+  keeps values up to the edit's peak. The encoders receive the same sample types as on the CPU.
+- Visualize HDR (it draws the float render over the 8-bit one), soft proofs to an output device's
   profile (a printer or paper profile), and photos with a content-aware Fill spot (no GPU kernel
-  for it).
+  for it) render on the CPU.
 - Anything the GPU path cannot do returns `None` and the CPU renders instead: no adapter (CI
   machines, software-only adapters), `LIGHTCRAFT_GPU=0` or `LIGHTCRAFT_GPU_BACKEND=off` (whole
   process; see [Backends](#backends-environment-variables-and-troubleshooting-issue-136)), the `app.gpu {enabled}`
@@ -353,7 +354,7 @@ cannot vouch for:
 - **Limits.** The device is created with the adapter's limits; every buffer is checked against
   `min(max_storage_buffer_binding_size, max_buffer_size)` when it is created. If RGB f32 or the packed mask
   and chroma planes exceed that limit (24 MP RGB needs 275 MiB on a 128 MiB adapter), ordinary
-  8-bit and float HDR renders without a view's stage cache (exports) prepare the full frame on the CPU. This keeps neighbourhood
+  exports at any depth prepare the full frame on the CPU. This keeps neighbourhood
   filters and global values such as dehaze airlight consistent. The GPU finishes one band of
   rows at a time, using local buffer indices and full-frame coordinates for vignette, grain
   and dither. The same input buffers are refilled after each checked readback. Mask and
@@ -366,17 +367,18 @@ cannot vouch for:
   Host memory still scales with the full frame. Oversized diagnostic overlays, a row that cannot fit, or an oversized auxiliary
   table still trigger CPU fallback. Dispatches stay under 65535 workgroups per dimension
   (`groups1` folds 1-D kernels onto two axes).
-- **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage, which
-  writes alpha 255 everywhere: any pixel without it means work did not run, and the GPU is not used
-  again (`incomplete image`). An entirely black result (n ≥ 4096 pixels) is re-rendered on the CPU
-  for that render only — a really black photo costs one extra CPU render, nothing else; there are
-  no false positives because the CPU result is what is returned.
+- **Sanity checks on the result.** The output buffer is cleared before the per-pixel stage.
+  Each 8-bit pixel gets alpha 255. For deeper output, each RGB channel gets a marker in the
+  high bit of its own 32-bit word, so even a zero sample can be distinguished from a missing
+  write. A missing marker stops GPU use (`incomplete image`). For 8-bit and HDR output, an
+  entirely black preview (n ≥ 4096 pixels) triggers a CPU retry. For 16-bit and linear float SDR
+  exports, a fully written black image is valid. Deep shadows can also round to black in the preview.
 
 | failure | this render | later renders |
 |---|---|---|
 | buffer over the device limit | CPU | GPU |
 | out of device memory | CPU (buffer pool emptied) | GPU |
-| entirely black result | CPU | GPU |
+| entirely black 8-bit or HDR preview | CPU | GPU |
 | validation / internal error, device lost, readback failure or timeout, incomplete image, panic | CPU | CPU (whole process) |
 
 **Diagnosing.** `ui.inspect` → `perf.gpu` (adapter in use), `perf.gpuReason` (why renders don't use
