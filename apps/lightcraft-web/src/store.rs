@@ -148,7 +148,7 @@ impl Originals {
         // whether it decodes in a worker or inline when workers are unavailable)
         let loader: FileLoader = Arc::new(move |path: &str, max_edge: usize, with: lightcraft_engine::media::RawDecode<'_>| {
             let bytes = s.get(path).ok_or_else(|| format!("{path}: the original is still loading from browser storage"))?;
-            load_bytes_decoded(&bytes, max_edge, lightcraft_engine::media::RawDecode { dcp: None, outliers: with.outliers, ..Default::default() })
+            load_bytes_decoded(&bytes, max_edge, lightcraft_engine::media::RawDecode { dcp: None, ..with })
         });
         let s = self.clone();
         let probe: FileProbe = Arc::new(move |path: &str| {

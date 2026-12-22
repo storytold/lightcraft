@@ -104,6 +104,11 @@ impl Default for DngWriteOptions {
 
 /// Serialise `raw` as a DNG. Development, resize and the lossy transfer curve remain application policy.
 pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
+    write_dng_with_size(raw, opts).map(|(bytes, _)| bytes)
+}
+
+/// Encode a DNG and return its stored dimensions after any lossy crop or resize.
+pub fn write_dng_with_size(raw: &RawImage, opts: &DngWriteOptions) -> Result<(Vec<u8>, (usize, usize))> {
     raw.validate()?;
     let lossy;
     let raw = match opts.compression {
@@ -158,11 +163,11 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     };
     let options = craft_raw::DngWriteOptions {
         compression,
-        order: raw_byte_order(opts.order),
+        order: opts.order,
         software: SOFTWARE.into(),
         xmp: Some(opts.xmp.clone().unwrap_or_else(|| lightcraft_meta::write_xmp(&raw.metadata, None))),
     };
-    if let DngCompression::LossyJpeg { tile, quality, .. } = opts.compression {
+    let bytes = if let DngCompression::LossyJpeg { tile, quality, .. } = opts.compression {
         let encode = |pixels: Vec<u8>, tile: u32, quality: u8| {
             let image = craft_image_codecs::Image::from_u8(tile, tile, craft_image_codecs::ChannelLayout::Rgb, pixels)
                 .map_err(|e| RawError::Corrupt(format!("lossy JPEG tile: {e}")))?;
@@ -173,7 +178,8 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
         craft_raw::dngwrite::write_lossy_dng(&view, &options, tile, quality, &lossy_linearization(), &encode)
     } else {
         craft_raw::dngwrite::write_dng_view(&view, &options)
-    }
+    }?;
+    Ok((bytes, (raw.width, raw.height)))
 }
 
 /// Exif `LightSource` code of a white point the rendered DNG writer knows (D65 = 21, D50 = 23).
@@ -237,13 +243,6 @@ pub fn write_rendered_dng(
     };
     let order = ByteOrder::Little;
     write_dng(&raw, &DngWriteOptions { compression: DngCompression::Deflate { tile: 256, half: true }, order, xmp })
-}
-
-fn raw_byte_order(order: ByteOrder) -> craft_raw_tiff::ByteOrder {
-    match order {
-        ByteOrder::Little => craft_raw_tiff::ByteOrder::Little,
-        ByteOrder::Big => craft_raw_tiff::ByteOrder::Big,
-    }
 }
 
 #[cfg(test)]
@@ -312,7 +311,7 @@ mod tests {
                 ),
             ] {
                 let options = DngWriteOptions { compression, order, xmp: None };
-                let old_options = legacy::DngWriteOptions { compression: old_compression, order: raw_byte_order(order), xmp: None };
+                let old_options = legacy::DngWriteOptions { compression: old_compression, order, xmp: None };
                 assert_eq!(write_dng(&raw, &options).unwrap(), legacy::write_dng(&raw, &old_options).unwrap());
             }
         }

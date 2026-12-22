@@ -1,27 +1,33 @@
-#[cfg(any(target_os = "freebsd", target_os = "linux"))]
-use super::platform::DIALOG_PARENT;
-use super::platform::{explorer_select_command, file_dialog, windows_open_url_command};
+#[cfg(target_os = "linux")]
+use super::colord;
+use super::platform::{explorer_select_command, file_dialog};
 use super::prefs::display_profile_dir;
-use super::*;
+#[cfg(windows)]
+use super::win_screen_profile;
+use super::{Launch, LibraryProblem, Services, Session, appearance, editors};
+#[cfg(target_os = "macos")]
+use super::{reduce_motion, screen_profile};
 
 /// The platform services; `cc` is the window the file dialogs belong to (its `egui_ctx` repaints
 /// when a dialog closes), and `log_file` is for Help ▸ Open Log Folder.
 pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>) -> Services {
     let ctx = cc.egui_ctx.clone();
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-    let _ = DIALOG_PARENT.set(rfd::FileDialog::new().set_parent(cc));
+    super::platform::set_dialog_parent(cc);
     Services {
         local_places: None,
+        copy_file_paths: None,
         // Commands' file dialogs run on their own thread (#191): a dialog on the UI thread
         // stopped the window answering the compositor, which then reported the app as hung.
         picker: Some(Box::new(move |req: lightcraft_ui_egui::pick::PickRequest| {
             use lightcraft_ui_egui::pick::PickKind;
             let (tx, rx) = std::sync::mpsc::channel();
             let repaint = ctx.clone();
+            // made here, on the main thread, for the macOS menu bar
+            let mut d = file_dialog();
             std::thread::Builder::new()
                 .name("file-dialog".into())
                 .spawn(move || {
-                    let mut d = file_dialog();
                     if let Some(t) = &req.title {
                         d = d.set_title(t);
                     }
@@ -58,8 +64,9 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         })),
         #[cfg(target_os = "linux")]
         open_model_folder: Some(std::sync::Arc::new(|path: &str| {
-            std::process::Command::new("xdg-open")
-                .arg(path)
+            let mut cmd = std::process::Command::new("xdg-open");
+            crate::window_gpu::strip_relaunch_env(&mut cmd);
+            cmd.arg(path)
                 .status()
                 .map_err(|e| e.to_string())
                 .and_then(|s| if s.success() { Ok(()) } else { Err(format!("opening folder failed: {s}")) })
@@ -67,32 +74,32 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         open_with: Some(Box::new(editors::open_with)),
         open_all_with: Some(Box::new(editors::open_all_with)),
         check_editor: Some(Box::new(editors::check)),
-        open_url: Some(Box::new(|url: &str| {
-            if !url.starts_with("https://") {
-                return Err("only https links are opened".into());
+        open_url: Some(Box::new(|url: &str| super::platform::open_url(url))),
+        reveal: Some(Box::new(|path: &str| {
+            if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+                return super::platform::linux_reveal_one(path);
             }
             let status = if cfg!(target_os = "macos") {
-                std::process::Command::new("open").arg(url).status()
-            } else if cfg!(target_os = "windows") {
-                windows_open_url_command(url).status()
-            } else {
-                std::process::Command::new("xdg-open").arg(url).status()
-            };
-            status.map(|_| ()).map_err(|e| e.to_string())
-        })),
-        reveal: Some(Box::new(|path: &str| {
-            let status = if cfg!(target_os = "macos") {
-                std::process::Command::new("open").args(["-R", path]).status()
+                let mut cmd = std::process::Command::new("open");
+                crate::window_gpu::strip_relaunch_env(&mut cmd);
+                cmd.args(["-R", path]).status()
             } else if cfg!(target_os = "windows") {
                 explorer_select_command(path).status()
             } else {
                 let dir = std::path::Path::new(path).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|| ".".into());
-                std::process::Command::new("xdg-open").arg(dir).status()
+                let mut cmd = std::process::Command::new("xdg-open");
+                crate::window_gpu::strip_relaunch_env(&mut cmd);
+                cmd.arg(dir).status()
             };
             status
                 .map_err(|e| e.to_string())
                 .and_then(|s| if s.success() || cfg!(target_os = "windows") { Ok(()) } else { Err(format!("reveal failed: {s}")) })
         })),
+        reveal_many: if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+            Some(std::sync::Arc::new(|paths: &[String]| super::platform::linux_reveal_files(paths)))
+        } else {
+            None
+        },
         pick_files: Some(Box::new(|| {
             file_dialog()
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Photos"), lightcraft_engine::import::EXTENSIONS)
@@ -102,12 +109,14 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .map(|p| p.to_string_lossy().to_string())
                 .collect()
         })),
-        pick_denoise_model: Some(Box::new(|| {
-            file_dialog()
-                .add_filter_nocase(lightcraft_ui_egui::i18n::tr("ONNX model"), &["onnx"])
-                .pick_file()
-                .map(|p| vec![p.to_string_lossy().into_owned()])
-                .unwrap_or_default()
+        pick_denoise_model: Some(Box::new(|allow_archive| {
+            let dialog = file_dialog();
+            let dialog = if allow_archive {
+                dialog.add_filter_nocase(lightcraft_ui_egui::i18n::tr("Denoise model"), &["onnx", "dtmodel"])
+            } else {
+                dialog.add_filter_nocase(lightcraft_ui_egui::i18n::tr("ONNX model"), &["onnx"])
+            };
+            dialog.pick_file().map(|p| vec![p.to_string_lossy().into_owned()]).unwrap_or_default()
         })),
         pick_preset_files: Some(Box::new(|| {
             file_dialog()
@@ -141,6 +150,11 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         // macOS doesn't colour-manage the window: previews follow the screen's profile (#787)
         #[cfg(target_os = "macos")]
         screen_profile: Some(Box::new(screen_profile::icc)),
+        // Follow System Settings ▸ Accessibility ▸ Display ▸ Reduce motion until the user chooses
+        #[cfg(target_os = "macos")]
+        system_reduce_motion: Some(Box::new(reduce_motion::system)),
+        #[cfg(not(target_os = "macos"))]
+        system_reduce_motion: None,
         // Linux: the profile the desktop assigns in colord, read off the UI thread
         #[cfg(target_os = "linux")]
         screen_profile: Some(colord::service()),
@@ -150,6 +164,11 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         screen_profile: win_screen_profile::service(cc),
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         screen_profile: None,
+        // macOS: a running job keeps the Mac awake and the window out of App Nap
+        #[cfg(target_os = "macos")]
+        keep_awake: Some(keep_awake::service()),
+        #[cfg(not(target_os = "macos"))]
+        keep_awake: None,
         pick_display_profile: Some(Box::new(|| {
             let mut d = file_dialog()
                 .set_title(lightcraft_ui_egui::i18n::tr("Choose Monitor Profile"))
@@ -161,7 +180,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
         })),
         save_preset_file: Some(Box::new(|name: &str| {
             file_dialog()
-                .set_title(lightcraft_ui_egui::i18n::tr("Export Presets"))
+                .set_title(lightcraft_ui_egui::i18n::tr_ctx(lightcraft_ui_egui::i18n::DEVELOP_PRESETS_CONTEXT, "Export Presets"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("LightCraft Preset"), &["lcpreset"])
                 .set_file_name(name)
                 .save_file()
@@ -202,7 +221,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .map(|p| p.to_string_lossy().to_string())
         })),
         pick_slideshow_templates: Some(Box::new(|| {
-            rfd::FileDialog::new()
+            file_dialog()
                 .set_title(lightcraft_ui_egui::i18n::tr("Import Slideshow Templates"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Slideshow Templates"), &["json"])
                 .pick_files()
@@ -212,7 +231,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
                 .collect()
         })),
         save_slideshow_template: Some(Box::new(|name: &str| {
-            rfd::FileDialog::new()
+            file_dialog()
                 .set_title(lightcraft_ui_egui::i18n::tr("Export Slideshow Template"))
                 .add_filter_nocase(lightcraft_ui_egui::i18n::tr("Slideshow Templates"), &["json"])
                 .set_file_name(name)
@@ -256,7 +275,7 @@ pub(crate) fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::
 /// the window lists the recent ones.
 pub(crate) fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool) -> (Session, Option<LibraryProblem>) {
     let (mut s, problem) = match launch {
-        Launch::Ask => (Session::new().with_fs().with_default_denoise_models().with_system_clock(), None),
+        Launch::Ask => (Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock(), None),
         Launch::Open { dir, remembered, .. } => open_library_session(in_memory, dir.clone(), *remembered, seed_demo),
     };
     // lens profiles from the app's own lensfun copy, offered on the first launch (not for a throwaway session)
@@ -279,9 +298,16 @@ pub(crate) fn open_session(in_memory: bool, launch: &Launch, seed_demo: bool) ->
 /// make a new, empty one in its place, e.g. on an unmounted drive's path (issue #3239).
 fn open_library_session(in_memory: bool, dir: Option<std::path::PathBuf>, remembered: bool, seed_demo: bool) -> (Session, Option<LibraryProblem>) {
     if in_memory {
-        return (if seed_demo { Session::with_demo() } else { Session::new() }.with_fs().with_default_denoise_models().with_system_clock(), None);
+        return (
+            if seed_demo { Session::with_demo() } else { Session::new() }
+                .with_fs()
+                .with_default_denoise_models()
+                .with_default_map_cache()
+                .with_system_clock(),
+            None,
+        );
     }
-    let unopened = || Session::new().with_fs().with_default_denoise_models().with_system_clock();
+    let unopened = || Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock();
     let Some(dir) = dir else {
         log::warn!("no library location (set --library or LIGHTCRAFT_LIBRARY)");
         return (unopened(), Some(LibraryProblem::new("", "There is no home folder to keep the library in. Choose a folder for it.")));
@@ -292,7 +318,7 @@ fn open_library_session(in_memory: bool, dir: Option<std::path::PathBuf>, rememb
         return (unopened(), Some(LibraryProblem { existing_only: true, ..LibraryProblem::new(dir.to_string_lossy(), why) }));
     }
     let t0 = std::time::Instant::now();
-    let mut s = Session::new().with_fs().with_default_denoise_models().with_system_clock();
+    let mut s = Session::new().with_fs().with_default_denoise_models().with_default_map_cache().with_system_clock();
     match s.open_library(&dir, seed_demo && !remembered) {
         Ok(r) => {
             let (replayed, torn) = (r.replayed, r.torn_bytes);

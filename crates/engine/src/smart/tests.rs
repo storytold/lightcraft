@@ -167,6 +167,66 @@ fn facts_and_mattes_travel_with_the_proxy() {
 }
 
 #[test]
+fn attenuation_round_trips_without_breaking_older_smart_preview_readers() {
+    use lightcraft_develop::{EmbeddedLens, EmbeddedVignette, EmbeddedWarp, LensSource, VignettePolynomial};
+    let vignette = EmbeddedVignette { k: VignettePolynomial::Attenuation { attenuation: [-0.8, -0.3, 0.05] }, radius: 0.6, ..Default::default() };
+    let lens = EmbeddedLens { source: LensSource::Database, warp: Some(EmbeddedWarp::default()), vignette: Some(vignette), ..Default::default() };
+    let info = SourceInfo { raw: true, as_shot_temp: 4200.0, lens: Some(lens), ..Default::default() };
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let bytes = encode(&img, Some(&info)).unwrap();
+    let back = decode(&bytes).unwrap().2.unwrap();
+    assert_eq!(back.lens, info.lens);
+    // Older readers parse the entire tail in one go, including the five-element gain if present.
+    #[derive(serde::Deserialize)]
+    struct LegacyGain {
+        k: [f64; 5],
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyLens {
+        warp: Option<EmbeddedWarp>,
+        vignette: Option<LegacyGain>,
+    }
+    #[derive(serde::Deserialize)]
+    struct LegacyFacts {
+        raw: bool,
+        as_shot_temp: f64,
+        lens: LegacyLens,
+    }
+    let head: serde_json::Value = serde_json::from_slice(bytes[MAGIC.len()..].split(|&b| b == b'\n').next().unwrap()).unwrap();
+    let tail = &bytes[bytes.len() - head["tail"].as_u64().unwrap() as usize..];
+    let size = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
+    let old: LegacyFacts = serde_json::from_slice(&tail[4..4 + size]).unwrap();
+    assert!(old.raw);
+    assert_eq!(old.as_shot_temp, info.as_shot_temp);
+    assert_eq!(old.lens.warp, lens.warp);
+    assert!(old.lens.vignette.map(|v| v.k).is_none());
+    let mut facts: serde_json::Value = serde_json::from_slice(&tail[4..4 + size]).unwrap();
+    facts["lens_attenuation"] = serde_json::json!({"unknown": true});
+    let intact: SmartFacts = serde_json::from_value(facts).unwrap();
+    assert!(intact.raw && intact.lens_attenuation.is_none());
+    assert_eq!(intact.lens.unwrap().warp, lens.warp);
+}
+
+#[test]
+fn proxy_keeps_source_facts_at_its_matte_limit_and_refuses_more() {
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let info = |count| {
+        let mut mattes = Mattes::default();
+        for _ in 0..count {
+            mattes.push(MatteKind::Person, Image { width: 1, height: 1, data: vec![255] });
+        }
+        SourceInfo { raw: true, as_shot_temp: 4200.0, mattes: Some(std::sync::Arc::new(mattes)), ..Default::default() }
+    };
+    let bytes = encode(&img, Some(&info(MAX_STORED_MATTES))).unwrap();
+    let (_, _, stored) = decode(&bytes).unwrap();
+    let stored = stored.expect("a proxy at the limit retains its source facts");
+    assert_eq!(stored.as_shot_temp, 4200.0);
+    assert_eq!(stored.mattes.unwrap().iter().count(), MAX_STORED_MATTES);
+    let error = encode(&img, Some(&info(MAX_STORED_MATTES + 1))).unwrap_err();
+    assert!(error.contains("semantic mattes"), "{error}");
+}
+
+#[test]
 fn roundtrip_keeps_the_picture() {
     let img = lightcraft_scenes::demo_library()[0].render(160, 100);
     let (back, tone, _) = decode(&encode(&img, None).unwrap()).unwrap();
@@ -344,15 +404,19 @@ fn a_proxy_from_the_previous_look_version_is_stale() {
     let path = dir.join("p.lcsp");
     std::fs::write(&path, &bytes).unwrap();
     assert!(!is_stale(&path), "this build's own proxy is up to date");
-    // a proxy fitted at the previous look version, with no profile for the camera, is rebuilt
-    let mut older = head.as_object().cloned().unwrap_or_default();
-    older.insert(LOOK_FIELD.to_owned(), serde_json::json!(13));
-    let mut old = MAGIC.to_vec();
-    old.extend_from_slice(serde_json::Value::Object(older).to_string().as_bytes());
-    old.extend_from_slice(&bytes[nl..]);
-    std::fs::write(&path, &old).unwrap();
-    assert!(is_valid(&path), "the previous look version keeps the file readable");
-    assert!(is_stale(&path), "a proxy from the previous look version is rebuilt");
+    // Look 27 already recorded the lens identity, but did not align CR3 fits with lens geometry.
+    // Like the earlier proxies, it remains readable offline and is rebuilt from the online original.
+    for version in [13, 14, 27] {
+        let mut older = head.clone();
+        older[LOOK_FIELD] = serde_json::json!(version);
+        let mut old = MAGIC.to_vec();
+        old.extend_from_slice(older.to_string().as_bytes());
+        old.extend_from_slice(&bytes[nl..]);
+        std::fs::write(&path, &old).unwrap();
+        assert!(is_valid(&path), "look {version} remains readable");
+        assert!(is_stale(&path), "look {version} is rebuilt");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -367,6 +431,7 @@ fn a_proxy_from_an_older_encode_is_stale() {
     let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
     let head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
     assert_eq!(head[ENC_FIELD].as_u64(), Some(ENCODE_VERSION));
+    assert_eq!(head[SOURCE_FIELD].as_u64(), Some(u64::from(SOURCE_VERSION)));
     let mut older = head.as_object().cloned().unwrap_or_default();
     older.remove(ENC_FIELD);
     let mut old = MAGIC.to_vec();
@@ -382,4 +447,438 @@ fn a_proxy_from_an_older_encode_is_stale() {
     std::fs::write(dir.join(LOOK_MARKER), "99\n").unwrap();
     assert!(!look_checked(&dir), "a look-only marker is not enough to skip the rebuild");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn proraw_tone_travels_with_the_proxy() {
+    use lightcraft_develop::{DevelopSettings, Process};
+    use lightcraft_pipeline::proraw::{PRORAW_TONE_KNOTS, ProRawTone};
+    use lightcraft_pipeline::tone::CameraTone;
+    use lightcraft_pipeline::{RenderRequest, render};
+
+    let knots = (0..PRORAW_TONE_KNOTS).map(|i| {
+        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / (PRORAW_TONE_KNOTS - 1) as f32);
+        [x, (x / (x + 0.1)).min(0.999)]
+    });
+    let tone = ProRawTone::new(knots.collect(), -0.3, Some(-4.0)).unwrap();
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let camera_tone = CameraTone::new(std::array::from_fn(|i| {
+        let x = 2f32.powf(-12.0 + 12.0 * i as f32 / 31.0);
+        [x, 0.98 * x.sqrt()]
+    }))
+    .unwrap();
+    let info = SourceInfo { raw: true, camera_tone: Some(camera_tone), proraw: Some(std::sync::Arc::new(tone.clone())), ..Default::default() };
+    let bytes = encode(&img, Some(&info)).unwrap();
+    let back = decode(&bytes).unwrap().2.expect("the facts are read back");
+    assert_eq!(back.proraw.as_deref(), Some(&tone));
+    let v17 = DevelopSettings { process: Process::V17.version(), ..Default::default() };
+    assert!(lightcraft_pipeline::proraw::active(&v17, &back).is_some());
+
+    // A v3 proxy predates the curve field. V17 keeps the V16 rendering when the field is missing.
+    let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
+    let tail = head["tail"].as_u64().unwrap() as usize;
+    let t = &bytes[bytes.len() - tail..];
+    let n = u32::from_le_bytes(t[..4].try_into().unwrap()) as usize;
+    let mut facts: serde_json::Value = serde_json::from_slice(&t[4..4 + n]).unwrap();
+    assert!(facts.as_object_mut().unwrap().remove("proraw").is_some());
+    let rewrite = |head: &serde_json::Value, facts: &serde_json::Value| {
+        let facts = facts.to_string().into_bytes();
+        let mut new_tail = (facts.len() as u32).to_le_bytes().to_vec();
+        new_tail.extend_from_slice(&facts);
+        new_tail.extend_from_slice(&t[4 + n..]);
+        let mut head = head.clone();
+        head["tail"] = serde_json::json!(new_tail.len());
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(head.to_string().as_bytes());
+        out.extend_from_slice(&bytes[nl..bytes.len() - tail]);
+        out.extend_from_slice(&new_tail);
+        out
+    };
+    let mut v3_head = head.clone();
+    v3_head[ENC_FIELD] = serde_json::json!(3);
+    let old = rewrite(&v3_head, &facts);
+    let (pixels, _, back) = decode(&old).unwrap();
+    let back = back.expect("the older facts are still read");
+    assert!(back.raw && back.proraw.is_none());
+    assert_eq!(back.camera_tone, Some(camera_tone));
+    assert!(lightcraft_pipeline::proraw::active(&v17, &back).is_none());
+    let v16 = DevelopSettings { process: Process::V16.version(), ..v17.clone() };
+    let req = RenderRequest::fit(pixels.width, pixels.height);
+    assert_eq!(render(&pixels, &back, &v17, &req).image.data, render(&pixels, &back, &v16, &req).image.data);
+
+    // An invalid curve field is ignored instead of dropping the rest of the stored facts.
+    facts["proraw"] = serde_json::json!({"knots": [], "baseline_ev": 0.0, "key": null});
+    let damaged = rewrite(&head, &facts);
+    let back = decode(&damaged).unwrap().2.expect("valid facts survive an invalid proraw field");
+    assert!(back.raw && back.proraw.is_none());
+    assert_eq!(back.camera_tone, Some(camera_tone));
+}
+
+/// A lens database changes the geometry used to align the fitted camera look, although the fit
+/// algorithm version stays the same. Keep these checks independent of process-global environment.
+#[test]
+fn lens_database_changes_rebuild_fitted_smart_previews_and_scan_markers() {
+    let fit = u64::from(crate::camera_preview::LOOK_VERSION);
+    let mut head = serde_json::json!({LOOK_FIELD: fit, ENC_FIELD: ENCODE_VERSION, LENS_FIELD: 123});
+    assert!(!header_is_stale(&head, true, 123));
+    for next_db in [0, 456] {
+        assert!(header_is_stale(&head, true, next_db), "removing or replacing the database rebuilds fitted pixels");
+        assert!(!header_is_stale(&head, false, next_db), "non-fitted photos do not depend on lens alignment");
+        assert!(!marker_is_current(&[fit, ENCODE_VERSION, 123], next_db), "the folder must be scanned again");
+    }
+    assert!(marker_is_current(&[fit, ENCODE_VERSION, 123], 123));
+    head.as_object_mut().unwrap().remove(LENS_FIELD);
+    assert!(header_is_stale(&head, true, 123), "adding a database rebuilds legacy fits");
+    assert!(header_is_stale(&head, true, 0), "a legacy fit may have used a database that is no longer installed");
+    head[LENS_FIELD] = serde_json::json!(0);
+    assert!(!header_is_stale(&head, true, 0), "an explicit no-database identity remains valid");
+    assert!(!marker_is_current(&[fit, ENCODE_VERSION], 123), "old markers require a new scan");
+    for field in [LOOK_FIELD, ENC_FIELD] {
+        let mut newer = head.clone();
+        newer[field] = serde_json::json!(newer[field].as_u64().unwrap() + 1);
+        assert!(!header_is_stale(&newer, true, 123), "a different database does not downgrade newer proxies");
+    }
+    assert!(!marker_is_current(&[fit + 1, ENCODE_VERSION, 456], 123));
+    assert!(marker_is_current(&[fit + 1, ENCODE_VERSION, 456], 456));
+    assert!(!marker_is_current(&[fit, ENCODE_VERSION + 1, 456], 123));
+}
+
+#[test]
+fn smart_preview_from_another_database_stays_decodable_offline() {
+    let image = lightcraft_scenes::demo_library()[0].render(64, 40);
+    let bytes = encode(&image, None).unwrap();
+    let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let mut head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
+    head[LENS_FIELD] = serde_json::json!(crate::lens_profiles::cache_key().wrapping_add(1));
+    let mut changed = MAGIC.to_vec();
+    changed.extend_from_slice(head.to_string().as_bytes());
+    changed.extend_from_slice(&bytes[nl..]);
+    let dir = temp("lens-database-offline");
+    let path = dir.join("old.lcsp");
+    std::fs::write(&path, &changed).unwrap();
+    assert!(is_stale_for(&path, true), "the public disk check compares the current lens identity");
+    assert!(!is_stale_for(&path, false), "non-fitted photos do not depend on the lens database");
+    assert!(is_valid(&path), "staleness does not invalidate the offline copy");
+    let decoded = load(&path).unwrap();
+    assert!(decoded.from_proxy);
+    assert_eq!((decoded.image.width, decoded.image.height), (image.width, image.height));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explicit_lens_identity_is_kept_by_encoder_and_scan_marker() {
+    let dir = temp("captured-lens");
+    let image = Rgb32f::new(16, 16);
+    let captured = crate::lens_profiles::cache_key().wrapping_add(1);
+    let bytes = encode_with_lens_key(&image, None, captured).unwrap();
+    let start = MAGIC.len();
+    let end = start + bytes[start..].iter().position(|b| *b == b'\n').unwrap();
+    let head: serde_json::Value = serde_json::from_slice(&bytes[start..end]).unwrap();
+    assert_eq!(head[LENS_FIELD], serde_json::json!(captured), "encoding must not read a later identity");
+    mark_look_checked_with_lens_key(&dir, captured).unwrap();
+    assert!(marker_is_current(&marker(&dir, LOOK_MARKER), captured));
+    assert!(!look_checked(&dir), "a captured older identity does not mark the current database checked");
+
+    let future_fit = u64::from(crate::camera_preview::LOOK_VERSION) + 1;
+    std::fs::write(dir.join(LOOK_MARKER), format!("{future_fit} {ENCODE_VERSION} 42 99\n")).unwrap();
+    mark_look_checked_with_lens_key(&dir, captured).unwrap();
+    assert_eq!(marker(&dir, LOOK_MARKER), [future_fit, ENCODE_VERSION, 42, 99]);
+    assert!(!look_checked(&dir), "a newer version cannot cover the current lens identity");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The original bytes stay the same when a decoder's interpretation changes.
+#[test]
+fn raw_proxy_names_distinguish_sensor_and_preview_pixels() {
+    use lightcraft_catalog::{PhotoId, Source};
+    for format in ["DNG", "NEF", "ORF"] {
+        let mut sensor = Photo::new(PhotoId(1), Source::File { path: "photo.raw".into() }, "photo.raw", format, 8, 8, "");
+        sensor.kind = lightcraft_catalog::MediaKind::Raw;
+        let mut preview = sensor.clone();
+        preview.preview_only = Some("old decoder".into());
+        assert_eq!(crate::media::content_key(&sensor), crate::media::content_key(&preview));
+        assert_ne!(file_name(&sensor), file_name(&preview), "{format}: the two interpretations must never overwrite each other");
+    }
+}
+
+#[test]
+fn legacy_raw_proxies_require_matching_recorded_interpretation() {
+    use lightcraft_catalog::{PhotoId, Source};
+    for expected in [false, true] {
+        for recorded in [None, Some(false), Some(true)] {
+            let dir = crate::tests::TestDir::new(&format!("raw-legacy-{expected}-{recorded:?}"));
+            let mut photo =
+                Photo::new(PhotoId(1), Source::File { path: dir.join("offline.dng").to_string_lossy().into() }, "offline.dng", "DNG", 8, 8, "");
+            photo.kind = lightcraft_catalog::MediaKind::Raw;
+            photo.preview_only = (!expected).then(|| "old decoder".into());
+            let hash = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(&photo)).finish();
+            let old = dir.join(format!("{:032x}.lcsp", hash.0));
+            let info = recorded.map(|raw| SourceInfo { raw, ..Default::default() });
+            let bytes = encode(&Rgb32f::filled(8, 8, [0.2; 3]), info.as_ref()).unwrap();
+            std::fs::write(&old, &bytes).unwrap();
+            assert!(file_path(&dir, &photo).exists(), "retention still sees the legacy file");
+            let mut media = crate::media::MediaCache::default();
+            media.smart_dir = Some(dir.to_path_buf());
+            let source = media.source_ref(&photo, crate::media::SourceLevel::Preview).load_source();
+            assert_eq!(source.is_ok(), recorded == Some(expected), "expected={expected}, recorded={recorded:?}");
+            assert_eq!(std::fs::read(&old).unwrap(), bytes, "incompatible legacy data stays on disk");
+        }
+    }
+}
+
+#[test]
+fn ordinary_jpeg_legacy_proxy_without_facts_remains_usable() {
+    use lightcraft_catalog::{PhotoId, Source};
+    let dir = crate::tests::TestDir::new("jpeg-legacy-no-facts");
+    let photo = Photo::new(PhotoId(1), Source::File { path: dir.join("offline.jpg").to_string_lossy().into() }, "offline.jpg", "JPEG", 8, 8, "");
+    let hash = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(&photo)).finish();
+    let old = dir.join(format!("{:032x}.lcsp", hash.0));
+    let bytes = encode(&Rgb32f::filled(8, 8, [0.2; 3]), None).unwrap();
+    std::fs::write(&old, &bytes).unwrap();
+    assert_eq!(file_name(&photo), old.file_name().unwrap().to_string_lossy());
+    assert_eq!(file_path(&dir, &photo), old);
+    let mut media = crate::media::MediaCache::default();
+    media.smart_dir = Some(dir.to_path_buf());
+    let source = media.source_ref(&photo, crate::media::SourceLevel::Preview).load_source().unwrap();
+    assert!(source.from_proxy);
+    assert!(source.info.is_none());
+}
+
+#[test]
+fn folder_marker_replaces_lens_fingerprints_in_either_direction_and_preserves_newer_provenance() {
+    let dir = temp("lens-marker-upgrade");
+    let fit = u64::from(crate::camera_preview::LOOK_VERSION);
+    let enc = ENCODE_VERSION;
+    for (look, encoding, old_key, expected_key) in [(fit, enc, 2, 5), (fit, enc, 99, 5), (fit, enc + 1, 99, 99)] {
+        std::fs::write(dir.join(LOOK_MARKER), format!("{look} {encoding} {old_key} 71")).unwrap();
+        mark_look_checked_with_lens_key(&dir, 5).unwrap();
+        assert_eq!(marker(&dir, LOOK_MARKER), [look, encoding, expected_key, 71]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_scan_cannot_clear_pending_behind_a_newer_marker_for_another_database() {
+    let dir = temp("lens-marker-pending");
+    let fit = u64::from(crate::camera_preview::LOOK_VERSION);
+    let key = crate::lens_profiles::cache_key();
+    let other_key = key.wrapping_add(1);
+    std::fs::write(dir.join(LOOK_MARKER), format!("{} {ENCODE_VERSION} {key} 71", fit + 1)).unwrap();
+    assert!(look_checked(&dir));
+
+    invalidate_look_check_for_write(&dir, other_key).unwrap();
+    mark_look_checked_with_lens_key(&dir, other_key).unwrap();
+    assert_eq!(marker(&dir, LOOK_MARKER), [fit + 1, ENCODE_VERSION, key, 71]);
+    assert!(!look_checked(&dir), "newer provenance for this key cannot cover a later write under a different key");
+
+    mark_look_checked_with_lens_key(&dir, key).unwrap();
+    assert!(look_checked(&dir), "a stable scan with the recorded key clears pending");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A tail holding more mattes than any real preview is not trusted; a normal count is.
+#[test]
+fn a_tail_with_too_many_mattes_is_not_trusted() {
+    let img = lightcraft_scenes::demo_library()[0].render(32, 20);
+    let mut mattes = Mattes::default();
+    for _ in 0..MAX_STORED_MATTES {
+        mattes.push(MatteKind::Sky, Image { width: 1, height: 1, data: vec![255] });
+    }
+    let info = SourceInfo { mattes: Some(std::sync::Arc::new(mattes)), ..Default::default() };
+    let bytes = encode(&img, Some(&info)).unwrap();
+    assert!(decode(&bytes).unwrap().2.is_some_and(|i| i.mattes.is_some()));
+
+    // the encoder refuses a 65th matte, so add one to the stored tail by hand
+    let nl = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let mut head: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..nl]).unwrap();
+    let tail_len = usize::try_from(head["tail"].as_u64().unwrap()).unwrap();
+    let tail = &bytes[bytes.len() - tail_len..];
+    let n = u32::from_le_bytes(tail[..4].try_into().unwrap()) as usize;
+    let mut facts: serde_json::Value = serde_json::from_slice(&tail[4..4 + n]).unwrap();
+    let kind = facts["mattes"][0]["kind"].clone();
+    facts["mattes"].as_array_mut().unwrap().push(serde_json::json!({ "kind": kind, "w": 1, "h": 1, "len": 1 }));
+    let facts = facts.to_string().into_bytes();
+    let mut new_tail = u32::try_from(facts.len()).unwrap().to_le_bytes().to_vec();
+    new_tail.extend_from_slice(&facts);
+    new_tail.extend_from_slice(&tail[4 + n..]);
+    new_tail.push(255);
+    head["tail"] = serde_json::json!(new_tail.len());
+    let mut over = MAGIC.to_vec();
+    over.extend_from_slice(head.to_string().as_bytes());
+    over.extend_from_slice(&bytes[nl..bytes.len() - tail_len]);
+    over.extend_from_slice(&new_tail);
+    assert!(decode(&over).is_err(), "a tail with more than the limit of mattes is not trusted");
+}
+
+#[test]
+fn local_cleanup_retains_incompatible_legacy_proxy_records() {
+    use lightcraft_catalog::{MediaKind, Op, PhotoId, Source};
+    for age_based in [false, true] {
+        for sharded in [false, true] {
+            let dir = temp(&format!("local-retain-{age_based}-{sharded}"));
+            let mut s = crate::Session::new();
+            s.source = crate::LibrarySource::Missing;
+            s.clock = Box::new(|| "2030-01-01T00:00:00".into());
+            s.media.smart_dir = Some(dir.join("proxies"));
+            for id in [PhotoId(1), PhotoId(2)] {
+                let name = format!("missing-{}.orf", id.0);
+                let mut photo = Photo::new(id, Source::File { path: dir.join(&name).to_string_lossy().into() }, &name, "ORF", 8, 8, "");
+                photo.kind = MediaKind::Raw;
+                photo.local = true;
+                photo.set_local_baseline();
+                s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            }
+            s.catalog.apply(Op::SetBrowsed { folder: dir.to_string_lossy().into(), at: Some("2000-01-01T00:00:00".into()) }).unwrap();
+            let photo = s.catalog.photo(PhotoId(1)).unwrap();
+            let hash = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(photo)).finish();
+            let name = format!("{:032x}.lcsp", hash.0);
+            let proxies = s.media.smart_dir.as_ref().unwrap();
+            let legacy = if sharded { shard(proxies, &name) } else { proxies.join(&name) };
+            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+            let bytes = encode(&Rgb32f::filled(8, 8, [0.2; 3]), None).unwrap();
+            std::fs::write(&legacy, &bytes).unwrap();
+            assert!(PreviewPath::new(proxies, photo).load_with_path().is_err(), "unknown raw facts are not usable");
+            assert!(s.selection.ids.is_empty() && s.selection.active.is_none() && s.undo.is_empty());
+            if age_based {
+                assert_eq!(s.forget_local(false, Some(30)).evict, vec![PhotoId(2)]);
+            } else {
+                assert_eq!(s.forget_gone_from(&dir.to_string_lossy(), false, &[]), 1);
+            }
+            assert!(s.catalog.photo(PhotoId(1)).is_some(), "the only remaining image keeps its Local record");
+            assert!(s.catalog.photo(PhotoId(2)).is_none(), "an otherwise identical unheld record is forgotten");
+            assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_hostile_facts_length_cannot_establish_raw_compatibility() {
+    use lightcraft_catalog::{MediaKind, PhotoId, Source};
+    let dir = crate::tests::TestDir::new("facts-length");
+    let mut photo = Photo::new(PhotoId(1), Source::File { path: dir.join("missing.dng").to_string_lossy().into() }, "missing.dng", "DNG", 8, 8, "");
+    photo.kind = MediaKind::Raw;
+    let path = sharded_file_path(&dir, &photo);
+    let mut bytes = encode(&Rgb32f::filled(8, 8, [0.2; 3]), Some(&SourceInfo { raw: true, ..Default::default() })).unwrap();
+    let end = MAGIC.len() + bytes[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+    let header: serde_json::Value = serde_json::from_slice(&bytes[MAGIC.len()..end]).unwrap();
+    let tail = bytes.len() - header["tail"].as_u64().unwrap() as usize;
+    bytes[tail..tail + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(is_valid(&path), "the JPEG framing remains complete");
+    assert!(decode(&bytes).is_err());
+    assert!(PreviewPath::new(&dir, &photo).load_with_path().is_err());
+}
+
+#[test]
+fn sensor_orf_legacy_files_are_retained_without_reusing_withdrawn_pixels() {
+    use lightcraft_catalog::{MediaKind, PhotoId, Source};
+    for sensor in [false, true] {
+        for flat in [false, true] {
+            let dir = temp(&format!("orf-legacy-writer-{sensor}-{flat}"));
+            let mut photo =
+                Photo::new(PhotoId(1), Source::File { path: dir.join("offline.orf").to_string_lossy().into() }, "offline.orf", "ORF", 8, 8, "");
+            photo.kind = MediaKind::Raw;
+            photo.preview_only = (!sensor).then(|| "old decoder".into());
+            let hash = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(&photo)).finish();
+            let name = format!("{:032x}.lcsp", hash.0);
+            let legacy = if flat { dir.join(&name) } else { shard(&dir, &name) };
+            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+            let info = SourceInfo { raw: sensor, ..Default::default() };
+            let bytes = encode(&Rgb32f::filled(8, 8, [0.2; 3]), Some(&info)).unwrap();
+            std::fs::write(&legacy, &bytes).unwrap();
+            assert!(PreviewPath::new(&dir, &photo).candidates().contains(&legacy), "retention inventories every old file");
+            assert_eq!(file_path(&dir, &photo), legacy);
+            let mut media = crate::media::MediaCache::default();
+            media.smart_dir = Some(dir.clone());
+            let source = media.source_ref(&photo, crate::media::SourceLevel::Preview).load_source();
+            assert_eq!(source.is_ok(), !sensor, "raw=true cannot prove which old ORF decoder wrote the pixels");
+            assert_eq!(media.smart_availability.exists(&dir, &photo), !sensor);
+            if let Err(error) = source {
+                assert!(error.contains("reconnect") && error.contains("Build Smart Previews"), "{error}");
+            }
+            assert_eq!(std::fs::read(&legacy).unwrap(), bytes);
+            let current = sharded_file_path(&dir, &photo);
+            std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+            std::fs::write(&current, &bytes).unwrap();
+            let source = media.source_ref(&photo, crate::media::SourceLevel::Preview).load_source().unwrap();
+            assert_eq!(source.info.unwrap().raw, sensor, "this decoder's explicit identity remains usable offline");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+#[test]
+fn orf_render_identity_excludes_the_withdrawn_decoder_without_changing_content() {
+    use lightcraft_catalog::{MediaKind, PhotoId, Source};
+    let mut photo = Photo::new(PhotoId(1), Source::File { path: "sensor.orf".into() }, "sensor.orf", "ORF", 8, 8, "");
+    photo.kind = MediaKind::Raw;
+    let old = lightcraft_preview::Hasher128::new().str("orf-withdrawal-v1").u64(0).finish();
+    let old = ((old.0 as u64) ^ ((old.0 >> 64) as u64)) | 1;
+    assert_ne!(crate::media::decoder_key(&photo), old);
+    let content = crate::media::content_key(&photo);
+    let sensor = crate::media::decoder_key(&photo);
+    photo.preview_only = Some("previous decoder".into());
+    assert_ne!(crate::media::decoder_key(&photo), sensor);
+    assert_eq!(crate::media::content_key(&photo), content);
+}
+
+#[test]
+fn review_retention_only_orf_proxy_does_not_hide_a_reconnected_original() {
+    use lightcraft_catalog::{MediaKind, PhotoId, Source};
+    let dir = temp("orf-reconnected-retention");
+    let original = dir.join("original.orf");
+    std::fs::write(&original, b"reconnected original").unwrap();
+    let mut photo = Photo::new(PhotoId(1), Source::File { path: original.to_string_lossy().into() }, "original.orf", "ORF", 8, 8, "");
+    photo.kind = MediaKind::Raw;
+    let hash = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(&photo)).finish();
+    let legacy = dir.join(format!("{:032x}.lcsp", hash.0));
+    let bytes = encode(&Rgb32f::filled(8, 8, [0.2; 3]), Some(&SourceInfo { raw: true, ..Default::default() })).unwrap();
+    std::fs::write(&legacy, &bytes).unwrap();
+    let mut media = crate::media::MediaCache::default();
+    media.smart_dir = Some(dir.clone());
+    let stale = original.to_string_lossy().to_string();
+    media.availability.set_probe(Arc::new(move |p| p != stale && std::path::Path::new(p).exists()));
+    media.file_loader = Some(Arc::new(|_, _, _| Ok((Rgb32f::filled(8, 8, [0.4; 3]), SourceInfo { raw: true, ..Default::default() }))));
+    let source = media.source_ref(&photo, crate::media::SourceLevel::Preview).load_source().unwrap();
+    assert!(!source.from_proxy && source.info.unwrap().raw);
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes, "retention still preserves the old writer's file");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn followup_incompatible_dng_proxy_does_not_hide_a_reconnected_original() {
+    reconnected_dng_proxy(false);
+}
+
+#[test]
+fn followup_compatible_dng_proxy_keeps_the_offline_smart_route() {
+    reconnected_dng_proxy(true);
+}
+
+fn reconnected_dng_proxy(compatible: bool) {
+    use lightcraft_catalog::{MediaKind, PhotoId, Source};
+    let dir = temp(&format!("dng-reconnected-compatibility-{compatible}"));
+    let original = dir.join("original.dng");
+    std::fs::write(&original, b"reconnected original").unwrap();
+    let mut photo = Photo::new(PhotoId(1), Source::File { path: original.to_string_lossy().into() }, "original.dng", "DNG", 8, 8, "");
+    photo.kind = MediaKind::Raw;
+    let hash = lightcraft_preview::Hasher128::new().str(&crate::media::content_key(&photo)).finish();
+    let legacy = dir.join(format!("{:032x}.lcsp", hash.0));
+    let bytes = encode(&Rgb32f::filled(8, 8, [0.2; 3]), Some(&SourceInfo { raw: compatible, ..Default::default() })).unwrap();
+    std::fs::write(&legacy, &bytes).unwrap();
+    let mut media = crate::media::MediaCache::default();
+    media.smart_dir = Some(dir.clone());
+    let stale = original.to_string_lossy().to_string();
+    media.availability.set_probe(Arc::new(move |p| p != stale && std::path::Path::new(p).exists()));
+    media.file_loader = Some(Arc::new(|_, _, _| Ok((Rgb32f::filled(8, 8, [0.4; 3]), SourceInfo { raw: true, ..Default::default() }))));
+    let route = media.source_ref(&photo, crate::media::SourceLevel::Preview);
+    assert_eq!(matches!(&route, crate::media::SourceRef::Smart { .. }), compatible);
+    let source = route.load_source().unwrap();
+    assert_eq!(source.from_proxy, compatible);
+    assert!(source.info.unwrap().raw);
+    assert_eq!(std::fs::read(&legacy).unwrap(), bytes, "routing does not discard retained data");
+    std::fs::remove_dir_all(dir).unwrap();
 }

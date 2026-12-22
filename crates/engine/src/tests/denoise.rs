@@ -56,7 +56,7 @@ fn dim_loader(runs: &Arc<AtomicUsize>) -> Loader {
     Arc::new(move |_, _| Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>))
 }
 
-fn manifest(id: &str) -> DenoiserManifest {
+pub(crate) fn manifest(id: &str) -> DenoiserManifest {
     DenoiserManifest {
         id: id.into(),
         name: "Stand-in".into(),
@@ -86,6 +86,9 @@ fn model_files(dir: &Path, id: &str) -> PathBuf {
 fn model_installation_keeps_the_frame_pump_responsive_and_reuses_the_loaded_model() {
     use std::sync::{Mutex, mpsc};
     use std::time::Duration;
+    // How long either side waits for the other: an upper bound only (a passing run takes milliseconds), long
+    // enough for the install thread to be scheduled on a machine running every test binary at once (#4502)
+    const WAIT: Duration = Duration::from_secs(30);
     let mut x = setup("background-install", false);
     let path = model_files(&x.dir, "stand-in");
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -97,7 +100,7 @@ fn model_installation_keeps_the_frame_pump_responsive_and_reuses_the_loaded_mode
     x.s.denoise.loader = Arc::new(move |_, _| {
         worker_loads.fetch_add(1, Ordering::Relaxed);
         entered_tx.send(()).map_err(|e| e.to_string())?;
-        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(3)).map_err(|e| e.to_string())?;
+        release_rx.lock().unwrap().recv_timeout(WAIT).map_err(|e| e.to_string())?;
         Ok(Arc::new(Dim { runs: runs.clone() }))
     });
     let info = x.s.execute("denoise.models.inspect", &json!({"path": path})).unwrap();
@@ -105,7 +108,7 @@ fn model_installation_keeps_the_frame_pump_responsive_and_reuses_the_loaded_mode
     assert_eq!(loads.load(Ordering::Relaxed), 0, "showing terms never executes the model");
     let r = x.s.execute("denoise.models.install", &json!({"path": path, "acknowledged": true, "background": true})).unwrap();
     assert_eq!(r["started"], "local-install");
-    entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    entered_rx.recv_timeout(WAIT).unwrap();
     // The loader is blocked: the frame pump must still return, reporting installation in progress.
     let state = x.s.execute("denoise.models.downloads", &json!({})).unwrap();
     assert_eq!(state["downloads"][0]["state"], "installing");
@@ -113,7 +116,8 @@ fn model_installation_keeps_the_frame_pump_responsive_and_reuses_the_loaded_mode
     assert_eq!(x.s.execute("denoise.status", &json!({})).unwrap()["model"]["id"], "builtin");
     assert!(x.s.execute("denoise.models.install", &json!({"path": path, "acknowledged": true, "background": true})).is_err());
     release_tx.send(()).unwrap();
-    for _ in 0..600 {
+    let deadline = std::time::Instant::now() + WAIT;
+    while std::time::Instant::now() < deadline {
         let v = x.s.execute("denoise.models.downloads", &json!({})).unwrap();
         if v["downloads"][0]["state"] == "installed" {
             break;
@@ -126,6 +130,118 @@ fn model_installation_keeps_the_frame_pump_responsive_and_reuses_the_loaded_mode
     assert_eq!(loads.load(Ordering::Relaxed), 1);
     drop(x.s);
     let _ = std::fs::remove_dir_all(x.dir);
+}
+
+fn select_during_download_install(tag: &str, initial: Option<&str>, selection: Option<&str>, expected: &str) {
+    use crate::model_download::State;
+
+    let mut x = setup(tag, true);
+    let select = |s: &mut Session, id: Option<&str>| {
+        let reply = s.execute("denoise.models.select", &json!({"id": id})).unwrap();
+        assert_eq!(reply["model"], json!(id));
+    };
+    select(&mut x.s, initial);
+    let path = model_files(&x.dir, "downloaded");
+    let approved = approved_download(&path, "downloaded");
+    x.s.denoise.downloads.set_outcome("downloaded", State::Done { path, approved });
+    let started = x.s.execute("denoise.models.downloads", &json!({})).unwrap();
+    assert_eq!(started["downloads"][0]["state"], "installing");
+
+    // Only the next pump can process the worker's result, so the selection changes first.
+    select(&mut x.s, selection);
+    let done = wait_for_download_install(&mut x.s);
+    assert_eq!(done["state"], "installed", "{done}");
+    assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], expected);
+
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+fn approved_download(path: &Path, id: &str) -> Arc<crate::model_download::ApprovedDownload> {
+    let bytes = std::fs::read(path).unwrap();
+    Arc::new(crate::model_download::approved_fixture(id, &bytes))
+}
+
+#[test]
+fn the_download_worker_uses_the_approved_manifest_even_with_a_sidecar() {
+    use crate::model_download::State;
+
+    let mut x = setup("approved-download", false);
+    let path = model_files(&x.dir, "local-import-only");
+    let approved = approved_download(&path, "approved");
+    let expected = approved.clone();
+    let loader = x.s.denoise.loader.clone();
+    x.s.denoise.loader = Arc::new(move |path, manifest| {
+        assert_eq!(manifest, &expected.manifest);
+        loader(path, manifest)
+    });
+    x.s.denoise.downloads.set_outcome("approved", State::Done { path, approved: approved.clone() });
+    let done = wait_for_download_install(&mut x.s);
+    assert_eq!(done["state"], "installed", "{done}");
+    let result = x.s.execute("denoise.models.list", &json!({})).unwrap();
+    let installed = result["models"].as_array().unwrap().iter().find(|row| row["installed"] == true).unwrap();
+    assert_eq!(installed["id"], approved.manifest.id);
+    assert_eq!(installed["licence"], json!(approved.manifest.licence));
+    assert_eq!(installed["accepted"]["sha256"], approved.spec.sha256);
+    assert!(!x.dir.join("denoise-models/local-import-only").exists());
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn the_download_worker_rejects_replaced_bytes_or_a_different_id_before_loading() {
+    use crate::model_download::State;
+
+    for (job_id, changed, expected) in [("approved", true, "SHA-256"), ("other-id", false, "model ID")] {
+        let mut x = setup(job_id, true);
+        let path = model_files(&x.dir, "local-import-only");
+        let approved = approved_download(&path, "approved");
+        if changed {
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+        }
+        let loads = Arc::new(AtomicUsize::new(0));
+        let worker_loads = loads.clone();
+        x.s.denoise.loader = Arc::new(move |_, _| {
+            worker_loads.fetch_add(1, Ordering::Relaxed);
+            Err("the worker loaded a rejected file".into())
+        });
+        x.s.denoise.downloads.set_outcome(job_id, State::Done { path, approved });
+        let done = wait_for_download_install(&mut x.s);
+        assert_eq!(done["state"], "failed", "{done}");
+        assert!(done.to_string().contains(expected), "{done}");
+        assert_eq!(loads.load(Ordering::Relaxed), 0);
+        assert_eq!(x.s.execute("denoise.models.list", &json!({})).unwrap()["model"], "stand-in");
+        for id in ["approved", "local-import-only", "other-id"] {
+            assert!(!x.dir.join("denoise-models").join(id).exists());
+        }
+        drop(x.s);
+        let _ = std::fs::remove_dir_all(x.dir);
+    }
+}
+
+fn wait_for_download_install(s: &mut Session) -> Value {
+    let deadline = std::time::Instant::now() + denoise_ready_timeout();
+    loop {
+        let status = s.execute("denoise.models.downloads", &json!({})).unwrap();
+        let download = &status["downloads"][0];
+        match download["state"].as_str() {
+            Some("installed" | "failed") => return download.clone(),
+            Some("installing") if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => panic!("download did not finish installation: {status}"),
+        }
+    }
+}
+
+#[test]
+fn download_activation_keeps_a_default_selected_during_installation() {
+    select_during_download_install("select-during-download", None, Some("stand-in"), "stand-in");
+}
+
+#[test]
+fn download_activation_chooses_the_download_when_the_default_is_cleared_during_installation() {
+    select_during_download_install("clear-during-download", Some("stand-in"), None, "downloaded");
 }
 
 #[test]
@@ -156,10 +272,15 @@ struct Setup {
 
 /// A session with a library on disk holding one raw photo, and the stand-in model installed and chosen.
 fn setup(tag: &str, with_model: bool) -> Setup {
+    setup_with(tag, with_model, ramp_dng(192, 160, "RGGB"))
+}
+
+/// [`setup`] with the raw file `dng`.
+fn setup_with(tag: &str, with_model: bool, dng: Vec<u8>) -> Setup {
     let dir = temp_dir(tag);
     let originals = dir.join("originals");
     std::fs::create_dir_all(&originals).unwrap();
-    std::fs::write(originals.join("ramp.dng"), ramp_dng(192, 160, "RGGB")).unwrap();
+    std::fs::write(originals.join("ramp.dng"), dng).unwrap();
     let runs = Arc::new(AtomicUsize::new(0));
     let mut s = Session::new().with_fs();
     s.open_library(dir.join("library"), false).unwrap();
@@ -220,6 +341,129 @@ fn set_amount(s: &mut Session, amount: f64) {
 }
 
 #[test]
+fn capturing_the_legacy_model_leaves_unreadable_settings_intact() {
+    let dir = temp_dir("denoise-invalid-settings");
+    let path = dir.join("settings.json");
+    let check_error = || {
+        let error = crate::denoise::capture_legacy_pin(Some(&dir)).unwrap_err();
+        assert!(error.contains(path.to_string_lossy().as_ref()), "{error}");
+        assert!(error.contains("backup") && error.contains("rename") && error.contains("built-in denoiser"), "{error}");
+    };
+    for bytes in [b"{broken".to_vec(), b"{\"model\":7}".to_vec(), vec![b' '; 4097]] {
+        std::fs::write(&path, &bytes).unwrap();
+        check_error();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+    // A directory in place of the file causes an I/O error even when the test runs as root.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    check_error();
+    assert!(path.is_dir());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn before_and_hover_render_their_own_denoiser_without_replacing_the_live_source() {
+    let mut x = setup("denoise-before", true);
+    let id = photo(&x.s);
+    x.s.execute("denoise.settings", &json!({"runOn": "cpu"})).unwrap();
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let original = x.s.render_now(id, 160, 160).unwrap().image;
+    let saved = x.s.develop_of(id).unwrap();
+    x.s.execute("beforeAfter.setBefore", &json!({"source": "current"})).unwrap();
+
+    x.s.execute("denoise.photo.model", &json!({"model": "builtin"})).unwrap();
+    x.s.execute("denoise.clear", &json!({})).unwrap();
+    pump_until_ready(&mut x.s, 1);
+    let current = x.s.render_now(id, 160, 160).unwrap().image;
+    assert_ne!(original.data, current.data);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    let missing_variant = x.s.variant_job(id, &saved, 160).unwrap();
+    let missing_key = missing_variant.key;
+    assert_ne!(missing_variant.run().rendered.unwrap().image.data, original.data);
+    x.s.execute("denoise.settings", &json!({"auto": true})).unwrap();
+    let runs = x.runs.load(Ordering::Relaxed);
+    let before = x.s.render_job(id, 160, 160, true, true).unwrap().run();
+    assert!(x.runs.load(Ordering::Relaxed) > runs, "the historical model remade its missing product");
+    assert_eq!(before.rendered.as_ref().unwrap().image.data, original.data);
+    x.s.accept(&before);
+    let hover = x.s.preview_job(id, 160, 160, true, &saved).unwrap().run();
+    assert_eq!(hover.rendered.as_ref().unwrap().image.data, original.data);
+    x.s.accept(&hover);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    let variant = x.s.variant_job(id, &saved, 160).unwrap();
+    assert_ne!(variant.key, missing_key, "a plain placeholder cannot stand in for the finished version thumbnail");
+    assert_eq!(variant.run().rendered.unwrap().image.data, original.data);
+    assert_eq!(x.s.render_now(id, 160, 160).unwrap().image.data, current.data);
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn a_late_render_cannot_restore_an_evicted_historical_product() {
+    let mut x = setup("denoise-late-product", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let saved = x.s.develop_of(id).unwrap();
+    let product = x.s.media.denoise.spec(id).unwrap().product.clone();
+    let late = x.s.render_job(id, 160, 160, false, true).unwrap().run();
+    assert!(late.loaded.as_ref().unwrap().denoised.is_some());
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    x.s.execute("denoise.photo.model", &json!({"model": "builtin"})).unwrap();
+    let ready = x.s.variant_job(id, &saved, 160).unwrap().key;
+    x.s.denoise_evict_to(0, None);
+    let missing = x.s.variant_job(id, &saved, 160).unwrap().key;
+    assert_ne!(missing, ready);
+
+    x.s.accept(&late);
+    assert_eq!(x.s.variant_job(id, &saved, 160).unwrap().key, missing, "accept cannot resurrect an evicted product");
+    std::fs::write(&product, b"incomplete product").unwrap();
+    x.s.accept(&late);
+    assert_eq!(x.s.variant_job(id, &saved, 160).unwrap().key, missing, "the file must match its product key");
+    assert!(x.s.media.denoise.spec(id).is_none());
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn a_pending_variant_cannot_cache_plain_pixels_as_denoised() {
+    let mut x = setup("denoise-pending-variant", true);
+    let id = photo(&x.s);
+    let plain = x.s.develop_of(id).unwrap();
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    let saved = x.s.develop_of(id).unwrap();
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    x.s.execute("denoise.photo.model", &json!({"model": "builtin"})).unwrap();
+    let plain_key = x.s.variant_job(id, &plain, 160).unwrap().key;
+    let expected = x.s.preview_job(id, 160, 160, true, &saved).unwrap().run().rendered.unwrap().image;
+    let pending = x.s.variant_job(id, &saved, 160).unwrap();
+    let old_texture = pending.key;
+    let (cache, key) = pending.cache.clone().unwrap();
+    let generation = pending.cache_generation;
+    assert_eq!(x.s.execute("denoise.clear", &json!({})).unwrap()["deleted"], 1);
+
+    let fallback = pending.run();
+    assert!(fallback.loaded.unwrap().denoised.is_none());
+    assert_ne!(fallback.rendered.unwrap().image.data, expected.data);
+    assert!(cache.get_at(generation, key).is_none(), "the plain fallback must not occupy the denoised thumbnail's key");
+
+    x.s.execute("denoise.settings", &json!({"auto": true})).unwrap();
+    let made = x.s.preview_job(id, 160, 160, true, &saved).unwrap().run();
+    x.s.accept(&made);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    let restored = x.s.variant_job(id, &saved, 160).unwrap();
+    assert_ne!(restored.key, old_texture, "the frontend must request a new texture after the product is remade");
+    assert_eq!(restored.cache.as_ref().unwrap().1, key, "the disk thumbnail still identifies the same pixels");
+    assert_eq!(restored.run().rendered.unwrap().image.data, expected.data);
+    assert_eq!(x.s.variant_job(id, &plain, 160).unwrap().key, plain_key);
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
 fn a_model_is_installed_chosen_and_removed_with_the_terms_accepted() {
     let mut x = setup("model", false);
     let onnx = model_files(&x.dir, "stand-in");
@@ -229,14 +473,25 @@ fn a_model_is_installed_chosen_and_removed_with_the_terms_accepted() {
     let r = x.s.execute("denoise.models.list", &json!({})).unwrap();
     assert_eq!(r["model"], Value::Null);
     assert_eq!(r["runtime"], cfg!(feature = "denoise"));
+    for known in lightcraft_denoise::known::all() {
+        let model = r["models"].as_array().unwrap().iter().find(|m| m["id"] == known.manifest.id.as_str());
+        if let Some(download) = known.download {
+            let model = model.unwrap();
+            assert_eq!(model["sizeBytes"].as_u64(), known.manifest.size_bytes);
+            assert_eq!(model["downloadSizeBytes"], json!(download.size_bytes));
+        } else {
+            assert!(model.is_none(), "a local-only model is listed only when installed");
+        }
+    }
     // a file with no manifest is not guessed at
     let stray = x.dir.join("stray.onnx");
     std::fs::write(&stray, b"who knows").unwrap();
     let e = x.s.execute("denoise.models.install", &json!({"path": stray.to_string_lossy(), "acknowledged": true})).unwrap_err().to_string();
-    assert!(e.contains("does not know this file"), "{e}");
+    assert!(e.contains("No denoise-model.json beside"), "{e}");
     // installed, it is the model in use
     let r = x.s.execute("denoise.models.install", &json!({"path": onnx.to_string_lossy(), "acknowledged": true})).unwrap();
     assert_eq!((r["installed"]["id"].clone(), r["model"].clone()), (json!("stand-in"), json!("stand-in")), "{r}");
+    assert_eq!(r["installed"].get("downloadSizeBytes"), Some(&Value::Null));
     assert!(r["installed"]["accepted"]["sha256"].as_str().is_some_and(|h| h.len() == 64), "the file's hash is recorded: {r}");
     assert!(x.s.denoise.active.is_some());
     assert_eq!(x.s.execute("denoise.status", &json!({})).unwrap()["model"]["id"], "stand-in");
@@ -265,6 +520,34 @@ fn a_model_is_installed_chosen_and_removed_with_the_terms_accepted() {
 }
 
 #[test]
+fn the_accepted_file_description_must_match_the_inspected_model() {
+    let mut x = setup("inspected-model", false);
+    let path = model_files(&x.dir, "original");
+    let inspect = |s: &mut Session| s.execute("denoise.models.inspect", &json!({"path": path})).unwrap()["model"].clone();
+    let displayed = inspect(&mut x.s);
+    let mut changed = manifest("different");
+    changed.licence.name = "Different terms".into();
+    changed.sha256 = Some(lightcraft_denoise::hash::sha256_file(&path).unwrap());
+    std::fs::write(path.with_file_name("denoise-model.json"), serde_json::to_vec(&changed).unwrap()).unwrap();
+
+    let accepted =
+        |s: &mut Session, model: &Value| s.execute("denoise.models.install", &json!({"path": path, "acknowledged": true, "inspectedModel": model}));
+    let error = accepted(&mut x.s, &displayed).unwrap_err().to_string();
+    assert!(error.contains("description changed"), "{error}");
+    let listing = x.s.execute("denoise.models.list", &json!({})).unwrap();
+    assert!(listing["model"].is_null());
+    assert!(listing["models"].as_array().unwrap().iter().all(|m| m["installed"] == false));
+
+    let displayed = inspect(&mut x.s);
+    let installed = accepted(&mut x.s, &displayed).unwrap()["installed"].clone();
+    assert_eq!(installed["id"], displayed["id"]);
+    assert_eq!(installed["licence"], displayed["licence"]);
+    assert_eq!(installed["accepted"]["licence"], displayed["licence"]["name"]);
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
 fn a_manifest_that_does_not_validate_or_name_the_file_is_refused() {
     let mut x = setup("manifest", false);
     let onnx = model_files(&x.dir, "stand-in");
@@ -279,6 +562,8 @@ fn a_manifest_that_does_not_validate_or_name_the_file_is_refused() {
     let mut m = manifest("stand-in");
     m.sha256 = Some("0".repeat(64));
     std::fs::write(&json_path, serde_json::to_vec(&m).unwrap()).unwrap();
+    let e = x.s.execute("denoise.models.inspect", &json!({"path": onnx})).unwrap_err().to_string();
+    assert!(e.contains("SHA-256"), "the mismatch must be caught before consent: {e}");
     let e = x.s.execute("denoise.models.install", &json!({"path": onnx.to_string_lossy(), "acknowledged": true})).unwrap_err().to_string();
     assert!(e.contains("SHA-256"), "{e}");
     assert!(!x.dir.join("denoise-models").join("stand-in").join("model.onnx").exists(), "nothing half-installed is left");
@@ -380,20 +665,188 @@ fn what_was_made_is_found_again_by_a_new_session_and_a_new_model_starts_over() {
     assert_eq!(s2.denoise_photo_state(id), PhotoState::Ready);
     assert_eq!(x.runs.load(Ordering::Relaxed), made, "nothing was made again");
 
-    // another model's pictures are different pictures
+    // Installing another default preserves the assigned photo's picture.
     let onnx = model_files(&x.dir, "other");
     s2.execute("denoise.models.install", &json!({"path": onnx.to_string_lossy(), "acknowledged": true})).unwrap();
     s2.denoise_pump(crate::denoise::Pace::Pause);
-    assert!(
-        matches!(s2.denoise_photo_state(id), PhotoState::Queued { .. }),
-        "the first model's picture is not this model's: it is to be made: {:?}",
-        s2.denoise_photo_state(id)
-    );
-    // and choosing the first again finds its picture where it was
-    s2.execute("denoise.models.select", &json!({"id": "stand-in"})).unwrap();
+    assert_eq!(s2.denoise_photo_state(id), PhotoState::Ready);
+    s2.execute("denoise.photo.model", &json!({"id":id.0,"model":"other"})).unwrap();
+    s2.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(matches!(s2.denoise_photo_state(id), PhotoState::Queued { .. }));
+    // Choosing the original per-photo model finds its product again.
+    s2.execute("denoise.photo.model", &json!({"id":id.0,"model": "stand-in"})).unwrap();
     s2.denoise_pump(crate::denoise::Pace::Pause);
     assert_eq!(s2.denoise_photo_state(id), PhotoState::Ready);
     let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// A flat grey Bayer DNG with deterministic noise (σ ≈ 30 counts) and one red photosite far above its neighbours at
+/// (`x`, `y`): a hot pixel Remove Hot Pixels replaces.
+fn hot_pixel_dng(w: usize, h: usize, (x, y): (usize, usize)) -> Vec<u8> {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut noise = || {
+        (0..4)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+            })
+            .sum::<f64>()
+            * 1.732
+    };
+    let mut data: Vec<u16> = (0..w * h).map(|_| (256.0 + 2000.0 + 30.0 * noise()).round() as u16).collect();
+    data[y * w + x] = 14000;
+    synthetic_dng_of(w, h, "RGGB", data, None, Default::default())
+}
+
+#[test]
+fn the_denoised_picture_leaves_out_the_hot_pixels_remove_hot_pixels_replaces() {
+    // (a red photosite of the RGGB mosaic, away from the edges and the tile seams)
+    let hot = (96, 80);
+    let mut x = setup_with("hot-pixels", true, hot_pixel_dng(192, 160, hot));
+    let id = photo(&x.s);
+    assert!(x.s.develop_of(id).unwrap().removes_hot_pixels(), "on for a newly imported raw");
+    set_amount(&mut x.s, 100.0);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 192, "height": 160}));
+    // how far the brightest channel of the 5 × 5 pixels around the hot photosite stands above the median of its
+    // surroundings, and the brightness of the whole picture
+    let measure = |bytes: &[u8]| {
+        let w = lightcraft_codecs::decode(bytes, lightcraft_codecs::DecodeOptions::fit(192, 160)).unwrap().to_working();
+        assert_eq!((w.width, w.height), (192, 160), "exported at full size");
+        let at = |px: usize, py: usize, c: usize| w.data[py * w.width + px][c];
+        let dot = (0..3)
+            .map(|c| {
+                let mut ring: Vec<f32> = (hot.1 - 8..=hot.1 + 8)
+                    .flat_map(|py| (hot.0 - 8..=hot.0 + 8).map(move |px| (px, py)))
+                    .filter(|&(px, py)| px.abs_diff(hot.0) > 3 || py.abs_diff(hot.1) > 3)
+                    .map(|(px, py)| at(px, py, c))
+                    .collect();
+                ring.sort_by(f32::total_cmp);
+                let core = (hot.1 - 2..=hot.1 + 2).flat_map(|py| (hot.0 - 2..=hot.0 + 2).map(move |px| (px, py))).map(|(px, py)| at(px, py, c));
+                core.fold(f32::MIN, f32::max) - ring[ring.len() / 2]
+            })
+            .fold(f32::MIN, f32::max);
+        (dot, w.data.iter().map(|p| f64::from(p[0] + p[1] + p[2])).sum::<f64>() / w.data.len() as f64)
+    };
+    pump_until_ready(&mut x.s, 1);
+    let (removed, _) = measure(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
+    // with Remove Hot Pixels off the photo has a picture of its own, made from the mosaic as it is; the one made with
+    // the box on stops standing in for it at once, not at the next look at the cache
+    let with_box = x.s.media.denoise.spec(id).unwrap().key.clone();
+    x.s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": false}}})).unwrap();
+    assert!(x.s.media.denoise.spec(id).is_none_or(|s| s.key != with_box), "the picture made with Remove Hot Pixels still stands in");
+    let products = x.dir.join("library").join("denoise");
+    let pictures = || std::fs::read_dir(&products).unwrap().flatten().count();
+    let before = pictures();
+    let (kept, denoised) = measure(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
+    assert!(pictures() > before, "the export made a picture of its own");
+    // (the stand-in model halves every colour: without denoise the picture is brighter)
+    set_amount(&mut x.s, 0.0);
+    let (_, plain) = measure(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
+    assert!(denoised < plain * 0.9, "the export used the denoised picture: {denoised} vs {plain} without denoise");
+    assert!(kept > 0.1, "the hot photosite shows in the denoised picture made without Remove Hot Pixels: {kept}");
+    assert!(removed * 5.0 < kept, "Remove Hot Pixels on: {removed}, off: {kept}");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+#[test]
+fn a_photo_asked_for_is_still_made_after_remove_hot_pixels_changes() {
+    use std::sync::{Mutex, mpsc};
+    let timeout = denoise_ready_timeout();
+    let mut x = setup("hot-pixels-queue", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 80.0);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    let remove_hot_pixels = |s: &mut Session, on: bool| s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": on}}})).unwrap();
+    // waiting for its turn: it keeps its place
+    x.s.execute("denoise.queue", &json!({"ids": [id.0]})).unwrap();
+    remove_hot_pixels(&mut x.s, false);
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(matches!(x.s.denoise_photo_state(id), PhotoState::Queued { .. }), "{:?}", x.s.denoise_photo_state(id));
+    // being made (the job waits in the loader until it is released): the job stops and the photo is made again
+    *x.s.denoise.active.as_ref().unwrap().model.lock().unwrap() = None;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let runs = x.runs.clone();
+    x.s.denoise.loader = Arc::new(move |_, _| {
+        entered_tx.send(()).map_err(|e| e.to_string())?;
+        release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
+        Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
+    });
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    entered_rx.recv_timeout(timeout).unwrap();
+    let (_, without_box) = x.s.denoise_running_product().unwrap();
+    remove_hot_pixels(&mut x.s, true);
+    // (the stopped job's load, and the one of the job that follows if the model is loaded again)
+    release_tx.send(()).unwrap();
+    release_tx.send(()).unwrap();
+    pump_until_ready(&mut x.s, 1);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    assert_ne!(x.s.media.denoise.spec(id).unwrap().key, without_box, "the picture is the one made with Remove Hot Pixels on");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn a_photo_asked_for_is_made_after_remove_hot_pixels_is_switched_and_switched_back_under_its_job() {
+    use std::sync::{Mutex, mpsc};
+    let timeout = denoise_ready_timeout();
+    let mut x = setup("hot-pixels-back", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 80.0);
+    x.s.execute("denoise.settings", &json!({"auto": false})).unwrap();
+    let remove_hot_pixels = |s: &mut Session, on: bool| s.execute("develop.merge", &json!({"settings": {"detail": {"nr_outliers": on}}})).unwrap();
+    // the picture with the box on is made; the one with it off is being made (the job waits in the loader)
+    x.s.execute("denoise.queue", &json!({"ids": [id.0]})).unwrap();
+    pump_until_ready(&mut x.s, 1);
+    let with_box = x.s.media.denoise.spec(id).unwrap().key.clone();
+    remove_hot_pixels(&mut x.s, false);
+    *x.s.denoise.active.as_ref().unwrap().model.lock().unwrap() = None;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let runs = x.runs.clone();
+    x.s.denoise.loader = Arc::new(move |_, _| {
+        entered_tx.send(()).map_err(|e| e.to_string())?;
+        release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
+        Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
+    });
+    x.s.execute("denoise.queue", &json!({"ids": [id.0]})).unwrap();
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    entered_rx.recv_timeout(timeout).unwrap();
+    // on (that picture is there: nothing to make) and off again before the stopped job is taken
+    remove_hot_pixels(&mut x.s, true);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    remove_hot_pixels(&mut x.s, false);
+    release_tx.send(()).unwrap();
+    release_tx.send(()).unwrap();
+    pump_until_ready(&mut x.s, 1);
+    assert_ne!(x.s.media.denoise.spec(id).unwrap().key, with_box, "the picture is the one made with Remove Hot Pixels off");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn a_hovered_preset_that_switches_remove_hot_pixels_does_not_run_the_model() {
+    let mut x = setup("hot-pixels-hover", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    pump_until_ready(&mut x.s, 1);
+    assert!(x.s.denoise_auto());
+    let denoised = x.s.render_now(id, 160, 160).unwrap().image;
+    let mut preset = (*x.s.develop_of(id).unwrap()).clone();
+    preset.detail.nr_outliers = !preset.detail.nr_outliers;
+    let runs = x.runs.load(Ordering::Relaxed);
+    let hover = x.s.preview_job(id, 160, 160, true, &preset).unwrap().run();
+    let thumbnail = x.s.variant_job(id, &preset, 160).unwrap().run();
+    assert_eq!(x.runs.load(Ordering::Relaxed), runs, "a temporary preview ran the denoiser");
+    // (the stand-in model halves every colour: the picture made for the other setting does not stand in)
+    assert!(mean(&hover.rendered.unwrap().image) > mean(&denoised) * 1.1, "the hover used the photo's own denoised picture");
+    assert!(mean(&thumbnail.rendered.unwrap().image) > mean(&denoised) * 1.1, "the thumbnail used the photo's own denoised picture");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
 }
 
 #[test]
@@ -424,8 +877,11 @@ fn an_export_makes_its_picture_when_the_queue_has_not_and_never_comes_out_withou
     x.s.denoise_pump(crate::denoise::Pace::Pause);
     assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
 
-    // no model: the built-in denoiser makes the picture instead (the stand-in is not asked)
+    // A default change preserves the existing edit and its product.
     x.s.execute("denoise.models.select", &json!({"id": null})).unwrap();
+    assert_eq!(decode(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes), again);
+    // An explicit photo edit switches to BM3D.
+    x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"builtin"})).unwrap();
     let runs = x.runs.load(Ordering::Relaxed);
     let builtin = decode(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
     assert_eq!(x.runs.load(Ordering::Relaxed), runs);
@@ -528,9 +984,11 @@ fn files_that_cannot_be_denoised_fail_with_a_reason_and_never_a_panic() {
         manifest: manifest("stand-in"),
         onnx: dir.join("model.onnx"),
         model: Default::default(),
+        warm_model: Default::default(),
         loader: dim_loader(&Arc::new(AtomicUsize::new(0))),
         parallel: 2,
         run_on: RunOn::Auto,
+        hot_pixels: None,
     };
     use crate::denoise::{MakeError, make_product};
     // not a file
@@ -598,9 +1056,11 @@ fn two_threads_making_the_same_picture_make_it_once() {
         manifest: manifest("stand-in"),
         onnx: dir.join("model.onnx"),
         model: Default::default(),
+        warm_model: Default::default(),
         loader: dim_loader(&runs),
         parallel: 2,
         run_on: RunOn::Auto,
+        hot_pixels: None,
     };
     let made: Vec<bool> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..4).map(|_| sc.spawn(|| crate::denoise::make_product(&spec, None).unwrap())).collect();
@@ -809,6 +1269,44 @@ fn a_picture_that_appears_while_its_job_runs_is_ready_only_when_the_job_reports(
     let _ = std::fs::remove_dir_all(x.dir);
 }
 
+/// A lossless conversion keeps the raw data under a new content identity: the photo keeps the denoised picture its
+/// model made instead of asking the model again.
+#[test]
+fn convert_to_dng_keeps_the_denoised_picture() {
+    use lightcraft_catalog::Op;
+    let mut x = setup("denoise-convert", true);
+    let id = photo(&x.s);
+    let raw = x.dir.join("nef/ramp.nef");
+    std::fs::create_dir_all(raw.parent().unwrap()).unwrap();
+    std::fs::copy(x.dir.join("originals/ramp.dng"), &raw).unwrap();
+    let mut original = (*x.s.catalog.photo(id).unwrap().clone()).clone();
+    original.format = "NEF".into();
+    original.file_name = "ramp.nef".into();
+    original.source = lightcraft_catalog::Source::File { path: raw.to_string_lossy().into() };
+    x.s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    x.s.catalog.apply(Op::AddPhoto { photo: Box::new(original) }).unwrap();
+    x.s.denoise_photo_changed(id, false);
+    set_amount(&mut x.s, 80.0);
+    pump_until_ready(&mut x.s, 1);
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready);
+    let runs = x.runs.load(Ordering::Relaxed);
+    let before = x.s.catalog.photo(id).unwrap().clone();
+
+    x.s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+    let after = x.s.catalog.photo(id).unwrap().clone();
+    assert_ne!(after.content_hash, before.content_hash, "the generated file has its own identity");
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready, "the picture follows the photo to the DNG");
+    assert_eq!(x.runs.load(Ordering::Relaxed), runs, "the model was not run again");
+    x.s.execute("edit.undo", &json!({})).unwrap();
+    x.s.denoise.touch();
+    x.s.execute("denoise.pump", &json!({"pace": "full"})).unwrap();
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Ready, "the old picture stays for Undo");
+    assert_eq!(x.runs.load(Ordering::Relaxed), runs, "Undo does not run the model again either");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
 #[test]
 fn the_denoise_switch_validates_arguments_and_accepts_explicit_targets_without_selection() {
     let mut x = setup("toggle", false);
@@ -922,4 +1420,249 @@ fn without_a_models_folder_the_cache_still_obeys_the_default_limit() {
         assert_eq!(x.s.denoise_photo_state(photo(&x.s)), PhotoState::Ready, "the photo's own picture stays");
     }
     let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+#[test]
+fn a_preset_enabling_denoise_at_zero_remembers_the_current_model() {
+    let mut x = setup("preset-denoise-at-zero", true);
+    let id = photo(&x.s);
+    let preset = x.dir.join("enabled.lcpreset");
+    let settings = json!({"id":"enabled", "name":"Enabled", "group":"Test", "settings":{"enhance":{"denoise_on":true,"denoise":0}}});
+    std::fs::write(&preset, settings.to_string()).unwrap();
+    x.s.execute("preset.import", &json!({"paths":[preset]})).unwrap();
+    x.s.execute("preset.apply", &json!({"id":"enabled","ids":[id.0]})).unwrap();
+
+    let edit = x.s.develop_of(id).unwrap();
+    assert!(edit.enhance.denoise_enabled() && edit.denoise_amount() == 0.0);
+    x.s.execute("denoise.models.select", &json!({"id":null})).unwrap();
+    x.s.execute("develop.set", &json!({"control":"enhance.denoise","value":20,"ids":[id.0]})).unwrap();
+    let info = x.s.execute("denoise.photo.info", &json!({"id":id.0})).unwrap();
+    assert_eq!(info["model"]["id"], "stand-in", "raising the amount uses the model chosen when the preset enabled denoise");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn changing_the_default_keeps_an_edited_photos_export() {
+    let mut x = setup("pinned-export", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 100.0);
+    let opts = ExportOptions::default();
+    let original = export_photo(&mut x.s, id, &opts, 1).unwrap().bytes;
+    x.s.execute("denoise.models.select", &json!({"id": null})).unwrap();
+    let after = export_photo(&mut x.s, id, &opts, 1).unwrap().bytes;
+    assert!(original == after, "changing the default changed a previous edit's export");
+    drop(x.s);
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn photo_model_choice_is_undoable_and_default_changes_do_not_reinterpret_it() {
+    let mut x = setup("per-photo-choice", true);
+    let id = photo(&x.s);
+    let info = x.s.execute("denoise.photo.info", &json!({"id":id.0})).unwrap();
+    assert_eq!(info["assigned"], false);
+    assert!(info["models"].as_array().unwrap().iter().any(|m| m["id"] == "builtin" && m["available"] == true));
+    let chosen = x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"stand-in"})).unwrap();
+    assert_eq!(chosen["assigned"], true);
+    assert_eq!(chosen["model"]["sha256"].as_str().unwrap().len(), 64);
+    assert!(!x.s.develop_of(id).unwrap().enhance.denoise_enabled(), "choosing does not enable");
+    x.s.execute("denoise.models.select", &json!({"id":null})).unwrap();
+    assert_eq!(x.s.execute("denoise.photo.info", &json!({"id":id.0})).unwrap()["model"]["id"], "stand-in");
+    x.s.undo_step().unwrap();
+    assert!(x.s.develop_of(id).unwrap().enhance.denoise_model.is_none());
+    x.s.redo_step().unwrap();
+    x.s.execute("denoise.toggle", &json!({"id":id.0,"enabled":true})).unwrap();
+    assert_eq!(x.s.develop_of(id).unwrap().enhance.denoise_model.as_ref().unwrap().id, "stand-in");
+    let snapshot = (*x.s.develop_of(id).unwrap()).clone();
+    x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"builtin"})).unwrap();
+    let (old, _) = x.s.denoise_for_export(id, &snapshot).unwrap().unwrap();
+    let current = (*x.s.develop_of(id).unwrap()).clone();
+    let (new, _) = x.s.denoise_for_export(id, &current).unwrap().unwrap();
+    assert_ne!(old.key, new.key, "export resolves supplied snapshot, not current photo");
+    x.s.execute("denoise.models.remove", &json!({"id":"stand-in"})).unwrap();
+    assert!(matches!(x.s.denoise_for_export(id,&snapshot),Err(e) if e.contains("unavailable")));
+    assert!(x.s.denoise_for_export(id, &current).is_ok(), "an available per-photo model survives unavailable global default");
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn mixed_queue_uses_each_photos_pin_and_changed_versions_never_fall_back() {
+    let mut x = setup("per-photo-mixed", true);
+    let first = photo(&x.s);
+    x.s.execute("denoise.toggle", &json!({"id":first.0,"enabled":true})).unwrap();
+    let next = x.dir.join("originals/second.dng");
+    std::fs::write(&next, ramp_dng(194, 160, "RGGB")).unwrap();
+    x.s.execute("library.import", &json!({"paths":[next]})).unwrap();
+    let second = x.s.catalog.photos().find(|p| p.id != first).unwrap().id;
+    let model = model_files(&x.dir, "other-model");
+    x.s.execute("denoise.models.install", &json!({"path":model,"acknowledged":true})).unwrap();
+    x.s.execute("denoise.toggle", &json!({"id":second.0,"enabled":true})).unwrap();
+    assert_eq!(x.s.develop_of(first).unwrap().enhance.denoise_model.as_ref().unwrap().id, "stand-in");
+    assert_eq!(x.s.develop_of(second).unwrap().enhance.denoise_model.as_ref().unwrap().id, "other-model");
+    x.s.execute("denoise.queue", &json!({"ids":[first.0,second.0]})).unwrap();
+    pump_until_ready(&mut x.s, 2);
+    assert_ne!(x.s.media.denoise.spec(first).unwrap().key, x.s.media.denoise.spec(second).unwrap().key);
+    let snapshot = (*x.s.develop_of(first).unwrap()).clone();
+    let path = x.dir.join("denoise-models/stand-in/denoise-model.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    manifest["version"] = json!("2");
+    std::fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    x.s.denoise_refresh_active(true);
+    assert_eq!(x.s.execute("denoise.photo.info", &json!({"id":first.0})).unwrap()["model"]["available"], false);
+    assert!(matches!(x.s.denoise_photo_state(first), PhotoState::Failed { unsupported: false, .. }));
+    assert!(x.s.denoise_for_export(first, &snapshot).is_err());
+    assert_eq!(x.s.denoise_photo_state(second), PhotoState::Ready);
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+fn watch_next_denoise_outcome(s: &mut Session) -> std::sync::mpsc::Receiver<()> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    s.denoise.next_outcome_ready = Some(tx);
+    rx
+}
+
+#[test]
+fn changing_photo_pin_rejects_a_previous_model_job_in_flight() {
+    use std::sync::{Mutex, mpsc};
+    let timeout = denoise_ready_timeout();
+    let mut x = setup("per-photo-inflight", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 80.0);
+    x.s.execute("denoise.settings", &json!({"auto":false})).unwrap();
+    *x.s.denoise.active.as_ref().unwrap().model.lock().unwrap() = None;
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let runs = x.runs.clone();
+    x.s.denoise.loader = Arc::new(move |_, _| {
+        entered_tx.send(()).map_err(|e| e.to_string())?;
+        release_rx.lock().unwrap().recv_timeout(timeout).map_err(|e| e.to_string())?;
+        Ok(Arc::new(Dim { runs: runs.clone() }) as Arc<dyn Model>)
+    });
+    let finished = watch_next_denoise_outcome(&mut x.s);
+    x.s.execute("denoise.queue", &json!({"ids":[id.0]})).unwrap();
+    x.s.execute("denoise.pump", &json!({"pace":"full"})).unwrap();
+    entered_rx.recv_timeout(timeout).unwrap();
+    let (product, oldkey) = x.s.denoise_running_product().unwrap();
+    x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"builtin"})).unwrap();
+    release_tx.send(()).unwrap();
+    finished.recv_timeout(timeout).expect("cancelled worker did not report its outcome");
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(x.s.denoise_running_json().is_null());
+    assert!(!lightcraft_denoise::product::is_current(&product, &oldkey), "cancellation during loading must prevent the old product write");
+    assert_ne!(x.s.media.denoise.spec(id).map(|s| s.key.as_str()), Some(oldkey.as_str()));
+    assert_eq!(x.s.denoise_made(), 0, "old model result cannot count as the new photo edit");
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle);
+    x.s.undo_step().unwrap();
+    assert_eq!(x.s.develop_of(id).unwrap().enhance.denoise_model.as_ref().unwrap().id, "stand-in");
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn changing_photo_pin_discards_a_finished_result_before_the_next_pump() {
+    let mut x = setup("per-photo-unpolled", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 80.0);
+    x.s.execute("denoise.settings", &json!({"auto":false})).unwrap();
+    let finished = watch_next_denoise_outcome(&mut x.s);
+    x.s.execute("denoise.queue", &json!({"ids":[id.0]})).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Full);
+    let (product, oldkey) = x.s.denoise_running_product().unwrap();
+    finished.recv_timeout(denoise_ready_timeout()).expect("worker did not report its outcome");
+    assert!(lightcraft_denoise::product::is_current(&product, &oldkey), "the old model successfully wrote a real product");
+    x.s.execute("denoise.photo.model", &json!({"id":id.0,"model":"builtin"})).unwrap();
+    x.s.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(x.s.denoise_running_json().is_null());
+    assert_eq!(x.s.denoise_made(), 0, "a completed result for the old model must be discarded");
+    assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle);
+    assert_ne!(x.s.media.denoise.spec(id).map(|s| s.key.as_str()), Some(oldkey.as_str()));
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+#[test]
+fn changed_installed_bytes_fail_sha_verification_instead_of_using_another_model() {
+    let mut x = setup("per-photo-sha", true);
+    let id = photo(&x.s);
+    set_amount(&mut x.s, 70.0);
+    let snapshot = (*x.s.develop_of(id).unwrap()).clone();
+    let path = x.dir.join("denoise-models/stand-in/model.onnx");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    x.s.denoise_refresh_active(true);
+    let (spec, _) = x.s.denoise_for_export(id, &snapshot).unwrap().unwrap();
+    assert!(matches!((spec.make.unwrap())(),Err(e) if e.contains("SHA-256")));
+    x.s.execute("denoise.models.select", &json!({"id":null})).unwrap();
+    let (spec, _) = x.s.denoise_for_export(id, &snapshot).unwrap().unwrap();
+    assert!(matches!((spec.make.unwrap())(),Err(e) if e.contains("SHA-256")), "an available BM3D default cannot replace this model");
+    x.s.close_library().unwrap();
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A prepared view whose photo has a denoised picture, opened again: until the first pump has indexed the library's
+/// denoised pictures, no render counts the picture, so the view's keys would look changed. The background
+/// preparation waits for the index instead of building the whole view again and keeping a marker of it; once the
+/// index is there, the view is recognised as prepared (spot-checked) and nothing starts.
+#[test]
+fn a_prepared_view_waits_for_the_denoise_index_after_reopening_and_builds_nothing() {
+    let x = setup("prep-denoise-index", true);
+    let (dir, mut s, runs) = (x.dir.clone(), x.s, x.runs.clone());
+    // two more raw photos, so the user can step through three
+    let originals = dir.join("originals");
+    let more: Vec<String> = [(176, "ramp-2.dng"), (160, "ramp-3.dng")]
+        .into_iter()
+        .map(|(w, name)| {
+            std::fs::write(originals.join(name), ramp_dng(w, 160, "RGGB")).unwrap();
+            originals.join(name).to_string_lossy().to_string()
+        })
+        .collect();
+    s.execute("library.import", &json!({"paths": more})).unwrap();
+    let mut ids: Vec<(String, lightcraft_catalog::PhotoId)> = s.catalog.photos().map(|p| (p.file_name.clone(), p.id)).collect();
+    ids.sort();
+    let ids: Vec<lightcraft_catalog::PhotoId> = ids.into_iter().map(|(_, id)| id).collect();
+    // the first photo's denoised picture made
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    set_amount(&mut s, 80.0);
+    pump_until_ready(&mut s, 1);
+    let denoised = |s: &Session| s.media.denoise_salt(ids[0], &s.catalog.photo(ids[0]).unwrap().develop);
+    assert_ne!(denoised(&s), 0, "renders use the denoised picture");
+    // the view prepared and remembered
+    let b = super::preview_prep::prepare_view(&mut s, &ids);
+    assert_eq!(b.failed.load(Ordering::Relaxed), 0);
+    let kept = s.prep.prepared.first().copied().expect("remembered");
+    s.close_library().unwrap();
+    drop(s);
+
+    // opened again: the denoised pictures aren't indexed yet
+    let mut s = Session::new().with_fs();
+    s.set_denoise_models_dir(Some(dir.join("denoise-models")));
+    s.denoise.loader = dim_loader(&runs);
+    s.open_library(dir.join("library"), false).unwrap();
+    assert!(s.denoise_index_pending(), "just opened");
+    assert_eq!(denoised(&s), 0, "not counted by a render yet");
+    let mode = crate::prep::Mode::Library;
+    crate::prep::SPOT_CHECKED.with(|c| c.borrow_mut().clear());
+    for id in &ids {
+        s.prep_tick(mode, Some(*id), false);
+    }
+    assert!(s.preview_build.is_none(), "no build while the index waits");
+    assert_eq!(s.prep.prepared, [kept], "nor another marker");
+    assert!(crate::prep::SPOT_CHECKED.with(|c| c.borrow().is_empty()), "nothing looked at yet");
+
+    // indexed by the pump: the same denoised picture counts again, and the view is the prepared one
+    s.denoise_pump(crate::denoise::Pace::Pause);
+    assert!(!s.denoise_index_pending());
+    assert_ne!(denoised(&s), 0, "renders use the denoised picture again");
+    s.prep_tick(mode, Some(ids[2]), false);
+    assert!(s.preview_build.is_none(), "prepared: nothing to build");
+    assert_eq!(s.prep.prepared, [kept]);
+    assert!(!crate::prep::SPOT_CHECKED.with(|c| c.borrow().is_empty()), "recognised as prepared and spot-checked");
+    s.close_library().unwrap();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -15,6 +15,24 @@ fn a_lens_without_a_name_is_shown_by_its_range() {
     assert_eq!(super::meta_of(&lightcraft_meta::Metadata::default()).0.lens, "");
 }
 
+/// A file that holds the film camera and lens as its Model and LensModel names the scanner in `lc:scan*`; reading it
+/// again (Reload from Disk, Relink) gives the photo the scanner's camera and lens, a blank one included.
+#[test]
+fn a_probe_prefers_the_recorded_scanner_over_the_film_camera_in_exif() {
+    let film = lightcraft_meta::FilmNotes {
+        scan_camera: Some("Epson V600".into()),
+        scan_lens: Some(String::new()),
+        scan_make: Some("Epson".into()),
+        ..Default::default()
+    };
+    let m = lightcraft_meta::Metadata { model: Some("Pentax K1000".into()), lens_model: Some("SMC 50mm f/2".into()), film, ..Default::default() };
+    let meta = super::meta_of(&m).0;
+    assert_eq!((meta.camera.as_str(), meta.make.as_str(), meta.lens.as_str()), ("Epson V600", "Epson", ""));
+    // a file with no record keeps what its Exif says
+    let plain = lightcraft_meta::Metadata { model: Some("Pentax K1000".into()), ..Default::default() };
+    assert_eq!(super::meta_of(&plain).0.camera, "Pentax K1000");
+}
+
 #[test]
 fn imported_keywords_keep_their_hierarchy() {
     let m = lightcraft_meta::Metadata {
@@ -44,13 +62,76 @@ fn psd_probe_reads_embedded_capture_time_gps_and_title() {
 use super::*;
 use lightcraft_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
 
+pub(crate) fn sensor_orf() -> Vec<u8> {
+    orf_strip(8, vec![17; 8 * 8 * 2])
+}
+
+/// Our synthetic lossless strip, following the 12-bit layout in craft-raw's orfc module
+/// (craft-libs#2356). Ten zero residuals per row: six 8-bit codes then four 6-bit codes.
+/// No embedded JPEG, so this also exercises sensor decoding in CI without a camera corpus.
+pub(crate) fn compressed_orf() -> Vec<u8> {
+    let mut strip = vec![0, 0, 0, 0, 1, 0, 0];
+    for _ in 0..8 {
+        strip.extend_from_slice(&[0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x41, 0x04]);
+    }
+    orf_strip(10, strip)
+}
+
+fn orf_strip(width: u32, strip: Vec<u8>) -> Vec<u8> {
+    use craft_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+    let mut raw = IfdBuilder::new();
+    raw.set(t::IMAGE_WIDTH, Value::Long(vec![width]));
+    raw.set(t::IMAGE_LENGTH, Value::Long(vec![8]));
+    raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+    raw.set(t::COMPRESSION, Value::Short(vec![1]));
+    raw.set(t::PHOTOMETRIC, Value::Short(vec![1]));
+    raw.set(t::MAKE, Value::Ascii("OLYMPUS IMAGING CORP.".into()));
+    raw.set_image(ImageData::Strips { rows_per_strip: 8, strips: vec![strip] });
+    let mut sensor = TiffWriter::default().write(&[raw]).unwrap();
+    sensor[..4].copy_from_slice(b"IIRO");
+    sensor
+}
+
+#[test]
+fn orf_probes_keep_the_detected_container_when_the_file_is_renamed() {
+    let rgb = vec![128; 48 * 32 * 3];
+    let jpeg = encode_jpeg(&EncodeImage::new(48, 32, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap();
+    let mut preview = tiff_with_preview_strip(&jpeg, 0, Fixture::default());
+    preview[..4].copy_from_slice(b"IIRO");
+    for (bytes, preview_only) in [(sensor_orf(), false), (preview, true)] {
+        assert_eq!(lightcraft_raw::probe(&bytes), Some(lightcraft_raw::RawFormat::Orf));
+        for name in ["camera.orf", "renamed.dng", "renamed.jpg", "renamed.nef", "renamed"] {
+            let info = probe_bytes(name, &bytes).unwrap();
+            assert_eq!((info.kind, info.format.as_str()), (MediaKind::Raw, "ORF"), "{name}");
+            assert_eq!(info.preview_only.is_some(), preview_only, "{name}");
+            assert_eq!(info.content_hash, Some(lightcraft_preview::hash_bytes(&bytes).to_string()));
+        }
+    }
+}
+
+#[test]
+fn followup_dng_named_orf_keeps_its_detected_format() {
+    let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    let info = probe_bytes("sensor.orf", &bytes).unwrap();
+    assert_eq!((info.kind, info.format.as_str()), (MediaKind::Raw, "DNG"));
+    assert_eq!(probe_bytes("sensor.nef", &bytes).unwrap().format, "NEF", "unrelated extension policy is unchanged");
+}
+
+#[test]
+fn followup_rendered_image_named_orf_keeps_its_detected_format() {
+    let image = lightcraft_raster::Rgba8 { width: 2, height: 2, data: vec![[20, 40, 60, 255]; 4] };
+    let bytes = lightcraft_codecs::encode_png(&EncodeImage::rgba8(&image), &EncodeMeta::default()).unwrap();
+    let info = probe_bytes("rendered.orf", &bytes).unwrap();
+    assert_eq!((info.kind, info.format.as_str()), (MediaKind::Image, "PNG"));
+}
+
 #[test]
 fn crw_probes_name_their_camera_from_the_ciff_records() {
     // no Exif in a CRW: the camera and capture time come from the decoder's records, and the catalog's camera
     // string decides the white-balance scale (the D60 has chart-measured matrices, the 10D none)
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     for (name, camera, kelvin) in [("crw-canon-eos-d60.crw", "Canon Canon EOS D60", true), ("crw-canon-eos-10d-a.crw", "Canon Canon EOS 10D", false)]
     {
@@ -66,6 +147,69 @@ fn crw_probes_name_their_camera_from_the_ciff_records() {
         let (t, _) = info.as_shot_wb.unwrap();
         assert_eq!(t != 6500.0, kelvin, "{name}: {t}");
     }
+}
+
+/// Issue #4078: a Sony downsized (M / S) ARW stores linear YCbCr already balanced to as shot, so it hands over unit
+/// multipliers. Its As Shot is the white it was balanced to, as for the full-size file with those multipliers, not
+/// the unit multipliers read through the camera's matrices (an ILCE-7M4 file showed 1691 K / -190).
+#[test]
+fn a_pre_balanced_raw_reads_as_shot_from_the_white_it_was_balanced_to() {
+    use lightcraft_raw::{ColorData, RawFormat};
+    let meta = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCE-7M4".into()), ..Default::default() };
+    let d65 = lightcraft_color::D65;
+    let mul = [2.2f32, 1.0, 1.6];
+    let full = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some(mul), &meta).as_shot(d65);
+    let balanced = ColorData { balanced_with: Some(mul), ..Default::default() };
+    let small = WbScaleOf::new(RawFormat::Arw, &balanced, Some([1.0; 3]), &meta);
+    assert_eq!(small.as_shot(d65), full);
+    // without the white it was balanced to, the unit multipliers read as a warmer, greener white
+    let unit = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), Some([1.0; 3]), &meta).as_shot(d65);
+    assert!(unit.0 < full.0 && unit.1 < full.1, "{unit:?} {full:?}");
+    // a body without measured matrices whose presets give the scale reads the balanced white through them too
+    let g = |r: f32, b: f32| [r / 1024.0, 1.0, b / 1024.0];
+    let presets = lightcraft_raw::kelvin_presets::KelvinPresets::new([
+        (2500.0, g(1336.0, 3672.0)),
+        (3200.0, g(1720.0, 2620.0)),
+        (4500.0, g(2256.0, 1880.0)),
+        (6000.0, g(2680.0, 1544.0)),
+        (8500.0, g(3136.0, 1300.0)),
+    ]);
+    let a99m2 = lightcraft_meta::Metadata { make: Some("SONY".into()), model: Some("ILCA-99M2".into()), ..Default::default() };
+    let with = ColorData { kelvin_presets: presets, ..Default::default() };
+    let daylight = g(2500.0, 1668.0);
+    let full_99 = WbScaleOf::new(RawFormat::Arw, &with, Some(daylight), &a99m2).as_shot(d65);
+    let balanced_99 = ColorData { balanced_with: Some(daylight), ..with.clone() };
+    assert_eq!(WbScaleOf::new(RawFormat::Arw, &balanced_99, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
+    assert_ne!(WbScaleOf::new(RawFormat::Arw, &with, Some([1.0; 3]), &a99m2).as_shot(d65), full_99);
+    // a recorded balance that is not usable (a zero, negative or non-finite gain) leaves the file's multipliers
+    for bad in [[0.0, 1.0, 1.0], [-2.2, 1.0, 1.6], [f32::NAN, 1.0, 1.6], [f32::INFINITY, 1.0, 1.6]] {
+        let broken = ColorData { balanced_with: Some(bad), ..Default::default() };
+        assert_eq!(WbScaleOf::new(RawFormat::Arw, &broken, Some(mul), &meta).as_shot(d65), full, "{bad:?}");
+    }
+}
+
+/// With an imported camera profile the scale has no white of its own and reads As Shot from the profile's matrices:
+/// a pre-balanced raw's is the white its samples were balanced to there too, not the unit multipliers'.
+#[test]
+fn a_pre_balanced_raw_under_a_camera_profile_reads_the_white_it_was_balanced_to() {
+    use lightcraft_raw::ColorData;
+    let camera = lightcraft_raw::spectral::find(Some("SONY"), "ILCE-7M4").unwrap();
+    // a colour model with matrices, standing in for an imported profile's
+    let mut color = ColorData::default();
+    assert!(camera.fill(&mut color));
+    let mul = [2.2f32, 1.0, 1.6];
+    let unit = lightcraft_raw::color::as_shot_white_of(&color, Some([1.0; 3]));
+    let balanced = ColorData { balanced_with: Some(mul), ..color.clone() };
+    let white = super::load::balanced_white(&balanced, unit);
+    assert_eq!(white, lightcraft_raw::color::as_shot_white_of(&color, Some(mul)));
+    assert_ne!(white, unit);
+    // nothing recorded, or nothing usable: the white given
+    assert_eq!(super::load::balanced_white(&color, unit), unit);
+    let broken = ColorData { balanced_with: Some([0.0, 1.0, 1.0]), ..color.clone() };
+    assert_eq!(super::load::balanced_white(&broken, unit), unit);
+    // the file's own as-shot tag comes first
+    let tagged = ColorData { as_shot_neutral: Some([0.5, 1.0, 0.7]), ..balanced };
+    assert_eq!(super::load::balanced_white(&tagged, unit), lightcraft_raw::color::as_shot_white_of(&tagged, None));
 }
 
 /// Which white-balance scale a raw gets (issue #730): a file with matrices of its own is absolute from them; a
@@ -91,11 +235,11 @@ fn white_balance_scale_follows_the_files_matrices_then_the_cameras() {
         let (t, tint) = xy_to_temp_tint(d65);
         (t.round(), tint.round())
     });
-    // a camera without measured matrices: relative, whatever the multipliers
-    let a7m2 = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), mul, &meta("SONY", "ILCE-7M2"));
-    assert!(a7m2.relative && !a7m2.legacy_relative && a7m2.scale_white.is_none());
-    assert_eq!(a7m2.as_shot(d65), (6500.0, 0.0));
-    assert!(lightcraft_catalog::relative_wb_camera("ARW", "SONY ILCE-7M2"));
+    // a camera without measured matrices: relative, whatever the multipliers (SR2 decodes as Arw)
+    let r1 = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), mul, &meta("SONY", "DSC-R1"));
+    assert!(r1.relative && !r1.legacy_relative && r1.scale_white.is_none());
+    assert_eq!(r1.as_shot(d65), (6500.0, 0.0));
+    assert!(lightcraft_catalog::relative_wb_camera("SR2", "SONY DSC-R1"));
     // a camera without matrices whose presets give the scale: Kelvin through them, Sony's daylight preset as
     // 5500 K or so; without presets in the file the scale is Kelvin still, the white the tags' (D65)
     let g = |r: f32, b: f32| [r / 1024.0, 1.0, b / 1024.0];
@@ -130,7 +274,7 @@ fn white_balance_scale_follows_the_files_matrices_then_the_cameras() {
     let bare = WbScaleOf::new(RawFormat::Arw, &ColorData::default(), mul, &meta("SONY", "ILCA-99M2"));
     assert!(bare.legacy_relative && bare.scale_white.is_none());
     // presets in a file of a camera not listed: relative, as the catalog decides from the camera alone
-    let other = WbScaleOf::new(RawFormat::Arw, &with, mul, &meta("SONY", "ILCE-1"));
+    let other = WbScaleOf::new(RawFormat::Arw, &with, mul, &meta("SONY", "DSC-R1"));
     assert!(other.relative && other.scale_white.is_none());
     let unknown = WbScaleOf::new(RawFormat::Nef, &ColorData::default(), mul, &lightcraft_meta::Metadata::default());
     assert!(unknown.relative && unknown.as_shot(d65) == (6500.0, 0.0));
@@ -176,7 +320,7 @@ fn a_fujifilm_x_trans_iii_raf_reads_kelvin_through_its_neutral_pair() {
 
 /// A merged DNG (Photo Merge) of a raw without colour matrices shows the As Shot temperature and tint its source
 /// shows, on every scale: through the measured matrices (ILCE-7M3), through the presets (ILCA-99M2), the relative
-/// scale's 6500 K / 0 (ILCE-7M2) and a file's own white (an unfitted format). Merges of real ILCE-7M3 brackets
+/// scale's 6500 K / 0 (DSC-R1) and a file's own white (an unfitted format). Merges of real ILCE-7M3 brackets
 /// opened at 6113–7307 K / +115 where the ARWs show 3932–5268 K / +7.
 #[test]
 fn a_merged_dng_shows_the_white_balance_its_source_shows() {
@@ -194,7 +338,7 @@ fn a_merged_dng_shows_the_white_balance_its_source_shows() {
     let cases = [
         (RawFormat::Arw, ColorData::default(), [2.5039f32, 1.0, 1.5078], meta("SONY", "ILCE-7M3")),
         (RawFormat::Arw, with_presets, g(2500.0, 1668.0), meta("SONY", "ILCA-99M2")),
-        (RawFormat::Arw, ColorData::default(), [2.2, 1.0, 1.6], meta("SONY", "ILCE-7M2")),
+        (RawFormat::Arw, ColorData::default(), [2.2, 1.0, 1.6], meta("SONY", "DSC-R1")),
         (RawFormat::Rw2, ColorData::default(), [2.0, 1.0, 1.4], meta("Panasonic", "DC-G9")),
     ];
     for (format, color, mul, meta) in cases {
@@ -469,8 +613,16 @@ fn undated_files_take_the_file_date() {
     let path = dir.join("export.jpg");
     std::fs::write(&path, &jpeg).unwrap();
     let path = path.to_string_lossy().to_string();
+    // The case reported in issue #2284: a JPEG that went through a messenger keeps no capture
+    // date, only a modification time, here 2026-10-18 20:15:11 in UTC-5. Pinning it also dates
+    // the file in the other half of the year from "now", so a zone with summer time is read at
+    // the right instant and not at today's offset.
+    let shot = lightcraft_meta::DateTime::parse_iso("2026-10-19T01:15:11Z").unwrap().unix_seconds();
+    let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(u64::try_from(shot).unwrap());
+    std::fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
     let mtime = std::fs::metadata(&path).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let want = crate::import::civil(mtime as i64);
+    assert_eq!(mtime as i64, shot, "the file date is the one the test set");
+    let want = crate::import::local_civil(mtime as i64);
     let (_, probe) = fs_hooks();
     let info = probe(&path).unwrap();
     assert_eq!(info.captured, None, "the file itself has no date");
@@ -576,6 +728,227 @@ fn coarse_binning_keeps_specular_points_neutral() {
     assert!(worst < 1.12, "green speckles: green {worst:.2}× the other channels");
 }
 
+/// A neutral scene (`level` white balanced, at sub-pixel positions) as `tests_xmp::synthetic_dng_of`'s RGGB DNG
+/// (as-shot neutral 0.5 : 1 : 0.7) records it: through a lens (each pixel the mean of its area, then a binomial
+/// blur of about a pixel), divided by the white balance, clipped at the white level.
+fn photographed_dng(w: usize, h: usize, level: impl Fn(f32, f32) -> f32) -> Vec<u8> {
+    let wb = [2.0, 1.0, 1.0 / 0.7];
+    let cfa = lightcraft_raw::Cfa::bayer("RGGB").unwrap();
+    let area: Vec<f32> = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            (0..16).map(|k| level(x + ((k % 4) as f32 + 0.5) / 4.0, y + ((k / 4) as f32 + 0.5) / 4.0)).sum::<f32>() / 16.0
+        })
+        .collect();
+    let blur = |v: &[f32], dx: isize, dy: isize| -> Vec<f32> {
+        (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as isize, (i / w) as isize);
+                let at = |k: isize| v[(y + k * dy).clamp(0, h as isize - 1) as usize * w + (x + k * dx).clamp(0, w as isize - 1) as usize];
+                (at(-2) + 4.0 * at(-1) + 6.0 * at(0) + 4.0 * at(1) + at(2)) / 16.0
+            })
+            .collect()
+    };
+    let light = blur(&blur(&area, 1, 0), 0, 1);
+    let data = (0..w * h)
+        .map(|i| {
+            let v = (light[i] / wb[cfa.color_at(i % w, i / w) as usize]).min(1.0);
+            (256.0 + v * (16000.0 - 256.0)).round() as u16
+        })
+        .collect();
+    crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data, None, Default::default())
+}
+
+/// Issue #1328: full-size decodes (exports, 1:1) of neutral specular points of 1 to 3 px on a dark neutral
+/// surface, bright enough to clip green (the brightest every channel). The pixels around them must come out
+/// nearly neutral: every channel within 0.4 to 1.6 of the pixel's mean. Demosaiced before white balance, red beside a point
+/// fell to zero (green and cyan rims: 153 of these 549 pixels had a channel below half the mean, most at zero).
+/// Now the lowest is one channel at 0.498, a pixel the clip mask has rebuilt beside a 3 px point.
+#[test]
+fn full_size_specular_points_have_no_coloured_rims() {
+    let (w, h) = (96usize, 72usize);
+    let mut points = Vec::new();
+    for (i, level) in [2.0f32, 4.0, 8.0].into_iter().enumerate() {
+        for (j, size) in [1.0f32, 2.0, 3.0].into_iter().enumerate() {
+            for k in 0..2 {
+                points.push((8.0 + j as f32 * 30.0 + k as f32 * 12.6, 9.0 + i as f32 * 22.0 + k as f32 * 7.3, size, level));
+            }
+        }
+    }
+    let lit = |x: f32, y: f32| points.iter().find(|&&(px, py, s, _)| (px..px + s).contains(&x) && (py..py + s).contains(&y)).map(|p| p.3);
+    let bytes = photographed_dng(w, h, |x, y| lit(x, y).unwrap_or(0.04));
+    let (img, _) = load_bytes(&bytes, 4096).unwrap();
+    assert_eq!((img.width, img.height), (w, h), "a full-size decode");
+    // within 2 px of a point, and not on it
+    let rim = |x: usize, y: usize| {
+        let (fx, fy) = (x as f32, y as f32);
+        let near = points.iter().any(|&(px, py, s, _)| fx + 3.0 > px && fx < px + s + 2.0 && fy + 3.0 > py && fy < py + s + 2.0);
+        near && (-1..=1).all(|d| lit(fx + 0.5 + d as f32, fy + 0.5).is_none() && lit(fx + 0.5, fy + 0.5 + d as f32).is_none())
+    };
+    let coloured = |p: [f32; 3]| {
+        let mean = (p[0] + p[1] + p[2]) / 3.0;
+        p.iter().any(|&v| v < 0.4 * mean || v > 1.6 * mean)
+    };
+    assert!(coloured([1.0, 3.0, 1.0]), "a strongly green rim must fail the neutrality check");
+    let (mut n, mut bad) = (0, Vec::new());
+    for y in 0..h {
+        for x in 0..w {
+            if !rim(x, y) {
+                continue;
+            }
+            n += 1;
+            let p = img.get(x, y);
+            if coloured(p) {
+                bad.push((x, y, p));
+            }
+        }
+    }
+    assert!(n > 300, "{n} rim pixels");
+    assert!(bad.is_empty(), "{} of {n} rim pixels coloured, e.g. {:?}", bad.len(), &bad[..bad.len().min(4)]);
+}
+
+/// Issue #1328: full-size decodes of sharp neutral white-on-dark edges (straight, diagonal, round, a 1 px line),
+/// nothing clipped, stay nearly neutral along the edges. Demosaiced before white balance they had yellow,
+/// green, cyan and magenta outlines.
+#[test]
+fn full_size_sharp_neutral_edges_stay_neutral() {
+    let (w, h) = (96usize, 80usize);
+    let (dark, bright) = (0.03f32, 0.85f32);
+    let shape = |x: f32, y: f32| {
+        let disc = (x - 70.0).powi(2) + (y - 24.0).powi(2) < 13.5f32.powi(2);
+        let bar = (10.0..30.0).contains(&x) && (8.0..40.0).contains(&y);
+        let slant = y > 46.0 && x * 0.6 + y > 70.0 && x < 60.0;
+        disc || bar || slant || ((80.0..81.0).contains(&x) && y > 46.0)
+    };
+    let bytes = photographed_dng(w, h, |x, y| if shape(x, y) { bright } else { dark });
+    let (img, _) = load_bytes(&bytes, 4096).unwrap();
+    assert_eq!((img.width, img.height), (w, h), "a full-size decode");
+    let inside = |x: usize, y: usize| shape(x as f32 + 0.5, y as f32 + 0.5);
+    let (mut n, mut worst, mut sum) = (0, 0f32, 0f32);
+    for y in 2..h - 2 {
+        for x in 2..w - 2 {
+            if !(x - 1..=x + 1).any(|xx| (y - 1..=y + 1).any(|yy| inside(xx, yy) != inside(x, y))) {
+                continue;
+            }
+            let p = img.get(x, y);
+            // the colour model renders the white-balanced neutral [1, 1, 1] at about 1
+            let spread = (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) / (bright - dark);
+            worst = worst.max(spread);
+            sum += spread;
+            n += 1;
+        }
+    }
+    let mean = sum / n as f32;
+    assert!(n > 600, "{n} edge pixels");
+    assert!(mean < 0.03 && worst < 0.2, "edge colour spread mean {mean:.3}, worst {worst:.3} of the edge's contrast");
+}
+
+/// Review of #1328: full-size decodes of dark twigs and wires against a clipped sky keep the level their own
+/// samples measured. With every colour within 2 px of a clipped sample taken as clipped, the pixel's own measured
+/// channel included, the lines' pixels were rebuilt as the brightest neutral (a 0.1 green became 1.77, rendered
+/// white).
+#[test]
+fn full_size_dark_lines_against_a_clipped_sky_keep_their_level() {
+    let (w, h) = (96usize, 72usize);
+    let dark = |x: f32, y: f32| {
+        (20.0..23.0).contains(&x)
+            || (30.0..34.0).contains(&y)
+            || ((x - y * 0.5 - 50.0).abs() < 3.0 && y < 60.0)
+            || (x - 78.0).powi(2) + (y - 56.0).powi(2) < 25.0
+    };
+    let level = |x: f32, y: f32| if dark(x, y) { 0.05 } else { 3.0 };
+    let bytes = photographed_dng(w, h, level);
+    let (img, _) = load_bytes(&bytes, 4096).unwrap();
+    assert_eq!((img.width, img.height), (w, h), "a full-size decode");
+    // the level the lens let through, from the scene itself (as `photographed_dng` blurs it)
+    let lit = |x: usize, y: usize| {
+        let k = [1.0f32, 4.0, 6.0, 4.0, 1.0];
+        let mut s = 0.0;
+        for (j, ky) in k.iter().enumerate() {
+            for (i, kx) in k.iter().enumerate() {
+                let (sx, sy) = ((x + i).saturating_sub(2).min(w - 1), (y + j).saturating_sub(2).min(h - 1));
+                s +=
+                    kx * ky * (0..16).map(|q| level(sx as f32 + ((q % 4) as f32 + 0.5) / 4.0, sy as f32 + ((q / 4) as f32 + 0.5) / 4.0)).sum::<f32>()
+                        / 16.0;
+            }
+        }
+        s / 256.0
+    };
+    let (mut n, mut lifted) = (0, Vec::new());
+    for y in 3..h - 3 {
+        for x in 3..w - 3 {
+            let l = lit(x, y);
+            if l > 0.5 {
+                continue;
+            }
+            n += 1;
+            let p = img.get(x, y);
+            let mean = (p[0] + p[1] + p[2]) / 3.0;
+            if mean > 2.0 * l + 0.05 {
+                lifted.push((x, y, l, p));
+            }
+        }
+    }
+    assert!(n > 400, "{n} line pixels");
+    assert!(lifted.is_empty(), "{} of {n} dark pixels lifted, e.g. {:?}", lifted.len(), &lifted[..lifted.len().min(3)]);
+}
+
+/// Issue #1328: full-size decodes of large clipped areas (a lamp, a patch of sky: every channel clipped) on bright
+/// and on dark neutral surfaces. The pixels around them must stay neutral. The channels interpolated from clipped
+/// samples are only lower bounds; told as clipped by value alone, they kept the clipped samples' colour
+/// difference (magenta rims), and demosaiced before white balance they fell below zero.
+#[test]
+fn full_size_clipped_areas_have_no_coloured_rims() {
+    let (w, h) = (96usize, 72usize);
+    let lamp = |x: f32, y: f32| (x - 30.0).powi(2) + (y - 36.0).powi(2) < 14.0f32.powi(2) || ((62.0..80.0).contains(&x) && (20.0..52.0).contains(&y));
+    let bytes = photographed_dng(w, h, |x, y| {
+        if lamp(x, y) {
+            6.0
+        } else if x < 48.0 {
+            0.7
+        } else {
+            0.05
+        }
+    });
+    let (img, _) = load_bytes(&bytes, 4096).unwrap();
+    assert_eq!((img.width, img.height), (w, h), "a full-size decode");
+    let inside = |x: usize, y: usize| lamp(x as f32 + 0.5, y as f32 + 0.5);
+    let (mut n, mut worst, mut sum) = (0, 0f32, 0f32);
+    for y in 2..h - 2 {
+        for x in 2..w - 2 {
+            if inside(x, y)
+                || !(x.saturating_sub(3)..=(x + 3).min(w - 1)).any(|xx| (y.saturating_sub(3)..=(y + 3).min(h - 1)).any(|yy| inside(xx, yy)))
+            {
+                continue;
+            }
+            let p = img.get(x, y);
+            let mean = (p[0] + p[1] + p[2]) / 3.0;
+            let spread = (p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2])) / mean.max(1e-3);
+            worst = worst.max(spread);
+            sum += spread;
+            n += 1;
+        }
+    }
+    let mean = sum / n as f32;
+    assert!(n > 600, "{n} rim pixels");
+    // (main: mean 0.45, worst 1.8; the white-balanced demosaic without the clip mask: mean 0.22, worst 1.3)
+    assert!(mean < 0.05 && worst < 0.8, "colour spread around the clipped area mean {mean:.3}, worst {worst:.3} of the pixel's mean");
+}
+
+/// The wrappers used by the full-size path agree with each other (covers the non-`take` APIs).
+#[test]
+fn develop_balanced_wrappers_agree() {
+    let bytes = photographed_dng(32, 24, |x, y| if (x - 16.0).powi(2) + (y - 12.0).powi(2) < 36.0 { 0.85 } else { 0.04 });
+    let mut raw = lightcraft_raw::decode(&bytes).unwrap();
+    let wb = lightcraft_raw::color::camera_transform(&raw, lightcraft_raw::color::as_shot_white_xy(&raw)).wb;
+    let plain = raw.develop_balanced(lightcraft_raw::Method::Ahd, wb).unwrap();
+    let (masked, mask) = raw.develop_balanced_masked(lightcraft_raw::Method::Ahd, wb, super::HIGHLIGHT_CLIP).unwrap();
+    let (taken, taken_mask) = raw.take_develop_balanced_masked(lightcraft_raw::Method::Ahd, wb, super::HIGHLIGHT_CLIP).unwrap();
+    assert_eq!(plain.data, masked.data);
+    assert_eq!(masked.data, taken.data);
+    assert_eq!(mask, taken_mask);
+}
+
 #[test]
 fn cached_denoise_uses_the_same_white_balance_profile_and_orientation_as_plain_raw() {
     use lightcraft_denoise::product;
@@ -588,10 +961,12 @@ fn cached_denoise_uses_the_same_white_balance_profile_and_orientation_as_plain_r
     raw.color.profile.look_table =
         Some(HsvTable { hue_divisions: 1, sat_divisions: 2, val_divisions: 1, data: vec![[23.0, 0.65, 0.8]; 2], srgb_value: false });
     let bytes = write_dng(&raw, &DngWriteOptions::default()).unwrap();
-    let decoded = lightcraft_raw::decode(&bytes).unwrap();
+    let mut decoded = lightcraft_raw::decode(&bytes).unwrap();
     assert!(decoded.color.profile.look_table.is_some());
-    // A cache containing the ordinary demosaic must undergo the identical downstream finish.
-    let camera_rgb = decoded.develop(Method::Ahd).unwrap();
+    // A cache containing the ordinary demosaic (of the mosaic white balanced as shot) must undergo the identical
+    // downstream finish.
+    let (_, tr, _) = crate::camera_preview::starting_colour(&mut decoded, &bytes, None, None);
+    let (camera_rgb, _) = decoded.take_develop_balanced_masked(Method::Ahd, tr.wb, super::HIGHLIGHT_CLIP).unwrap();
     let key = "synthetic-color-finish";
     let path = dir.join("same.lcdn");
     product::write(&path, &camera_rgb, key).unwrap();
@@ -604,6 +979,54 @@ fn cached_denoise_uses_the_same_white_balance_profile_and_orientation_as_plain_r
     assert_eq!((cached.width, cached.height), (plain.width, plain.height));
     let worst = plain.data.iter().zip(&cached.data).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0.0f32, f32::max);
     assert!(worst < 0.002, "color finish differs beyond cache half-float rounding: {worst}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Production highlight protection writes a uniform RGB cell (the same value at every photosite of
+/// a clipped Bayer cell). The ordinary demosaic's directional mask must not reach that twin: it
+/// would preserve different channels at different sensor positions and put a Bayer pattern into
+/// the uniform cell. Value-based reconstruction leaves the below-threshold cell unchanged.
+#[test]
+fn unbinned_denoised_twin_keeps_a_cell_protected_highlight() {
+    use lightcraft_denoise::product;
+    use lightcraft_raw::{Method, decode};
+    let (w, h) = (16usize, 16usize);
+    // Mid tones, plus one RGGB cell whose blue photosite is at the white level (clipped).
+    let mut data: Vec<u16> = vec![2000; w * h];
+    let (cx, cy) = (4usize, 4usize); // R at (4,4), G (5,4), G (4,5), B (5,5)
+    data[(cy + 1) * w + (cx + 1)] = 16000;
+    let bytes = crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data, None, Default::default());
+    let mut raw = decode(&bytes).unwrap();
+    let (_, tr, _) = crate::camera_preview::starting_colour(&mut raw, &bytes, None, None);
+    let (mut camera_rgb, mask) = raw.take_develop_balanced_masked(Method::Ahd, tr.wb, super::HIGHLIGHT_CLIP).unwrap();
+    assert!(mask.is_some(), "the clipped photosite must produce a sensor mask");
+    // Production cell protection: the same RGB at all four positions of the cell.
+    let protected = [0.20, 0.60, 0.20];
+    for dy in 0..2 {
+        for dx in 0..2 {
+            camera_rgb.data[(cy + dy) * w + (cx + dx)] = protected;
+        }
+    }
+    let dir = crate::tests_xmp::temp_dir("denoise-twin-mask");
+    let key = "cell-protected";
+    let path = dir.join("twin.lcdn");
+    product::write(&path, &camera_rgb, key).unwrap();
+    let spec = DenoiseSpec { product: path, key: key.into(), make: None };
+    let (_, twin, _) = load_vec_pair(bytes, 2048, &spec, Default::default()).unwrap();
+    let twin = twin.expect("denoised twin");
+    let mut cell = Vec::new();
+    for dy in 0..2 {
+        for dx in 0..2 {
+            cell.push(twin.data[(cy + dy) * w + (cx + dx)]);
+        }
+    }
+    let spread = (0..3)
+        .map(|c| {
+            let vs: Vec<f32> = cell.iter().map(|p| p[c]).collect();
+            vs.iter().cloned().fold(f32::NEG_INFINITY, f32::max) - vs.iter().cloned().fold(f32::INFINITY, f32::min)
+        })
+        .fold(0.0f32, f32::max);
+    assert!(spread < 0.02, "Bayer pattern in a uniform protected cell: {cell:?} spread {spread}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -657,7 +1080,7 @@ fn corpus_a7cr_warp_keeps_coordinates_after_orientation_and_resizing() {
     use lightcraft_pipeline::optics::Warp;
     let root = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
     for name in ["arw-sony-a7cr-compressed.arw", "arw-sony-a7cr-lossless-l.arw"] {
         let Ok(mut bytes) = std::fs::read(root.join("raw").join(name)) else { continue };
         let off = lightcraft_raw::probe_info(&bytes).unwrap();
@@ -702,7 +1125,7 @@ fn corpus_a7cr_warp_keeps_coordinates_after_orientation_and_resizing() {
 fn corpus_rw2_distortion_matches_the_camera_jpeg() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let Ok(gh1) = std::fs::read(dir.join("rw2-panasonic-gh1.rw2")) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", dir.display());
@@ -866,6 +1289,34 @@ fn dng_profile_look_is_applied() {
     assert!((mean(&dim) / mean(&before) - 0.5).abs() < 0.02, "{} vs {}", mean(&dim), mean(&before));
 }
 
+/// Process V17 takes Lightroom's tone chain for Apple ProRAW only: an Apple DNG with a profile
+/// curve carries it as `proraw` (besides the camera tone earlier processes use); any other
+/// camera's DNG, or an Apple one without the curve, has none and renders as before.
+#[test]
+fn only_apple_proraw_takes_lightrooms_tone() {
+    use lightcraft_develop::{DevelopSettings, Process};
+    use lightcraft_raw::profile::{ProfileLook, ToneCurve};
+    let mut raw = lightcraft_raw::decode(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+    raw.color.profile = ProfileLook { tone_curve: ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.3, 1.0, 1.0]), ..Default::default() };
+    let load = |raw: &lightcraft_raw::RawImage, make: &str| {
+        let mut raw = raw.clone();
+        raw.metadata.make = Some(make.into());
+        load_bytes(&lightcraft_raw::write_dng(&raw, &Default::default()).unwrap(), 64).unwrap().1
+    };
+    let at = |p: Process| DevelopSettings { process: p.version(), ..DevelopSettings::for_raw(5200.0, 4.0) };
+    let apple = load(&raw, " Apple ");
+    let tone = apple.proraw.as_deref().expect("an Apple DNG's profile curve feeds Lightroom's chain");
+    assert!((tone.apply(0.18) - 0.3).abs() < 0.01, "{}", tone.apply(0.18));
+    assert!(apple.camera_tone.is_some(), "earlier processes keep the camera curve");
+    assert!(lightcraft_pipeline::proraw::active(&at(Process::V17), &apple).is_some());
+    assert!(lightcraft_pipeline::proraw::active(&at(Process::V8), &apple).is_none());
+    assert!(lightcraft_pipeline::proraw::active(&at(Process::V16), &apple).is_none());
+    let other = load(&raw, "Canon");
+    assert!(other.proraw.is_none() && other.camera_tone.is_some());
+    raw.color.profile = ProfileLook::default();
+    assert!(load(&raw, "Apple").proraw.is_none(), "no profile curve, no chain");
+}
+
 /// Corrections used while fitting a DNG's preview must not be baked into its editable source.
 /// The pipeline applies them once from SourceInfo, and a file-defined tone stays authoritative.
 #[test]
@@ -964,6 +1415,40 @@ fn yellowing_look() -> lightcraft_color::Mat3 {
     lightcraft_color::Mat3([[0.42, 0.548, 0.04], [0.246, 0.728, 0.033], [-0.247, 0.679, 0.447]])
 }
 
+/// Decoding passes finite values through, negative ones included, and zeroes NaN and infinities.
+#[test]
+fn decoding_keeps_negative_channels_and_zeroes_non_finite_ones() {
+    assert_eq!(finite([0.6, 0.05, -0.04]), [0.6, 0.05, -0.04]);
+    assert_eq!(finite([f32::NAN, -0.1, f32::INFINITY]), [0.0, -0.1, 0.0]);
+}
+
+/// Dark sensor noise through a saturating camera matrix (a NIKON D780 profile's) averages to a neutral colour: the
+/// per-channel clamp at zero decoding had kept red's and blue's wider positive halves and turned it magenta.
+#[test]
+fn dark_noise_through_a_saturating_matrix_stays_neutral() {
+    let matrix = lightcraft_color::Mat3([[3.48, -2.41, -0.06], [-0.41, 1.57, -0.16], [0.32, -1.86, 2.58]]);
+    let colour = CameraColourModel { wb: [1.0; 3], matrix, gain: 1.0, tables: None, hue_sat: None };
+    // a grey 0.002 above black with ±0.004 of noise per channel (a deterministic sequence)
+    let mut state = 12345u32;
+    let mut noise = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) as f32 / (1u32 << 24) as f32 * 0.008 - 0.004
+    };
+    let mut img = Rgb32f::new(200, 200);
+    for p in img.data.iter_mut() {
+        *p = [0.002 + noise(), 0.002 + noise(), 0.002 + noise()];
+    }
+    colour.apply(&mut img);
+    let mut mean = [0.0f64; 3];
+    for p in &img.data {
+        for (m, v) in mean.iter_mut().zip(p) {
+            *m += f64::from(*v);
+        }
+    }
+    let (hi, lo) = (mean[0].max(mean[1]).max(mean[2]), mean[0].min(mean[1]).min(mean[2]));
+    assert!(lo > 0.0 && hi / lo < 1.2, "mean {mean:?} is tinted");
+}
+
 /// A fitted camera look applied in lanes, on rows that aren't a whole number of them, gives the bits of the
 /// pixel-by-pixel path, awkward pixels (black, negative, huge, NaN, infinite) included.
 #[test]
@@ -971,7 +1456,7 @@ fn camera_look_in_lanes_matches_pixel_by_pixel() {
     let data = (0..72 * 5 * 5).map(|i| [((i * 37) % 61) as f32 - 30.0, 0.6 + ((i * 11) % 13) as f32 / 13.0, 1.0]).collect();
     let table = lightcraft_raw::profile::HsvTable { hue_divisions: 72, sat_divisions: 5, val_divisions: 5, data, srgb_value: true };
     let hue_sat = crate::camera_preview::HueSat::new(&table).unwrap();
-    let colour = CameraColourModel { wb: [2.1, 1.0, 1.5], matrix: yellowing_look(), gain: 1.3, tables: None, hue_sat: Some(&hue_sat), signed: false };
+    let colour = CameraColourModel { wb: [2.1, 1.0, 1.5], matrix: yellowing_look(), gain: 1.3, tables: None, hue_sat: Some(&hue_sat) };
     let special = [0.0, -0.0, -0.01, 1e-30, 0.3, 1.0, 5.0, 1e30, f32::INFINITY, f32::NAN];
     let img = Rgb32f::from_fn(37, 5, |x, y| {
         let k = y * 37 + x;
@@ -990,7 +1475,7 @@ fn camera_look_in_lanes_matches_pixel_by_pixel() {
 }
 
 /// A decode for a measured look keeps the channel a saturated colour has below 0, so the camera colour comes back out of
-/// the pixels; the plain decode clips it, and gives another colour.
+/// the pixels. Clipping the channel would give another colour.
 #[test]
 fn a_decode_for_a_look_gives_back_saturated_camera_colours() {
     let matrix = crate::camera_profiles::get("X-T4").expect("the bundled X-T4 profile").matrix();
@@ -999,13 +1484,11 @@ fn a_decode_for_a_look_gives_back_saturated_camera_colours() {
         lightcraft_pipeline::looks::CameraRgb { model: "X-T4".into(), matrix: matrix.to_f32(), hue_sat: None, deferred: true, exposure: 1.0 };
     let inverse = camera.inverse().unwrap();
     let saturated = [[0.10f32, 0.35, 0.08], [0.50, 0.30, 0.05], [0.02, 0.30, 0.35]];
-    let decode = |signed: bool| {
-        let mut img = Rgb32f::from_fn(3, 1, |x, _| std::array::from_fn(|k| saturated[x][k] / wb[k]));
-        CameraColourModel { wb, matrix, gain: 1.0, tables: None, hue_sat: None, signed }.apply(&mut img);
-        img
-    };
+    let mut kept = Rgb32f::from_fn(3, 1, |x, _| std::array::from_fn(|k| saturated[x][k] / wb[k]));
+    CameraColourModel { wb, matrix, gain: 1.0, tables: None, hue_sat: None }.apply(&mut kept);
+    let mut clipped = kept.clone();
+    clipped.map_in_place(|rgb| rgb.map(|v| v.max(0.0)));
     let error = |img: &Rgb32f, x: usize| (0..3).map(|k| (inverse.camera_rgb(img.data[x])[k] - saturated[x][k]).abs()).fold(0.0f32, f32::max);
-    let (kept, clipped) = (decode(true), decode(false));
     for x in 0..3 {
         assert!(kept.data[x].iter().any(|v| *v < 0.0), "outside Rec.2020: {:?}", kept.data[x]);
         assert!(error(&kept, x) < 1e-5, "{:?} comes back {:?}", saturated[x], inverse.camera_rgb(kept.data[x]));
@@ -1036,7 +1519,7 @@ fn clipped_white_renders_neutral_through_the_colour_model() {
         let m = model.to_f32();
         let out: [f32; 3] = std::array::from_fn(|i| m[i][0] * w[0] + m[i][1] * w[1] + m[i][2] * w[2]);
         assert!(out.iter().all(|v| (v - out[1]).abs() <= 1e-3 * out[1]), "{w:?} renders {out:?}");
-        let colour = CameraColourModel { wb: [2.5, 1.0, 1.6], matrix: model, gain: 1.0, tables: None, hue_sat: None, signed: false };
+        let colour = CameraColourModel { wb: [2.5, 1.0, 1.6], matrix: model, gain: 1.0, tables: None, hue_sat: None };
         let mut img = Rgb32f::filled(4, 4, [1.0; 3]);
         colour.rebuild_highlights(&mut img);
         colour.apply(&mut img);
@@ -1051,7 +1534,7 @@ fn clipped_white_renders_neutral_through_the_colour_model() {
 fn clipped_highlights_stay_neutral_when_darkened() {
     use lightcraft_pipeline::{RenderRequest, render};
     let wb = [2.4f32, 1.0, 1.6];
-    let colour = CameraColourModel { wb, matrix: yellowing_look(), gain: 1.0, tables: None, hue_sat: None, signed: false };
+    let colour = CameraColourModel { wb, matrix: yellowing_look(), gain: 1.0, tables: None, hue_sat: None };
     // a grey wall (camera neutral) with a fully clipped light and a light clipped in green only
     let mut img = Rgb32f::from_fn(96, 64, |x, y| {
         let d = |cx: f32| ((x as f32 - cx).powi(2) + (y as f32 - 32.0).powi(2)).sqrt();
@@ -1087,7 +1570,7 @@ fn clipped_highlights_stay_neutral_when_darkened() {
 fn darkened_ramp(rows: std::ops::Range<usize>, height: usize) -> ([[u8; 4]; 3], u8) {
     use lightcraft_pipeline::{RenderRequest, render};
     let wb = [2.5f32, 1.0, 1.6];
-    let colour = CameraColourModel { wb, matrix: lightcraft_color::Mat3::IDENTITY, gain: 1.0, tables: None, hue_sat: None, signed: false };
+    let colour = CameraColourModel { wb, matrix: lightcraft_color::Mat3::IDENTITY, gain: 1.0, tables: None, hue_sat: None };
     let w = 1600usize;
     let k = |x: usize| 0.8 + 0.55 * x as f32 / (w - 1) as f32;
     let sensor = Rgb32f::from_fn(w, height, |x, y| if rows.contains(&y) { [0.9 * k(x), k(x), 0.8 * k(x)].map(|v| v.min(1.0)) } else { [0.01; 3] });
@@ -1144,7 +1627,7 @@ fn rendered_thin_line_is_continuous_where_the_first_channel_clips() {
 fn second_clip(top: usize, strip: usize, band: usize) -> ([[u8; 4]; 2], u8) {
     use lightcraft_pipeline::{RenderRequest, render};
     let wb = [2.5f32, 1.0, 1.6];
-    let colour = CameraColourModel { wb, matrix: lightcraft_color::Mat3::IDENTITY, gain: 1.0, tables: None, hue_sat: None, signed: false };
+    let colour = CameraColourModel { wb, matrix: lightcraft_color::Mat3::IDENTITY, gain: 1.0, tables: None, hue_sat: None };
     let (w, h) = (320usize, top + strip + band);
     let sensor = Rgb32f::from_fn(w, h, |x, y| {
         if y < top {
@@ -1193,7 +1676,7 @@ fn rendered_colour_is_continuous_where_a_second_channel_clips() {
 fn corpus_clipped_sky_beside_a_tree_has_no_coloured_halo() {
     let dir = std::env::var_os("LIGHTCRAFT_CORPUS")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
+        .unwrap_or_else(|| lightcraft_testkit::manifest_dir(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
         .join("raw");
     let Ok(bytes) = std::fs::read(dir.join("arw-sony-a7rm4-14bit-compressed.arw")) else {
         lightcraft_testkit::skip!(Corpus, "{} absent", dir.display());
@@ -1483,6 +1966,39 @@ fn dng_gain_table_map_renders_when_asked() {
     assert!(!lightcraft_pipeline::local_tone::enabled(&jpeg, &s));
 }
 
+/// Import learns from the file's header alone whether a raw is an Apple ProRAW carrying its gain
+/// table map, which turns Camera local tone mapping on in its defaults (`Photo::camera_defaults`).
+/// Another DNG with a map keeps it off (rendering the map runs the scene-linear stage on the CPU).
+#[test]
+fn probing_a_dng_tells_whether_it_is_a_proraw_with_a_gain_table_map() {
+    use lightcraft_raw::gaintable::GainTableMap;
+    let plain = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    let mut raw = lightcraft_raw::decode(&plain).unwrap();
+    raw.color.profile.gain_table_map = Some(GainTableMap {
+        points_v: 1,
+        points_h: 1,
+        points_n: 1,
+        spacing_v: 1.0,
+        spacing_h: 1.0,
+        origin_v: 0.0,
+        origin_h: 0.0,
+        weights: [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0, 0.0],
+        gamma: 1.0,
+        gains: vec![2.0],
+    });
+    // each negative case differs from the ProRAW by one thing: the tone curve, or the camera's make
+    raw.metadata.make = Some("Apple".into());
+    let no_curve = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    raw.color.profile.tone_curve = Some(lightcraft_raw::profile::ToneCurve { points: vec![[0.0, 0.0], [0.5, 0.3], [1.0, 1.0]] });
+    let proraw = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    raw.metadata.make = Some("Example Camera".into());
+    let other_camera = lightcraft_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(probe_bytes("a.dng", &proraw).unwrap().proraw_local_tone, "Apple ProRAW");
+    assert!(!probe_bytes("b.dng", &other_camera).unwrap().proraw_local_tone, "another camera's DNG with a map");
+    assert!(!probe_bytes("c.dng", &no_curve).unwrap().proraw_local_tone, "Apple without the ProRAW tone curve");
+    assert!(!probe_bytes("d.dng", &plain).unwrap().proraw_local_tone, "no map");
+}
+
 #[test]
 fn unsupported_raw_falls_back_to_embedded_preview() {
     let b = cr3_with_preview(48, 32);
@@ -1523,11 +2039,12 @@ fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
     assert_eq!(p.kind, MediaKind::Raw, "still a raw file (filters, Convert to DNG…)");
     assert!(!p.develops_raw());
     // rendered like the JPEG it is: relative white balance, display tone curve, no raw defaults
-    assert_eq!(SourceInfo { native_long: None, ..crate::media::source_info(&p) }, SourceInfo::default());
+    assert_eq!(SourceInfo { native_long: None, native_size: None, ..crate::media::source_info(&p) }, SourceInfo::default());
     assert_eq!(*p.develop, lightcraft_develop::DevelopSettings::default());
     assert!(s.render_job(id, 48, 48, false, true).unwrap().run().rendered.is_ok());
     // agents see it
     let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
+    assert_eq!(q["photos"][0]["path"], json!(path));
     assert_eq!(q["photos"][0]["previewOnly"], json!(why), "{q}");
     let i = s.execute("photo.inspect", &json!({"id": id.0})).unwrap();
     assert_eq!(i["preview_only"], json!(why), "{i}");
@@ -1705,7 +2222,7 @@ fn decode_failures_of_recognised_raws_may_fall_back_to_the_preview() {
     assert_eq!(preview_reason(b"x", RawError::Unsupported("x".into())), Ok("x".to_string()));
     assert!(preview_reason(b"x", RawError::Corrupt("bad strip".into())).is_ok_and(|w| w.contains("bad strip")));
     assert!(preview_reason(b"x", RawError::Limit("too big")).is_ok());
-    assert!(preview_reason(b"x", RawError::Tiff(craft_raw_tiff::TiffError::MissingTag(256))).is_ok());
+    assert!(preview_reason(b"x", RawError::Tiff(craft_tiff::TiffError::MissingTag(256))).is_ok());
     assert!(preview_reason(b"x", RawError::NotRaw).is_err());
     assert!(preview_reason(cr3, RawError::Corrupt("bad".into())).is_ok_and(|w| w.starts_with("CR3 ")));
 }
@@ -1823,7 +2340,7 @@ fn rw2_and_dng_defaults_unchanged() {
             let name = format!("x.{format}");
             let mut p = Photo::new(PhotoId(1), Source::File { path: format!("/{name}") }, &name, format, 64, 48, "");
             p.kind = MediaKind::Raw;
-            p.embedded_lens = embedded;
+            p.embedded_lens = embedded.map(Box::new);
             crate::import::apply_import_defaults(&s, &mut p);
             assert_eq!(p.develop.optics.lens_profile, embedded.is_some(), "{format} {embedded:?}");
         }
@@ -1943,4 +2460,31 @@ fn v5_extends_a_dng_tone_curve_past_white_in_stops() {
     assert_eq!(at(Process::V4, 1.0), 255.0, "V4 is frozen");
     let (white, beyond) = (at(Process::V5, 0.0), at(Process::V5, 1.0));
     assert!(beyond < 254.0 && beyond - white >= 3.0, "{white} then {beyond} a stop past the sensor's white");
+}
+
+/// `std::time::Instant::now()` panics on wasm32-unknown-unknown ("time not implemented on this platform"), and the
+/// web build develops every raw through these loaders: the hot-pixel timer in `load.rs` (on for newly imported raws)
+/// made raws fail there with `RuntimeError: unreachable`, after showing the camera preview. No CI job runs tests on
+/// wasm32, so this reads the sources instead.
+#[test]
+fn raw_loaders_read_the_clock_through_web_time() {
+    for (file, src) in [("load.rs", include_str!("load.rs")), ("preview.rs", include_str!("preview.rs"))] {
+        assert!(!src.contains("std::time::Instant"), "{file}: use web_time::Instant, std's panics on wasm32");
+    }
+}
+
+/// A header read longer than memory can hold fails for that photo instead of aborting the app (#5535): the
+/// preview falls back to the whole-file read, which fails on its own.
+#[test]
+fn a_header_read_longer_than_memory_fails_without_aborting() {
+    let dir = crate::tests_xmp::temp_dir("prefix-memory");
+    let path = dir.join("short.raw");
+    std::fs::write(&path, b"abcd").unwrap();
+    let mut file = std::fs::File::open(&path).unwrap();
+    let path = path.to_string_lossy().to_string();
+    let err = super::fs::read_prefix_at(&mut file, &path, u64::MAX).unwrap_err();
+    assert!(err.contains("memory"), "{err}");
+    assert!(super::fs::read_prefix_at(&mut file, &path, 8).is_err(), "a file shorter than the prefix asked for is an error");
+    assert_eq!(super::fs::read_prefix_at(&mut file, &path, 2).unwrap(), b"ab");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

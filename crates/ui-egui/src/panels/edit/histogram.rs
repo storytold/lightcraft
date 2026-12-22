@@ -1,3 +1,5 @@
+mod lab;
+
 use super::hdr_flow::{LayoutFlow, hdr_histogram_key, sdr_histogram_key};
 #[cfg(test)]
 use super::sliders::reset_tip;
@@ -5,10 +7,11 @@ use super::{
     Align2, Color32, Histogram, Icon, LightcraftApp, PhotoId, Rect, RichText, RightPanel, Sense, Slot, Stroke, Tokens, divider, json, paint, pos2,
     register, vec2,
 };
+use craft::theme::TypeRole;
 
 // ------------------------------------------------------------------------------ histogram
 
-/// The current photo's existing preview histogram, shared by Histogram and Tone Curve.
+/// The current photo's output histogram (separate from the Tone Curve's input).
 pub(super) fn preview_histogram(app: &LightcraftApp, id: PhotoId) -> Option<lightcraft_raster::Histogram> {
     app.renderer
         .textures
@@ -46,9 +49,47 @@ fn live_hdr_histogram(live: Option<&(PhotoId, u64, Histogram)>, id: PhotoId, dra
     live.filter(|l| dragging && l.0 == id).map(|l| l.2.clone())
 }
 
-/// The histogram, its clipping buttons and the EXIF strip, drawn above the Edit panel's scrolling sliders
-/// ([`crate::panels::right::show`]).
+/// Right-click menu of the histogram: one checkable row per scope, shown or hidden under the histogram. Each choice
+/// goes through the scope's toggling command and says what it did, as the menu closes away from the keyboard focus.
+fn scope_menu(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    use craft::ui::contract::{Props as _, Show as _};
+    use craft::ui::menu::MenuItem;
+
+    for row in &crate::panels::scopes::SCOPES {
+        let on = crate::panels::scopes::shown(&app.ui, row.scope);
+        let shown = MenuItem::new(crate::i18n::tr(row.label).to_owned()).id_salt(("histogram-scope-menu", row.widget)).entry_checked(on).show(ui);
+        // SDK measurement renders these rows too: it may neither publish invisible automation targets nor
+        // dispatch a command.
+        if !crate::panels::detail::host::live(ui) {
+            continue;
+        }
+        crate::widgets::register_response(row.widget, shown.response.rect, &shown.response);
+        if shown.ran {
+            let _ = app.run(row.command, json!({}));
+            let now = crate::panels::scopes::shown(&app.ui, row.scope);
+            app.toast(ui.ctx(), crate::i18n::tr(if now { row.shown_message } else { row.hidden_message }));
+        }
+    }
+    use crate::state::HistogramMode;
+    for (mode, widget, label) in [(HistogramMode::Rgb, "histogram:rgb", "RGB Histogram"), (HistogramMode::Lab, "histogram:lab", "Lab Histogram")] {
+        let item = MenuItem::new(crate::i18n::tr(label).to_owned()).id_salt(widget).radio_mark(app.ui.histogram_mode == mode).show(ui);
+        if crate::panels::detail::host::live(ui) {
+            crate::widgets::register_response(widget, item.response.rect, &item.response);
+            if item.ran {
+                let _ = app.run("view.setHistogram", json!({"mode":mode}));
+                app.toast(ui.ctx(), crate::i18n::tr(label));
+            }
+        }
+    }
+}
+
+/// The histogram, drawn above the Edit panel's scrolling sliders ([`crate::panels::right::show`]). In RGB mode
+/// with its clipping buttons, tonal-zone drags and the EXIF strip; Lab mode ([`lab::show`]) has none of them.
 pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    if app.ui.histogram_mode == crate::state::HistogramMode::Lab {
+        lab::show(app, ui, id);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let hdr_edit = app.session.develop_of(id).is_some_and(|d| d.hdr.enabled);
@@ -74,43 +115,81 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     // row under the plot
     let hdr = flow.hdr_bins();
     let legend = 26.0 * flow.morph;
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 118.0 + legend), Sense::click_and_drag());
-    crate::widgets::announce(&resp, crate::i18n::tr("Histogram"));
-    register(ui, "histogram", r);
-    let p = ui.painter();
-    p.rect_filled(r, 0.0, t.button);
+    let (r, _) = ui.allocate_exact_size(vec2(w, 118.0 + legend), Sense::hover());
+    // The panel paints the plot; the framework senses it (a click, the zones' drags and double-clicks, its node). A
+    // measuring run senses nothing.
+    let live = crate::panels::detail::host::live(ui);
+    let target = live.then(|| {
+        crate::panels::detail::host::target(
+            ui,
+            ("edit-histogram", id),
+            r,
+            crate::panels::detail::host::Target::new(crate::i18n::tr("Histogram")).drag(),
+        )
+    });
+    let resp = target.as_ref().map_or_else(|| ui.response(), |target| target.response.clone());
+    if let Some(target) = &target {
+        crate::widgets::register_response("histogram", r, &target.response);
+        // the framework's context menu (secondary click, Menu key, Shift+F10) names the scopes; it adds no popup
+        // marker to its opener, so the node says how to reach it
+        ui.ctx().accesskit_node_builder(target.response.id, |node| {
+            node.set_description(crate::i18n::tr("Shift+F10 or the context-menu key opens the scope menu").to_string());
+        });
+        crate::panels::detail::host::context_menu(ui, &target.response, crate::i18n::tr("Histogram"), |ui| scope_menu(app, ui));
+    }
+    // an owned painter: the clipping buttons below borrow the Ui mutably
+    let p = &ui.painter().clone();
+    let body = Tokens::role(ui, TypeRole::Body);
+    p.rect_filled(r, 0.0, t.field);
     let plot = Rect::from_min_max(r.min + vec2(0.0, 6.0), pos2(r.right(), r.bottom() - 26.0 - legend));
     // Lightroom Classic's tonal zones (Blacks / Shadows / Exposure / Highlights / Whites across the
     // plot): a drag over one moves its control (the band and the readout show which and how far), a
-    // double-click puts it back to its default, and Shift drags a tenth as far
-    let zone = crate::panels::histogram::interact(app, ui, &resp, plot, id);
+    // double-click puts it back to its default, and Shift drags a tenth as far. Only the pass that draws
+    // for real takes the pointer: a measuring run draws nothing, and the release it saw must not commit the
+    // drag the live pass still holds (`panels::histogram::interact`).
+    let zone = if live { crate::panels::histogram::interact(app, ui, &resp, plot, id) } else { None };
     if let Some(a) = &zone {
         crate::panels::histogram::paint_zone(p, plot, a, &t);
     }
     let x0 = flow.sdr_white_x(plot);
     if let Some(b) = hdr {
-        // white for SDR, then one band per stop above SDR white: white too, or (Visualize HDR
+        // neutral for SDR, then one band per stop above SDR white: neutral too, or (Visualize HDR
         // range on) in its colours; the row is revealed as it opens
         let p = &p.with_clip_rect(Rect::from_min_max(pos2(r.left(), plot.bottom()), pos2(r.right(), plot.bottom() + legend)));
         let bar = |a: f32, z: f32, c: Color32| p.rect_filled(Rect::from_min_max(pos2(a, plot.bottom() + 2.0), pos2(z, plot.bottom() + 7.0)), 0.0, c);
-        let white = Color32::from_rgb(228, 228, 230);
-        bar(plot.left(), x0 - 1.0, white);
+        let neutral = t.plot_line;
+        bar(plot.left(), x0 - 1.0, neutral);
         let stops = b.stops.round().max(1.0) as usize;
         let bands = lightcraft_pipeline::visualize::HDR_BANDS;
         let colours = app.ui.hdr_visualize;
         for k in 0..stops {
-            let c = if colours { bands.get(k).or(bands.last()).copied().unwrap_or([255, 255, 255]) } else { [228, 228, 230] };
+            let c = if colours {
+                // the colours Visualize HDR range paints into the photo
+                let [r, g, b] = bands.get(k).or(bands.last()).copied().unwrap_or([255, 255, 255]);
+                Color32::from_rgb(r, g, b)
+            } else {
+                neutral
+            };
             let (a, z) = (x0 + (plot.right() - x0) * k as f32 / stops as f32, x0 + (plot.right() - x0) * (k + 1) as f32 / stops as f32);
-            bar(a + 1.0, z - 1.0, Color32::from_rgb(c[0], c[1], c[2]));
+            bar(a + 1.0, z - 1.0, c);
         }
         let y = plot.bottom() + 18.0;
+        // SDR/HDR range labels drawn inside the plot: an exact size, not a type role
         p.text(pos2((plot.left() + x0) / 2.0, y), Align2::CENTER_CENTER, crate::i18n::tr("SDR"), t.font(12.5), t.text_label);
         p.text(pos2((x0 + plot.right()) / 2.0, y), Align2::CENTER_CENTER, crate::i18n::tr("HDR"), t.font(12.5), t.text_label);
         let info = Rect::from_center_size(pos2(plot.right() - 16.0, y), vec2(14.0, 14.0));
         paint(p, info, Icon::Info, t.text_label);
-        ui.interact(info, egui::Id::unique("hdrHistogramInfo"), Sense::hover()).on_hover_text(crate::i18n::tr(
-            "Left: the standard (SDR) range up to SDR white. Right: the HDR range, one band per stop above SDR white (the orange line: the HDR headroom). With Visualize HDR range on, the bands take its colours.",
-        ));
+        // what the two ranges are: a framework target that carries the explanation as its tooltip (on hover or focus)
+        if live {
+            let _ = crate::panels::detail::host::target(
+                ui,
+                "hdrHistogramInfo",
+                info,
+                crate::panels::detail::host::Target::new(crate::i18n::tr("About the HDR histogram")).tooltip(crate::i18n::tr(
+                    "Left: the standard (SDR) range up to SDR white. Right: the HDR range, one band per stop above SDR white (the marked line: the HDR headroom). With Visualize HDR range on, the bands take its colours.",
+                )),
+            );
+        }
     }
     let clipping = hist.as_ref().map(|h| h.clipping());
     // mid-way with no histogram of the new kind yet, the one being left is drawn alone
@@ -122,22 +201,23 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
                 let x = x0 + (plot.right() - x0) * k as f32 / stops as f32;
                 let mut y = plot.top();
                 while y < plot.bottom() {
-                    p.line_segment([pos2(x, y), pos2(x, (y + 5.0).min(plot.bottom()))], Stroke::new(1.0, Color32::from_gray(150)));
+                    p.line_segment([pos2(x, y), pos2(x, (y + 5.0).min(plot.bottom()))], Stroke::new(1.0, t.plot_mark));
                     y += 9.0;
                 }
             }
-            p.line_segment([pos2(x0, plot.top()), pos2(x0, plot.bottom())], Stroke::new(1.5, Color32::from_gray(160)));
+            p.line_segment([pos2(x0, plot.top()), pos2(x0, plot.bottom())], Stroke::new(1.5, t.plot_mark));
             // the photo's headroom limit on the fixed scale: marked, the range past it dimmed
             let limit = app.session.develop_of(id).map_or(b.stops, |d| d.hdr.max_ev as f32);
             if limit.is_finite() && limit >= 0.0 && limit < b.stops - 0.05 {
                 let x = x0 + (plot.right() - x0) * (limit / b.stops).clamp(0.0, 1.0);
-                p.rect_filled(Rect::from_min_max(pos2(x, plot.top()), plot.max), 0.0, Color32::from_black_alpha(70));
-                p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, Color32::from_rgb(230, 150, 60)));
+                p.rect_filled(Rect::from_min_max(pos2(x, plot.top()), plot.max), 0.0, t.shade(70));
+                p.line_segment([pos2(x, plot.top()), pos2(x, plot.bottom())], Stroke::new(1.0, t.caution));
             }
         }
-        flow.paint_curve(p, plot, &h);
+        flow.paint_curve(p, &t, plot, &h);
     }
-    let mut clicked = resp.clicked();
+    // a right click opens the scope menu and leaves the clipping warnings alone
+    let mut clicked = live && resp.clicked() && !resp.secondary_clicked();
     // both buttons keep clear of the panel's right edge, where its floating scroll bar widens when
     // hovered beside the sliders, the left one too so they stay symmetric (#1640)
     let [shadow_rect, highlight_rect] = crate::panels::histogram::clipping_rects(ui, plot);
@@ -145,25 +225,13 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
         ("shadows", shadow_rect, "Shadow clipping", clipping.map(|(lo, _)| lo > 0.003)),
         ("highlights", highlight_rect, "Highlight clipping", clipping.map(|(_, hi)| hi > 0.003)),
     ] {
-        let response = ui.interact(rect, ui.scope_id().with(("histogram-clipping", name)), Sense::click());
-        register(ui, format!("histogram:{name}"), rect);
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), app.ui.show_clipping, crate::i18n::tr(label)));
-        clicked |= response.clicked();
         let active = app.ui.show_clipping;
-        // Keep the hit target comfortable, with a smaller box and clear space to the plot edges.
-        let box_rect = rect.shrink2(vec2(2.0, 2.0));
-        let (tile, mark) = clip_button_colors(&t, active, response.hovered(), clipped == Some(true));
-        p.rect_filled(box_rect, 3.0, tile);
-        if active {
-            p.rect_stroke(box_rect, 3.0, Stroke::new(1.0, t.text), egui::StrokeKind::Inside);
-        }
-        paint(p, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Icon::ChevronDown, mark);
         let status = match clipped {
             Some(true) => "Clipping detected in this preview.",
             Some(false) => "No clipping detected in this preview.",
             None => "Histogram not yet available.",
         };
-        response.on_hover_text(format!(
+        let tip = format!(
             "{}\n{}\n{}",
             crate::i18n::tr(label),
             crate::i18n::tr(if active {
@@ -172,7 +240,26 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
                 "Click to show clipping warnings for shadows and highlights."
             }),
             crate::i18n::tr(status)
-        ));
+        );
+        let key = ui.scope_id().with(("histogram-clipping", name));
+        let response = crate::panels::detail::host::target(
+            ui,
+            key,
+            rect,
+            crate::panels::detail::host::Target::new(crate::i18n::tr(label)).selected(active).tooltip(tip),
+        );
+        if crate::panels::detail::host::live(ui) {
+            crate::widgets::register_response(format!("histogram:{name}"), rect, &response);
+        }
+        clicked |= response.clicked();
+        // Keep the hit target comfortable, with a smaller box and clear space to the plot edges.
+        let box_rect = rect.shrink2(vec2(2.0, 2.0));
+        let (tile, mark) = clip_button_colors(&t, active, response.hovered(), clipped == Some(true));
+        p.rect_filled(box_rect, 3.0, tile);
+        if active {
+            p.rect_stroke(box_rect, 3.0, Stroke::new(1.0, t.text), egui::StrokeKind::Inside);
+        }
+        paint(p, Rect::from_center_size(rect.center(), vec2(16.0, 16.0)), Icon::ChevronDown, mark);
     }
     if clicked {
         let _ = app.run("view.clipping", json!({}));
@@ -180,7 +267,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
     // the tonal zone the pointer is on replaces the EXIF strip while it is there
     if let Some(text) = zone.as_ref().and_then(|a| a.readout()) {
         register(ui, "histogramReadout", r);
-        p.text(pos2(r.left() + r.width() / 2.0, r.bottom() - 13.0), Align2::CENTER_CENTER, text, t.font(12.5), t.text_label);
+        p.text(pos2(r.left() + r.width() / 2.0, r.bottom() - 13.0), Align2::CENTER_CENTER, text, body.clone(), t.text_label);
     } else if let Some(ph) = app.session.catalog.photo(id) {
         let m = &ph.meta;
         let parts: Vec<String> = [
@@ -197,7 +284,7 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
             let text = parts.join(" · ");
             let y = r.bottom() - 13.0;
             let x = r.left() + r.width() / 2.0;
-            p.text(pos2(x, y), Align2::CENTER_CENTER, text, t.font(12.5), t.text_label);
+            p.text(pos2(x, y), Align2::CENTER_CENTER, text, body.clone(), t.text_label);
         }
     }
 }
@@ -206,47 +293,86 @@ pub(crate) fn histogram(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId)
 
 /// The Soft Proofing strip under the histogram: proof profile, gamut warnings, Create Proof Copy.
 pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: PhotoId) {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
+    use craft::ui::controls::disclosure::DisclosureGlyph;
+    use craft::ui::menu::{Menu, MenuItem};
     use lightcraft_engine::pipeline::OutputSpace;
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.inner_margin(egui::Margin { left: 24, right: 22, top: 8, bottom: 6 }).show(ui, |ui| {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    egui::Frame::NONE.inner_margin(crate::widgets::panel_margin(gap.section, gap.section)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(crate::i18n::tr("Soft Proofing")).color(t.text).strong());
+            ui.label(RichText::new(crate::i18n::tr("Soft Proofing")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                use craft::ui::choice::Swatch;
                 let mut dest = app.ui.proof.dest_warning;
-                let r = ui
-                    .toggle_value(&mut dest, RichText::new("■").color(Color32::from_rgb(255, 40, 40)))
-                    .on_hover_text(crate::i18n::tr("Show destination gamut warning"));
-                register(ui, "button:proofDestWarning", r.rect);
                 let mut disp = app.ui.proof.display_warning;
-                let r2 = ui
-                    .toggle_value(&mut disp, RichText::new("■").color(Color32::from_rgb(40, 90, 255)))
-                    .on_hover_text(crate::i18n::tr("Show display gamut warning"));
-                register(ui, "button:proofDisplayWarning", r2.rect);
+                let real = !proof_measuring(ui);
+                for (name, label, rgb, on) in [
+                    ("button:proofDestWarning", "Show destination gamut warning", [255u8, 40, 40], &mut dest),
+                    ("button:proofDisplayWarning", "Show display gamut warning", [40, 90, 255], &mut disp),
+                ] {
+                    let (id, rect) = ui.allocate_space(vec2(18.0, 18.0));
+                    // The warning's own colour, as encoded sRGB, is the face: the swatch stays pressed while the warning is on.
+                    let color = craft::theme::Srgba::rgb(f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0);
+                    let out = Swatch::new(crate::i18n::tr(label).to_owned(), color)
+                        .id(id)
+                        .selected(*on)
+                        .tooltip(crate::i18n::tr(label).to_owned())
+                        .show_at(ui, rect);
+                    if real {
+                        crate::widgets::register_response(name, rect, &out.response);
+                        if out.clicked {
+                            *on = !*on;
+                        }
+                    }
+                }
                 if dest != app.ui.proof.dest_warning || disp != app.ui.proof.display_warning {
                     let _ = app.run("view.softProof", json!({"destWarning": dest, "displayWarning": disp}));
                 }
             });
         });
+        ui.add_space(gap.row);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(crate::i18n::tr("Profile:")).color(t.text_label));
+            ui.label(RichText::new(crate::i18n::tr("Profile:")).font(Tokens::role(ui, TypeRole::Body)).color(t.text_label));
             let cur = app.ui.proof.space;
             let device = app.ui.proof_profile.as_ref().map(|(_, n)| n.clone());
             let shown = device.clone().unwrap_or_else(|| cur.label().to_string());
             let mut pick = false;
-            let combo = crate::widgets::combo_box("proof-space").width(170.0).selected_text(shown).show_ui(ui, |ui| {
-                for s in OutputSpace::ALL {
-                    if ui.selectable_label(device.is_none() && cur == s, s.label()).clicked() {
-                        let _ = app.run("view.softProof", json!({"space": s}));
+            let (_, face_rect) = ui.allocate_space(vec2(170.0, 24.0));
+            let face = Button::new(crate::i18n::tr("Profile"))
+                .painted(shown)
+                .trailing_icon(DisclosureGlyph::dropdown())
+                .id_salt("proof-space")
+                .show_at(ui, face_rect);
+            let real = !proof_measuring(ui);
+            if real {
+                crate::widgets::register_response("dropdown:proofProfile", face_rect, &face.response);
+            }
+            Menu::new(crate::i18n::tr("Profile").to_owned()).id_salt("proof-space-menu").values().opened_by(&face.response, Trigger::Click).show(
+                ui,
+                |ui, _| {
+                    let real = !proof_measuring(ui);
+                    for s in OutputSpace::ALL {
+                        let row = MenuItem::new(s.label().to_owned())
+                            .id_salt(("proof-space-item", s.label()))
+                            .entry_checked(device.is_none() && cur == s)
+                            .show(ui);
+                        if real && row.ran {
+                            let _ = app.run("view.softProof", json!({"space": s}));
+                        }
                     }
-                }
-                if let Some(n) = &device {
-                    let _ = ui.selectable_label(true, n);
-                }
-                if app.services.pick_display_profile.is_some() && ui.selectable_label(false, crate::i18n::tr("Other…")).clicked() {
-                    pick = true;
-                }
-            });
-            crate::widgets::name_combo(&combo.response, crate::i18n::tr("Profile"));
+                    if let Some(n) = &device {
+                        let _ = MenuItem::new(n.clone()).id_salt("proof-space-device").entry_checked(true).show(ui);
+                    }
+                    if app.services.pick_display_profile.is_some() {
+                        let row = MenuItem::new(crate::i18n::tr("Other…").to_owned()).id_salt("proof-space-other").show(ui);
+                        if real && row.ran {
+                            pick = true;
+                        }
+                    }
+                },
+            );
             if pick
                 && let Some(path) = app.services.pick_display_profile.as_mut().and_then(|pick| pick().into_iter().next())
                 && let Err(e) = app.run("view.softProof", json!({"profile": path}))
@@ -255,27 +381,19 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
             }
         });
         if app.ui.proof_profile.is_some() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(crate::i18n::tr("Intent:")).color(t.text_label));
-                use lightcraft_engine::proof::ProofIntent;
-                for (i, label) in [(ProofIntent::Perceptual, "Perceptual"), (ProofIntent::Relative, "Relative")] {
-                    let r = ui.selectable_label(app.ui.proof_intent == i, crate::i18n::tr(label));
-                    register(ui, format!("button:proofIntent-{}", i.name()), r.rect);
-                    if r.clicked() && app.ui.proof_intent != i {
-                        let _ = app.run("view.softProof", json!({"intent": i.name()}));
-                    }
-                }
-            });
+            ui.add_space(gap.row);
+            let mut intent = app.ui.proof_intent;
             let mut paper = app.ui.proof_paper_ink;
-            let r = ui.checkbox(&mut paper, crate::i18n::tr("Simulate Paper & Ink"));
-            register(ui, "button:proofPaperInk", r.rect);
-            if r.changed() {
+            proof_options(ui, &mut intent, &mut paper);
+            if intent != app.ui.proof_intent {
+                let _ = app.run("view.softProof", json!({"intent": intent.name()}));
+            }
+            if paper != app.ui.proof_paper_ink {
                 let _ = app.run("view.softProof", json!({"paperInk": paper}));
             }
         }
-        let r = ui.button(crate::i18n::tr("Create Proof Copy"));
-        register(ui, "button:createProofCopy", r.rect);
-        if r.clicked() {
+        ui.add_space(gap.row);
+        if proof_button(ui, "button:createProofCopy", "Create Proof Copy", false) {
             let target = app.ui.proof_profile.as_ref().map_or_else(|| app.ui.proof.space.label().to_string(), |(_, n)| n.clone());
             let name = crate::i18n::tr_format!("Proof Copy ({})", target);
             if app.run("photo.virtualCopy", json!({"ids": [id.0], "name": name})).is_ok() {
@@ -286,8 +404,56 @@ pub(super) fn soft_proofing(app: &mut LightcraftApp, ui: &mut egui::Ui, id: Phot
     divider(ui);
 }
 
+// These controls publish their real SDK response, never a second hover-only hit owner.
+fn proof_measuring(ui: &egui::Ui) -> bool {
+    ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx())
+}
+
+fn proof_register(ui: &egui::Ui, id: &str, response: &egui::Response) {
+    if !proof_measuring(ui) {
+        crate::widgets::register_response(id, response.rect, response);
+    }
+}
+
+fn proof_button(ui: &mut egui::Ui, id: &str, label: &str, selected: bool) -> bool {
+    use craft::ui::buttons::Button;
+    use craft::ui::contract::{Props as _, Show as _};
+    let shown = Button::new(crate::i18n::tr(label).to_owned()).id_salt(id).selected(selected).show(ui);
+    proof_register(ui, id, &shown.response);
+    !proof_measuring(ui) && shown.clicked()
+}
+
+/// Edit local proposals only; the caller retains the device-profile gate and command dispatch.
+fn proof_options(ui: &mut egui::Ui, intent: &mut lightcraft_engine::proof::ProofIntent, paper: &mut bool) {
+    use craft::ui::choice::Checkbox;
+    use craft::ui::contract::{Bind, Props as _, Show as _};
+    use lightcraft_engine::proof::ProofIntent;
+    let mut proposed = *intent;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(crate::i18n::tr("Intent:")).font(Tokens::role(ui, TypeRole::Body)).color(Tokens::get(ui.ctx()).text_label));
+        for (i, label) in [(ProofIntent::Perceptual, "Perceptual"), (ProofIntent::Relative, "Relative")] {
+            if proof_button(ui, &format!("button:proofIntent-{}", i.name()), label, *intent == i) {
+                proposed = i;
+            }
+        }
+    });
+    ui.add_space(craft::ui::runtime::env::Env::of(ui).tokens.space.gap.row);
+    let mut value = *paper;
+    let shown = Checkbox::new(Bind::bound(&mut value)).id_salt("proofPaperInk").label(crate::i18n::tr("Simulate Paper & Ink").to_owned()).show(ui);
+    proof_register(ui, "button:proofPaperInk", &shown.response);
+    // Native egui sizing and SDK speculative measurement must not commit a draft.
+    if !proof_measuring(ui) {
+        *intent = proposed;
+        *paper = value;
+    }
+}
+
+#[cfg(test)]
+#[path = "soft_proof_wave155_tests.rs"]
+mod soft_proof_wave155_tests;
+
 /// The tile and chevron colours of a clipping button, from the theme's own raised fills: the tile
-/// sits one step above the plot's backdrop (`button`) and the chevron (bright when clipping shows, dim otherwise) stands 3:1 on it in every
+/// sits one step above the plot's backdrop (`field`, the sunken surface) and the chevron (bright when clipping shows, dim otherwise) stands 3:1 on it in every
 /// state and theme.
 fn clip_button_colors(t: &Tokens, active: bool, hovered: bool, clipped: bool) -> (Color32, Color32) {
     let tile = if active || hovered { t.pressed } else { t.hover };
@@ -314,8 +480,8 @@ mod tests {
             }
             // the idle tile is the theme's own raised fill, not a fixed gray, and a quiet one next to the plot's backdrop
             let (idle, _) = clip_button_colors(&t, false, false, false);
-            assert_ne!(idle, t.button, "{kind:?}: the tile vanishes into the histogram's backdrop");
-            assert!(crate::widgets::button::contrast(idle, t.button) < 3.0, "{kind:?}: the tile is a heavy block, not a quiet raised fill");
+            assert_ne!(idle, t.field, "{kind:?}: the tile vanishes into the histogram's backdrop");
+            assert!(crate::widgets::button::contrast(idle, t.field) < 3.0, "{kind:?}: the tile is a heavy block, not a quiet raised fill");
         }
     }
 

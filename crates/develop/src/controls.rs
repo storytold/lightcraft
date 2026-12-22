@@ -26,9 +26,11 @@ pub enum Section {
     Geometry,
     Profile,
     Calibration,
+    ChannelMixer,
     PointColor,
     RedEye,
     LensBlur,
+    Negative,
 }
 
 impl Section {
@@ -48,9 +50,11 @@ impl Section {
             Section::Geometry => "Geometry",
             Section::Profile => "Profile",
             Section::Calibration => "Calibration",
+            Section::ChannelMixer => "Channel Mixer",
             Section::PointColor => "Point Color",
             Section::RedEye => "Red Eye",
             Section::LensBlur => "Lens Blur",
+            Section::Negative => "Convert Negative",
         }
     }
 }
@@ -105,37 +109,87 @@ impl ControlSpec {
         }
         if v > 0.0 && self.min < 0.0 { format!("+{s}") } else { s }
     }
-    /// Where `v` sits on the slider track, from 0 (left end) to 1 (right end). Linear, except for the Kelvin
-    /// temperature, which follows Lightroom's scale: 2000–7000 K fill the left half evenly (100 K per 1 %), and
-    /// the right half grows logarithmically up to 50000 K, so everyday temperatures aren't crowded into the
-    /// left sixth of the track. The relative temperature of rendered files (−100…+100, already in mireds) stays
-    /// linear.
+    /// Where `v` sits on the slider track, from 0 (left end) to 1 (right end), with the Kelvin temperature on
+    /// Lightroom's scale ([`KelvinScale::Lightroom`]). See [`ControlSpec::position_on`].
     pub fn position(&self, v: f64) -> f64 {
+        self.position_on(v, KelvinScale::Lightroom)
+    }
+    /// Where `v` sits on the slider track, from 0 (left end) to 1 (right end). Linear, except for the Kelvin
+    /// temperature, which follows `scale` ([`KelvinScale`]). The relative temperature of rendered files
+    /// (−100…+100, already in mireds) stays linear.
+    pub fn position_on(&self, v: f64, scale: KelvinScale) -> f64 {
         let v = self.clamp(v);
-        let p = match self.kelvin_scale() {
-            Some((centre, right)) if v > centre => 0.5 + 0.5 * (1.0 + (v - centre) / KELVIN_KNEE).ln() / right,
-            Some((centre, _)) => 0.5 * (v - self.min) / (centre - self.min),
+        let p = match self.kelvin_track(scale) {
+            Some(KelvinTrack::Lightroom { centre, right }) if v > centre => 0.5 + 0.5 * (1.0 + (v - centre) / KELVIN_KNEE).ln() / right,
+            Some(KelvinTrack::Lightroom { centre, .. }) => 0.5 * (v - self.min) / (centre - self.min),
+            Some(KelvinTrack::Logarithmic) => (v / self.min).ln() / (self.max / self.min).ln(),
+            Some(KelvinTrack::Mired) => (1.0 / self.min - 1.0 / v) / (1.0 / self.min - 1.0 / self.max),
             None => (v - self.min) / (self.max - self.min).max(1e-9),
         };
         if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 }
     }
-    /// The value at track position `p` (0…1): the inverse of [`ControlSpec::position`], not yet on the steps.
+    /// The value at track position `p` (0…1) on Lightroom's Kelvin scale. See [`ControlSpec::value_at_on`].
     pub fn value_at(&self, p: f64) -> f64 {
+        self.value_at_on(p, KelvinScale::Lightroom)
+    }
+    /// The value at track position `p` (0…1): the inverse of [`ControlSpec::position_on`], not yet on the steps.
+    pub fn value_at_on(&self, p: f64, scale: KelvinScale) -> f64 {
         let p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
-        let v = match self.kelvin_scale() {
+        let v = match self.kelvin_track(scale) {
             Some(_) if p >= 1.0 => self.max,
-            Some((centre, right)) if p > 0.5 => centre + KELVIN_KNEE * (((2.0 * p - 1.0) * right).exp() - 1.0),
-            Some((centre, _)) => self.min + 2.0 * p * (centre - self.min),
+            Some(KelvinTrack::Lightroom { centre, right }) if p > 0.5 => centre + KELVIN_KNEE * (((2.0 * p - 1.0) * right).exp() - 1.0),
+            Some(KelvinTrack::Lightroom { centre, .. }) => self.min + 2.0 * p * (centre - self.min),
+            Some(KelvinTrack::Logarithmic) => self.min * (self.max / self.min).powf(p),
+            Some(KelvinTrack::Mired) => 1.0 / (1.0 / self.min - p * (1.0 / self.min - 1.0 / self.max)),
             None => self.min + p * (self.max - self.min),
         };
         self.clamp(v)
     }
-    /// The Kelvin temperature's track centre and `ln` of its right half's span (see [`ControlSpec::position`]);
-    /// `None` for every other control, or a range the centre isn't inside.
-    fn kelvin_scale(&self) -> Option<(f64, f64)> {
-        let centre = KELVIN_CENTRE;
-        (self.id == "wb.temp" && self.min < centre && centre < self.max).then(|| (centre, (1.0 + (self.max - centre) / KELVIN_KNEE).ln()))
+    /// The Kelvin temperature's track on `scale`; `None` for every other control, or a range the scale can't
+    /// span (Lightroom's needs its centre inside the range, the others a positive minimum).
+    fn kelvin_track(&self, scale: KelvinScale) -> Option<KelvinTrack> {
+        if self.id != "wb.temp" || self.min.partial_cmp(&self.max) != Some(std::cmp::Ordering::Less) {
+            return None;
+        }
+        match scale {
+            KelvinScale::Lightroom => {
+                let centre = KELVIN_CENTRE;
+                (self.min < centre && centre < self.max)
+                    .then(|| KelvinTrack::Lightroom { centre, right: (1.0 + (self.max - centre) / KELVIN_KNEE).ln() })
+            }
+            KelvinScale::Logarithmic => (self.min > 0.0).then_some(KelvinTrack::Logarithmic),
+            KelvinScale::Mired => (self.min > 0.0).then_some(KelvinTrack::Mired),
+        }
     }
+}
+
+/// How the Kelvin temperature slider spreads its range along the track (a display preference; the stored
+/// temperature is the same Kelvin whichever is chosen).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KelvinScale {
+    /// Lightroom's: 2000–7000 K fill the left half evenly (100 K per 1 %), and the right half grows
+    /// logarithmically up to 50000 K, so everyday temperatures aren't crowded into the left sixth of the track.
+    #[default]
+    Lightroom,
+    /// Logarithmic over the whole range: each 1 % of the track multiplies the temperature by the same factor
+    /// (about 3.3 % on 2000–50000 K), so 2000→4000 K is as far as 20000→40000 K.
+    Logarithmic,
+    /// Even in mireds (10⁶ / K), the scale white-balance shifts are perceived on: each 1 % of the track is the
+    /// same colour shift (4.8 mired on 2000–50000 K). Warm temperatures get most of the track.
+    Mired,
+}
+
+/// A Kelvin scale with what its mapping needs.
+#[derive(Clone, Copy)]
+enum KelvinTrack {
+    /// the track's centre and `ln` of its right half's span
+    Lightroom {
+        centre: f64,
+        right: f64,
+    },
+    Logarithmic,
+    Mired,
 }
 
 /// The Kelvin temperature at the middle of its track, as in Lightroom.
@@ -162,6 +216,12 @@ macro_rules! controls {
         /// Write a control value by id (clamped to the spec range). Returns false for unknown ids.
         pub fn set(s: &mut DevelopSettings, id: &str, v: f64) -> bool {
             let Some(spec) = find(id) else { return false };
+            // a tint hue is circular: 400° is 40°, not the end of the slider
+            let v = if matches!(id, "negative.highlightHue" | "negative.shadowHue" | "negative.midHue") {
+                crate::settings::wrap_hue(v, spec.default)
+            } else {
+                v
+            };
             let v = spec.clamp(v);
             match id {
                 $( $id => { s.$($field).+ = v as _; true } )*
@@ -273,6 +333,7 @@ controls! {
     "optics.vignettingMidpoint" => optics.vignetting_midpoint, "Midpoint", Optics, 0, 100, 50, 1, 0, Plain;
     "optics.profileDistortion" => optics.profile_distortion, "Profile Distortion", Optics, 0, 200, 100, 1, 0, Plain;
     "optics.profileVignetting" => optics.profile_vignetting, "Profile Vignetting", Optics, 0, 200, 100, 1, 0, Plain;
+    "optics.aiDefringe" => optics.ai_defringe, "Amount", Optics, 0, 100, 0, 1, 0, Plain;
     "optics.defringePurple" => optics.defringe_purple_amount, "Purple Amount", Optics, 0, 20, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#a040d0" };
     "optics.defringePurpleHueLo" => optics.defringe_purple_hue_lo, "Purple Hue Low", Optics, 0, 90, 30, 1, 0, Gradient { from: "#6040e0", to: "#d040b0" };
     "optics.defringePurpleHueHi" => optics.defringe_purple_hue_hi, "Purple Hue High", Optics, 10, 100, 70, 1, 0, Gradient { from: "#6040e0", to: "#d040b0" };
@@ -298,7 +359,45 @@ controls! {
     "calibration.greenSat" => calibration.green_sat, "Green Saturation", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#40b050" };
     "calibration.blueHue" => calibration.blue_hue, "Blue Hue", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#30a0d0", to: "#8040d0" };
     "calibration.blueSat" => calibration.blue_sat, "Blue Saturation", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#3a60e0" };
+    // Channel Mixer: nine percentages, `channelMixer.<output>.<input>` ("Blue from Red" is how much of the red input
+    // goes into the blue output), each −200..200 with 1 % steps. The default is the identity (100 on the diagonal, 0
+    // elsewhere), which leaves the photo unchanged. For infrared: `develop.mixerSwapRB` swaps the red and blue
+    // outputs (the classic false-colour swap), and `develop.mixerNeutralPick` sets the input gains so a picked
+    // white or grey renders neutral.
+    "channelMixer.red.red" => channel_mixer.red.red, "Red from Red", ChannelMixer, -200, 200, 100, 1, 0, Centered;
+    "channelMixer.red.green" => channel_mixer.red.green, "Red from Green", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.red.blue" => channel_mixer.red.blue, "Red from Blue", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.green.red" => channel_mixer.green.red, "Green from Red", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.green.green" => channel_mixer.green.green, "Green from Green", ChannelMixer, -200, 200, 100, 1, 0, Centered;
+    "channelMixer.green.blue" => channel_mixer.green.blue, "Green from Blue", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.blue.red" => channel_mixer.blue.red, "Blue from Red", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.blue.green" => channel_mixer.blue.green, "Blue from Green", ChannelMixer, -200, 200, 0, 1, 0, Centered;
+    "channelMixer.blue.blue" => channel_mixer.blue.blue, "Blue from Blue", ChannelMixer, -200, 200, 100, 1, 0, Centered;
     "crop.angle" => crop.geometry.angle, "Straighten", Geometry, -45, 45, 0, 0.01, 2, Centered;
+    "negative.exposure" => negative.exposure, "Exposure", Negative, -5, 5, 0, 0.01, 2, Centered;
+    "negative.brightness" => negative.brightness, "Brightness", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.contrast" => negative.contrast, "Contrast", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.temp" => negative.temp, "Temp", Negative, -50, 50, 0, 1, 0, Gradient { from: "#3a78d8", to: "#e0b030" };
+    "negative.tint" => negative.tint, "Tint", Negative, -50, 50, 0, 1, 0, Gradient { from: "#3aa040", to: "#c040b0" };
+    "negative.saturation" => negative.saturation, "Saturation", Negative, -50, 50, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#e04a3a" };
+    "negative.highlights" => negative.highlights, "Highlights", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.shadows" => negative.shadows, "Shadows", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.whites" => negative.whites, "Whites", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.blacks" => negative.blacks, "Blacks", Negative, -50, 50, 0, 1, 0, Centered;
+    "negative.fade" => negative.fade, "Fade", Negative, -100, 100, 0, 1, 0, Centered;
+    "negative.glow" => negative.glow, "Glow", Negative, -100, 100, 0, 1, 0, Centered;
+    "negative.range" => negative.range, "Dynamic Range", Negative, 1, 10, 3, 0.1, 1, Plain;
+    "negative.separation" => negative.separation, "Color Separation", Negative, -50, 50, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#e04a3a" };
+    "negative.highlightHue" => negative.highlight_hue, "Highlight Hue", Negative, 0, 360, 0, 1, 0, Rainbow;
+    "negative.highlightAmount" => negative.highlight_amount, "Highlight Amount", Negative, 0, 100, 0, 1, 0, Plain;
+    "negative.highlightReach" => negative.highlight_reach, "Highlight Reach", Negative, 0, 100, 30, 1, 0, Plain;
+    "negative.shadowHue" => negative.shadow_hue, "Shadow Hue", Negative, 0, 360, 0, 1, 0, Rainbow;
+    "negative.shadowAmount" => negative.shadow_amount, "Shadow Amount", Negative, 0, 100, 0, 1, 0, Plain;
+    "negative.shadowReach" => negative.shadow_reach, "Shadow Reach", Negative, 0, 100, 30, 1, 0, Plain;
+    "negative.midHue" => negative.mid_hue, "Mid-tone Hue", Negative, 0, 360, 0, 1, 0, Rainbow;
+    "negative.midAmount" => negative.mid_amount, "Mid-tone Amount", Negative, 0, 100, 0, 1, 0, Plain;
+    "negative.highlightRolloff" => negative.highlight_rolloff, "Highlight Roll-off", Negative, 0, 100, 0, 1, 0, Plain;
+    "negative.shadowRolloff" => negative.shadow_rolloff, "Shadow Roll-off", Negative, 0, 100, 0, 1, 0, Plain;
 }
 
 /// Template specs of the indexed controls (`<family>.<field>`; addressed as `<family>.<i>.<field>`).
@@ -540,7 +639,10 @@ mod tests {
         for c in CONTROLS {
             assert!(seen.insert(c.id), "duplicate {}", c.id);
             assert!(set(&mut s, c.id, c.max + 1000.0));
-            assert_eq!(get(&s, c.id), Some(c.max), "{}", c.id);
+            // a tint hue is circular, so past its end it goes round instead of stopping there
+            let circular = matches!(c.id, "negative.highlightHue" | "negative.shadowHue" | "negative.midHue");
+            let top = if circular { (c.max + 1000.0).rem_euclid(360.0) } else { c.max };
+            assert_eq!(get(&s, c.id), Some(top), "{}", c.id);
             assert!(set(&mut s, c.id, f64::NAN));
             assert_eq!(get(&s, c.id), Some(c.default));
         }
@@ -628,5 +730,39 @@ mod tests {
         // a Kelvin range that doesn't contain the centre falls back to linear rather than dividing by zero
         let narrow = ControlSpec { min: 7000.0, max: 9000.0, ..*temp };
         assert_eq!((narrow.position(8000.0), narrow.value_at(0.5)), (0.5, 8000.0));
+    }
+
+    /// The logarithmic and mired Kelvin scales: their ends, middles and a few landmarks, an exact round trip
+    /// over every 50 K step, and a track that never runs backwards; other controls ignore the scale.
+    #[test]
+    fn the_logarithmic_and_mired_kelvin_tracks() {
+        let temp = find("wb.temp").unwrap();
+        // 2000 · 25^p: the middle is √(2000 · 50000) = 10000 K
+        for (k, p) in [(2000.0, 0.0), (4000.0, 2f64.ln() / 25f64.ln()), (10000.0, 0.5), (20000.0, 10f64.ln() / 25f64.ln()), (50000.0, 1.0)] {
+            assert!((temp.position_on(k, KelvinScale::Logarithmic) - p).abs() < 1e-12, "log {k} K");
+            assert!((temp.value_at_on(p, KelvinScale::Logarithmic) - k).abs() < 1e-6, "log {p}");
+        }
+        // 500 mired at the left, 20 at the right: the middle is 260 mired ≈ 3846 K, 6500 K (153.8 mired) is 72 %
+        for (k, p) in [(2000.0, 0.0), (1e6 / 260.0, 0.5), (6500.0, (500.0 - 1e6 / 6500.0) / 480.0), (50000.0, 1.0)] {
+            assert!((temp.position_on(k, KelvinScale::Mired) - p).abs() < 1e-12, "mired {k} K");
+            assert!((temp.value_at_on(p, KelvinScale::Mired) - k).abs() < 1e-6, "mired {p}");
+        }
+        for scale in [KelvinScale::Logarithmic, KelvinScale::Mired] {
+            let mut last = -1.0;
+            for k in (2000..=50000).step_by(50).map(f64::from) {
+                let p = temp.position_on(k, scale);
+                assert!(p > last, "{scale:?} {k} K");
+                last = p;
+                let back = (temp.value_at_on(p, scale) / temp.step).round() * temp.step;
+                assert_eq!(back, k, "{scale:?} {k} K → {p} → {back}");
+            }
+            assert_eq!((temp.value_at_on(-1.0, scale), temp.value_at_on(2.0, scale), temp.value_at_on(f64::NAN, scale)), (2000.0, 50000.0, 2000.0));
+            let exposure = find("light.exposure").unwrap();
+            assert_eq!((exposure.position_on(1.0, scale), exposure.value_at_on(0.25, scale)), (0.6, -2.5));
+            // a range starting at 0 K can't be logarithmic or mired: linear instead of dividing by zero
+            let from_zero = ControlSpec { min: 0.0, max: 10000.0, ..*temp };
+            assert_eq!((from_zero.position_on(2500.0, scale), from_zero.value_at_on(0.5, scale)), (0.25, 5000.0));
+        }
+        assert_eq!(KelvinScale::default(), KelvinScale::Lightroom);
     }
 }

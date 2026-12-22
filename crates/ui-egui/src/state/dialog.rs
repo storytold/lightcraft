@@ -1,15 +1,59 @@
 use super::{Deserialize, Serialize};
 
 /// Settings group ids (`SettingsGroup` serde names) a new preset includes by default: everything
-/// but crop, masks, spots and red eye.
+/// but crop, masks, spots, red eye and lens blur.
 pub fn default_preset_groups() -> Vec<String> {
     lightcraft_develop::SettingsGroup::default_copy().iter().filter_map(|g| serde_json::to_value(g).ok()?.as_str().map(str::to_string)).collect()
 }
 
+/// A number no other smart album dialog has had in this run ([`Dialog::SmartRules`]'s `instance`).
+fn new_smart_rules_instance() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Dialog {
+    pub(crate) fn waits_for_path_copy(&self) -> bool {
+        matches!(self, Dialog::EmptyRecentlyDeleted { copy_result: Some(_), .. })
+    }
+
     /// A fresh Create Preset dialog.
     pub fn create_preset() -> Dialog {
         Dialog::CreatePreset { name: String::new(), group: "User Presets".into(), groups: default_preset_groups() }
+    }
+
+    /// A new smart album rules dialog: a fresh one, whatever rules it holds.
+    pub fn smart_rules(id: Option<u64>, name: String, rules: lightcraft_catalog::RuleSet, parent: Option<u64>) -> Dialog {
+        Dialog::SmartRules { id, name, rules, parent, allow_matching: false, remove_missing: false, instance: new_smart_rules_instance() }
+    }
+}
+
+/// Regions have no stable IDs. A later removal leaves this slot intact, unless
+/// an identical region could have shifted into it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RegionTarget {
+    photo: u64,
+    pub index: usize,
+    region: lightcraft_meta::Region,
+    later_copies: usize,
+}
+
+impl RegionTarget {
+    pub fn capture(photo: &lightcraft_catalog::Photo, index: usize) -> Option<Self> {
+        let all = &photo.meta.regions;
+        let region = all.get(index)?;
+        let later_copies = all[index + 1..].iter().filter(|r| *r == region).count();
+        Some(Self { photo: photo.id.0, index, region: region.clone(), later_copies })
+    }
+
+    pub fn matches(&self, photo: &lightcraft_catalog::Photo, index: usize) -> bool {
+        let all = &photo.meta.regions;
+        // Removal can move an identical successor into this slot. Undo can
+        // also put a predecessor back and shift the original to the right.
+        self.photo == photo.id.0
+            && self.index == index
+            && all.get(index) == Some(&self.region)
+            && all[index + 1..].iter().filter(|r| *r == &self.region).count() == self.later_copies
     }
 }
 
@@ -19,8 +63,24 @@ pub struct NameEdit {
     pub photo: u64,
     pub index: usize,
     pub text: String,
+    /// Only a name opened from a keyboard-focused box returns focus to it.
+    pub(crate) return_to_box: bool,
+    /// The original slot and its contents while the text field owns focus.
+    pub(crate) original: Option<RegionTarget>,
     /// Just opened: the text box takes the keyboard focus once.
     pub fresh: bool,
+}
+
+impl NameEdit {
+    /// Once the slot changes, even Undo or an identical replacement cannot
+    /// prove it holds the face whose name the user began typing.
+    pub(crate) fn check_target(&mut self, photo: Option<&lightcraft_catalog::Photo>) -> bool {
+        if self.original.as_ref().is_some_and(|target| photo.is_some_and(|p| target.matches(p, self.index))) {
+            return true;
+        }
+        self.original = None;
+        false
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -33,13 +93,19 @@ pub enum Dialog {
         details: Vec<String>,
         first: Option<u64>,
     },
+    /// A finished panorama that left photos out: its message and the omitted files' paths, taken from the final
+    /// result (the preview registered smaller copies and can leave out other photos).
+    MergeResult {
+        summary: String,
+        omitted: Vec<String>,
+    },
     /// File ▸ Print…: the Print module. Its state is the session's (`print.*`); the page on show
     /// and the selected cell are [`UiState::print`].
     Print,
     ContactSheet {
         options: lightcraft_engine::contact_sheet::Options,
     },
-    /// View ▸ Export Slideshow…: format, size, quality, frame rate, container.
+    /// View ▸ Slideshow ▸ Export Slideshow…: format, size, quality, frame rate, container.
     SlideshowExport {
         settings: lightcraft_engine::slideshow_export::ExportSettings,
     },
@@ -52,6 +118,10 @@ pub enum Dialog {
         parent: Option<u64>,
         #[serde(default = "yes")]
         include_selected: bool,
+        /// Photos the new album takes instead of the selection (a map pin's, from Create Album…).
+        /// `None` when the dialog was not given a list, so the selection decides; `Some([])` is an empty album.
+        #[serde(default)]
+        ids: Option<Vec<u64>>,
     },
     RenameAlbum {
         id: u64,
@@ -67,8 +137,8 @@ pub enum Dialog {
         params: serde_json::Value,
         key: String,
     },
-    /// Edit Capture Time: `mode` "set" (`time`; the others shift along), "shift" (by `days`,
-    /// `hours`, `minutes`) or "zone" (time-zone shift by `zone` hours).
+    /// Edit Capture Time: `mode` "set" (`time`; the others shift along, or with `each` every photo gets
+    /// `time`), "shift" (by `days`, `hours`, `minutes`) or "zone" (time-zone shift by `zone` hours).
     CaptureTime {
         mode: String,
         time: String,
@@ -76,6 +146,10 @@ pub enum Dialog {
         hours: i32,
         minutes: i32,
         zone: f32,
+        /// "set" with several photos: every one gets `time` instead of moving by the active photo's change
+        /// (issue #4205).
+        #[serde(default)]
+        each: bool,
     },
     /// The import review (File → Import Photos…).
     Import {
@@ -172,13 +246,18 @@ pub enum Dialog {
         page: usize,
     },
     /// Photo ▸ Assisted Culling: reject photos below this focus score (0 = none), pick the best
-    /// of each burst; shots at most `burst_gap` seconds apart and at least `similarity` alike are
-    /// a burst.
+    /// of each burst (and stack each burst, best on top, with `stack_groups`); shots at most
+    /// `burst_gap` seconds apart and at least `similarity` alike are a burst. Bursts arranged by
+    /// hand (Window ▸ Bursts) are kept unless `reset_bursts`.
     Cull {
         reject_below: f32,
         pick_best: bool,
+        #[serde(default)]
+        stack_groups: bool,
         burst_gap: f32,
         similarity: f32,
+        #[serde(default)]
+        reset_bursts: bool,
     },
     /// Help ▸ System Info: (label, value) rows.
     DenoiseModel {
@@ -195,6 +274,13 @@ pub enum Dialog {
     SystemInfo {
         rows: Vec<(String, String)>,
     },
+    /// Help ▸ Report a Bug… (#1015): the choices, and the logs found when it opened.
+    ReportBug {
+        opts: crate::bug_report::ReportOptions,
+        /// The System Info rows when it opened: what the preview shows is what the report holds.
+        rows: Vec<(String, String)>,
+        logs: Vec<crate::bug_report::LogInfo>,
+    },
     /// Every metadata field of a photo's file (`photo.allMetadata`), filtered by `search`.
     AllMetadata {
         title: String,
@@ -206,9 +292,20 @@ pub enum Dialog {
         id: Option<u64>,
         name: String,
         rules: lightcraft_catalog::RuleSet,
+        /// For an explicit no-match album, allow its original saved criteria to match again.
+        #[serde(skip)]
+        allow_matching: bool,
+        /// A missing-field filter is separate from the rule group. Keep it until explicitly cleared.
+        #[serde(skip)]
+        remove_missing: bool,
         /// The folder a new smart album is created in (ignored when editing).
         #[serde(default)]
         parent: Option<u64>,
+        /// Which dialog this is: two dialogs holding the same rules can't be told apart by them, and a drag
+        /// in the editor belongs to the dialog it began in. Made with the dialog ([`Dialog::smart_rules`]),
+        /// never saved.
+        #[serde(skip, default = "new_smart_rules_instance")]
+        instance: u64,
     },
     /// `groups`: the settings groups the preset includes (`SettingsGroup` ids).
     CreatePreset {
@@ -234,6 +331,9 @@ pub enum Dialog {
         preset_name: String,
         limit_kb: u32,
         dir: String,
+        /// Library and selected photos captured before checking a previous export folder.
+        #[serde(skip)]
+        photos: Option<(u64, Vec<lightcraft_catalog::PhotoId>)>,
     },
     /// Photo Merge (HDR / Panorama / HDR Panorama) options; the preview lives in the app.
     Merge {
@@ -285,8 +385,14 @@ pub enum Dialog {
         location: String,
         /// "Don't ask again (always merge into the open library)".
         dont_ask: bool,
+        /// Counts and original formats chosen in the file type picker.
+        #[serde(default)]
+        file_types: Box<crate::lightroom_destination::FileTypePicker>,
         /// `Session::library_generation` when the window opened.
         generation: u64,
+        /// The other catalogs chosen with this one, imported after it into the same library once the window
+        /// is confirmed (closed without importing, they are dropped with it).
+        then: Vec<String>,
     },
     /// Save the selected mask's sliders as a mask effect preset: which sliders (`FIELDS` names,
     /// the colour as `color_sat`), whether it carries Amount and the brush settings.
@@ -310,9 +416,44 @@ pub enum Dialog {
     DeleteEffects {
         names: Vec<String>,
     },
+    /// Confirm deleting every imported LUT profile of a group (the profile browser's group menu).
+    DeleteProfileGroup {
+        group: String,
+        /// The profiles it held when the question was asked: if it holds others by the time it is
+        /// answered, nothing is deleted.
+        ids: Vec<String>,
+        /// The library the question was asked in (`Session::library_generation`): in another one the
+        /// name is another group.
+        library: u64,
+    },
+    /// Confirm deleting a preset group and the user presets in it.
+    DeletePresetGroup {
+        name: String,
+        /// The presets it holds as asked: the deletion is refused if they changed meanwhile, a swap too.
+        ids: Vec<String>,
+        /// The library it was asked in (`Session::library_generation`): another one opened
+        /// meanwhile can have a group of that name.
+        library: u64,
+    },
     /// Confirm moving photos to Recently Deleted.
     ConfirmDelete {
         count: usize,
+    },
+    /// Confirm Empty Recently Deleted: the photos leave the library, their files stay on disk.
+    EmptyRecentlyDeleted {
+        /// What Recently Deleted held when the question was asked: if it holds anything else by
+        /// the time it is answered, nothing is removed.
+        ids: Vec<u64>,
+        files: usize,
+        /// Snapshot behind the displayed count, shared by cloned dialog frames.
+        #[serde(default)]
+        paths: std::sync::Arc<[String]>,
+        /// The browser's pending reply belongs to this open dialog only.
+        #[serde(skip)]
+        copy_result: Option<std::sync::Arc<std::sync::OnceLock<bool>>>,
+        /// The library the question was asked in (`Session::library_generation`): ids are
+        /// numbered per library, so in another one they name other photos.
+        library: u64,
     },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
@@ -320,6 +461,9 @@ pub enum Dialog {
         ids: Vec<u64>,
         folder: String,
         name: String,
+        /// How many files the move touches (the drag label's count, `files_moved`): photos
+        /// already in the folder stay, and virtual copies of one file move it once.
+        files: usize,
         dont_ask: bool,
         /// The library the photos were dropped in (`Session::library_generation`): ids are
         /// numbered per library, so in another one they name other photos.
@@ -353,7 +497,7 @@ pub enum Dialog {
     },
     About,
     Shortcuts,
-    /// View ▸ View Options (⌘J): the info overlay and the lines of Info 1 and Info 2. Changes apply
+    /// View ▸ Loupe Overlay ▸ View Options… (⌘J): the info overlay and the lines of Info 1 and Info 2. Changes apply
     /// as they are made.
     ViewOptions,
 }
@@ -366,10 +510,19 @@ fn yes() -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncCounts {
+    #[serde(default)]
+    pub mode: lightcraft_engine::sync::SyncMode,
+    #[serde(default)]
+    pub sidecars: usize,
     /// The folder isn't there (moved, renamed, or on a disk that isn't connected).
     #[serde(default)]
     pub offline: bool,
     pub new: usize,
+    #[serde(default)]
+    pub changed: usize,
+    /// Snapshot of the paths behind this count, shared by cloned dialog frames.
+    #[serde(default)]
+    pub changed_paths: std::sync::Arc<[String]>,
     pub duplicates: usize,
     pub unreadable: usize,
     pub missing: usize,

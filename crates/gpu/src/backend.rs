@@ -164,9 +164,14 @@ pub fn instance_flags(flags: wgpu::InstanceFlags, env: Option<&str>) -> wgpu::In
     }
 }
 
-/// [`instance_flags`] with `WGPU_VALIDATION_INDIRECT_CALL` read from the environment.
+/// [`instance_flags`] with wgpu's environment variables applied to `flags` (`WGPU_VALIDATION`,
+/// `WGPU_DEBUG`, `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER`…, see `wgpu::InstanceFlags::with_env`)
+/// and `WGPU_VALIDATION_INDIRECT_CALL` read from the environment. The compute devices pass wgpu's
+/// defaults here, so this is where those variables reach them: a Vulkan driver that reports no
+/// conformance version, like Mesa's Dozen (the only one on WSL2), is listed only with
+/// `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1`.
 pub fn instance_flags_from_env(flags: wgpu::InstanceFlags) -> wgpu::InstanceFlags {
-    instance_flags(flags, std::env::var("WGPU_VALIDATION_INDIRECT_CALL").ok().as_deref())
+    instance_flags(flags.with_env(), std::env::var("WGPU_VALIDATION_INDIRECT_CALL").ok().as_deref())
 }
 
 /// The graphics card `LIGHTCRAFT_GPU_ADAPTER` asks for: (part of) its name, trimmed and in lower
@@ -296,6 +301,80 @@ pub fn find_named_adapter<'a>(wanted: &str, adapters: impl IntoIterator<Item = (
     choose_named_adapter(wanted, &candidates).index
 }
 
+/// The wgpu instance for compute devices on `backends`: the options and flags every LightCraft
+/// instance uses (see [`backend_options`], [`instance_flags_from_env`]).
+pub(crate) fn compute_instance(backends: Backends) -> wgpu::Instance {
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    // only these drivers are loaded (never Vulkan on Windows unless asked)
+    desc.backends = backends;
+    // DX12 shaders compile with FXC (issue #471)
+    desc.backend_options = backend_options();
+    // no indirect-call validation pipeline: Intel Metal fails to compile it (#250)
+    desc.flags = instance_flags_from_env(desc.flags);
+    wgpu::Instance::new(desc)
+}
+
+/// Whether the graphics card called `name` is an older AMD one (GCN, up to Polaris) that macOS
+/// drives with `AMDRadeonX4000`: GPU rendering has frozen the whole Mac on these (#5813, #5951).
+/// Vega, Navi and later, Intel, Apple and NVIDIA cards are not. Any case.
+pub fn is_older_amd(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let has = |t: &str| tokens.contains(&t);
+    if !(has("radeon") || has("firepro")) || has("vega") || has("navi") {
+        return false;
+    }
+    // FirePro D300/D500/D700 (and the HD / R-series cards before them)
+    if has("firepro") || has("hd") {
+        return true;
+    }
+    // R9 M395, R7 240, R5, R3, R2
+    if tokens.iter().any(|t| matches!(*t, "r2" | "r3" | "r5" | "r7" | "r9")) {
+        return true;
+    }
+    // Radeon Pro 560, RX 580: the model is the token after "pro" / "rx"
+    tokens.windows(2).any(|w| matches!(w, [a, m] if (*a == "pro" || *a == "rx") && is_polaris_model(m)))
+}
+
+/// Three digits 400..=599 and at most one letter after them ("560", "570X").
+fn is_polaris_model(token: &str) -> bool {
+    let Some((num, suffix)) = token.split_at_checked(3) else { return false };
+    num.bytes().all(|b| b.is_ascii_digit())
+        && num.parse::<u32>().is_ok_and(|n| (400..=599).contains(&n))
+        && suffix.len() <= 1
+        && suffix.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// The name of the card [`pick_adapter`] would choose for compute when it is an older AMD one
+/// ([`is_older_amd`]). Only macOS looks (once; only an adapter is made, never a device): `None`
+/// elsewhere, and when the adapter can't be found.
+pub fn older_amd_card() -> Option<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        static CARD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        CARD.get_or_init(probe_older_amd).as_deref()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_older_amd() -> Option<String> {
+    let backends = compute_backends()?;
+    // (enumerating adapters loads the driver: under the crash marker like device creation)
+    let name = with_marker("graphics card probe", || {
+        std::panic::catch_unwind(|| {
+            let instance = compute_instance(backends);
+            pick_adapter(&instance, backends).ok().map(|a| a.get_info().name)
+        })
+        .ok()
+        .flatten()
+    })?;
+    is_older_amd(&name).then_some(name)
+}
+
 /// The adapter for a compute device (the render device, the denoise network's, the face detector's)
 /// on `instance` with `backends`: the card `LIGHTCRAFT_GPU_ADAPTER` names, else the
 /// high-performance one. A name that matches no card is logged (once) and the high-performance one
@@ -360,6 +439,13 @@ fn marker_text(what: &str, secs: u64) -> String {
     format!("GPU {what} started (unix time {secs})\n")
 }
 
+fn write_synced(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
 /// Enter a driver-work scope on `marker`: the first one writes the file.
 fn arm(marker: &std::path::Path, active: &Mutex<u32>, what: &str) {
     let mut n = active.lock().unwrap_or_else(|e| e.into_inner());
@@ -368,7 +454,8 @@ fn arm(marker: &std::path::Path, active: &Mutex<u32>, what: &str) {
             let _ = std::fs::create_dir_all(d);
         }
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let _ = std::fs::write(marker, marker_text(what, secs));
+        // on disk before the driver work starts: a machine reset may follow it
+        let _ = write_synced(marker, &marker_text(what, secs));
     }
     *n += 1;
 }
@@ -413,6 +500,151 @@ fn with_marker_on<T>(marker: Option<PathBuf>, active: &Mutex<u32>, what: &str, f
 /// Run device creation (and the kernel build that follows it) `f` under the init marker.
 pub(crate) fn with_init_marker<T>(backends: Backends, f: impl FnOnce() -> T) -> T {
     with_marker(&format!("device and kernel creation (backends {backends:?})"), f)
+}
+
+/// How long a render may run, after the first one in the process succeeded, before the marker is
+/// armed for it.
+const SLOW_RENDER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A render in flight, as the watcher sees it.
+struct Flight {
+    id: u64,
+    start: std::time::Instant,
+    marker: PathBuf,
+    armed: bool,
+}
+
+#[derive(Default)]
+struct WatchState {
+    next_id: u64,
+    flights: Vec<Flight>,
+    watcher_started: bool,
+}
+
+/// The crash marker around GPU renders (a driver that hangs a render can freeze the machine, #5951).
+/// Until one render has finished successfully in the process, each is marked from its start (the
+/// first ones are the likeliest to hit a kernel the driver can't run). After that, renders touch
+/// no file; a thread, started on the first one and asleep while nothing is in flight, marks any
+/// render that has run longer than `slow_after`.
+pub(crate) struct RenderWatch {
+    state: Mutex<WatchState>,
+    wake: std::sync::Condvar,
+    first_done: std::sync::atomic::AtomicBool,
+    active: &'static Mutex<u32>,
+    slow_after: std::time::Duration,
+}
+
+/// Held while a render runs; the marker it armed goes when it is dropped, a panic included.
+pub(crate) struct RenderGuard {
+    inner: Option<GuardInner>,
+}
+
+struct GuardInner {
+    watch: &'static RenderWatch,
+    marker: PathBuf,
+    /// Marked from the start (no render has succeeded yet), not by the watcher.
+    first: bool,
+    id: u64,
+    ok: bool,
+}
+
+impl RenderWatch {
+    pub(crate) const fn new(active: &'static Mutex<u32>, slow_after: std::time::Duration) -> RenderWatch {
+        RenderWatch {
+            state: Mutex::new(WatchState { next_id: 0, flights: Vec::new(), watcher_started: false }),
+            wake: std::sync::Condvar::new(),
+            first_done: std::sync::atomic::AtomicBool::new(false),
+            active,
+            slow_after,
+        }
+    }
+
+    /// A render starts, with the marker file `marker` (`None`: nothing is written, no thread starts).
+    pub(crate) fn enter(&'static self, marker: Option<PathBuf>) -> RenderGuard {
+        let Some(marker) = marker else { return RenderGuard { inner: None } };
+        if !self.first_done.load(std::sync::atomic::Ordering::Acquire) {
+            arm(&marker, self.active, "rendering");
+            return RenderGuard { inner: Some(GuardInner { watch: self, marker, first: true, id: 0, ok: false }) };
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let id = st.next_id;
+        st.next_id = st.next_id.wrapping_add(1);
+        st.flights.push(Flight { id, start: std::time::Instant::now(), marker: marker.clone(), armed: false });
+        if !st.watcher_started {
+            // (once: a failed start is not retried by every render)
+            st.watcher_started = true;
+            let spawned = std::thread::Builder::new().name("lc-gpu-watch".into()).spawn(move || self.watch());
+            if let Err(e) = spawned {
+                log::warn!("gpu: no watcher for slow renders: {e}");
+            }
+        }
+        drop(st);
+        self.wake.notify_one();
+        RenderGuard { inner: Some(GuardInner { watch: self, marker, first: false, id, ok: false }) }
+    }
+
+    /// Arms the marker for each render that has been in flight for `slow_after`; asleep when
+    /// none is. (Armed under the lock: a render that ends meanwhile then disarms what was armed.)
+    fn watch(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = std::time::Instant::now();
+            let mut next: Option<std::time::Instant> = None;
+            for f in st.flights.iter_mut().filter(|f| !f.armed) {
+                let due = f.start + self.slow_after;
+                if due <= now {
+                    arm(&f.marker, self.active, "slow rendering");
+                    f.armed = true;
+                } else {
+                    next = Some(next.map_or(due, |n| n.min(due)));
+                }
+            }
+            st = match next {
+                Some(due) => {
+                    let wait = due.saturating_duration_since(std::time::Instant::now());
+                    self.wake.wait_timeout(st, wait).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0)
+                }
+                None => self.wake.wait(st).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+    }
+}
+
+impl RenderGuard {
+    /// The render produced its image (not a fallback): the first one ends the marking of every start.
+    pub(crate) fn succeeded(&mut self) {
+        if let Some(g) = &mut self.inner {
+            g.ok = true;
+        }
+    }
+}
+
+impl Drop for RenderGuard {
+    fn drop(&mut self) {
+        let Some(g) = self.inner.take() else { return };
+        let w = g.watch;
+        if g.first {
+            if g.ok {
+                w.first_done.store(true, std::sync::atomic::Ordering::Release);
+            }
+            disarm(&g.marker, w.active);
+            return;
+        }
+        let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = st.flights.iter().position(|f| f.id == g.id) {
+            let f = st.flights.swap_remove(i);
+            if f.armed {
+                disarm(&f.marker, w.active);
+            }
+        }
+    }
+}
+
+/// Mark the render that starts now (see [`RenderWatch`]).
+pub(crate) fn render_guard() -> RenderGuard {
+    static WATCH: RenderWatch = RenderWatch::new(&ACTIVE, SLOW_RENDER);
+    let marker = MARKER.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    WATCH.enter(marker)
 }
 
 /// If the init marker `path` is present — the last process died while creating the GPU device —
@@ -536,6 +768,30 @@ mod tests {
         assert_eq!(instance_flags(base, Some("0")), F::DEBUG);
         assert_eq!(instance_flags(F::empty(), Some("1")), F::VALIDATION_INDIRECT_CALL);
         assert_eq!(instance_flags(F::empty(), None), F::empty());
+    }
+
+    /// #3636: the compute devices start from wgpu's default flags, so `instance_flags_from_env` applies
+    /// wgpu's own variables. Run in a child process, which has them set.
+    #[test]
+    fn instance_flags_from_env_reads_wgpu_variables() {
+        use wgpu::InstanceFlags as F;
+        const CHILD: &str = "LIGHTCRAFT_TEST_WGPU_FLAGS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "backend::tests::instance_flags_from_env_reads_wgpu_variables", "--nocapture"])
+                .env(CHILD, "1")
+                .env("WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER", "1")
+                .env("WGPU_VALIDATION", "0")
+                .env_remove("WGPU_VALIDATION_INDIRECT_CALL")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let flags = instance_flags_from_env(F::VALIDATION | F::VALIDATION_INDIRECT_CALL);
+        assert!(flags.contains(F::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER), "{flags:?}");
+        assert!(!flags.intersects(F::VALIDATION | F::VALIDATION_INDIRECT_CALL), "{flags:?}");
     }
     use super::*;
 
@@ -832,6 +1088,121 @@ mod tests {
         let r = std::panic::catch_unwind(|| with_marker_on(Some(m.clone()), &active, "kernel compilation", || panic!("compile")));
         assert!(r.is_err());
         assert!(!m.exists(), "the process survived, so nothing is left to report");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_panicking_scope_keeps_other_active_work_marked() {
+        let dir = std::env::temp_dir().join(format!("lc-gpu-overlap-panic-{}", std::process::id()));
+        let m = dir.join("gpu-init.marker");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let active = Mutex::new(0);
+        let observed = Mutex::new(0);
+        with_marker_on(Some(m.clone()), &active, "device creation", || {
+            let r = std::panic::catch_unwind(|| {
+                with_marker_on(Some(m.clone()), &active, "kernel compilation", || {
+                    *observed.lock().unwrap() = *active.lock().unwrap();
+                    panic!("compile");
+                })
+            });
+            assert!(r.is_err());
+            assert_eq!(*observed.lock().unwrap(), 2);
+            assert!(m.exists(), "other driver work is still active after the inner panic");
+            assert_eq!(*active.lock().unwrap(), 1);
+        });
+        assert!(!m.exists(), "the last surviving scope removes the marker");
+        assert_eq!(*active.lock().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Older AMD cards (GCN to Polaris, `AMDRadeonX4000` on macOS) are told from Vega, Navi and other makers.
+    #[test]
+    fn older_amd_cards_are_told_from_newer_and_other_ones() {
+        for old in [
+            "AMD Radeon Pro 560",
+            "AMD Radeon R9 M395",
+            "AMD Radeon R7 240",
+            "AMD Radeon HD 7970M",
+            "AMD FirePro D500",
+            "amd radeon pro 555x",
+            "AMD Radeon Pro 450",
+            "AMD Radeon Pro 580X",
+            "AMD Radeon RX 480",
+            "AMD Radeon RX 590",
+            "AMD Radeon RX 550",
+        ] {
+            assert!(is_older_amd(old), "{old}");
+        }
+        for new in [
+            "AMD Radeon Pro Vega 20",
+            "AMD Radeon RX Vega 64",
+            "AMD Radeon Pro 5300M",
+            "AMD Radeon Pro 5500M",
+            "AMD Radeon Pro 5700 XT",
+            "AMD Radeon Pro W5700X",
+            "AMD Radeon RX 5700",
+            "AMD Radeon RX 6800",
+            "AMD Radeon RX 600",
+            "AMD Radeon 780M",
+            "Intel(R) Iris(TM) Plus Graphics 655",
+            "Apple M2 Pro",
+            "NVIDIA GeForce GTX 560",
+            "",
+            "Radeon Pro",
+        ] {
+            assert!(!is_older_amd(new), "{new}");
+        }
+    }
+
+    /// A scratch folder and marker path for a render-watch test.
+    fn watch_marker(name: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("lc-gpu-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let m = dir.join("gpu-init.marker");
+        (dir, m)
+    }
+
+    /// Issue #5951: a render is marked from its start until one has succeeded (a fallback is no
+    /// success); then a quick render touches no file and only a slow one is marked, until it ends.
+    #[test]
+    fn renders_are_marked_until_the_first_succeeds_then_only_when_slow() {
+        static COUNT: Mutex<u32> = Mutex::new(0);
+        static WATCH: RenderWatch = RenderWatch::new(&COUNT, std::time::Duration::from_millis(300));
+        let (dir, m) = watch_marker("render-marker");
+        // no marker path (tests, --memory, the CLI): nothing is written
+        drop(WATCH.enter(None));
+        assert!(!m.exists());
+        {
+            let _failed = WATCH.enter(Some(m.clone()));
+            assert!(m.exists(), "the first render is marked from its start");
+        }
+        assert!(!m.exists(), "removed when it ends");
+        {
+            let _fell_back = WATCH.enter(Some(m.clone()));
+            assert!(m.exists(), "a fallback was no first success: still marked");
+        }
+        {
+            let mut ok = WATCH.enter(Some(m.clone()));
+            assert!(m.exists());
+            ok.succeeded();
+        }
+        assert!(!m.exists());
+        {
+            let _quick = WATCH.enter(Some(m.clone()));
+            assert!(!m.exists(), "after a success a quick render writes nothing");
+        }
+        {
+            let _slow = WATCH.enter(Some(m.clone()));
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !m.exists() && std::time::Instant::now() < give_up {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(m.exists(), "a render that runs long is marked");
+        }
+        assert!(!m.exists(), "removed when the slow render ends");
+        assert_eq!(*COUNT.lock().unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

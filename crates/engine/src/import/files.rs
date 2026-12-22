@@ -65,8 +65,9 @@ pub fn accept_list() -> String {
     out
 }
 
-/// Expand files and folders (recursively) into supported files. `skip` (e.g. the library folder)
-/// is never descended into. Each folder's walk is bounded ([`crate::walk::Limits::default`]); a
+/// Expand files and folders (recursively) into supported files. `skip` is the library's folder:
+/// its data folders are never descended into ([`crate::walk::keeps_out`]); folders of photos in it
+/// are. Each folder's walk is bounded ([`crate::walk::Limits::default`]); a
 /// walk that stops at a bound is logged.
 pub fn expand(paths: &[String], skip: Option<&Path>) -> Vec<String> {
     expand_within(paths, skip, crate::walk::Limits::default()).0
@@ -74,23 +75,26 @@ pub fn expand(paths: &[String], skip: Option<&Path>) -> Vec<String> {
 
 /// [`expand`] with the walk bounded by `limits` → (files, whether a walk stopped at a bound).
 pub fn expand_within(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits) -> (Vec<String>, bool) {
-    expand_noting(paths, skip, limits, None)
+    expand_noting(paths, skip, limits, None, None)
 }
 
 /// [`expand_within`], handing the listing of every folder that is walked to `note`
-/// ([`crate::walk::files_in_noting`]).
+/// ([`crate::walk::files_in_noting`]). A Fast sync lists known originals and
+/// sidecars but never queues them as import candidates.
 pub(crate) fn expand_noting(
     paths: &[String],
     skip: Option<&Path>,
     limits: crate::walk::Limits,
     note: Option<crate::walk::NoteFolder>,
+    known: Option<&std::collections::HashSet<&Path>>,
 ) -> (Vec<String>, bool) {
-    let e = expand_report_noting(paths, skip, limits, note);
+    let e = expand_filtered(paths, skip, limits, note, false, &|_| false, known);
     (e.files, e.truncated)
 }
 
 /// What expanding import sources found, and what the walks left out ([`expand_report`]), so a
 /// review can say that it did not see everything.
+/// Skip counts add up over the sources, so a folder named twice (or inside another source) counts twice.
 #[derive(Clone, Debug, Default)]
 pub struct Expansion {
     /// Supported files, folders walked recursively and deduplicated by path, in walk order.
@@ -99,29 +103,63 @@ pub struct Expansion {
     pub truncated: bool,
     /// Folders whose contents couldn't be listed (permissions, a folder that vanished or went offline).
     pub unreadable: usize,
+    /// Links whose target metadata could not be read (an error other than `NotFound`); they are still listed.
+    pub inaccessible: usize,
     /// Files found inside the folders walked that are not a supported type (see [`is_supported`]),
     /// not counting XMP sidecars, which the import reads with their photos. A file named directly
-    /// is attempted whatever its extension and is never counted here. Both counts add up over the
-    /// sources, so a folder named twice (or inside another source) counts twice.
+    /// is attempted whatever its extension and is never counted here.
     pub unsupported: usize,
 }
 
 /// [`expand_within`] keeping the walks' diagnostics. A walk that stops at a bound is logged here
 /// (once per folder), as it always was.
 pub fn expand_report(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits) -> Expansion {
-    expand_report_noting(paths, skip, limits, None)
+    expand_report_knowing(paths, skip, limits, None, false, &|_| false)
 }
 
-/// ([`expand_report`], handing the listing of every folder that is walked to `note`, as
-/// [`expand_noting`] does.)
-fn expand_report_noting(paths: &[String], skip: Option<&Path>, limits: crate::walk::Limits, mut note: Option<crate::walk::NoteFolder>) -> Expansion {
+/// [`expand_noting`], taking the paths `known_file` says are files as files without asking the
+/// disk (a review hands over thousands of them, and telling a file from a folder is a round trip
+/// each on a network share). With `timed`, each folder's modification time goes to `note` too
+/// ([`crate::walk::files_in_noting_timed`]).
+#[cfg(test)]
+pub(super) fn expand_knowing(
+    paths: &[String],
+    skip: Option<&Path>,
+    limits: crate::walk::Limits,
+    note: Option<crate::walk::NoteFolder>,
+    timed: bool,
+    known_file: &dyn Fn(&Path) -> bool,
+) -> (Vec<String>, bool) {
+    let e = expand_report_knowing(paths, skip, limits, note, timed, known_file);
+    (e.files, e.truncated)
+}
+
+/// [`expand_knowing`] keeping the walks' diagnostics ([`Expansion`]).
+pub(super) fn expand_report_knowing(
+    paths: &[String],
+    skip: Option<&Path>,
+    limits: crate::walk::Limits,
+    note: Option<crate::walk::NoteFolder>,
+    timed: bool,
+    known_file: &dyn Fn(&Path) -> bool,
+) -> Expansion {
+    expand_filtered(paths, skip, limits, note, timed, known_file, None)
+}
+
+fn expand_filtered(
+    paths: &[String],
+    skip: Option<&Path>,
+    limits: crate::walk::Limits,
+    mut note: Option<crate::walk::NoteFolder>,
+    timed: bool,
+    known_file: &dyn Fn(&Path) -> bool,
+    known: Option<&std::collections::HashSet<&Path>>,
+) -> Expansion {
     let mut out = Expansion::default();
     for p in paths {
         let p = Path::new(p);
-        if skip.is_some_and(|s| p == s) {
-            continue;
-        }
-        if p.is_dir() {
+        // (the library's folder itself is walked too: the walk stays out of its data folders)
+        if !known_file(p) && p.is_dir() {
             // XMP sidecars are read with their photos, not skipped: they are left out of the count
             let mut sidecars = 0usize;
             let keep = |f: &Path| {
@@ -131,9 +169,13 @@ fn expand_report_noting(paths: &[String], skip: Option<&Path>, limits: crate::wa
                 }
                 keep
             };
-            let w = match note.as_mut() {
-                Some(note) => crate::walk::files_in_noting(p, skip, limits, keep, &mut **note),
-                None => crate::walk::files_in(p, skip, limits, keep),
+            let w = match (note.as_mut(), known) {
+                (Some(note), _) if timed => crate::walk::files_in_noting_timed(p, skip, limits, keep, &mut **note),
+                (Some(note), Some(paths)) => {
+                    crate::walk::files_in_noting_except(p, skip, limits, keep, &mut **note, &|f| paths.contains(f) || is_xmp_sidecar(f))
+                }
+                (Some(note), None) => crate::walk::files_in_noting(p, skip, limits, keep, &mut **note),
+                (None, _) => crate::walk::files_in(p, skip, limits, keep),
             };
             if w.truncated {
                 log::warn!(
@@ -146,6 +188,7 @@ fn expand_report_noting(paths: &[String], skip: Option<&Path>, limits: crate::wa
             }
             out.truncated |= w.truncated;
             out.unreadable = out.unreadable.saturating_add(w.unreadable);
+            out.inaccessible = out.inaccessible.saturating_add(w.inaccessible);
             out.unsupported = out.unsupported.saturating_add(w.skipped.saturating_sub(sidecars));
             out.files.extend(w.files.into_iter().map(|f| f.to_string_lossy().to_string()));
         } else {
@@ -176,8 +219,7 @@ pub enum LaunchPath {
 /// ([`crate::library::is_library`]), so a `CATALOG.SNAP` the opener would not read (a case-sensitive file system)
 /// never opens its folder as a new, empty library.
 pub fn library_dir_of(path: &Path) -> Option<PathBuf> {
-    let snapshot = lightcraft_catalog::journal::SNAPSHOT;
-    let named = path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(snapshot));
+    let named = path.file_name().is_some_and(|n| crate::library::is_own_file(&n.to_string_lossy()));
     if named && path.is_file() {
         return path.parent().filter(|dir| crate::library::is_library(dir)).map(Path::to_path_buf);
     }
@@ -458,16 +500,54 @@ pub(super) fn reusable_probes(
     held.into_iter().map(|h| h.filter(|info| seen.next().is_some_and(|s| s != Seen::Unchecked && ok(s, info)))).collect()
 }
 
+/// What looking at the file of a browsed (Local) record found ([`browsed_files_changed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BrowsedFile {
+    /// As it was browsed, or not to be told: a record without a size, and a file that can't be read (one that is
+    /// gone is the record's own business) count as unchanged.
+    Unchanged,
+    /// Its size on disk is not the recorded one: another application replaced it since it was browsed (the check the
+    /// probes kept from a scan go by).
+    Changed,
+    /// Not looked at: `cancel` was set first.
+    Unchecked,
+}
+
+/// Look at the file of each of `files` (path, the size its browsed record has), several at once ([`stat_all`]: one
+/// at a time, each is a round trip to a network share, and thousands of browsed photos waited minutes for them).
+/// The answers come in the order of `files`; a record with no size is not asked about.
+pub(super) fn browsed_files_changed(files: &[(&str, u64)], cancel: &std::sync::atomic::AtomicBool) -> Vec<BrowsedFile> {
+    // (the web's files are not std::fs files)
+    if cfg!(target_arch = "wasm32") {
+        return vec![BrowsedFile::Unchanged; files.len()];
+    }
+    let asked: Vec<&str> = files.iter().filter(|(_, recorded)| *recorded > 0).map(|(path, _)| *path).collect();
+    let mut seen = stat_all(&asked, cancel, stat_file).into_iter();
+    files
+        .iter()
+        .map(|(_, recorded)| {
+            if *recorded == 0 {
+                return BrowsedFile::Unchanged;
+            }
+            match seen.next() {
+                Some(Seen::At { is_file: true, len }) if len != *recorded => BrowsedFile::Changed,
+                Some(Seen::Unchecked) | None => BrowsedFile::Unchecked,
+                Some(_) => BrowsedFile::Unchanged,
+            }
+        })
+        .collect()
+}
+
 /// Copy `src` into `dir` as `name` (default: its own name), made unique with -1, -2…; returns the
 /// new path. The copy is verified ([`crate::import_move::copy_new`]: a new file, synced and
 /// checked against `probe_hash`, the content hash the probe computed — or compared byte for byte
 /// with the source when there is none); a bad one is removed and the photo reported as failed.
-pub(super) fn copy_into(dir: &Path, src: &str, name: Option<&str>, probe_hash: Option<&str>) -> Result<String, String> {
+pub(super) fn copy_into(dir: &Path, src: &str, name: Option<&str>, probe_hash: Option<&str>) -> Result<(String, std::fs::File), String> {
     let name = name
         .map(str::to_string)
         .unwrap_or_else(|| Path::new(src).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into()));
     let expect = probe_hash.and_then(lightcraft_preview::Hash128::parse);
-    crate::import_move::copy_new(Path::new(src), dir, &name, expect).map(|p| p.to_string_lossy().to_string())
+    crate::import_move::copy_new(Path::new(src), dir, &name, expect).map(|(p, file)| (p.to_string_lossy().to_string(), file))
 }
 
 #[cfg(test)]
@@ -505,6 +585,25 @@ mod prepared_tests {
         for d in [dir, journal, photos] {
             let _ = std::fs::remove_dir_all(d);
         }
+    }
+
+    /// A library's settings file given at launch opens its library folder, as its catalog files do, in any letter case.
+    #[test]
+    fn a_launch_argument_naming_a_library_settings_file_opens_its_library() {
+        let dir = temp_dir("settings-launch");
+        std::fs::write(dir.join(lightcraft_catalog::journal::LOG), b"x").unwrap();
+        let none = |_: &Path| None;
+        for name in ["presets.json", "view.json", "prefs.json", "PREFS.JSON"] {
+            let file = dir.join(name);
+            std::fs::write(&file, b"{}").unwrap();
+            let arg = file.to_string_lossy().to_string();
+            assert_eq!(
+                launch_path_until(&arg, None, None, none, launch_deadline()),
+                Some(LaunchPath::Library(dir.to_string_lossy().to_string())),
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// The library check runs before the window opens; one that blocks (a dead network mount) gives up after the
@@ -593,12 +692,22 @@ mod prepared_tests {
             path: path.to_string_lossy().into(),
             stored: path.to_string_lossy().into(),
             info: ProbeInfo { format: "JPG".into(), ..ProbeInfo::default() },
+            input_hash: None,
+            copy: None,
+            generated_dng: false,
+            raw_left: None,
             sidecar: None,
             placed: None,
+            backup: None,
+            written: Vec::new(),
+            auto_read: None,
+            scan: None,
         };
         let mut prepared = Prepared {
             scanned: 2,
+            cut_short: false,
             items: vec![PreparedItem::Ready(Box::new(ready(&existing_path))), PreparedItem::Ready(Box::new(ready(&other_path)))],
+            ..Default::default()
         };
         prepared.revalidate_add(&s);
         assert!(matches!(prepared.items.first(), Some(PreparedItem::Duplicate { reason: "path", .. })));
@@ -694,6 +803,32 @@ mod prepared_tests {
         assert!(asked.load(Relaxed) <= 16, "asked about {} files after cancel", asked.load(Relaxed));
         assert_eq!(seen.iter().filter(|s| **s == Seen::Gone).count(), asked.load(Relaxed));
         assert!(seen.iter().all(|s| matches!(s, Seen::Gone | Seen::Unchecked)));
+    }
+
+    /// The files of browsed records are looked at together, and only a file of another size than its record has is changed:
+    /// a record with no size, a file that is gone and a folder in its place count as unchanged, and ✕ leaves them all unchecked.
+    #[test]
+    fn browsed_files_are_told_changed_by_their_size() {
+        let dir = temp_dir("browsed-sizes");
+        let name = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        std::fs::write(dir.join("same.jpg"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("bigger.jpg"), [0u8; 20]).unwrap();
+        std::fs::write(dir.join("unsized.jpg"), [0u8; 5]).unwrap();
+        std::fs::create_dir(dir.join("folder.jpg")).unwrap();
+        let names = ["same.jpg", "bigger.jpg", "unsized.jpg", "gone.jpg", "folder.jpg"].map(name);
+        let files: Vec<(&str, u64)> = names.iter().map(String::as_str).zip([10, 10, 0, 10, 10]).collect();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let found = browsed_files_changed(&files, &cancel);
+        use BrowsedFile::{Changed, Unchanged, Unchecked};
+        assert_eq!(found, [Unchanged, Changed, Unchanged, Unchanged, Unchanged]);
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let found = browsed_files_changed(&files, &cancel);
+        assert_eq!(
+            found,
+            [Unchecked, Unchecked, Unchanged, Unchecked, Unchecked],
+            "a record with no size isn't asked about, so ✕ doesn't matter to it"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A probe a scan left is used again for a file that is as it was, and only for it: a file that

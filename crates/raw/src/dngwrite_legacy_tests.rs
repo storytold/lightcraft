@@ -1,13 +1,11 @@
 // Frozen application writer, test-only parity oracle.
 // Source: storytold/lightcraft main 2dcb258ba40738230a07484a95eb27dc84ed66fe.
 // Original DNG writer: Brandon Thomas (05450c79); lossy/rendered paths:
-// Andrew Frahn (cc3eb1c8, a1d7c488), with subsequent fixes preserved verbatim.
+// Andrew Frahn (cc3eb1c8, a1d7c488), with subsequent fixes preserved verbatim, except that WhiteLevel is always LONG.
 //! Writing DNG files from a [`RawImage`] (uncompressed or lossless-JPEG tiles), used for DNG export and for
 //! bit-exact decoder round-trip tests. The raw image is stored in IFD0 (allowed by DNG 1.7 §"File Structure").
 
 use crate::{RawData, RawError, RawImage, Result, ljpeg, opcodes};
-// Keep shared RAW field types aligned; this TIFF source is unchanged across the pin.
-use craft_raw_tiff as craft_tiff;
 use craft_tiff::tags::{self as t, compression, photometric};
 use craft_tiff::writer::{rational, srational};
 use craft_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value};
@@ -248,11 +246,8 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
         ifd.set(t::BLACK_LEVEL_DELTA_V, Value::SRational(b.delta_v.iter().map(|&v| srational(v as f64)).collect()));
     }
     let white: Vec<u32> = (0..cpp).map(|s| raw.white_at(s).round().clamp(0.0, u32::MAX as f32) as u32).collect();
-    if matches!(raw.data, RawData::F32(_)) {
-        ifd.set(t::WHITE_LEVEL, rat_vec(&(0..cpp).map(|s| raw.white_at(s) as f64).collect::<Vec<_>>()));
-    } else {
-        ifd.set(t::WHITE_LEVEL, Value::Long(white));
-    }
+    // DNG allows only SHORT or LONG here; the shared writer stores LONG for float data too
+    ifd.set(t::WHITE_LEVEL, Value::Long(white));
     let a = raw.active_area;
     ifd.set(t::ACTIVE_AREA, Value::Long(vec![a.y as u32, a.x as u32, (a.y + a.height) as u32, (a.x + a.width) as u32]));
     ifd.set(t::DEFAULT_CROP_ORIGIN, Value::Long(vec![raw.crop.x as u32, raw.crop.y as u32]));

@@ -22,18 +22,37 @@ fn a_display_fit_shrinks_the_loupe_render_to_the_drawn_size() {
     assert_ne!(a.key, b.key, "the fit is part of the result key");
 }
 
+/// An explicit source edge (the user's Preview size): a cached view that covers the drawn size but
+/// is smaller than that edge is not the render (a 2560 px view for a 3840 px request drawn at
+/// 1920 px); a view that reaches the edge still is.
+#[test]
+fn a_cached_view_below_an_explicit_source_edge_is_not_used() {
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    let job = s.loupe_job(id, 3840, 3840, true).unwrap().with_display_fit(1920, 1920);
+    let (cache, key) = job.view_cache.clone().expect("the loupe keeps its view");
+    assert!(cache.put_at(job.cache_generation, key, Arc::new(Rgba8::from_fn(2560, 1707, |_, _| [128, 128, 128, 255]))));
+    assert!(job.cached_view().is_some(), "without an explicit edge, covering the display fit is enough");
+    let explicit = job.clone().with_source_edge(3840);
+    assert!(explicit.cached_view().is_none(), "a 2560 px view must not satisfy an explicit 3840 px edge through the display fit");
+    assert!(cache.put_at(job.cache_generation, key, Arc::new(Rgba8::from_fn(3840, 2560, |_, _| [128, 128, 128, 255]))));
+    assert!(explicit.cached_view().is_some(), "a view that reaches the explicit edge is reused");
+}
+
 #[test]
 fn renders_know_the_original_size_whichever_level_they_come_from() {
     // issue #960: noise reduction works in the original's pixels, so a grid cell drawn from the
     // 512-px thumbnail level denoises like a scaled-down export
     let p = Photo::new(PhotoId(1), Source::File { path: "/photos/a.ARW".into() }, "a.ARW", "ARW", 6000, 4000, "");
     assert_eq!(source_info(&p).native_long, Some(6000));
+    assert_eq!(source_info(&p).native_size, Some((6000, 4000)));
     let decoded = SourceInfo { raw: true, as_shot_temp: 4800.0, ..Default::default() };
     let thumb = DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(decoded.clone()));
     let info = thumb.info_or(source_info(&p));
-    assert_eq!(info, SourceInfo { native_long: Some(6000), ..decoded }, "the decoder's facts, the catalog's size");
+    assert_eq!(info, SourceInfo { native_long: Some(6000), native_size: Some((6000, 4000)), ..decoded }, "the decoder's facts, the catalog's size");
     let unknown = Photo::new(PhotoId(2), Source::File { path: "/photos/b.jpg".into() }, "b.jpg", "JPEG", 0, 0, "");
     assert_eq!(source_info(&unknown).native_long, None);
+    assert_eq!(source_info(&unknown).native_size, None);
     assert_eq!(source_info(&Photo::new(PhotoId(3), Source::Demo { scene: 0 }, "d", "ARW", 600, 400, "")).native_long, None);
 }
 
@@ -49,6 +68,138 @@ fn denoise_mix_is_reserved_before_the_source_enters_the_cache() {
     assert_eq!(source.bytes(), reserved, "creating a mix cannot evade the LRU's recorded cost");
     let _ = source.image_for(0.25);
     assert_eq!(source.bytes(), reserved, "changing Amount replaces the reserved mix");
+}
+
+fn camera_color_with_spare_tables() -> lightcraft_pipeline::CameraColor {
+    let table = || lightcraft_raw::profile::HsvTable {
+        hue_divisions: 1,
+        sat_divisions: 2,
+        val_divisions: 1,
+        data: {
+            let mut data = Vec::with_capacity(128);
+            data.extend([[0.0, 1.0, 1.0]; 2]);
+            data
+        },
+        srgb_value: false,
+    };
+    let mut tags = lightcraft_raw::ColorData::default();
+    tags.profile.hue_sat_map = [Some(table()), Some(table())];
+    tags.profile.look_table = Some(table());
+    lightcraft_pipeline::CameraColor { tags, developed_for: lightcraft_color::D65 }
+}
+
+#[test]
+fn retained_camera_color_counts_spare_table_capacity() {
+    let mut color = camera_color_with_spare_tables();
+    let mut points = Vec::with_capacity(64);
+    points.extend([[0.0, 0.0], [1.0, 1.0]]);
+    color.tags.profile.tone_curve = Some(lightcraft_raw::profile::ToneCurve { points });
+    color.tags.kelvin_presets =
+        lightcraft_raw::kelvin_presets::KelvinPresets::new([(2500.0, [1.0, 1.0, 3.0]), (4500.0, [2.0, 1.0, 2.0]), (6500.0, [3.0, 1.0, 1.0])]);
+    assert!(color.tags.kelvin_presets.is_some());
+    let mut source = DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(SourceInfo::default()));
+    let before = source.bytes();
+    source.info.as_mut().unwrap().camera_color = Some(Arc::new(color));
+    let retained = 3 * 128 * std::mem::size_of::<[f32; 3]>()
+        + 64 * std::mem::size_of::<[f32; 2]>()
+        + 3 * std::mem::size_of::<(f32, [f32; 3])>()
+        + std::mem::size_of::<lightcraft_pipeline::CameraColor>();
+    assert!(source.bytes() >= before + retained, "retained capacity must count even when only two entries are used");
+}
+
+#[test]
+fn retained_camera_color_and_local_tone_count_gain_capacity() {
+    use lightcraft_raw::gaintable::{GainTableMap, SourcePlacement};
+    let map = || {
+        let mut gains = Vec::with_capacity(128);
+        gains.extend([1.0; 2]);
+        GainTableMap {
+            points_v: 1,
+            points_h: 1,
+            points_n: 2,
+            spacing_v: 1.0,
+            spacing_h: 1.0,
+            origin_v: 0.0,
+            origin_h: 0.0,
+            weights: [0.0, 0.0, 0.0, 1.0, 0.0],
+            gamma: 1.0,
+            gains,
+        }
+    };
+    let mut color = lightcraft_pipeline::CameraColor { tags: lightcraft_raw::ColorData::default(), developed_for: lightcraft_color::D65 };
+    color.tags.profile.gain_table_map = Some(map());
+    let mut source = DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), Some(SourceInfo::default()));
+    let before = source.bytes();
+    let info = source.info.as_mut().unwrap();
+    info.camera_color = Some(Arc::new(color));
+    info.local_tone = Some(Arc::new(lightcraft_pipeline::local_tone::LocalTone {
+        map: map(),
+        placement: SourcePlacement { rect: [0.0, 0.0, 1.0, 1.0], orientation: lightcraft_geom::Orientation::Normal },
+    }));
+    let retained = 2 * 128 * std::mem::size_of::<f32>() + std::mem::size_of::<lightcraft_pipeline::CameraColor>();
+    assert_eq!(source.bytes(), before + retained, "both retained gain maps include spare capacity");
+}
+
+#[test]
+fn retained_camera_color_evicts_the_oldest_thumbnail_source() {
+    let color = Arc::new(camera_color_with_spare_tables());
+    let source = || {
+        let info = SourceInfo { camera_color: Some(color.clone()), ..Default::default() };
+        DecodedSource::new(Arc::new(Rgb32f::new(1, 1)), Some(info))
+    };
+    let mut cache = MediaCache::default();
+    cache.set_budget(8 << 10);
+    cache.insert_source(PhotoId(1), SourceLevel::Thumb, source());
+    assert!(cache.has_source(PhotoId(1), SourceLevel::Thumb), "one camera model fits");
+    cache.insert_source(PhotoId(2), SourceLevel::Thumb, source());
+    assert!(!cache.has_source(PhotoId(1), SourceLevel::Thumb), "shared models are charged to each source conservatively");
+    assert!(cache.has_source(PhotoId(2), SourceLevel::Thumb), "the newest source fits after eviction");
+    assert!(cache.held() <= cache.budget());
+}
+
+#[test]
+fn preview_without_masks_renders_the_global_edits_and_cannot_replace_the_saved_preview() {
+    use serde_json::json;
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("develop.set", &json!({"values": {"light.exposure": 1.0}})).unwrap();
+    let global = s.loupe_job(id, 128, 128, true).unwrap();
+    for kind in ["radial", "linear"] {
+        s.execute("mask.add", &json!({"kind": kind})).unwrap();
+        s.execute("mask.adjust", &json!({"values": {"exposure": -2}})).unwrap();
+    }
+    let edited = s.loupe_job(id, 128, 128, true).unwrap();
+    let preview = edited.clone().without_masks();
+    assert_eq!(preview.settings, global.settings);
+    assert_ne!(preview.key, edited.key);
+    assert!(preview.view_cache.is_none() && preview.cache.is_none());
+    let light = |job: RenderJob| job.run().rendered.unwrap().image.data.iter().map(|p| u64::from(p[1])).sum::<u64>();
+    assert!(light(preview) > light(edited.clone()), "the darkening masks no longer affect the photo");
+    let restored = s.loupe_job(id, 128, 128, true).unwrap();
+    assert_eq!(restored.key, edited.key);
+    assert_eq!(restored.settings, edited.settings);
+}
+
+#[test]
+fn preview_without_masks_preserves_the_lens_blur_focus_selection() {
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    s.execute("mask.add", &serde_json::json!({"kind":"linear"})).unwrap();
+    s.execute("mask.adjust", &serde_json::json!({"values":{"exposure":-2}})).unwrap();
+    let mut settings = (*s.develop_of(id).unwrap()).clone();
+    settings.lens_blur.enabled = true;
+    settings.lens_blur.amount = 90.0;
+    settings.lens_blur.focus_mask = s.active_mask;
+    s.set_develop(id, settings, "Focus on the gradient").unwrap();
+    let render = |job: RenderJob| job.run().rendered.unwrap().image.data;
+    let edited = s.loupe_job(id, 256, 256, true).unwrap();
+    let preview = render(edited.clone().without_masks());
+    assert!(preview != render(edited), "the local exposure must disappear");
+
+    // Hide the adjustment by hand. The gradient should still define what stays sharp.
+    s.execute("mask.visible", &serde_json::json!({"visible":false})).unwrap();
+    let global = render(s.loupe_job(id, 256, 256, true).unwrap());
+    assert!(preview == global, "hiding adjustments must keep Lens Blur focused on the same pixels");
 }
 
 #[test]
@@ -92,6 +243,7 @@ fn decoder_info_survives_render_jobs_cache_and_eviction() {
         denoise: None,
         camera_profile: None,
         outliers: false,
+        lens: None,
         reduced: None,
     };
     job.info = SourceInfo::default(); // Header facts cannot override decoder facts.
@@ -107,6 +259,45 @@ fn decoder_info_survives_render_jobs_cache_and_eviction() {
     assert_eq!(r.rendered.unwrap().image.data, again.rendered.unwrap().image.data);
     s.media.forget(id);
     assert!(s.media.get_source(id, r.level).is_none());
+}
+
+/// A read-only render (`photo.vectorscope`) of a raw whose as-shot white the catalog has wrong changes nothing and
+/// keeps no source, so the next ordinary render chooses to decode the file again and learns it; once the catalog is
+/// right, a read keeps the source it decoded and the next render reuses it.
+#[test]
+fn a_read_leaves_the_as_shot_white_to_the_next_render() {
+    let mut s = crate::Session::new();
+    let id = s.catalog.alloc_photo_id();
+    let mut p = Photo::new(id, Source::File { path: "/photos/DSC00002.ARW".into() }, "DSC00002.ARW", "ARW", 64, 64, "2026-01-01T00:00:00");
+    p.kind = MediaKind::Raw;
+    p.meta.camera = "SONY ILCE-7M3".into();
+    p.as_shot_wb = Some((6500.0, 0.0));
+    p.develop = Arc::new(lightcraft_develop::DevelopSettings::for_raw(6500.0, 0.0));
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    let decoded = SourceInfo { raw: true, as_shot_temp: 4986.0, as_shot_tint: -2.0, ..Default::default() };
+    // each render picks its own source; a file it chose to decode is read through a stand-in decoder
+    let render = |s: &mut crate::Session| {
+        let mut job = s.render_job(id, 64, 64, false, true).unwrap();
+        let info = decoded.clone();
+        let SourceRef::File { loader, .. } = &mut job.source else {
+            return (false, job.run());
+        };
+        *loader = Some(Arc::new(move |_, _, _| Ok((Rgb32f::new(64, 64), info.clone()))));
+        (true, job.run())
+    };
+    let (decoded_first, read) = render(&mut s);
+    assert!(decoded_first, "the read decodes the file");
+    s.cache_source_read_only(&read);
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((6500.0, 0.0)), "a read writes nothing");
+    let (decoded_again, shown) = render(&mut s);
+    assert!(decoded_again, "the next render finds no kept source and decodes the file");
+    s.accept(&shown);
+    assert_eq!(s.catalog.photo(id).unwrap().as_shot_wb, Some((4986.0, -2.0)), "and learns the as-shot white");
+    s.media.clear_sources();
+    let (_, again) = render(&mut s);
+    s.cache_source_read_only(&again);
+    let (decoded_again, _) = render(&mut s);
+    assert!(!decoded_again, "with nothing left to learn, a read keeps its source and the next render reuses it");
 }
 
 /// Issue #730: an ILCE-7M3 ARW from an older catalog (white balance relative to the as-shot look, 6500 / 0 as
@@ -150,10 +341,14 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
         denoise: None,
         camera_profile: None,
         outliers: false,
+        lens: None,
         reduced: None,
     };
     let undo_before = s.undo.len();
     let request = job.request;
+    let mut concurrent = job.clone();
+    concurrent.level = SourceLevel::Full;
+    let concurrent = concurrent.run();
     let r = job.run();
     let new = r.rendered.as_ref().unwrap().image.data.clone();
     // the old pipeline: the same settings against the relative-scale source facts of an older build
@@ -163,6 +358,8 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     assert_ne!(new, lightcraft_pipeline::render(&pixels, &decoded, &lightcraft_develop::DevelopSettings::for_raw(4986.0, -2.0), &request).image.data);
     // accepting the result records the as-shot white, journaled but not undoable, and the settings are untouched
     s.accept(&r);
+    s.accept(&concurrent);
+    assert!(s.media.has_source(id, SourceLevel::Full), "learning as-shot WB leaves a concurrent decode current");
     let p = s.catalog.photo(id).unwrap();
     assert_eq!(p.as_shot_wb, Some((4986.0, -2.0)));
     assert_eq!(*p.develop, d);
@@ -182,6 +379,57 @@ fn old_relative_white_balance_on_a_kelvin_camera_keeps_its_look_and_learns_the_a
     // a catalog-only (proxy) render of the same settings before the decode gave the same pixels too
     let proxy = lightcraft_pipeline::render(&pixels, &header, &d, &request).image.data;
     assert_eq!(proxy, old, "a smart preview of an existing edit changed");
+}
+
+/// A loupe job with both caches whose original can't be read, so it renders from the Smart Preview in `dir`.
+#[cfg(not(target_arch = "wasm32"))]
+fn fallback_job(dir: &std::path::Path) -> RenderJob {
+    let mut s = crate::Session::with_demo();
+    let id = s.active().unwrap();
+    let path = crate::smart::PreviewPath::new(dir, s.catalog.photo(id).unwrap());
+    std::fs::create_dir_all(path.write_path().parent().unwrap()).unwrap();
+    let image = Rgb32f::new(64, 64);
+    std::fs::write(path.write_path(), crate::smart::encode(&image, None).unwrap()).unwrap();
+    let mut job = s.loupe_job(id, 64, 64, true).unwrap();
+    job.cache = s.thumb_job(id, 64).unwrap().cache;
+    job.source = SourceRef::File {
+        path: dir.join("offline.raw").to_string_lossy().into(),
+        max_edge: 64,
+        loader: None,
+        fallback: Some(path),
+        denoise: None,
+        camera_profile: None,
+        outliers: false,
+        lens: None,
+        reduced: None,
+    };
+    job
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_smart_preview_fallback_does_not_replace_the_original_render_cache() {
+    let dir = crate::tests::TestDir::new("proxy-fallback-cache");
+    let job = fallback_job(&dir);
+    let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
+    let (view_cache, view_key) = job.view_cache.clone().unwrap();
+    let result = job.run();
+    assert!(result.rendered.is_ok());
+    assert!(result.loaded.unwrap().from_proxy);
+    assert!(thumb_cache.get(thumb_key).is_none());
+    assert!(view_cache.get(view_key).is_none());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_build_from_a_smart_preview_fallback_keeps_nothing() {
+    let dir = crate::tests::TestDir::new("proxy-fallback-build");
+    let job = fallback_job(&dir);
+    let (thumb_cache, thumb_key) = job.cache.clone().unwrap();
+    let (view_cache, view_key) = job.view_cache.clone().unwrap();
+    assert!(!crate::cmd::previews::run_photo(vec![job]));
+    assert!(thumb_cache.get(thumb_key).is_none());
+    assert!(view_cache.get(view_key).is_none());
 }
 
 #[test]

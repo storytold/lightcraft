@@ -119,7 +119,9 @@ fn a_sidecar_gives_its_look_only_to_a_photo_that_renders_it() {
     for (format, profile) in [("RAF", VELVIA), ("DNG", "lc.color")] {
         let mut p = photo(2, "b", format);
         assert_eq!(p.develop.profile.id, "lc.color");
-        assert!(crate::sidecar::merge_into(&mut p, &sidecar, "now"));
+        let merged = crate::sidecar::merge_into(&mut p, &sidecar, &[], "now");
+        assert!(merged.develop);
+        assert_eq!(merged.kept_own_profile, format == "DNG");
         assert_eq!((p.develop.profile.id.as_str(), p.develop.light.exposure), (profile, 0.5), "{format}");
     }
 }

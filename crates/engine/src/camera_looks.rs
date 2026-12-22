@@ -161,20 +161,6 @@ pub fn renders(p: &lightcraft_catalog::Photo, id: &str) -> bool {
     for_photo(p).iter().any(|l| l.id == id)
 }
 
-/// `settings` for photo `p`, with the profile `own` where they would give it a camera look it can't render (another
-/// camera's, or on a photo that isn't a camera raw). The other settings are kept, so a preset, a sidecar or a paste that
-/// holds a look still reaches a mixed set of photos.
-pub fn with_renderable_look(
-    p: &lightcraft_catalog::Photo,
-    own: &lightcraft_develop::Profile,
-    mut settings: lightcraft_develop::DevelopSettings,
-) -> lightcraft_develop::DevelopSettings {
-    if settings.profile.id != own.id && looks::is_look_profile(&settings.profile.id) && !renders(p, &settings.profile.id) {
-        settings.profile = own.clone();
-    }
-    settings
-}
-
 /// Why a render has the starting look instead of the built-in look its settings name ([`missing`]). Displays as the
 /// English message; the UI translates it.
 #[derive(Clone, Copy, Debug, PartialEq)]

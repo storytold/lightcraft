@@ -5,13 +5,27 @@ use super::{MediaKind, Meta, Orientation, ProbeInfo};
 pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
     let exposure_time = m.exposure_time.filter(|t| t.is_finite() && *t > 0.0);
     let shutter = exposure_time.and_then(lightcraft_meta::format_exposure_time).unwrap_or_default();
-    let camera = [m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default()].join(" ").trim().to_string();
+    let mut camera = [m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default()].join(" ").trim().to_string();
+    let mut make = m.make.clone().unwrap_or_default();
+    let mut lens_make = m.lens_make.clone().unwrap_or_default();
+    // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
+    let mut lens = m.lens_model.clone().or_else(|| m.lens_spec.and_then(lightcraft_meta::lens_spec_name)).unwrap_or_default();
+    // A file whose Model and LensModel hold the film camera and lens keeps the device they replaced in `lc:scan*`
+    // (an empty one says the device had none): that is the photo's camera and lens, as the sidecar merge takes it.
+    let film = &m.film;
+    if film.scan_camera.is_some() || film.scan_make.is_some() {
+        camera = film.scan_camera.clone().unwrap_or_default();
+        make = film.scan_make.clone().unwrap_or_default();
+    }
+    if film.scan_lens.is_some() || film.scan_lens_make.is_some() {
+        lens = film.scan_lens.clone().unwrap_or_default();
+        lens_make = film.scan_lens_make.clone().unwrap_or_default();
+    }
     let meta = Meta {
         camera,
-        make: m.make.clone().unwrap_or_default(),
-        lens_make: m.lens_make.clone().unwrap_or_default(),
-        // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
-        lens: m.lens_model.clone().or_else(|| m.lens_spec.and_then(lightcraft_meta::lens_spec_name)).unwrap_or_default(),
+        make,
+        lens_make,
+        lens,
         focal_mm: m.focal_length.map(|f| f as f32),
         aperture: m.f_number.map(|f| f as f32),
         shutter,
@@ -34,6 +48,10 @@ pub(super) fn meta_of(m: &lightcraft_meta::Metadata) -> (Meta, Option<String>) {
         usage_terms: m.usage_terms.clone().unwrap_or_default(),
         copyright_url: m.copyright_url.clone().unwrap_or_default(),
         creator: m.artist.clone().unwrap_or_default(),
+        // what was shot on film is not in a file's Exif: the photographer records it
+        film_stock: String::new(),
+        film_camera: String::new(),
+        film_lens: String::new(),
         // paths from `lr:hierarchicalSubject`, names from `dc:subject` that aren't their levels
         keywords: lightcraft_catalog::keywords::from_file(&m.keywords, &m.hierarchical_keywords),
         regions: m.regions.clone(),
@@ -106,7 +124,7 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
             }
             Opcode::FixVignetteRadial { k, center } if lens.vignette.is_none() => {
                 let (center, radius) = centre(*center);
-                lens.vignette = Some(EmbeddedVignette { k: *k, center, radius });
+                lens.vignette = Some(EmbeddedVignette { k: (*k).into(), center, radius });
             }
             _ => {}
         }
@@ -121,6 +139,41 @@ pub fn embedded_lens(raw: &lightcraft_raw::RawInfo) -> Option<lightcraft_develop
     Some(lightcraft_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch))
 }
 
+/// Apple ProRAW carrying its local tone map: a DNG whose EXIF `Make` is Apple, with a
+/// `ProfileToneCurve` (made to follow the map) and a `ProfileGainTableMap`. Import turns Camera
+/// local tone mapping on for it; other DNGs with a map keep it off, since rendering the map runs
+/// the scene-linear stage on the CPU and only ProRAW was measured to need it.
+fn proraw_local_tone(raw: &lightcraft_raw::RawInfo) -> bool {
+    let p = &raw.color.profile;
+    raw.format == lightcraft_raw::RawFormat::Dng
+        && p.gain_table_map.is_some()
+        && p.tone_curve.is_some()
+        && raw.metadata.make.as_deref().is_some_and(|m| m.trim().eq_ignore_ascii_case("apple"))
+}
+
+fn xmp_has_rating(x: &str) -> bool {
+    lightcraft_meta::parse_xmp(x).ok().and_then(|d| d.metadata.rating).is_some()
+}
+
+/// The XMP packet import takes from a whole file's bytes, also what Read Metadata from File takes when the photo has no
+/// sidecar: the embedded packet, else one written from the file's Exif when that states a rating.
+pub(crate) fn embedded_packet(bytes: &[u8]) -> Option<String> {
+    embedded_or_exif_xmp(bytes, &lightcraft_meta::extract(bytes))
+}
+
+fn embedded_or_exif_xmp(bytes: &[u8], m: &lightcraft_meta::Metadata) -> Option<String> {
+    match lightcraft_meta::embedded(bytes).xmp {
+        Some(x) if !xmp_has_rating(&x) && m.rating.is_some() => {
+            let fresh = lightcraft_meta::write_xmp(m, None);
+            lightcraft_meta::merge_xmp(&x, &fresh, lightcraft_meta::MergeRules { owned_if_present: &["xmp:Rating"], ..Default::default() })
+                .ok()
+                .or(Some(x))
+        }
+        Some(x) => Some(x),
+        None => m.rating.map(|_| lightcraft_meta::write_xmp(m, None)),
+    }
+}
+
 fn ext_upper(name: &str) -> String {
     std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default()
 }
@@ -133,7 +186,15 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     let content_hash = Some(lightcraft_preview::hash_bytes(bytes).to_string());
     let m = lightcraft_meta::extract(bytes);
     let (meta, captured) = meta_of(&m);
-    if lightcraft_raw::probe(bytes).is_some() {
+    let xmp = embedded_or_exif_xmp(bytes, &m);
+    if let Some(detected) = lightcraft_raw::probe(bytes) {
+        // ORF decoder and legacy-preview identities must follow the container even after a rename.
+        let extension = ext_upper(name);
+        let format = if detected == lightcraft_raw::RawFormat::Orf || extension == "ORF" || extension.is_empty() {
+            format!("{detected:?}").to_ascii_uppercase()
+        } else {
+            extension
+        };
         let raw = match lightcraft_raw::probe_info(bytes).map_err(|e| preview_reason(bytes, e)) {
             Ok(r) => r,
             Err(Ok(why)) => {
@@ -142,15 +203,17 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
                 return Ok(ProbeInfo {
                     width: w,
                     height: h,
-                    format: ext_upper(name),
+                    format,
                     kind: MediaKind::Raw,
                     file_size: bytes.len() as u64,
                     captured,
                     meta,
+                    focal_length_35mm: m.focal_length_35mm,
                     as_shot_wb: None,
                     content_hash,
-                    xmp: lightcraft_meta::embedded(bytes).xmp,
+                    xmp,
                     orientation: m.orientation,
+                    stated_orientation: lightcraft_meta::exif_orientation(bytes),
                     preview_only: Some(why),
                     ..Default::default()
                 });
@@ -174,18 +237,22 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         let embedded_lens = crate::lens_profiles::for_raw(&raw, || m.clone());
         return Ok(ProbeInfo {
             embedded_lens,
+            proraw_local_tone: proraw_local_tone(&raw),
+            camera_detail: xmp.as_deref().and_then(crate::camera_detail::from_xmp),
             width: w,
             height: h,
-            format: ext_upper(name),
+            format,
             kind: MediaKind::Raw,
             file_size: bytes.len() as u64,
             captured,
             file_modified: None,
             meta,
+            focal_length_35mm: m.focal_length_35mm,
             as_shot_wb,
             content_hash,
-            xmp: lightcraft_meta::embedded(bytes).xmp,
+            xmp,
             orientation: Some(raw.orientation),
+            stated_orientation: Some(raw.orientation),
             preview_only: None,
         });
     }
@@ -211,11 +278,17 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         && !xmp.metadata.regions.is_empty()
     {
         meta.regions = xmp.metadata.regions;
-        lightcraft_meta::upright_regions(&mut meta.regions, drawn_on, o, (header.width, header.height));
+        lightcraft_meta::upright_regions(
+            &mut meta.regions,
+            lightcraft_meta::RegionFrame::Detect,
+            Some(drawn_on),
+            o,
+            Some((header.width, header.height)),
+        );
     }
     let format = match ext_upper(name).as_str() {
         "JPG" | "JPEG" => "JPEG".to_string(),
-        "" => format!("{fmt:?}").to_uppercase(),
+        "" | "ORF" | "CR3" => format!("{fmt:?}").to_uppercase(),
         e => e.to_string(),
     };
     Ok(ProbeInfo {
@@ -227,11 +300,15 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         captured,
         file_modified: None,
         meta,
+        focal_length_35mm: m.focal_length_35mm,
         as_shot_wb: None,
         content_hash,
         embedded_lens: None,
-        xmp: None,
+        proraw_local_tone: false,
+        camera_detail: None,
+        xmp,
         orientation: m.orientation,
+        stated_orientation: lightcraft_meta::exif_orientation(bytes),
         preview_only: None,
     })
 }

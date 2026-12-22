@@ -12,6 +12,29 @@ fn find<'a>(nodes: &'a [MenuNode], id: &str) -> Option<&'a MenuNode> {
     })
 }
 
+/// In the Map view the keys it takes for its own commands (Cmd+1: the first map style) aren't shown
+/// on the menu items that have them elsewhere (the Light section), so the macOS menu bar, which
+/// installs a menu's shown keys, leaves them to the Map view; the menu changes, so it is rebuilt.
+#[test]
+fn the_map_views_own_keys_leave_the_menus_in_the_map_view() {
+    let mut a = app();
+    let key_of = |a: &LightcraftApp, id: &str| {
+        let bar = menu_bar(a);
+        bar.iter().find_map(|(_, nodes)| match find(nodes, id) {
+            Some(MenuNode::Item { shortcut, .. }) => Some(shortcut.clone()),
+            _ => None,
+        })
+    };
+    let light = key_of(&a, "section.light").expect("a Light section item");
+    assert!(light.is_some(), "the Light section keeps its key outside the Map view");
+    let before = native_menu_structure(&menu_bar(&a), &a.ui.settings.keymap);
+    a.ui.view = ViewMode::Map;
+    assert_eq!(key_of(&a, "section.light"), Some(None), "in the Map view Cmd+1 picks a map style");
+    assert_ne!(native_menu_structure(&menu_bar(&a), &a.ui.settings.keymap), before, "the native menu is rebuilt");
+    a.ui.fullscreen = true;
+    assert_eq!(key_of(&a, "section.light"), Some(light), "full screen: the key is the section's again");
+}
+
 /// #2500: a direct-grid binding takes precedence over the borrowed cycle hint.
 #[test]
 fn grid_menu_shortcut_hints_preserve_direct_bindings_and_clicks() {
@@ -54,6 +77,17 @@ fn grid_menu_shortcut_hints_keep_native_toggle_dispatch() {
     let (label, accelerator) = native_item_presentation(&keymap, "view.photoGrid", &Value::Null, "Photo Grid", Some("Cmd+Shift+1"));
     assert_eq!(label, "Photo Grid");
     assert_eq!(accelerator, Some("Cmd+Shift+1"), "the row's own shortcut is a real accelerator");
+}
+
+/// Delete Permanently shows Delete's key in Recently Deleted. Rebound to a key AppKit hands to
+/// its menu, that stays a hint: the key's own handling decides what it deletes (#4425).
+#[test]
+fn delete_permanently_borrows_a_rebound_delete_key_as_a_hint_only() {
+    let mut keymap = crate::shortcuts::Keymap::new();
+    crate::shortcuts::assign(&mut keymap, "photo.delete", Some("Cmd+Delete")).unwrap();
+    let (label, accelerator) = native_item_presentation(&keymap, "photo.deletePermanently", &Value::Null, "Delete Permanently", Some("Cmd+Delete"));
+    assert_eq!(accelerator, None, "egui keeps the key");
+    assert!(label.starts_with("Delete Permanently ("), "{label}");
 }
 
 /// #2500: the control channel runs the real keyboard path exactly once and menu commands
@@ -148,7 +182,7 @@ fn sort_menu_lists_reshuffle_once_and_only_enables_it_for_random() {
         let view = &bar.iter().find(|(t, _)| t == "View").expect("View menu").1;
         view.iter()
             .find_map(|n| match n {
-                MenuNode::Submenu { label, children } if label == "Sort" => Some(children.clone()),
+                MenuNode::Submenu { label, children, .. } if label == "Sort" => Some(children.clone()),
                 _ => None,
             })
             .expect("Sort submenu")
@@ -196,6 +230,22 @@ fn file_menu_starts_with_the_import_entry_points() {
     let all: Vec<MenuNode> = bar.iter().flat_map(|(_, v)| v.clone()).collect();
     let text = serde_json::to_string(&all).unwrap();
     assert!(!text.contains("Add Folder") && !text.contains("\"Add Photos"), "no add-folder wording left in the menus");
+}
+
+#[test]
+fn library_picker_items_follow_the_host() {
+    let mut app = app();
+    let items = |app: &LightcraftApp| -> Vec<MenuNode> { menu_bar(app).into_iter().flat_map(|(_, nodes)| nodes).collect() };
+    let menu = items(&app);
+    for id in ["app.newLibrary", "app.openLibrary", "file.importLightroom"] {
+        assert!(find(&menu, id).is_none(), "{id}");
+    }
+    app.services.pick_folder = Some(Box::new(|| None));
+    let menu = items(&app);
+    assert!(find(&menu, "app.newLibrary").is_some() && find(&menu, "app.openLibrary").is_some());
+    assert!(find(&menu, "file.importLightroom").is_none());
+    app.services.pick_lightroom_catalog = Some(Box::new(|| None));
+    assert!(find(&items(&app), "file.importLightroom").is_some());
 }
 
 /// Back Up / Restore Library are the browser build's (its library lives in browser storage):
@@ -266,7 +316,7 @@ fn bar_follows_the_registry_and_state() {
     let rated: Vec<_> = all
         .iter()
         .filter_map(|n| match n {
-            MenuNode::Submenu { label, children } if label == "Set Rating" => Some(children.clone()),
+            MenuNode::Submenu { label, children, .. } if label == "Set Rating" => Some(children.clone()),
             _ => None,
         })
         .flatten()
@@ -278,25 +328,11 @@ fn bar_follows_the_registry_and_state() {
 }
 
 #[test]
-fn quit_ends_the_file_menu_after_unlisted_entries() {
-    let app = app();
-    // the File menu has registry entries the layout doesn't list (appended as fallbacks)
-    let listed = LAYOUT.iter().find(|(t, _)| *t == "File").unwrap().1;
-    let unlisted: Vec<String> = crate::menus::menu_entries(&app)
-        .into_iter()
-        .filter(|e| e.menu.first().map(String::as_str) == Some("File") && !listed.contains(&e.id.as_str()) && !HIDDEN.contains(&e.id.as_str()))
-        .map(|e| e.id)
-        .collect();
-    assert!(!unlisted.is_empty(), "no fallback File entries to order");
-    let bar = menu_bar(&app);
+fn quit_ends_the_file_menu_alone_in_its_group() {
+    let bar = menu_bar(&app());
     let file = &bar.iter().find(|(t, _)| t == "File").unwrap().1;
-    // Quit is the last item, alone in its separator group
     assert!(matches!(file.last(), Some(MenuNode::Item { id, .. }) if id == "app.quit"), "{file:?}");
     assert_eq!(file.get(file.len() - 2), Some(&MenuNode::Separator));
-    // every fallback entry is still reachable, before Quit
-    for id in &unlisted {
-        assert!(find(&file[..file.len() - 1], id).is_some(), "{id} missing before Quit");
-    }
 }
 
 #[test]
@@ -317,7 +353,10 @@ fn export_with_preset_submenu() {
         })
         .collect();
     assert_eq!(presets.first().map(String::as_str), Some("JPEG (Small)"));
-    assert!(find(children, "dialog.export").is_some(), "Custom… opens the dialog");
+    let Some(MenuNode::Item { label, .. }) = find(children, "dialog.export") else {
+        panic!("Custom… opens the dialog");
+    };
+    assert!(label.contains("Export"), "custom export label: {label:?}");
     // a user preset appears after the built-ins; choosing it exports with its settings
     app.session.execute("export.savePreset", &json!({"name": "Tiny PNG", "params": {"format": "png", "width": 40}})).unwrap();
     let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Vec<u8>)>::new()));
@@ -372,6 +411,59 @@ fn select_by_submenu_and_text_prompt() {
     assert_eq!(app.session.catalog.photo(id).unwrap().versions[0].name, "Final");
 }
 
+/// #3311: Select by offers each rating on its own beside "and higher", and an exact row selects
+/// only the photos in view with that rating.
+#[test]
+fn select_by_offers_exact_ratings() {
+    let mut app = app();
+    let ids = app.session.visible().to_vec();
+    for (i, id) in ids.iter().enumerate() {
+        app.session.execute("library.select", &json!({"ids": [id]})).unwrap();
+        app.session.execute("photo.rate", &json!({"rating": i % 6})).unwrap();
+    }
+    let bar = menu_bar(&app);
+    let edit = &bar.iter().find(|(t, _)| t == "Edit").unwrap().1;
+    let Some(MenuNode::Submenu { children, .. }) = edit.iter().find(|n| matches!(n, MenuNode::Submenu { label, .. } if label == "Select by")) else {
+        panic!("no Select by submenu")
+    };
+    let exact = |r: u8| {
+        children.iter().find_map(|n| match n {
+            MenuNode::Item { id, params, .. } if id == "library.selectBy" && *params == json!({"rating": r, "ratingOp": "eq"}) => {
+                Some(params.clone())
+            }
+            _ => None,
+        })
+    };
+    for r in 1..=5 {
+        assert!(exact(r).is_some(), "no row for exactly {r} stars");
+    }
+    let visible = app.session.visible().to_vec();
+    let want: Vec<_> = visible.iter().copied().filter(|&p| app.session.catalog.photo(p).unwrap().rating == 3).collect();
+    assert!(!want.is_empty() && want.len() < visible.len(), "the demo holds photos rated 3 and others");
+    run_item(&mut app, "library.selectBy", exact(3).unwrap()).unwrap();
+    assert_eq!(app.session.selection.ids, want);
+}
+
+/// #3311: an exact-rating row is labelled apart from the "and higher" row for the same stars, through
+/// the translatable "{} only" key (its translations follow in storytold/craft-i18n).
+#[test]
+fn select_by_exact_rating_rows_are_labelled_apart_from_and_higher() {
+    fn label_of(nodes: &[MenuNode], want: &serde_json::Value) -> Option<String> {
+        nodes.iter().find_map(|n| match n {
+            MenuNode::Item { id, params, label, .. } if id == "library.selectBy" && params == want => Some(label.clone()),
+            MenuNode::Submenu { children, .. } => label_of(children, want),
+            _ => None,
+        })
+    }
+    let app = app();
+    let bar = menu_bar(&app);
+    let edit = &bar.iter().find(|(t, _)| t == "Edit").unwrap().1;
+    let only = label_of(edit, &json!({"rating": 3, "ratingOp": "eq"})).expect("the three-star-only row");
+    let higher = label_of(edit, &json!({"rating": 3})).expect("the three-star-and-higher row");
+    assert_eq!(only, crate::i18n::tr_format!("{} only", "★★★"));
+    assert_ne!(only, higher);
+}
+
 #[test]
 fn help_opens_the_docs_and_merge_last_needs_photos() {
     let mut app = app();
@@ -420,6 +512,182 @@ fn open_log_folder_reveals_the_hosts_log_file() {
     assert_eq!(run_item(&mut app, "app.openLogFolder", Value::Null).unwrap_err(), "no file manager");
 }
 
+/// A search's plan is for the library it was made in: another library opened while it searched gets nothing relinked.
+#[test]
+fn a_search_finishing_after_another_library_opened_relinks_nothing() {
+    let root = std::env::temp_dir().join(format!("lc-ui-drives-switch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("Other")).unwrap();
+    let mut session = lightcraft_engine::Session::new().with_fs();
+    session.open_library(root.join("First"), true).unwrap();
+    let mut app = LightcraftApp::new(session, Default::default());
+    assert_eq!(run_item(&mut app, "file.findMissingOnOtherDrives", json!({"hash": false})).unwrap(), json!({"background": true}));
+    app.session.open_library(root.join("Other"), false).unwrap();
+    let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+    let t = std::time::Duration::from_secs(20);
+    assert!(h.step_until(t, |h| h.app.ui.last_find_missing_result.is_some()), "the search never ended");
+    let r = h.app.ui.last_find_missing_result.clone();
+    assert!(matches!(&r, Some(Err(e)) if e.contains("Another library")), "{r:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The search after a Lightroom import waits while another search for missing photos runs (that one took its photos
+/// before the import), and starts when it ends.
+#[test]
+fn the_search_after_an_import_waits_for_a_running_search() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-drives-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 50, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    std::fs::write(dir.join("gone.png"), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Default::default());
+    app.session.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    std::fs::remove_file(dir.join("gone.png")).unwrap();
+    let gone = dir.join("gone.png").to_string_lossy().into_owned();
+    // the running search looks for nothing (an empty scope), so a result that counts the photo is the waiting one's
+    let running = json!({"hash": false, "paths": []});
+    assert_eq!(run_item(&mut app, "file.findMissingOnOtherDrives", running).unwrap(), json!({"background": true}));
+    crate::lightroom_import::search_other_drives(&mut app, &egui::Context::default(), vec![json!(gone)]);
+    assert_eq!(app.other_drives_waiting, vec![json!(gone)], "waits behind the running search");
+    let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+    let t = std::time::Duration::from_secs(20);
+    assert!(h.step_until(t, |h| h.app.other_drives_waiting.is_empty()), "the waiting search never started");
+    assert!(h.step_until(t, |h| !h.app.tasks.is_running("Find Missing Photos on Other Drives")), "it never ended");
+    assert_eq!(h.app.ui.last_find_missing_result.as_ref().and_then(|r| r.as_ref().ok()).map(|r| r["missing"].clone()), Some(json!(1)));
+
+    // waiting paths of a library that was closed meanwhile are dropped, not searched in the next one
+    let r = run_item(&mut h.app, "file.findMissingOnOtherDrives", json!({"hash": false, "paths": []})).unwrap();
+    assert_eq!(r, json!({"background": true}));
+    crate::lightroom_import::search_other_drives(&mut h.app, &egui::Context::default(), vec![json!(gone)]);
+    h.app.session.open_library(dir.join("Other library"), false).unwrap();
+    crate::lightroom_import::search_other_drives(&mut h.app, &egui::Context::default(), Vec::new());
+    assert!(h.app.other_drives_waiting.is_empty(), "the other library's paths were dropped");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// File ▸ Find Missing Photos on Other Drives searches on a worker and answers with the relink report; a photo
+/// whose file is nowhere stays missing.
+#[test]
+fn find_missing_on_other_drives_reports_what_it_found() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-drives-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 50, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    std::fs::write(dir.join("gone.png"), lightcraft_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Default::default());
+    app.session.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    std::fs::remove_file(dir.join("gone.png")).unwrap();
+    let r = run_item(&mut app, "file.findMissingOnOtherDrives", json!({"wait": true, "hash": false})).unwrap();
+    assert_eq!(r["found"].as_array().map(Vec::len), Some(0), "{r}");
+    assert_eq!(r["missing"].as_u64(), Some(1), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Issue #4652: Show in File Manager reveals the selection, not just the active photo, when the
+/// host selects several files at once. Without `reveal_many` it reveals the active photo.
+#[test]
+fn show_in_finder_reveals_the_selection() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-reveal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let img_one = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 50, 255]);
+    let img_two = lightcraft_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 7 + 40) as u8, (y * 13 + 80) as u8, 200, 255]);
+    let o = lightcraft_engine::export::ExportOptions { format: lightcraft_engine::export::ExportFormat::Png, ..Default::default() };
+    for (name, img) in [("one.png", &img_one), ("two.png", &img_two)] {
+        std::fs::write(dir.join(name), lightcraft_engine::export::encode_image(img, &o).unwrap()).unwrap();
+    }
+    let mut photos = LightcraftApp::new(lightcraft_engine::Session::new().with_fs(), Default::default());
+    photos.session.execute("library.import", &json!({"paths": [dir.to_string_lossy()]})).unwrap();
+    let mut ids: Vec<u64> = photos.session.catalog.photos().map(|p| p.id.0).collect();
+    ids.sort_unstable();
+    assert_eq!(ids.len(), 2);
+    photos.session.execute("library.select", &json!({"ids": ids})).unwrap();
+    // a demo scene has no file to reveal
+    let mut demo = app();
+    assert!(run_item(&mut demo, "app.showInFinder", Value::Null).is_err());
+    assert!(!crate::menus::ui_enabled(&demo, "app.showInFinder"));
+    // several files at once where the host supports it
+    let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured = shown.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    let reveal_thread = std::sync::Arc::new(std::sync::Mutex::new(None::<std::thread::ThreadId>));
+    #[cfg(not(target_arch = "wasm32"))]
+    let reveal_thread_slot = reveal_thread.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    photos.services.reveal_many = Some(std::sync::Arc::new(move |paths: &[String]| {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *reveal_thread_slot.lock().unwrap() = Some(std::thread::current().id());
+        }
+        let _ = started_tx.send(());
+        let _ = release_rx.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
+        captured.lock().unwrap().extend(paths.iter().cloned());
+        Ok(crate::Revealed::All)
+    }));
+    assert!(crate::menus::ui_enabled(&photos, "app.showInFinder"));
+    let ctx = egui::Context::default();
+    #[cfg(not(target_arch = "wasm32"))]
+    let command_thread = std::thread::current().id();
+    let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
+    assert_eq!(r["background"], true, "the reveal runs off the UI thread");
+    started_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the reveal callback started");
+    assert!(photos.session.activity.list().iter().any(|row| row.kind == "revealFiles"), "the reveal shows an activity row while it runs");
+    release_tx.send(()).unwrap();
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let worker = reveal_thread.lock().unwrap().expect("the reveal callback ran");
+        assert_ne!(worker, command_thread, "the reveal must not run on the command's thread");
+    }
+    assert!(!photos.session.activity.list().iter().any(|row| row.kind == "revealFiles"), "the row ends with the task");
+    let mut got = shown.lock().unwrap().clone();
+    got.sort();
+    let mut expected = [dir.join("one.png").to_string_lossy().to_string(), dir.join("two.png").to_string_lossy().to_string()];
+    expected.sort();
+    assert_eq!(got, expected);
+    assert_eq!(r["paths"].as_array().map(Vec::len), Some(2));
+    // without it, the active photo is revealed as before
+    let single = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let one = single.clone();
+    photos.services.reveal_many = None;
+    photos.services.reveal = Some(Box::new(move |p: &str| {
+        one.lock().unwrap().push(p.to_string());
+        Ok(())
+    }));
+    let r = run_item(&mut photos, "app.showInFinder", Value::Null).unwrap();
+    let active_path = match photos.session.active().and_then(|id| photos.session.catalog.photo(id)).map(|p| p.source.clone()) {
+        Some(lightcraft_engine::catalog::Source::File { path }) => path,
+        other => panic!("the active photo has a file: {other:?}"),
+    };
+    assert_eq!(single.lock().unwrap().as_slice(), std::slice::from_ref(&active_path));
+    assert_eq!(r["path"].as_str(), Some(active_path.as_str()));
+    // a reveal that fails after it started (no opener, no file manager) is toasted, not lost
+    photos.services.reveal_many = Some(std::sync::Arc::new(|_: &[String]| Err("opening the folder failed: exit status: 1".to_string())));
+    photos.ui.toast = None;
+    assert!(run_item(&mut photos, "app.showInFinder", Value::Null).is_ok());
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    assert!(photos.ui.toast.as_ref().is_some_and(|t| t.0.contains("opening the folder failed")));
+    // a fallback that opened one folder while photos are elsewhere says so, instead of plain success
+    photos.services.reveal_many =
+        Some(std::sync::Arc::new(|_: &[String]| Ok(crate::Revealed::OneFolder { folder: "/photos/Trip".to_string(), missed: 3 })));
+    photos.ui.toast = None;
+    assert!(run_item(&mut photos, "app.showInFinder", Value::Null).is_ok());
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    let toast = photos.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+    assert!(toast.contains("/photos/Trip") && toast.contains('3'), "the partial reveal is toasted, got {toast:?}");
+    // full success adds no toast
+    photos.services.reveal_many = Some(std::sync::Arc::new(|_: &[String]| Ok(crate::Revealed::All)));
+    photos.ui.toast = None;
+    assert!(run_item(&mut photos, "app.showInFinder", Value::Null).is_ok());
+    assert!(crate::tasks::wait(&mut photos, &ctx, std::time::Duration::from_secs(5)));
+    assert!(photos.ui.toast.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn find_missing_and_locate() {
     let dir = std::env::temp_dir().join(format!("lc-ui-missing-{}", std::process::id()));
@@ -445,7 +713,8 @@ fn find_missing_and_locate() {
 }
 
 // Regression test for #49: the in-window menu headings (File, Edit, ...) sat only egui's default
-// 8 px apart, too close to read or aim at.
+// 8 px apart, too close to read or aim at. The framework bar's titles pad their captions on both
+// sides, so they are targets with room around the caption and no overlap.
 #[test]
 fn in_window_menu_headings_are_spaced_apart() {
     let mut a = app();
@@ -457,7 +726,10 @@ fn in_window_menu_headings_are_spaced_apart() {
     let titles: Vec<_> = ["File", "Edit", "View", "Photo", "Window", "Help"].iter().map(|t| rect(&format!("menu:{t}"))).collect();
     for pair in titles.windows(2) {
         let gap = pair[1].left() - pair[0].right();
-        assert!(gap >= 24.0 - 0.5, "headings {:?} and {:?} are only {gap} px apart", pair[0], pair[1]);
+        assert!(gap >= -0.5, "headings {:?} and {:?} overlap by {} px", pair[0], pair[1], -gap);
+    }
+    for title in &titles {
+        assert!(title.width() >= 30.0 && title.height() >= 20.0, "{title:?} is a target with room around its caption");
     }
 }
 
@@ -591,7 +863,7 @@ fn find_missing_waited_timeout_behavior() {
 
     // Clean up the running task so no worker hangs
     let ctx = app.tasks.repaint.clone().unwrap_or_default();
-    assert!(crate::tasks::wait_for(&mut app, &ctx, "Find Missing Photos", std::time::Duration::from_secs(5)));
+    assert!(crate::tasks::wait_for(&mut app, &ctx, "Find Missing Photos", crate::headless::test_wait(std::time::Duration::from_secs(5))));
     assert!(!app.tasks.is_running("Find Missing Photos"));
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -753,7 +1025,10 @@ fn native_menu_commands_respect_the_blocking_window_policy() {
 
     // A quit/settings notice owns input in the same way.
     h.app.library_problem = None;
-    h.app.notices.push("The settings file could not be read and was reset.".into());
+    h.app.notices.push(crate::panels::notices::Notice::new(
+        crate::panels::notices::SETTINGS_FILE_PROBLEM,
+        "The settings file could not be read and was reset.",
+    ));
     assert_eq!(native_command_policy(&h.app, "app.settings"), NativeCommand::Blocked);
     assert_eq!(run_native_command(&mut h.app, "app.settings", Value::Null), NativeCommand::Blocked);
     assert!(h.app.ui.dialog.is_none(), "Settings must not open behind a notice");
@@ -784,7 +1059,7 @@ fn shortcut_text_orders_mac_modifiers_control_option_shift_command() {
     assert_eq!(shortcut_text("Cmd+Alt+Shift+C", false), "Ctrl+Alt+Shift+C", "other platforms keep the binding as written");
 }
 
-/// Every item of a menu, submenus included.
+/// Every item of a menu, submenus included, in order.
 fn flat(nodes: &[MenuNode]) -> Vec<&MenuNode> {
     nodes
         .iter()
@@ -794,6 +1069,126 @@ fn flat(nodes: &[MenuNode]) -> Vec<&MenuNode> {
             MenuNode::Separator => vec![],
         })
         .collect()
+}
+
+/// The app in each view whose menus differ (grid, loupe with a mask, compare).
+fn apps_in_every_view() -> Vec<LightcraftApp> {
+    [ViewMode::PhotoGrid, ViewMode::Detail, ViewMode::Compare]
+        .into_iter()
+        .map(|v| {
+            let mut a = app();
+            a.ui.view = v;
+            a.ui.right = RightPanel::Masking;
+            a
+        })
+        .collect()
+}
+
+/// Given every command that names a menu, Then the layout gives it a place: a slot in its
+/// menu's [`LAYOUT`] row (one-level path), or a submenu that [`LAYOUT`] or [`SUBMENUS`] places
+/// (two-level path). Nothing lands in an unsorted group at the end.
+#[test]
+fn every_menu_command_has_a_place_in_the_layout() {
+    let placed = |e: &crate::menus::MenuEntry| -> bool {
+        let Some(title) = e.menu.first() else { return true };
+        let top = LAYOUT.iter().filter(|(t, _)| t == title).flat_map(|(_, l)| l.iter().copied());
+        match e.menu.get(1) {
+            None => top.clone().any(|s| s == e.id),
+            Some(sub) => {
+                let nested = SUBMENUS.iter().filter(|(t, _, _)| t == title).flat_map(|(_, _, l)| l.iter().copied());
+                top.chain(nested).any(|s| s.strip_prefix('@') == Some(sub.as_str()))
+            }
+        }
+    };
+    let unplaced: Vec<String> = crate::menus::menu_entries(&app())
+        .into_iter()
+        .filter(|e| !HIDDEN.contains(&e.id.as_str()) && !placed(e))
+        .map(|e| format!("{} ({})", e.id, e.menu.join(" ▸ ")))
+        .collect();
+    assert!(unplaced.is_empty(), "commands without a place in LAYOUT: {unplaced:#?}");
+}
+
+/// Given the grid, the loupe or Compare with library photos selected, When a menu is opened,
+/// Then no command shows up twice in it (with the same parameters), under the same label or
+/// another one. The one repeat on purpose: Export Custom… ends File ▸ Export with Preset with the
+/// Export dialog.
+#[test]
+fn no_menu_offers_the_same_command_twice() {
+    const ON_PURPOSE: &[(&str, &str)] = &[("dialog.export", "Export Custom…")];
+    for a in apps_in_every_view() {
+        for (title, items) in menu_bar(&a) {
+            let mut seen: Vec<(&str, &Value, &str)> = Vec::new();
+            for n in flat(&items) {
+                let MenuNode::Item { id, params, label, .. } = n else { continue };
+                if ON_PURPOSE.contains(&(id.as_str(), label.as_str())) {
+                    continue;
+                }
+                if let Some((_, _, first)) = seen.iter().find(|(i, p, _)| i == id && *p == params) {
+                    panic!("{title} ({:?}): `{id}` {params} twice, as {first:?} and {label:?}", a.ui.view);
+                }
+                seen.push((id, params, label));
+            }
+        }
+    }
+}
+
+/// Given any view, Then every menu fits a laptop screen without scrolling: at most 40 rows,
+/// a separator counting as half a row (about 45 fit on a 14-inch MacBook's screen).
+#[test]
+fn every_menu_fits_a_laptop_screen() {
+    for a in apps_in_every_view() {
+        for (title, items) in menu_bar(&a) {
+            let seps = items.iter().filter(|n| **n == MenuNode::Separator).count();
+            let rows = items.len() - seps;
+            let height = rows as f32 + seps as f32 / 2.0;
+            assert!(height <= 40.0, "{title} ({:?}): {rows} rows and {seps} separators", a.ui.view);
+        }
+    }
+}
+
+/// Given the loupe, When a mask overlay mode or colour is chosen in View ▸ Mask Overlay, Then
+/// it is the one in use and the only one checked; the cycle items stay for their keys.
+#[test]
+fn mask_overlay_menu_lists_modes_and_colors_with_the_current_one_checked() {
+    use lightcraft_engine::pipeline::MaskView;
+    let mut a = app();
+    a.ui.view = ViewMode::Detail;
+    let mask_menu = |a: &LightcraftApp| -> Vec<MenuNode> {
+        let bar = menu_bar(a);
+        let view = &bar.iter().find(|(t, _)| t == "View").expect("View menu").1;
+        view.iter()
+            .find_map(|n| match n {
+                MenuNode::Submenu { label, children, .. } if label == "Mask Overlay" => Some(children.clone()),
+                _ => None,
+            })
+            .expect("View ▸ Mask Overlay")
+    };
+    let checked_of = |kids: &[MenuNode], id: &str| -> Vec<Value> {
+        kids.iter()
+            .filter_map(|n| match n {
+                MenuNode::Item { id: i, params, checked: Some(true), .. } if i == id => Some(params.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let kids = mask_menu(&a);
+    for id in ["view.maskOverlay", "view.maskOverlayAll", "view.maskPins"] {
+        assert!(find(&kids, id).is_some(), "{id} in Mask Overlay");
+    }
+    let modes = kids.iter().filter(|n| matches!(n, MenuNode::Item { id, params, .. } if id == "view.maskOverlayMode" && !params.is_null())).count();
+    assert_eq!(modes, MaskView::ALL.len());
+    let colors = kids.iter().filter(|n| matches!(n, MenuNode::Item { id, params, .. } if id == "view.maskOverlayColor" && !params.is_null())).count();
+    assert_eq!(colors, crate::panels::masking::OVERLAY_COLORS.len());
+    for id in ["view.maskOverlayMode", "view.maskOverlayColor"] {
+        assert!(kids.iter().any(|n| matches!(n, MenuNode::Item { id: i, params, .. } if i == id && params.is_null())), "the cycle item {id} stays");
+        let catalog_path = super::super::ui_commands::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.3);
+        assert_eq!(catalog_path, Some("View>Mask Overlay"), "the command catalog (ui.menu.list) places {id} where the menu does");
+    }
+    run_item(&mut a, "view.maskOverlayMode", json!({"mode": MaskView::WhiteOnBlack.name()})).unwrap();
+    run_item(&mut a, "view.maskOverlayColor", json!({"color": "#28c846"})).unwrap();
+    let kids = mask_menu(&a);
+    assert_eq!(checked_of(&kids, "view.maskOverlayMode"), vec![json!({"mode": MaskView::WhiteOnBlack.name()})]);
+    assert_eq!(checked_of(&kids, "view.maskOverlayColor"), vec![json!({"color": "#28c846"})]);
 }
 
 /// Given the menu bar, Then an item that turns something on or off is named for the thing,
@@ -853,6 +1248,51 @@ fn edit_menu_places_the_select_and_paste_rows_with_their_kin() {
     assert!(!after.iter().any(|n| matches!(n, MenuNode::Item { .. })), "no row follows Settings… but a submenu: {after:?}");
 }
 
+/// Show in Map is present in Photo menu and Window contains a Map submenu with map controls.
+#[test]
+fn show_in_map_and_window_map_menu() {
+    let mut a = app();
+    let bar = menu_bar(&a);
+
+    // Verify photo.showInMap is in Photo menu
+    let photo_nodes = &bar.iter().find(|(title, _)| title == "Photo").unwrap().1;
+    assert!(find(photo_nodes, "photo.showInMap").is_some(), "photo.showInMap must be in Photo menu");
+
+    // Verify @Map is in Window menu and has items
+    let window_nodes = &bar.iter().find(|(title, _)| title == "Window").unwrap().1;
+    assert!(find(window_nodes, "panel.map").is_some(), "panel.map must be in Window>Map");
+    assert!(find(window_nodes, "map.navigator").is_some(), "map.navigator must be in Window>Map");
+    assert!(find(window_nodes, "map.filterBar").is_some(), "map.filterBar must be in Window>Map");
+    assert!(find(window_nodes, "map.legend").is_some(), "map.legend must be in Window>Map");
+    assert!(find(window_nodes, "map.lockMarkers").is_some(), "Lock Markers must be in Window>Map");
+    assert!(find(window_nodes, "map.fit").is_some(), "the Map view's commands must be in Window>Map");
+
+    // Test running map.navigator toggles navigator_open
+    let nav_before = a.ui.map.navigator_open;
+    run_item(&mut a, "map.navigator", Value::Null).unwrap();
+    assert_eq!(a.ui.map.navigator_open, !nav_before);
+
+    // Test running map.filterBar toggles show_filter_bar
+    let bar_before = a.ui.map.show_filter_bar;
+    run_item(&mut a, "map.filterBar", Value::Null).unwrap();
+    assert_eq!(a.ui.map.show_filter_bar, !bar_before);
+
+    // Test running map.legend toggles legend_open
+    let legend_before = a.ui.map.legend_open;
+    run_item(&mut a, "map.legend", Value::Null).unwrap();
+    assert_eq!(a.ui.map.legend_open, !legend_before);
+
+    // Test running map.lock toggles locked
+    let lock_before = a.ui.map.locked;
+    run_item(&mut a, "map.lock", Value::Null).unwrap();
+    assert_eq!(a.ui.map.locked, !lock_before);
+
+    // Test running panel.map switches to ViewMode::Map
+    a.ui.view = ViewMode::PhotoGrid;
+    run_item(&mut a, "panel.map", Value::Null).unwrap();
+    assert_eq!(a.ui.view, ViewMode::Map);
+}
+
 /// The interface language is chosen in Settings ▸ General (one choice per language), so Edit has no
 /// Language submenu of 18 rows. The commands stay: agents and tests still switch language by id.
 #[test]
@@ -868,4 +1308,76 @@ fn edit_menu_has_no_language_submenu_because_settings_has_the_choice() {
     }
     run_item(&mut a, "app.language.german", Value::Null).expect("the command still switches language");
     assert_eq!(a.ui.language, crate::i18n::Locale::De);
+}
+
+/// The View menu's window full screen row: `(label, shortcut, checked)`.
+fn window_full_screen_row(a: &LightcraftApp) -> (String, Option<String>, Option<bool>) {
+    let bar = menu_bar(a);
+    let view = &bar.iter().find(|(title, _)| title == "View").unwrap().1;
+    match find(view, "view.enterFullScreen") {
+        Some(MenuNode::Item { label, shortcut, checked, .. }) => (label.clone(), shortcut.clone(), *checked),
+        other => panic!("View has no Enter Full Screen row: {other:?}"),
+    }
+}
+
+/// Given the macOS menu bar (AppKit's own full-screen row is switched off), Then LightCraft's row
+/// is the only one, reads Exit Full Screen while the window is full screen like every Mac app's,
+/// takes the system key ⌃⌘F, and shows no check mark besides the changing label.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_the_window_full_screen_row_flips_its_label_and_takes_the_system_key() {
+    let mut a = app();
+    a.window_is_fullscreen = false;
+    assert_eq!(window_full_screen_row(&a), ("Enter Full Screen".into(), Some("Ctrl+Cmd+F".into()), None));
+    a.window_is_fullscreen = true;
+    assert_eq!(window_full_screen_row(&a), ("Exit Full Screen".into(), Some("Ctrl+Cmd+F".into()), None));
+}
+
+/// Given a non-English language, When the window is full screen, Then the macOS row's label is the
+/// message key "Exit Full Screen" and the menu shows what that language's catalog has for it, as
+/// for every other row ([`display_item_label`] translates what [`live_label`] returns). The German
+/// text itself comes from storytold/craft-i18n; until it lands the lookup falls back to English.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_the_exit_full_screen_row_is_shown_in_the_users_language() {
+    struct RestoreLanguage(crate::i18n::Locale);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_language(self.0);
+        }
+    }
+    let _restore = RestoreLanguage(crate::i18n::language());
+    let mut a = app();
+    a.window_is_fullscreen = true;
+    let (label, ..) = window_full_screen_row(&a);
+    crate::i18n::set_language(crate::i18n::Locale::De);
+    let shown = display_item_label("view.enterFullScreen", &Value::Null, &label);
+    assert_eq!(shown, crate::i18n::Locale::De.tr("Exit Full Screen"));
+}
+
+/// Given German, Then the window full-screen row's label goes through the translation system
+/// (`display_item_label`) like every other row, on every platform: its "Enter Full Screen" shows
+/// German's catalog entry. This is what the macOS Exit Full Screen label relies on too.
+#[test]
+fn the_window_full_screen_row_is_shown_in_the_users_language() {
+    struct RestoreLanguage(crate::i18n::Locale);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_language(self.0);
+        }
+    }
+    let _restore = RestoreLanguage(crate::i18n::language());
+    crate::i18n::set_language(crate::i18n::Locale::De);
+    let shown = display_item_label("view.enterFullScreen", &Value::Null, "Enter Full Screen");
+    assert_ne!(shown, "Enter Full Screen", "the row's label is translated, not shown as its key");
+}
+
+/// Given the in-window menu of Windows and Linux, Then the row keeps its label, its ⇧Ctrl+F key
+/// and its check mark.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn off_macos_the_window_full_screen_row_keeps_its_label_key_and_check_mark() {
+    let mut a = app();
+    a.window_is_fullscreen = true;
+    assert_eq!(window_full_screen_row(&a), ("Enter Full Screen".into(), Some("Cmd+Shift+F".into()), Some(true)));
 }

@@ -12,7 +12,7 @@
 
 use egui::{Color32, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2};
 use lightcraft_engine::import::{
-    ImportCandidate, ImportUprightMode, ImportWarning, ImportWarningCode, ScanInput, ScanOutput, ScanProgress, scan_with,
+    ImportCandidate, ImportUprightMode, ImportWarning, ImportWarningCode, MissingDate, ScanInput, ScanOutput, ScanProgress, scan_with,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,10 +21,12 @@ use std::sync::atomic::Ordering;
 use crate::LightcraftApp;
 use crate::render::Slot;
 use crate::theme::Tokens;
-use crate::widgets::register;
 
 mod body;
+mod controls;
 mod scan;
+#[cfg(test)]
+mod sdk_tests;
 mod tags;
 mod task;
 
@@ -35,9 +37,9 @@ pub(crate) use body::scan_note;
 #[cfg(test)]
 pub(crate) use body::thumb_edge;
 #[cfg(test)]
-use body::{DEFAULT_BELOW_GRID, badge_rect, dup_counts};
+use body::{DEFAULT_BELOW_GRID, badge_rect, candidate_tip, dup_counts};
 pub use body::{DEFAULT_FOLDER_TEMPLATE, body, example_destination, source_summary};
-pub(crate) use body::{DIALOG_SIZE, THUMB_SIZE_DEFAULT, note_dialog_bottom, thumb_size};
+pub(crate) use body::{DIALOG_SIZE, THUMB_SIZE_DEFAULT, note_body_room, note_dialog_bottom, thumb_size};
 #[cfg(test)]
 use body::{RECIPE_CONTROLS, note_recipe_value};
 pub(crate) use scan::StoppingScans;
@@ -46,8 +48,46 @@ pub(crate) use scan::cards_seen;
 #[cfg(test)]
 pub(crate) use scan::{HELD_RESOLVES, ScanEnd, scan_by_hand, stall_scan, stall_scan_of};
 pub use scan::{ScanTask, browse, open, poll_scan, running};
-pub(crate) use tags::{tag_field_width, tag_help, tag_toggle, unknown_tags_warning};
+#[cfg(test)]
+pub(crate) use tags::tag_toggle;
+pub(crate) use tags::{insert_at_cursor, tag_help, template_field, unknown_tags_warning};
+pub(crate) use task::AutoRetries;
 pub use task::{ImportTask, start, start_paths, tick};
+
+/// The review and the watched folder offer the same layouts and fallback choices.
+pub(super) fn organize_picker(ui: &mut egui::Ui, id: &str, key: &str) -> Option<String> {
+    let opts = [
+        ("date", "By day (YYYY/YYYY-MM-DD)"),
+        ("month", "By month (YYYY/YYYY-MM)"),
+        ("yearMonth", "By month (YYYY-MM)"),
+        ("flat", "Into one folder"),
+        ("custom", "Custom template…"),
+    ];
+    controls::select(ui, id, "Organize into", if key.is_empty() { "date" } else { key }, &opts, true)
+}
+
+pub(super) fn missing_date_picker(ui: &mut egui::Ui, id: &str, current: MissingDate) -> Option<MissingDate> {
+    let choices = [("file", "Use file date"), ("unknown", "Unknown Date folder"), ("zero", "0000-00 folder")];
+    let key = match current {
+        MissingDate::File => "file",
+        MissingDate::Unknown => "unknown",
+        MissingDate::Zero => "zero",
+    };
+    controls::select(ui, id, "No capture date", key, &choices, true).map(|key| match key.as_str() {
+        "unknown" => MissingDate::Unknown,
+        "zero" => MissingDate::Zero,
+        _ => MissingDate::File,
+    })
+}
+
+pub(super) fn folder_param(template: &str) -> Result<String, String> {
+    let t = template.trim();
+    if let Some(e) = lightcraft_engine::rename::folder_template_error(t) {
+        return Err(e);
+    }
+    // A plain folder name ("Imports") is a one-level template too.
+    Ok(if t.contains(['{', '/', '\\']) { t.to_string() } else { format!("{t}/") })
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -77,16 +117,23 @@ pub struct ImportDialog {
     pub keywords: String,
     /// Copy: destination folder ("" = the library's Originals/).
     pub destination: String,
-    /// Copy: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or `custom` ([`ImportDialog::folder_template`]).
+    /// Copy: `date` (YYYY/YYYY-MM-DD), `month`, `yearMonth`, `flat` or `custom` ([`ImportDialog::folder_template`]).
     pub organize: String,
+    pub missing_date: MissingDate,
     /// Copy, `custom`: the folder template, e.g. `{date:%Y}/{date:%Y%m%d}`.
     pub folder_template: String,
+    /// The event for this review only, never part of a saved template.
+    #[serde(skip)]
+    pub event: String,
     /// Copy: file-name template for the copies ("" = keep the names).
     pub rename: String,
     /// Metadata preset name ("" = none).
     pub metadata_preset: String,
     /// Copy: raws are copied as DNG.
     pub dng: bool,
+    /// Copy or Move: a backup folder ("" = none) that gets a verified copy of each file, under the
+    /// same folders and name as in the destination (the `backup` param of `library.import`).
+    pub backup: String,
     /// Per candidate: the library already has it in Recently Deleted ([`ImportDialog::set_trashed`]).
     pub trashed: Vec<bool>,
     /// What to do with those: `restore` (the default: the photo comes back with its edits), `fresh`
@@ -97,6 +144,8 @@ pub struct ImportDialog {
     pub scan_limited: bool,
     /// Folders the scan couldn't list ([`ScanOutput::unreadable`]).
     pub unreadable: usize,
+    /// Links whose targets the scan could not inspect.
+    pub inaccessible: usize,
     /// Files in the scanned folders that are not a supported photo type, XMP sidecars not counted
     /// ([`ScanOutput::unsupported`]).
     pub unsupported: usize,
@@ -127,7 +176,7 @@ fn file_type(c: &ImportCandidate) -> String {
 
 impl ImportDialog {
     pub fn new(candidates: Vec<ImportCandidate>) -> Self {
-        let checked = candidates.iter().map(|c| c.duplicate.is_none() && c.error.is_none()).collect();
+        let checked = candidates.iter().map(|c| c.duplicate.is_none() && c.error.is_none() && c.restore_refused.is_none()).collect();
         ImportDialog { candidates, checked, on_deleted: "restore".into(), ..Default::default() }
     }
 
@@ -150,10 +199,52 @@ impl ImportDialog {
             }
         }
     }
+    /// Candidate `i` is a file whose photo is only browsed (Local): the scan offers it (it isn't in the
+    /// library). Importing it brings that record into the library where
+    /// the file is, whatever the transfer mode.
+    pub fn is_browsed(&self, i: usize) -> bool {
+        self.candidates.get(i).is_some_and(|c| c.error.is_none() && c.duplicate.is_none() && c.local)
+    }
     /// Candidate `i` can be checked: a readable file the library doesn't have, or one whose photo
-    /// is in Recently Deleted — even with "Leave them", a click picks it (issue #1285).
+    /// is in Recently Deleted — even with "Leave them", a click picks it (issue #1285). A browsed
+    /// photo can't be copied or moved: the engine would add it in place, so copying leaves it out
+    /// (and brings in its first twin instead, [`ImportDialog::is_copy_twin`]).
     pub fn importable(&self, i: usize) -> bool {
         self.candidates.get(i).is_some_and(|c| c.error.is_none() && (c.duplicate.is_none() || self.is_trashed(i)))
+            && self.restore_refused(i).is_none()
+            && !(self.copy && self.candidates.get(i).is_some_and(|c| c.local))
+            || self.is_copy_twin(i)
+    }
+    /// Why candidate `i` cannot be restored, when the choice for the deleted photos restores them (anything
+    /// but "Import as new", which does not need the file verified as the deleted photo's own).
+    pub fn restore_refused(&self, i: usize) -> Option<&str> {
+        self.candidates.get(i).and_then(|c| c.restore_refused.as_deref()).filter(|_| self.is_trashed(i) && self.on_deleted != "fresh")
+    }
+    /// Copying leaves a browsed photo out, so a file with the same bytes that no library photo has
+    /// is what brings that content in: candidate `i` is that file (the scan names the browsed photo
+    /// it stands in for, `browsed_twin`, on the first one only).
+    pub fn is_copy_twin(&self, i: usize) -> bool {
+        self.copy
+            && self.candidates.get(i).is_some_and(|c| {
+                c.browsed_twin.is_some() && !c.local && c.error.is_none() && c.duplicate.as_deref() == Some("content") && c.existing.is_none()
+            })
+    }
+    /// Choose how the files are brought in. Switching to copying offers the file that stands in for
+    /// a browsed photo ([`ImportDialog::is_copy_twin`]), checked; switching to adding in place takes
+    /// it away again.
+    pub fn set_transfer(&mut self, copy: bool, move_files: bool) {
+        let switched = copy != self.copy;
+        self.copy = copy;
+        self.move_files = copy && move_files;
+        for i in (0..self.candidates.len()).filter(|_| switched) {
+            if self.candidates[i].browsed_twin.is_some() && !self.candidates[i].local {
+                // (a dialog read back may hold fewer check marks than candidates)
+                let twin = self.is_copy_twin(i);
+                if let Some(checked) = self.checked.get_mut(i) {
+                    *checked = twin;
+                }
+            }
+        }
     }
     /// Candidate `i` is checked by Check All and the file type toggles: with "Leave them", a file in
     /// Recently Deleted is only checked by hand.
@@ -170,7 +261,7 @@ impl ImportDialog {
     }
     /// Any file of type `ty` is checked.
     pub fn type_checked(&self, ty: &str) -> bool {
-        self.candidates.iter().zip(&self.checked).any(|(c, on)| *on && file_type(c) == ty)
+        self.candidates.iter().zip(&self.checked).enumerate().any(|(i, (c, on))| *on && self.importable(i) && file_type(c) == ty)
     }
     /// Check (the importable ones) or uncheck every file of type `ty`: the raws only, say, and not
     /// the JPEGs kept beside them (issue #344).
@@ -198,6 +289,15 @@ impl ImportDialog {
                 && let Some(c) = self.checked.get_mut(i)
             {
                 *c = !choice.is_empty();
+            }
+        }
+        // a file a restore would refuse is importable only as new: its check follows the choice
+        for i in 0..self.candidates.len() {
+            if self.is_trashed(i) && self.candidates[i].restore_refused.is_some() {
+                let on = self.checked_by_default(i);
+                if let Some(c) = self.checked.get_mut(i) {
+                    *c = on;
+                }
             }
         }
     }
@@ -235,21 +335,36 @@ impl ImportDialog {
             .map(|(_, (c, _))| c.path.clone())
             .collect()
     }
+    fn needs_event(&self) -> bool {
+        self.copy
+            && (lightcraft_engine::import::uses_event(&self.rename)
+                || self.organize == "custom" && lightcraft_engine::import::uses_event(&self.folder_template))
+    }
+
     /// The `organize` param of `library.import` (`None` = the default, by day); an unusable
     /// custom folder template is an error.
     pub fn organize_param(&self) -> Result<Option<String>, String> {
         match self.organize.as_str() {
             "" => Ok(None),
-            "custom" => {
-                let t = self.folder_template.trim();
-                if let Some(e) = lightcraft_engine::rename::folder_template_error(t) {
-                    return Err(e);
-                }
-                // a plain folder name ("Imports") is a one-level template too
-                Ok(Some(if t.contains(['{', '/', '\\']) { t.to_string() } else { format!("{t}/") }))
-            }
+            "custom" => folder_param(&self.folder_template).map(Some),
             o => Ok(Some(o.to_string())),
         }
+    }
+    /// Importing checked candidate `i` as it stands joins the library with the browsed record it
+    /// names, as the engine's `Promote` does: a browsed file the library doesn't have, or one whose
+    /// content is in Recently Deleted under "Import as new" (which replaces the trashed photo).
+    /// "Restore them" brings the trashed photo back instead and "Leave them" skips the file.
+    fn promotes_browsed(&self, i: usize) -> bool {
+        !self.copy
+            && self.checked.get(i).copied().unwrap_or(false)
+            && self.candidates.get(i).is_some_and(|c| c.local && c.error.is_none())
+            && (self.is_browsed(i) || (self.is_trashed(i) && self.on_deleted == "fresh"))
+    }
+    /// Keywords or a preset are set while a checked browsed photo would join the library as it is:
+    /// the engine applies them to new files only, so the review says so.
+    fn options_skip_browsed(&self) -> bool {
+        let has_options = !self.keywords().is_empty() || !self.preset.is_empty() || !self.metadata_preset.is_empty();
+        has_options && (0..self.candidates.len()).any(|i| self.promotes_browsed(i))
     }
     fn keywords(&self) -> Vec<String> {
         self.keywords.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).collect()
@@ -292,6 +407,160 @@ mod tests {
         assert!(err.contains("can't end in “*”"), "{err}");
         assert_eq!(app.session.catalog.albums().count(), albums, "no album was created");
         assert!(app.import.is_none());
+    }
+
+    /// A file whose photo is only browsed (Local) comes from the scan as an ordinary candidate that
+    /// still names its record: offered when adding in place; copying or moving would not copy it
+    /// (the engine adds it where it is), so there it counts as already in the library.
+    #[test]
+    fn a_browsed_photo_is_importable_only_when_adding_in_place() {
+        let mut d = dialog();
+        d.candidates[5].local = true;
+        assert!(d.is_browsed(5) && d.importable(5));
+        assert_eq!(dup_counts(&d), (0, 1, 0), "adding in place: not skipped");
+        d.copy = true;
+        assert!(!d.importable(5), "copying leaves it where it is");
+        assert!(!d.selected_paths().contains(&"img5.jpg".to_string()));
+        assert_eq!(dup_counts(&d), (1, 1, 0));
+        assert!(!d.is_browsed(3), "a duplicate isn't browsed");
+        // its library twin is in Recently Deleted: still offered in place ("Import as new" brings it in), never copied
+        d.copy = false;
+        d.candidates[4].local = true;
+        d.candidates[4].duplicate = Some("content".into());
+        d.set_trashed(vec![false, false, false, false, true, false]);
+        assert!(d.importable(4));
+        d.copy = true;
+        assert!(!d.importable(4), "copying would add it where it is");
+    }
+
+    /// a.png and b.png are browsed copies of one content, c.png and d.png new files with it; the scan
+    /// names a.png on c.png only (as in `twins_of_a_browsed_photo_are_copies_in_the_source_not_library_duplicates`).
+    fn browsed_twins() -> ImportDialog {
+        let a = ImportCandidate { path: "a.png".into(), local: true, existing: Some(1), ..Default::default() };
+        let twin = |path: &str, local: bool, stands_in: bool| ImportCandidate {
+            path: path.into(),
+            local,
+            duplicate: Some("content".into()),
+            browsed_twin: stands_in.then(|| "a.png".into()),
+            ..Default::default()
+        };
+        ImportDialog::new(vec![a, twin("b.png", true, false), twin("c.png", false, true), twin("d.png", false, false)])
+    }
+
+    /// Adding in place the browsed photo is the one brought in and its twins are copies in the
+    /// source, not photos the library has.
+    #[test]
+    fn twins_of_a_browsed_photo_are_copies_in_the_source_not_in_the_library() {
+        let d = browsed_twins();
+        assert_eq!(d.selected_paths(), ["a.png"]);
+        assert_eq!(dup_counts(&d), (0, 3, 0), "three identical copies, none already in the library");
+    }
+
+    /// Copying leaves the browsed photo out (the engine would add it where it is), so the first
+    /// twin that is a file of its own is what copying brings in: the content isn't in the library.
+    #[test]
+    fn copying_brings_in_the_first_twin_of_a_browsed_photo() {
+        let mut d = browsed_twins();
+        d.copy = true;
+        assert!(!d.importable(0) && !d.importable(1), "browsed photos are not copied");
+        assert!(d.importable(2), "the first copy that is a file of its own is");
+        assert!(!d.importable(3), "the next one is a copy of it");
+        d.checked[2] = true;
+        assert_eq!(d.selected_paths(), ["c.png"]);
+        assert_eq!(dup_counts(&d), (1, 2, 0), "a (browsed) counts as there already; b and d are copies; c is offered");
+        // back in place: it is a copy again
+        d.copy = false;
+        assert!(!d.importable(2));
+        assert_eq!(d.selected_paths(), ["a.png"]);
+    }
+
+    /// Switching to Copy checks the twin that copying brings in, and switching back unchecks it.
+    #[test]
+    fn switching_the_transfer_checks_the_twin_that_copying_brings_in() {
+        let mut d = browsed_twins();
+        d.set_transfer(true, false);
+        assert_eq!(d.selected_paths(), ["c.png"]);
+        d.set_transfer(false, false);
+        assert_eq!(d.selected_paths(), ["a.png"]);
+        assert!(!d.checked[2]);
+    }
+
+    /// Choosing the transfer already chosen doesn't undo what was checked by hand.
+    #[test]
+    fn choosing_the_transfer_again_keeps_a_manual_uncheck() {
+        let mut d = browsed_twins();
+        d.set_transfer(true, false);
+        d.checked[2] = false;
+        d.set_transfer(true, true);
+        assert!(d.selected_paths().is_empty(), "Move after Copy keeps the choice");
+    }
+
+    /// A file type's toggle is on only for files that can be imported now.
+    #[test]
+    fn a_file_type_toggle_ignores_browsed_photos_that_copying_cannot_import() {
+        let mut c = ImportCandidate { path: "a.png".into(), local: true, ..Default::default() };
+        c.format = "PNG".into();
+        let mut d = ImportDialog::new(vec![c]);
+        d.copy = true;
+        assert!(!d.type_checked("PNG"));
+        d.copy = false;
+        assert!(d.type_checked("PNG"));
+    }
+
+    /// The review warns that keywords and presets skip a browsed photo only when it matters.
+    #[test]
+    fn keywords_and_presets_are_flagged_only_when_a_browsed_photo_would_skip_them() {
+        let c = ImportCandidate { path: "a.png".into(), local: true, ..Default::default() };
+        let mut d = ImportDialog::new(vec![c]);
+        assert!(!d.options_skip_browsed(), "nothing set, nothing to skip");
+        d.keywords = "beach".into();
+        assert!(d.options_skip_browsed());
+        d.checked[0] = false;
+        assert!(!d.options_skip_browsed(), "unchecked: not imported anyway");
+        d.checked[0] = true;
+        d.copy = true;
+        assert!(!d.options_skip_browsed(), "copying doesn't offer it");
+    }
+
+    /// A browsed photo whose content is in Recently Deleted is promoted only by "Import as new" (the
+    /// engine's `Fresh`, which purges the trashed twin); "Restore them" brings the trashed photo back
+    /// and "Leave them" skips the file, so neither imports the browsed record and the notice stays off.
+    /// A deleted DNG photo's changed file can't be restored, but "Import as new" does not need it verified.
+    #[test]
+    fn a_file_a_restore_would_refuse_is_importable_only_as_new() {
+        let c = ImportCandidate {
+            path: "a.dng".into(),
+            existing: Some(7),
+            restore_refused: Some("this DNG could not be verified as the deleted photo's original".into()),
+            ..Default::default()
+        };
+        let mut d = ImportDialog::new(vec![c]);
+        d.set_trashed(vec![true]);
+        assert!(!d.importable(0) && !d.checked[0] && d.restore_refused(0).is_some(), "Restore refuses it");
+        d.click(0, false);
+        assert!(!d.checked[0] && d.selected_paths().is_empty(), "it can't be picked");
+        d.set_on_deleted("fresh");
+        assert!(d.importable(0) && d.checked[0] && d.restore_refused(0).is_none(), "as new it is checked");
+        assert_eq!(d.selected_paths(), ["a.dng"]);
+        d.set_on_deleted("restore");
+        assert!(!d.importable(0) && !d.checked[0] && d.selected_paths().is_empty());
+    }
+
+    #[test]
+    fn the_notice_follows_the_engines_promotion_of_a_browsed_photo_with_a_trashed_twin() {
+        let c = ImportCandidate { path: "a.png".into(), local: true, duplicate: Some("content".into()), existing: Some(7), ..Default::default() };
+        let mut d = ImportDialog::new(vec![c]);
+        d.set_trashed(vec![true]);
+        d.keywords = "beach".into();
+        d.set_on_deleted("restore");
+        assert!(d.checked[0] && !d.options_skip_browsed(), "Restore brings the trashed photo back, not the browsed one");
+        d.set_on_deleted("fresh");
+        assert!(d.checked[0] && d.options_skip_browsed(), "Import as new promotes the browsed record without the keywords");
+        d.set_on_deleted("");
+        assert!(!d.checked[0] && !d.options_skip_browsed(), "Leave them: unchecked");
+        d.set_on_deleted("fresh");
+        d.copy = true;
+        assert!(!d.options_skip_browsed(), "copying doesn't offer it");
     }
 
     /// Identical copies inside the source folder are not "already in the library" (a fresh library
@@ -399,6 +668,25 @@ mod tests {
         assert!(!long.intersects(cb), "{long:?} covers {cb:?}");
         assert_eq!(long.right(), img.right() - 4.0);
         assert!(img.contains_rect(long));
+    }
+
+    /// An unreadable file's tooltip starts with the scan error, where no long path can push it off the window (egui
+    /// tooltips don't scroll); a readable one has no error line (issue #3342).
+    #[test]
+    fn an_unreadable_cell_tooltip_says_why() {
+        let ok = ImportCandidate { path: "a.ARW".into(), format: "ARW".into(), file_size: 2_500_000, ..Default::default() };
+        assert_eq!(candidate_tip(&ok), "a.ARW\n0 × 0 · ARW · 2.5 MB");
+        let bad = ImportCandidate { error: Some(" Permission denied (os error 13)\n".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&bad), "Permission denied (os error 13)\na.ARW\n0 × 0 · ARW · 2.5 MB");
+        let deep = ImportCandidate { path: "folder/".repeat(600) + "a.ARW", ..bad.clone() };
+        assert_eq!(candidate_tip(&deep).lines().next(), Some("Permission denied (os error 13)"));
+        // the scan's `{path}: {reason}`: the tooltip has the path already
+        let with_path = ImportCandidate { error: Some("a.ARW: Permission denied (os error 13)".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&with_path), candidate_tip(&bad));
+        let other = ImportCandidate { error: Some("b.ARW: Permission denied".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&other).lines().next(), Some("b.ARW: Permission denied"));
+        let blank = ImportCandidate { error: Some("  ".into()), ..ok.clone() };
+        assert_eq!(candidate_tip(&blank), candidate_tip(&ok));
     }
 
     #[test]
