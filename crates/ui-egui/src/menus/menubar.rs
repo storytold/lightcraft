@@ -674,8 +674,9 @@ fn live_label(app: &LightcraftApp, id: &str, label: &str) -> String {
 /// The parameterized submenus.
 /// The params of Build Standard-Sized Previews: automatic builds at the standard 2560 px (not the engine's
 /// 2048 px minimum, so a typical fit view needn't render again), or as big as the loupe on this screen shows
-/// photos when that is more; a chosen limit is used as is. The background preparation builds at the same size
-/// ([`crate::state::AppSettings::standard_build_edge`]), so this build skips what it made (#3947).
+/// photos when that is more; a chosen limit is used as is. The background preparation builds at least at the same
+/// size ([`crate::state::AppSettings::standard_build_edge`], on Automatic rounded up to the next 512 px step so a
+/// resize finds its previews), so this build skips what it made (#3947).
 pub(crate) fn standard_build_params(settings: &crate::state::AppSettings, loupe_edge: usize) -> Value {
     json!({"size": "standard", "edge": settings.standard_build_edge(loupe_edge)})
 }

@@ -2586,6 +2586,8 @@ fn cube_profiles_follow_a_moved_library() {
     s.execute("library.select", &json!({"ids": [photo.0]})).unwrap();
     let err = s.execute("develop.profile", &json!({"id": id})).unwrap_err();
     assert!(err.to_string().contains("missing or damaged"), "{err}");
+    let reported = s.execute("develop.get", &json!({"id": photo.0})).unwrap()["profile"].clone();
+    assert!(reported["id"] == id.as_str() && reported["missing"] == true, "the photo that uses it reports it missing: {reported}");
     drop(s);
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&new);
@@ -4264,13 +4266,13 @@ impl SmartLookCase {
     fn new(format: &str) -> Self {
         let src = temp_dir(&format!("smartlook-src-{format}"));
         let lib = temp_dir(&format!("smartlook-lib-{format}"));
-        write_png(&src.join("a.png"), 3);
+        std::fs::write(src.join("a.dng"), crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
         write_png(&src.join("b.png"), 9);
         let mut session = Session::new().with_fs();
         session.open_library(&lib, false).unwrap();
-        session.execute("library.import", &json!({"paths": [src.join("a.png").to_string_lossy(), src.join("b.png").to_string_lossy()]})).unwrap();
+        session.execute("library.import", &json!({"paths": [src.join("a.dng").to_string_lossy(), src.join("b.png").to_string_lossy()]})).unwrap();
         let find = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
-        let (id, png_id) = (find(&session, "a.png"), find(&session, "b.png"));
+        let (id, png_id) = (find(&session, "a.dng"), find(&session, "b.png"));
         // `a` stands for a raw that takes the per-file camera look (the test loader decodes its pixels)
         let mut raw = (**session.catalog.photo(id).unwrap()).clone();
         raw.format = format.into();
@@ -4479,50 +4481,30 @@ fn a_stale_refresh_never_rebuilds_a_proxy_from_itself() {
 #[test]
 fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let src = temp_dir("smartsource-src");
-    let lib = temp_dir("smartsource-lib");
-    for (name, seed) in [("a.png", 3), ("b.png", 9), ("c.png", 5)] {
-        write_png(&src.join(name), seed);
-    }
-    let mut s = Session::new().with_fs();
-    s.open_library(&lib, false).unwrap();
-    let paths: Vec<String> = ["a.png", "b.png", "c.png"].iter().map(|n| src.join(n).to_string_lossy().to_string()).collect();
-    s.execute("library.import", &json!({ "paths": paths })).unwrap();
-    let find = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
-    let (arw, dng, png) = (find(&s, "a.png"), find(&s, "b.png"), find(&s, "c.png"));
-    // `a` and `b` stand for raws (the test loader decodes their pixels): an ARW (fitted look) and a DNG (none)
-    for (id, format) in [(arw, "ARW"), (dng, "DNG")] {
-        let mut raw = (**s.catalog.photo(id).unwrap()).clone();
-        raw.format = format.into();
-        raw.kind = lightcraft_catalog::MediaKind::Raw;
-        s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
-        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(raw) }).unwrap();
-    }
-    let photo = |s: &Session, id| s.catalog.photo(id).unwrap().clone();
-    assert!(photo(&s, arw).fitted_look() && !photo(&s, dng).fitted_look() && photo(&s, dng).develops_raw() && !photo(&s, png).develops_raw());
-    s.execute("library.select", &json!({"ids": [arw.0, dng.0, png.0], "active": arw.0})).unwrap();
-    let dir = s.media.smart_dir.clone().unwrap();
-    let file = |s: &Session, id| crate::smart::sharded_file_path(&dir, &photo(s, id));
-    let (arw_file, dng_file, png_file) = (file(&s, arw), file(&s, dng), file(&s, png));
+    let mut fixture = SmartFixture::new("smartsource");
+    let s = &mut fixture.s;
+    let dir = &fixture.dir;
+    let [arw, dng, png] = fixture.ids;
+    let [arw_file, dng_file, png_file] = &fixture.files;
+    let photo = |id| s.catalog.photo(id).unwrap();
+    assert!(photo(arw).fitted_look() && !photo(dng).fitted_look() && photo(dng).develops_raw() && !photo(png).develops_raw());
     let calls = std::sync::Arc::new(AtomicUsize::new(0));
     let plain = s.media.file_loader.clone().unwrap();
     s.media.file_loader = Some(look_loader(plain, test_tone(1.5), calls.clone()));
-    let r = s.execute("library.smartPreviews", &json!({})).unwrap();
-    assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(3), Some(0)), "{r}");
-    for f in [&arw_file, &dng_file, &png_file] {
+    for f in [arw_file, dng_file, png_file] {
         assert_eq!(smart_header(f)["source_version"], json!(crate::smart::SOURCE_VERSION), "the writer stamps the decode version");
         assert!(!crate::smart::source_stale(f));
     }
 
     // proxies from before the field: the raws' are rebuilt from their originals, the PNG's is left as it is
-    for f in [&arw_file, &dng_file, &png_file] {
+    for f in [arw_file, dng_file, png_file] {
         edit_smart_header(f, |h| {
             h.as_object_mut().unwrap().remove("source_version");
         });
         assert!(crate::smart::source_stale(f), "no field = version 0");
         assert!(!crate::smart::is_stale(f), "the look is current");
     }
-    let png_bytes = std::fs::read(&png_file).unwrap();
+    let png_bytes = std::fs::read(png_file).unwrap();
     for id in [arw, dng, png] {
         s.media.forget(id);
     }
@@ -4530,28 +4512,28 @@ fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
     let r = s.execute("library.smartPreviews", &json!({})).unwrap();
     assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(3), Some(2)), "{r}");
     assert_eq!(calls.load(Ordering::SeqCst), 2, "only the raws' originals are read");
-    assert!(!crate::smart::source_stale(&arw_file) && !crate::smart::source_stale(&dng_file));
-    assert!(std::fs::read(&png_file).unwrap() == png_bytes, "a PNG's proxy is never rebuilt for the raw decode");
+    assert!(!crate::smart::source_stale(arw_file) && !crate::smart::source_stale(dng_file));
+    assert!(std::fs::read(png_file).unwrap() == png_bytes, "a PNG's proxy is never rebuilt for the raw decode");
 
     // the opening scan: a folder not checked at this decode version looks at the raws once, whatever their look
-    for f in [&arw_file, &dng_file] {
+    for f in [arw_file, dng_file] {
         edit_smart_header(f, |h| h["source_version"] = json!(0));
     }
-    crate::smart::mark_look_checked(&dir).unwrap();
+    crate::smart::mark_look_checked(dir).unwrap();
+    std::fs::write(dir.join("source-version"), format!("{}\n", crate::smart::SOURCE_VERSION)).unwrap();
+    assert!(!crate::smart::source_checked(dir), "a pre-migration folder still needs the ORF layout check");
     std::fs::write(dir.join("source-version"), b"0\n").unwrap();
-    assert!(crate::smart::look_checked(&dir) && !crate::smart::source_checked(&dir));
+    assert!(crate::smart::look_checked(dir) && !crate::smart::source_checked(dir));
     for id in [arw, dng, png] {
         s.media.forget(id);
     }
     calls.store(0, Ordering::SeqCst);
-    crate::cmd::previews::refresh_stale_smart_previews(&mut s).unwrap().join().unwrap();
+    crate::cmd::previews::refresh_stale_smart_previews(s).unwrap().join().unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 2, "the two raws");
-    assert!(!crate::smart::source_stale(&arw_file) && !crate::smart::source_stale(&dng_file));
-    assert!(std::fs::read(&png_file).unwrap() == png_bytes);
-    assert!(crate::smart::source_checked(&dir) && crate::smart::look_checked(&dir));
-    assert!(crate::cmd::previews::refresh_stale_smart_previews(&mut s).is_none(), "once per version");
-    let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
+    assert!(!crate::smart::source_stale(arw_file) && !crate::smart::source_stale(dng_file));
+    assert!(std::fs::read(png_file).unwrap() == png_bytes);
+    assert!(crate::smart::source_checked(dir) && crate::smart::look_checked(dir));
+    assert!(crate::cmd::previews::refresh_stale_smart_previews(s).is_none(), "once per version");
 }
 
 /// Opening refresh used `origin_ref`, which hard-codes `outliers: false`. A raw with Remove Hot
@@ -4560,16 +4542,14 @@ fn smart_previews_of_raws_from_an_older_decode_are_refreshed() {
 #[test]
 fn refresh_of_a_raw_with_remove_hot_pixels_on_keeps_the_correction() {
     use std::sync::{Arc, Mutex};
-    let src = temp_dir("smarthot-src");
-    let lib = temp_dir("smarthot-lib");
-    write_png(&src.join("a.png"), 3);
+    let storage = super::TestDir::new("smarthot");
+    let raw_path = storage.join("a.dng");
+    std::fs::write(&raw_path, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
     let mut s = Session::new().with_fs();
-    s.open_library(&lib, false).unwrap();
-    s.execute("library.import", &json!({"paths": [src.join("a.png").to_string_lossy()]})).unwrap();
+    s.open_library(storage.join("lib"), false).unwrap();
+    s.execute("library.import", &json!({"paths": [raw_path.to_string_lossy()]})).unwrap();
     let id = s.active().unwrap();
     let mut raw = (**s.catalog.photo(id).unwrap()).clone();
-    raw.format = "ARW".into();
-    raw.kind = lightcraft_catalog::MediaKind::Raw;
     let mut develop = (*raw.develop).clone();
     develop.detail.nr_outliers = true;
     raw.develop = std::sync::Arc::new(develop);
@@ -4597,8 +4577,6 @@ fn refresh_of_a_raw_with_remove_hot_pixels_on_keeps_the_correction() {
     assert!(!seen.is_empty(), "the original was read");
     assert!(seen.iter().all(|&o| o), "refresh decoded with Remove Hot Pixels on: {seen:?}");
     assert!(!crate::smart::source_stale(&file));
-    let _ = std::fs::remove_dir_all(&src);
-    let _ = std::fs::remove_dir_all(&lib);
 }
 
 /// Build Smart Previews used to take a cached proxy source (no camera profile) as a profile match
@@ -4646,49 +4624,43 @@ fn build_smart_previews_refreshes_a_stale_proxy_once_the_original_is_back() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
-/// A library with an ARW (fitted look), a DNG (none) and a PNG (the test loader decodes PNG pixels for the raws),
-/// all three with current smart previews; the loader counts the originals it reads.
+/// Two synthetic raws (one with a fitted look) and a PNG with current smart previews.
 struct SmartFixture {
     s: Session,
-    src: std::path::PathBuf,
-    lib: std::path::PathBuf,
-    dir: std::path::PathBuf,
-    files: [std::path::PathBuf; 3],
+    _storage: super::TestDir,
+    dir: PathBuf,
+    files: [PathBuf; 3],
+    ids: [PhotoId; 3],
 }
 
 impl SmartFixture {
     fn new(tag: &str) -> SmartFixture {
-        let src = temp_dir(&format!("{tag}-src"));
-        let lib = temp_dir(&format!("{tag}-lib"));
-        for (name, seed) in [("a.png", 3), ("b.png", 9), ("c.png", 5)] {
-            write_png(&src.join(name), seed);
+        let storage = super::TestDir::new(tag);
+        let src = storage.join("src");
+        std::fs::create_dir(&src).unwrap();
+        for name in ["a.dng", "b.dng"] {
+            let metadata = lightcraft_meta::Metadata { model: Some(name.into()), ..Default::default() };
+            std::fs::write(src.join(name), crate::tests_xmp::synthetic_dng_with(None, metadata)).unwrap();
         }
+        write_png(&src.join("c.png"), 5);
         let mut s = Session::new().with_fs();
-        s.open_library(&lib, false).unwrap();
-        let paths: Vec<String> = ["a.png", "b.png", "c.png"].iter().map(|n| src.join(n).to_string_lossy().to_string()).collect();
+        s.open_library(storage.join("lib"), false).unwrap();
+        let names = ["a.dng", "b.dng", "c.png"];
+        let paths = names.map(|name| src.join(name).to_string_lossy().into_owned());
         s.execute("library.import", &json!({ "paths": paths })).unwrap();
-        let find = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
-        let ids = [find(&s, "a.png"), find(&s, "b.png"), find(&s, "c.png")];
-        for (id, format) in [(ids[0], "ARW"), (ids[1], "DNG")] {
-            let mut raw = (**s.catalog.photo(id).unwrap()).clone();
-            raw.format = format.into();
-            raw.kind = lightcraft_catalog::MediaKind::Raw;
-            s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
-            s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(raw) }).unwrap();
-        }
+        let ids = names.map(|name| s.catalog.photos().find(|p| p.file_name == name).unwrap().id);
+        // Treat the first raw as a fitted-look format while decoding real sensor pixels from its DNG.
+        let id = ids[0];
+        let mut raw = (**s.catalog.photo(id).unwrap()).clone();
+        raw.format = "ARW".into();
+        s.catalog.apply(lightcraft_catalog::Op::RemovePhoto { id }).unwrap();
+        s.catalog.apply(lightcraft_catalog::Op::AddPhoto { photo: Box::new(raw) }).unwrap();
         s.execute("library.select", &json!({"ids": [ids[0].0, ids[1].0, ids[2].0], "active": ids[0].0})).unwrap();
         let dir = s.media.smart_dir.clone().unwrap();
         let files = ids.map(|id| crate::smart::sharded_file_path(&dir, s.catalog.photo(id).unwrap()));
         let r = s.execute("library.smartPreviews", &json!({})).unwrap();
         assert_eq!((r["built"].as_u64(), r["refreshed"].as_u64()), (Some(3), Some(0)), "{r}");
-        SmartFixture { s, src, lib, dir, files }
-    }
-}
-
-impl Drop for SmartFixture {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.src);
-        let _ = std::fs::remove_dir_all(&self.lib);
+        SmartFixture { s, _storage: storage, dir, files, ids }
     }
 }
 
@@ -7496,6 +7468,61 @@ fn copy_dng_output_names(destination: &Path) -> Vec<std::ffi::OsString> {
     files
 }
 
+#[test]
+fn relink_updates_source_classification_and_keeps_offline_undo_redo() {
+    use crate::media::SourceLevel;
+    use lightcraft_catalog::MediaKind;
+    for raw_first in [false, true] {
+        let dir = super::TestDir::new(&format!("relink-kind-{raw_first}"));
+        let png = dir.join("rendered.png");
+        let dng = dir.join("sensor.dng");
+        write_png(&png, 30);
+        std::fs::write(&dng, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        let (original, target) = if raw_first { (&dng, &png) } else { (&png, &dng) };
+        let library = dir.join("library");
+        let mut s = Session::new().with_fs();
+        s.open_library(&library, false).unwrap();
+        s.execute("library.import", &json!({"paths": [original.to_string_lossy()]})).unwrap();
+        let id = s.active().unwrap();
+        s.execute("develop.set", &json!({"ids": [id.0], "control": "light.exposure", "value": 0.4})).unwrap();
+        let before = s.catalog.photo(id).unwrap().clone();
+        assert_eq!(s.execute("library.smartPreviews", &json!({"ids": [id.0]})).unwrap()["built"], 1);
+        s.execute("photo.relink", &json!({"id": id.0, "path": target.to_string_lossy()})).unwrap();
+        let after = s.catalog.photo(id).unwrap().clone();
+        assert_eq!(after.kind, if raw_first { MediaKind::Image } else { MediaKind::Raw });
+        assert_eq!(after.format, if raw_first { "PNG" } else { "DNG" });
+        assert_eq!(after.develop, before.develop, "relink preserves edits");
+        assert_eq!(s.execute("library.smartPreviews", &json!({"ids": [id.0]})).unwrap()["built"], 1);
+        std::fs::rename(original, original.with_extension("offline")).unwrap();
+        std::fs::rename(target, target.with_extension("offline")).unwrap();
+        s.media.forget(id);
+        let p = s.catalog.photo(id).unwrap();
+        let source = s.media.source_ref(p, SourceLevel::Preview).load_source().unwrap();
+        assert!(source.from_proxy);
+        assert_eq!(source.info_or(crate::media::source_info(p)).raw, !raw_first);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap(), &before);
+        let p = s.catalog.photo(id).unwrap();
+        let source = s.media.source_ref(p, SourceLevel::Preview).load_source().unwrap();
+        assert_eq!(source.info_or(crate::media::source_info(p)).raw, raw_first);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap(), &after);
+        let p = s.catalog.photo(id).unwrap();
+        let source = s.media.source_ref(p, SourceLevel::Preview).load_source().unwrap();
+        assert_eq!(source.info_or(crate::media::source_info(p)).raw, !raw_first);
+        // Finish the opening refresh before reopening can start an unowned marker writer.
+        if let Some(refresh) = crate::cmd::previews::refresh_stale_smart_previews(&mut s) {
+            refresh.join().unwrap();
+        }
+        assert!(crate::smart::look_checked(s.media.smart_dir.as_ref().unwrap()));
+        s.persist().unwrap();
+        drop(s);
+        let mut reopened = Session::new().with_fs();
+        reopened.open_library(&library, false).unwrap();
+        assert_eq!(reopened.catalog.photo(id).unwrap(), &after);
+    }
+}
+
 /// An Auto white balance stores the numbers worked out on the photo's own pixels. A preset on Auto
 /// carries the temperature and tint of the photo it was saved from; importing with it, or through the
 /// import defaults, gives the photo its own Auto, as `develop.wb` does, not the preset's numbers.
@@ -8419,5 +8446,143 @@ fn a_bare_auto_sidecar_is_read_on_the_profile_of_a_preset_without_white_balance(
         let own = crate::tests::dcp::own_auto_with(&mut s, p.id, &p.develop);
         assert_eq!((p.develop.wb.temp, p.develop.wb.tint), (own.temp, own.tint), "default: {by_default}");
         let _ = std::fs::remove_dir_all(src);
+    }
+}
+
+/// A lossless conversion changes the photo's content identity but not its raw data: a raw whose decoding did not change
+/// keeps the Smart Preview it was edited from, so it still edits with its original offline.
+#[test]
+fn convert_to_dng_keeps_the_offline_smart_preview_of_a_non_orf_raw() {
+    check_dng_proxy(false);
+}
+
+#[test]
+fn convert_to_dng_warns_if_the_preview_cannot_be_copied() {
+    check_dng_proxy(true);
+}
+
+fn check_dng_proxy(block_copy: bool) {
+    use lightcraft_catalog::Op;
+    let dir = super::TestDir::new(if block_copy { "convert-preview-warning" } else { "convert-keeps-smart-preview" });
+    let raw = dir.join("sensor.nef");
+    let input = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+    std::fs::write(&raw, &input).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+    let id = s.active().unwrap();
+    let mut original = (**s.catalog.photo(id).unwrap()).clone();
+    original.format = "NEF".into();
+    original.set_preview_only(None);
+    s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(original) }).unwrap();
+    let before = s.catalog.photo(id).unwrap().clone();
+    let previews = dir.join("previews");
+    std::fs::create_dir_all(&previews).unwrap();
+    s.media.smart_dir = Some(previews.clone());
+    let pixels = lightcraft_raster::Rgb32f { width: 2, height: 2, data: vec![[0.2; 3]; 4] };
+    let proxy = crate::smart::encode(&pixels, Some(&lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() })).unwrap();
+    let old = crate::smart::PreviewPath::new(&previews, &before);
+    std::fs::create_dir_all(old.write_path().parent().unwrap()).unwrap();
+    std::fs::write(old.write_path(), &proxy).unwrap();
+
+    let converted = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+    let output = converted["converted"][0]["path"].as_str().unwrap().to_string();
+    let after = s.catalog.photo(id).unwrap().clone();
+    assert_ne!(after.content_hash, before.content_hash, "the generated file has its own identity");
+    let carried = crate::smart::PreviewPath::new(&previews, &after);
+    assert_ne!(carried.write_path(), old.write_path());
+    assert_eq!(std::fs::read(carried.write_path()).unwrap(), proxy, "the converted photo has the proxy under its own identity");
+    assert_eq!(std::fs::read(old.write_path()).unwrap(), proxy, "the old name stays for Undo");
+
+    if block_copy {
+        s.execute("edit.undo", &json!({})).unwrap();
+        std::fs::remove_file(carried.write_path()).unwrap();
+        std::fs::create_dir(carried.write_path()).unwrap();
+        let retry = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(retry["converted"][0]["id"], id.0, "{retry}");
+        assert_eq!(retry["warnings"][0][0], id.0, "{retry}");
+        assert!(retry["warnings"][0][1].as_str().unwrap().contains("Build Smart Previews"));
+        assert_eq!(std::fs::read(old.write_path()).unwrap(), proxy);
+        return;
+    }
+    std::fs::remove_file(&output).unwrap();
+    s.media.forget(id);
+    let source = s.media.source_ref(&after, crate::media::SourceLevel::Preview).load_source().unwrap();
+    assert!(source.from_proxy, "with the DNG offline the photo edits from its Smart Preview");
+    assert_eq!(s.execute("photo.smartPreview", &json!({"id": id.0})).unwrap()["smartPreview"], true);
+}
+
+#[test]
+fn convert_to_dng_replaces_source_facts_without_reusing_old_sensor_proxies() {
+    use lightcraft_catalog::{MediaKind, Op, Source};
+    for preview_only in [None, Some("old unsupported compression".to_string())] {
+        let dir = super::TestDir::new(&format!("convert-output-facts-{}", preview_only.is_some()));
+        let raw = dir.join("sensor.orf");
+        let input = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+        std::fs::write(&raw, &input).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [raw.to_string_lossy()]})).unwrap();
+        let id = s.active().unwrap();
+        let mut original = (**s.catalog.photo(id).unwrap()).clone();
+        original.format = "ORF".into();
+        original.set_preview_only(preview_only);
+        original.meta.title = "kept title".into();
+        s.catalog.apply(Op::RemovePhoto { id }).unwrap();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(original) }).unwrap();
+        s.execute("develop.set", &json!({"ids": [id.0], "control": "light.exposure", "value": 0.4})).unwrap();
+        let before = s.catalog.photo(id).unwrap().clone();
+        let previews = dir.join("previews");
+        std::fs::create_dir_all(&previews).unwrap();
+        s.media.smart_dir = Some(previews.clone());
+        let name = format!("{:032x}.lcsp", lightcraft_preview::Hasher128::new().str(&crate::media::content_key(&before)).finish().0);
+        let legacy = previews.join(name);
+        let pixels = lightcraft_raster::Rgb32f { width: 2, height: 2, data: vec![[0.2; 3]; 4] };
+        let proxy = crate::smart::encode(&pixels, Some(&lightcraft_pipeline::SourceInfo { raw: true, ..Default::default() })).unwrap();
+        std::fs::write(&legacy, &proxy).unwrap();
+        let current = crate::smart::PreviewPath::new(&previews, &before);
+        let matching =
+            crate::smart::encode(&pixels, Some(&lightcraft_pipeline::SourceInfo { raw: before.develops_raw(), ..Default::default() })).unwrap();
+        std::fs::create_dir_all(current.write_path().parent().unwrap()).unwrap();
+        std::fs::write(current.write_path(), matching).unwrap();
+        let offline = dir.join("offline-source");
+        std::fs::rename(&raw, &offline).unwrap();
+        s.media.forget(id);
+        let source = s.media.source_ref(&before, crate::media::SourceLevel::Preview).load_source().unwrap();
+        assert!(source.from_proxy, "the original proxy works before conversion, with the original offline");
+        assert_eq!(source.info.unwrap().raw, before.develops_raw());
+        std::fs::rename(&offline, &raw).unwrap();
+        s.media.forget(id);
+        let converted = s.execute("photo.convertToDng", &json!({"ids": [id.0]})).unwrap();
+        let output = converted["converted"][0]["path"].as_str().unwrap();
+        let bytes = std::fs::read(output).unwrap();
+        let after = s.catalog.photo(id).unwrap().clone();
+        assert_eq!((after.kind, after.format.as_str(), &after.preview_only), (MediaKind::Raw, "DNG", &None));
+        assert_eq!(after.content_hash, Some(lightcraft_preview::hash_bytes(&bytes).to_string()));
+        assert_ne!(after.content_hash, before.content_hash, "the generated file has its own identity");
+        assert_eq!(after.file_size, bytes.len() as u64);
+        assert_eq!((&after.meta, &after.develop), (&before.meta, &before.develop));
+        std::fs::remove_file(output).unwrap();
+        s.media.forget(id);
+        // a proxy this decoder wrote carries over to the DNG; one of unknown provenance or another interpretation does not
+        let carried = before.preview_only.is_none();
+        assert_eq!(
+            s.media.source_ref(&after, crate::media::SourceLevel::Preview).load_source().is_ok(),
+            carried,
+            "only a proxy of the same interpretation supplies a missing DNG"
+        );
+        assert_eq!(s.execute("photo.smartPreview", &json!({"id": id.0})).unwrap()["smartPreview"], carried);
+        assert_eq!(std::fs::read(&legacy).unwrap(), proxy, "old proxies remain available for recovery");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap(), &before);
+        std::fs::rename(&raw, &offline).unwrap();
+        s.media.forget(id);
+        let source = s.media.source_ref(&before, crate::media::SourceLevel::Preview).load_source().unwrap();
+        assert!(source.from_proxy, "Undo restores usable pixels while the original is offline");
+        assert_eq!(source.info.unwrap().raw, before.develops_raw());
+        std::fs::rename(&offline, &raw).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap(), &after);
+        assert_eq!(after.source, Source::File { path: output.into() });
+        assert_eq!(std::fs::read(&raw).unwrap(), input);
     }
 }

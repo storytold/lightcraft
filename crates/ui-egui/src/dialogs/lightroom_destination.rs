@@ -405,6 +405,7 @@ fn text(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, width: f32
 
 /// The window's body: the two choices, the new library's name and location, and "Don't ask again".
 pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let Dialog::LightroomDestination { catalog, library, photos, new_library, name, location, dont_ask, file_types, then, .. } = dialog else {
         return;
     };
@@ -414,7 +415,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
     let question = crate::i18n::tr_format!("Where should the Lightroom catalog “{catalog}” go?", catalog = file);
     ui.label(&question);
     ui.label(egui::RichText::new(catalog.as_str()).color(t.text_dim));
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     let n = *photos;
     let merge = crate::i18n::tr_format!(
         "Merge into the open library “{library}” ({count} photo{})",
@@ -496,7 +497,7 @@ pub fn body(app: &mut LightcraftApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
         });
         note(ui, tr("LightCraft opens the new library, then imports the catalog into it. Its folder must be new or empty."));
     });
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     // (it only speaks of merging: unticked and greyed out while a new library is chosen)
     if then.is_empty() {
         file_types.show(app, ui, catalog);

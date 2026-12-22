@@ -71,6 +71,7 @@ pub(crate) fn reveal(app: &mut LightcraftApp, ctx: &egui::Context, id: &str) -> 
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     crate::widgets::divider(ui);
     // the title, where a dragged keyword goes back to the top level
@@ -105,7 +106,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let fid = egui::Id::unique(FILTER);
     let mut filter: String = ui.data(|d| d.get_temp(fid)).unwrap_or_default();
     ui.horizontal(|ui| {
-        ui.add_space(24.0);
+        ui.add_space(crate::widgets::PANEL_LEFT);
         // The field and its real neighboring actions share the SDK's focus ownership.
         // Porting the filter alone strands Tab in the SDK before the native +.
         let width = ui.available_width() - 82.0;
@@ -122,12 +123,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         }
     });
     ui.data_mut(|d| d.insert_temp(fid, filter.clone()));
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     let (flat, rows) = app.caches.keyword_rows(&app.session.catalog, &filter, &app.ui.keyword_list_open);
     if rows.is_empty() {
         let none = if filter.trim().is_empty() { "No keywords yet" } else { "No keywords match" };
         ui.horizontal(|ui| {
-            ui.add_space(24.0);
+            ui.add_space(crate::widgets::PANEL_LEFT);
             ui.label(egui::RichText::new(crate::i18n::tr(none)).color(t.text_dim));
         });
     }
@@ -179,7 +180,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if !measuring(ui) {
         next.put(ui.ctx());
     }
-    ui.add_space(12.0);
+    ui.add_space(gap.section);
 }
 
 /// What keeps a Keyword List row built while it is out of view, from one pass to the next: the
@@ -359,6 +360,7 @@ pub fn drag_feedback(app: &mut LightcraftApp, ctx: &egui::Context) {
     egui::Area::new(egui::Id::unique("drag-keyword")).order(egui::Order::Tooltip).interactable(false).fixed_pos(at + vec2(14.0, 10.0)).show(
         ctx,
         |ui| {
+            // Drag ghost: the same fixed pill shape as every drag ghost, not a layout gap.
             egui::Frame::NONE.fill(t.accent).corner_radius(10.0).inner_margin(egui::Margin::symmetric(9, 3)).show(ui, |ui| {
                 ui.label(egui::RichText::new(name).color(Color32::WHITE).font(Tokens::role(ui, TypeRole::BodyStrong)));
             });

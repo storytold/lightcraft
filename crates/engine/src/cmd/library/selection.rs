@@ -404,11 +404,17 @@ pub(super) fn order_ids(s: &Session, a: AlbumId, p: &Value, c: &str) -> Result<V
 /// Saves the album's Custom Order (one undo step) and sorts the view by it when it's shown.
 pub(super) fn set_custom_order(s: &mut Session, a: AlbumId, order: Vec<PhotoId>, label: &str) -> Result<Value> {
     // (compared with the whole order the album has now, so saving the order it already shows is no undo step)
-    if s.catalog.album(a).is_some() && s.catalog.album_photo_order(a) != order {
+    let committed = s.catalog.album(a).is_some() && s.catalog.album_photo_order(a) != order;
+    if committed {
         s.commit(label, Op::SetAlbumPhotoOrder { id: a, order: order.clone() })?;
     }
     if custom_album(s) == Some(a) && s.sort.key != lightcraft_catalog::SortKey::Custom {
+        let before = s.sort;
         s.sort = lightcraft_catalog::Sort { key: lightcraft_catalog::SortKey::Custom, ascending: true, ..s.sort };
+        // the switch is part of the step: undoing it shows the album in the sort it had before (#6373)
+        if committed && let Some(step) = s.undo.last_mut() {
+            step.sort = Some(crate::SortSwap { album: a, from: s.sort, to: before });
+        }
     }
     Ok(json!({"order": order.iter().map(|x| x.0).collect::<Vec<_>>()}))
 }

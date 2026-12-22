@@ -172,7 +172,8 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
         ui.ctx().request_repaint();
     }
     let shown_name = if page.name.is_empty() { name.to_string() } else { page.name.clone() };
-    ui.add_space(8.0);
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
+    ui.add_space(gap.item);
     ui.horizontal(|ui| {
         ui.add_space(PAD - 4.0);
         let back = Button::new(crate::i18n::tr("People"))
@@ -214,11 +215,12 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui, name: &str) {
             }
             if real_pass && clicked {
                 let _ = app.run("library.filter", json!({"person": shown_name}));
-                let _ = app.run("view.photoGrid", json!({}));
+                // (from the People view, the grid toggle goes back to the grid last on show)
+                let _ = app.run("view.gridToggle", json!({}));
             }
         });
     });
-    ui.add_space(6.0);
+    ui.add_space(gap.stack);
     if page.total == 0 {
         super::empty_message(
             ui,

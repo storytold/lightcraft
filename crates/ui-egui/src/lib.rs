@@ -197,6 +197,16 @@ pub struct LightcraftApp {
     smart_rules_refocus: dialogs::rules_editor::rules_reorder::Refocus,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
     pub quit_confirmed: bool,
+    /// The window's egui context, as of the last frame: for work that runs outside a frame's draw
+    /// but must reach the widgets' memory (saving a text edit under way before a library closes).
+    egui_ctx: Option<egui::Context>,
+    /// The saves the engine refused the last time the text edits under way were saved before
+    /// leaving (close, Quit, another library): the same text offered again is given up.
+    /// With the pass the refusal was in: a box drawn earlier in that same pass records its save
+    /// again only in the next one.
+    edit_saves_refused: (u64, Vec<crate::text_field::Save>),
+    /// Escape received before the framework routes it away from egui's input.
+    text_save_escape: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     /// Agents in the open window through the ArtCraft Launcher's switch ([`agents`]).
     #[cfg(not(target_arch = "wasm32"))]

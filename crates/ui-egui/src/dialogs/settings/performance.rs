@@ -151,7 +151,7 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui,
         t,
         crate::i18n::tr(
-            "While you go through photos in the loupe, the next ones are made ready before you reach them, and when the computer is otherwise idle the previews of every photo in view are built. The photo on screen always comes first; the work shows in the activity list, where it can be stopped.",
+            "The loupe prepares the next photos as you browse. When the computer is idle, LightCraft builds previews for the selected scope. Interrupted builds can resume once the view settles, even in the grid after reopening the library. Stop a build in the activity list to prevent it from resuming.",
         ),
     );
     hint(ui, t, crate::i18n::tr("While faces are being found, the previews of every photo in view wait, and are built once that is done."));
@@ -174,10 +174,11 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let cur = app.session.prep_settings();
     let mut patch: Option<Value> = None;
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let scopes = [(Scope::All, "Every photo"), (Scope::Marked, "Picks, rated and labelled"), (Scope::OnScreen, "Only the photo on screen")];
     for (mode, key, title) in [(Mode::Culling, "culling", "Culling (a folder before import)"), (Mode::Library, "library", "Library")] {
         let m = cur.mode(mode);
-        ui.add_space(4.0);
+        ui.add_space(gap.row);
         ui.label(RichText::new(crate::i18n::tr(title)).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
         let mut previews = m.previews;
         row(ui, t, crate::i18n::tr("Previews"), |ui| {
@@ -185,7 +186,7 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
                 patch = Some(json!({key: {"previews": previews}}));
             }
         });
-        hint(ui, t, crate::i18n::tr("Starts once you step through a few photos. Uses about 1.5 MB of disk a photo, and the computer's spare time."));
+        hint(ui, t, crate::i18n::tr("Starts once you step through a few photos. Larger loupe previews use more disk space."));
         let mut ahead = m.ahead;
         row(ui, t, crate::i18n::tr("Photos ahead"), |ui| {
             let opts = [(0u8, "Off"), (3, "3"), (5, "5"), (10, "10"), (20, "20")];
@@ -200,7 +201,7 @@ fn background_prep(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     }
-    ui.add_space(4.0);
+    ui.add_space(gap.row);
     ui.label(RichText::new(crate::i18n::tr("Editing")).font(Tokens::role(ui, TypeRole::BodyStrong)).color(t.text));
     let mut ahead = cur.develop.ahead;
     row(ui, t, crate::i18n::tr("Photos ahead"), |ui| {
@@ -382,7 +383,7 @@ fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
     heading(ui, t, "Preview cache");
     let cur = app.session.cache_mb;
     row(ui, t, crate::i18n::tr("Size limit"), |ui| {
-        let gb = lightcraft_engine::media::default_disk_cache_bytes(app.session.catalog.len()).div_ceil(1 << 30);
+        let gb = app.session.automatic_cache_bytes().div_ceil(1 << 30);
         let auto = format!("{} ({gb} GB)", crate::i18n::tr("Automatic"));
         let custom = custom_cache_option(cur);
         let mut opts =
@@ -400,7 +401,7 @@ fn preview_cache_section(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         ui,
         t,
         crate::i18n::tr(
-            "Grid thumbnails and the previews the loupe shows, kept on disk so photos open at once next time. Automatic makes room for every photo in this library (about 1.5 MB a photo). 50 GB: normal · 200 GB: better, for several weddings or large shoots.",
+            "Grid thumbnails and loupe previews stay on disk so photos open faster next time. Automatic estimates the space needed from the number of photos in this library and the size of the previews.",
         ),
     );
     let used = app.session.media.rendered.disk().map(|d| d.size());

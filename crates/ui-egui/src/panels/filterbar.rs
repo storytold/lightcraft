@@ -326,6 +326,7 @@ fn presets_menu(app: &mut LightcraftApp, ui: &mut egui::Ui, filtering: bool) {
 }
 
 pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    let gap = craft::ui::runtime::env::Env::of(ui).tokens.space.gap;
     let t = Tokens::get(ui.ctx());
     // one row when there is room, else the metadata pickers and actions go to a second row
     let two_rows = ui.available_width() < WIDE;
@@ -346,7 +347,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     let row = |ui: &mut egui::Ui, i: f32| {
         let r = Rect::from_min_size(bar.min + vec2(16.0, 4.0 + i * (HEIGHT - 8.0)), vec2(bar.width() - 32.0, HEIGHT - 8.0));
         let mut c = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        c.spacing_mut().item_spacing.x = 4.0;
+        c.spacing_mut().item_spacing.x = gap.inline;
         c
     };
     let mut row1 = row(ui, 0.0);
@@ -385,7 +386,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     if let Some(r) = crate::rating::Rating::new("filter", f.rating).automation_ids("filter:star").show(ui) {
         filter(app, json!({"rating": r}));
     }
-    ui.add_space(14.0);
+    ui.add_space(gap.section);
 
     // flags: several can be on at once (any of them matches), as in Lightroom Classic
     caption(ui, "Flag");
@@ -412,7 +413,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
             filter(app, json!({"flag": Value::Null, "flags": names}));
         }
     }
-    ui.add_space(14.0);
+    ui.add_space(gap.section);
 
     // colour labels
     caption(ui, "Label");
@@ -446,7 +447,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
         let names: Vec<String> = chosen.iter().map(|x| format!("{x:?}").to_lowercase()).collect();
         filter(app, json!({"label": Value::Null, "labels": names, "unlabeled": !none_on}));
     }
-    ui.add_space(14.0);
+    ui.add_space(gap.section);
 
     // The media-kind flow uses the SDK; all other filter controls keep their existing paths.
     kind_picker(app, ui);
@@ -517,7 +518,7 @@ pub fn show(app: &mut LightcraftApp, ui: &mut egui::Ui) {
     picker(app, ui, "missing", selected.unwrap_or("Missing"), selected.is_some(), items);
 
     // save / clear
-    ui.add_space(14.0);
+    ui.add_space(gap.section);
     let filtering = app.session.filter != Default::default();
     if filter_action(ui, "button:filterSave", "Save as Smart Album…", filtering) {
         let _ = app.run("dialog.newSmartAlbum", json!({}));

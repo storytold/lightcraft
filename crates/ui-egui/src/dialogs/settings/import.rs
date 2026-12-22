@@ -243,16 +243,22 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
         [("copyright", "Copyright", "© 2026 Your Name", d.copyright.clone()), ("creator", "Creator", "Your Name", d.creator.clone())]
     {
         row(ui, t, label, |ui| {
-            let id = egui::Id::unique(("settingsMeta", key));
+            let id = egui::Id::unique(("settingsMeta", key, app.session.library_generation()));
             let mut text: String = ui.data(|m| m.get_temp(id)).unwrap_or(value.clone());
-            // (the project's text field: Esc gives the text back and stays in Settings, and with
-            // the text back the line below has nothing to save)
             let widget = format!("field:settings.{key}");
-            let shown = field(ui, crate::text_field::TextField::singleline(&widget, &mut text).hint(hint_text).width(240.0));
-            if shown.committed() && text.trim() != value {
-                let _ = app.run("library.preferences", json!({"import": {key: text.trim()}}));
+            let r = field(
+                ui,
+                crate::text_field::TextField::singleline(&widget, &mut text).label(crate::i18n::tr(label)).hint(hint_text).width(240.0).saves_with(
+                    |typed| {
+                        let typed = typed.trim();
+                        (typed != value).then(|| crate::text_field::Save::new("library.preferences", json!({"import": {key: typed}})))
+                    },
+                ),
+            );
+            if let Some(save) = r.save {
+                let _ = app.run(save.command, save.params);
             }
-            if shown.editing {
+            if r.editing {
                 ui.data_mut(|m| m.insert_temp(id, text));
             } else {
                 ui.data_mut(|m| m.remove::<String>(id));
@@ -376,17 +382,28 @@ pub(super) fn import_tab(app: &mut LightcraftApp, ui: &mut egui::Ui, t: &Tokens)
                 auto_layout(app, ui, t);
             }
             row(ui, t, crate::i18n::tr("Album"), |ui| {
-                // (per library: a name left here by one library is not another's)
-                let id = egui::Id::unique(("auto-album", app.session.library.as_ref().map(|l| l.dir.clone())));
-                let mut name = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| d.auto_album.clone().unwrap_or_default());
-                let shown = field(
+                let id = egui::Id::unique(("auto-album", app.session.library_generation()));
+                let current = d.auto_album.as_deref().unwrap_or_default();
+                let mut name = ui.data(|m| m.get_temp::<String>(id)).unwrap_or_else(|| current.to_owned());
+                let r = field(
                     ui,
-                    crate::text_field::TextField::singleline("field:settingsAutoAlbum", &mut name).hint(crate::i18n::tr("None")).width(180.0),
+                    crate::text_field::TextField::singleline("field:settingsAutoAlbum", &mut name)
+                        .label(crate::i18n::tr("Album"))
+                        .hint(crate::i18n::tr("None"))
+                        .width(180.0)
+                        .saves_with(|typed| {
+                            let typed = typed.trim();
+                            (typed != current).then(|| crate::text_field::Save::new("library.autoImport", json!({"album": typed})))
+                        }),
                 );
-                if shown.committed() {
-                    let _ = app.run("library.autoImport", json!({"album": name.trim()}));
+                if let Some(save) = r.save {
+                    let _ = app.run(save.command, save.params);
                 }
-                ui.data_mut(|m| m.insert_temp(id, name));
+                if r.editing {
+                    ui.data_mut(|m| m.insert_temp(id, name));
+                } else {
+                    ui.data_mut(|m| m.remove::<String>(id));
+                }
             });
         }
     }

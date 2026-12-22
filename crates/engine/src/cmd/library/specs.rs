@@ -998,6 +998,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         p.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
                     };
                     let targets = s.targets(p)?;
+                    if targets.is_empty() {
+                        has_selection(s).map_err(|why| crate::EngineError::Disabled("photo.setMeta".into(), why))?;
+                    }
                     // GPS: "lat, lon" (decimal or 51°30'26"N 0°7'39"W), [lat, lon], or null / "" to clear
                     let gps: Option<Option<(f64, f64)>> = match p.get("gps") {
                         None => None,
@@ -1105,13 +1108,16 @@ pub fn specs() -> Vec<CommandSpec> {
                         ops.push(Op::SetMeta { id, meta: Box::new(m) });
                     }
                     let n = ops.len();
+                    if n == 0 {
+                        return Ok(json!({"changed": 0}));
+                    }
                     s.commit("Edit Info", Op::Batch { ops })?;
                     // marked once the commit landed (a refused one marks nothing)
                     s.own_gps(owned);
                     // keywords just added become the Recent Keywords set
                     let added: Vec<String> =
                         strs("addKeywords").unwrap_or_default().into_iter().chain(strs("keywords").unwrap_or_default()).collect();
-                    if n > 0 && !added.is_empty() {
+                    if !added.is_empty() {
                         crate::cmd::keywords::note_recent(s, &added);
                     }
                     let mut out = json!({"changed": n});
@@ -2012,6 +2018,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("library.clearPreviews", "Discard Preview Cache", ["File"], None, "{}", always, |s, _| {
             s.media.rendered.clear();
             s.media.clear_sources();
+            s.forget_preview_sizes();
             ok()
         }),
     ]

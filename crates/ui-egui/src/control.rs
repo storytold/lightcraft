@@ -24,6 +24,63 @@ use crate::LightcraftApp;
 
 pub type ControlResponse = Value;
 
+/// Read and decode status-query files on a tracked worker, then reply on completion. The
+/// response belongs to the snapshotted library, never a different library opened meanwhile.
+fn smart_preview_status(app: &mut LightcraftApp, params: &Value, reply: Sender<Value>) -> Outcome {
+    const LABEL: &str = "Smart Preview Status";
+    let job = match lightcraft_engine::cmd::previews::smart_status_job(&app.session, params) {
+        Ok(job) => job,
+        Err(e) => return err(e.to_string()),
+    };
+    let library = app.session.library_generation();
+    let id = match app.session.targets(params) {
+        Ok(ids) => ids.first().copied(),
+        Err(e) => return err(e.to_string()),
+    };
+    let Some(id) = id else {
+        return err("photo.smartPreview: no photo");
+    };
+    // A disconnected client may retry while its previous probe of the same photo is still blocked;
+    // other photos start their own probes.
+    let key = (library, id);
+    let in_flight = app.tasks.smart_status.clone();
+    if !in_flight.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+        return err("photo.smartPreview is already checking availability");
+    }
+    struct Release(
+        std::sync::Arc<std::sync::Mutex<std::collections::HashSet<(u64, lightcraft_catalog::PhotoId)>>>,
+        (u64, lightcraft_catalog::PhotoId),
+    );
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        }
+    }
+    let release = Release(in_flight, key);
+    let started = crate::tasks::spawn(
+        app,
+        LABEL,
+        Some("smartPreviewStatus"),
+        move || lightcraft_engine::guard::catch(LABEL, job),
+        move |app, _, result| {
+            drop(release);
+            let response = if app.session.library_generation() != library {
+                failure("Smart Preview Status: another library was opened before the check ended")
+            } else {
+                match result {
+                    Ok(value) => success(value),
+                    Err(e) => failure(e),
+                }
+            };
+            let _ = reply.send(response);
+        },
+    );
+    match started {
+        Ok(()) => Outcome::Later,
+        Err(e) => err(e),
+    }
+}
+
 pub struct ControlRequest {
     pub method: String,
     pub params: Value,
@@ -186,11 +243,12 @@ fn agents_json(_: &LightcraftApp) -> Value {
     Value::Null
 }
 
-/// Bytes held by the engine's caches and the renderer's (`ui.inspect` → `memory`).
+/// Bytes held by the engine's and renderer's caches, including the thumbnail eviction threshold.
 pub fn memory(app: &LightcraftApp) -> Value {
     let mut v = serde_json::to_value(app.session.memory_report()).unwrap_or_default();
     if let (Some(o), Value::Object(r)) = (v.as_object_mut(), app.renderer.memory()) {
         o.extend(r);
+        o.insert("thumbnails".into(), app.renderer.thumbnail_memory());
     }
     v
 }
@@ -451,6 +509,34 @@ fn on_worker(app: &mut LightcraftApp, ctx: &egui::Context, id: &str, params: &Va
     None
 }
 
+/// Run the engine or UI command a request names, answering it at once or, for work that finishes on a worker
+/// thread, when that work ends.
+fn execute(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    let (id, params) = match command_request(req) {
+        Ok(command) => command,
+        Err(why) => return err(why),
+    };
+    if let Some(started) = on_worker(app, ctx, id, &params, req) {
+        return started;
+    }
+    if id == "photo.smartPreview" {
+        let started = smart_preview_status(app, &params, req.reply.clone());
+        ctx.request_repaint();
+        return started;
+    }
+    // a Redo of Convert to DNG that must read the DNG again first is answered when the redo is done or refused,
+    // not with `pending` before the catalog has changed (the task that checks the DNG takes the reply)
+    if id == "edit.redo" {
+        app.tasks.reply_later = Some(req.reply.clone());
+    }
+    let r = app.run(id, params);
+    ctx.request_repaint();
+    if app.tasks.reply_later.take().is_none() && id == "edit.redo" && r.is_ok() {
+        return Outcome::Later;
+    }
+    wrap(r)
+}
+
 /// Dispatch one control request: run engine commands, list menus/widgets, inspect state, queue
 /// file drops and synthetic input, capture screenshots, or return an error for an unknown or
 /// invalid request. Requests that need fresh widget geometry are queued as `Outcome` values.
@@ -459,18 +545,7 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let f = |k: &str| p.get(k).and_then(Value::as_f64);
     match req.method.as_str() {
-        "engine.execute" | "ui.menu.invoke" | "command" | "engine.executeWithFileTypes" => {
-            let (id, params) = match command_request(req) {
-                Ok(command) => command,
-                Err(why) => return err(why),
-            };
-            if let Some(started) = on_worker(app, ctx, id, &params, req) {
-                return started;
-            }
-            let r = app.run(id, params);
-            ctx.request_repaint();
-            wrap(r)
-        }
+        "engine.execute" | "ui.menu.invoke" | "command" | "engine.executeWithFileTypes" => execute(app, ctx, req),
         "engine.commands" => ok(all_commands(app)),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.menu.tree" => {
@@ -582,6 +657,13 @@ pub fn handle(app: &mut LightcraftApp, ctx: &egui::Context, req: &ControlRequest
                     // (session state: "said once per session" must survive a ui.set)
                     u.legacy_sky_noticed = app.ui.legacy_sky_noticed;
                     u.legacy_subject_noticed = app.ui.legacy_subject_noticed;
+                    // Lens lookups and the startup download check live only in the running session.
+                    u.lens_download_checked = app.ui.lens_download_checked;
+                    u.lens_refreshed = app.ui.lens_refreshed;
+                    u.lens_lookup_ids = std::mem::take(&mut app.ui.lens_lookup_ids);
+                    u.lens_lookup_committed_local = std::mem::take(&mut app.ui.lens_lookup_committed_local);
+                    u.lens_replacement_ids = std::mem::take(&mut app.ui.lens_replacement_ids);
+                    u.lens_lookup_library = app.ui.lens_lookup_library;
                     // the crop pan in progress or kept (runtime only, so a rebuild would drop it and
                     // the photo and frame would jump back)
                     u.crop_pan = app.ui.crop_pan;
@@ -1191,6 +1273,45 @@ fn preview_cache_json(app: &crate::LightcraftApp) -> serde_json::Value {
         "diskBudget": disk.map(|d| d.budget()),
         "loupeEdge": app.session.loupe_edge,
     })
+}
+
+#[test]
+fn ui_set_preserves_lens_lookup_runtime_state() {
+    use lightcraft_catalog::PhotoId;
+
+    let ctx = egui::Context::default();
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), crate::Services::default());
+    let library = app.session.library_generation();
+    app.ui.lens_lookup_queue(library).push(PhotoId(1));
+    app.ui.lens_lookup_committed_local.insert(PhotoId(2));
+    app.ui.lens_replacement_ids.push(PhotoId(3));
+    app.ui.lens_refreshed = Some((library, 4, 5));
+    app.ui.lens_download_checked = true;
+
+    let (req, _) = ControlRequest::new(
+        "ui.set",
+        json!({
+            "showClipping": true,
+            "lensDownloadChecked": false,
+            "lensRefreshed": null,
+            "lensLookupIds": [],
+            "lensLookupCommittedLocal": [],
+            "lensReplacementIds": [],
+            "lensLookupLibrary": null,
+        }),
+    );
+    let Outcome::Done(reply) = handle(&mut app, &ctx, &req) else { panic!("expected a reply") };
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(app.ui.show_clipping);
+    assert!(app.ui.lens_download_checked);
+    assert_eq!(app.ui.lens_refreshed, Some((library, 4, 5)));
+    assert_eq!(app.ui.lens_lookup_library, Some(library));
+    assert_eq!(app.ui.lens_lookup_ids, [PhotoId(1)]);
+    assert_eq!(app.ui.lens_lookup_committed_local, std::collections::HashSet::from([PhotoId(2)]));
+    assert_eq!(app.ui.lens_replacement_ids, [PhotoId(3)]);
+    for key in req.params.as_object().unwrap().keys().filter(|key| key.starts_with("lens")) {
+        assert!(reply["result"].get(key).is_none(), "serialized runtime field {key}");
+    }
 }
 
 #[cfg(test)]

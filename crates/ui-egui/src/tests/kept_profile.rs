@@ -51,6 +51,43 @@ fn sync_says_how_many_photos_kept_their_own_profile() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Paste and Paste from Previous (the commands behind Cmd+V, the Edit menu, the toolbar's Paste and Paste Selected
+/// Settings) to a photo of another camera: the paste changed it, but it kept its own profile, so the toast says so and
+/// does not give way to plain "Settings pasted" (issue #6295).
+#[test]
+fn a_paste_says_how_many_photos_kept_their_own_profile() {
+    let dir = std::env::temp_dir().join(format!("lc-ui-kept-profile-paste-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("s1.xmp");
+    std::fs::write(&file, made_for("Synthetic S1")).unwrap();
+    let services = crate::Services { png: None, ..Default::default() };
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+    let photos: Vec<(u64, bool)> = app.session.catalog.photos().map(|p| (p.id.0, p.meta.camera.contains("Synthetic S1"))).collect();
+    let s1 = photos.iter().find(|p| p.1).unwrap().0;
+    let other = photos.iter().find(|p| !p.1).unwrap().0;
+    let r = app.run("profile.import", json!({"paths": [file.to_string_lossy()]})).unwrap();
+    let id = r["imported"][0]["id"].as_str().unwrap().to_string();
+    app.run("library.select", json!({"ids": [s1]})).unwrap();
+    app.run("develop.profile", json!({"id": id, "amount": 100})).unwrap();
+    // something the other photo does take, so the paste changes it
+    app.run("develop.set", json!({"values": {"light.exposure": 0.6}})).unwrap();
+    app.run("develop.copy", json!({})).unwrap();
+    let kept = crate::app::kept_own_profile_text(1).unwrap();
+    for command in ["develop.paste", "develop.pastePrevious"] {
+        app.run("library.select", json!({"ids": [s1]})).unwrap();
+        app.run("library.select", json!({"ids": [other]})).unwrap();
+        app.ui.toast = None;
+        let r = app.run(command, json!({})).unwrap();
+        assert_eq!(r["keptOwnProfile"], 1, "{command}: {r}");
+        assert!(r["changed"].as_u64().is_some_and(|n| n > 0), "{command}: the paste changed the photo: {r}");
+        assert_eq!(app.ui.toast.as_ref().map(|t| t.0.as_str()), Some(kept.as_str()), "{command}: the notice, not plain success");
+        // the next paste starts from the photo as it was
+        app.run("edit.undo", json!({})).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Read Metadata from File whose result says both that a photo kept its own profile and that another photo couldn't
 /// be read (a mixed result) shows each in its own message: the kept-profile notice stays in the toast and the failure
 /// shows on its own line under it, as the kept Auto white balance warning does. Before, the two translated messages

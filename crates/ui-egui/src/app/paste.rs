@@ -1,6 +1,6 @@
 //! Shared feedback for every paste entry point, including commands invoked without a UI context.
 
-use super::{AiModel, CommandError, ErrorKind, LightcraftApp, TOAST_SECONDS, Value, i18n, state};
+use super::{AiModel, CommandError, ErrorKind, LightcraftApp, TOAST_SECONDS, Value, i18n, kept_own_profile_count, state};
 
 impl LightcraftApp {
     pub(super) fn paste_feedback(&mut self, result: &Result<Value, CommandError>) {
@@ -21,6 +21,9 @@ impl LightcraftApp {
             Ok(v) if v.get("pending").and_then(Value::as_bool) == Some(true) => return,
             // (a paste that left frames unmeasured has said so already: its toast stays)
             Ok(v) if v.get("notMeasured").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) => return,
+            // (nor one some photos of which kept their own profile, the copied one being made for another camera: that
+            // is a partial paste, and its notice must not give way to plain success)
+            Ok(v) if kept_own_profile_count(v) > 0 => return,
             Ok(v) if v.get("changed").and_then(Value::as_u64).is_some_and(|n| n > 0) => (i18n::tr("Settings pasted").to_string(), TOAST_SECONDS),
             Ok(_) => return,
         };

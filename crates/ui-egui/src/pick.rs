@@ -59,13 +59,20 @@ impl PickRequest {
 
 /// What File ▸ Import Profiles & Presets… opens.
 pub const PRESET_EXTENSIONS: &[&str] = &["lcpreset", "xmp", "lrtemplate", "zip", "dng", "lmp", "mplumpack", "cube", "dcp", "lceffect"];
-/// What Import Profiles… opens: LUTs and camera profiles, alone or in a folder (a zip for its LUTs); no presets.
-pub const PROFILE_EXTENSIONS: &[&str] = &["cube", "dcp", "zip"];
+/// What Import Profiles… opens: LUTs, camera profiles and look profiles (`.xmp`), alone or in a folder or zip; no
+/// presets (an `.xmp` that turns out to be one is reported, not imported).
+pub const PROFILE_EXTENSIONS: &[&str] = &["cube", "dcp", "zip", "xmp"];
 
-/// Does `path` name something Import Profiles… takes: a `.cube`, `.dcp` or `.zip` file, or a folder?
+/// Does `path` name something only profiles come from: a `.cube`, `.dcp` or `.zip` file, or a folder? (An `.xmp` may
+/// be a preset or a profile: see [`is_xmp_path`].)
 pub fn is_profile_path(path: &str) -> bool {
     let l = path.to_ascii_lowercase();
-    PROFILE_EXTENSIONS.iter().any(|e| l.ends_with(&format!(".{e}"))) || std::path::Path::new(path).is_dir()
+    ["cube", "dcp", "zip"].iter().any(|e| l.ends_with(&format!(".{e}"))) || std::path::Path::new(path).is_dir()
+}
+
+/// Does `path` name an `.xmp` file, which may hold a preset or a look profile?
+pub fn is_xmp_path(path: &str) -> bool {
+    path.to_ascii_lowercase().ends_with(".xmp")
 }
 
 /// Does `path` name a file Import Presets… takes (by its extension)?

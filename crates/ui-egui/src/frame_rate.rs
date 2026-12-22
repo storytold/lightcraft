@@ -154,13 +154,14 @@ pub fn show(ctx: &egui::Context, app: &LightcraftApp) {
         .fixed_pos(egui::pos2(screen.right() - width - 24.0, screen.top() + 56.0))
         .interactable(false)
         .show(ctx, |ui| {
-            egui::Frame::new().fill(egui::Color32::from_black_alpha(210)).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+            let space = craft::ui::runtime::env::Env::of(ui).tokens.space;
+            egui::Frame::new().fill(egui::Color32::from_black_alpha(210)).corner_radius(6.0).inner_margin(space.pad.regular).show(ui, |ui| {
                 ui.set_width(width);
-                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.spacing_mut().item_spacing.y = space.gap.tight;
                 for l in &lines {
                     ui.label(egui::RichText::new(l).font(Tokens::role(ui, TypeRole::Mono)).color(egui::Color32::from_gray(230)));
                 }
-                ui.add_space(4.0);
+                ui.add_space(space.gap.row);
                 graph(ui, &frames, width);
                 ui.label(
                     egui::RichText::new("bars: blue = UI CPU, orange/red = waiting · ticks = a render arrived · line = 60 fps")
