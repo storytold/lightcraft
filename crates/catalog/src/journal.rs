@@ -1627,6 +1627,8 @@ mod tests_format_table {
             MISSING_FORMAT_VERSION,
             START_STEP_FORMAT_VERSION,
             FILM_FORMAT_VERSION,
+            ALBUM_ORDER_FORMAT_VERSION,
+            DNG_ORIGIN_FORMAT_VERSION,
         ];
         let mut sorted = versions.to_vec();
         sorted.sort_unstable();
@@ -1635,19 +1637,29 @@ mod tests_format_table {
         assert_eq!(sorted.last().copied(), Some(VERSION), "the newest format change is not VERSION");
     }
 
+    /// The numbers of the *Format versions* table rows in `source`, with or without a leading pipe.
+    fn format_table_rows(source: &str) -> Vec<u32> {
+        source
+            .lines()
+            .skip_while(|line| line.trim_end() != "//! # Format versions")
+            .map_while(|line| line.strip_prefix("//!"))
+            .filter_map(|line| line.trim_start().trim_start_matches('|').split_once('|'))
+            .filter_map(|(cell, _)| cell.trim().parse::<u32>().ok())
+            .collect()
+    }
+
     /// The numbered rows of the format table in the module docs strictly increase and end at `VERSION`.
     #[test]
     fn format_table_rows_strictly_increase_and_end_at_version() {
-        let source = include_str!("journal.rs");
-        let rows: Vec<u32> = source
-            .lines()
-            .filter_map(|line| line.strip_prefix("//!"))
-            .filter_map(|rest| rest.trim_start().strip_prefix('|'))
-            .filter_map(|rest| rest.split('|').next())
-            .filter_map(|cell| cell.trim().parse::<u32>().ok())
-            .collect();
+        let rows = format_table_rows(include_str!("journal.rs"));
         assert!(!rows.is_empty(), "no format table rows found");
         assert!(rows.windows(2).all(|pair| pair[0] < pair[1]), "format table rows do not strictly increase: {rows:?}");
         assert_eq!(rows.last().copied(), Some(VERSION), "the last format table row is not VERSION");
+    }
+
+    #[test]
+    fn format_table_row_without_a_leading_pipe_is_counted() {
+        let source = "//! # Format versions\n//!\n//! | Version | Adds |\n//! |---|---|\n//! | 1 | one |\n//! 1 | another |\n";
+        assert_eq!(format_table_rows(source), [1, 1]);
     }
 }
