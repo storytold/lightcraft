@@ -225,8 +225,8 @@ pub(crate) fn watch_active(s: &mut Session) -> Option<ViewBefore> {
     let active = s.selection.active.filter(|_| !s.keeps_active)?;
     // while a slider drag is open, measure from the view before the drag, so the command that ends it (or undoes it)
     // sees the photo the drag itself took out of the view
-    if let Some(i) = s.interaction.as_ref().filter(|i| i.view.0 == active) {
-        return Some(i.view.clone());
+    if let Some(view) = s.drag_view().filter(|view| view.0 == active) {
+        return Some(view);
     }
     let (_, view) = s.visible_shared();
     Some((active, view, s.catalog.revision))

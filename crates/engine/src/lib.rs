@@ -285,8 +285,11 @@ pub struct Interaction {
     /// `requested_wb` is an Auto that no preview worked out (its reads failed, or none was made) while the preview
     /// shows another white balance: the end works it out on the final positive, whether or not the conversion changed.
     pub auto_unresolved: bool,
-    /// The view and catalog revision when the drag began: what [`cmd::library::move_on_if_left`] needs when it ends.
+    /// The view and catalog revision when the drag began, or when the view was last asked something else (see
+    /// [`Session::drag_view`]): what [`cmd::library::move_on_if_left`] needs when it ends.
     pub(crate) view: cmd::library::ViewBefore,
+    /// What `view` was asked for ([`Session::view_asked`]).
+    view_asked: String,
 }
 
 /// Whether `op` sets photo `id`'s develop settings, itself or inside a batch.
@@ -2226,8 +2229,30 @@ impl Session {
         ))
     }
 
+    /// What the view is asked for: its source and filter, whatever their order.
+    fn view_asked(&self) -> String {
+        format!("{:?}|{:?}|{:?}|{:?}", self.source, self.filter, self.browse, self.library_folder)
+    }
+
+    /// The view the selection moves on from when the open drag ends: the one the drag began in. After another filter or
+    /// source was chosen during the drag it is the view as it is now, so a photo which that choice left out stays active,
+    /// as it does without a drag, and a photo that a later edit takes out moves on in the new view.
+    pub(crate) fn drag_view(&mut self) -> Option<cmd::library::ViewBefore> {
+        let asked = self.view_asked();
+        let i = self.interaction.as_ref()?;
+        if i.view_asked == asked {
+            return Some(i.view.clone());
+        }
+        let photo = i.photo;
+        let view = (photo, self.visible_shared().1, self.catalog.revision);
+        if let Some(i) = self.interaction.as_mut() {
+            (i.view, i.view_asked) = (view.clone(), asked);
+        }
+        Some(view)
+    }
+
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
-        let replaced = self.interaction.as_ref().map(|i| i.view.clone());
+        let replaced = self.drag_view();
         // the replaced drag is committed without moving the selection: the new one goes on with the same photo, and
         // carries the view to move on from when it ends
         self.commit_interaction()?;
@@ -2262,6 +2287,7 @@ impl Session {
             crop_edited: false,
             superseded: None,
             view,
+            view_asked: self.view_asked(),
         });
         Ok(())
     }
@@ -2277,7 +2303,7 @@ impl Session {
     /// photo out of the view during the drag moves on now ([`cmd::library::move_on_if_left`]), as it would have after
     /// a command.
     pub fn end_interaction(&mut self) -> Result<()> {
-        let watch = self.interaction.as_ref().map(|i| i.view.clone());
+        let watch = self.drag_view();
         let was_active = self.active();
         self.commit_interaction()?;
         if self.depth == 0 && cmd::library::move_on_if_left(self, watch) {
@@ -2346,7 +2372,7 @@ impl Session {
     /// earlier edit took out of the view (the drag this one replaced, which stays committed) moves on now, as in
     /// [`Session::end_interaction`]; a photo the cancel brought back into the view stays.
     pub fn cancel_interaction(&mut self) -> Result<()> {
-        let watch = self.interaction.as_ref().map(|i| i.view.clone());
+        let watch = self.drag_view();
         let was_active = self.active();
         // A snapshot an edit was committed over is not the photo's: the previews drawn after that
         // edit are given up and the photo comes back to what it left (CodeRabbit #4750).

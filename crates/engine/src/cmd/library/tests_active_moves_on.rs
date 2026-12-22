@@ -199,6 +199,32 @@ fn cancelling_a_drag_keeps_its_photo_unless_the_drag_it_replaced_took_the_photo_
 }
 
 #[test]
+fn a_filter_chosen_during_a_drag_leaves_its_photo_active_until_an_edit_takes_it_out_of_the_new_view() {
+    let drag = |s: &mut Session| {
+        open(s, 4);
+        s.begin_interaction("Exposure").unwrap();
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.4})).unwrap();
+    };
+    // the filter leaves the photo out, as it may without a drag: neither end of the drag moves on
+    for cancel in [true, false] {
+        let mut s = tagged();
+        drag(&mut s);
+        s.execute("library.filter", &json!({"rating": 5})).unwrap();
+        if cancel { s.cancel_interaction() } else { s.end_interaction() }.unwrap();
+        assert!(!s.visible_cloned().contains(&PhotoId(4)));
+        assert_eq!(s.selection, Selection::single(PhotoId(4)), "cancelled: {cancel}");
+    }
+    // the photo is in the new view until an edit takes it out: the drag moves on from its place there
+    let mut s = tagged();
+    s.execute("photo.setMeta", &json!({"ids": [5], "removeKeywords": ["cat"]})).unwrap();
+    drag(&mut s);
+    s.execute("library.filter", &json!({"keyword": "cat"})).unwrap();
+    s.execute("photo.setMeta", &json!({"removeKeywords": ["cat"]})).unwrap();
+    s.end_interaction().unwrap();
+    assert_eq!(s.selection, Selection::single(PhotoId(6)));
+}
+
+#[test]
 fn a_selection_hands_on_to_the_nearest_survivor_after_the_photo_or_else_before_it() {
     let mut s = tagged();
     s.execute("library.filter", &json!({"person": "Ann"})).unwrap();
