@@ -3338,6 +3338,22 @@ fn color_range_drag_samples_the_area_under_it() {
 }
 
 #[test]
+fn the_color_area_method_runs_only_an_area_sample() {
+    let mut h = color_range_armed();
+    let method = "engine.executeWithColorArea";
+    let area = json!({"command": "mask.sampleColor", "params": {"x": 0.21, "y": 0.31, "x2": 0.63, "y2": 0.73}});
+    let r = h.request(method, area, INPUT);
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(r["result"]["added"].as_u64().unwrap() >= 1, "{r}");
+    let before = color_samples(&h);
+    for request in [json!({"command": "mask.sampleColor", "params": {"x": 0.2, "y": 0.3}}), json!({"command": "edit.undo", "params": {"x2": 0.5}})] {
+        let r = h.request(method, request, INPUT);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+    assert_eq!(color_samples(&h), before, "a refused request changes nothing");
+}
+
+#[test]
 fn escape_gives_up_only_the_color_range_rectangle() {
     let mut h = color_range_armed();
     brush_at(&mut h, 0.05, 0.05);
