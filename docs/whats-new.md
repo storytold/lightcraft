@@ -7,9 +7,17 @@
   their files and unshared XMP sidecars to the system Trash. This runs immediately, without a confirmation.
   To do the same for all photos in Recently Deleted, use `library.emptyRecentlyDeleted {"files": "trash"}`.
   Empty Recently Deleted still keeps files on disk by default.
-- If a disk has no Trash, the photos and files stay in place and the result lists their IDs in `noTrash`.
-  Passing `"noTrash": "delete"` explicitly allows permanent erasure on those disks. Undo can restore
-  the library records and recover files still available in the Trash. It cannot recover erased files.
+- If a file needs to move and its disk has no Trash, the photo and file stay in place and the result lists
+  the photo ID in `noTrash`. A file shared with a photo that stays in the library stays on disk, so the
+  selected photo's record can be removed without appearing in `noTrash`. Passing `"noTrash": "delete"`
+  explicitly allows permanent erasure on those disks. Undo can restore the library records and recover
+  files still available in the Trash. It cannot recover erased files.
+- `sidecarsLeft` reports XMP sidecars left behind for originals that moved or were erased. Sidecars stay
+  on disk after permanent erasure, when another photo needs them, or when the sidecar move fails.
+  If an original's move fails, its sidecars stay with it.
+- If a restore is blocked, clear the obstruction and run `library.retryTrashRestores` in the same session
+  to retry pending restores without replaying catalog edits. If catalog removal fails after permanent
+  erasure, the error identifies the erased originals.
 - An external disk can use its own Trash even when the home Trash cannot be created. Moving files to
   the Trash is unavailable on Windows and in the browser.
 

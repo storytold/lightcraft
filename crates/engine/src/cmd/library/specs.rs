@@ -963,6 +963,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 use crate::cmd::trash::{NoTrash, trash_files};
 
                 const C: &str = "library.emptyRecentlyDeleted";
+                let params = p.as_object().ok_or_else(|| bad(C, "expected an object"))?;
+                if let Some(key) = params.keys().find(|key| !matches!(key.as_str(), "files" | "noTrash")) {
+                    return Err(bad(C, format!("unknown parameter `{key}`")));
+                }
                 let trash = match p.get("files").filter(|v| !v.is_null()).map(Value::as_str) {
                     None | Some(Some("keep")) => false,
                     Some(Some("trash")) => true,

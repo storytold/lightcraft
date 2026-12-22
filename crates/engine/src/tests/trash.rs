@@ -755,14 +755,14 @@ fn a_commit_keeps_failed_undo_restores_for_a_file_only_retry() {
         }
         assert!(s.redo.is_empty());
         assert_eq!(s.pending_trash_restores(), 1);
-        assert!(s.retry_trash_restores().is_some());
+        assert!(s.execute("library.retryTrashRestores", &json!({})).is_err());
         assert_eq!(s.pending_trash_restores(), 1);
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "IN THE WAY");
 
         std::fs::remove_file(&photo).unwrap();
         std::fs::write(&sidecar, "EDITED").unwrap();
         let history = s.undo.len();
-        assert!(s.retry_trash_restores().is_none());
+        assert_eq!(s.execute("library.retryTrashRestores", &json!({})).unwrap()["restored"], 1);
         assert_eq!(s.pending_trash_restores(), 0);
         assert_eq!(std::fs::read_to_string(&photo).unwrap(), "A");
         assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), "EDITED");
@@ -1954,6 +1954,23 @@ fn partial_trash_commit_replays_only_the_files_of_photos_that_left() {
 }
 
 #[test]
+fn a_rejected_catalog_commit_identifies_the_erased_original() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("erase-commit-failure");
+    let path = dir.file("nas/lost.jpg", "A");
+    let mut s = session(&dir);
+    let id = PhotoId(add(&mut s, &path));
+    let cancel = AtomicBool::new(false);
+    let plan = TrashPlan::new(&s, &[id], C).unwrap();
+    let survey = plan.survey(&cancel, None);
+    let work = plan.work(&s, survey, &HashSet::from([id]), &cancel, None).unwrap();
+    let finished = work.finish_with_commit(&mut s, C, |_, _, _| Err(crate::EngineError::Other("commit rejected".into())));
+    let error = finished.result.unwrap_err().to_string();
+    assert!(has(&s, id.0) && !exists(&path));
+    assert!(error.contains("commit rejected") && error.contains("lost.jpg") && error.contains(&format!("photo {}", id.0)), "{error}");
+}
+
+#[test]
 fn a_failed_album_rollback_does_not_give_history_files_of_restored_photos() {
     const C: &str = "photo.trashFiles";
     let dir = Scratch::new("partial-album-rollback");
@@ -2230,10 +2247,43 @@ fn a_new_owner_reaching_the_file_by_another_spelling_is_not_missing_once_the_fil
     // the photo leaves, its file stays with the new owner
     assert_eq!((r["removed"].as_u64(), r["shared"].as_u64()), (Some(1), Some(1)), "{r}");
     assert!(exists(&real) && has(&s, owner) && !has(&s, id.0));
+    assert_eq!(s.media.availability.exists(&real), Some(true), "the put-back refreshed the original path");
     assert!(!s.media.availability.is_gone(&alias), "the file is back, and this photo reaches it");
 }
 
 // ---- The commands
+
+#[test]
+fn both_trash_commands_invalidate_cached_originals_and_their_aliases() {
+    for recently_deleted in [false, true] {
+        let dir = Scratch::new("avail-trash");
+        let moved = dir.file("photoset/a.jpg", "A");
+        let aliases = [dir.at("photoset/./a.jpg"), dir.at("photoset/../photoset/a.jpg")];
+        let erased = dir.file("nas/b.jpg", "B");
+        let kept = dir.file("locked.jpg", "L");
+        let paths = [&moved, &aliases[0], &aliases[1], &erased, &kept];
+        let mut s = session(&dir);
+        let ids: Vec<_> = paths.iter().map(|path| add(&mut s, path)).collect();
+        s.media.availability.run_in_background(Arc::new(|| {}));
+        s.files_found(&paths.map(|path| PathBuf::from(path.as_str())));
+        assert!(paths.iter().all(|path| s.media.availability.exists(path) == Some(true)));
+
+        let r = if recently_deleted {
+            run(&mut s, "photo.delete", &ids, json!({})).unwrap();
+            s.execute("library.emptyRecentlyDeleted", &json!({"files": "trash", "noTrash": "delete"})).unwrap()
+        } else {
+            run(&mut s, "photo.trashFiles", &ids, json!({"noTrash": "delete"})).unwrap()
+        };
+        assert_eq!(r["removed"], 4, "{r}");
+        assert_eq!(r["trashed"], 1, "{r}");
+        assert_eq!(r["erased"], 1, "{r}");
+        for path in &paths[..4] {
+            assert!(!exists(path));
+            assert_ne!(s.media.availability.exists(path), Some(true), "{path}");
+        }
+        assert_eq!(s.media.availability.exists(&kept), Some(true));
+    }
+}
 
 #[test]
 fn the_selection_is_what_goes_without_ids_and_ids_win_when_given() {
@@ -2315,23 +2365,27 @@ fn erasing_is_asked_for_by_name_and_only_for_disks_without_a_trash() {
 
 #[test]
 fn empty_recently_deleted_takes_the_same_answer_about_disks_without_a_trash() {
+    const C: &str = "library.emptyRecentlyDeleted";
     let dir = Scratch::new("empty-no-trash");
     let (near, far) = (dir.file("a.jpg", "A"), dir.file("nas/b.jpg", "B"));
     let mut s = session(&dir);
     let (ia, ib) = (add(&mut s, &near), add(&mut s, &far));
     // a bad answer is an error whatever Recently Deleted holds
-    assert!(s.execute("library.emptyRecentlyDeleted", &json!({"files": "trash", "noTrash": "shred"})).is_err());
+    for params in [json!([]), json!({"file": "trash"}), json!({"files": "trash", "noTrash": "shred"})] {
+        assert!(s.execute(C, &params).is_err(), "{params}");
+    }
     run(&mut s, "photo.delete", &[ia, ib], json!({})).unwrap();
-    assert!(s.execute("library.emptyRecentlyDeleted", &json!({"files": "trash", "noTrash": "shred"})).is_err());
     // …also when the files are to stay: nothing is taken out of the library on a guess
-    assert!(s.execute("library.emptyRecentlyDeleted", &json!({"noTrash": "shred"})).is_err());
+    for params in [json!([]), json!({"file": "trash"}), json!({"files": "trash", "noTrash": "shred"}), json!({"noTrash": "shred"})] {
+        assert!(s.execute(C, &params).is_err(), "{params}");
+    }
     assert!(exists(&near) && exists(&far) && has(&s, ia) && has(&s, ib));
     // by default the photo on the disk without a Trash stays, in Recently Deleted, with its file
-    let r = s.execute("library.emptyRecentlyDeleted", &json!({"files": "trash"})).unwrap();
+    let r = s.execute(C, &json!({"files": "trash"})).unwrap();
     assert_eq!((r["deleted"].as_u64(), r["noTrash"].clone()), (Some(1), json!([ib])), "{r}");
     assert!(!has(&s, ia) && has(&s, ib) && exists(&far));
     // asked for by name, its file is erased
-    let r = s.execute("library.emptyRecentlyDeleted", &json!({"files": "trash", "noTrash": "delete"})).unwrap();
+    let r = s.execute(C, &json!({"files": "trash", "noTrash": "delete"})).unwrap();
     assert_eq!((r["deleted"].as_u64(), r["erased"].as_u64()), (Some(1), Some(1)), "{r}");
     assert!(!has(&s, ib) && !exists(&far));
 }
@@ -2375,4 +2429,54 @@ fn a_trash_command_retry_only_erases_files_the_previous_attempt_could_identify()
     assert_eq!(retry["erased"], 1);
     assert!(!exists(&asked) && !has(&s, one));
     assert!(exists(&unasked) && has(&s, two));
+}
+
+#[test]
+fn an_erase_retry_uses_the_fresh_survey_after_a_photo_is_relinked() {
+    const C: &str = "photo.trashFiles";
+    let dir = Scratch::new("fresh-erase-survey");
+    let (old, current) = (dir.file("nas/old/a.jpg", "OLD"), dir.file("nas/current/a.jpg", "CURRENT"));
+    let mut s = session(&dir);
+    let id = add(&mut s, &old);
+    let first = s.execute(C, &json!({"ids": [id]})).unwrap();
+    assert_eq!(first["noTrash"], json!([id]));
+    s.commit(
+        "Relink",
+        Op::Relink { id: PhotoId(id), file_name: "a.jpg".into(), source: Source::File { path: current.clone() }, format: None, kind: None },
+    )
+    .unwrap();
+
+    let r = s.execute(C, &json!({"ids": [id], "noTrash": "delete"})).unwrap();
+    assert_eq!(r["erased"], 1, "{r}");
+    assert!(exists(&old) && !exists(&current) && !has(&s, id));
+}
+
+#[test]
+fn retrying_erase_requires_fresh_consent_after_the_file_is_replaced() {
+    for surveyed in [true, false] {
+        let dir = Scratch::new(if surveyed { "erase-replaced-known" } else { "erase-replaced-unknown" });
+        let file = dir.file("nas/a.jpg", "ORIGINAL");
+        let mut s = session(&dir);
+        if !surveyed {
+            s.trash = Arc::new(UnknownTrash(FolderBin::default()));
+        }
+        let id = add(&mut s, &file);
+        let first = run(&mut s, "photo.trashFiles", &[id], json!({})).unwrap();
+        assert_eq!(first["noTrash"], json!([id]), "{first}");
+
+        let original = dir.at("nas/original.jpg");
+        std::fs::rename(&file, &original).unwrap();
+        std::fs::write(&file, "REPLACEMENT").unwrap();
+
+        let retry = run(&mut s, "photo.trashFiles", &[id], json!({"noTrash": "delete"})).unwrap();
+        assert_eq!(retry["noTrash"], json!([id]), "{retry}");
+        assert_eq!(retry["erased"], 0, "{retry}");
+        assert!(has(&s, id));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "REPLACEMENT");
+
+        let confirmed = run(&mut s, "photo.trashFiles", &[id], json!({"noTrash": "delete"})).unwrap();
+        assert_eq!(confirmed["erased"], 1, "{confirmed}");
+        assert!(!exists(&file) && !has(&s, id));
+        assert_eq!(std::fs::read_to_string(&original).unwrap(), "ORIGINAL");
+    }
 }
