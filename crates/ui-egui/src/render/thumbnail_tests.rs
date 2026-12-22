@@ -231,6 +231,8 @@ fn snapshot_tracks_cow_edits_undo_reload_and_replacement() {
             content_hash: Some("changed".into()),
             preview_only: None,
             preview_checked: String::new(),
+            raw_active_size: None,
+            raw_denoise_supported: None,
         })
         .unwrap();
     assert!(!r.thumb_current(catalog.photo(PhotoId(1)).unwrap(), 384, 10));

@@ -1039,6 +1039,8 @@ pub fn commit_batch(
                 let mut p = Photo::new(id, Source::File { path: stored }, &name, &info.format, info.width, info.height, &now);
                 p.kind = info.kind;
                 p.file_size = info.file_size;
+                p.raw_active_size = info.raw_active_size;
+                p.raw_denoise_supported = info.raw_denoise_supported;
                 p.as_shot_wb = info.as_shot_wb;
                 p.dng_origin = input_hash.zip(info.content_hash.clone()).map(Box::new);
                 p.content_hash = info.content_hash;

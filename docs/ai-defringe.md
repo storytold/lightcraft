@@ -30,9 +30,10 @@ you can still switch AI Defringe off on photos that used it. Builds without the 
 
 ## How it works
 
-For each photo with AI Defringe on, the model reads the picture at the Defringe stage: the full-size source developed
-with the default settings up to that point (white balance, exposure, lateral chromatic aberration removed, and the
-camera's own lens corrections; no crop or rotation). Its correction is kept as a gain per channel for each pixel it
+For each photo with AI Defringe on, the model reads the picture at the Defringe stage: the full-size source (or the
+smart preview while the original is offline or unreadable) developed with the default settings up to that point
+(white balance, exposure, lateral chromatic aberration removed, and the camera's own lens corrections; no crop or
+rotation). Its correction is kept as a gain per channel for each pixel it
 changes, applied to the source picture before the develop pipeline. Lateral chromatic aberration correction reads each
 colour plane of a pixel from a slightly different place in the source, so each plane's gain is moved back to where it
 was read from (spread over the four source pixels around it). So:
@@ -138,6 +139,10 @@ during an install, the new model being written (`installed/installing-<process i
 
 - No model is distributed with LightCraft or offered for download.
 - The correction is made from the plain picture, not the AI-denoised one.
+- Export preparation sizes AI Defringe work from the correction's grid or from metadata and a
+  short header prefix, without decoding the original; damage to the original's body after a
+  valid header is left to the renderer's loader/fallback, so such an export may reserve the
+  full-size estimate even when the render falls back to a smart preview.
 - Processor only; a graphics card path and a background queue for photos other than the one being edited remain to
   do.
 - The Amount scales the gain linearly; at Amount 100 the result is the model's.

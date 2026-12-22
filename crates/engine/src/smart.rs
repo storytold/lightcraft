@@ -167,6 +167,12 @@ impl PreviewPath {
         self.load_with_path().map(|(_, source)| source)
     }
 
+    /// Pixel dimensions stored in the header of the first compatible proxy [`Self::load_with_path`]
+    /// would use, without decoding its JPEG.
+    pub(crate) fn dimensions(&self) -> Option<(usize, usize)> {
+        self.load_candidates().into_iter().find_map(|path| if compatible_header(&path, self.raw) { proxy_header_size(&path) } else { None })
+    }
+
     /// Framing alone cannot establish that the JPEG decodes or the facts match its consumer.
     pub(crate) fn load_with_path(&self) -> Result<(PathBuf, crate::media::DecodedSource), String> {
         let mut error = None;
@@ -243,6 +249,21 @@ const FILE_MAX: usize = 1024 * 1024 * 1024;
 /// Check framing and declared facts without decoding JPEG pixels or copying matte planes.
 fn compatible_header(path: &Path, expected: Option<bool>) -> bool {
     is_valid(path) && compatible_facts(path, expected) == Some(true)
+}
+
+/// The `w` and `h` fields of the header of the smart preview at `path` (no JPEG decode).
+fn proxy_header_size(path: &Path) -> Option<(usize, usize)> {
+    use std::io::Read;
+    let file = crate::read_file::open_regular(path).ok()?;
+    let mut head = Vec::new();
+    file.take(HEADER_MAX).read_to_end(&mut head).ok()?;
+    let rest = head.strip_prefix(MAGIC)?;
+    let nl = rest.iter().position(|b| *b == b'\n')?;
+    let header: serde_json::Value = serde_json::from_slice(rest.get(..nl)?).ok()?;
+    let w = usize::try_from(header.get("w")?.as_u64()?).ok()?;
+    let h = usize::try_from(header.get("h")?.as_u64()?).ok()?;
+    let pixels = (w as u64).checked_mul(h as u64)?;
+    (w > 0 && h > 0 && pixels <= MAX_PROXY_PIXELS).then_some((w, h))
 }
 
 fn compatible_facts(path: &Path, expected: Option<bool>) -> Option<bool> {

@@ -680,6 +680,8 @@ pub(crate) fn content_facts_op(
     let same = info.content_hash == ph.content_hash
         && info.file_size == ph.file_size
         && (info.width, info.height) == (ph.width, ph.height)
+        && info.raw_active_size == ph.raw_active_size
+        && info.raw_denoise_supported == ph.raw_denoise_supported
         && info.preview_only == ph.preview_only
         && preview_checked == ph.preview_checked;
     (!same).then(|| Op::SetContent {
@@ -690,6 +692,8 @@ pub(crate) fn content_facts_op(
         content_hash: info.content_hash.clone(),
         preview_only: info.preview_only.clone(),
         preview_checked,
+        raw_active_size: info.raw_active_size,
+        raw_denoise_supported: info.raw_denoise_supported,
     })
 }
 

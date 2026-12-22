@@ -57,6 +57,7 @@ pub(crate) use model::{Loader, Model};
 #[cfg(feature = "denoise")]
 pub use model::{Serving, serving};
 pub(crate) use products::eligible;
+pub(crate) use products::raw_info_supports_denoise;
 #[cfg(test)]
 pub(crate) use products::{JobSpec, MakeError, Progress, make_product};
 pub use settings::{DEFAULT_CACHE_GB, DIR, EXT};

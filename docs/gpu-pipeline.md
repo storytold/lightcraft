@@ -250,7 +250,9 @@ walks the drive.
 ## Where it is used
 - `lightcraft_engine::media::develop` (called by every `RenderJob`): loupe / before / compare views,
   `render_now` (CLI, MCP, control channel renders) and exports render on the GPU when one is
-  available. Thumbnails (grid, filmstrip, preset and profile previews, faces) render on the GPU
+  available (an export fixes that choice with its working-memory reservation when prepared: a
+  queued export keeps the reservation if the preference changes, and a later switch-off still
+  renders on the CPU). Thumbnails (grid, filmstrip, preset and profile previews, faces) render on the GPU
   once the device is ready (`lightcraft_gpu::ready()`) and on the CPU until then, so they never
   wait for device creation at startup. Six workers rendering 256 px thumbnails: 3.6 ms each on an
   RTX 5070 vs 4.3–5.2 ms on 32 CPU threads (`crates/gpu/tests/it/thumbs_bench.rs`), and the cores stay
@@ -586,6 +588,56 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
   and cgroup limits: on Linux it is the smaller of `MemTotal` and the process's cgroup memory limit
   (`memory.max`, walking the process's cgroup and up to 64 ancestor levels towards the mount point;
   v1 `memory.limit_in_bytes`), as is merge's 75 %.
+- Exports hold their estimated working memory from a separate gate (`memory::export_gate`): its
+  admission limit is `min(2 × budget, RAM / 2)` when RAM is known, and at most 1 GiB on machines
+  ≤ 8 GiB whose RAM is known (one render lane, shared with foreground Build Previews and Find
+  Similar; background preview preparation uses `prep::background_lanes()`; Linux, macOS, FreeBSD);
+  Windows reports no RAM, so it keeps `2 × budget` and core-based lanes. These are admission
+  limits, not hard
+  bounds: a photo larger than the limit still runs when nothing else holds the gate (a full-size
+  24 MP export is about 1.1 GiB before extras) and runs alone; the same exception applies to the
+  half-RAM limit. The gate holds each photo's estimate and releases it after encoding; that
+  estimate includes its source and output pictures, spot snapshot copies, plus gain-map,
+  high-bit-depth, denoise, AI Defringe and GPU buffers when those paths run. Denoise bytes count
+  only when the prepared source actually pairs a denoised picture: a File source pairs a cached
+  product only when its compressed strips pass their CRCs and its header grid matches the raw
+  active-area dimensions cached by the import probe (not the catalog's default-crop or pixel-aspect
+  dimensions; a catalog without that cached probe trusts the current readable product's header
+  without reopening the original), a pending make plan is charged once attached, and the lazy mix only
+  at a partial positive amount. A File source keeps the plain picture at zero effective Amount
+  (Amount 0 or Detail hidden), and a cached-only plan whose original is missing, changed in size
+  or unreadable while a smart preview exists renders the proxy plain without the charge; a
+  session without a denoise loader exports plain too. The denoise entry point rejects non-Bayer
+  layouts (X-Trans, demosaiced, or a non-checkerboard CFA cell) and header codings the raw decoder
+  reports unsupported (TIFF compression or predictor, every lossless-JPEG or JPEG XL tile header,
+  DNG 1.7 interleave factors, Sony ARW6 LL3 quantiser indices, Nikon lossy-after-split strip-end
+  rules) before attaching a plan, using whether the import probe cached those checks (no original
+  read during preparation; a catalog without the cached probe keeps the pending plan and the
+  worker falls back plain), so supported raws are charged and unsupported ones export the plain
+  source without the charge. Deterministic denoise twin/mix bytes (loaded twins, current
+  readable cached products, and pending makes for a cached supported raw with active dimensions
+  and a loader — a make plan never uses the smart-preview fallback) stay in the hard RAM refusal,
+  while uncertain bytes (a legacy pending make without cached support or active dimensions, or
+  header-only product trust that can still render plain) stay in the export gate reservation
+  only. AI
+  Defringe bytes count for a ready correction only when it changes pixels (an empty
+  correction returns the source unchanged), with the gain workspace when the correction grid
+  differs from the export source, and for making one when the correction is missing (its make
+  buffers and the later corrected clone are sequential, not summed). The export source size for
+  AI Defringe comes from the correction/recipe grid, or for a ready correction a metadata/header
+  check that does not decode the original; body damage after a valid header is left to the
+  renderer's loader/fallback. A gain-map JPEG's second HDR render reuses one render's working
+  set and the same prepared source and defringe plan; only the retained SDR image (4 B/out),
+  the HDR render's own Rgba8 image (4 B/out) and the HDR float samples (12 B/out) are added.
+  The GPU allowance adds the source upload and host RGB-word copy (24 B/src), the active
+  spatial planes, visible mask alpha/combine buffers, texture/sharpen combined copy and filter
+  workspace per output pixel, deep depth output/readback, and the device pool allowance
+  (budget / 8); it follows the same enabled && handles(depth) && no-Fill predicate as the GPU
+  path. Preparation's hard RAM refusal for enlarged exports checks the CPU-path estimate only;
+  GPU buffers are best-effort and fall back to the CPU on failure, so the conservative GPU
+  allowance does not refuse an export that would fall back to the CPU, even when a
+  unified-memory GPU is active. If the GPU allowance would push a CPU-fitting export over known
+  RAM, that export stays on the CPU.
 - On desktop, after 60 s without rendering, the renderer clears per-view CPU and GPU stage
   caches and frees any buffers they return to the pool. The displayed textures stay on screen.
   The next edit rebuilds the stages. Pending work or a zoom window (including Before and
@@ -593,8 +645,8 @@ A view's stages keep an uploaded source only up to 96 MB (a Preview-level source
 - Decodes free the file's bytes and the raw samples as soon as they are consumed and colour /
   crop / orient in place. macOS keeps freed large blocks resident ("reusable") until the system
   is short of memory, so the resident size climbed with every photo decoded; the apps install
-  `malloc_zone_pressure_relief` as `memory::set_release_hook`, called after each decode, import
-  and idle trim.
+  `malloc_zone_pressure_relief` as `memory::set_release_hook`, called after each decode, import,
+  exported photo and idle trim.
 - Result (M4 Pro, 14 raws, loupe, 12 steps): peak RSS 1.9–2.3 GB → 0.83–0.99 GB, peak footprint
   2.5–2.6 GB → 0.91–0.96 GB, heap peak 930 → ~600 MB; stepping median ~13 ms (unchanged).
 

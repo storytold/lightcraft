@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::Session;
 use crate::aidefringe::{CONTRACT, MANIFEST, PhotoState};
-use crate::export::{ExportOptions, export_photo};
+use crate::export::{ExportOptions, export_photo, prepare_export};
 use crate::tests_xmp::{synthetic_dng_of, temp_dir};
 
 /// A raw whose left part is bright, with a 4 px magenta stripe on its edge, then mid grey.
@@ -45,10 +45,15 @@ struct Setup {
 }
 
 fn setup(tag: &str) -> Setup {
+    setup_with_dng(tag, stripe_dng(320, 288))
+}
+
+/// [`setup`] with the raw file `dng`.
+fn setup_with_dng(tag: &str, dng: Vec<u8>) -> Setup {
     let dir = temp_dir(tag);
     let originals = dir.join("originals");
     std::fs::create_dir_all(&originals).unwrap();
-    std::fs::write(originals.join("stripe.dng"), stripe_dng(320, 288)).unwrap();
+    std::fs::write(originals.join("stripe.dng"), dng).unwrap();
     let mut s = Session::new().with_fs();
     s.open_library(dir.join("library"), false).unwrap();
     s.execute("library.import", &json!({"paths": [originals.join("stripe.dng").to_string_lossy()]})).unwrap();
@@ -62,15 +67,50 @@ fn photo(s: &Session) -> lightcraft_catalog::PhotoId {
     s.catalog.photos().next().unwrap().id
 }
 
+/// Writes a `w × h` smart preview for photo `id` into the session's smart-preview folder.
+fn write_smart_preview(s: &Session, id: lightcraft_catalog::PhotoId, w: usize, h: usize) {
+    let p = s.catalog.photo(id).unwrap().clone();
+    let dir = s.media.smart_dir.clone().expect("smart previews folder");
+    let path = crate::smart::PreviewPath::new(&dir, &p);
+    let write = path.write_path().to_path_buf();
+    std::fs::create_dir_all(write.parent().unwrap()).unwrap();
+    let info = crate::media::source_info(&p);
+    // a bright edge with a magenta fringe, so the defringe model changes pixels in the proxy
+    let image = lightcraft_raster::Rgb32f::from_fn(w, h, |x, _| {
+        let edge = (x * 96 / 320).max(1);
+        if x < edge {
+            [0.6, 0.6, 0.6]
+        } else if x < edge + 3 {
+            [0.45, 0.08, 0.60]
+        } else {
+            [0.18, 0.18, 0.18]
+        }
+    });
+    std::fs::write(write, crate::smart::encode(&image, Some(&info)).unwrap()).unwrap();
+}
+
+/// The original file path of photo `id`.
+fn original_path(s: &Session, id: lightcraft_catalog::PhotoId) -> PathBuf {
+    if let lightcraft_catalog::Source::File { path } = &s.catalog.photo(id).unwrap().source {
+        PathBuf::from(path)
+    } else {
+        panic!("a test photo should be backed by a file");
+    }
+}
+
 /// Install the model at `path` as the app does: inspect it, then install what was inspected, acknowledged.
 fn install_path(s: &mut Session, path: &Path) -> crate::Result<Value> {
     let model = s.execute("aiDefringe.models.inspect", &json!({"path": path.to_string_lossy()}))?;
     s.execute("aiDefringe.models.install", &json!({"path": path.to_string_lossy(), "model": model, "acknowledged": true}))
 }
 
-fn install(x: &mut Setup) -> Value {
-    let path = model_files(&x.dir, [-3.0, 3.0, 10.0]);
+fn install_with(x: &mut Setup, out: [f32; 3]) -> Value {
+    let path = model_files(&x.dir, out);
     install_path(&mut x.s, &path).unwrap()
+}
+
+fn install(x: &mut Setup) -> Value {
+    install_with(x, [-3.0, 3.0, 10.0])
 }
 
 #[test]
@@ -267,6 +307,157 @@ fn an_export_makes_the_correction_when_it_is_missing_and_never_comes_out_without
     // without a model it fails rather than export without the correction
     x.s.execute("aiDefringe.models.remove", &json!({})).unwrap();
     assert!(export_photo(&mut x.s, id, &o, 1).is_err());
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+#[test]
+fn an_export_reserves_ai_defringe_make_and_ready_work() {
+    let mut x = setup("adf-export-weight");
+    let id = photo(&x.s);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 320, "height": 320}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    install(&mut x);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    let making = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert!(making > baseline, "making the correction reserves the full-size decode and model tiles");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        x.s.execute("aiDefringe.pump", &json!({})).unwrap();
+        match x.s.aidefringe_state(id) {
+            PhotoState::Ready { .. } => break,
+            PhotoState::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+        assert!(std::time::Instant::now() < deadline, "the correction never came");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let ready = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert!(ready > baseline, "a ready correction reserves its corrected copy");
+    assert!(ready < making, "a ready correction reserves less than making it");
+    assert_eq!(ready - baseline, 320 * 288 * 12, "the full-size correction grid matches the export source: only the 12 B/px clone is charged");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// An offline original loads its smart preview: AI Defringe Make sizes from the proxy grid, and
+/// the correction made from it matches the proxy export source so Ready charges only the clone.
+#[test]
+fn ai_defringe_export_weights_an_offline_smart_preview_by_its_own_size() {
+    let mut x = setup_with_dng("adf-smart-offline", stripe_dng(1200, 960));
+    let id = photo(&x.s);
+    let original = original_path(&x.s, id);
+    write_smart_preview(&x.s, id, 300, 240);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 600, "height": 480}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    install(&mut x);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    let online_make = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test() - baseline;
+    std::fs::remove_file(&original).unwrap();
+    let p = x.s.catalog.photo(id).unwrap().clone();
+    let source = x.s.media.source_ref_uncached(&p, crate::media::SourceLevel::Full);
+    assert!(matches!(source, crate::media::SourceRef::Smart { .. }), "the deleted original uses the smart-preview route");
+    assert_eq!(source.expected_dimensions((1200, 960), p.file_size), Some((300, 240)), "the proxy header gives its dimensions");
+    let offline_make = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test() - baseline;
+    assert!(offline_make < online_make, "an offline smart preview's make charge follows the proxy grid, not the photo size");
+    assert!(export_photo(&mut x.s, id, &o, 1).is_ok(), "the offline proxy export makes the correction and renders");
+    let ready = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test() - baseline;
+    assert_eq!(ready, 300 * 240 * 12, "a proxy-grid correction matches the proxy source: only the 12 B/px clone is charged");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// An original that exists but cannot be decoded falls back to its smart preview: Make uses the
+/// proxy grid and Ready matches it, so an unreadable original does not charge the full-size work.
+#[test]
+fn ai_defringe_export_weights_an_unreadable_original_fallback_by_its_proxy_size() {
+    let mut x = setup_with_dng("adf-smart-fallback", stripe_dng(1200, 960));
+    let id = photo(&x.s);
+    let original = original_path(&x.s, id);
+    write_smart_preview(&x.s, id, 300, 240);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 600, "height": 480}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    install(&mut x);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    let online_make = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test() - baseline;
+    std::fs::write(&original, b"not an image or raw file").unwrap();
+    let fallback_make = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test() - baseline;
+    assert!(fallback_make < online_make, "an unreadable original's fallback make follows the proxy grid");
+    assert!(export_photo(&mut x.s, id, &o, 1).is_ok(), "the fallback export makes the correction and renders from the proxy");
+    let ready = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test() - baseline;
+    assert_eq!(ready, 300 * 240 * 12, "a correction made from the fallback proxy matches the proxy source");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// An original whose header is valid but whose body is truncated fails the loader and falls back
+/// to its smart preview: Make and Ready use the proxy size, not the full photo dimensions.
+#[test]
+fn ai_defringe_export_weights_a_truncated_original_body_by_its_proxy_size() {
+    let mut x = setup_with_dng("adf-smart-truncated", stripe_dng(1200, 960));
+    let id = photo(&x.s);
+    let original = original_path(&x.s, id);
+    write_smart_preview(&x.s, id, 300, 240);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 600, "height": 480}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    install(&mut x);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    let online_make = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test() - baseline;
+    let bytes = std::fs::read(&original).unwrap();
+    std::fs::write(&original, &bytes[..bytes.len() * 3 / 4]).unwrap();
+    let fallback_make = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test() - baseline;
+    assert!(fallback_make < online_make, "a truncated recognized original falls back to the proxy grid");
+    assert!(export_photo(&mut x.s, id, &o, 1).is_ok(), "the fallback export makes the correction and renders from the proxy");
+    let ready = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test() - baseline;
+    assert_eq!(ready, 300 * 240 * 12, "a correction made from the truncated original's proxy matches the proxy source");
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// An online original with a smart preview built beside it is not decoded during export
+/// preparation: the source dimensions check reads only metadata and a short header prefix.
+#[test]
+fn online_defringe_preparation_does_not_decode_the_original() {
+    let mut x = setup_with_dng("adf-no-prep-decode", stripe_dng(1200, 960));
+    let id = photo(&x.s);
+    write_smart_preview(&x.s, id, 300, 240);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 600, "height": 480}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    install(&mut x);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    let decode_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = decode_calls.clone();
+    x.s.media.file_loader = Some(std::sync::Arc::new(move |_, _, _| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err("the decoder ran during export preparation".into())
+    }));
+    let prepared = prepare_export(&mut x.s, id, &o, 1).unwrap();
+    assert_eq!(decode_calls.load(std::sync::atomic::Ordering::Relaxed), 0, "preparation must not decode the original raw");
+    assert!(prepared.weight_for_test() > baseline, "the missing correction's make work is still reserved");
+    let _ = std::fs::remove_dir_all(x.dir);
+}
+
+/// A ready correction whose model changed no pixel returns the source unchanged when applied, so
+/// it adds no corrected copy or gain workspace to the export weight and hard RAM check.
+#[test]
+fn an_empty_ready_correction_adds_no_export_weight() {
+    let mut x = setup("adf-empty-weight");
+    let id = photo(&x.s);
+    let o = ExportOptions::from_json(&json!({"format": "png", "width": 320, "height": 320}));
+    let baseline = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    install_with(&mut x, [0.0, 0.0, 0.0]);
+    x.s.execute("aiDefringe.toggle", &json!({"enabled": true})).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        x.s.execute("aiDefringe.pump", &json!({})).unwrap();
+        match x.s.aidefringe_state(id) {
+            PhotoState::Ready { changed } => {
+                assert_eq!(changed, 0, "the no-op model changes no pixel");
+                break;
+            }
+            PhotoState::Failed { error } => panic!("{error}"),
+            _ => {}
+        }
+        assert!(std::time::Instant::now() < deadline, "the correction never came");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let ready = prepare_export(&mut x.s, id, &o, 1).unwrap().weight_for_test();
+    assert_eq!(ready, baseline, "an empty ready correction reserves no corrected copy");
     let _ = std::fs::remove_dir_all(&x.dir);
 }
 

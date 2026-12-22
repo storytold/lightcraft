@@ -261,6 +261,13 @@ pub enum Op {
         /// retained for supported ORF files so their withdrawal recheck runs only once.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         preview_checked: String,
+        /// Raw sensor active-area dimensions from the same probe (see [`Photo::raw_active_size`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_active_size: Option<(u32, u32)>,
+        /// Whether the raw layout and coding are denoiseable from the same probe (see
+        /// [`Photo::raw_denoise_supported`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_denoise_supported: Option<bool>,
     },
     /// The verified raw and DNG hashes paired by a conversion or legacy Restore.
     SetDngOrigin {
@@ -1379,7 +1386,7 @@ impl Catalog {
                 self.index.text_changed(id, self.photos.get(&id).map(|p| &**p));
                 old
             }
-            Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked } => {
+            Op::SetContent { id, width, height, file_size, content_hash, preview_only, preview_checked, raw_active_size, raw_denoise_supported } => {
                 let p = self.photo_mut(id)?;
                 Op::SetContent {
                     id,
@@ -1389,6 +1396,8 @@ impl Catalog {
                     content_hash: std::mem::replace(&mut p.content_hash, content_hash),
                     preview_only: std::mem::replace(&mut p.preview_only, preview_only),
                     preview_checked: std::mem::replace(&mut p.preview_checked, preview_checked),
+                    raw_active_size: std::mem::replace(&mut p.raw_active_size, raw_active_size),
+                    raw_denoise_supported: std::mem::replace(&mut p.raw_denoise_supported, raw_denoise_supported),
                 }
             }
             Op::SetEmbeddedLens { id, lens } => {

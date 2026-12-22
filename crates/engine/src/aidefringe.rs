@@ -262,6 +262,14 @@ pub type Model = lightcraft_denoise::defringe::Model;
 #[cfg(not(feature = "denoise"))]
 pub struct Model;
 
+#[cfg(not(feature = "denoise"))]
+impl Model {
+    /// No model can run in this build, so it needs no tile workspace.
+    pub fn bytes_per_tile(&self) -> usize {
+        0
+    }
+}
+
 #[cfg(feature = "denoise")]
 fn load_model(bytes: &[u8]) -> Result<Model, String> {
     let net = lightcraft_denoise::onnx::read_bytes(bytes).map_err(|e| e.to_string())?;
@@ -331,6 +339,12 @@ struct Memo {
 impl Correction {
     pub fn changed(&self) -> usize {
         self.index.len()
+    }
+
+    /// Dimensions of the picture this correction's pixel grid was made from (the full source,
+    /// or the smart preview it was made from offline).
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.w, self.h)
     }
 
     /// `src` with the correction applied at `amount` (0..1). A source smaller than the correction gets, for each of
@@ -520,6 +534,9 @@ pub struct Recipe {
     pub key: u64,
     source: SourceRef,
     info: SourceInfo,
+    /// Dimensions of the source picture the correction will be made from (full size, or the
+    /// smart preview the source loads offline or when the original is unreadable).
+    grid: (usize, usize),
     model: Arc<Model>,
     path: Option<PathBuf>,
     publish: Publish,
@@ -646,6 +663,25 @@ impl ForRender {
             ForRender::Make(r, _) => r.key,
         }
     }
+
+    /// Working memory each concurrent model tile needs while making the correction: the model's
+    /// workspace plus its 20×128×128 f32 input and 3×256×256 f32 output (2 MiB). `None` when the
+    /// correction is already ready.
+    pub(crate) fn make_tile_bytes(&self) -> Option<usize> {
+        match self {
+            ForRender::Ready(..) => None,
+            ForRender::Make(recipe, _) => Some(recipe.model.bytes_per_tile().saturating_add(2 << 20)),
+        }
+    }
+
+    /// Dimensions of the correction's pixel grid: the ready correction's grid, or the source grid
+    /// a make recipe will load (full size, or a smart-preview proxy offline/unreadable).
+    pub(crate) fn grid_dimensions(&self) -> (usize, usize) {
+        match self {
+            ForRender::Ready(correction, _) => correction.dimensions(),
+            ForRender::Make(recipe, _) => recipe.grid,
+        }
+    }
 }
 
 struct Job {
@@ -758,8 +794,10 @@ impl Session {
         let key = key(&p, &sha);
         let path = self.aidefringe_dir().map(|d| d.join(format!("{key:016x}.lcadf")));
         let source = self.media.source_ref_uncached(&p, SourceLevel::Full);
+        let photo_dims = (p.width.max(1) as usize, p.height.max(1) as usize);
+        let grid = source.expected_dimensions(photo_dims, p.file_size).unwrap_or(photo_dims);
         let publish = Publish { epoch: self.aidefringe.epoch.clone(), at: self.aidefringe_epoch() };
-        Ok(Recipe { photo: id, key, source, info: self.source_info(id), model, path, publish })
+        Ok(Recipe { photo: id, key, source, info: self.source_info(id), grid, model, path, publish })
     }
 
     fn aidefringe_epoch(&self) -> u64 {

@@ -432,9 +432,24 @@ impl MediaCache {
 
     /// [`Self::source_ref_with`] developed with camera profile `wanted` (none: the file's own colour).
     fn source_ref_for(&mut self, p: &Photo, level: SourceLevel, cached: bool, wanted: Option<(String, Arc<DcpProfile>)>) -> SourceRef {
-        let mut r = self.source_ref_plain(p, level, cached, wanted);
-        if let (SourceRef::File { denoise, .. }, Some((spec, loader))) = (&mut r, self.denoise.get(p.id)) {
-            *denoise = Some((spec.clone(), loader.clone()));
+        let mut r = self.source_ref_plain(p, level, cached, wanted.clone());
+        // Only a positive effective Amount pairs a denoised picture; zero or a hidden Detail
+        // section keeps the plain source, without attaching an indexed plan that would load it.
+        let spec = (p.develop.denoise_amount() > 0.0).then(|| self.denoise.get(p.id).map(|(spec, loader)| (spec.clone(), loader.clone()))).flatten();
+        if let Some((spec, loader)) = spec {
+            // A cached source from a zero-amount or plain render lacks the twin now requested;
+            // reload from the file with the plan rather than serving it without denoise.
+            let cached_has_twin = match &r {
+                SourceRef::Loaded(source) => source.denoised.as_ref().is_some_and(|twin| twin.product_key == spec.key),
+                SourceRef::Fit { from, .. } => from.denoised.as_ref().is_some_and(|twin| twin.product_key == spec.key),
+                _ => true,
+            };
+            if cached && !cached_has_twin {
+                r = self.source_ref_plain(p, level, false, wanted);
+            }
+            if let SourceRef::File { denoise, .. } = &mut r {
+                *denoise = Some((spec.clone(), loader.clone()));
+            }
         }
         r
     }

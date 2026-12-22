@@ -34,13 +34,23 @@ pub fn run_batch(
 
 /// How many photos of a batch of `n` render side by side. Each render already spreads its rows
 /// over every core; the others fill the cores while it decodes, encodes or waits for the GPU.
-/// One on wasm32 (no threads).
+/// One on wasm32 (no threads), and one on a small machine (≤ 8 GiB) whose RAM is known (Linux,
+/// macOS, FreeBSD): a batch's peak is then a large share of RAM and side-by-side lanes freeze
+/// the desktop (issue #1726). Windows reports no RAM without native calls, so it keeps the
+/// core-based lane count (see `crate::memory::total_ram`). Foreground Build Previews and Find
+/// Similar share this lane count, so the small-machine cap applies to their photo workers too;
+/// background preview preparation uses its own `prep::background_lanes()` policy.
 pub fn export_parallelism(n: usize) -> usize {
     if cfg!(target_arch = "wasm32") {
         return 1;
     }
     let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
-    (cores / 4).clamp(1, 4).min(n.max(1))
+    export_parallelism_with(n, crate::memory::total_ram(), cores)
+}
+
+/// [`export_parallelism`] for an explicit RAM size (bytes), `None` when unknown, and core count.
+pub(super) fn export_parallelism_with(n: usize, ram: Option<usize>, cores: usize) -> usize {
+    if cfg!(target_arch = "wasm32") || crate::memory::is_small_machine(ram) { 1 } else { (cores / 4).clamp(1, 4).min(n.max(1)) }
 }
 
 /// [`run_batch`] with `lanes` photos in flight (the calling thread is one of them).
@@ -104,11 +114,14 @@ impl Drop for StopOnDrop<'_> {
 }
 
 /// Run one photo's export holding its working memory from [`crate::memory::export_gate`]; a panic
-/// becomes that photo's error, not the batch's end.
+/// becomes that photo's error, not the batch's end. The allocator's freed pages are handed back
+/// after each photo so the next starts from a low resident size (issue #1726).
 fn run_gated(item: PreparedExport) -> Result<Exported, String> {
     let _held = crate::memory::export_gate().acquire(item.weight);
     let what = format!("exporting {}", item.file_name);
-    crate::guard::catch(&what, || item.run()).and_then(|r| r)
+    let r = crate::guard::catch(&what, || item.run()).and_then(|r| r);
+    crate::memory::release();
+    r
 }
 
 /// The photos of a batch shared by its lanes: each lane takes the next one, at most

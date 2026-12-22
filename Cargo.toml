@@ -55,6 +55,8 @@ craft-sqlite = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfc
 craft-naming = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "ef61dfcc77558e2c2caea9664c19b35c31a54456" }
 jpeg-encoder = { version = "0.7", default-features = false, features = ["std"] }
+# Pure-Rust JPEG XL codec (MIT OR Apache-2.0); shared with craft-raw for header-only DNG tile checks.
+jxl-oxide = { version = "0.12", default-features = false }
 # internal
 lightcraft-denoise-core = { path = "crates/denoise-core" }
 lightcraft-denoise = { path = "crates/denoise", default-features = false }

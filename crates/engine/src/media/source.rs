@@ -161,6 +161,15 @@ pub struct DenoiseSpec {
 /// read (`None` when it cannot). Both are at most `max_edge` long and the same size.
 pub type PairLoader = Arc<dyn Fn(&str, usize, &DenoiseSpec, RawDecode<'_>) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo), String> + Send + Sync>;
 
+/// How deterministic the export's denoise twin/mix charge is: none, certain (kept in the hard
+/// RAM refusal), or uncertain (gate admission only, because the render may fall back plain).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DenoiseCharge {
+    None,
+    Certain,
+    Uncertain,
+}
+
 /// A photo's denoised picture next to its plain one, and the last mix of the two that was asked for.
 pub struct Twin {
     /// Which product a render actually decoded, so a delayed render cannot replace a different model's source.
@@ -365,6 +374,129 @@ impl SourceRef {
         self.load_source().map(|s| s.image)
     }
 
+    /// Whether loading this source pairs a denoised picture: the renderer holds the twin (and,
+    /// at a partial amount, its lazy mix) beside the plain picture.
+    pub fn has_denoised(&self) -> bool {
+        self.has_denoised_for(None, 0)
+    }
+
+    /// [`Self::has_denoised`] with the cached probe dimensions and file size known: true when
+    /// loading can pair a twin, without the support-certainty distinction [`Self::denoise_charge_for`]
+    /// uses for export charging.
+    pub(crate) fn has_denoised_for(&self, raw_active_dims: Option<(usize, usize)>, photo_file_size: u64) -> bool {
+        !matches!(self.denoise_charge_for(raw_active_dims, photo_file_size, None), DenoiseCharge::None)
+    }
+
+    /// How an export should charge the prepared source's denoise twin and lazy mix: `None` when
+    /// it pairs no twin, `Certain` when the twin will deterministically be held (an in-memory
+    /// twin, a current/readable CRC product matching cached active-area dims, or a pending make
+    /// for a cached supported raw with active dims and a loader — a make plan never uses the
+    /// smart-preview fallback), and `Uncertain` when a pending or legacy product may still render
+    /// plain (missing cached support or active dims, header-only trust, or a cached-only file plan
+    /// that can fall back to a smart preview). Certain bytes stay in the hard RAM refusal;
+    /// uncertain bytes are admitted by the export gate only.
+    pub(crate) fn denoise_charge_for(
+        &self,
+        raw_active_dims: Option<(usize, usize)>,
+        photo_file_size: u64,
+        raw_denoise_supported: Option<bool>,
+    ) -> DenoiseCharge {
+        match self {
+            SourceRef::File { path, loader, fallback, denoise, .. } => match denoise {
+                Some((spec, _)) => {
+                    if spec.make.is_none() && fallback.is_some() && !(loader.is_some() && original_matches(path, photo_file_size)) {
+                        return DenoiseCharge::None;
+                    }
+                    if lightcraft_denoise::product::is_current(&spec.product, &spec.key) {
+                        // `make_product` keeps a header/length-current product even if its body is
+                        // damaged; the pair loader then drops the twin. The product grid is the raw
+                        // active area, which can differ from the catalog's developed/crop dims.
+                        if !lightcraft_denoise::product::is_readable(&spec.product, &spec.key) {
+                            return DenoiseCharge::None;
+                        }
+                        match raw_active_dims {
+                            Some((active_width, active_height)) => {
+                                let Ok(header) = lightcraft_denoise::product::read_header_at(&spec.product) else {
+                                    return DenoiseCharge::None;
+                                };
+                                if header.width != active_width || header.height != active_height {
+                                    return DenoiseCharge::None;
+                                }
+                                match raw_denoise_supported {
+                                    Some(false) => DenoiseCharge::None,
+                                    Some(true) if loader.is_some() => DenoiseCharge::Certain,
+                                    _ => DenoiseCharge::Uncertain,
+                                }
+                            }
+                            // No probed active-area dimensions were stored with this photo (older
+                            // catalog): the current, readable product header is the cached grid,
+                            // but header-only trust keeps the bytes out of the hard refusal.
+                            None => DenoiseCharge::Uncertain,
+                        }
+                    } else if spec.make.is_some() {
+                        // A missing product is made when the plan has a make step; without one the
+                        // pair loader finds no twin and renders plain.
+                        match raw_denoise_supported {
+                            Some(false) => DenoiseCharge::None,
+                            Some(true) if raw_active_dims.is_some() && loader.is_some() => DenoiseCharge::Certain,
+                            _ => DenoiseCharge::Uncertain,
+                        }
+                    } else {
+                        DenoiseCharge::None
+                    }
+                }
+                None => DenoiseCharge::None,
+            },
+            SourceRef::Loaded(source) => {
+                if source.denoised.is_some() {
+                    DenoiseCharge::Certain
+                } else {
+                    DenoiseCharge::None
+                }
+            }
+            SourceRef::Fit { from, max_edge } => {
+                if from.denoised.is_some() && from.image.width.max(from.image.height) <= *max_edge {
+                    DenoiseCharge::Certain
+                } else {
+                    DenoiseCharge::None
+                }
+            }
+            SourceRef::Demo { .. } | SourceRef::Smart { .. } => DenoiseCharge::None,
+        }
+    }
+
+    /// Pixel dimensions of the picture [`Self::load_source`] will present: a cached or fitted
+    /// picture keeps its own size, a smart preview stores its size in the proxy header, and a file
+    /// source uses its level fit unless it is missing, changed in size, unopenable or not a
+    /// recognized media container while a compatible smart-preview fallback is present. This is a
+    /// metadata/header check, not a full decode; damage after a valid header is left to the renderer.
+    pub(crate) fn expected_dimensions(&self, photo_dims: (usize, usize), photo_file_size: u64) -> Option<(usize, usize)> {
+        let fit = |w: usize, h: usize, max_edge: usize| {
+            if w.max(h) <= max_edge { (w, h) } else { lightcraft_raster::resample::fit_size(w, h, max_edge, max_edge) }
+        };
+        match self {
+            SourceRef::Loaded(decoded) => Some((decoded.image.width, decoded.image.height)),
+            SourceRef::Fit { from, max_edge } => Some(fit(from.image.width, from.image.height, *max_edge)),
+            SourceRef::Demo { scene, max_edge } => Some(fit(scene.width.max(1) as usize, scene.height.max(1) as usize, *max_edge)),
+            SourceRef::Smart { decoded, path } => {
+                decoded.as_ref().map(|decoded| (decoded.image.width, decoded.image.height)).or_else(|| path.dimensions())
+            }
+            SourceRef::File { path, max_edge, loader, fallback, denoise, .. } => {
+                let full = fit(photo_dims.0, photo_dims.1, *max_edge);
+                let fallback_allowed = denoise.as_ref().is_none_or(|(spec, _)| spec.make.is_none());
+                if fallback_allowed && let Some(fallback) = fallback {
+                    // Only an original that fails the metadata check needs the proxy header read;
+                    // an online healthy original keeps its level fit without opening the proxy.
+                    let opens = loader.is_some() && original_matches(path, photo_file_size);
+                    if !opens && let Some(dims) = fallback.dimensions() {
+                        return Some(dims);
+                    }
+                }
+                Some(full)
+            }
+        }
+    }
+
     /// Resolve this reference to pixels and decoder facts, trying a compatible proxy when its original cannot be read.
     pub fn load_source(&self) -> Result<DecodedSource, String> {
         let image = match self {
@@ -450,6 +582,32 @@ impl SourceRef {
     }
 }
 
+/// Whether `path` opens as a regular non-empty file of the expected size whose first bytes look
+/// like a recognized image or raw container. A metadata/header check only; deep decode damage
+/// after a valid header is left to the renderer's loader/fallback route.
+#[cfg(not(target_arch = "wasm32"))]
+fn original_matches(path: &str, expected_size: u64) -> bool {
+    use std::io::Read;
+    let Ok(file) = crate::read_file::open_regular(path) else { return false };
+    let Ok(meta) = file.metadata() else { return false };
+    if expected_size > 0 && meta.len() != expected_size {
+        return false;
+    }
+    let mut prefix = Vec::new();
+    if file.take(4096).read_to_end(&mut prefix).is_err() || prefix.is_empty() {
+        return false;
+    }
+    // TIFF-based raws need their IFD structure for `probe`, which a short prefix may not hold;
+    // their file header alone identifies them as a media container.
+    let tiff = prefix.starts_with(b"II*\0") || prefix.starts_with(b"MM\0*") || prefix.starts_with(b"II+\0") || prefix.starts_with(b"MM\0+");
+    tiff || lightcraft_raw::probe(&prefix).is_some() || lightcraft_codecs::sniff(&prefix).is_some()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn original_matches(_path: &str, _expected_size: u64) -> bool {
+    true
+}
+
 /// What an import learns from a file header (set by the app from `lightcraft-codecs`/`-raw`).
 #[derive(Clone, Debug, Default)]
 pub struct ProbeInfo {
@@ -458,6 +616,12 @@ pub struct ProbeInfo {
     pub format: String,
     pub kind: MediaKind,
     pub file_size: u64,
+    /// Raw sensor active-area dimensions as probed from the file header (see
+    /// [`lightcraft_catalog::Photo::raw_active_size`]); `None` for rendered images.
+    pub raw_active_size: Option<(u32, u32)>,
+    /// Whether the raw sensor layout and coding are denoiseable (see
+    /// [`lightcraft_catalog::Photo::raw_denoise_supported`]); `None` for rendered images.
+    pub raw_denoise_supported: Option<bool>,
     pub captured: Option<String>,
     /// The file's modification time (ISO 8601, the clock of [`crate::import::system_clock`]): the
     /// capture date of a file whose metadata has none, as Lightroom does (exports saved without

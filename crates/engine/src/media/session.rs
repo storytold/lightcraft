@@ -36,6 +36,11 @@ fn fold_salt(salt: u128) -> u64 {
     salt as u64 ^ (salt >> 64) as u64
 }
 
+/// The output-depth term of an export render job's key.
+fn export_depth_salt(depth: lightcraft_pipeline::OutputDepth) -> u64 {
+    (depth as u64 + 1).wrapping_mul(0xe703_7ed1_a0b4_28db)
+}
+
 impl crate::Session {
     /// A legacy Smart Preview can use the catalog's as-shot WB for its pixels. The original's
     /// decoder supplies its own WB, so leave the keys of online RAW sources and renders alone.
@@ -254,6 +259,7 @@ impl crate::Session {
             curve_input: None,
             cache_only,
             source_edge: None,
+            gpu_policy: None,
         })
     }
 
@@ -374,6 +380,7 @@ impl crate::Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
+            gpu_policy: None,
         })
     }
 
@@ -444,6 +451,7 @@ impl crate::Session {
             curve_input: None,
             cache_only: None,
             source_edge: None,
+            gpu_policy: None,
         })
     }
 
@@ -794,9 +802,9 @@ impl crate::Session {
         }
         if let Some(twin) = &src.denoised {
             self.denoise_note_product(&twin.product_key);
-        }
-        if src.denoised.as_ref().map(|t| &t.product_key) != self.media.denoise.spec(r.photo).map(|s| &s.key) {
-            return None;
+            if self.media.denoise.spec(r.photo).map(|s| &s.key) != Some(&twin.product_key) {
+                return None;
+            }
         }
         self.media.insert_source(r.photo, r.level, src.clone());
         src.info.as_ref()
@@ -888,6 +896,11 @@ impl crate::Session {
             if let SourceRef::File { denoise, .. } = &mut job.source {
                 *denoise = Some(wanted);
             }
+        } else if let SourceRef::File { denoise, .. } = &mut job.source {
+            // No denoise plan applies (zero effective Amount, no loader, or a raw layout/coding the
+            // worker declines): drop an indexed cached plan the snapshot attached so the job renders
+            // the plain source, matching the export's weight.
+            *denoise = None;
         }
         // …and with AI Defringe's correction, made when the job runs if it isn't yet
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();
@@ -896,9 +909,19 @@ impl crate::Session {
         job.request.depth = depth;
         // an export shrinks with a sharp filter: a preview's soft one leaves a small export blurred (#2970)
         job.request.downscale = lightcraft_pipeline::Downscale::Sharp;
-        job.key ^=
-            (space as u64 + 1).wrapping_mul(0xa076_1d64_78bd_642f) ^ (depth as u64 + 1).wrapping_mul(0xe703_7ed1_a0b4_28db) ^ 0x9e37_79b9_7f4a_7c15;
+        job.key ^= (space as u64 + 1).wrapping_mul(0xa076_1d64_78bd_642f) ^ export_depth_salt(depth) ^ 0x9e37_79b9_7f4a_7c15;
         Ok(job)
+    }
+
+    /// The HDR rendition of a gain-map export: the same prepared source, settings and AI Defringe
+    /// plan as `job`, rendered at `OutputDepth::F32Hdr` with the render key's depth term updated.
+    /// Depending on `job` avoids repeating source preparation, denoise probing and defringe recipe
+    /// dimensions that a second [`Self::export_job`] call would do during preparation.
+    pub(crate) fn hdr_export_job(&self, job: &RenderJob) -> RenderJob {
+        let mut hdr = job.clone();
+        hdr.request.depth = lightcraft_pipeline::OutputDepth::F32Hdr;
+        hdr.key ^= export_depth_salt(job.request.depth) ^ export_depth_salt(hdr.request.depth);
+        hdr
     }
 
     /// Prefer decoder facts to header-only metadata for pixel-statistics commands.

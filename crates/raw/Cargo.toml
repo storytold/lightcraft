@@ -23,6 +23,7 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 rayon = { workspace = true }
 miniz_oxide = { workspace = true }
+jxl-oxide = { workspace = true }
 craft-image-codecs = { workspace = true }
 
 [dev-dependencies]

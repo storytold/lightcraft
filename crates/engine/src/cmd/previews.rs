@@ -576,7 +576,9 @@ pub(crate) fn run_photo(jobs: Vec<RenderJob>) -> bool {
 
 /// How many photos render side by side: as many as an export batch for standard previews (each
 /// render spreads over the cores already; the others fill them while one decodes), two for 1:1
-/// previews (a full-size source each).
+/// previews (a full-size source each). The shared lane count is one on a small known-RAM machine
+/// (and wasm32), so foreground preview builds stay inside its RAM too; background preview
+/// preparation uses `prep::background_lanes()`.
 fn lanes(n: usize, full: bool) -> usize {
     let l = crate::export::export_parallelism(n);
     if full { l.min(2) } else { l }
@@ -1597,6 +1599,8 @@ fn pending_discard_retains_the_proxy_an_unselected_photo_regains_on_undo() {
             content_hash: copy.content_hash,
             preview_only: Some("decoder changed".into()),
             preview_checked: String::new(),
+            raw_active_size: copy.raw_active_size,
+            raw_denoise_supported: copy.raw_denoise_supported,
         },
     )
     .unwrap();

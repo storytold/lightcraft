@@ -698,6 +698,47 @@ fn v18_and_v19_can_still_journal_source_facts_during_a_deferred_lens_upgrade() {
     }
 }
 
+/// Cached raw probe facts are fields a format-27 reader silently drops; a library left in format
+/// 27 with a refused upgrade must upgrade before journaling them, and a plain store upgrades and
+/// replays them together.
+#[test]
+fn raw_probe_facts_wait_for_the_snapshot_upgrade_and_replay_together() {
+    let (base, _, _) = legacy_parts();
+    let mut updated = (**base.photos().next().unwrap()).clone();
+    let id = updated.id;
+    updated.raw_active_size = Some((6000, 4000));
+    updated.raw_denoise_supported = Some(true);
+    let change = Op::SetContent {
+        id,
+        width: updated.width,
+        height: updated.height,
+        file_size: updated.file_size,
+        content_hash: updated.content_hash.clone(),
+        preview_only: updated.preview_only.clone(),
+        preview_checked: updated.preview_checked.clone(),
+        raw_active_size: updated.raw_active_size,
+        raw_denoise_supported: updated.raw_denoise_supported,
+    };
+    let files = MemStore::new();
+    files.set(SNAPSHOT, snap_at(27, &base, ""));
+    let store = Refusing { files: files.clone(), refuse: |name| name == SNAPSHOT };
+    let (mut journal, _, _) = Journal::open(Box::new(store)).unwrap();
+    assert!(journal.needs_snapshot_for_raw_probe());
+    assert!(journal.append(&[Op::AddPhoto { photo: Box::new(updated.clone()) }]).is_err());
+    assert!(journal.append(&[Op::Batch { ops: vec![change.clone()] }]).is_err());
+    journal.append(&[Op::SetRating { id, rating: 4 }]).unwrap();
+    drop(journal);
+
+    let (mut journal, _, report) = Journal::open(Box::new(files.clone())).unwrap();
+    assert_eq!((report.upgraded_from, report.replayed), (Some(27), 1));
+    assert!(!journal.needs_snapshot_for_raw_probe());
+    journal.append(std::slice::from_ref(&change)).unwrap();
+    drop(journal);
+    let (_, catalog, _) = Journal::open(Box::new(files)).unwrap();
+    let p = catalog.photo(id).unwrap();
+    assert_eq!((p.raw_active_size, p.raw_denoise_supported), (Some((6000, 4000)), Some(true)));
+}
+
 /// A reader through v22 would lose the raw alias on Add or refuse to replay a legacy DNG repair.
 #[test]
 fn dng_origins_wait_for_the_snapshot_upgrade_and_replay_together() {
@@ -776,14 +817,15 @@ fn op_variants_are_versioned() {
             Op::SetAlbumPhotoOrder { .. } => 26,
         }
     }
+    /// v28: `Photo.raw_active_size`, `Photo.raw_denoise_supported` and their `Op::SetContent` fields.
     /// v27: `Photo.dng_origin`.
     /// v26: `Album.photo_order`; v25: `Meta.film_stock`, `film_camera` and `film_lens`.
     /// v24: the `Negative` toning controls; v23: `Photo.sidecar_read_profile`; v22: `HistoryStep.start`;
     /// v21 adds `Filter.missing` to saved smart albums;
     /// v20: `EmbeddedVignette.k` attenuation; v19: `Negative.measure_border`;
     /// v18: `Op::Relink.kind` and `Photo.source_relative_wb`; v17: `EmbeddedLens.source = chosen`.
-    /// Earlier fields include the lens lookup stamp (v16), denoiser choice (v15), rank (v14) and Lens Blur (v13).
-    const NEWEST_FIELDS: u32 = 27;
+    /// Earlier fields include the lens lookup stamp (16), denoiser choice (15), rank (14) and Lens Blur (13).
+    const NEWEST_FIELDS: u32 = 28;
     let newest = since(&Op::SetDngOrigin { id: PhotoId(1), origin: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }

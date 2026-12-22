@@ -273,9 +273,22 @@ in Settings and through commands. The default cache limit is 20 GB; unused produ
 are evicted oldest first. A failed file is not continuously retried.
 
 An export with a nonzero effective Amount creates a missing product synchronously.
-It returns a clear error if it cannot produce the denoised result; it never silently
-exports the plain image instead. Unsupported sensor layouts retain manual noise
-reduction and report their limitation.
+For a supported Bayer raw it returns a clear error if it cannot produce the denoised
+result rather than silently exporting the plain image. A raw whose sensor layout is not
+a single-plane 2×2 checkerboard Bayer mosaic (X-Trans, demosaiced, or another CFA cell)
+or whose coding the raw decoder rejects (unsupported TIFF compression or predictor, an
+unsupported lossless-JPEG or JPEG XL tile header, DNG 1.7 interleave factors, a Sony
+ARW6 LL3 quantiser index, or a Nikon lossy-after-split strip whose fixed-rate tail does not
+end within its last bytes) exports the plain source (with its embedded preview where
+available), as previews do, and is not charged denoise export memory; unsupported sensor
+layouts retain manual noise reduction and report their limitation. Export preparation uses
+the layout/coding result cached by the import probe, so it does not read the original raw
+again for that decision (a catalog written before the cached result keeps the pending plan,
+and the worker falls back to plain). A cached product's stored pixel grid is the raw active
+area, so export weight checks that grid against the active-area dimensions cached by the
+import probe even when the catalog photo dimensions are a smaller default crop or stretched
+for non-square pixels; photos from older catalogs without that cached probe use the current
+readable product's header without reopening the original.
 
 ## Pure-Rust CPU and GPU execution
 
